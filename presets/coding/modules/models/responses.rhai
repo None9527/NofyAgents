@@ -42,8 +42,11 @@ fn response_input(messages) {
     }
     result
 }
-fn make_exchange(model, request, trail, attempt, admission, strict_disabled) {
+fn make_exchange(model, request, trail, attempt, admission, opts) {
+    let strict_disabled = opts?.strict_disabled ?? false;
     let s = settings(request);
+    let format_disabled = (opts?.format_disabled ?? false)
+        || ((s.structured_output_fallback ?? "auto") == "prompt" && has_any_tools(request, s));
     let streaming = s.stream ?? true;
     let body = #{model: model, input: response_input(request.messages), stream: streaming, store: false};
     let tools = [];
@@ -69,13 +72,26 @@ fn make_exchange(model, request, trail, attempt, admission, strict_disabled) {
         body.tool_choice = if type_of(s.tool_choice) == "map" { #{type: "function", name: s.tool_choice.function} } else { s.tool_choice };
     }
     if s.json_schema != () {
-        body.input.push(#{role: "system", content: "Return the final answer as JSON matching its declared schema."});
-        body.text = #{format: if s.json_schema == true { #{type: "json_object"} }
-            else { #{type: "json_schema", name: "answer", strict: true, schema: s.json_schema} }};
+        if format_disabled {
+            let prompt = if s.json_schema == true {
+                "Return the final answer as valid JSON."
+            } else {
+                "Return the final answer as valid JSON matching this JSON Schema (no surrounding prose): "
+                    + json_stringify(s.json_schema)
+            };
+            body.input.push(#{role: "system", content: prompt});
+        } else {
+            body.input.push(#{role: "system", content: "Return the final answer as JSON matching its declared schema."});
+            body.text = #{format: if s.json_schema == true { #{type: "json_object"} }
+                else {
+                    let wire_schema = structured_schema_for_wire(s.json_schema);
+                    #{type: "json_schema", name: "answer", strict: wire_schema.strict, schema: wire_schema.schema}
+                }};
+        }
     }
     #{path: "responses", body: body, mode: if streaming { "sse" } else { "json" },
         state: #{model: model, request: request, trail: trail, attempt: attempt, admission: admission,
-            strict_tools_disabled: strict_disabled,
+            strict_tools_disabled: strict_disabled, structured_format_disabled: format_disabled,
             response: #{}, items: [], completed: [], seen: false}}
 }
 fn response_error(error) {
@@ -153,7 +169,9 @@ fn final_response(state) {
                 sanitized.arguments = "{}";
                 messages.push(opaque("openai.responses/v1", sanitized));
             } else {
-                messages.push(opaque("openai.responses/v1", item));
+                let sanitized = item;
+                sanitized.arguments = json_stringify(entry.invocation.arguments);
+                messages.push(opaque("openai.responses/v1", sanitized));
             }
         } else {
             messages.push(opaque("openai.responses/v1", item));
@@ -169,10 +187,10 @@ fn final_response(state) {
         token_count(usage, "input_tokens", true), token_count(usage, "output_tokens", true)))
 }
 switch args.phase {
-    "admit" => admit(args.request, "responses", args.endpoint_limits),
+    "admit" => admit(args.request, "responses", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
-    "http_error" => http_error(args),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, false),
+    "http_error" => http_error(args, "responses"),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

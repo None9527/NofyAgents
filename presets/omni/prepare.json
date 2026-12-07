@@ -1,5 +1,27 @@
 {
   "parameters": {
+    "chat_connection": {
+      "$if": {
+        "condition": {
+          "$parameter": "/use_chat_completions"
+        },
+        "else": null,
+        "then": {
+          "$setting": "/connection"
+        }
+      }
+    },
+    "chat_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/use_chat_completions"
+        },
+        "else": null,
+        "then": {
+          "$setting": "/model"
+        }
+      }
+    },
     "command_environment_resolved": {
       "$if": {
         "condition": {
@@ -150,6 +172,339 @@
         "else": null,
         "then": {
           "$setting": "/model"
+        }
+      }
+    },
+    "supply_backup_connection": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_backup_connection_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/backup_connection"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_backup_connection_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_backup_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/backup_connection_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_backup_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/backup_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_backup_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_backup_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/backup_model"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_compaction_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/compaction_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_compaction_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_compaction_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/compaction_model"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_compaction_with_backup": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_compaction_enabled"
+        },
+        "else": false,
+        "then": {
+          "$parameter": "/supply_backup_enabled"
+        }
+      }
+    },
+    "supply_context_fallback_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/context_fallback_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_context_fallback_keep_turns": {
+      "$coalesce": [
+        {
+          "$setting": "/model_supply/context_fallback_keep_turns"
+        },
+        2
+      ]
+    },
+    "supply_enabled": {
+      "$coalesce": [
+        {
+          "$setting": "/model_supply/enabled"
+        },
+        false
+      ]
+    },
+    "supply_failover_on_retryable": {
+      "$coalesce": [
+        {
+          "$setting": "/model_supply/failover_on_retryable"
+        },
+        true
+      ]
+    },
+    "supply_fallback_codes": {
+      "$coalesce": [
+        {
+          "$setting": "/model_supply/fallback_codes"
+        },
+        [
+          "rate_limit_exceeded",
+          "overloaded",
+          "server_error",
+          "timeout",
+          "transport",
+          "provider_unavailable"
+        ]
+      ]
+    },
+    "supply_fallback_statuses": {
+      "$coalesce": [
+        {
+          "$setting": "/model_supply/fallback_statuses"
+        },
+        [
+          429,
+          500,
+          502,
+          503,
+          504
+        ]
+      ]
+    },
+    "supply_image_fallback_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/image_fallback_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_structured_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/structured_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_structured_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_structured_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/structured_model"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_structured_with_backup": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_structured_enabled"
+        },
+        "else": false,
+        "then": {
+          "$parameter": "/supply_backup_enabled"
+        }
+      }
+    },
+    "supply_subagent_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/subagent_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_subagent_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_subagent_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/subagent_model"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_subagent_with_backup": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_subagent_enabled"
+        },
+        "else": false,
+        "then": {
+          "$parameter": "/supply_backup_enabled"
+        }
+      }
+    },
+    "supply_vision_enabled": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": false,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/vision_enabled"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "supply_vision_model": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_vision_enabled"
+        },
+        "else": null,
+        "then": {
+          "$coalesce": [
+            {
+              "$setting": "/model_supply/vision_model"
+            },
+            null
+          ]
+        }
+      }
+    },
+    "supply_vision_with_backup": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_vision_enabled"
+        },
+        "else": false,
+        "then": {
+          "$parameter": "/supply_backup_enabled"
+        }
+      }
+    },
+    "use_chat_completions": {
+      "$lookup": {
+        "key": {
+          "$setting": "/model_protocol"
+        },
+        "value": {
+          "chat_completions": true,
+          "messages": false,
+          "responses": false
         }
       }
     },

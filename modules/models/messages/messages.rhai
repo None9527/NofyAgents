@@ -34,7 +34,8 @@ fn cache_blocks(blocks) {
     }
     blocks
 }
-fn make_exchange(model, request, trail, attempt, admission, strict_disabled) {
+fn make_exchange(model, request, trail, attempt, admission, opts) {
+    let strict_disabled = opts?.strict_disabled ?? false;
     if !history(request.messages) { reject("opaque_history", "Messages requires explicit conversion of foreign native history"); }
     let s = settings(request);
     let thinking = s.reasoning_effort != () && s.reasoning_effort != "none" && s.reasoning_effort != "minimal";
@@ -224,7 +225,8 @@ fn final_response(state) {
         if rounds >= (settings(state.request).hosted_tool_rounds ?? 2) { reject("hosted_round_limit", "Messages hosted tool continuation reached its declared round limit"); }
         let native = opaque("anthropic.messages/v1", #{role:"assistant",content:state.message.content});
         state.trail.push(native); state.request.messages.push(native);
-        let next = make_exchange(state.model, state.request, state.trail, state.attempt, state.admission, state.strict_tools_disabled ?? false);
+        let next = make_exchange(state.model, state.request, state.trail, state.attempt, state.admission,
+            #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
         next.state.hosted_rounds = rounds + 1;
         return #{next:next,input_tokens:token_count(state.usage,"input_tokens",true) + token_count(state.usage,"cache_creation_input_tokens",false) + token_count(state.usage,"cache_read_input_tokens",false),output_tokens:token_count(state.usage,"output_tokens",true)};
     }
@@ -264,10 +266,10 @@ fn final_response(state) {
             + token_count(usage, "cache_read_input_tokens", false), token_count(usage, "output_tokens", true)))
 }
 switch args.phase {
-    "admit" => admit(args.request, "messages", args.endpoint_limits),
+    "admit" => admit(args.request, "messages", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
-    "http_error" => http_error(args),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, false),
+    "http_error" => http_error(args, "messages"),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

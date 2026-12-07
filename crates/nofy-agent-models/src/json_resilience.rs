@@ -204,6 +204,7 @@ const UNSUPPORTED_STRICT_KEYWORDS: &[&str] = &[
     "$dynamicRef",
     "$recursiveRef",
     "oneOf",
+    "allOf",
     "not",
     "patternProperties",
     "dependencies",
@@ -215,6 +216,10 @@ const UNSUPPORTED_STRICT_KEYWORDS: &[&str] = &[
     "prefixItems",
     "contains",
     "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "minProperties",
+    "maxProperties",
 ];
 
 const FOLDABLE_CONSTRAINTS: &[&str] = &[
@@ -285,7 +290,7 @@ fn strict_node(schema: &Value, depth: usize) -> Option<Value> {
             continue;
         }
         match key.as_str() {
-            "properties" | "required" | "additionalProperties" | "items" | "anyOf" | "allOf" => {}
+            "properties" | "required" | "additionalProperties" | "items" | "anyOf" => {}
             _ => {
                 out.insert(key.clone(), value.clone());
             }
@@ -304,20 +309,11 @@ fn strict_node(schema: &Value, depth: usize) -> Option<Value> {
         out.insert("anyOf".into(), Value::Array(next));
     }
 
-    if let Some(branches) = obj.get("allOf") {
-        let arr = branches.as_array()?;
-        if arr.is_empty() {
-            return None;
-        }
-        let mut next = Vec::with_capacity(arr.len());
-        for branch in arr {
-            next.push(strict_node(branch, depth + 1)?);
-        }
-        out.insert("allOf".into(), Value::Array(next));
-    }
-
+    let is_array = obj.get("type").is_some_and(type_includes_array);
     if let Some(items) = obj.get("items") {
         out.insert("items".into(), strict_node(items, depth + 1)?);
+    } else if is_array {
+        return None;
     }
 
     let is_object = obj.get("type").is_some_and(type_includes_object)
@@ -340,7 +336,9 @@ fn strict_node(schema: &Value, depth: usize) -> Option<Value> {
             Some(Value::Object(map)) => map,
             None => {
                 // Bare `{"type":"object"}` with no properties is open-ended unless explicitly closed.
-                if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+                if orig_required.is_empty()
+                    && obj.get("additionalProperties") == Some(&Value::Bool(false))
+                {
                     out.insert("properties".into(), json!({}));
                     out.insert("required".into(), json!([]));
                     out.insert("additionalProperties".into(), Value::Bool(false));
@@ -351,6 +349,9 @@ fn strict_node(schema: &Value, depth: usize) -> Option<Value> {
             }
             Some(_) => return None,
         };
+        if orig_required.iter().any(|name| !props.contains_key(*name)) {
+            return None;
+        }
         let mut strict_props = Map::with_capacity(props.len());
         let mut strict_required = Vec::with_capacity(props.len());
         for (prop_name, prop_schema) in props {
@@ -393,6 +394,14 @@ fn type_includes_object(ty: &Value) -> bool {
     }
 }
 
+fn type_includes_array(ty: &Value) -> bool {
+    match ty {
+        Value::String(s) => s == "array",
+        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("array")),
+        _ => false,
+    }
+}
+
 fn schema_is_nullable(schema: &Value) -> bool {
     let Some(obj) = schema.as_object() else {
         return false;
@@ -419,7 +428,11 @@ fn schema_is_nullable(schema: &Value) -> bool {
 
 fn make_nullable(schema: Value) -> Value {
     if let Value::Object(mut obj) = schema {
-        if let Some(Value::Array(branches)) = obj.get_mut("anyOf") {
+        let pure_any_of = obj.contains_key("anyOf")
+            && obj
+                .keys()
+                .all(|key| matches!(key.as_str(), "anyOf" | "description" | "title"));
+        if pure_any_of && let Some(Value::Array(branches)) = obj.get_mut("anyOf") {
             branches.push(json!({"type": "null"}));
             return Value::Object(obj);
         }
@@ -500,5 +513,38 @@ mod tests {
         assert!(make_strict_schema(&json!({"$ref": "#/$defs/x"}), 65536).is_none());
         // Open map object returns None.
         assert!(make_strict_schema(&json!({"type": "object"}), 65536).is_none());
+        // Unsupported allOf, typeless array, unevaluatedProperties, and undeclared required return None.
+        assert!(make_strict_schema(&json!({"allOf": [{"type": "string"}]}), 65536).is_none());
+        assert!(make_strict_schema(&json!({"type": "array"}), 65536).is_none());
+        assert!(
+            make_strict_schema(
+                &json!({"type": "object", "properties": {}, "unevaluatedProperties": false}),
+                65536
+            )
+            .is_none()
+        );
+        assert!(
+            make_strict_schema(
+                &json!({"type": "object", "required": ["ghost"], "properties": {"a": {"type": "string"}}}),
+                65536
+            )
+            .is_none()
+        );
+        // Optional property with both `type` and `anyOf` wraps rather than corrupting inner anyOf.
+        let with_sibling = json!({
+            "type": "object",
+            "properties": {
+                "tag": {
+                    "type": "string",
+                    "anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]
+                }
+            }
+        });
+        let strict_sibling = make_strict_schema(&with_sibling, 65536).unwrap();
+        let tag_schema = &strict_sibling["properties"]["tag"];
+        assert!(tag_schema.get("type").is_none());
+        assert_eq!(tag_schema["anyOf"].as_array().unwrap().len(), 2);
+        assert_eq!(tag_schema["anyOf"][0]["type"], "string");
+        assert_eq!(tag_schema["anyOf"][1], json!({"type": "null"}));
     }
 }

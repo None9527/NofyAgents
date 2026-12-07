@@ -34,6 +34,7 @@ pub(super) fn connection() -> Value {
             "additionalProperties":{"type":"object","additionalProperties":false,"required":["reference"],"properties":{
                 "reference":reference,"prefix":{"type":"string","maxLength":64}
             }}},
+        "api_key_ref":{"anyOf":[reference,{"type":"null"}]},
         "tls":{"type":"object","additionalProperties":false,"properties":{
             "system_roots":{"type":"boolean"},"roots_pem":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":1048576}},
             "identity_ref":{"anyOf":[reference,{"type":"null"}]}

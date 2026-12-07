@@ -45,8 +45,11 @@ fn chat_messages(messages) {
     }
     result
 }
-fn make_exchange(model, request, trail, attempt, admission, strict_disabled) {
+fn make_exchange(model, request, trail, attempt, admission, opts) {
+    let strict_disabled = opts?.strict_disabled ?? false;
     let s = settings(request);
+    let format_disabled = (opts?.format_disabled ?? false)
+        || ((s.structured_output_fallback ?? "auto") == "prompt" && has_any_tools(request, s));
     let streaming = s.stream ?? true;
     let body = #{model: model, messages: chat_messages(request.messages), stream: streaming};
     if streaming { body.stream_options = #{include_usage: true}; }
@@ -76,13 +79,26 @@ fn make_exchange(model, request, trail, attempt, admission, strict_disabled) {
         } else { s.tool_choice };
     }
     if s.json_schema != () {
-        body.messages.push(#{role: "system", content: "Return the final answer as JSON matching its declared schema."});
-        body.response_format = if s.json_schema == true { #{type: "json_object"} }
-            else { #{type: "json_schema", json_schema: #{name: "answer", strict: true, schema: s.json_schema}} };
+        if format_disabled {
+            let prompt = if s.json_schema == true {
+                "Return the final answer as valid JSON."
+            } else {
+                "Return the final answer as valid JSON matching this JSON Schema (no surrounding prose): "
+                    + json_stringify(s.json_schema)
+            };
+            body.messages.push(#{role: "system", content: prompt});
+        } else {
+            body.messages.push(#{role: "system", content: "Return the final answer as JSON matching its declared schema."});
+            body.response_format = if s.json_schema == true { #{type: "json_object"} }
+                else {
+                    let wire_schema = structured_schema_for_wire(s.json_schema);
+                    #{type: "json_schema", json_schema: #{name: "answer", strict: wire_schema.strict, schema: wire_schema.schema}}
+                };
+        }
     }
     #{path: "chat/completions", body: body, mode: if streaming { "sse" } else { "json" },
         state: #{model: model, request: request, trail: trail, attempt: attempt, admission: admission,
-            strict_tools_disabled: strict_disabled,
+            strict_tools_disabled: strict_disabled, structured_format_disabled: format_disabled,
             message: #{role: "assistant", content: ""}, calls: [], usage: #{}, metadata: #{}, stop: (), seen: false}}
 }
 fn event(state, frame) {
@@ -167,7 +183,9 @@ fn final_response(state) {
             sanitized.function.arguments = "{}";
             kept_raw.push(sanitized);
         } else {
-            kept_raw.push(invocation);
+            let sanitized = invocation;
+            sanitized.function.arguments = json_stringify(entry.invocation.arguments);
+            kept_raw.push(sanitized);
         }
     }
     if state.message.contains("tool_calls") {
@@ -184,10 +202,10 @@ fn final_response(state) {
         stop, refusal, state.metadata, token_count(state.usage, "prompt_tokens", true), token_count(state.usage, "completion_tokens", true)))
 }
 switch args.phase {
-    "admit" => admit(args.request, "chat_completions", args.endpoint_limits),
+    "admit" => admit(args.request, "chat_completions", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
-    "http_error" => http_error(args),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, false),
+    "http_error" => http_error(args, "chat_completions"),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

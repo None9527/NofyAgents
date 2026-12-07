@@ -1,4 +1,4 @@
-use crate::{execution::Session, failure};
+use crate::execution::Session;
 use nofy_agent_runtime::{Error, model::ModelFailure};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
@@ -15,6 +15,24 @@ pub(crate) enum HttpFailureOutcome {
     Next(Value),
 }
 
+fn default_http_failure(
+    status: reqwest::StatusCode,
+    retry_after_ms: Option<u64>,
+    code: Option<&str>,
+    message: &str,
+) -> Error {
+    ModelFailure {
+        category: "http".into(),
+        message: message.into(),
+        status: Some(status.as_u16()),
+        retryable: status.as_u16() == 429 || status.is_server_error(),
+        retry_after_ms,
+        code: code.map(str::to_owned),
+        details: Value::Null,
+    }
+    .into()
+}
+
 pub(crate) async fn http_failure(
     mut response: reqwest::Response,
     session: &Session,
@@ -29,15 +47,24 @@ pub(crate) async fn http_failure(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| retry_after(v, SystemTime::now()));
     let mut body = Vec::new();
-    loop {
+    while body.len() < cap {
         let chunk =
             match tokio::time::timeout(Duration::from_millis(idle_ms), response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
-                _ => return HttpFailureOutcome::Fail(failure("error_response_transport")),
+                _ => {
+                    return HttpFailureOutcome::Fail(default_http_failure(
+                        status,
+                        retry_after_ms,
+                        Some("error_response_transport"),
+                        "model endpoint error response transport failed",
+                    ));
+                }
             };
-        if chunk.len() > cap.saturating_sub(body.len()) {
-            return HttpFailureOutcome::Fail(failure("error_response_limit"));
+        let remaining = cap.saturating_sub(body.len());
+        if chunk.len() >= remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            break;
         }
         body.extend_from_slice(&chunk);
     }
@@ -51,24 +78,20 @@ pub(crate) async fn http_failure(
         }))
         .await;
     match result {
-        Ok(value) if value.get("next").is_some() => HttpFailureOutcome::Next(value),
+        Ok(value) if value.get("next").is_some_and(|v| !v.is_null()) => {
+            HttpFailureOutcome::Next(value)
+        }
         Err(Error::ModelFailure(mut error)) => {
             error.status = Some(status.as_u16());
             error.retry_after_ms = error.retry_after_ms.or(retry_after_ms);
             HttpFailureOutcome::Fail(error.into())
         }
-        _ => HttpFailureOutcome::Fail(
-            ModelFailure {
-                category: "http".into(),
-                message: "model endpoint rejected request".into(),
-                status: Some(status.as_u16()),
-                retryable: status.as_u16() == 429 || status.is_server_error(),
-                retry_after_ms,
-                code: None,
-                details: Value::Null,
-            }
-            .into(),
-        ),
+        _ => HttpFailureOutcome::Fail(default_http_failure(
+            status,
+            retry_after_ms,
+            None,
+            "model endpoint rejected request",
+        )),
     }
 }
 #[cfg(test)]

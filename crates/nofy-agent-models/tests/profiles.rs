@@ -1582,3 +1582,345 @@ async fn strict_tools_emits_strict_schema_and_falls_back_on_400_limit_error() {
         assert!(second_tool_0.get("strict").is_none(), "{profile}");
     }
 }
+
+#[tokio::test]
+async fn structured_output_falls_back_from_native_format_conflict_while_keeping_tools() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok", "count"],
+        "properties": {
+            "ok": {"type": "boolean"},
+            "count": {"type": "integer"}
+        }
+    });
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Lookup value",
+            "parameters": {
+                "type": "object",
+                "required": ["key"],
+                "properties": {"key": {"type": "string"}}
+            }
+        }
+    });
+
+    for profile in ["chat_completions", "responses"] {
+        // auto (default): 400 format+tools conflict falls back cleanly, keeps tools intact, validates locally.
+        let srv = server(vec![
+            Wire::Error(
+                400,
+                json!({"error":{"type":"invalid_request_error","message":"structured response_format with tools/MCP is not supported"}}),
+            ),
+            Wire::Json(ordinary(profile, "```json\n{\"ok\":true,\"count\":7}\n```")),
+            Wire::Json(ordinary(profile, "{\"ok\":true,\"count\":8}")),
+            Wire::Error(
+                400,
+                json!({"error":{"type":"invalid_request_error","message":"structured response_format with tools/MCP is not supported"}}),
+            ),
+        ])
+        .await;
+        let m = model(&srv.url, profile);
+
+        let mut req_auto =
+            request(json!({"stream":false,"json_schema":schema,"structured_output_retries":0}));
+        req_auto.tools = serde_json::from_value(json!([tool])).unwrap();
+        assert_eq!(
+            m.request_bound(&req_auto, &RunContext::default())
+                .await
+                .unwrap()
+                .max_calls,
+            2,
+            "{profile} auto reserves +1 format fallback call"
+        );
+        let res = m.complete(req_auto, &RunContext::default()).await.unwrap();
+        assert_eq!(
+            res.info.structured_output,
+            Some(json!({"ok":true,"count":7})),
+            "{profile}"
+        );
+        assert_eq!(
+            res.info.provider["structured_format_fallback"],
+            json!(true),
+            "{profile}"
+        );
+
+        // prompt: omits native response_format/text.format upfront, keeps tools, no +1 budget.
+        let mut req_prompt = request(
+            json!({"stream":false,"json_schema":schema,"structured_output_retries":0,"structured_output_fallback":"prompt"}),
+        );
+        req_prompt.tools = serde_json::from_value(json!([tool])).unwrap();
+        assert_eq!(
+            m.request_bound(&req_prompt, &RunContext::default())
+                .await
+                .unwrap()
+                .max_calls,
+            1,
+            "{profile} prompt mode needs no fallback call"
+        );
+        let res_prompt = m
+            .complete(req_prompt, &RunContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            res_prompt.info.structured_output,
+            Some(json!({"ok":true,"count":8})),
+            "{profile}"
+        );
+        assert_eq!(
+            res_prompt.info.provider["structured_format_fallback"],
+            json!(true),
+            "{profile}"
+        );
+
+        // off: does not fall back on 400.
+        let mut req_off = request(
+            json!({"stream":false,"json_schema":schema,"structured_output_retries":0,"structured_output_fallback":"off"}),
+        );
+        req_off.tools = serde_json::from_value(json!([tool])).unwrap();
+        assert_eq!(
+            m.request_bound(&req_off, &RunContext::default())
+                .await
+                .unwrap()
+                .max_calls,
+            1,
+            "{profile} off mode reserves 1 call"
+        );
+        assert!(
+            m.complete(req_off, &RunContext::default()).await.is_err(),
+            "{profile}"
+        );
+
+        let captured = srv.capture.requests.lock().unwrap();
+        assert_eq!(captured.len(), 4, "{profile}");
+        assert!(
+            captured[0].1["tools"]
+                .as_array()
+                .is_some_and(|t| t.len() == 1),
+            "{profile}"
+        );
+        assert!(
+            captured[1].1["tools"]
+                .as_array()
+                .is_some_and(|t| t.len() == 1),
+            "{profile} tools preserved on fallback"
+        );
+        assert!(
+            captured[2].1["tools"]
+                .as_array()
+                .is_some_and(|t| t.len() == 1),
+            "{profile} tools preserved in prompt mode"
+        );
+        if profile == "chat_completions" {
+            assert!(captured[0].1.get("response_format").is_some());
+            assert!(captured[1].1.get("response_format").is_none());
+            assert!(captured[2].1.get("response_format").is_none());
+        } else {
+            assert!(captured[0].1.get("text").is_some());
+            assert!(captured[1].1.get("text").is_none());
+            assert!(captured[2].1.get("text").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_http_error_does_not_retry_on_structured_format_conflict() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}}
+    });
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {"type": "object", "required": ["k"], "properties": {"k": {"type": "string"}}}
+        }
+    });
+    let srv = server(vec![Wire::Error(
+        400,
+        json!({"error":{"type":"invalid_request_error","message":"structured response_format with tools is not supported"}}),
+    )])
+    .await;
+    let m = model(&srv.url, "messages");
+    let mut req =
+        request(json!({"stream":false,"json_schema":schema,"structured_output_retries":2}));
+    req.tools = serde_json::from_value(json!([tool])).unwrap();
+    let err = m.complete(req, &RunContext::default()).await.unwrap_err();
+    assert_eq!(failure_code(err), "invalid_request_error");
+    assert_eq!(
+        srv.capture.requests.lock().unwrap().len(),
+        1,
+        "messages must fail immediately instead of retrying the identical request"
+    );
+}
+
+#[tokio::test]
+async fn chat_and_responses_lexical_repair_writes_canonical_json_back_into_opaque_history() {
+    for profile in ["chat_completions", "responses"] {
+        let srv = server(vec![wire_tool_call(
+            profile,
+            "c_lex",
+            "echo",
+            "\u{FEFF}{\"text\":\"line1\nline2\\d\"}",
+            false,
+        )])
+        .await;
+        let m = model(&srv.url, profile);
+        let res = m
+            .complete(request(json!({"stream":false})), &RunContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.tool_calls[0].arguments,
+            json!({"text": "line1\nline2\\d"})
+        );
+        let opaque_arg = match &res.messages[0] {
+            Message::Opaque { value, .. } if profile == "chat_completions" => value["tool_calls"]
+                [0]["function"]["arguments"]
+                .as_str()
+                .expect("opaque chat arguments string")
+                .to_owned(),
+            Message::Opaque { value, .. } => value["arguments"]
+                .as_str()
+                .expect("opaque responses arguments string")
+                .to_owned(),
+            other => panic!("expected opaque message, got {other:?}"),
+        };
+        let reparsed: Value = serde_json::from_str(&opaque_arg)
+            .expect("repaired arguments persisted to opaque history must be valid RFC 8259 JSON");
+        assert_eq!(reparsed, json!({"text": "line1\nline2\\d"}), "{profile}");
+    }
+}
+
+#[tokio::test]
+async fn structured_schema_wire_strictness_transforms_strictable_and_downgrades_non_strictable() {
+    let strictable_optional = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+            "ok": {"type": "boolean"},
+            "note": {"type": "string", "minLength": 1}
+        }
+    });
+    let non_strictable_ref = json!({
+        "$defs": {
+            "answer": {
+                "type": "object",
+                "required": ["ok"],
+                "additionalProperties": false,
+                "properties": {"ok": {"type": "boolean"}}
+            }
+        },
+        "$ref": "#/$defs/answer"
+    });
+    for profile in ["chat_completions", "responses"] {
+        let srv = server(vec![
+            Wire::Json(ordinary(profile, "{\"ok\":true}")),
+            Wire::Json(ordinary(profile, "{\"ok\":true}")),
+        ])
+        .await;
+        let m = model(&srv.url, profile);
+        m.complete(
+            request(json!({"stream":false,"json_schema":strictable_optional,"structured_output_retries":0})),
+            &RunContext::default(),
+        )
+        .await
+        .unwrap();
+        m.complete(
+            request(json!({"stream":false,"json_schema":non_strictable_ref,"structured_output_retries":0})),
+            &RunContext::default(),
+        )
+        .await
+        .unwrap();
+        let captured = srv.capture.requests.lock().unwrap();
+        let (fmt0, fmt1) = if profile == "chat_completions" {
+            (
+                &captured[0].1["response_format"]["json_schema"],
+                &captured[1].1["response_format"]["json_schema"],
+            )
+        } else {
+            (
+                &captured[0].1["text"]["format"],
+                &captured[1].1["text"]["format"],
+            )
+        };
+        assert_eq!(fmt0["strict"], json!(true), "{profile}");
+        assert_eq!(
+            fmt0["schema"]["additionalProperties"],
+            json!(false),
+            "{profile}"
+        );
+        assert!(
+            fmt0["schema"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("note")),
+            "{profile}: strict transform must make optional property required+nullable"
+        );
+        assert_eq!(
+            fmt1["strict"],
+            json!(false),
+            "{profile}: non-strictable $ref schema must downgrade to strict:false"
+        );
+    }
+}
+
+#[tokio::test]
+async fn protocol_admit_handles_max_request_budget_combinations_cleanly() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}}
+    });
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {"type": "object", "required": ["k"], "properties": {"k": {"type": "string"}}}
+        }
+    });
+    let srv = server(vec![]).await;
+
+    // Chat Completions max valid combination: 1 + 5 retries + 1 strict_fallback + 1 format_fallback = 8 <= 8.
+    let chat = model(&srv.url, "chat_completions");
+    let mut max_chat = request(json!({
+        "stream": false,
+        "json_schema": schema,
+        "structured_output_retries": 5,
+        "strict_tools": "prefer",
+        "structured_output_fallback": "auto"
+    }));
+    max_chat.tools = serde_json::from_value(json!([tool])).unwrap();
+    assert_eq!(
+        chat.request_bound(&max_chat, &RunContext::default())
+            .await
+            .unwrap()
+            .max_calls,
+        8
+    );
+
+    // Messages impossible overflow combination (1 + 5 + 4 + 1 = 11 > 8) reports invalid_settings cleanly.
+    let msg = model(&srv.url, "messages");
+    let mut overflow_msg = request(json!({
+        "stream": false,
+        "json_schema": schema,
+        "structured_output_retries": 5,
+        "hosted_tools": [{"type": "web_search_20250305", "name": "web_search"}],
+        "hosted_tool_rounds": 4,
+        "strict_tools": "prefer"
+    }));
+    overflow_msg.tools = serde_json::from_value(json!([tool])).unwrap();
+    assert_eq!(
+        failure_code(
+            msg.request_bound(&overflow_msg, &RunContext::default())
+                .await
+                .unwrap_err()
+        ),
+        "invalid_settings"
+    );
+}

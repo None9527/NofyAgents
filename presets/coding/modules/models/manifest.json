@@ -5,7 +5,7 @@
       "protocol": {
         "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
         "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-        "limits": {"max_requests": 6}
+        "limits": {"max_requests": 8}
       },
       "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
     },
@@ -13,7 +13,7 @@
       "protocol": {
         "source": {"kind": "artifact", "entries": ["common.rhai", "responses.rhai"], "settings_schema": "parameters.schema.json"},
         "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-        "limits": {"max_requests": 6}
+        "limits": {"max_requests": 8}
       },
       "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
     },
@@ -21,7 +21,7 @@
       "protocol": {
         "source": {"kind": "artifact", "entries": ["common.rhai", "messages.rhai"], "settings_schema": "parameters.schema.json"},
         "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-        "limits": {"max_requests": 6}
+        "limits": {"max_requests": 8}
       },
       "connection": {"headers": {"anthropic-version": "2023-06-01"}, "header_credentials": {"x-api-key": {"reference": "MODEL_KEY", "prefix": ""}}}
     }

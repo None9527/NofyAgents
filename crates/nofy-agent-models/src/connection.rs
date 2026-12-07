@@ -69,6 +69,8 @@ pub struct Config {
     #[serde(default)]
     pub header_credentials: BTreeMap<String, HeaderCredential>,
     #[serde(default)]
+    pub api_key_ref: Option<String>,
+    #[serde(default)]
     pub query: BTreeMap<String, String>,
     #[serde(default)]
     pub tls: Tls,
@@ -119,7 +121,10 @@ fn header(name: &str) -> Result<HeaderName, Error> {
     Ok(name)
 }
 impl Connection {
-    pub fn new(config: Config, credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
+    pub fn new(
+        mut config: Config,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Result<Self, Error> {
         let base =
             Url::parse(&config.base_url).map_err(|_| invalid("invalid model connection URL"))?;
         if base.as_str() != config.base_url
@@ -142,7 +147,10 @@ impl Connection {
                 .models
                 .iter()
                 .any(|m| m.trim().is_empty() || m.len() > 256)
-            || config.headers.len() + config.header_credentials.len() > 64
+            || config.headers.len()
+                + config.header_credentials.len()
+                + usize::from(config.api_key_ref.is_some())
+                > 64
             || config.query.len() > 64
             || config
                 .query
@@ -167,6 +175,7 @@ impl Connection {
                 return Err(invalid("authentication must use a credential reference"));
             }
         }
+        let mut normalized_credentials = BTreeMap::new();
         for (name, binding) in &config.header_credentials {
             let name = header(name)?;
             if !names.insert(name.as_str().to_owned())
@@ -176,7 +185,26 @@ impl Connection {
             {
                 return Err(invalid("invalid or duplicate model credential binding"));
             }
+            normalized_credentials.insert(name.as_str().to_owned(), binding.clone());
         }
+        if let Some(api_key_ref) = config.api_key_ref.take() {
+            let conflicts_auth = !names.insert("authorization".to_owned())
+                || normalized_credentials.contains_key("x-api-key")
+                || normalized_credentials.contains_key("api-key");
+            if !reference(&api_key_ref) || conflicts_auth {
+                return Err(invalid(
+                    "invalid api_key_ref or conflicting authentication credential binding",
+                ));
+            }
+            normalized_credentials.insert(
+                "authorization".to_owned(),
+                HeaderCredential {
+                    reference: api_key_ref,
+                    prefix: "Bearer ".into(),
+                },
+            );
+        }
+        config.header_credentials = normalized_credentials;
         if config.tls.roots_pem.len() > 32
             || config.tls.roots_pem.iter().map(String::len).sum::<usize>() > 1024 * 1024
             || config
@@ -383,6 +411,7 @@ mod tests {
                     prefix: "Bearer ".into(),
                 },
             )]),
+            api_key_ref: None,
             query: BTreeMap::new(),
             tls: Tls::default(),
             proxy_url: None,
@@ -401,5 +430,70 @@ mod tests {
         let (_, second_headers) = connection.client().await.unwrap();
         assert_eq!(second_headers["authorization"], "Bearer token-two");
         assert_eq!(credentials.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn api_key_ref_resolves_bearer_and_rejects_conflicting_authorization() {
+        let credentials = Arc::new(RotatingCredentials {
+            reads: AtomicUsize::new(0),
+            token: std::sync::Mutex::new("secret-a".into()),
+        });
+        let config = Config {
+            base_url: "http://127.0.0.1:9/v1/".into(),
+            models: BTreeSet::from(["m".into()]),
+            headers: BTreeMap::new(),
+            header_credentials: BTreeMap::new(),
+            api_key_ref: Some("LLM_API_KEY".into()),
+            query: BTreeMap::new(),
+            tls: Tls::default(),
+            proxy_url: None,
+            allow_insecure_http: true,
+            timeout_ms: 5000,
+            idle_timeout_ms: 1000,
+            max_concurrency: 4,
+            endpoint_limits: BTreeMap::new(),
+        };
+        let connection = Connection::new(config.clone(), credentials.clone()).unwrap();
+        let (_, first_headers) = connection.client().await.unwrap();
+        assert_eq!(first_headers["authorization"], "Bearer secret-a");
+        *credentials.token.lock().unwrap() = "secret-b".into();
+        let (_, second_headers) = connection.client().await.unwrap();
+        assert_eq!(second_headers["authorization"], "Bearer secret-b");
+
+        let mut conflicting_x_api = config.clone();
+        conflicting_x_api.header_credentials.insert(
+            "x-api-key".into(),
+            HeaderCredential {
+                reference: "ANTHROPIC_KEY".into(),
+                prefix: String::new(),
+            },
+        );
+        assert!(Connection::new(conflicting_x_api, credentials.clone()).is_err());
+
+        let mut equivalent = config.clone();
+        equivalent.api_key_ref = None;
+        equivalent.header_credentials.insert(
+            "Authorization".into(),
+            HeaderCredential {
+                reference: "LLM_API_KEY".into(),
+                prefix: "Bearer ".into(),
+            },
+        );
+        let c1 = Connection::new(config.clone(), credentials.clone()).unwrap();
+        let c2 = Connection::new(equivalent, credentials.clone()).unwrap();
+        assert_eq!(
+            nofy_agent_runtime::system::content_digest(&c1.config).unwrap(),
+            nofy_agent_runtime::system::content_digest(&c2.config).unwrap()
+        );
+
+        let mut conflicting = config;
+        conflicting.header_credentials.insert(
+            "authorization".into(),
+            HeaderCredential {
+                reference: "OTHER_KEY".into(),
+                prefix: "Bearer ".into(),
+            },
+        );
+        assert!(Connection::new(conflicting, credentials).is_err());
     }
 }

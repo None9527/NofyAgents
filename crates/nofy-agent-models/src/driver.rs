@@ -5,6 +5,7 @@ use crate::{
     failure,
     program::Protocol,
     sse::{Decoder, Frame},
+    timeout_failure, transport_failure,
 };
 use futures::{Stream, StreamExt};
 use nofy_agent_runtime::{
@@ -190,7 +191,7 @@ impl Model for ProgrammedModel {
             let result = tokio::select! {biased;
                 _=task_cancel.cancelled()=>Err(Error::Cancelled),
                 result=tokio::time::timeout(Duration::from_millis(connection.config.timeout_ms),operation)=>
-                    result.unwrap_or_else(|_|Err(failure("deadline"))),
+                    result.unwrap_or_else(|_|Err(timeout_failure("deadline"))),
             };
             // An abandoned receiver or expired outer operation cannot release
             // admission while its blocking protocol step is still executing.
@@ -283,7 +284,7 @@ async fn execute(
             .body(body)
             .send()
             .await
-            .map_err(|_| failure("transport"))?;
+            .map_err(|_| transport_failure("transport"))?;
         let status = response.status();
         if !status.is_success() {
             match crate::errors::http_failure(
@@ -326,9 +327,9 @@ async fn execute(
             bytes.next(),
         )
         .await
-        .map_err(|_| failure("idle_deadline"))?
+        .map_err(|_| timeout_failure("idle_deadline"))?
         {
-            let chunk = chunk.map_err(|_| failure("response_transport"))?;
+            let chunk = chunk.map_err(|_| transport_failure("response_transport"))?;
             total_bytes = total_bytes
                 .checked_add(chunk.len())
                 .ok_or_else(|| failure("response_limit"))?;

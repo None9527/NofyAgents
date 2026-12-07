@@ -14,6 +14,7 @@
     "models/chat-completions",
     "models/responses",
     "models/messages",
+    "models/supply",
     "workspace/files",
     "workspace/command"
   ]

@@ -12,6 +12,14 @@ fn raw_excerpt(text) {
     if type_of(text) != "string" { return ""; }
     if text.len() > 2048 { text.sub_string(0, 2048) } else { text }
 }
+fn structured_schema_for_wire(schema) {
+    let strict = json_schema_make_strict(schema);
+    if strict != () {
+        #{strict: true, schema: strict}
+    } else {
+        #{strict: false, schema: schema}
+    }
+}
 fn tool_schema_for_wire(tool, s, strict_disabled) {
     let mode = s.strict_tools ?? "off";
     if mode == "off" || strict_disabled {
@@ -33,7 +41,20 @@ fn is_strict_tool_limit_error(status, body) {
         || (lower.contains("grammar") && (lower.contains("tool") || lower.contains("schema") || lower.contains("limit")))
         || lower.contains("maximum of 20 strict")
 }
-fn admit(request, backend, endpoint) {
+fn is_structured_format_conflict_error(status, body) {
+    if (status != 400 && status != 422) || type_of(body) != "string" { return false; }
+    let lower = body.to_lower();
+    let mentions_format = lower.contains("response_format") || lower.contains("json_schema")
+        || lower.contains("text.format") || lower.contains("structured");
+    let mentions_conflict = lower.contains("not supported") || lower.contains("unsupported")
+        || lower.contains("cannot be used") || lower.contains("with tools")
+        || lower.contains("conflict") || lower.contains("not allowed");
+    mentions_format && mentions_conflict
+}
+fn has_any_tools(request, s) {
+    request.tools.len() > 0 || (s.hosted_tools ?? []).len() > 0
+}
+fn admit(request, backend, endpoint, max_requests) {
     let s = settings(request);
     if (s.hosted_tools ?? []).len() > 0 && backend == "chat_completions" {
         reject("hosted_tools", "This Chat Completions preset has no provider-native hosted tool contract; select an explicit Responses or Messages protocol.");
@@ -76,20 +97,37 @@ fn admit(request, backend, endpoint) {
         reject("tool_choice", "required tool choice has no available tool");
     }
     let strict_fallback = if (s.strict_tools ?? "off") == "prefer" && request.tools.len() > 0 { 1 } else { 0 };
+    let format_fallback = if backend != "messages" && s.json_schema != () && has_any_tools(request, s)
+        && (s.structured_output_fallback ?? "auto") == "auto" { 1 } else { 0 };
     let calls = (if s.json_schema == () { 1 } else { 1 + (s.structured_output_retries ?? 2) })
         + (if backend == "messages" && (s.hosted_tools ?? []).len() > 0 { s.hosted_tool_rounds ?? 2 } else { 0 })
-        + strict_fallback;
+        + strict_fallback + format_fallback;
+    if max_requests != () && calls > max_requests {
+        reject("invalid_settings", "combined retries, hosted tool rounds, and fallbacks require "
+            + calls.to_string() + " requests, exceeding protocol limit " + max_requests.to_string());
+    }
     let output = s.max_output_tokens ?? endpoint?.max_output_tokens;
     if output == () && backend == "messages" { output = 4096; }
     #{max_requests: calls, max_output_tokens: output}
 }
-fn http_error(args) {
+fn http_error(args, backend) {
     if args.state != () && type_of(args.state) == "map" && args.state.request != () {
         let st = args.state;
         let s = settings(st.request);
-        if (s.strict_tools ?? "off") == "prefer" && !(st.strict_tools_disabled ?? false)
+        let strict_off = st.strict_tools_disabled ?? false;
+        let format_off = st.structured_format_disabled ?? false;
+        if backend != "messages" && s.json_schema != () && has_any_tools(st.request, s)
+            && (s.structured_output_fallback ?? "auto") == "auto" && !format_off
+            && is_structured_format_conflict_error(args.status, args.body) {
+            let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
+                #{strict_disabled: strict_off, format_disabled: true});
+            next.state.hosted_rounds = st.hosted_rounds ?? 0;
+            return #{next: next, input_tokens: 0, output_tokens: 0};
+        }
+        if (s.strict_tools ?? "off") == "prefer" && !strict_off
             && is_strict_tool_limit_error(args.status, args.body) {
-            let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission, true);
+            let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
+                #{strict_disabled: true, format_disabled: format_off});
             next.state.hosted_rounds = st.hosted_rounds ?? 0;
             return #{next: next, input_tokens: 0, output_tokens: 0};
         }
@@ -219,6 +257,9 @@ fn answer(state, output, calls, malformed, messages, stop, refusal, metadata, in
     if state.strict_tools_disabled ?? false {
         provider.strict_tools_fallback = true;
     }
+    if state.structured_format_disabled ?? false {
+        provider.structured_format_fallback = true;
+    }
     let res = #{output: output, tool_calls: calls, messages: messages, input_tokens: input, output_tokens: generated,
         info: #{stop_reason: stop, refusal: refusal, structured_output: (), provider: provider}};
     if malformed.len() > 0 {
@@ -309,7 +350,8 @@ fn finish(state, response) {
             + ". No tool in an invalid finalization batch was executed."});
         state.trail += repair;
         state.request.messages += repair;
-        let next = make_exchange(state.model, state.request, state.trail, state.attempt + 1, state.admission, state.strict_tools_disabled ?? false);
+        let next = make_exchange(state.model, state.request, state.trail, state.attempt + 1, state.admission,
+            #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
         next.state.hosted_rounds = state.hosted_rounds ?? 0;
         return #{next: next, input_tokens: response.input_tokens, output_tokens: response.output_tokens};
     }

@@ -78,6 +78,20 @@ pub(crate) fn factory_guide(
             guide["examples"] = json!([{"config":{"statuses":[415,422],"codes":["unsupported_image"]},"dependencies":{"model":{"$input":"underlying_model"}},"slot":"model"}]);
             guide["recovery"] = json!([{"action":"inspect_fallback_metadata","path":"completion_info.provider._image_fallback","rule":"Only one fallback before any received chunk; original history remains unchanged. Request budget reserves two model bounds; failed first attempt charges its token upper bound. Hosted tool requests do not retry by image stripping."}]);
         }
+        "model.fallback" => {
+            guide["summary"] = json!(
+                "Ordered multi-target model failover (primary -> backups[]) before any delivered chunk, preserving hard-budget upper bounds and opaque history invariants."
+            );
+            guide["examples"] = json!([{"config":{"backups":["backup_1"],"statuses":[429,500,502,503,504]},"dependencies":{"primary":{"$input":"primary_model"},"backup_1":{"$input":"backup_model"}},"slot":"model"}]);
+            guide["recovery"] = json!([{"action":"inspect_fallback_metadata","path":"completion_info.provider._model_fallback","rule":"Failover runs only before any output chunk is observed and never silently strips foreign opaque history. Request budget reserves the sum of primary and backup bounds; failed attempts charge their declared upper bounds. Hosted tool requests do not fail over unless allow_with_hosted_tools is true."}]);
+        }
+        "model.router" => {
+            guide["summary"] = json!(
+                "Deterministic predicate/purpose model router dispatching requests across named model dependencies (explicit route tag, has_images, has_json_schema, has_tools, min_messages, min_chars)."
+            );
+            guide["examples"] = json!([{"config":{"routes":[{"name":"vision","target":"vision","when":{"has_images":true}},{"name":"structured","target":"structured","when":{"has_json_schema":true}}]},"dependencies":{"default":{"$input":"default_model"},"vision":{"$input":"vision_model"},"structured":{"$input":"structured_model"}},"slot":"model"}]);
+            guide["recovery"] = json!([{"action":"inspect_router_metadata","path":"completion_info.provider._model_router","rule":"Route selection is pure and runs identically in request_bound and stream so hard-budget admission matches execution. Explicit settings.route is validated and stripped before forwarding to downstream model protocols."}]);
+        }
         "resource.agent_tasks" => {
             guide["summary"] = json!(
                 "A resumable child ToolPack supplied to structured asynchronous tasks. All children must have immutable recovery identities."

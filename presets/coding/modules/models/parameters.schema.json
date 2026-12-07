@@ -186,6 +186,15 @@
         "require"
       ],
       "description": "Provider strict constrained decoding for local tool schemas: 'off' (default), 'prefer' (apply where expressible and downgrade on 400 grammar/limit errors), or 'require' (fail if any tool schema is not strict-expressible)."
+    },
+    "structured_output_fallback": {
+      "enum": [
+        null,
+        "auto",
+        "prompt",
+        "off"
+      ],
+      "description": "How structured output handles providers that reject native response_format/text.format alongside tools: 'auto' (default) retries without native format on HTTP 400/422 format conflicts while keeping tools intact and validating locally; 'prompt' omits native format upfront when tools are present; 'off' enforces native format only."
     }
   }
 }

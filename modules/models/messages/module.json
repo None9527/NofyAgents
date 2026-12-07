@@ -84,6 +84,17 @@
                   }
                 }
               },
+              "api_key_ref": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_]{1,128}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "tls": {
                 "type": "object",
                 "additionalProperties": false,
@@ -276,7 +287,7 @@
               "structured_output": true
             },
             "limits": {
-              "max_requests": 6
+              "max_requests": 8
             }
           },
           "dependencies": {
@@ -313,6 +324,8 @@
     }
   ],
   "exports": {
-    "model": "model"
+    "connection": "connection",
+    "model": "model",
+    "protocol": "protocol"
   }
 }

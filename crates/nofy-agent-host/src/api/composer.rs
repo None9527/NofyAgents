@@ -65,9 +65,14 @@ fn choices(document: &SystemDocument, program: &str) -> Result<(usize, String, V
             }
             return Ok((index, current, models));
         }
-        reference = module.dependencies.get("model").ok_or_else(|| {
-            HostError::Invalid("this model component does not expose model selection".into())
-        })?;
+        reference = module
+            .dependencies
+            .get("model")
+            .or_else(|| module.dependencies.get("primary"))
+            .or_else(|| module.dependencies.get("default"))
+            .ok_or_else(|| {
+                HostError::Invalid("this model component does not expose model selection".into())
+            })?;
     }
     Err(HostError::Invalid(
         "model component chain is too deep".into(),

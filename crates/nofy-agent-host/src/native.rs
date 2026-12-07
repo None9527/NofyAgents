@@ -66,6 +66,8 @@ pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegist
         Arc::new(nofy_agent_models::declarative::ProgrammedModelFactory::default()),
         Arc::new(nofy_agent_runtime::model::image_fallback::ImageFallbackFactory),
         Arc::new(nofy_agent_runtime::model::image_fallback::ContextFallbackFactory),
+        Arc::new(nofy_agent_runtime::model::supply::FallbackModelFactory),
+        Arc::new(nofy_agent_runtime::model::supply::RouterModelFactory),
         Arc::new(http),
         Arc::new(nofy_agent_executors::declarative::ConnectedHttpToolFactory),
         Arc::new(nofy_agent_executors::declarative::HttpToolSourceFactory),

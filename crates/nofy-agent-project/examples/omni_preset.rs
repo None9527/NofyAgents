@@ -20,16 +20,58 @@ fn reference(id: &str) -> Value {
     json!({"$module": id})
 }
 
-fn selected_model() -> Value {
+fn selected_provider_export(export: &str) -> Value {
     json!({
         "$if": {
             "condition": {"$parameter": "/use_responses"},
-            "then": reference("provider-responses.model"),
+            "then": reference(&format!("provider-responses.{export}")),
             "else": {
                 "$if": {
                     "condition": {"$parameter": "/use_messages"},
-                    "then": reference("provider-messages.model"),
-                    "else": reference("provider.model")
+                    "then": reference(&format!("provider-messages.{export}")),
+                    "else": reference(&format!("provider.{export}"))
+                }
+            }
+        }
+    })
+}
+
+fn selected_main_model() -> Value {
+    json!({
+        "$if": {
+            "condition": {"$parameter": "/supply_enabled"},
+            "then": reference("supply.main"),
+            "else": selected_provider_export("model")
+        }
+    })
+}
+
+fn selected_compaction_model() -> Value {
+    json!({
+        "$if": {
+            "condition": {"$parameter": "/supply_compaction_with_backup"},
+            "then": reference("supply.compaction_fallback"),
+            "else": {
+                "$if": {
+                    "condition": {"$parameter": "/supply_compaction_enabled"},
+                    "then": reference("supply.compaction"),
+                    "else": selected_main_model()
+                }
+            }
+        }
+    })
+}
+
+fn selected_subagent_model() -> Value {
+    json!({
+        "$if": {
+            "condition": {"$parameter": "/supply_subagent_with_backup"},
+            "then": reference("supply.subagent_fallback"),
+            "else": {
+                "$if": {
+                    "condition": {"$parameter": "/supply_subagent_enabled"},
+                    "then": reference("supply.subagent"),
+                    "else": selected_main_model()
                 }
             }
         }
@@ -37,116 +79,286 @@ fn selected_model() -> Value {
 }
 
 fn prepare_document() -> Value {
-    json!({
-        "parameters": {
-            "use_responses": {
-                "$lookup": {
-                    "value": {"chat_completions": false, "responses": true, "messages": false},
-                    "key": {"$setting": "/model_protocol"}
-                }
-            },
-            "use_messages": {
-                "$lookup": {
-                    "value": {"chat_completions": false, "responses": false, "messages": true},
-                    "key": {"$setting": "/model_protocol"}
-                }
-            },
-            "responses_connection": {
-                "$if": {
-                    "condition": {"$parameter": "/use_responses"},
-                    "then": {"$setting": "/connection"},
-                    "else": null
-                }
-            },
-            "responses_model": {
-                "$if": {
-                    "condition": {"$parameter": "/use_responses"},
-                    "then": {"$setting": "/model"},
-                    "else": null
-                }
-            },
-            "messages_connection": {
-                "$if": {
-                    "condition": {"$parameter": "/use_messages"},
-                    "then": {"$setting": "/connection"},
-                    "else": null
-                }
-            },
-            "messages_model": {
-                "$if": {
-                    "condition": {"$parameter": "/use_messages"},
-                    "then": {"$setting": "/model"},
-                    "else": null
-                }
-            },
-            "files_workspace": {
-                "$if": {
-                    "condition": {"$setting": "/workspace_enabled"},
-                    "then": {"$setting": "/workspace"},
-                    "else": null
-                }
-            },
-            "files_environment": {
-                "$if": {
-                    "condition": {"$setting": "/workspace_enabled"},
-                    "then": {"$setting": "/workspace_environment"},
-                    "else": null
-                }
-            },
-            "command_process_tree_enabled": {
-                "$if": {
-                    "condition": {"$setting": "/command_enabled"},
-                    "then": {
-                        "$lookup": {
-                            "value": {"process_tree": true, "namespace": false},
-                            "key": {"$setting": "/command_isolation"}
-                        }
-                    },
-                    "else": false
-                }
-            },
-            "command_namespace_enabled": {
-                "$if": {
-                    "condition": {"$setting": "/command_enabled"},
-                    "then": {
-                        "$lookup": {
-                            "value": {"process_tree": false, "namespace": true},
-                            "key": {"$setting": "/command_isolation"}
-                        }
-                    },
-                    "else": false
-                }
-            },
-            "command_workspace": {
-                "$if": {
-                    "condition": {"$setting": "/command_enabled"},
-                    "then": {"$setting": "/workspace"},
-                    "else": null
-                }
-            },
-            "command_environment_resolved": {
-                "$if": {
-                    "condition": {"$setting": "/command_enabled"},
-                    "then": {"$setting": "/command_environment"},
-                    "else": null
-                }
-            },
-            "command_process_tree": {
-                "$if": {
-                    "condition": {"$parameter": "/command_process_tree_enabled"},
-                    "then": {"$setting": "/process_tree"},
-                    "else": null
-                }
-            },
-            "command_process_namespace": {
-                "$if": {
-                    "condition": {"$parameter": "/command_namespace_enabled"},
-                    "then": {"$coalesce": [{"$setting": "/process_namespace"}, {}]},
-                    "else": null
-                }
+    let mut parameters = json!({
+        "use_chat_completions": {
+            "$lookup": {
+                "value": {"chat_completions": true, "responses": false, "messages": false},
+                "key": {"$setting": "/model_protocol"}
+            }
+        },
+        "use_responses": {
+            "$lookup": {
+                "value": {"chat_completions": false, "responses": true, "messages": false},
+                "key": {"$setting": "/model_protocol"}
+            }
+        },
+        "use_messages": {
+            "$lookup": {
+                "value": {"chat_completions": false, "responses": false, "messages": true},
+                "key": {"$setting": "/model_protocol"}
+            }
+        },
+        "chat_connection": {
+            "$if": {
+                "condition": {"$parameter": "/use_chat_completions"},
+                "then": {"$setting": "/connection"},
+                "else": null
+            }
+        },
+        "chat_model": {
+            "$if": {
+                "condition": {"$parameter": "/use_chat_completions"},
+                "then": {"$setting": "/model"},
+                "else": null
+            }
+        },
+        "responses_connection": {
+            "$if": {
+                "condition": {"$parameter": "/use_responses"},
+                "then": {"$setting": "/connection"},
+                "else": null
+            }
+        },
+        "responses_model": {
+            "$if": {
+                "condition": {"$parameter": "/use_responses"},
+                "then": {"$setting": "/model"},
+                "else": null
+            }
+        },
+        "messages_connection": {
+            "$if": {
+                "condition": {"$parameter": "/use_messages"},
+                "then": {"$setting": "/connection"},
+                "else": null
+            }
+        },
+        "messages_model": {
+            "$if": {
+                "condition": {"$parameter": "/use_messages"},
+                "then": {"$setting": "/model"},
+                "else": null
+            }
+        },
+        "files_workspace": {
+            "$if": {
+                "condition": {"$setting": "/workspace_enabled"},
+                "then": {"$setting": "/workspace"},
+                "else": null
+            }
+        },
+        "files_environment": {
+            "$if": {
+                "condition": {"$setting": "/workspace_enabled"},
+                "then": {"$setting": "/workspace_environment"},
+                "else": null
+            }
+        },
+        "command_process_tree_enabled": {
+            "$if": {
+                "condition": {"$setting": "/command_enabled"},
+                "then": {
+                    "$lookup": {
+                        "value": {"process_tree": true, "namespace": false},
+                        "key": {"$setting": "/command_isolation"}
+                    }
+                },
+                "else": false
+            }
+        },
+        "command_namespace_enabled": {
+            "$if": {
+                "condition": {"$setting": "/command_enabled"},
+                "then": {
+                    "$lookup": {
+                        "value": {"process_tree": false, "namespace": true},
+                        "key": {"$setting": "/command_isolation"}
+                    }
+                },
+                "else": false
+            }
+        },
+        "command_workspace": {
+            "$if": {
+                "condition": {"$setting": "/command_enabled"},
+                "then": {"$setting": "/workspace"},
+                "else": null
+            }
+        },
+        "command_environment_resolved": {
+            "$if": {
+                "condition": {"$setting": "/command_enabled"},
+                "then": {"$setting": "/command_environment"},
+                "else": null
+            }
+        },
+        "command_process_tree": {
+            "$if": {
+                "condition": {"$parameter": "/command_process_tree_enabled"},
+                "then": {"$setting": "/process_tree"},
+                "else": null
+            }
+        },
+        "command_process_namespace": {
+            "$if": {
+                "condition": {"$parameter": "/command_namespace_enabled"},
+                "then": {"$coalesce": [{"$setting": "/process_namespace"}, {}]},
+                "else": null
             }
         }
-    })
+    });
+    let supply = json!({
+        "supply_enabled": {
+            "$coalesce": [{"$setting": "/model_supply/enabled"}, false]
+        },
+        "supply_backup_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/backup_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_backup_model": {
+            "$if": {
+                "condition": {"$parameter": "/supply_backup_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/backup_model"}, null]},
+                "else": null
+            }
+        },
+        "supply_backup_connection_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_backup_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/backup_connection_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_backup_connection": {
+            "$if": {
+                "condition": {"$parameter": "/supply_backup_connection_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/backup_connection"}, null]},
+                "else": null
+            }
+        },
+        "supply_fallback_statuses": {
+            "$coalesce": [{"$setting": "/model_supply/fallback_statuses"}, [429, 500, 502, 503, 504]]
+        },
+        "supply_fallback_codes": {
+            "$coalesce": [
+                {"$setting": "/model_supply/fallback_codes"},
+                ["rate_limit_exceeded", "overloaded", "server_error", "timeout", "transport", "provider_unavailable"]
+            ]
+        },
+        "supply_failover_on_retryable": {
+            "$coalesce": [{"$setting": "/model_supply/failover_on_retryable"}, true]
+        },
+        "supply_image_fallback_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/image_fallback_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_context_fallback_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/context_fallback_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_context_fallback_keep_turns": {
+            "$coalesce": [{"$setting": "/model_supply/context_fallback_keep_turns"}, 2]
+        },
+        "supply_compaction_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/compaction_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_compaction_model": {
+            "$if": {
+                "condition": {"$parameter": "/supply_compaction_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/compaction_model"}, null]},
+                "else": null
+            }
+        },
+        "supply_compaction_with_backup": {
+            "$if": {
+                "condition": {"$parameter": "/supply_compaction_enabled"},
+                "then": {"$parameter": "/supply_backup_enabled"},
+                "else": false
+            }
+        },
+        "supply_subagent_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/subagent_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_subagent_model": {
+            "$if": {
+                "condition": {"$parameter": "/supply_subagent_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/subagent_model"}, null]},
+                "else": null
+            }
+        },
+        "supply_subagent_with_backup": {
+            "$if": {
+                "condition": {"$parameter": "/supply_subagent_enabled"},
+                "then": {"$parameter": "/supply_backup_enabled"},
+                "else": false
+            }
+        },
+        "supply_vision_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/vision_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_vision_model": {
+            "$if": {
+                "condition": {"$parameter": "/supply_vision_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/vision_model"}, null]},
+                "else": null
+            }
+        },
+        "supply_vision_with_backup": {
+            "$if": {
+                "condition": {"$parameter": "/supply_vision_enabled"},
+                "then": {"$parameter": "/supply_backup_enabled"},
+                "else": false
+            }
+        },
+        "supply_structured_enabled": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/structured_enabled"}, false]},
+                "else": false
+            }
+        },
+        "supply_structured_model": {
+            "$if": {
+                "condition": {"$parameter": "/supply_structured_enabled"},
+                "then": {"$coalesce": [{"$setting": "/model_supply/structured_model"}, null]},
+                "else": null
+            }
+        },
+        "supply_structured_with_backup": {
+            "$if": {
+                "condition": {"$parameter": "/supply_structured_enabled"},
+                "then": {"$parameter": "/supply_backup_enabled"},
+                "else": false
+            }
+        }
+    });
+    if let (Some(dst), Some(src)) = (parameters.as_object_mut(), supply.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    json!({"parameters": parameters})
 }
 
 fn import_package(
@@ -233,6 +445,13 @@ fn connection_schema() -> Value {
                     }
                 },
                 "description": "Map of header name to logical credential reference (never raw secrets)."
+            },
+            "api_key_ref": {
+                "anyOf": [
+                    {"type": "string", "pattern": "^[A-Za-z0-9_]{1,128}$"},
+                    {"type": "null"}
+                ],
+                "description": "Optional Bearer credential reference shorthand resolved by the Host credential provider (never raw secrets)."
             },
             "tls": {
                 "type": "object",
@@ -556,7 +775,9 @@ fn main() -> Result<()> {
     )?;
     source.put_json("settings.json", &json!({}))?;
 
-    let model_ref = selected_model();
+    let main_model_ref = selected_main_model();
+    let compaction_model_ref = selected_compaction_model();
+    let subagent_model_ref = selected_subagent_model();
     let mut preset = json!({
         "format": "nofy.preset/v1",
         "system": {
@@ -633,7 +854,7 @@ fn main() -> Result<()> {
                         "schema_version": 1,
                         "name": "omni",
                         "prompt": reference("omni-prompt"),
-                        "model": model_ref,
+                        "model": main_model_ref,
                         "tool_packs": [
                             reference("main-tools"),
                             reference("sdk-tools"),
@@ -686,7 +907,11 @@ fn main() -> Result<()> {
         &modules_dir,
         "models/chat-completions",
         "provider",
-        json!({"connection": {"$parameter": "/connection"}, "model": {"$parameter": "/model"}}),
+        json!({
+            "enabled": {"$parameter": "/use_chat_completions"},
+            "connection": {"$parameter": "/chat_connection"},
+            "model": {"$parameter": "/chat_model"}
+        }),
         json!({}),
     )?;
     import_package(
@@ -700,7 +925,7 @@ fn main() -> Result<()> {
             "child_max_steps": {"$parameter": "/child_max_steps"},
             "model_settings": {"$parameter": "/model_settings"}
         }),
-        json!({"model": model_ref, "tools": reference("child-tools")}),
+        json!({"model": subagent_model_ref.clone(), "tools": reference("child-tools")}),
     )?;
     import_package(
         &mut source,
@@ -709,7 +934,7 @@ fn main() -> Result<()> {
         "main-agent/dynamic-assembly",
         "assembly",
         json!({"max_steps": {"$parameter": "/assembly_max_steps"}, "max_nodes": {"$parameter": "/max_nodes"}}),
-        json!({"model": model_ref, "tools": reference("child-tools")}),
+        json!({"model": subagent_model_ref, "tools": reference("child-tools")}),
     )?;
     import_package(
         &mut source,
@@ -740,7 +965,44 @@ fn main() -> Result<()> {
             "threshold_percent": {"$parameter": "/compaction_threshold_percent"},
             "keep_turns": {"$parameter": "/compaction_keep_turns"}
         }),
-        json!({"model": model_ref}),
+        json!({"model": compaction_model_ref}),
+    )?;
+    import_package(
+        &mut source,
+        &mut system["module_imports"],
+        &modules_dir,
+        "models/supply",
+        "supply",
+        json!({
+            "enabled": {"$parameter": "/supply_enabled"},
+            "backup_enabled": {"$parameter": "/supply_backup_enabled"},
+            "backup_model": {"$parameter": "/supply_backup_model"},
+            "backup_connection_enabled": {"$parameter": "/supply_backup_connection_enabled"},
+            "backup_connection": {"$parameter": "/supply_backup_connection"},
+            "fallback_statuses": {"$parameter": "/supply_fallback_statuses"},
+            "fallback_codes": {"$parameter": "/supply_fallback_codes"},
+            "failover_on_retryable": {"$parameter": "/supply_failover_on_retryable"},
+            "image_fallback_enabled": {"$parameter": "/supply_image_fallback_enabled"},
+            "context_fallback_enabled": {"$parameter": "/supply_context_fallback_enabled"},
+            "context_fallback_keep_turns": {"$parameter": "/supply_context_fallback_keep_turns"},
+            "compaction_enabled": {"$parameter": "/supply_compaction_enabled"},
+            "compaction_model": {"$parameter": "/supply_compaction_model"},
+            "compaction_with_backup": {"$parameter": "/supply_compaction_with_backup"},
+            "subagent_enabled": {"$parameter": "/supply_subagent_enabled"},
+            "subagent_model": {"$parameter": "/supply_subagent_model"},
+            "subagent_with_backup": {"$parameter": "/supply_subagent_with_backup"},
+            "vision_enabled": {"$parameter": "/supply_vision_enabled"},
+            "vision_model": {"$parameter": "/supply_vision_model"},
+            "vision_with_backup": {"$parameter": "/supply_vision_with_backup"},
+            "structured_enabled": {"$parameter": "/supply_structured_enabled"},
+            "structured_model": {"$parameter": "/supply_structured_model"},
+            "structured_with_backup": {"$parameter": "/supply_structured_with_backup"}
+        }),
+        json!({
+            "connection": selected_provider_export("connection"),
+            "protocol": selected_provider_export("protocol"),
+            "primary": selected_provider_export("model")
+        }),
     )?;
     import_package(
         &mut source,
@@ -827,6 +1089,129 @@ fn main() -> Result<()> {
             "enum": ["chat_completions", "responses", "messages"],
             "default": "chat_completions",
             "description": "Model wire protocol package selected for the provider."
+        }),
+    );
+    properties.insert(
+        "model_supply".into(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "default": {},
+            "description": "Optional multi-model LLM supply layer: ordered failover backups (same-gateway or cross-provider), role/predicate routing (compaction, subagent, vision, structured), and image/context overflow fallbacks.",
+            "properties": {
+                "enabled": {"type": "boolean", "default": false},
+                "backup_enabled": {"type": "boolean", "default": false},
+                "backup_model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null},
+                "backup_connection_enabled": {"type": "boolean", "default": false},
+                "backup_connection": {"anyOf": [connection_schema(), {"type": "null"}], "default": null},
+                "fallback_statuses": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "integer", "minimum": 400, "maximum": 599},
+                    "default": [429, 500, 502, 503, 504]
+                },
+                "fallback_codes": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "default": ["rate_limit_exceeded", "overloaded", "server_error", "timeout", "transport", "provider_unavailable"]
+                },
+                "failover_on_retryable": {"type": "boolean", "default": true},
+                "image_fallback_enabled": {"type": "boolean", "default": false},
+                "context_fallback_enabled": {"type": "boolean", "default": false},
+                "context_fallback_keep_turns": {"type": "integer", "minimum": 1, "maximum": 64, "default": 2},
+                "compaction_enabled": {"type": "boolean", "default": false},
+                "compaction_model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null},
+                "subagent_enabled": {"type": "boolean", "default": false},
+                "subagent_model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null},
+                "vision_enabled": {"type": "boolean", "default": false},
+                "vision_model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null},
+                "structured_enabled": {"type": "boolean", "default": false},
+                "structured_model": {"type": ["string", "null"], "minLength": 1, "maxLength": 256, "default": null}
+            },
+            "allOf": [
+                {
+                    "if": {
+                        "required": ["enabled", "backup_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "backup_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["backup_model"],
+                        "properties": {"backup_model": {"type": "string", "minLength": 1}}
+                    }
+                },
+                {
+                    "if": {
+                        "required": ["enabled", "backup_connection_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "backup_connection_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["backup_enabled", "backup_connection"],
+                        "properties": {
+                            "backup_enabled": {"const": true},
+                            "backup_connection": {"type": "object"}
+                        }
+                    }
+                },
+                {
+                    "if": {
+                        "required": ["enabled", "compaction_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "compaction_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["compaction_model"],
+                        "properties": {"compaction_model": {"type": "string", "minLength": 1}}
+                    }
+                },
+                {
+                    "if": {
+                        "required": ["enabled", "subagent_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "subagent_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["subagent_model"],
+                        "properties": {"subagent_model": {"type": "string", "minLength": 1}}
+                    }
+                },
+                {
+                    "if": {
+                        "required": ["enabled", "vision_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "vision_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["vision_model"],
+                        "properties": {"vision_model": {"type": "string", "minLength": 1}}
+                    }
+                },
+                {
+                    "if": {
+                        "required": ["enabled", "structured_enabled"],
+                        "properties": {
+                            "enabled": {"const": true},
+                            "structured_enabled": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["structured_model"],
+                        "properties": {"structured_model": {"type": "string", "minLength": 1}}
+                    }
+                }
+            ]
         }),
     );
     for flag in ["workspace_enabled", "command_enabled", "evolution_enabled"] {

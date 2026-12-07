@@ -336,7 +336,7 @@ fn omni_source(
     let kinds = kinds(registry);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (packages, revision) = load_repository_directory(&root.join("modules")).unwrap();
-    assert_eq!(packages.len(), 15);
+    assert_eq!(packages.len(), 16);
     let temporary = tempfile::tempdir().unwrap();
     let store = ModuleStore::open(temporary.path()).unwrap();
     let repo = store
@@ -352,7 +352,7 @@ fn omni_source(
         .synchronize("nofy", &repo.revision, packages, revision)
         .unwrap();
     let mut source = templates().get("omni", Some("0.1.0"), None).unwrap();
-    assert_eq!(imports(&source).unwrap().len(), 12);
+    assert_eq!(imports(&source).unwrap().len(), 13);
     verify_package_sources(&source).unwrap();
     assert!(
         build(&source, &kinds).is_err(),
@@ -394,7 +394,12 @@ fn omni_source(
         )
         .unwrap();
     }
-    for alias in ["provider", "provider-responses", "provider-messages"] {
+    for alias in [
+        "supply",
+        "provider",
+        "provider-responses",
+        "provider-messages",
+    ] {
         unuse_package(&mut source, alias).unwrap();
     }
     if effect {
@@ -493,6 +498,78 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
             .prepare(serde_json::from_value(document).unwrap())
             .unwrap();
     });
+}
+
+#[test]
+fn model_supply_package_enforces_enabled_and_cross_flag_schema_and_route_order() {
+    use nofy_agent_project::repository::*;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pkg = load_package_directory(&root.join("modules/models/supply")).unwrap();
+    let manifest = PackageManifest::from_source(&pkg).unwrap();
+    let check = |value: Value| {
+        nofy_agent_runtime::settings::validate_json_value(&manifest.parameters_schema, &value)
+    };
+
+    // Valid: completely disabled supply layer.
+    assert!(check(json!({"enabled": false})).is_ok());
+
+    // Invalid: enabled=false with any sub-feature enabled must fail schema validation.
+    assert!(check(json!({"enabled": false, "backup_enabled": true, "backup_model": "b"})).is_err());
+    assert!(check(json!({"enabled": false, "image_fallback_enabled": true})).is_err());
+
+    // Invalid: cross-flag prerequisites missing.
+    assert!(
+        check(json!({
+            "enabled": true,
+            "backup_connection_enabled": true,
+            "backup_connection": {"base_url": "https://example.invalid/v1/", "models": ["b"]}
+        }))
+        .is_err()
+    );
+    assert!(check(json!({"enabled": true, "compaction_with_backup": true})).is_err());
+    assert!(check(json!({"enabled": true, "subagent_with_backup": true})).is_err());
+    assert!(check(json!({"enabled": true, "vision_with_backup": true})).is_err());
+    assert!(check(json!({"enabled": true, "structured_with_backup": true})).is_err());
+    assert!(check(json!({"enabled": true, "backup_protocol_enabled": true})).is_err());
+
+    // Valid: explicit cross-flag combination passes.
+    assert!(
+        check(json!({
+            "enabled": true,
+            "backup_enabled": true,
+            "backup_model": "backup-m",
+            "compaction_enabled": true,
+            "compaction_model": "compact-m",
+            "compaction_with_backup": true,
+            "vision_enabled": true,
+            "vision_model": "vision-m",
+            "vision_with_backup": true,
+            "structured_enabled": true,
+            "structured_model": "struct-m",
+            "structured_with_backup": true
+        }))
+        .is_ok()
+    );
+
+    // Explicit route rules (compaction, subagent) precede predicate rules (vision, structured).
+    let main_mod = manifest
+        .modules
+        .iter()
+        .find_map(|m| {
+            let body = m.get("$when").and_then(|w| w.get("value")).unwrap_or(m);
+            (body.pointer("/reference/$module") == Some(&json!("main"))).then_some(body)
+        })
+        .expect("supply main router module");
+    let route_names: Vec<&str> = main_mod["config"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        route_names,
+        ["compaction", "subagent", "vision", "structured"]
+    );
 }
 
 #[test]

@@ -173,6 +173,11 @@ pub(super) async fn run_session_with_input(
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn omni_uses_sdk_to_author_validate_publish_and_reuse_a_capability() {
     let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let kernel = host(directory.path()).await;
     let server = serve(kernel.router()).await;
     let sdk = engine(&server.url, ADMIN);
@@ -293,10 +298,14 @@ async fn omni_uses_sdk_to_author_validate_publish_and_reuse_a_capability() {
     stop.cancel();
     worker.await.unwrap();
 }
-
 #[tokio::test]
 async fn default_omni_template_and_explicit_empty_or_legacy_remain_reachable() {
     let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let project = directory.path().join("omni");
     cli_ok(
         "http://127.0.0.1:1",
@@ -389,6 +398,11 @@ async fn default_omni_template_and_explicit_empty_or_legacy_remain_reachable() {
 #[tokio::test]
 async fn omni_supports_model_protocol_selection_and_command_isolation_backends() {
     let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let kernel = host(directory.path()).await;
     let server = serve(kernel.router()).await;
     let sdk = engine(&server.url, ADMIN);
@@ -449,6 +463,12 @@ async fn omni_supports_model_protocol_selection_and_command_isolation_backends()
         let rendered = built.data["deployment_json"].as_str().unwrap();
         assert!(rendered.contains(expected_script), "{protocol}");
         assert!(!rendered.contains(absent_script), "{protocol}");
+        if protocol != "chat_completions" {
+            assert!(
+                !rendered.contains("chat_completions.rhai"),
+                "{protocol} must not unconditionally emit unused chat-completions modules"
+            );
+        }
     }
 
     // Namespace isolation builds without requiring cgroup process_tree.
@@ -570,6 +590,11 @@ async fn omni_supports_model_protocol_selection_and_command_isolation_backends()
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn omni_compaction_v022_handles_cjk_token_pressure_and_user_parts_manual_compact() {
     let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let kernel = host(directory.path()).await;
     let server = serve(kernel.router()).await;
     let sdk = engine(&server.url, ADMIN);
@@ -811,6 +836,380 @@ async fn omni_compaction_v022_handles_cjk_token_pressure_and_user_parts_manual_c
                     .is_some_and(|c| c.starts_with("[Compacted history]\nKEY-SUMMARY-OK"))
         }),
         "expected /compact on user_parts turn to compact: {parts_messages:?}"
+    );
+
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn omni_model_supply_handles_failover_role_routing_and_api_key_ref() {
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use std::sync::Mutex;
+
+    struct SupplyServer {
+        hits: Mutex<Vec<(String, Option<String>)>>,
+    }
+    let state = Arc::new(SupplyServer {
+        hits: Mutex::default(),
+    });
+    let provider = serve(
+        axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(
+                    |State(state): State<Arc<SupplyServer>>,
+                     headers: HeaderMap,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        let model = body["model"].as_str().unwrap_or("").to_owned();
+                        let streaming = body["stream"].as_bool().unwrap_or(false);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        state.hits.lock().unwrap().push((model.clone(), auth));
+                        if model == "primary-model" {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                axum::Json(json!({
+                                    "error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "busy"}
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if model == "compact-model" {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(json!({
+                                    "error": {"type": "server_error", "code": "overloaded", "message": "compact busy"}
+                                })),
+                            )
+                                .into_response();
+                        }
+                        let content = if model == "structured-model" {
+                            "{\"ok\":true}".to_owned()
+                        } else {
+                            format!("SERVED_BY:{model}")
+                        };
+                        if streaming {
+                            return axum::response::Sse::new(futures::stream::iter(
+                                nofy_test_support::sse::chat_completion_events_exact(
+                                    &content, &model,
+                                )
+                                .into_iter()
+                                .map(Ok::<_, std::convert::Infallible>),
+                            ))
+                            .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": "supply-test",
+                                "object": "chat.completion",
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": content},
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(state.clone()),
+    )
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    struct StaticSupplyCredentials;
+    #[async_trait::async_trait]
+    impl nofy_agent_runtime::credentials::CredentialProvider for StaticSupplyCredentials {
+        fn identity(&self) -> &str {
+            "credentials-v1:development-test"
+        }
+        async fn resolve(
+            &self,
+            reference: &str,
+        ) -> Result<Option<String>, nofy_agent_runtime::Error> {
+            Ok((reference == "SUPPLY_KEY").then(|| "supply-secret-token".into()))
+        }
+    }
+    let credentials = Arc::new(StaticSupplyCredentials);
+    let auth = Authorizer::new(vec![(
+        ADMIN.into(),
+        [
+            Scope::Read,
+            Scope::Edit,
+            Scope::Publish,
+            Scope::Execute,
+            Scope::Resources,
+        ]
+        .into(),
+    )])
+    .unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("nofy-agent-host{}", std::env::consts::EXE_SUFFIX));
+    let kernel = KernelHost::open(
+        directory.path(),
+        native::registry(credentials).unwrap(),
+        auth,
+    )
+    .await
+    .unwrap()
+    .with_templates(&presets())
+    .unwrap()
+    .with_loader_helper(&binary)
+    .unwrap();
+    let server = serve(kernel.router()).await;
+    let sdk = engine(&server.url, ADMIN);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn({
+        let stop = stop.clone();
+        let kernel = kernel.clone();
+        async move { kernel.run_worker(stop, 2).await.unwrap() }
+    });
+
+    let base: Source = serde_json::from_value(
+        checked(&sdk, "project.template", json!({})).await.data["source"].clone(),
+    )
+    .unwrap();
+    let configured = checked(
+        &sdk,
+        "agent.configure",
+        json!({
+            "agent": "main",
+            "target": {"kind": "source", "source": base, "expected_digest": base.digest().unwrap()},
+            "include_source": true,
+            "settings": {
+                "connection": {
+                    "base_url": format!("{}/v1/", provider.url),
+                    "models": [
+                        "primary-model",
+                        "backup-model",
+                        "compact-model",
+                        "subagent-model",
+                        "vision-model",
+                        "structured-model"
+                    ],
+                    "api_key_ref": "SUPPLY_KEY",
+                    "allow_insecure_http": true
+                },
+                "model": "primary-model",
+                "model_settings": {"stream": false},
+                "model_supply": {
+                    "enabled": true,
+                    "backup_enabled": true,
+                    "backup_model": "backup-model",
+                    "compaction_enabled": true,
+                    "compaction_model": "compact-model",
+                    "subagent_enabled": true,
+                    "subagent_model": "subagent-model",
+                    "vision_enabled": true,
+                    "vision_model": "vision-model",
+                    "structured_enabled": true,
+                    "structured_model": "structured-model",
+                    "context_fallback_enabled": true
+                }
+            }
+        }),
+    )
+    .await;
+    let release = publish_release(&sdk, &configured.data["source"]).await;
+
+    // 1. Composer model discovery still traverses supply.main -> context_fallback -> fallback -> programmed.
+    let composer_models: Value = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/composer/models?release={release}&program=main",
+            server.url
+        ))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(composer_models["current"], "primary-model");
+    assert!(
+        composer_models["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("backup-model"))
+    );
+
+    // 2. Main turn: primary returns 429 -> fails over to backup-model; Bearer header resolved via api_key_ref.
+    let main_turn =
+        run_session_with_input(&sdk, "omni", &release, "supply-failover", "hello").await;
+    assert_eq!(
+        main_turn.pointer("/execution/outcome/Completed/output"),
+        Some(&json!("SERVED_BY:backup-model"))
+    );
+    let main_provider = main_turn
+        .pointer("/execution/outcome/Completed/state/completion_info/provider")
+        .unwrap();
+    assert_eq!(main_provider["_model_router"]["target"], "default");
+    assert_eq!(main_provider["_model_fallback"]["selected"], "backup");
+    assert_eq!(main_provider["_model_fallback"]["attempts"], 2);
+
+    // 3. Vision turn: image attachment routes straight to vision-model via model.router.
+    let vision_req = json!({
+        "run_id": "supply-vision",
+        "thread_id": "supply-vision",
+        "system": "omni",
+        "release": release,
+        "program": "main",
+        "input": {
+            "text": "describe image",
+            "attachments": [{"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}]
+        }
+    });
+    checked(
+        &sdk,
+        "session.start",
+        json!({
+            "session_id": "supply-vision",
+            "command_id": "supply-vision",
+            "expected_session_revision": null,
+            "request_json": vision_req.to_string()
+        }),
+    )
+    .await;
+    let vision_done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let outcome = checked(
+                &sdk,
+                "run.inspect",
+                json!({"run_id": "supply-vision", "view": "full"}),
+            )
+            .await;
+            let record: Value =
+                serde_json::from_str(outcome.data["native_json"].as_str().unwrap()).unwrap();
+            if record["execution"]["status"].as_str() == Some("completed") {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        vision_done.pointer("/execution/outcome/Completed/output"),
+        Some(&json!("SERVED_BY:vision-model"))
+    );
+    assert_eq!(
+        vision_done.pointer(
+            "/execution/outcome/Completed/state/completion_info/provider/_model_router/target"
+        ),
+        Some(&json!("vision"))
+    );
+
+    // 4. Manual /compact uses dedicated compact-model and fails over to backup-model on 503.
+    let seed = checked(
+        &sdk,
+        "session.start",
+        json!({
+            "session_id": "supply-compact-session",
+            "command_id": "supply-compact-1",
+            "expected_session_revision": null,
+            "request_json": json!({
+                "run_id": "supply-compact-1",
+                "thread_id": "supply-compact-session",
+                "system": "omni",
+                "release": release,
+                "program": "main",
+                "input": {"text": "seed turn", "attachments": []}
+            }).to_string()
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let outcome = checked(
+                &sdk,
+                "run.inspect",
+                json!({"run_id": "supply-compact-1", "view": "full"}),
+            )
+            .await;
+            let record: Value =
+                serde_json::from_str(outcome.data["native_json"].as_str().unwrap()).unwrap();
+            if record["execution"]["status"].as_str() == Some("completed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    })
+    .await
+    .unwrap();
+    checked(
+        &sdk,
+        "session.turn",
+        json!({
+            "session_id": "supply-compact-session",
+            "expected_session_revision": seed.data["session_revision"],
+            "request_json": json!({
+                "command_id": "supply-compact-2",
+                "source_run_id": "supply-compact-1",
+                "expected_source_revision": 0,
+                "turn": {
+                    "kind": "new",
+                    "run_id": "supply-compact-2",
+                    "input": {"text": "/compact keep facts", "attachments": []}
+                }
+            }).to_string()
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let outcome = checked(
+                &sdk,
+                "run.inspect",
+                json!({"run_id": "supply-compact-2", "view": "full"}),
+            )
+            .await;
+            let record: Value =
+                serde_json::from_str(outcome.data["native_json"].as_str().unwrap()).unwrap();
+            if record["execution"]["status"].as_str() == Some("completed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let hits = state.hits.lock().unwrap().clone();
+    assert!(
+        hits.iter()
+            .all(|(_, auth)| auth.as_deref() == Some("Bearer supply-secret-token")),
+        "every request must carry Bearer token from api_key_ref: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(model, _)| model == "compact-model"),
+        "compaction must target dedicated compact-model before failover: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(model, _)| model == "vision-model"),
+        "image turn must route to vision-model: {hits:?}"
     );
 
     stop.cancel();

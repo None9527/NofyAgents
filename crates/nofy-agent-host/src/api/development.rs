@@ -23,7 +23,7 @@ pub(super) fn capabilities(host: &KernelHost) -> Value {
         "process_network":{"default":"denied","namespace_proxy":cfg!(target_os="linux"),"configuration":"resource.process_namespace_limits.network_proxy","enforcement":"isolated loopback namespace and checked host broker"},
         "session_branches":{"fork":true,"rewind":true,"tree":true,"effects":"preserved","budget":"independent operator-created root"},
         "child_agents":{"factory":"tool.skills","scoped_factory":"tool.skills_scoped","durable_child_recovery":true,"asynchronous":{"resource":"resource.agent_tasks","binding":"binding.agent_tasks","tool":"tool.agent_tasks","ownership":"parent invocation"},"messages":"tool.agent_messages"},
-        "model_resilience":{"retry":"governance.budget_connected.retry","length":"stage.length","repeat":"stage.repeat","recipe":"runtime.recipe","image_fallback":"model.image_fallback","hosted_tools":"explicit provider protocol settings.hosted_tools"},
+        "model_resilience":{"retry":"governance.budget_connected.retry","length":"stage.length","repeat":"stage.repeat","recipe":"runtime.recipe","image_fallback":"model.image_fallback","fallback":"model.fallback","router":"model.router","hosted_tools":"explicit provider protocol settings.hosted_tools"},
         "context":{"factory":"context.programmed","persistent_sampling":true,"manual":"context-compaction package /compact input","overflow":"model.context_fallback"},
         "credentials":{"injection":"private_cli","values_exposed":false},
         "authorization":"Each operation is authorized by the kernel. Registered factory does not imply configured resources are ready."

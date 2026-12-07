@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 pub mod image_fallback;
+pub mod supply;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -195,6 +196,18 @@ pub enum ModelChunk {
     Completed(ModelResponse),
 }
 pub type ModelStream = BoxStream<'static, Result<ModelChunk, Error>>;
+
+pub(crate) fn is_substantive_chunk(chunk: &ModelChunk) -> bool {
+    !matches!(chunk, ModelChunk::Delta(ModelDelta::Status { .. }))
+}
+
+pub(crate) fn has_hosted_tools(request: &ModelRequest) -> bool {
+    request.settings.get("hosted_tools").is_some_and(|v| {
+        !v.is_null()
+            && *v != Value::Bool(false)
+            && v.as_array().is_none_or(|items| !items.is_empty())
+    })
+}
 
 pub const MODEL_EVALUATOR_FAILURE_CATEGORY: &str = "model_evaluator";
 

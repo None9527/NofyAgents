@@ -191,9 +191,17 @@ fn mutate_response(state: &ProxyState, payload: &mut Value) {
             }
         }
         FaultMode::CorruptStructuredOnce => {
-            if payload.pointer("/choices/0/message/content").is_some() && claim_once() {
-                payload["choices"][0]["message"]["content"] =
-                    json!("```json\n{\"ok\":true,\"count\":\"bad\"}\n```");
+            let has_tool_call = payload.pointer("/choices/0/message/tool_calls/0").is_some();
+            if !has_tool_call
+                && payload
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && claim_once()
+            {
+                payload["choices"][0]["message"]["content"] = json!(
+                    "```json\n{\"ok\":true,\"count\":\"bad\",\"receipt\":\"REC:struct:v1:70\"}\n```"
+                );
             }
         }
     }
@@ -280,8 +288,6 @@ async fn publish_omni_with_record_tool(
             .as_array_mut()
             .unwrap()
             .push(r_tool);
-    } else {
-        deployment["system"]["programs"]["main"]["definition"]["tool_packs"] = json!([]);
     }
     let published = checked(
         sdk,
@@ -667,17 +673,20 @@ async fn omni_live_malformed_json_coercion_circuit_breaker_and_structured_output
         );
     }
 
-    // 2E: Structured Output strips markdown fence & repairs via path-level /count: violation.
+    // 2E: Structured Output WITH real tools active: auto-falls back from gateway 400 format conflict,
+    // executes real record_entry tool, then strips markdown fence & repairs via path-level /count:.
     {
+        let (tool_srv, tool_calls) = start_record_tool_server().await;
         let (proxy, pstate) =
             start_fault_proxy(env.base_url.clone(), FaultMode::CorruptStructuredOnce).await;
         let schema = json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["ok", "count"],
+            "required": ["ok", "count", "receipt"],
             "properties": {
                 "ok": {"type": "boolean"},
-                "count": {"type": "integer"}
+                "count": {"type": "integer"},
+                "receipt": {"type": "string"}
             }
         });
         let release = publish_omni_with_record_tool(
@@ -687,12 +696,12 @@ async fn omni_live_malformed_json_coercion_circuit_breaker_and_structured_output
             "chat_completions",
             json!({
                 "stream": false,
-                "max_output_tokens": 512,
+                "max_output_tokens": 1024,
                 "json_schema": schema,
                 "structured_output_retries": 2
             }),
             json!({}),
-            None,
+            Some(&tool_srv.url),
         )
         .await;
         run_session_with_input(
@@ -700,7 +709,7 @@ async fn omni_live_malformed_json_coercion_circuit_breaker_and_structured_output
             "omni",
             &release,
             "live-structured-repair",
-            "Return JSON with ok=true and count=7.",
+            "First call record_entry once with id='struct' and meta={'tag':'v1','count':7}. After receiving its receipt, return ONLY valid JSON matching the schema with ok=true, count=7, and receipt equal to the exact receipt string returned by the tool.",
         )
         .await;
         let rec = kernel
@@ -712,32 +721,29 @@ async fn omni_live_malformed_json_coercion_circuit_breaker_and_structured_output
         let Some(RunOutcome::Completed { state, .. }) = rec.outcome else {
             panic!("2E expected Completed, got {:?}", rec.outcome);
         };
+        assert_eq!(tool_calls.lock().unwrap().len(), 1);
         assert_eq!(pstate.faults_injected.load(Ordering::SeqCst), 1);
         assert_eq!(
             state.completion_info.structured_output,
-            Some(json!({"ok": true, "count": 7}))
+            Some(json!({"ok": true, "count": 7, "receipt": "REC:struct:v1:70"}))
         );
         assert_eq!(
             state.completion_info.provider["structured_output_repairs"],
             json!(1)
         );
-        let reqs = pstate.requests.lock().unwrap();
-        assert!(reqs.len() >= 2);
-        let repair_text = reqs[1]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|m| m["role"] == "user")
-            .unwrap()["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            repair_text.contains("/count:"),
-            "2E expected /count: in repair prompt, got: {repair_text}"
+        assert_eq!(
+            state.completion_info.provider["structured_format_fallback"],
+            json!(true)
         );
+        let reqs = pstate.requests.lock().unwrap();
+        let has_repair_path = reqs.iter().any(|req| {
+            req["messages"].as_array().into_iter().flatten().any(|m| {
+                m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("/count:"))
+            })
+        });
+        assert!(has_repair_path, "2E expected /count: in repair prompt");
         eprintln!(
-            "[LIVE 2E PASS] Structured Output stripped fence & repaired via /count: violation (repairs=1, tokens={}/{}) -> {:?}",
+            "[LIVE 2E PASS] Tools + Structured Output auto-fallback + real tool hit + fence strip + /count: repair (repairs=1, tokens={}/{}) -> {:?}",
             state.input_tokens, state.output_tokens, state.completion_info.structured_output
         );
     }

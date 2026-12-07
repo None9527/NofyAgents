@@ -97,11 +97,7 @@ impl ModuleFactory for ContextFallbackFactory {
     }
 }
 fn stripped(mut request: ModelRequest, replacement: &str) -> Option<(ModelRequest, u64)> {
-    if request
-        .settings
-        .get("hosted_tools")
-        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|v| !v.is_empty()))
-    {
+    if super::has_hosted_tools(&request) {
         return None;
     }
     let mut count = 0;
@@ -133,11 +129,7 @@ impl ImageFallback {
         }
     }
     fn view(&self, mut request: ModelRequest) -> Option<(ModelRequest, u64)> {
-        if request
-            .settings
-            .get("hosted_tools")
-            .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|v| !v.is_empty()))
-        {
+        if super::has_hosted_tools(&request) {
             return None;
         }
         match self.mode {
@@ -338,7 +330,9 @@ impl Model for ImageFallback {
                         Some((Ok(ModelChunk::Completed(response)), state))
                     }
                     Some(Ok(chunk)) => {
-                        state.observed = true;
+                        if super::is_substantive_chunk(&chunk) {
+                            state.observed = true;
+                        }
                         Some((Ok(chunk), state))
                     }
                     Some(Err(error)) => {

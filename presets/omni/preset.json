@@ -7,23 +7,53 @@
           "model": {
             "$if": {
               "condition": {
-                "$parameter": "/use_responses"
+                "$parameter": "/supply_subagent_with_backup"
               },
               "else": {
                 "$if": {
                   "condition": {
-                    "$parameter": "/use_messages"
+                    "$parameter": "/supply_subagent_enabled"
                   },
                   "else": {
-                    "$module": "provider.model"
+                    "$if": {
+                      "condition": {
+                        "$parameter": "/supply_enabled"
+                      },
+                      "else": {
+                        "$if": {
+                          "condition": {
+                            "$parameter": "/use_responses"
+                          },
+                          "else": {
+                            "$if": {
+                              "condition": {
+                                "$parameter": "/use_messages"
+                              },
+                              "else": {
+                                "$module": "provider.model"
+                              },
+                              "then": {
+                                "$module": "provider-messages.model"
+                              }
+                            }
+                          },
+                          "then": {
+                            "$module": "provider-responses.model"
+                          }
+                        }
+                      },
+                      "then": {
+                        "$module": "supply.main"
+                      }
+                    }
                   },
                   "then": {
-                    "$module": "provider-messages.model"
+                    "$module": "supply.subagent"
                   }
                 }
               },
               "then": {
-                "$module": "provider-responses.model"
+                "$module": "supply.subagent_fallback"
               }
             }
           },
@@ -96,23 +126,53 @@
           "model": {
             "$if": {
               "condition": {
-                "$parameter": "/use_responses"
+                "$parameter": "/supply_compaction_with_backup"
               },
               "else": {
                 "$if": {
                   "condition": {
-                    "$parameter": "/use_messages"
+                    "$parameter": "/supply_compaction_enabled"
                   },
                   "else": {
-                    "$module": "provider.model"
+                    "$if": {
+                      "condition": {
+                        "$parameter": "/supply_enabled"
+                      },
+                      "else": {
+                        "$if": {
+                          "condition": {
+                            "$parameter": "/use_responses"
+                          },
+                          "else": {
+                            "$if": {
+                              "condition": {
+                                "$parameter": "/use_messages"
+                              },
+                              "else": {
+                                "$module": "provider.model"
+                              },
+                              "then": {
+                                "$module": "provider-messages.model"
+                              }
+                            }
+                          },
+                          "then": {
+                            "$module": "provider-responses.model"
+                          }
+                        }
+                      },
+                      "then": {
+                        "$module": "supply.main"
+                      }
+                    }
                   },
                   "then": {
-                    "$module": "provider-messages.model"
+                    "$module": "supply.compaction"
                   }
                 }
               },
               "then": {
-                "$module": "provider-responses.model"
+                "$module": "supply.compaction_fallback"
               }
             }
           }
@@ -169,23 +229,53 @@
           "model": {
             "$if": {
               "condition": {
-                "$parameter": "/use_responses"
+                "$parameter": "/supply_subagent_with_backup"
               },
               "else": {
                 "$if": {
                   "condition": {
-                    "$parameter": "/use_messages"
+                    "$parameter": "/supply_subagent_enabled"
                   },
                   "else": {
-                    "$module": "provider.model"
+                    "$if": {
+                      "condition": {
+                        "$parameter": "/supply_enabled"
+                      },
+                      "else": {
+                        "$if": {
+                          "condition": {
+                            "$parameter": "/use_responses"
+                          },
+                          "else": {
+                            "$if": {
+                              "condition": {
+                                "$parameter": "/use_messages"
+                              },
+                              "else": {
+                                "$module": "provider.model"
+                              },
+                              "then": {
+                                "$module": "provider-messages.model"
+                              }
+                            }
+                          },
+                          "then": {
+                            "$module": "provider-responses.model"
+                          }
+                        }
+                      },
+                      "then": {
+                        "$module": "supply.main"
+                      }
+                    }
                   },
                   "then": {
-                    "$module": "provider-messages.model"
+                    "$module": "supply.subagent"
                   }
                 }
               },
               "then": {
-                "$module": "provider-responses.model"
+                "$module": "supply.subagent_fallback"
               }
             }
           },
@@ -298,9 +388,11 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "8621bc2758b20e5941eb7e9a9893d9096d3c77a16b494202889a5ebadc01a7bd",
+        "digest": "0d760e9f139530cb42dcfbe7f06c71aa1e681cff321502c3d06ca2567f9bd2a6",
         "exports": {
-          "model": "model"
+          "connection": "connection",
+          "model": "model",
+          "protocol": "protocol"
         },
         "factories": {
           "artifact": "resource.artifact",
@@ -311,10 +403,13 @@
         "name": "model-chat-completions",
         "parameters": {
           "connection": {
-            "$parameter": "/connection"
+            "$parameter": "/chat_connection"
+          },
+          "enabled": {
+            "$parameter": "/use_chat_completions"
           },
           "model": {
-            "$parameter": "/model"
+            "$parameter": "/chat_model"
           }
         },
         "repository": "nofy",
@@ -322,9 +417,11 @@
       },
       "provider-messages": {
         "bindings": {},
-        "digest": "f953156486300f50687443aa181d5e290e205946b5215369ac954d2c20b2f1b5",
+        "digest": "c6d69bfc8dccad19d9342adc010f7a5e9e46c887d911e9c447c0889ca619d4cd",
         "exports": {
-          "model": "model"
+          "connection": "connection",
+          "model": "model",
+          "protocol": "protocol"
         },
         "factories": {
           "artifact": "resource.artifact",
@@ -349,9 +446,11 @@
       },
       "provider-responses": {
         "bindings": {},
-        "digest": "68f0f9521f2689fcc3bc968cd322861ee2b37fb106e086b65fa5020b6d9b77b7",
+        "digest": "23dfd1d380e7cab198261cdf41f97a593b82ffc5e0d8c77a7cefd3f9233ec39b",
         "exports": {
-          "model": "model"
+          "connection": "connection",
+          "model": "model",
+          "protocol": "protocol"
         },
         "factories": {
           "artifact": "resource.artifact",
@@ -392,6 +491,180 @@
           },
           "max_continues": {
             "$parameter": "/length_max_continues"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "supply": {
+        "bindings": {
+          "connection": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.connection"
+                  },
+                  "then": {
+                    "$module": "provider-messages.connection"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.connection"
+              }
+            }
+          },
+          "primary": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.model"
+                  },
+                  "then": {
+                    "$module": "provider-messages.model"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.model"
+              }
+            }
+          },
+          "protocol": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.protocol"
+                  },
+                  "then": {
+                    "$module": "provider-messages.protocol"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.protocol"
+              }
+            }
+          }
+        },
+        "digest": "5dc100626b4934571cdd24db3a07f2dcd078c5ba137d701e770f69c9499d41d6",
+        "exports": {
+          "compaction": "compaction",
+          "compaction_fallback": "compaction_fallback",
+          "main": "main",
+          "model": "main",
+          "structured_fallback": "structured-fallback",
+          "subagent": "subagent",
+          "subagent_fallback": "subagent_fallback",
+          "vision_fallback": "vision-fallback"
+        },
+        "factories": {
+          "backup-connection": "resource.model_connection",
+          "backup-model": "model.programmed",
+          "compaction": "model.programmed",
+          "compaction_fallback": "model.fallback",
+          "main": "model.router",
+          "primary-context-fallback": "model.context_fallback",
+          "primary-fallback": "model.fallback",
+          "primary-image-fallback": "model.image_fallback",
+          "structured-fallback": "model.fallback",
+          "structured-model": "model.programmed",
+          "subagent": "model.programmed",
+          "subagent_fallback": "model.fallback",
+          "vision-fallback": "model.fallback",
+          "vision-model": "model.programmed"
+        },
+        "name": "model-supply",
+        "parameters": {
+          "backup_connection": {
+            "$parameter": "/supply_backup_connection"
+          },
+          "backup_connection_enabled": {
+            "$parameter": "/supply_backup_connection_enabled"
+          },
+          "backup_enabled": {
+            "$parameter": "/supply_backup_enabled"
+          },
+          "backup_model": {
+            "$parameter": "/supply_backup_model"
+          },
+          "compaction_enabled": {
+            "$parameter": "/supply_compaction_enabled"
+          },
+          "compaction_model": {
+            "$parameter": "/supply_compaction_model"
+          },
+          "compaction_with_backup": {
+            "$parameter": "/supply_compaction_with_backup"
+          },
+          "context_fallback_enabled": {
+            "$parameter": "/supply_context_fallback_enabled"
+          },
+          "context_fallback_keep_turns": {
+            "$parameter": "/supply_context_fallback_keep_turns"
+          },
+          "enabled": {
+            "$parameter": "/supply_enabled"
+          },
+          "failover_on_retryable": {
+            "$parameter": "/supply_failover_on_retryable"
+          },
+          "fallback_codes": {
+            "$parameter": "/supply_fallback_codes"
+          },
+          "fallback_statuses": {
+            "$parameter": "/supply_fallback_statuses"
+          },
+          "image_fallback_enabled": {
+            "$parameter": "/supply_image_fallback_enabled"
+          },
+          "structured_enabled": {
+            "$parameter": "/supply_structured_enabled"
+          },
+          "structured_model": {
+            "$parameter": "/supply_structured_model"
+          },
+          "structured_with_backup": {
+            "$parameter": "/supply_structured_with_backup"
+          },
+          "subagent_enabled": {
+            "$parameter": "/supply_subagent_enabled"
+          },
+          "subagent_model": {
+            "$parameter": "/supply_subagent_model"
+          },
+          "subagent_with_backup": {
+            "$parameter": "/supply_subagent_with_backup"
+          },
+          "vision_enabled": {
+            "$parameter": "/supply_vision_enabled"
+          },
+          "vision_model": {
+            "$parameter": "/supply_vision_model"
+          },
+          "vision_with_backup": {
+            "$parameter": "/supply_vision_with_backup"
           }
         },
         "repository": "nofy",
@@ -563,23 +836,33 @@
           "model": {
             "$if": {
               "condition": {
-                "$parameter": "/use_responses"
+                "$parameter": "/supply_enabled"
               },
               "else": {
                 "$if": {
                   "condition": {
-                    "$parameter": "/use_messages"
+                    "$parameter": "/use_responses"
                   },
                   "else": {
-                    "$module": "provider.model"
+                    "$if": {
+                      "condition": {
+                        "$parameter": "/use_messages"
+                      },
+                      "else": {
+                        "$module": "provider.model"
+                      },
+                      "then": {
+                        "$module": "provider-messages.model"
+                      }
+                    }
                   },
                   "then": {
-                    "$module": "provider-messages.model"
+                    "$module": "provider-responses.model"
                   }
                 }
               },
               "then": {
-                "$module": "provider-responses.model"
+                "$module": "supply.main"
               }
             }
           },

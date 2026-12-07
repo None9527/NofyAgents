@@ -362,6 +362,10 @@ fn compile_probe(
         if !matches!(
             module.factory.as_str(),
             "model.programmed"
+                | "model.fallback"
+                | "model.router"
+                | "model.image_fallback"
+                | "model.context_fallback"
                 | "resource.model_connection"
                 | "resource.model_protocol"
                 | "resource.artifact"

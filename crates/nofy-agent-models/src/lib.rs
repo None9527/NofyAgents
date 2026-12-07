@@ -28,6 +28,30 @@ fn failure(code: &str) -> Error {
     }
     .into()
 }
+fn timeout_failure(code: &str) -> Error {
+    ModelFailure {
+        category: "timeout".into(),
+        message: format!("model protocol operation timed out: {code}"),
+        status: None,
+        retryable: true,
+        retry_after_ms: None,
+        code: Some(code.into()),
+        details: serde_json::Value::Null,
+    }
+    .into()
+}
+fn transport_failure(code: &str) -> Error {
+    ModelFailure {
+        category: "transport".into(),
+        message: format!("model transport failed: {code}"),
+        status: None,
+        retryable: true,
+        retry_after_ms: None,
+        code: Some(code.into()),
+        details: serde_json::Value::Null,
+    }
+    .into()
+}
 
 /// Serialize through a bounded writer, including before conversion into Rhai.
 /// The cap is not a claim about all allocator or compiled-AST memory.

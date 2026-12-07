@@ -1,0 +1,1348 @@
+{
+  "format": "nofy.module-package/v1",
+  "name": "model-supply",
+  "version": "0.1.0",
+  "description": "Declarative multi-model LLM supply layer: ordered failover (same-gateway or cross-provider), purpose/predicate routing (vision, structured output, compaction, subagent), and optional image/context overflow fallbacks.",
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "When false, emits no supply wrapper modules so callers can toggle the supply layer conditionally."
+      },
+      "backup_enabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Enable ordered primary -> backup failover via model.fallback."
+      },
+      "backup_model": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null,
+        "description": "Backup model ID admitted on the primary connection or backup_connection."
+      },
+      "backup_connection_enabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Use a separate resource.model_connection for cross-provider backup failover."
+      },
+      "backup_protocol_enabled": {
+        "type": "boolean",
+        "default": false,
+        "description": "Use the optional backup_protocol input port for cross-protocol backup failover."
+      },
+      "backup_connection": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "base_url",
+              "models"
+            ],
+            "properties": {
+              "base_url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "models": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1024,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "headers": {
+                "type": "object",
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "maxLength": 8192
+                }
+              },
+              "query": {
+                "type": "object",
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "maxLength": 8192
+                }
+              },
+              "header_credentials": {
+                "type": "object",
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 256
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "reference"
+                  ],
+                  "properties": {
+                    "reference": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_]{1,128}$"
+                    },
+                    "prefix": {
+                      "type": "string",
+                      "maxLength": 64
+                    }
+                  }
+                }
+              },
+              "api_key_ref": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_]{1,128}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tls": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "system_roots": {
+                    "type": "boolean"
+                  },
+                  "roots_pem": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 1048576
+                    }
+                  },
+                  "identity_ref": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_]{1,128}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              "proxy_url": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 4096
+              },
+              "allow_insecure_http": {
+                "type": "boolean"
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 600000
+              },
+              "idle_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 600000
+              },
+              "max_concurrency": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 32
+              },
+              "endpoint_limits": {
+                "type": "object",
+                "maxProperties": 1024,
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "max_input_tokens",
+                    "max_output_tokens"
+                  ],
+                  "properties": {
+                    "max_input_tokens": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    },
+                    "max_output_tokens": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9007199254740991
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "fallback_statuses": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "default": [
+          429,
+          500,
+          502,
+          503,
+          504
+        ]
+      },
+      "fallback_codes": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default": [
+          "rate_limit_exceeded",
+          "overloaded",
+          "server_error",
+          "timeout",
+          "transport",
+          "provider_unavailable"
+        ]
+      },
+      "failover_on_retryable": {
+        "type": "boolean",
+        "default": true
+      },
+      "image_fallback_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "context_fallback_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "context_fallback_keep_turns": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 64,
+        "default": 2
+      },
+      "compaction_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "compaction_model": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "compaction_with_backup": {
+        "type": "boolean",
+        "default": false
+      },
+      "subagent_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "subagent_model": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "subagent_with_backup": {
+        "type": "boolean",
+        "default": false
+      },
+      "vision_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "vision_model": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "vision_with_backup": {
+        "type": "boolean",
+        "default": false
+      },
+      "structured_enabled": {
+        "type": "boolean",
+        "default": false
+      },
+      "structured_model": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "minLength": 1,
+        "maxLength": 256,
+        "default": null
+      },
+      "structured_with_backup": {
+        "type": "boolean",
+        "default": false
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          },
+          "required": [
+            "enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "backup_enabled": {
+              "const": false
+            },
+            "backup_connection_enabled": {
+              "const": false
+            },
+            "backup_protocol_enabled": {
+              "const": false
+            },
+            "image_fallback_enabled": {
+              "const": false
+            },
+            "context_fallback_enabled": {
+              "const": false
+            },
+            "compaction_enabled": {
+              "const": false
+            },
+            "compaction_with_backup": {
+              "const": false
+            },
+            "subagent_enabled": {
+              "const": false
+            },
+            "subagent_with_backup": {
+              "const": false
+            },
+            "vision_enabled": {
+              "const": false
+            },
+            "vision_with_backup": {
+              "const": false
+            },
+            "structured_enabled": {
+              "const": false
+            },
+            "structured_with_backup": {
+              "const": false
+            }
+          }
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "backup_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "backup_model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "backup_model"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "backup_connection_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "backup_connection_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "backup_enabled": {
+              "const": true
+            },
+            "backup_connection": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "backup_enabled",
+            "backup_connection"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "backup_protocol_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "backup_protocol_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "backup_enabled"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "compaction_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "compaction_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "compaction_model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "compaction_model"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "compaction_with_backup": {
+              "const": true
+            }
+          },
+          "required": [
+            "compaction_with_backup"
+          ]
+        },
+        "then": {
+          "properties": {
+            "compaction_enabled": {
+              "const": true
+            },
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "compaction_enabled",
+            "backup_enabled"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "subagent_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "subagent_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "subagent_model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "subagent_model"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "subagent_with_backup": {
+              "const": true
+            }
+          },
+          "required": [
+            "subagent_with_backup"
+          ]
+        },
+        "then": {
+          "properties": {
+            "subagent_enabled": {
+              "const": true
+            },
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "subagent_enabled",
+            "backup_enabled"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "vision_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "vision_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "vision_model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "vision_model"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "vision_with_backup": {
+              "const": true
+            }
+          },
+          "required": [
+            "vision_with_backup"
+          ]
+        },
+        "then": {
+          "properties": {
+            "vision_enabled": {
+              "const": true
+            },
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "vision_enabled",
+            "backup_enabled"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "structured_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "structured_enabled"
+          ]
+        },
+        "then": {
+          "properties": {
+            "structured_model": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "structured_model"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "structured_with_backup": {
+              "const": true
+            }
+          },
+          "required": [
+            "structured_with_backup"
+          ]
+        },
+        "then": {
+          "properties": {
+            "structured_enabled": {
+              "const": true
+            },
+            "backup_enabled": {
+              "const": true
+            }
+          },
+          "required": [
+            "structured_enabled",
+            "backup_enabled"
+          ]
+        }
+      }
+    ]
+  },
+  "inputs": {
+    "backup_protocol": "resource",
+    "connection": "resource",
+    "protocol": "resource",
+    "primary": "model"
+  },
+  "modules": [
+    {
+      "$when": {
+        "parameter": "/backup_connection_enabled",
+        "value": {
+          "reference": {
+            "$module": "backup-connection"
+          },
+          "factory": "resource.model_connection",
+          "config": {
+            "$parameter": "/backup_connection"
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/backup_enabled",
+        "value": {
+          "reference": {
+            "$module": "backup-model"
+          },
+          "factory": "model.programmed",
+          "config": {
+            "model": {
+              "$parameter": "/backup_model"
+            }
+          },
+          "dependencies": {
+            "connection": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/backup_connection_enabled"
+                },
+                "then": {
+                  "$module": "backup-connection"
+                },
+                "else": {
+                  "$input": "connection"
+                }
+              }
+            },
+            "protocol": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/backup_protocol_enabled"
+                },
+                "then": {
+                  "$input": "backup_protocol"
+                },
+                "else": {
+                  "$input": "protocol"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/backup_enabled",
+        "value": {
+          "reference": {
+            "$module": "primary-fallback"
+          },
+          "factory": "model.fallback",
+          "config": {
+            "backups": [
+              "backup"
+            ],
+            "statuses": {
+              "$parameter": "/fallback_statuses"
+            },
+            "codes": {
+              "$parameter": "/fallback_codes"
+            },
+            "failover_on_retryable": {
+              "$parameter": "/failover_on_retryable"
+            }
+          },
+          "dependencies": {
+            "primary": {
+              "$input": "primary"
+            },
+            "backup": {
+              "$module": "backup-model"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/image_fallback_enabled",
+        "value": {
+          "reference": {
+            "$module": "primary-image-fallback"
+          },
+          "factory": "model.image_fallback",
+          "config": {},
+          "dependencies": {
+            "model": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/backup_enabled"
+                },
+                "then": {
+                  "$module": "primary-fallback"
+                },
+                "else": {
+                  "$input": "primary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/context_fallback_enabled",
+        "value": {
+          "reference": {
+            "$module": "primary-context-fallback"
+          },
+          "factory": "model.context_fallback",
+          "config": {
+            "keep_turns": {
+              "$parameter": "/context_fallback_keep_turns"
+            }
+          },
+          "dependencies": {
+            "model": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/image_fallback_enabled"
+                },
+                "then": {
+                  "$module": "primary-image-fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/backup_enabled"
+                    },
+                    "then": {
+                      "$module": "primary-fallback"
+                    },
+                    "else": {
+                      "$input": "primary"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/vision_enabled",
+        "value": {
+          "reference": {
+            "$module": "vision-model"
+          },
+          "factory": "model.programmed",
+          "config": {
+            "model": {
+              "$parameter": "/vision_model"
+            }
+          },
+          "dependencies": {
+            "connection": {
+              "$input": "connection"
+            },
+            "protocol": {
+              "$input": "protocol"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/vision_with_backup",
+        "value": {
+          "reference": {
+            "$module": "vision-fallback"
+          },
+          "factory": "model.fallback",
+          "config": {
+            "backups": [
+              "backup"
+            ],
+            "statuses": {
+              "$parameter": "/fallback_statuses"
+            },
+            "codes": {
+              "$parameter": "/fallback_codes"
+            },
+            "failover_on_retryable": {
+              "$parameter": "/failover_on_retryable"
+            }
+          },
+          "dependencies": {
+            "primary": {
+              "$module": "vision-model"
+            },
+            "backup": {
+              "$module": "backup-model"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/structured_enabled",
+        "value": {
+          "reference": {
+            "$module": "structured-model"
+          },
+          "factory": "model.programmed",
+          "config": {
+            "model": {
+              "$parameter": "/structured_model"
+            }
+          },
+          "dependencies": {
+            "connection": {
+              "$input": "connection"
+            },
+            "protocol": {
+              "$input": "protocol"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/structured_with_backup",
+        "value": {
+          "reference": {
+            "$module": "structured-fallback"
+          },
+          "factory": "model.fallback",
+          "config": {
+            "backups": [
+              "backup"
+            ],
+            "statuses": {
+              "$parameter": "/fallback_statuses"
+            },
+            "codes": {
+              "$parameter": "/fallback_codes"
+            },
+            "failover_on_retryable": {
+              "$parameter": "/failover_on_retryable"
+            }
+          },
+          "dependencies": {
+            "primary": {
+              "$module": "structured-model"
+            },
+            "backup": {
+              "$module": "backup-model"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/compaction_enabled",
+        "value": {
+          "reference": {
+            "$module": "compaction"
+          },
+          "factory": "model.programmed",
+          "config": {
+            "model": {
+              "$parameter": "/compaction_model"
+            }
+          },
+          "dependencies": {
+            "connection": {
+              "$input": "connection"
+            },
+            "protocol": {
+              "$input": "protocol"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/compaction_with_backup",
+        "value": {
+          "reference": {
+            "$module": "compaction_fallback"
+          },
+          "factory": "model.fallback",
+          "config": {
+            "backups": [
+              "backup"
+            ],
+            "statuses": {
+              "$parameter": "/fallback_statuses"
+            },
+            "codes": {
+              "$parameter": "/fallback_codes"
+            },
+            "failover_on_retryable": {
+              "$parameter": "/failover_on_retryable"
+            }
+          },
+          "dependencies": {
+            "primary": {
+              "$module": "compaction"
+            },
+            "backup": {
+              "$module": "backup-model"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/subagent_enabled",
+        "value": {
+          "reference": {
+            "$module": "subagent"
+          },
+          "factory": "model.programmed",
+          "config": {
+            "model": {
+              "$parameter": "/subagent_model"
+            }
+          },
+          "dependencies": {
+            "connection": {
+              "$input": "connection"
+            },
+            "protocol": {
+              "$input": "protocol"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/subagent_with_backup",
+        "value": {
+          "reference": {
+            "$module": "subagent_fallback"
+          },
+          "factory": "model.fallback",
+          "config": {
+            "backups": [
+              "backup"
+            ],
+            "statuses": {
+              "$parameter": "/fallback_statuses"
+            },
+            "codes": {
+              "$parameter": "/fallback_codes"
+            },
+            "failover_on_retryable": {
+              "$parameter": "/failover_on_retryable"
+            }
+          },
+          "dependencies": {
+            "primary": {
+              "$module": "subagent"
+            },
+            "backup": {
+              "$module": "backup-model"
+            }
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/enabled",
+        "value": {
+          "reference": {
+            "$module": "main"
+          },
+          "factory": "model.router",
+          "config": {
+            "routes": [
+              {
+                "name": "compaction",
+                "target": "compaction",
+                "when": {
+                  "route": "compaction"
+                }
+              },
+              {
+                "name": "subagent",
+                "target": "subagent",
+                "when": {
+                  "route": "subagent"
+                }
+              },
+              {
+                "name": "vision",
+                "target": "vision",
+                "when": {
+                  "has_images": true
+                }
+              },
+              {
+                "name": "structured",
+                "target": "structured",
+                "when": {
+                  "has_json_schema": true
+                }
+              }
+            ]
+          },
+          "dependencies": {
+            "default": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/context_fallback_enabled"
+                },
+                "then": {
+                  "$module": "primary-context-fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/image_fallback_enabled"
+                    },
+                    "then": {
+                      "$module": "primary-image-fallback"
+                    },
+                    "else": {
+                      "$if": {
+                        "condition": {
+                          "$parameter": "/backup_enabled"
+                        },
+                        "then": {
+                          "$module": "primary-fallback"
+                        },
+                        "else": {
+                          "$input": "primary"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "vision": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/vision_with_backup"
+                },
+                "then": {
+                  "$module": "vision-fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/vision_enabled"
+                    },
+                    "then": {
+                      "$module": "vision-model"
+                    },
+                    "else": {
+                      "$if": {
+                        "condition": {
+                          "$parameter": "/context_fallback_enabled"
+                        },
+                        "then": {
+                          "$module": "primary-context-fallback"
+                        },
+                        "else": {
+                          "$if": {
+                            "condition": {
+                              "$parameter": "/image_fallback_enabled"
+                            },
+                            "then": {
+                              "$module": "primary-image-fallback"
+                            },
+                            "else": {
+                              "$if": {
+                                "condition": {
+                                  "$parameter": "/backup_enabled"
+                                },
+                                "then": {
+                                  "$module": "primary-fallback"
+                                },
+                                "else": {
+                                  "$input": "primary"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "structured": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/structured_with_backup"
+                },
+                "then": {
+                  "$module": "structured-fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/structured_enabled"
+                    },
+                    "then": {
+                      "$module": "structured-model"
+                    },
+                    "else": {
+                      "$if": {
+                        "condition": {
+                          "$parameter": "/context_fallback_enabled"
+                        },
+                        "then": {
+                          "$module": "primary-context-fallback"
+                        },
+                        "else": {
+                          "$if": {
+                            "condition": {
+                              "$parameter": "/image_fallback_enabled"
+                            },
+                            "then": {
+                              "$module": "primary-image-fallback"
+                            },
+                            "else": {
+                              "$if": {
+                                "condition": {
+                                  "$parameter": "/backup_enabled"
+                                },
+                                "then": {
+                                  "$module": "primary-fallback"
+                                },
+                                "else": {
+                                  "$input": "primary"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "compaction": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/compaction_with_backup"
+                },
+                "then": {
+                  "$module": "compaction_fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/compaction_enabled"
+                    },
+                    "then": {
+                      "$module": "compaction"
+                    },
+                    "else": {
+                      "$if": {
+                        "condition": {
+                          "$parameter": "/context_fallback_enabled"
+                        },
+                        "then": {
+                          "$module": "primary-context-fallback"
+                        },
+                        "else": {
+                          "$if": {
+                            "condition": {
+                              "$parameter": "/image_fallback_enabled"
+                            },
+                            "then": {
+                              "$module": "primary-image-fallback"
+                            },
+                            "else": {
+                              "$if": {
+                                "condition": {
+                                  "$parameter": "/backup_enabled"
+                                },
+                                "then": {
+                                  "$module": "primary-fallback"
+                                },
+                                "else": {
+                                  "$input": "primary"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "subagent": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/subagent_with_backup"
+                },
+                "then": {
+                  "$module": "subagent_fallback"
+                },
+                "else": {
+                  "$if": {
+                    "condition": {
+                      "$parameter": "/subagent_enabled"
+                    },
+                    "then": {
+                      "$module": "subagent"
+                    },
+                    "else": {
+                      "$if": {
+                        "condition": {
+                          "$parameter": "/context_fallback_enabled"
+                        },
+                        "then": {
+                          "$module": "primary-context-fallback"
+                        },
+                        "else": {
+                          "$if": {
+                            "condition": {
+                              "$parameter": "/image_fallback_enabled"
+                            },
+                            "then": {
+                              "$module": "primary-image-fallback"
+                            },
+                            "else": {
+                              "$if": {
+                                "condition": {
+                                  "$parameter": "/backup_enabled"
+                                },
+                                "then": {
+                                  "$module": "primary-fallback"
+                                },
+                                "else": {
+                                  "$input": "primary"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "exports": {
+    "compaction": "compaction",
+    "compaction_fallback": "compaction_fallback",
+    "main": "main",
+    "model": "main",
+    "structured_fallback": "structured-fallback",
+    "subagent": "subagent",
+    "subagent_fallback": "subagent_fallback",
+    "vision_fallback": "vision-fallback"
+  }
+}
