@@ -78,7 +78,13 @@ async fn inspect(
             .map_err(|_| HostError::Unavailable("runtime history inspection failed".into()))??,
     ))
 }
-async fn quiesce(host: &KernelHost) -> Result<(HistoryLease, HistoryLease)> {
+struct QuiesceLease {
+    _execution: HistoryLease,
+    _resources: HistoryLease,
+    _workers: Box<dyn std::any::Any + Send>,
+}
+
+async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
     let controller = host.runtime_history.clone();
     let lease = tokio::task::spawn_blocking(move || controller.exclusive_execution())
         .await
@@ -87,13 +93,25 @@ async fn quiesce(host: &KernelHost) -> Result<(HistoryLease, HistoryLease)> {
         })??;
     #[cfg(target_os = "linux")]
     let (trees, sessions) = (
-        host.loader.process_trees.drain(),
-        host.loader.process_sessions.drain(),
+        async {
+            host.loader
+                .process_trees
+                .quiesce()
+                .await
+                .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+        },
+        async {
+            host.loader
+                .process_sessions
+                .quiesce()
+                .await
+                .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
+        },
     );
     #[cfg(not(target_os = "linux"))]
     let (trees, sessions) = (
-        std::future::ready(Ok::<(), HostError>(())),
-        std::future::ready(Ok::<(), HostError>(())),
+        std::future::ready(Ok::<Box<dyn std::any::Any + Send>, HostError>(Box::new(()))),
+        std::future::ready(Ok::<Box<dyn std::any::Any + Send>, HostError>(Box::new(()))),
     );
     let (trees, sessions, prompts, scopes, models, code, memory) = tokio::join!(
         trees,
@@ -104,8 +122,7 @@ async fn quiesce(host: &KernelHost) -> Result<(HistoryLease, HistoryLease)> {
         host.loader.drain_code_workers(),
         host.loader.memory.drain()
     );
-    trees?;
-    sessions?;
+    let workers: Box<dyn std::any::Any + Send> = Box::new((trees?, sessions?));
     prompts?;
     scopes?;
     models?;
@@ -115,7 +132,11 @@ async fn quiesce(host: &KernelHost) -> Result<(HistoryLease, HistoryLease)> {
     let resources = tokio::task::spawn_blocking(move || controller.exclusive_resources())
         .await
         .map_err(|_| HostError::Unavailable("runtime history resource boundary failed".into()))??;
-    Ok((lease, resources))
+    Ok(QuiesceLease {
+        _execution: lease,
+        _resources: resources,
+        _workers: workers,
+    })
 }
 async fn preflight(host: &KernelHost, target: BackendDefinition) -> Result<()> {
     let catalog = host.control.inspect().await?;

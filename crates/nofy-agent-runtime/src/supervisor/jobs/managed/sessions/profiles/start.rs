@@ -17,11 +17,11 @@ pub struct SessionStart {
 pub(super) struct Prepared {
     request: ManagedRunRequest,
     submission: ExecutionSubmission,
-    policy: Option<policy::Frozen>,
+    pub(super) policy: Option<policy::Frozen>,
     input: policy::Input,
     proposal: Option<policy::Proposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    branch: Option<super::super::branches::BranchSeed>,
+    pub(super) branch: Option<super::super::branches::BranchSeed>,
 }
 fn start_hash(command: &SessionStart) -> Result<(serde_json::Value, String), Error> {
     bounded_name(&command.session_id)?;

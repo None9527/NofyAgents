@@ -1,14 +1,13 @@
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
-const SCHEMA:&str="CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
- CREATE TABLE namespaces(namespace TEXT PRIMARY KEY,dataset TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL);
- CREATE UNIQUE INDEX active_dataset ON namespaces(dataset) WHERE status='active';
- CREATE TABLE transfers(command TEXT PRIMARY KEY,payload TEXT NOT NULL);
- INSERT INTO metadata VALUES('protocol','nofy.memory-transfer/v1'); PRAGMA user_version=1;";
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS namespaces(namespace TEXT PRIMARY KEY,dataset TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL);
+ CREATE UNIQUE INDEX IF NOT EXISTS active_dataset ON namespaces(dataset) WHERE status='active';
+ CREATE TABLE IF NOT EXISTS transfers(command TEXT PRIMARY KEY,payload TEXT NOT NULL);
+ INSERT OR IGNORE INTO metadata VALUES('protocol','nofy.memory-transfer/v1'); PRAGMA user_version=1;";
 pub(super) fn open(path: &Path, create: bool) -> Result<Option<Connection>> {
     let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-    let effective = mode.effective_db_path(path);
-    let exists = match std::fs::symlink_metadata(&effective) {
+    let exists = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => true,
         Ok(_) => return Err(unavailable()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -18,20 +17,33 @@ pub(super) fn open(path: &Path, create: bool) -> Result<Option<Connection>> {
         return Ok(None);
     }
     let mut db = if create {
-        mode.open(&effective).map_err(db_error)?
+        mode.open_exact(path).map_err(db_error)?
     } else {
-        mode.open_readonly(&effective).map_err(db_error)?
+        mode.open_readonly_exact(path).map_err(db_error)?
     };
-    let metadata = std::fs::symlink_metadata(&effective).map_err(storage::unavailable)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(storage::unavailable)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(unavailable());
     }
     db.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(db_error)?;
-    if !exists {
-        let tx = db.transaction().map_err(db_error)?;
-        tx.execute_batch(SCHEMA).map_err(db_error)?;
+    if create {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let version: u32 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_error)?;
+        if version == 0 {
+            tx.execute_batch(SCHEMA).map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
+    }
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if version != 1 {
+        return Err(unavailable());
     }
     let protocol: String = db
         .query_row(
@@ -40,10 +52,7 @@ pub(super) fn open(path: &Path, create: bool) -> Result<Option<Connection>> {
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    let version: u32 = db
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(db_error)?;
-    if protocol != PROTOCOL || version != 1 {
+    if protocol != PROTOCOL {
         return Err(unavailable());
     }
     Ok(Some(db))
@@ -295,4 +304,28 @@ pub(super) fn abort(db: &mut Connection, record: &Record) -> Result<TransferRece
     set_record(&tx, &saved)?;
     tx.commit().map_err(db_error)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_recovers_empty_file_and_handles_concurrent_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.sqlite");
+        // Simulate crash right after file creation (0-byte file, user_version=0).
+        std::fs::write(&path, b"").unwrap();
+        let db = open(&path, true).unwrap().expect("initialized store");
+        drop(db);
+
+        // Concurrent opens on a fresh database path must both succeed idempotently.
+        let concurrent_path = dir.path().join("concurrent.sqlite");
+        let p1 = concurrent_path.clone();
+        let p2 = concurrent_path.clone();
+        let h1 = std::thread::spawn(move || open(&p1, true).unwrap().is_some());
+        let h2 = std::thread::spawn(move || open(&p2, true).unwrap().is_some());
+        assert!(h1.join().unwrap());
+        assert!(h2.join().unwrap());
+    }
 }

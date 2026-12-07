@@ -284,15 +284,40 @@ struct Live {
     persist_scheduled: AtomicBool,
     removed: AtomicBool,
 }
+const MAX_OWNERS: u32 = 8;
+
 struct State {
     root: PathBuf,
     entries: Mutex<BTreeMap<String, Arc<Live>>>,
     gate: Mutex<()>,
     stop: CancellationToken,
+    quiescing: AtomicBool,
     tasks: TaskTracker,
     slots: Arc<tokio::sync::Semaphore>,
     max_terminal_records: usize,
     terminal_ttl: Duration,
+}
+
+/// Exclusive maintenance hold over the process-session manager.
+///
+/// While alive, no active session owners exist and new session starts are
+/// paused; dropping the guard restores normal admission without shutting down
+/// the manager.
+pub struct QuiesceGuard {
+    _permits: tokio::sync::OwnedSemaphorePermit,
+    state: Arc<State>,
+}
+impl Drop for QuiesceGuard {
+    fn drop(&mut self) {
+        self.state.quiescing.store(false, Ordering::Release);
+    }
+}
+
+struct QuiesceFlagReset(Arc<State>);
+impl Drop for QuiesceFlagReset {
+    fn drop(&mut self) {
+        self.0.quiescing.store(false, Ordering::Release);
+    }
 }
 #[derive(Clone)]
 pub struct Manager(Arc<State>);
@@ -407,8 +432,9 @@ impl Manager {
             entries: Mutex::new(entries),
             gate: Mutex::new(()),
             stop: CancellationToken::new(),
+            quiescing: AtomicBool::new(false),
             tasks: TaskTracker::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_OWNERS as usize)),
             max_terminal_records,
             terminal_ttl,
         })))
@@ -648,6 +674,36 @@ impl Manager {
         self.persist_async(&live).await?;
         self.poll(id, owner, resource, 0, 0, 65536)
     }
+    /// Temporarily pause new process-session launches and wait for in-flight
+    /// owners to finish without cancelling the manager's shutdown token.
+    /// Dropping the returned [`QuiesceGuard`] restores normal service.
+    pub async fn quiesce(&self) -> Result<QuiesceGuard> {
+        {
+            let _gate = self.0.gate.lock().map_err(unavailable)?;
+            if self.0.stop.is_cancelled() {
+                return Err(unavailable("manager is stopping"));
+            }
+            if self.0.quiescing.swap(true, Ordering::AcqRel) {
+                return Err(unavailable("manager is already quiescing"));
+            }
+        }
+        let reset = QuiesceFlagReset(self.0.clone());
+        let permits = tokio::time::timeout(
+            DRAIN_TIMEOUT,
+            self.0.slots.clone().acquire_many_owned(MAX_OWNERS),
+        )
+        .await
+        .map_err(|_| unavailable("process sessions have not quiesced within timeout"))?
+        .map_err(|_| unavailable("manager is stopping"))?;
+        if self.0.stop.is_cancelled() {
+            return Err(unavailable("manager is stopping"));
+        }
+        std::mem::forget(reset);
+        Ok(QuiesceGuard {
+            _permits: permits,
+            state: self.0.clone(),
+        })
+    }
     pub fn shutdown(&self) {
         let _gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.0.stop.cancel();
@@ -780,5 +836,22 @@ mod tests {
                 .poll("t5", "test-owner", "terminal-res", 0, 0, 64)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn quiesce_is_reusable_and_does_not_stop_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::open(&dir.path().join("sessions")).unwrap();
+
+        let first = manager.quiesce().await.unwrap();
+        assert!(!manager.0.stop.is_cancelled());
+        // A second concurrent quiesce must be rejected while the first lease is held.
+        assert!(manager.quiesce().await.is_err());
+        drop(first);
+
+        // Once released, the manager remains live and can be quiesced again cleanly.
+        let second = manager.quiesce().await.unwrap();
+        assert!(!manager.0.stop.is_cancelled());
+        drop(second);
     }
 }

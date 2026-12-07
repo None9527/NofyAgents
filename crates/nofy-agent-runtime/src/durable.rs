@@ -50,34 +50,9 @@ struct PlacedConnection {
     schema: i64,
 }
 pub(super) fn open_readonly_exact(path: &Path) -> Result<Connection, Error> {
-    let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-    let connection = if mode.effective_db_path(path) == path {
-        mode.open_readonly(path).map_err(db_error)?
-    } else {
-        // Exact physical path on a network mount (caller pinned a non-suffixed
-        // snapshot or placed file): mirror `JournalMode::Truncate::open_readonly`
-        // without rewriting the filename so WAL `-shm` is never mmap'd.
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(path, flags).map_err(db_error)?;
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(db_error)?;
-        mode.apply_with_retry(&connection).map_err(db_error)?;
-        connection
-    };
-    connection
-        .pragma_update(None, "query_only", true)
-        .map_err(db_error)?;
-    if mode == nofy_sqlite_journal::JournalMode::Truncate {
-        // `JournalMode::Truncate::apply` leaves `locking_mode=NORMAL` pending until
-        // the next database access; execute a read so no EXCLUSIVE lock lingers.
-        let _: Option<i64> = connection
-            .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| row.get(0))
-            .optional()
-            .map_err(db_error)?;
-    }
-    Ok(connection)
+    nofy_sqlite_journal::JournalMode::for_db_path(path)
+        .open_readonly_exact(path)
+        .map_err(db_error)
 }
 
 pub(super) fn connect(path: &Path, writable: bool, create: bool) -> Result<Connection, Error> {
@@ -85,16 +60,11 @@ pub(super) fn connect(path: &Path, writable: bool, create: bool) -> Result<Conne
         return open_readonly_exact(path);
     }
     let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-    if create && mode.effective_db_path(path) == path {
-        return mode.open(path).map_err(db_error);
-    }
-    let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
     if create {
-        flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        mode.open_exact(path).map_err(db_error)
+    } else {
+        mode.open_exact_existing(path).map_err(db_error)
     }
-    let connection = Connection::open_with_flags(path, flags).map_err(db_error)?;
-    mode.apply_with_retry(&connection).map_err(db_error)?;
-    Ok(connection)
 }
 
 #[derive(Clone, Debug)]
@@ -155,8 +125,7 @@ impl SqliteStore {
                 "an explicit absolute SQLite path is required".into(),
             ));
         }
-        let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-        let anchor = mode.effective_db_path(path);
+        let anchor = path.to_path_buf();
         placement::check(&anchor, placement.as_deref(), false)?;
         let permit = placement.as_ref().map(|p| p.acquire()).transpose()?;
         let effective = permit

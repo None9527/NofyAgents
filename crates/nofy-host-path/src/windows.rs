@@ -3,15 +3,23 @@ use crate::identity::{FileIdentity, FileKind, timestamp_from_filetime};
 use std::{
     ffi::c_void,
     fs::{File, OpenOptions},
-    io, mem,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    io::{self, Read, Write},
+    mem,
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+    },
     path::Path,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileAttributeTagInfo, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, ReOpenFile,
+    },
 };
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -147,11 +155,40 @@ pub(crate) fn open_no_follow(options: &OpenOptions, path: &Path) -> io::Result<F
         ));
     }
     if is_cloud_placeholder {
-        // Re-open without FILE_FLAG_OPEN_REPARSE_POINT so the Cloud Files filter
-        // driver can hydrate the placeholder normally, then confirm the handle
-        // still refers to the exact same non-link file identity.
-        drop(file);
-        let hydrated = options.open(path)?;
+        // Re-open the exact underlying file object by handle (zero path
+        // resolution, zero symlink/pipe TOCTOU window) without
+        // FILE_FLAG_OPEN_REPARSE_POINT so the Cloud Files filter can hydrate
+        // the placeholder normally.
+        let mut reader = &file;
+        let can_read = !matches!(
+            reader.read(&mut []),
+            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+        );
+        let mut writer = &file;
+        let can_write = !matches!(
+            writer.write(&[]),
+            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+        );
+        let mut desired = 0u32;
+        if can_read {
+            desired |= FILE_GENERIC_READ;
+        }
+        if can_write {
+            desired |= FILE_GENERIC_WRITE;
+        }
+        if desired == 0 {
+            desired = FILE_READ_ATTRIBUTES;
+        }
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: `file` stays alive for the call; `ReOpenFile` duplicates the
+        // existing file object directly without resolving `path` again.
+        let raw = unsafe { ReOpenFile(file.as_raw_handle(), desired, share, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `ReOpenFile` succeeded, transferring exclusive ownership of `raw`.
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+        let hydrated = File::from(owned);
         let (reopened, _) = inspect_file(&hydrated)?;
         if !reopened.same_file(&identity) || reopened.kind() == FileKind::Symlink {
             return Err(io::Error::new(

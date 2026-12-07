@@ -403,12 +403,11 @@ impl ToolDispatch for Dispatch {
                             storage::atomic(&path, b"", 0o600, false)?;
                             scratch_files.push(path);
                         }
-                        let mut read_only = launch.read_only.clone();
-                        read_only.push(tree.clone());
                         let profile = isolation::Profile {
                             scratch: scratch.path().into(),
                             scratch_files,
-                            read_only,
+                            read_only: vec![tree.clone()],
+                            runtime_roots: launch.runtime_roots.clone(),
                             local_paths: launch.local_paths.clone(),
                             directories: grants,
                             private_root: loader.private_root,

@@ -15,6 +15,8 @@ pub(super) struct Profile {
     pub scratch_files: Vec<PathBuf>,
     pub read_only: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_paths: Vec<super::local::Mount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directories: Vec<super::directories::Grant>,
@@ -316,7 +318,7 @@ fn apply(
     if profile.parent_pid == 0
         || !profile.scratch.is_absolute()
         || profile.scratch == Path::new("/")
-        || profile.read_only.len() + profile.local_paths.len() > 40
+        || profile.read_only.len() + profile.runtime_roots.len() + profile.local_paths.len() > 40
         || profile.scratch_files.len() > 16
         || profile.directories.len() > 8
         || !(1..=601).contains(&profile.cpu_seconds)
@@ -367,12 +369,14 @@ fn apply(
     };
     let abi = ABI::V3;
     let all = AccessFs::from_all(abi);
-    let read = AccessFs::from_read(abi);
+    let read_no_exec = AccessFs::ReadFile | AccessFs::ReadDir;
+    let read_exec = read_no_exec | AccessFs::Execute;
     let mut rules = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(all)?
         .create()?;
-    rules = rules.add_rule(PathBeneath::new(PathFd::new(&scratch)?, read))?;
+    // W^X: scratch holds writable scratch_files, so it must never grant Execute.
+    rules = rules.add_rule(PathBeneath::new(PathFd::new(&scratch)?, read_no_exec))?;
     for path in &profile.scratch_files {
         let path = std::fs::canonicalize(path)?;
         if !path.starts_with(&scratch) || !path.is_file() {
@@ -389,10 +393,23 @@ fn apply(
         if !path.is_absolute() || profile.private_root.starts_with(&path) {
             return Err("read grant exposes private kernel state".into());
         }
-        let rights = if path.is_file() {
-            read & (AccessFs::ReadFile | AccessFs::Execute)
+        let rights: landlock::BitFlags<AccessFs> = if path.is_file() {
+            AccessFs::ReadFile.into()
         } else {
-            read
+            read_no_exec
+        };
+        rules = rules.add_rule(PathBeneath::new(PathFd::new(&path)?, rights))?;
+    }
+    for path in &profile.runtime_roots {
+        let path = std::fs::canonicalize(path)?;
+        super::runtime_history::check_protected(&profile.private_root, &path)?;
+        if !path.is_absolute() || profile.private_root.starts_with(&path) {
+            return Err("runtime root grant exposes private kernel state".into());
+        }
+        let rights = if path.is_file() {
+            AccessFs::ReadFile | AccessFs::Execute
+        } else {
+            read_exec
         };
         rules = rules.add_rule(PathBeneath::new(PathFd::new(&path)?, rights))?;
     }
@@ -741,6 +758,7 @@ mod tests {
             scratch: PathBuf::from("/tmp/nofy-test/scratch"),
             scratch_files: vec![],
             read_only: vec![],
+            runtime_roots: vec![],
             local_paths: vec![],
             directories: vec![],
             private_root: PathBuf::from("/tmp/nofy-test"),

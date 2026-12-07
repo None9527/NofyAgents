@@ -24,10 +24,13 @@ fn check_regular_file(path: &Path, must_exist: bool) -> Result<()> {
 
 fn open(path: &Path, create: bool) -> Result<Connection> {
     let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-    let effective = mode.effective_db_path(path);
-    check_regular_file(&effective, !create)?;
-    let conn = mode.open(&effective).map_err(storage)?;
-    check_regular_file(&effective, true)?;
+    check_regular_file(path, !create)?;
+    let conn = if create {
+        mode.open_exact(path).map_err(storage)?
+    } else {
+        mode.open_exact_existing(path).map_err(storage)?
+    };
+    check_regular_file(path, true)?;
     conn.busy_timeout(Duration::from_secs(2)).map_err(storage)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(storage)?;

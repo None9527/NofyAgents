@@ -1,9 +1,17 @@
 //! A detached owner outlives the calling future until physical work is gone.
 use super::*;
-use std::{collections::BTreeMap, process::Stdio, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    process::Stdio,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -25,11 +33,14 @@ pub struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
+const MAX_OWNERS: u32 = 2;
+
 #[derive(Clone)]
 pub(super) struct Workers(Arc<WorkerState>);
 struct WorkerState {
     gate: Mutex<()>,
     stop: CancellationToken,
+    quiescing: AtomicBool,
     tasks: TaskTracker,
     slots: Arc<Semaphore>,
 }
@@ -38,9 +49,31 @@ impl Default for Workers {
         Self(Arc::new(WorkerState {
             gate: Mutex::new(()),
             stop: CancellationToken::new(),
+            quiescing: AtomicBool::new(false),
             tasks: TaskTracker::new(),
-            slots: Arc::new(Semaphore::new(2)),
+            slots: Arc::new(Semaphore::new(MAX_OWNERS as usize)),
         }))
+    }
+}
+
+/// Exclusive maintenance hold over the process-tree supervisor.
+///
+/// While alive, no active owners exist and new launches are paused; dropping
+/// the guard restores normal admission without shutting down the manager.
+pub struct QuiesceGuard {
+    _permits: OwnedSemaphorePermit,
+    state: Arc<WorkerState>,
+}
+impl Drop for QuiesceGuard {
+    fn drop(&mut self) {
+        self.state.quiescing.store(false, Ordering::Release);
+    }
+}
+
+struct QuiesceFlagReset(Arc<WorkerState>);
+impl Drop for QuiesceFlagReset {
+    fn drop(&mut self) {
+        self.0.quiescing.store(false, Ordering::Release);
     }
 }
 const MAX_CLEANUP_ATTEMPTS: usize = 12;
@@ -62,6 +95,9 @@ impl Workers {
         let _gate = self.0.gate.lock().map_err(unavailable)?;
         if self.stopped() {
             return Err(unavailable("manager is shutting down"));
+        }
+        if self.0.quiescing.load(Ordering::Acquire) {
+            return Err(unavailable("manager is quiescing for maintenance"));
         }
         let slot = self
             .0
@@ -88,12 +124,59 @@ impl Workers {
                 unavailable("physical owners have not drained; records and resources retained")
             })
     }
+    async fn quiesce(&self) -> Result<QuiesceGuard> {
+        {
+            let _gate = self.0.gate.lock().map_err(unavailable)?;
+            if self.stopped() {
+                return Err(unavailable("manager is shutting down"));
+            }
+            if self.0.quiescing.swap(true, Ordering::AcqRel) {
+                return Err(unavailable("manager is already quiescing"));
+            }
+        }
+        let reset = QuiesceFlagReset(self.0.clone());
+        let permits = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.0.slots.clone().acquire_many_owned(MAX_OWNERS),
+        )
+        .await
+        .map_err(|_| {
+            unavailable("physical owners have not quiesced; records and resources retained")
+        })?
+        .map_err(|_| unavailable("manager is shutting down"))?;
+        if self.stopped() {
+            return Err(unavailable("manager is shutting down"));
+        }
+        std::mem::forget(reset);
+        Ok(QuiesceGuard {
+            _permits: permits,
+            state: self.0.clone(),
+        })
+    }
 }
 impl Manager {
     /// Stop admission and request cancellation. Use `drain` before disposing
     /// an embedded runtime; this nonblocking call does not claim completion.
     pub fn shutdown(&self) {
         self.workers.stop();
+    }
+    /// Temporarily pause new process-tree launches and wait for in-flight
+    /// owners to finish, returning a guard whose drop resumes normal service.
+    pub async fn quiesce(&self) -> Result<QuiesceGuard> {
+        let guard = self.workers.quiesce().await?;
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            manager.recover()?;
+            if manager.pending()? != 0 {
+                return Err(unavailable(
+                    "durable physical owners remain; quiesce is not complete",
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(unavailable)??;
+        Ok(guard)
     }
     pub async fn drain(&self) -> Result<()> {
         self.workers.drain().await?;

@@ -248,6 +248,7 @@ impl Loader {
             scratch: scratch.path().into(),
             scratch_files: vec![],
             read_only: vec![],
+            runtime_roots: vec![],
             local_paths: vec![],
             directories: vec![],
             private_root: self.private_root.clone(),

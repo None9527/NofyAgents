@@ -365,6 +365,9 @@ fn binding(
                             "program-tool",
                             "hooks",
                             "required_policy",
+                            "governance",
+                            "context_policy",
+                            "recipe",
                         ]
                         .contains(&s)
                     }) =>
@@ -375,4 +378,85 @@ fn binding(
         }
     }
     Err(failure("retained composition nesting exceeds limit"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::{AgentDefinition, CompilationSnapshot, DefinitionSettings};
+    use crate::registry::{ModuleDescriptor, ModuleKind, ModuleRef};
+
+    fn sample_agent_binding() -> String {
+        let module = ResolvedModule {
+            definition: ModuleDefinition {
+                reference: ModuleRef::new("model", "1"),
+                factory: "model.test".into(),
+                config: serde_json::json!({}),
+                dependencies: Default::default(),
+            },
+            factory: ModuleDescriptor {
+                factory: "model.test".into(),
+                revision: "1".into(),
+                kind: ModuleKind::Model,
+                config_schema: serde_json::json!({"type": "object"}),
+                input_schema: None,
+                output_schema: None,
+                required_capabilities: Default::default(),
+                dependencies: Default::default(),
+            },
+            resource_identity: None,
+        };
+        let snapshot = CompilationSnapshot {
+            version: 1,
+            agent: AgentDefinition {
+                schema_version: 1,
+                name: "agent".into(),
+                model: ModuleRef::new("model", "1"),
+                prompt: ModuleRef::new("prompt", "1"),
+                session_policy: None,
+                tool_packs: vec![],
+                policies: vec![],
+                tool_sources: vec![],
+                context_sources: vec![],
+                context_policies: vec![],
+                governance: vec![],
+                recipe: None,
+                middleware: vec![],
+                hooks: vec![],
+                checkpointer: None,
+                bindings: vec![],
+                settings: DefinitionSettings::default(),
+            },
+            modules: vec![module],
+            required_policies: vec![],
+            required_governance: vec![],
+        };
+        let revision = serde_json::to_string(&snapshot).unwrap();
+        serde_json::to_string(&("base-agent", revision)).unwrap()
+    }
+
+    #[test]
+    fn binding_unwraps_governance_context_policy_and_recipe_tags() {
+        let origin = RetentionOrigin {
+            kind: "checkpoint".into(),
+            key: "cp-1".into(),
+            slot: "composition".into(),
+        };
+        let mut wrapped = sample_agent_binding();
+        for tag in ["governance", "context_policy", "recipe"] {
+            wrapped = serde_json::to_string(&(wrapped, tag, "payload-digest")).unwrap();
+        }
+        let mut seen = 0usize;
+        let decoded = binding(&wrapped, &origin, &mut |_, defs| {
+            seen += defs.len();
+            Ok(())
+        })
+        .unwrap();
+        assert!(decoded);
+        assert_eq!(seen, 1);
+
+        let unknown = serde_json::to_string(&(wrapped, "unknown_wrapper_tag", "x")).unwrap();
+        let decoded_unknown = binding(&unknown, &origin, &mut |_, _| Ok(())).unwrap();
+        assert!(!decoded_unknown);
+    }
 }

@@ -41,6 +41,10 @@ pub(super) fn confinement(profile: &isolation::Profile) -> Confinement {
     let mut files = Filesystem::default();
     files.read_only.push(profile.scratch.clone());
     files.read_only.extend(profile.read_only.iter().cloned());
+    for root in &profile.runtime_roots {
+        files.read_only.push(root.clone());
+        files.executable.push(root.clone());
+    }
     files
         .read_write
         .extend(profile.scratch_files.iter().cloned());
@@ -1212,6 +1216,7 @@ mod tests {
             scratch: "/private/loader/scratch/job".into(),
             scratch_files: vec!["/private/loader/scratch/job/out".into()],
             read_only: vec!["/usr/share/dict".into()],
+            runtime_roots: vec![],
             local_paths: vec![],
             directories: vec![],
             private_root: "/private".into(),

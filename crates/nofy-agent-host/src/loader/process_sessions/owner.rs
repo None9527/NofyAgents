@@ -120,6 +120,9 @@ impl Manager {
             if self.0.stop.is_cancelled() {
                 return Err(unavailable("manager is stopping"));
             }
+            if self.0.quiescing.load(Ordering::Acquire) {
+                return Err(unavailable("manager is quiescing for maintenance"));
+            }
             if let Some(existing) = self
                 .0
                 .entries

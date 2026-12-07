@@ -134,8 +134,38 @@ impl JournalMode {
 
     /// Open (or create) a read-write connection with this journal mode
     /// applied, at [`Self::effective_db_path`] (per-host on network mounts).
+    ///
+    /// Intended for **rebuildable indexes/caches** where each host starting
+    /// fresh on a network mount is acceptable. Authoritative durable stores
+    /// MUST use [`Self::open_exact`] so hostname changes or container restarts
+    /// never silently fork onto an empty database.
     pub fn open(self, db_path: &Path) -> rusqlite::Result<rusqlite::Connection> {
         let conn = rusqlite::Connection::open(self.effective_db_path(db_path))?;
+        self.apply_with_retry(&conn)?;
+        Ok(conn)
+    }
+
+    /// Open (or create) an **authoritative durable** SQLite database at its
+    /// exact `db_path` without per-host `.h-<host>` filename rewriting.
+    ///
+    /// Network and FUSE mounts still use `TRUNCATE` rollback journaling so
+    /// WAL `-shm` is never mmap'd, while preserving one canonical filename
+    /// across container restarts and hostname changes.
+    pub fn open_exact(self, db_path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+        let conn = rusqlite::Connection::open(db_path)?;
+        self.apply_with_retry(&conn)?;
+        Ok(conn)
+    }
+
+    /// Open an existing **authoritative durable** SQLite database read-write
+    /// at its exact `db_path` without creating a missing file or applying
+    /// per-host filename rewriting.
+    pub fn open_exact_existing(self, db_path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+        use rusqlite::OpenFlags;
+        let conn = rusqlite::Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         self.apply_with_retry(&conn)?;
         Ok(conn)
     }
@@ -215,17 +245,48 @@ impl JournalMode {
     /// `busy_timeout` first, or use [`Self::apply_with_retry`] (as
     /// [`Self::open`] does), which also rides out the fail-fast paths.
     pub fn apply(self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let is_memory = conn.path().is_none_or(str::is_empty);
         match self {
-            Self::Wal => conn.pragma_update(None, "journal_mode", "WAL"),
+            Self::Wal => {
+                let returned: String =
+                    conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+                if !is_memory && !returned.eq_ignore_ascii_case("wal") {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some(format!(
+                            "SQLite journal_mode remained '{returned}' instead of 'wal'"
+                        )),
+                    ));
+                }
+                Ok(())
+            }
             Self::Truncate => {
                 // EXCLUSIVE locking keeps the wal-index in heap memory, so
                 // converting an already-WAL-stamped DB never mmaps a `-shm`
                 // that a peer NFS client may be rebuilding (SIGBUS).
                 conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-                conn.pragma_update(None, "journal_mode", "TRUNCATE")?;
-                // Legal only after leaving WAL; the exclusive lock is released
-                // by the caller's next database access (e.g. schema init).
-                conn.pragma_update(None, "locking_mode", "NORMAL")
+                let convert: rusqlite::Result<String> =
+                    conn.query_row("PRAGMA journal_mode=TRUNCATE", [], |row| row.get(0));
+                // Always restore NORMAL locking mode and issue a lightweight
+                // read to release the EXCLUSIVE file lock immediately — even
+                // if conversion failed — so no exclusive lock lingers.
+                let restore = conn.pragma_update(None, "locking_mode", "NORMAL");
+                let release = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()));
+                let returned = convert?;
+                restore?;
+                match release {
+                    Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                    Err(err) => return Err(err),
+                }
+                if !is_memory && !returned.eq_ignore_ascii_case("truncate") {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some(format!(
+                            "SQLite journal_mode remained '{returned}' instead of 'truncate'"
+                        )),
+                    ));
+                }
+                Ok(())
             }
         }
     }
@@ -937,5 +998,57 @@ mod tests {
         let base = path.display().to_string();
         assert!(!std::fs::exists(format!("{base}-wal")).unwrap());
         assert!(!std::fs::exists(format!("{base}-shm")).unwrap());
+    }
+
+    #[test]
+    fn open_exact_never_rewrites_filename_in_truncate_mode() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("authoritative.sqlite");
+        let conn = JournalMode::Truncate.open_exact(&path).unwrap();
+        assert_eq!(journal_mode(&conn), "truncate");
+        conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('canon');")
+            .unwrap();
+        drop(conn);
+
+        assert!(path.is_file());
+        let per_host = JournalMode::Truncate.effective_db_path(&path);
+        assert_ne!(per_host, path);
+        assert!(!per_host.exists());
+
+        let existing = JournalMode::Truncate.open_exact_existing(&path).unwrap();
+        let val: String = existing
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "canon");
+        assert!(
+            JournalMode::Truncate
+                .open_exact_existing(&tmp.path().join("missing.sqlite"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn truncate_apply_immediately_releases_exclusive_lock_for_peer_connections() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("shared.sqlite");
+        {
+            let seed = JournalMode::Wal.open_exact(&path).unwrap();
+            seed.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('seed');")
+                .unwrap();
+        }
+        // Convert WAL -> TRUNCATE on conn1 and keep conn1 idle WITHOUT running
+        // any follow-up SQL query on conn1.
+        let conn1 = JournalMode::Truncate.open_exact(&path).unwrap();
+        assert_eq!(journal_mode(&conn1), "truncate");
+
+        // A peer connection with zero busy timeout must immediately read and
+        // write without hitting SQLITE_BUSY from a lingering EXCLUSIVE lock.
+        let peer = rusqlite::Connection::open(&path).unwrap();
+        peer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let val: String = peer.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "seed");
+        peer.execute("INSERT INTO t VALUES ('peer')", []).unwrap();
+        drop(peer);
+        drop(conn1);
     }
 }

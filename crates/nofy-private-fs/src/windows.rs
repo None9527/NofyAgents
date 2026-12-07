@@ -32,9 +32,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, OPEN_EXISTING, READ_CONTROL,
     },
     System::{
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
@@ -127,8 +128,9 @@ fn sid_text(sid: PSID) -> io::Result<String> {
     while unsafe { *text.add(length) } != 0 {
         length += 1;
     }
-    // SAFETY: `text` is `length` valid UTF-16 units, freed once, right after the copy.
+    // SAFETY: `text` is `length` valid UTF-16 units, copied right before freeing.
     let result = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+    // SAFETY: `text` was allocated by ConvertSidToStringSidW and is freed once here.
     unsafe { LocalFree(text as _) };
     Ok(result)
 }
@@ -188,6 +190,38 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<OwnedHandle> {
     verify_private(path, true)
 }
 
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+}
+
+fn reparse_tag_of_handle(handle: *mut core::ffi::c_void) -> io::Result<u32> {
+    // SAFETY: `FILE_ATTRIBUTE_TAG_INFO` is plain data for which all-zero is valid.
+    let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is live for this call and `tag_info` is writable for its exact size.
+    let queried = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if queried == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(tag_info.ReparseTag)
+}
+
+/// Check an already-open file handle directly without re-opening by path,
+/// closing the path TOCTOU window after `open_no_follow`.
+pub(crate) fn verify_private_open_file(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    let handle = std::os::windows::io::AsRawHandle::as_raw_handle(file);
+    verify_private_handle(handle, path, false)
+}
+
 /// Check that `path` is a directory (or a file) nobody but the user can use, and
 /// return a handle on it. A directory is held open without delete sharing so it
 /// cannot be swapped for a junction after the check; a file is not held at all.
@@ -217,6 +251,15 @@ pub(crate) fn verify_private(path: &Path, directory: bool) -> io::Result<OwnedHa
     }
     // SAFETY: CreateFileW succeeded, so `handle` is a handle this code owns.
     let guard = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+    verify_private_handle(handle, path, directory)?;
+    Ok(guard)
+}
+
+fn verify_private_handle(
+    handle: *mut core::ffi::c_void,
+    path: &Path,
+    directory: bool,
+) -> io::Result<()> {
     // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value to overwrite.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `handle` is open and `info` is valid for the call.
@@ -224,7 +267,10 @@ pub(crate) fn verify_private(path: &Path, directory: bool) -> io::Result<OwnedHa
         return Err(io::Error::last_os_error());
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(denied(path, "it is a junction or symbolic link"));
+        let tag = reparse_tag_of_handle(handle)?;
+        if !is_cloud_reparse_tag(tag) {
+            return Err(denied(path, "it is a junction or symbolic link"));
+        }
     }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
         return Err(denied(
@@ -275,8 +321,7 @@ pub(crate) fn verify_private(path: &Path, directory: bool) -> io::Result<OwnedHa
     );
     // SAFETY: the descriptor was allocated by GetSecurityInfo.
     unsafe { LocalFree(descriptor as _) };
-    verdict.map_err(|reason| denied(path, reason))?;
-    Ok(guard)
+    verdict.map_err(|reason| denied(path, reason))
 }
 
 /// The rule, apart from the system calls that feed it. The owner must be the user

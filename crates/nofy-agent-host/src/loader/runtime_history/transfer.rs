@@ -185,7 +185,7 @@ impl Control {
             return Err(unavailable());
         }
         let db = nofy_sqlite_journal::JournalMode::for_db_path(&pointer.active.path)
-            .open_readonly(&pointer.active.path)
+            .open_readonly_exact(&pointer.active.path)
             .map_err(storage::unavailable)?;
         let live: bool = db
             .query_row(

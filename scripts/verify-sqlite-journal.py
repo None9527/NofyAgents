@@ -30,32 +30,23 @@ CRATES_DIR = ROOT / "crates"
 # Per-file ratchet ceilings for central exact-path wrappers. Counts may only
 # decrease; adding a new file or exceeding a ceiling fails the gate.
 ALLOWLIST: dict[str, dict[str, tuple[int, str]]] = {
-    "raw_open": {
-        "crates/nofy-agent-runtime/src/durable.rs": (
-            2,
-            "central exact-path connect/open_readonly_exact wrappers enforcing "
-            "JournalMode::for_db_path + apply_with_retry/busy_timeout without "
-            "passing SQLITE_OPEN_CREATE or rewriting pinned snapshot paths",
-        ),
-    },
+    "raw_open": {},
     "hardcoded_wal": {},
 }
 
 # Exact-path wrapper files permitted to call `Connection::open_with_flags` MUST
 # still route through `JournalMode::for_db_path` and `apply_with_retry`.
-EXACT_PATH_WRAPPERS = {
-    "crates/nofy-agent-runtime/src/durable.rs",
-}
+EXACT_PATH_WRAPPERS: set[str] = set()
 
 PATTERNS: dict[str, tuple[re.Pattern[str], str]] = {
     "raw_open": (
         re.compile(r"\b(?:rusqlite\s*::\s*)?Connection\s*::\s*open\w*\s*\("),
-        "use `nofy_sqlite_journal::JournalMode::for_db_path(path).open(...)` or `.open_readonly(...)`",
+        "use `nofy_sqlite_journal::JournalMode::for_db_path(path).open(...)` / `.open_exact(...)` / `.open_readonly_exact(...)`",
     ),
     "hardcoded_wal": (
         re.compile(
             r"\bJournalMode\s*::\s*Wal\s*\.\s*"
-            r"(?:open|open_readonly|open_readonly_until|apply|apply_with_retry|apply_with_retry_until)\s*\("
+            r"(?:open|open_exact|open_exact_existing|open_readonly|open_readonly_until|open_readonly_exact|apply|apply_with_retry|apply_with_retry_until)\s*\("
         ),
         "use `JournalMode::for_db_path(path)` instead of hardcoding `JournalMode::Wal`",
     ),

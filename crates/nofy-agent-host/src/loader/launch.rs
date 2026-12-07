@@ -10,7 +10,7 @@ pub(super) struct Launch {
     pub program: InstalledProgram,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub read_only: Vec<PathBuf>,
+    pub runtime_roots: Vec<PathBuf>,
     pub local_paths: Vec<local::Mount>,
 }
 fn utf8(path: &Path) -> Result<String> {
@@ -57,7 +57,7 @@ impl RuntimeSource {
                         .map_err(|e| HostError::Unavailable(e.to_string()))?,
                     args,
                     env: manifest.environment(&root)?,
-                    read_only: vec![root],
+                    runtime_roots: vec![root],
                     local_paths: vec![],
                 })
             }
@@ -68,7 +68,7 @@ impl RuntimeSource {
                         .map_err(|e| HostError::Unavailable(e.to_string()))?,
                     args: config.prefix_args.clone(),
                     env: config.env.clone(),
-                    read_only: vec![],
+                    runtime_roots: vec![],
                     local_paths: config.paths.clone(),
                 })
             }

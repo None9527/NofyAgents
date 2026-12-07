@@ -10,6 +10,9 @@ pub(super) fn guarded_command(call: &ToolCall) -> Result<bool, Error> {
         return Ok(false);
     }
     let analysis = crate::policy::command::analyze_command(command)?;
+    if analysis.dynamic {
+        return Ok(true);
+    }
     Ok(analysis.commands.iter().any(|words| {
         let Some(program) = words.first() else {
             return false;
@@ -66,12 +69,35 @@ fn git_command(args: &[String]) -> bool {
     let mut position = 0;
     while let Some(arg) = args.get(position) {
         match arg.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => {
-                position += 2
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--exec-path" | "--super-prefix" => position += 2,
+            "--no-pager"
+            | "-P"
+            | "--paginate"
+            | "-p"
+            | "--bare"
+            | "--no-optional-locks"
+            | "--no-replace-objects"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs" => position += 1,
+            "--help" | "-h" | "--version" | "-v" | "--html-path" | "--man-path" | "--info-path" => {
+                return false;
             }
-            "--no-pager" | "-P" | "--paginate" | "-p" | "--bare" | "--no-optional-locks" => {
-                position += 1
+            other
+                if other.starts_with("--git-dir=")
+                    || other.starts_with("--work-tree=")
+                    || other.starts_with("--namespace=")
+                    || other.starts_with("--config-env=")
+                    || other.starts_with("--exec-path=")
+                    || other.starts_with("--super-prefix=")
+                    || (other.len() > 2
+                        && (other.starts_with("-C") || other.starts_with("-c"))) =>
+            {
+                position += 1;
             }
+            other if other.starts_with('-') => return true,
             _ => break,
         }
     }
@@ -148,6 +174,23 @@ mod tests {
             ("find . -delete", true),
             ("mount", false),
             ("dd if=input of=output", true),
+            // Dynamic wrappers / substitutions / env assignments fail closed in guarded mode.
+            ("sudo rm -rf /tmp/x", true),
+            ("env rm -rf /tmp/x", true),
+            ("FOO=1 rm -rf /tmp/x", true),
+            ("eval 'rm -rf /tmp/x'", true),
+            ("xargs rm -rf", true),
+            ("nohup rm -rf /tmp/x", true),
+            ("echo $(rm -rf /tmp/x)", true),
+            ("bash -c 'rm -rf /tmp/x' _", true),
+            // Git global options using '=' or glued short forms must not bypass risk rules.
+            ("git --git-dir=.git reset --hard HEAD", true),
+            ("git --work-tree=. clean -fd", true),
+            ("git -C. clean -fd", true),
+            ("git -cuser.name=x push --force origin main", true),
+            ("git --git-dir=.git status", false),
+            ("git --version", false),
+            ("git --unknown-flag reset --hard", true),
         ] {
             let call = ToolCall {
                 id: "command".into(),

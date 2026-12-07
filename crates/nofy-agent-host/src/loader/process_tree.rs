@@ -22,7 +22,7 @@ use cgroup::Job;
 #[cfg(target_os = "linux")]
 pub use cgroup::Manager;
 #[cfg(target_os = "linux")]
-pub use supervisor::{Invocation, Output};
+pub use supervisor::{Invocation, Output, QuiesceGuard};
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 

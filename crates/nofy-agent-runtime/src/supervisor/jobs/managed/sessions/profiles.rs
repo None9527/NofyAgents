@@ -123,12 +123,63 @@ pub(super) fn profile(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Resu
         return Err(Error::Checkpoint("session profile identity changed".into()));
     }
     if value.policy_revision == 0 {
-        let (_, _, saved, _) = load(tx, &binding.session.root_run_id)?
-            .ok_or_else(|| Error::Checkpoint("session origin missing".into()))?;
-        let expected = policy::agent_snapshot(&saved.submission.snapshot)
-            .map(|s| policy::Frozen::from_snapshot(s, &binding.session.release))
-            .transpose()?
-            .flatten();
+        let branch_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT digest,payload FROM agent_runtime_session_branches WHERE session_id=?1",
+                [&binding.session.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let expected = if let Some((branch_hash, branch_payload)) = branch_row {
+            let branch: super::branches::SessionBranch =
+                serde_json::from_str(&branch_payload).map_err(db_error)?;
+            if branch.protocol != "nofy.session-branch/v1"
+                || branch.session_id != binding.session.id
+                || branch.root_run_id != binding.session.root_run_id
+                || content_digest(&branch)? != branch_hash
+            {
+                return Err(Error::Checkpoint(
+                    "session branch lineage identity changed".into(),
+                ));
+            }
+            let op = commands::operation(tx, &branch.command_id)?
+                .ok_or_else(|| Error::Checkpoint("session branch start command missing".into()))?;
+            if op.receipt.session_id != value.session_id
+                || !matches!(
+                    op.receipt.operation.as_str(),
+                    "session.fork" | "session.rewind"
+                )
+                || !matches!(op.receipt.phase.as_str(), "prepared" | "applied")
+            {
+                return Err(Error::Checkpoint(
+                    "session branch start receipt changed".into(),
+                ));
+            }
+            let prepared = op
+                .prepared
+                .as_ref()
+                .ok_or_else(|| Error::Checkpoint("session branch start policy missing".into()))?;
+            let seed = prepared
+                .branch
+                .as_ref()
+                .ok_or_else(|| Error::Checkpoint("session branch seed missing".into()))?;
+            if serde_json::to_value(&prepared.policy).map_err(db_error)?
+                != serde_json::to_value(&seed.policy).map_err(db_error)?
+            {
+                return Err(Error::Checkpoint(
+                    "initial session policy origin changed".into(),
+                ));
+            }
+            seed.policy.clone()
+        } else {
+            let (_, _, saved, _) = load(tx, &binding.session.root_run_id)?
+                .ok_or_else(|| Error::Checkpoint("session origin missing".into()))?;
+            policy::agent_snapshot(&saved.submission.snapshot)
+                .map(|s| policy::Frozen::from_snapshot(s, &binding.session.release))
+                .transpose()?
+                .flatten()
+        };
         if serde_json::to_value(&expected).map_err(db_error)?
             != serde_json::to_value(&value.policy).map_err(db_error)?
             || value.last_policy_command.is_some()

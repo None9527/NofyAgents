@@ -193,9 +193,7 @@ impl Control {
             {
                 return Err(unavailable());
             }
-            let mode = nofy_sqlite_journal::JournalMode::for_db_path(origin);
-            let effective = mode.effective_db_path(origin);
-            let file = effective.file_name().ok_or_else(unavailable)?;
+            let file = origin.file_name().ok_or_else(unavailable)?;
             let value = Authority {
                 protocol: PROTOCOL.into(),
                 authority: format!(
@@ -206,7 +204,7 @@ impl Control {
                             .as_bytes()
                     )
                 ),
-                identity: effective.to_string_lossy().into_owned(),
+                identity: origin.to_string_lossy().into_owned(),
                 origin: host_root.join(file),
             };
             storage::atomic(&authority_file, &encoded(&value)?, 0o600, false)?;
@@ -401,8 +399,7 @@ impl Control {
             .join(".nofy-runtime-history")
             .join(storage::hash(self.authority.authority.as_bytes()))
             .join(generation);
-        let path = nofy_sqlite_journal::JournalMode::for_db_path(&directory.join("runtime.sqlite"))
-            .effective_db_path(&directory.join("runtime.sqlite"));
+        let path = directory.join("runtime.sqlite");
         Ok(Binding {
             backend: backend.clone(),
             generation: generation.into(),

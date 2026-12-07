@@ -375,11 +375,10 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(internal_error)?;
         }
         let mode = JournalMode::for_db_path(path);
-        let effective = mode.effective_db_path(path);
-        if !create && !effective.try_exists().map_err(internal_error)? {
+        if !create && !path.try_exists().map_err(internal_error)? {
             return Ok(None);
         }
-        let db = mode.open(path).map_err(internal_error)?;
+        let db = mode.open_exact(path).map_err(internal_error)?;
         if !create {
             let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nofy_service_undo_v1')", [], |row| row.get(0)).map_err(internal_error)?;
             if !exists {

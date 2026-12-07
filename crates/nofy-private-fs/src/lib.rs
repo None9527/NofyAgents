@@ -131,8 +131,9 @@ fn verify_private_dir_metadata(metadata: &std::fs::Metadata) -> io::Result<()> {
 }
 
 /// Fail unless an already-opened regular file handle is closed to everyone but
-/// its owner. On Unix this checks the open descriptor directly via `fstat`,
-/// avoiding a path TOCTOU window after `open_no_follow`.
+/// its owner. Checks the open descriptor/handle directly (`fstat` on Unix,
+/// handle info + `GetSecurityInfo` on Windows), avoiding a path TOCTOU window
+/// after `open_no_follow`.
 pub fn verify_private_open_file(file: &std::fs::File, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -142,8 +143,7 @@ pub fn verify_private_open_file(file: &std::fs::File, path: &Path) -> io::Result
     }
     #[cfg(windows)]
     {
-        let _ = file;
-        windows::verify_private(path, false).map(|_handle| ())
+        windows::verify_private_open_file(file, path)
     }
 }
 

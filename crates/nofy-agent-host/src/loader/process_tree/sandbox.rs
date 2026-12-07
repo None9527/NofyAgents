@@ -539,10 +539,13 @@ fn open_nofollow_optional(dir: &File, name: &str) -> std::io::Result<Option<File
     Ok(Some(unsafe { File::from_raw_fd(fd) }))
 }
 fn protect_mandatory_paths(source: &File, target: &Path) -> std::io::Result<()> {
+    let mut pinned_ancestors = std::collections::BTreeSet::<PathBuf>::new();
+    let mut protected_files = std::collections::BTreeSet::<PathBuf>::new();
     for relative in nofy_isolation::MANDATORY_PROTECTED {
         let components: Vec<&str> = relative.split('/').collect();
         let mut current: Option<File> = None;
         let mut missing = false;
+        let mut current_rel = PathBuf::new();
         for (index, component) in components.iter().enumerate() {
             let parent = current.as_ref().unwrap_or(source);
             let Some(next) = open_nofollow_optional(parent, component)? else {
@@ -555,10 +558,62 @@ fn protect_mandatory_paths(source: &File, target: &Path) -> std::io::Result<()> 
                     "mandatory protected path {relative} cannot be a symlink"
                 )));
             }
+            current_rel.push(component);
             let is_last = index + 1 == components.len();
-            if !is_last && !meta.is_dir() {
-                missing = true;
-                break;
+            if !is_last {
+                let ancestor_target = target.join(&current_rel);
+                if meta.is_file() {
+                    // Protect non-directory gitdir pointer files (e.g. `.git` in worktrees)
+                    // read-only so the guest cannot redirect hooks/config elsewhere.
+                    if protected_files.insert(ancestor_target.clone()) {
+                        let target_meta = std::fs::symlink_metadata(&ancestor_target)?;
+                        if target_meta.file_type().is_symlink()
+                            || target_meta.dev() != meta.dev()
+                            || target_meta.ino() != meta.ino()
+                        {
+                            return Err(std::io::Error::other(format!(
+                                "mandatory protected ancestor {relative} changed before mount"
+                            )));
+                        }
+                        mount(
+                            Some(&fd_path(&next)),
+                            &ancestor_target,
+                            None,
+                            libc::MS_BIND,
+                            None,
+                        )?;
+                        attributes(&ancestor_target, true, true, true)?;
+                    }
+                    missing = true;
+                    break;
+                }
+                if !meta.is_dir() {
+                    missing = true;
+                    break;
+                }
+                // Bind-mount existing ancestor directories (e.g. `.git`, `.claude`) onto
+                // themselves RW+noexec+nodev so Linux VFS rejects `rename`/`rmdir` on the
+                // ancestor with EBUSY while preserving normal writes to sibling entries
+                // such as `.git/index` and `.git/objects`.
+                if pinned_ancestors.insert(ancestor_target.clone()) {
+                    let target_meta = std::fs::symlink_metadata(&ancestor_target)?;
+                    if target_meta.file_type().is_symlink()
+                        || target_meta.dev() != meta.dev()
+                        || target_meta.ino() != meta.ino()
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "mandatory protected ancestor {relative} changed before mount"
+                        )));
+                    }
+                    mount(
+                        Some(&fd_path(&next)),
+                        &ancestor_target,
+                        None,
+                        libc::MS_BIND,
+                        None,
+                    )?;
+                    attributes(&ancestor_target, false, true, true)?;
+                }
             }
             current = Some(next);
         }

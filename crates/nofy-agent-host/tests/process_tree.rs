@@ -785,16 +785,24 @@ fn single_process_isolation_blocks_signal_escapes_and_hides_profile_from_cmdline
     let scratch = private_root.join("scratch");
     fs::create_dir(&scratch).unwrap();
     let mut read_only = Vec::new();
-    for path in ["/usr", "/lib", "/lib64", "/etc/ld.so.cache"] {
+    let mut runtime_roots = Vec::new();
+    for path in ["/usr", "/lib", "/lib64"] {
         let p = Path::new(path);
         if p.exists() {
-            read_only.push(fs::canonicalize(p).unwrap());
+            runtime_roots.push(fs::canonicalize(p).unwrap());
         }
     }
+    if Path::new("/etc/ld.so.cache").exists() {
+        read_only.push(fs::canonicalize("/etc/ld.so.cache").unwrap());
+    }
+    let readonly_bin_dir = private_root.join("readonly-data");
+    fs::create_dir(&readonly_bin_dir).unwrap();
+    read_only.push(readonly_bin_dir.clone());
     let profile = json!({
         "scratch": scratch,
         "scratch_files": [],
         "read_only": read_only,
+        "runtime_roots": runtime_roots,
         "private_root": private_root,
         "parent_pid": std::process::id(),
         "cpu_seconds": 5,
@@ -905,6 +913,40 @@ print(json.dumps({{"ok": True}}))
     );
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], true);
+
+    // 3. Enforce W^X: neither writable `scratch` nor non-executable `read_only`
+    // data directories may execute dropped binaries/scripts under Landlock.
+    use std::os::unix::fs::PermissionsExt;
+    for dropped in [
+        scratch.join("dropped.sh"),
+        readonly_bin_dir.join("dropped.sh"),
+    ] {
+        fs::write(&dropped, "#!/bin/sh\necho pwned\n").unwrap();
+        fs::set_permissions(&dropped, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut wx_cmd = Command::new(HELPER);
+        let wx_profile_arg =
+            nofy_agent_host::loader::isolation::attach_profile_fd(&mut wx_cmd, wire.as_bytes())
+                .unwrap();
+        let wx_out = wx_cmd
+            .arg(nofy_agent_host::loader::isolation::WORKER_ARG)
+            .arg(&wx_profile_arg)
+            .arg(&dropped)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            !wx_out.status.success(),
+            "W^X violation: executing {} unexpectedly succeeded: stdout={}",
+            dropped.display(),
+            String::from_utf8_lossy(&wx_out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&wx_out.stderr);
+        assert!(
+            stderr.contains("Permission denied") || stderr.contains("os error 13"),
+            "expected Landlock EACCES for {}, got stderr={stderr}",
+            dropped.display()
+        );
+    }
 }
 
 #[test]
@@ -1191,6 +1233,11 @@ for rel, child in [('.git/hooks', 'post-checkout'), ('.vscode', 'tasks.json'), (
     assert refused(lambda d=d, c=child: (d / c).write_text('pwned')), f'create {{rel}}/{{child}}'
     assert refused(lambda d=d: d.rmdir()), f'rmdir {{rel}}'
 assert refused(lambda: (root / '.git/hooks/pre-commit').write_text('pwned'))
+# Protected ancestor directories cannot be renamed away to swap out hooks/config,
+# while normal sibling git files (e.g. index) remain writable.
+assert refused(lambda: (root / '.git').rename(root / '.git.moved')), 'rename .git'
+assert refused(lambda: (root / '.claude').rename(root / '.claude.moved')), 'rename .claude'
+(root / '.git/index.test').write_text('ok')
 
 # Seccomp denies metadata/fallocate/userfaultfd syscalls even on writable files.
 libc = ctypes.CDLL(None, use_errno=True)

@@ -56,6 +56,7 @@ impl Worker {
             scratch: loader.prompt_root.clone(),
             scratch_files: vec![],
             read_only: vec![],
+            runtime_roots: vec![],
             local_paths: vec![],
             directories: vec![],
             private_root: loader.private_root.clone(),

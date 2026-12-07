@@ -58,6 +58,7 @@ pub(super) async fn run(
         scratch: loader.prompt_root.clone(),
         scratch_files: vec![],
         read_only: vec![],
+        runtime_roots: vec![],
         directories: vec![],
         private_root: loader.private_root.clone(),
         parent_pid: std::process::id(),

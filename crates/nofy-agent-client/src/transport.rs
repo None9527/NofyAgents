@@ -88,6 +88,12 @@ impl KernelClient {
                 .map_err(|_| Error::new("local_input", "invalid kernel URL"))?;
             path.clear();
             for s in segments {
+                if s.is_empty()
+                    || matches!(*s, "." | "..")
+                    || s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                {
+                    return Err(Error::new("local_input", "invalid kernel URL path segment"));
+                }
                 path.push(s);
             }
         }
@@ -309,4 +315,25 @@ fn missing_native_field(body: &str) -> Option<&str> {
     ]
     .contains(&field)
     .then_some(field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_rejects_dot_empty_slash_and_control_segments() {
+        let client = KernelClient::new("http://127.0.0.1:8080", None, Duration::from_secs(5))
+            .expect("client");
+        for bad in ["", ".", "..", "a/b", "a\\b", "bad\nid", "bad\0id"] {
+            assert!(
+                client.url(&["api", "v1", "sessions", bad], &[]).is_err(),
+                "segment {bad:?} must be rejected"
+            );
+        }
+        let ok = client
+            .url(&["api", "v1", "sessions", "sess-1"], &[])
+            .expect("valid url");
+        assert_eq!(ok.path(), "/api/v1/sessions/sess-1");
+    }
 }
