@@ -1,0 +1,4839 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nofy.local/contracts/nofy.kernel.v1.schema.json",
+  "title": "Nofy CLI/MCP contracts including SessionPolicy",
+  "description": "Contract revision 0.7. Self-describing Agent assembly, scoped collaboration, process sessions, branches, permissions and lifecycle operations.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Result"
+    }
+  ],
+  "$defs": {
+    "WorkList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Root run or background work ID. With no selector the embedded SDK lists the current tree."},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 256, "description": "List foreground turns and session-owned background roots."},
+        "view": {"enum": ["session"], "description": "Use the current session for an embedded query."},
+        "after": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "Opaque cursor from the previous page of this run."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 64, "default": 24, "description": "Maximum number of descendant nodes to return, in addition to the root."}
+      }
+    },
+    "WorkInspect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["work_id"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional root to disambiguate or narrow work_id."},
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional session that must own the selected work."},
+        "work_id": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "Exact work identity returned by work.list or work.start."},
+        "include_result": {"type": "boolean", "description": "Include the bounded output of a completed root, if available."}
+      }
+    },
+    "WorkTargets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {"type":"string","minLength":1,"maxLength":256,"description":"Session whose frozen release grants the background targets. Embedded tooling uses the caller's session."}
+      }
+    },
+    "WorkStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command_id","program","release"],
+      "properties": {
+        "session_id": {"type":"string","minLength":1,"maxLength":256,"description":"Session that will own the work. Embedded tooling uses the caller's session."},
+        "command_id": {"type":"string","minLength":1,"maxLength":256,"description":"Stable start command identity. Replay the same command and input to obtain the same work ID."},
+        "program": {"type":"string","minLength":1,"maxLength":256,"description":"Approved program name returned by work.targets."},
+        "release": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"Exact immutable release digest returned by work.targets."},
+        "text": {"type":"string","minLength":1,"maxLength":65536,"description":"Initial user text for an Agent target."},
+        "parameters": {"description":"Optional JSON value matching the Workflow target's parameters_schema from work.targets. Omit for Agent targets."}
+      }
+    },
+    "WorkWait": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"type":"string","minLength":1,"maxLength":256,"description":"Restrict replay to one execution tree. May be a background work ID."},
+        "session_id": {"type":"string","minLength":1,"maxLength":256,"description":"Session to observe. Embedded tooling defaults to the current session."},
+        "after": {"type":"string","minLength":1,"maxLength":8192,"description":"Watermark from work.list or a previous work.wait in this scope. Omit to replay from the start."},
+        "work_ids": {"type":"array","maxItems":16,"uniqueItems":true,"description":"Optional exact logical work IDs to watch.","items":{"type":"string","minLength":1,"maxLength":1024}},
+        "limit": {"type":"integer","minimum":1,"maximum":64,"description":"Maximum number of committed changes in this response."},
+        "timeout_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Bounded wait for a matching change. Zero polls immediately."}
+      }
+    },
+    "WorkControl": {
+      "type":"object",
+      "additionalProperties":false,
+      "required":["work_id","command_id","expected_revision","action"],
+      "properties": {
+        "run_id":{"type":"string","minLength":1,"maxLength":256,"description":"Optional root to restrict the selected work ID."},
+        "session_id":{"type":"string","minLength":1,"maxLength":256,"description":"Optional session that must own the selected work."},
+        "work_id":{"type":"string","minLength":1,"maxLength":1024,"description":"Exact logical work identity to control."},
+        "command_id":{"type":"string","minLength":1,"maxLength":256,"description":"Stable control command identity for exact replay."},
+        "expected_revision":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Exact revision returned by work.inspect."},
+        "action":{"enum":["cancel","resume","retry_model","human"],"description":"Apply a native control supported by the current work state. Human requires operator authorization."},
+        "ticket_json":{"$ref":"#/$defs/NativeJson","description":"Native tagged RunControlCommand for retry_model, using the exact model retry ticket."},
+        "response_json":{"$ref":"#/$defs/NativeJson","description":"Human response with expected_request, value, and optional workflow_path."}
+      }
+    },
+    "Decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "description": "A non-negative integer written as a decimal string, so values beyond 2^53 keep their precision."
+    },
+    "MaybeDecimal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Decimal"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A decimal string, or null."
+    },
+    "NativeJson": {
+      "type": "string",
+      "minLength": 1,
+      "contentMediaType": "application/json",
+      "description": "Serialized native DTO JSON text, not a nested object. Resolve guide bindings, JSON-serialize native_json_body and place that string in the specified NativeJson field. Native kernel validation remains authoritative; preserve integer precision."
+    },
+    "ModuleRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the module."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version of the module."
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ],
+      "description": "A published module, by id and exact version."
+    },
+    "SourceFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "encoding": {
+          "enum": [
+            "utf8",
+            "base64"
+          ],
+          "description": "How `content` is encoded: plain text (`utf8`) or `base64` for binary data."
+        },
+        "content": {
+          "type": "string",
+          "description": "File content, encoded as `encoding` says."
+        },
+        "executable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether the file is marked executable."
+        }
+      },
+      "required": [
+        "encoding",
+        "content"
+      ],
+      "description": "One file of a source set."
+    },
+    "SourceFiles": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/SourceFile"
+      },
+      "description": "Normalized package-relative paths; semantic validation rejects traversal and special files. No package-size quota."
+    },
+    "Source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "$ref": "#/$defs/SourceFiles",
+          "description": "Files of the source set, keyed by package-relative path."
+        },
+        "declaration": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of the Agent declaration file inside `files`."
+        },
+        "settings_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "Preset settings for the source set, as serialized JSON text."
+        }
+      },
+      "required": [
+        "files",
+        "declaration"
+      ],
+      "description": "A source set: its files, the path of its declaration, and optional preset settings."
+    },
+    "ReadTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "project",
+              "description": "`project` reads a managed project; `source` reads an explicit source set passed inline."
+            },
+            "project_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Id of the managed project."
+            }
+          },
+          "required": [
+            "kind",
+            "project_id"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "source",
+              "description": "`project` reads a managed project; `source` reads an explicit source set passed inline."
+            },
+            "source": {
+              "$ref": "#/$defs/Source",
+              "description": "Explicit source set: its files, its declaration and optional settings."
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ]
+        }
+      ],
+      "description": "What to read: a managed project or an explicit source set passed inline."
+    },
+    "WriteTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "project",
+              "description": "`project` edits a managed project; `source` edits an explicit source set passed inline."
+            },
+            "project_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Id of the managed project."
+            },
+            "expected_revision": {
+              "$ref": "#/$defs/MaybeDecimal",
+              "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+            }
+          },
+          "required": [
+            "kind",
+            "project_id",
+            "expected_revision"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "source",
+              "description": "`project` edits a managed project; `source` edits an explicit source set passed inline."
+            },
+            "source": {
+              "$ref": "#/$defs/Source",
+              "description": "Explicit source set: its files, its declaration and optional settings."
+            },
+            "expected_digest": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Source digest the explicit source set must still have (compare-and-set): the write is refused if it moved on since you read it."
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "expected_digest"
+          ]
+        }
+      ],
+      "description": "What to edit: a managed project (guarded by its revision) or an explicit source set (guarded by its digest)."
+    },
+    "Empty": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
+    "Describe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Limit the answer to one group of the catalog, for example `repository`."
+        },
+        "include_details": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return full operation/factory descriptors. The default summary names exact schema selectors."
+        }
+      },
+      "required": []
+    },
+    "Schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "operation": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Operation to describe, for example `run.start`."
+            }
+          },
+          "required": [
+            "operation"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "factory": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Installed factory to describe."
+            },
+            "config_json": {
+              "$ref": "#/$defs/NativeJson",
+              "description": "Configuration to derive the factory's dependency ports from, as serialized JSON text."
+            }
+          },
+          "required": [
+            "factory"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "preset": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Registered preset to describe."
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Version of the preset; the newest when omitted."
+            }
+          },
+          "required": [
+            "preset"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "package": {
+              "$ref": "#/$defs/PackageRead",
+              "description": "Pinned module package to describe, as the JSON object {\"repository\": ..., \"name\": ..., \"version\": ...}."
+            }
+          },
+          "required": [
+            "package"
+          ]
+        }
+      ]
+    },
+    "ProjectTemplate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a registered preset to instantiate (see `describe`); omit it to use the preset registry default."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version of the explicitly selected preset. Required when that preset has multiple versions."
+        },
+        "empty": {
+          "const": true,
+          "description": "Create an empty Agent instead of instantiating a preset."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        }
+      },
+      "required": [],
+      "oneOf": [
+        {
+          "required": [
+            "preset"
+          ],
+          "not": {
+            "required": [
+              "empty"
+            ]
+          }
+        },
+        {
+          "required": [
+            "empty",
+            "agent"
+          ],
+          "not": {
+            "anyOf": [
+              {"required": ["preset"]},
+              {"required": ["version"]}
+            ]
+          }
+        },
+        {
+          "not": {
+            "anyOf": [
+              {"required": ["preset"]},
+              {"required": ["empty"]},
+              {"required": ["version"]}
+            ]
+          }
+        }
+      ]
+    },
+    "ProjectSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source",
+          "description": "Explicit source set."
+        },
+        "target": {
+          "$ref": "#/$defs/ReadTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "source"
+          ],
+          "not": {
+            "required": [
+              "target"
+            ]
+          }
+        },
+        {
+          "required": [
+            "target"
+          ],
+          "not": {
+            "required": [
+              "source"
+            ]
+          }
+        }
+      ]
+    },
+    "AgentCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the managed project."
+        },
+        "preset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a registered preset to instantiate (see `describe`)."
+        },
+        "preset_version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version of the preset; the newest when omitted."
+        },
+        "empty": {
+          "type": "boolean",
+          "description": "Create an empty Agent instead of instantiating a preset."
+        },
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "source": {
+          "$ref": "#/$defs/Source",
+          "description": "Source set to create the Agent from, instead of an empty Agent or a preset."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "source",
+              "target"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "target"
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "preset"
+                  ]
+                },
+                {
+                  "required": [
+                    "preset_version"
+                  ]
+                },
+                {
+                  "required": [
+                    "empty"
+                  ]
+                },
+                {
+                  "required": [
+                    "project_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "expected_revision"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "AgentRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/ReadTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        }
+      },
+      "required": [
+        "target",
+        "agent"
+      ]
+    },
+    "ModuleAdd": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "slot": {
+          "enum": [
+            "model",
+            "prompt",
+            "tools",
+            "tool_sources",
+            "context",
+            "context_sources",
+            "context_policies",
+            "policies",
+            "governance",
+            "recipe",
+            "middleware",
+            "checkpointer",
+            "bindings",
+            "hooks",
+            "session",
+            "session_policy",
+            "tool_packs"
+          ],
+          "description": "Agent slot to attach the module to."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id to give the module inside the Agent."
+        },
+        "module_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Reference to a published module: its id and version, used instead of a factory."
+        },
+        "native_module_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "A complete native module definition as serialized JSON text, used instead of a factory."
+        },
+        "factory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Installed factory that builds the module (see `describe`)."
+        },
+        "config": {
+          "type": "object",
+          "description": "Configuration for the factory, as an object."
+        },
+        "config_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "Factory configuration as serialized JSON text."
+        },
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/ModuleRef"
+              }
+            ]
+          },
+          "description": "Named dependency ports of the module, each mapped to the module that satisfies it."
+        },
+        "sources": {
+          "$ref": "#/$defs/SourceFiles",
+          "description": "Source files to attach to the module, keyed by package-relative path."
+        },
+        "source_bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "JSON Pointer to a package-relative UTF-8 source file; explicit file inclusion, never implicit template evaluation."
+        },
+        "set": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Configuration changes: an object of JSON Pointer to new value."
+        },
+        "replace_slot": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace whatever already occupies the slot."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "module_ref"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "factory"
+                ]
+              },
+              {
+                "required": [
+                  "native_module_json"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "native_module_json"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "factory"
+                ]
+              },
+              {
+                "required": [
+                  "module_ref"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "id",
+            "factory"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "native_module_json"
+                ]
+              },
+              {
+                "required": [
+                  "module_ref"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "config",
+              "config_json"
+            ]
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "module_ref"
+                ]
+              },
+              {
+                "required": [
+                  "native_module_json"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "factory"
+                  ]
+                },
+                {
+                  "required": [
+                    "config"
+                  ]
+                },
+                {
+                  "required": [
+                    "config_json"
+                  ]
+                },
+                {
+                  "required": [
+                    "dependencies"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ToolAdd": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ModuleAdd"
+        },
+        {
+          "properties": {
+            "slot": {
+              "const": "tools",
+              "description": "Agent slot to attach the tool module to."
+            }
+          }
+        }
+      ]
+    },
+    "ModuleRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/ReadTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Module to act on, by its id inside the Agent."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "module"
+      ]
+    },
+    "ModuleSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Module to act on, by its id inside the Agent."
+        },
+        "set": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Configuration changes: an object of JSON Pointer to new value."
+        },
+        "sources": {
+          "$ref": "#/$defs/SourceFiles",
+          "description": "Source files to attach to the module, keyed by package-relative path."
+        },
+        "source_bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "JSON Pointer to a package-relative UTF-8 source file; explicit file inclusion, never implicit template evaluation."
+        },
+        "unset": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^/"
+          },
+          "description": "Remove exact keys/array entries after set; null remains a literal value. Root removal is forbidden."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "module"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "set"
+          ]
+        },
+        {
+          "required": [
+            "unset"
+          ]
+        }
+      ]
+    },
+    "ModuleBind": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Module to act on, by its id inside the Agent."
+        },
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/ModuleRef"
+              }
+            ]
+          },
+          "description": "Named dependency ports of the module, each mapped to the module that satisfies it."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        },
+        "replace_dependencies": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace the complete module dependency map; false merges named wires."
+        },
+        "remove_dependencies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Remove exact dependency slot names after applying the map."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "module",
+        "dependencies"
+      ]
+    },
+    "ModuleDetach": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Module to act on, by its id inside the Agent."
+        },
+        "slot": {
+          "enum": [
+            "model",
+            "prompt",
+            "tools",
+            "tool_sources",
+            "context",
+            "context_sources",
+            "context_policies",
+            "policies",
+            "governance",
+            "recipe",
+            "middleware",
+            "checkpointer",
+            "bindings",
+            "hooks",
+            "session",
+            "session_policy",
+            "tool_packs"
+          ],
+          "description": "Agent slot to remove the module's reference from."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "module",
+        "slot"
+      ]
+    },
+    "ModuleRemove": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Module to act on, by its id inside the Agent."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "module"
+      ]
+    },
+    "AgentApply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/ReadTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_generation": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Generation the system must still be at (compare-and-set): the write is refused if it moved on since you read it."
+        },
+        "include_publication": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include the complete original publication DTO. By default return its identity and system.export read instruction."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "system",
+        "command_id",
+        "expected_generation"
+      ]
+    },
+    "Document": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "document_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "Complete deployment document as serialized JSON text."
+        }
+      },
+      "required": [
+        "document_json"
+      ]
+    },
+    "DraftRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the draft."
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "DraftPut": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name to save the draft under."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision the draft must still have (compare-and-set): the write is refused if it moved on since you read it; null when the draft must not exist yet."
+        },
+        "document_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "Complete deployment document as serialized JSON text."
+        }
+      },
+      "required": [
+        "name",
+        "expected_revision",
+        "document_json"
+      ]
+    },
+    "DraftDelete": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the draft to delete."
+        },
+        "revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the draft to delete (compare-and-set): the write is refused if it moved on since you read it."
+        }
+      },
+      "required": [
+        "name",
+        "revision"
+      ]
+    },
+    "Publish": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Document"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "draft": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Name of a saved draft to publish, instead of passing `document_json`."
+            },
+            "revision": {
+              "$ref": "#/$defs/Decimal",
+              "description": "Revision of the draft to publish."
+            }
+          },
+          "required": [
+            "draft",
+            "revision"
+          ]
+        }
+      ]
+    },
+    "Plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        },
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        }
+      },
+      "required": [
+        "system",
+        "release"
+      ]
+    },
+    "Apply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        },
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        },
+        "expected_generation": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Generation the system must still be at (compare-and-set): the write is refused if it moved on since you read it."
+        }
+      },
+      "required": [
+        "command_id",
+        "system",
+        "release",
+        "expected_generation"
+      ]
+    },
+    "System": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        }
+      },
+      "required": [
+        "system"
+      ]
+    },
+    "Release": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        }
+      },
+      "required": [
+        "release"
+      ]
+    },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request as serialized JSON text."
+        }
+      },
+      "required": [
+        "request_json"
+      ]
+    },
+    "Page": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string",
+          "description": "Pagination cursor: return the items after this one. Use `next_cursor` from the previous page; omit for the first page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of items to return."
+        }
+      },
+      "required": []
+    },
+    "Run": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "Events": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "after": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Return events after this cursor (the `next_cursor` of the previous read); omit to start from the first event."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Maximum number of items to return."
+        },
+        "wait_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30,
+          "description": "Wait up to this many seconds for new events before returning an empty page (0 to 30)."
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "Decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "decision_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The approval decision as serialized JSON text."
+        }
+      },
+      "required": [
+        "run_id",
+        "decision_json"
+      ]
+    },
+    "Cancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        }
+      },
+      "required": [
+        "run_id",
+        "command_id"
+      ]
+    },
+    "RunInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "envelope_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The input envelope as serialized JSON text."
+        }
+      },
+      "required": [
+        "run_id",
+        "envelope_json"
+      ]
+    },
+    "Recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "kind": {
+          "enum": [
+            "root",
+            "child",
+            "model",
+            "hook",
+            "human",
+            "retry"
+          ],
+          "description": "What to recover: the `root` run, a `child` run, a `model` call, a `hook`, a `human` approval or a `retry`."
+        },
+        "target_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Run inside the tree that the recovery concerns, when it is not the run named by run_id."
+        }
+      },
+      "required": [
+        "run_id",
+        "kind"
+      ]
+    },
+    "Control": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The native control command as serialized JSON text."
+        }
+      },
+      "required": [
+        "action_json"
+      ]
+    },
+    "Action": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        }
+      },
+      "required": [
+        "command_id"
+      ]
+    },
+    "Session": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionTurn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request as serialized JSON text."
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_session_revision",
+        "request_json"
+      ]
+    },
+    "ResourceList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "artifacts",
+            "runtime_images",
+            "runtime_sources"
+          ],
+          "description": "One of: `artifacts`, `runtime_images`, `runtime_sources`."
+        },
+        "after": {
+          "type": "string",
+          "description": "Pagination cursor: return the items after this one. Use `next_cursor` from the previous page; omit for the first page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum number of items to return."
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "ResourceInspect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "artifact",
+            "runtime_image",
+            "runtime_source",
+            "memory",
+            "loader_references",
+            "loader_cache"
+          ],
+          "description": "One of: `artifact`, `runtime_image`, `runtime_source`, `memory`, `loader_references`, `loader_cache`."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the resource."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request as serialized JSON text."
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "ResourceApply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "artifact",
+            "runtime_image",
+            "runtime_source",
+            "memory"
+          ],
+          "description": "One of: `artifact`, `runtime_image`, `runtime_source`, `memory`."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the resource."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request as serialized JSON text."
+        }
+      },
+      "required": [
+        "kind",
+        "request_json"
+      ]
+    },
+    "CredentialPut": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the credential reference to store the value under."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        },
+        "value_from": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "stdin",
+                  "description": "Where the secret value is read from: `stdin` or a private `file`."
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "file",
+                  "description": "Where the secret value is read from: `stdin` or a private `file`."
+                },
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Path of the private file that holds the secret value."
+                }
+              },
+              "required": [
+                "kind",
+                "path"
+              ]
+            }
+          ],
+          "description": "Where the secret value is read from. The value is never part of this input."
+        }
+      },
+      "required": [
+        "reference",
+        "expected_revision",
+        "value_from"
+      ]
+    },
+    "CredentialDelete": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the credential reference to delete."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        }
+      },
+      "required": [
+        "reference",
+        "expected_revision"
+      ]
+    },
+    "Result": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "nofy.kernel/v1",
+          "description": "Protocol identifier; always `nofy.kernel/v1`."
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the operation that produced this result."
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "accepted",
+            "unconfirmed",
+            "error"
+          ],
+          "description": "`ok` and `accepted` succeeded; `unconfirmed` means the outcome is unknown and must be inspected before retrying; `error` failed."
+        },
+        "data": {
+          "description": "Operation result; its shape is the operation's output schema."
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Stable machine-readable error code."
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Human-readable explanation."
+                },
+                "details": {
+                  "description": "Structured details of the error, including `issues` with the failing JSON Pointer paths and `recovery`."
+                }
+              },
+              "required": [
+                "code",
+                "message"
+              ]
+            }
+          ],
+          "description": "The error, or null on success."
+        },
+        "refs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": "Exact identifiers and revisions to use in follow-up calls."
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Cursor for the next page, or null when there are no more."
+        }
+      },
+      "required": [
+        "protocol",
+        "operation",
+        "status",
+        "data",
+        "error",
+        "refs",
+        "next_cursor"
+      ]
+    },
+    "SessionLabels": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "String key/value labels, used to route and filter sessions."
+    },
+    "SessionPolicyRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "naming": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "description": "Prefix added to generated session ids."
+            }
+          },
+          "required": [
+            "prefix"
+          ],
+          "description": "How new sessions are named."
+        },
+        "admission": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "when_busy": {
+              "enum": [
+                "queue",
+                "reject"
+              ],
+              "description": "What to do with input that arrives while the session is busy: `queue` it or `reject` it."
+            }
+          },
+          "required": [
+            "when_busy"
+          ],
+          "description": "When new input is admitted to a session."
+        },
+        "routing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "enum": [
+                "explicit",
+                "labels"
+              ],
+              "description": "`explicit` routes by session id; `labels` routes by the values of `keys`."
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "description": "Label keys whose values select the session when `mode` is `labels` (at least one); empty when `mode` is `explicit`."
+            }
+          },
+          "required": [
+            "mode",
+            "keys"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "mode": {
+                    "const": "labels"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "keys": {
+                    "minItems": 1
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "keys": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          ],
+          "description": "How a new request is routed to a session."
+        },
+        "history": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "archive_after_idle_seconds": {
+              "$ref": "#/$defs/MaybeDecimal",
+              "description": "Archive the session after it has been idle this many seconds; null never archives."
+            }
+          },
+          "required": [
+            "archive_after_idle_seconds"
+          ],
+          "description": "How session history is kept."
+        }
+      },
+      "required": [
+        "naming",
+        "admission",
+        "routing",
+        "history"
+      ]
+    },
+    "SessionPolicyProgrammed": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source text of the policy program."
+        },
+        "parameters": {
+          "description": "Parameters passed to the policy program."
+        },
+        "max_operations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000,
+          "default": 200000,
+          "description": "Most operations the policy program may execute (up to 10000000)."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600000,
+          "default": 1000,
+          "description": "Time limit for the policy program in milliseconds (up to 600000)."
+        },
+        "max_input_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216,
+          "default": 4194304,
+          "description": "Largest input the policy program may read, in bytes."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216,
+          "default": 4194304,
+          "description": "Largest output the policy program may produce, in bytes."
+        }
+      },
+      "required": [
+        "source"
+      ]
+    },
+    "SessionPolicyModule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/ModuleRef",
+              "description": "Reference to the policy module: its id and version."
+            },
+            "factory": {
+              "const": "session_policy.rules",
+              "description": "Policy factory: `session_policy.rules` or `session_policy.programmed`."
+            },
+            "config": {
+              "$ref": "#/$defs/SessionPolicyRules",
+              "description": "Configuration of the policy factory: the rules, or the program and its limits."
+            },
+            "dependencies": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {},
+              "required": [],
+              "description": "Named dependency ports of the module, each mapped to the module that satisfies it."
+            }
+          },
+          "required": [
+            "reference",
+            "factory",
+            "config",
+            "dependencies"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/ModuleRef",
+              "description": "Reference to the policy module: its id and version."
+            },
+            "factory": {
+              "const": "session_policy.programmed",
+              "description": "Policy factory: `session_policy.rules` or `session_policy.programmed`."
+            },
+            "config": {
+              "$ref": "#/$defs/SessionPolicyProgrammed",
+              "description": "Configuration of the policy factory: the rules, or the program and its limits."
+            },
+            "dependencies": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {},
+              "required": [],
+              "description": "Named dependency ports of the module, each mapped to the module that satisfies it."
+            }
+          },
+          "required": [
+            "reference",
+            "factory",
+            "config",
+            "dependencies"
+          ]
+        }
+      ]
+    },
+    "SessionAgentFragment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": 2,
+          "description": "Version of the fragment schema."
+        },
+        "session_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModuleRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session policy declared by the Agent, or null."
+        }
+      },
+      "required": [
+        "schema_version",
+        "session_policy"
+      ]
+    },
+    "SessionPolicyIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        },
+        "module": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The policy module: its id and version."
+        },
+        "closure_digest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the frozen policy closure."
+        },
+        "factory_revision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Revision of the factory that built the policy."
+        }
+      },
+      "required": [
+        "release",
+        "module",
+        "closure_digest",
+        "factory_revision"
+      ]
+    },
+    "SessionPolicySelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        },
+        "module": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The policy module: its id and version."
+        }
+      },
+      "required": [
+        "release",
+        "module"
+      ],
+      "description": "The release and module that provide a session policy."
+    },
+    "SessionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session after this command."
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session's policy."
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Human-readable name of the session; null clears it."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "String key/value labels, used to route and filter sessions."
+        },
+        "lifecycle": {
+          "enum": [
+            "open",
+            "closed"
+          ],
+          "description": "Whether the session is open or closed."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Whether the session is archived."
+        },
+        "busy": {
+          "type": "boolean",
+          "description": "Whether a run is executing for the session right now."
+        },
+        "has_queued_input": {
+          "type": "boolean",
+          "description": "Whether input is waiting for the next safe boundary."
+        }
+      },
+      "required": [
+        "session_id",
+        "session_revision",
+        "policy_revision",
+        "display_name",
+        "labels",
+        "lifecycle",
+        "archived",
+        "busy",
+        "has_queued_input"
+      ]
+    },
+    "SessionState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session after this command."
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session's policy."
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Human-readable name of the session; null clears it."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "String key/value labels, used to route and filter sessions."
+        },
+        "lifecycle": {
+          "enum": [
+            "open",
+            "closed"
+          ],
+          "description": "Whether the session is open or closed."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Whether the session is archived."
+        },
+        "busy": {
+          "type": "boolean",
+          "description": "Whether a run is executing for the session right now."
+        },
+        "has_queued_input": {
+          "type": "boolean",
+          "description": "Whether input is waiting for the next safe boundary."
+        },
+        "root_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Root run of the session."
+        },
+        "budget_root_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Root run whose budget this session spends from."
+        },
+        "thread_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the durable thread the run belongs to."
+        },
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        },
+        "program": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Program of the system release that the session runs."
+        },
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        },
+        "active_run_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run currently executing for the session, or null when it is idle."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPolicyIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session policy: the release and module that decide naming, admission, routing and history."
+        },
+        "native_view_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The kernel's native view of the session as serialized JSON text."
+        }
+      },
+      "required": [
+        "session_id",
+        "session_revision",
+        "policy_revision",
+        "display_name",
+        "labels",
+        "lifecycle",
+        "archived",
+        "busy",
+        "has_queued_input",
+        "root_run_id",
+        "budget_root_run_id",
+        "thread_id",
+        "system",
+        "program",
+        "release",
+        "active_run_id",
+        "policy",
+        "native_view_json"
+      ]
+    },
+    "SessionPolicyInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "nofy.session-policy/v1",
+          "description": "Policy protocol identifier; always `nofy.session-policy/v1`."
+        },
+        "phase": {
+          "enum": [
+            "create",
+            "admit_turn",
+            "route",
+            "retention"
+          ],
+          "description": "Stage the command reached."
+        },
+        "now_ms": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Current time in milliseconds, as seen by the policy."
+        },
+        "idle_since_ms": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Time in milliseconds since which the session has been idle, or null."
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session this concerns, or null when none exists yet."
+        },
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "session_id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Id of the session. Operations that create a session take the id to create it under."
+            },
+            "request_digest": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Digest of the request this record was made for; a different request under the same id is rejected."
+            },
+            "labels": {
+              "$ref": "#/$defs/SessionLabels",
+              "description": "String key/value labels, used to route and filter sessions."
+            }
+          },
+          "required": [
+            "session_id",
+            "request_digest",
+            "labels"
+          ],
+          "description": "The request the policy evaluates."
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionSummary"
+          },
+          "description": "Candidates that routing considered."
+        },
+        "parameters_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "Policy parameters as serialized JSON text."
+        }
+      },
+      "required": [
+        "protocol",
+        "phase",
+        "now_ms",
+        "idle_since_ms",
+        "session",
+        "request",
+        "candidates",
+        "parameters_json"
+      ]
+    },
+    "SessionPolicyProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "enum": [
+            "allow",
+            "deny",
+            "ambiguous"
+          ],
+          "description": "The policy's decision: allow, deny or ambiguous."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the policy decided this."
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Human-readable name of the session; null clears it."
+        },
+        "archive": {
+          "type": "boolean",
+          "description": "Whether the policy proposes archiving the session."
+        }
+      },
+      "required": [
+        "decision",
+        "reason",
+        "session_id",
+        "display_name",
+        "archive"
+      ]
+    },
+    "SessionCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id to create the session under."
+        },
+        "root_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Existing root run to bind the new session to."
+        }
+      },
+      "required": [
+        "session_id",
+        "root_run_id"
+      ]
+    },
+    "SessionList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string",
+          "description": "Pagination cursor: return the items after this one. Use `next_cursor` from the previous page; omit for the first page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Maximum number of items to return."
+        },
+        "include_archived": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include archived sessions."
+        }
+      },
+      "required": []
+    },
+    "SessionTurns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "after": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Pagination cursor: return the items after this one. Use `next_cursor` from the previous page; omit for the first page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Maximum number of items to return."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "SessionBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        }
+      },
+      "required": [
+        "session_id",
+        "run_id"
+      ]
+    },
+    "SessionStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "type": "null",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request as serialized JSON text."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "String key/value labels, used to route and filter sessions."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision",
+        "request_json"
+      ]
+    },
+    "SessionRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "system": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the system (a published deployment)."
+        },
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of a published release of the system."
+        },
+        "program": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Program of the system release that the session runs."
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "String key/value labels, used to route and filter sessions."
+        }
+      },
+      "required": [
+        "system",
+        "release",
+        "program"
+      ]
+    },
+    "SessionMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Human-readable name of the session; null clears it."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "String key/value labels, used to route and filter sessions."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "display_name"
+          ]
+        },
+        {
+          "required": [
+            "labels"
+          ]
+        }
+      ]
+    },
+    "SessionLifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision"
+      ]
+    },
+    "SessionReconfigure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "source_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Closed run of the source session that the change is based on."
+        },
+        "expected_source_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the source run must still have (compare-and-set): the write is refused if it moved on since you read it."
+        },
+        "policy": {
+          "$ref": "#/$defs/SessionPolicySelection",
+          "description": "Policy to switch to: the release and module that provide it."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision",
+        "source_run_id",
+        "expected_source_revision",
+        "policy"
+      ]
+    },
+    "SessionChange": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "metadata",
+              "description": "The change: `metadata` (name and labels), a lifecycle action (`close`, `reopen`, `archive`, `unarchive`) or `reconfigure` (switch the policy)."
+            },
+            "display_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Human-readable name of the session; null clears it."
+            },
+            "labels": {
+              "$ref": "#/$defs/SessionLabels",
+              "description": "String key/value labels, used to route and filter sessions."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "display_name"
+              ]
+            },
+            {
+              "required": [
+                "labels"
+              ]
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "close",
+                "reopen",
+                "archive",
+                "unarchive"
+              ],
+              "description": "The change: `metadata` (name and labels), a lifecycle action (`close`, `reopen`, `archive`, `unarchive`) or `reconfigure` (switch the policy)."
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "reconfigure",
+              "description": "The change: `metadata` (name and labels), a lifecycle action (`close`, `reopen`, `archive`, `unarchive`) or `reconfigure` (switch the policy)."
+            },
+            "source_run_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Closed run the reconfiguration is based on."
+            },
+            "expected_source_revision": {
+              "$ref": "#/$defs/Decimal",
+              "description": "Revision the source run must still have (compare-and-set): the write is refused if it moved on since you read it."
+            },
+            "policy": {
+              "$ref": "#/$defs/SessionPolicySelection",
+              "description": "Policy to switch to: the release and module that provide it."
+            }
+          },
+          "required": [
+            "kind",
+            "source_run_id",
+            "expected_source_revision",
+            "policy"
+          ]
+        }
+      ],
+      "description": "A change to a session: its metadata, a lifecycle action, or a policy switch."
+    },
+    "SessionPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "change": {
+          "$ref": "#/$defs/SessionChange",
+          "description": "The change to plan, against the session's expected revision."
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_session_revision",
+        "change"
+      ]
+    },
+    "SessionCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id"
+      ]
+    },
+    "SessionCommandReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the session operation this receipt records."
+        },
+        "request_digest": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Digest of the request this record was made for; a different request under the same id is rejected."
+        },
+        "phase": {
+          "enum": [
+            "prepared",
+            "applied",
+            "rejected"
+          ],
+          "description": "Stage the command reached."
+        },
+        "session_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision of the session after this command."
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision of the session's policy."
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session this concerns, or null when none exists yet."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Id of the run."
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Stable machine-readable error code of the failed command."
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Human-readable explanation."
+                }
+              },
+              "required": [
+                "code",
+                "message"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The error, or null on success."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "operation",
+        "request_digest",
+        "phase",
+        "session_revision",
+        "policy_revision",
+        "session",
+        "run_id",
+        "error"
+      ]
+    },
+    "SessionStateResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionListData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionState"
+          },
+          "description": "Sessions in this page."
+        }
+      },
+      "required": [
+        "sessions"
+      ]
+    },
+    "SessionListResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionListData"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionAdmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session after this command."
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session's policy."
+        },
+        "native_admission_json": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeJson"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The kernel's native admission record as serialized JSON, or null."
+        },
+        "seed_json": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeJson"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The seed that started the turn as serialized JSON, or null."
+        },
+        "policy_admission_json": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeJson"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The policy's admission record as serialized JSON, or null."
+        }
+      },
+      "required": [
+        "session_id",
+        "run_id",
+        "session_revision",
+        "policy_revision",
+        "native_admission_json",
+        "seed_json",
+        "policy_admission_json"
+      ]
+    },
+    "SessionAdmissionResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionAdmission"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionTurnsData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "turns_json": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeJson"
+          },
+          "description": "The session's turns as serialized JSON."
+        }
+      },
+      "required": [
+        "turns_json"
+      ]
+    },
+    "SessionTurnsResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionTurnsData"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionPolicyData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session after this command."
+        },
+        "policy_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision of the session's policy."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPolicyIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session policy: the release and module that decide naming, admission, routing and history."
+        },
+        "runtime_store_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The policy's runtime store as serialized JSON text."
+        }
+      },
+      "required": [
+        "session_id",
+        "session_revision",
+        "policy_revision",
+        "policy",
+        "runtime_store_json"
+      ]
+    },
+    "SessionPolicyResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionPolicyData"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionRouteData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "none",
+            "unique",
+            "ambiguous",
+            "rejected"
+          ],
+          "description": "Routing outcome: `none`, `unique`, `ambiguous` or `rejected`."
+        },
+        "selected_session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session routing selected, when it selected exactly one."
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionSummary"
+          },
+          "description": "Candidates that routing considered."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPolicyIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session policy: the release and module that decide naming, admission, routing and history."
+        }
+      },
+      "required": [
+        "status",
+        "selected_session_id",
+        "candidates",
+        "policy"
+      ]
+    },
+    "SessionRouteResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionRouteData"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionPlanData": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "expected_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the session must still have (compare-and-set): the write is refused if it moved on since you read it. null where the command creates the session."
+        },
+        "change": {
+          "$ref": "#/$defs/SessionChange",
+          "description": "The change to plan, against the session's expected revision."
+        },
+        "applicable": {
+          "type": "boolean",
+          "description": "Whether the change can be applied now."
+        },
+        "blocking_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Why the change cannot be applied now."
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPolicyProposal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the policy proposes to do, or null."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionPolicyIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session policy: the release and module that decide naming, admission, routing and history."
+        }
+      },
+      "required": [
+        "session_id",
+        "expected_session_revision",
+        "change",
+        "applicable",
+        "blocking_reasons",
+        "proposal",
+        "policy"
+      ]
+    },
+    "SessionPlanResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionPlanData"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "SessionCommandResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionCommandReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "RepositoryOrigin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "managed",
+              "description": "Where modules come from: `managed` (uploaded to the kernel), `directory` (a host directory) or `git`."
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "directory",
+              "description": "Where modules come from: `managed` (uploaded to the kernel), `directory` (a host directory) or `git`."
+            },
+            "host_path": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Canonical absolute directory on the kernel host, outside private host state."
+            }
+          },
+          "required": [
+            "kind",
+            "host_path"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "git",
+              "description": "Where modules come from: `managed` (uploaded to the kernel), `directory` (a host directory) or `git`."
+            },
+            "url": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Git URL to fetch."
+            },
+            "reference": {
+              "type": "string",
+              "minLength": 1,
+              "default": "HEAD",
+              "description": "Git reference to fetch (branch, tag or commit)."
+            },
+            "subdirectory": {
+              "type": "string",
+              "default": "",
+              "description": "Subdirectory of the checkout that holds the modules; the root when empty."
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 180000,
+              "default": 30000,
+              "description": "Time limit for the fetch in milliseconds (up to 180000)."
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ]
+        }
+      ],
+      "description": "Where a module repository's modules come from."
+    },
+    "RepositoryView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Current revision of the repository registration."
+        },
+        "origin": {
+          "$ref": "#/$defs/RepositoryOrigin",
+          "description": "Where the repository's modules come from: managed, a host directory or Git."
+        },
+        "source_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Revision of the source this was built from, or null when it has none."
+        },
+        "package_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of packages in the repository."
+        }
+      },
+      "required": [
+        "repository",
+        "revision",
+        "origin",
+        "source_revision",
+        "package_count"
+      ]
+    },
+    "PackageManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "const": "nofy.module-package/v1",
+          "description": "Format identifier; always `nofy.module-package/v1`."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the module package."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Version of the package."
+        },
+        "description": {
+          "type": "string",
+          "default": "",
+          "description": "Human-readable description of the package."
+        },
+        "parameters_schema": {
+          "type": [
+            "object",
+            "boolean"
+          ],
+          "description": "JSON Schema of the package's parameters."
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Inputs that the package declares."
+        },
+        "modules": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object"
+          },
+          "description": "Modules the package contains."
+        },
+        "exports": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            }
+          },
+          "description": "What the package exports, keyed by export name."
+        }
+      },
+      "required": [
+        "format",
+        "name",
+        "version",
+        "modules",
+        "exports"
+      ]
+    },
+    "PackageView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the module package."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Exact version of the module package."
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Content digest of the published package."
+        },
+        "manifest": {
+          "$ref": "#/$defs/PackageManifest",
+          "description": "Manifest of the package."
+        },
+        "source_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Revision of the source this was built from, or null when it has none."
+        }
+      },
+      "required": [
+        "repository",
+        "name",
+        "version",
+        "digest",
+        "manifest",
+        "source_revision"
+      ]
+    },
+    "ModuleImport": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the module package."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Version of the module package."
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Content digest the import is pinned to."
+        },
+        "parameters": {
+          "type": "object",
+          "description": "Parameters that the imported package declares."
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ModuleRef"
+          },
+          "description": "Port wiring of the import: each port mapped to the module that satisfies it."
+        },
+        "exports": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,128}$",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            }
+          },
+          "description": "What the package exports, keyed by export name."
+        },
+        "factories": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Factories the package depends on."
+        }
+      },
+      "required": [
+        "repository",
+        "name",
+        "version",
+        "digest",
+        "exports",
+        "factories"
+      ]
+    },
+    "RepositoryAdd": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "origin": {
+          "$ref": "#/$defs/RepositoryOrigin",
+          "description": "Where the repository's modules come from: managed, a host directory or Git. Defaults to managed.",
+          "default": {
+            "kind": "managed"
+          }
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/MaybeDecimal",
+          "description": "Revision the repository must still have (compare-and-set). Null, the default, means it must not exist yet.",
+          "default": null
+        }
+      },
+      "required": [
+        "repository"
+      ]
+    },
+    "RepositoryRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        }
+      },
+      "required": [
+        "repository"
+      ]
+    },
+    "RepositoryWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        }
+      },
+      "required": [
+        "repository",
+        "expected_revision"
+      ]
+    },
+    "ModulePublish": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the repository must still have (compare-and-set). When omitted the repository's current revision is used: a version is immutable once published, so a stale revision protects nothing that a conflicting version would not already refuse."
+        },
+        "source": {
+          "$ref": "#/$defs/Source",
+          "description": "Complete source set of the module package."
+        }
+      },
+      "required": [
+        "repository",
+        "source"
+      ]
+    },
+    "ModuleList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "after": {
+          "type": "string",
+          "description": "Pagination cursor: return the items after this one. Use `next_cursor` from the previous page; omit for the first page."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 32,
+          "description": "Maximum number of items to return."
+        }
+      },
+      "required": []
+    },
+    "PackageRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the module package."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Exact version of the module package."
+        }
+      },
+      "required": [
+        "repository",
+        "name",
+        "version"
+      ]
+    },
+    "ModuleUse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Id of the module repository to import from."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the module package to import."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Pinned version of the module package to import."
+        },
+        "alias": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Local name of a module import inside the Agent."
+        },
+        "parameters": {
+          "type": "object",
+          "default": {},
+          "description": "Values for the parameters that the package declares."
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/ModuleRef"
+              }
+            ]
+          },
+          "description": "Port wiring of the import: each port mapped to the module that satisfies it."
+        },
+        "export": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the export of the imported package to mount on the Agent. If only `slot` is given and the package has a single export, that one is used."
+        },
+        "slot": {
+          "enum": [
+            "model",
+            "prompt",
+            "tools",
+            "tool_sources",
+            "context",
+            "context_sources",
+            "context_policies",
+            "policies",
+            "governance",
+            "recipe",
+            "middleware",
+            "checkpointer",
+            "bindings",
+            "hooks",
+            "session",
+            "session_policy",
+            "tool_packs"
+          ],
+          "description": "Agent slot to mount the export on. If only `export` is given, the slot is worked out from the export's kind; kinds that are wired to another module's port (a resource, say) have none and must be bound instead. Give neither to only import the package."
+        },
+        "replace_import": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace an existing import of the same alias instead of failing."
+        },
+        "replace_slot": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace whatever already occupies the slot."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "repository",
+        "name",
+        "version",
+        "alias"
+      ]
+    },
+    "ModuleUnuse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "alias": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Local name of a module import inside the Agent."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "target",
+        "agent",
+        "alias"
+      ]
+    },
+    "AgentConfigure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Preset settings to apply to the Agent: inline JSON, `@FILE`, or the path of a JSON file on the command line."
+        },
+        "set": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Configuration changes: an object of JSON Pointer to new value."
+        },
+        "unset": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^/"
+          },
+          "description": "Remove exact keys/array entries after set; null remains a literal value. Root removal is forbidden."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "agent",
+        "target"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "settings"
+          ]
+        },
+        {
+          "required": [
+            "set"
+          ]
+        },
+        {
+          "required": [
+            "unset"
+          ]
+        }
+      ]
+    },
+    "AssemblyGuide": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": "nofy.assembly-guide/v1",
+          "description": "Format identifier; always `nofy.assembly-guide/v1`."
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "operation",
+                "factory",
+                "preset",
+                "package"
+              ],
+              "description": "What the guide describes: an `operation`, a `factory`, a `preset` or a `package`."
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Name of the operation, factory, preset or package described."
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "description": "What the guide describes."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "One-sentence description."
+        },
+        "availability": {
+          "type": "object",
+          "description": "Whether the operation is available in this client and kernel."
+        },
+        "slots": {
+          "type": [
+            "object",
+            "array"
+          ],
+          "description": "Valid slots and what each accepts."
+        },
+        "prerequisites": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "What must hold before the first call."
+        },
+        "examples": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Example calls with placeholders to fill in."
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Ordered calls that accomplish the task."
+        },
+        "pitfalls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Common mistakes to avoid."
+        },
+        "recovery": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "What to do when a step fails or its outcome is unknown."
+        }
+      },
+      "required": [
+        "format",
+        "subject",
+        "summary",
+        "availability",
+        "slots",
+        "prerequisites",
+        "examples",
+        "steps",
+        "pitfalls",
+        "recovery"
+      ],
+      "additionalProperties": true
+    },
+    "SchemaResult": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Result"
+        },
+        {
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "guide": {
+                      "$ref": "#/$defs/AssemblyGuide",
+                      "description": "Assembly guidance for the subject."
+                    }
+                  },
+                  "required": [
+                    "guide"
+                  ]
+                }
+              ],
+              "description": "Operation result; its shape is the operation's output schema."
+            }
+          }
+        }
+      ]
+    },
+    "TerminalStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "module_ref",
+        "owner",
+        "start_id"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of a published release of the system."
+        },
+        "module_ref": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "Published interactive process resource to start, by id and version."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 480,
+          "description": "Owner identity the terminal belongs to; owner and resource identities are checked on every operation."
+        },
+        "start_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Caller-chosen id of this start; asking again with the same id returns the original start instead of launching another process."
+        }
+      }
+    },
+    "TerminalPoll": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "module_ref",
+        "owner",
+        "session_id"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Release that holds the terminal's process resource."
+        },
+        "module_ref": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The terminal's process resource."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 480,
+          "description": "Owner identity the terminal belongs to; owner and resource identities are checked on every operation."
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of the terminal's process session."
+        },
+        "stdout_cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Byte offset to read standard output from; 0 starts at the beginning of the retained output."
+        },
+        "stderr_cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Byte offset to read standard error from; 0 starts at the beginning of the retained output."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576,
+          "description": "Maximum number of bytes to return per stream (up to 1048576)."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000,
+          "description": "Wait up to this many milliseconds for new output."
+        }
+      }
+    },
+    "TerminalWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "module_ref",
+        "owner",
+        "session_id",
+        "command_id"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of a published release of the system."
+        },
+        "module_ref": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The terminal's process resource."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 480,
+          "description": "Owner identity the terminal belongs to; owner and resource identities are checked on every operation."
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of the terminal's process session."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 1048576,
+          "description": "Text to write to standard input."
+        },
+        "eof": {
+          "type": "boolean",
+          "description": "Close standard input after this write."
+        }
+      }
+    },
+    "TerminalResize": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "module_ref",
+        "owner",
+        "session_id",
+        "rows",
+        "columns"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of a published release of the system."
+        },
+        "module_ref": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The terminal's process resource."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 480,
+          "description": "Owner identity the terminal belongs to; owner and resource identities are checked on every operation."
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of the terminal's process session."
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Terminal height in rows."
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Terminal width in columns."
+        }
+      }
+    },
+    "TerminalClose": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "release",
+        "module_ref",
+        "owner",
+        "session_id"
+      ],
+      "properties": {
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of a published release of the system."
+        },
+        "module_ref": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "The terminal's process resource."
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 480,
+          "description": "Owner identity the terminal belongs to; owner and resource identities are checked on every operation."
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Id of the terminal's process session."
+        }
+      }
+    },
+    "SessionFork": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "type": "null",
+          "description": "Must be null: the new session does not exist yet."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request for the new session's first turn, as serialized JSON text."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "Labels for the new session."
+        },
+        "source_session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Session to start from: its history is copied into the new session."
+        },
+        "source_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Closed run of the source session to fork from."
+        },
+        "expected_source_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the source session must still have (compare-and-set): the write is refused if it moved on since you read it."
+        },
+        "expected_source_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the source run must still have (compare-and-set): the write is refused if it moved on since you read it."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision",
+        "request_json",
+        "source_session_id",
+        "source_run_id",
+        "expected_source_session_revision",
+        "expected_source_revision"
+      ]
+    },
+    "SessionRewind": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        },
+        "expected_session_revision": {
+          "type": "null",
+          "description": "Must be null: the new session does not exist yet."
+        },
+        "request_json": {
+          "$ref": "#/$defs/NativeJson",
+          "description": "The request for the new session's first turn, as serialized JSON text."
+        },
+        "labels": {
+          "$ref": "#/$defs/SessionLabels",
+          "description": "Labels for the new session."
+        },
+        "source_session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Session to start from: its history is copied into the new session."
+        },
+        "source_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Closed run of the source session to rewind from."
+        },
+        "expected_source_session_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the source session must still have (compare-and-set): the write is refused if it moved on since you read it."
+        },
+        "expected_source_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the source run must still have (compare-and-set): the write is refused if it moved on since you read it."
+        },
+        "through_message": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many leading messages of the source history to keep (at least 1); must fall on a valid message boundary."
+        }
+      },
+      "required": [
+        "session_id",
+        "command_id",
+        "expected_session_revision",
+        "request_json",
+        "source_session_id",
+        "source_run_id",
+        "expected_source_session_revision",
+        "expected_source_revision",
+        "through_message"
+      ]
+    },
+    "SessionTree": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the session. Operations that create a session take the id to create it under."
+        }
+      },
+      "required": [
+        "session_id"
+      ]
+    },
+    "CommandAnalyze": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command"
+      ],
+      "properties": {
+        "command": {
+          "type": [
+            "string",
+            "array"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 1024,
+          "maxLength": 65536,
+          "description": "The command to analyze: a single string parsed as POSIX shell, or an argv array. It is never executed."
+        }
+      }
+    },
+    "PermissionGrants": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Pagination cursor: return grants after this one."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "Maximum number of items to return."
+        },
+        "include_revoked": {
+          "type": "boolean",
+          "description": "Include grants that have been revoked."
+        }
+      }
+    },
+    "PermissionRevoke": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grant_id",
+        "expected_revision",
+        "command_id"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Exact id of the approval grant."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        },
+        "command_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Caller-chosen id that makes this command replay-safe: sending it again returns the recorded outcome instead of acting twice."
+        }
+      }
+    },
+    "ProjectDelete": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the managed project."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        }
+      },
+      "required": [
+        "project_id",
+        "expected_revision"
+      ]
+    },
+    "AgentDelete": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the Agent inside the project."
+        },
+        "target": {
+          "$ref": "#/$defs/WriteTarget",
+          "description": "What the operation reads or edits: a managed project (`kind: project`) or an explicit source set passed inline (`kind: source`). Edits must carry the guard for the target they name."
+        },
+        "entry": {
+          "type": "string",
+          "minLength": 1,
+          "description": "When the deleted Agent is the system's entry, the program that becomes the new entry; the first remaining program when omitted."
+        },
+        "include_source": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return complete source bytes for a managed edit. Default returns identities and inspection; explicit source targets always return their transformed source."
+        }
+      },
+      "required": [
+        "agent",
+        "target"
+      ]
+    },
+    "ModuleYank": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the module repository."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the module package."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version to withdraw or restore."
+        },
+        "expected_revision": {
+          "$ref": "#/$defs/Decimal",
+          "description": "Revision the object must still have (compare-and-set): the write is refused if it moved on since you read it. Use the revision from your last read."
+        },
+        "yanked": {
+          "type": "boolean",
+          "default": true,
+          "description": "Withdraw the version from selection (true) or restore it (false). Existing digest pins keep working."
+        }
+      },
+      "required": [
+        "repository",
+        "name",
+        "version",
+        "expected_revision"
+      ]
+    },
+    "ModuleGC": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "type": "boolean",
+          "default": true,
+          "description": "Only report what would be reclaimed."
+        }
+      },
+      "required": []
+    },
+    "RunMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "root_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Root run of the run tree the message goes to."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Run that receives the message."
+        },
+        "thread_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the durable thread the run belongs to."
+        },
+        "agent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Agent that receives the message."
+        },
+        "input_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of this input, unique within the run, so a retry is recognised."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The message text."
+        },
+        "attachments": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          },
+          "description": "Attachments delivered with the text (at most 8)."
+        }
+      },
+      "required": [
+        "root_run_id",
+        "run_id",
+        "thread_id",
+        "agent",
+        "input_id",
+        "text"
+      ]
+    },
+    "RunInspect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Id of the run."
+        },
+        "view": {
+          "enum": [
+            "status",
+            "full"
+          ],
+          "default": "status",
+          "description": "status is bounded polling with an explicit output preview. full returns the original transcript, snapshots and children."
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "ModuleTemplate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Name of the new module package. Defaults to `my-module`."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "description": "Version of the new module package. Defaults to `0.1.0`."
+        },
+        "kind": {
+          "enum": [
+            "tool",
+            "prompt"
+          ],
+          "description": "What the example module is: a Rhai `tool` (the default) or a static `prompt`."
+        }
+      },
+      "required": []
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "panic": {
+    "nofy-agent-client": 6,
+    "nofy-agent-executors": 5,
+    "nofy-agent-host": 24,
+    "nofy-agent-modules": 15,
+    "nofy-agent-runtime": 101,
+    "nofy-memory": 13
+  },
+  "unsafe": {}
+}

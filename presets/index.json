@@ -1,0 +1,20 @@
+{
+  "format": "nofy.preset-registry/v1",
+  "default": {"id": "omni", "version": "0.1.0"},
+  "presets": [
+    {
+      "id": "omni",
+      "version": "0.1.0",
+      "path": "omni",
+      "status": "source-template",
+      "description": "Omni Agent with collaboration, scoped SDK discovery and optional workspace tools."
+    },
+    {
+      "id": "coding",
+      "version": "0.1.0",
+      "path": "coding",
+      "status": "source-template",
+      "description": "历史编程模板。新项目使用 Omni，现有工程可继续显式选择此版本。"
+    }
+  ]
+}

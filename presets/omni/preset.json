@@ -1,0 +1,703 @@
+{
+  "format": "nofy.preset/v1",
+  "system": {
+    "module_imports": {
+      "assembly": {
+        "bindings": {
+          "model": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.model"
+                  },
+                  "then": {
+                    "$module": "provider-messages.model"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.model"
+              }
+            }
+          },
+          "tools": {
+            "$module": "child-tools"
+          }
+        },
+        "digest": "b2742e38e5a866fdd727ed1e5e8a35aa604853f412fac657057d2f41ef1dd3ee",
+        "exports": {
+          "tools": "tools"
+        },
+        "factories": {
+          "tools": "tool.dynamic_assembly"
+        },
+        "name": "dynamic-assembly",
+        "parameters": {
+          "max_nodes": {
+            "$parameter": "/max_nodes"
+          },
+          "max_steps": {
+            "$parameter": "/assembly_max_steps"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "command": {
+        "bindings": {},
+        "digest": "5365f7ae6a261deb658b8a22106bb1ebf1c97beeb3cba6a8c87fd16138216a42",
+        "exports": {
+          "command": "command"
+        },
+        "factories": {
+          "command": "tool.process_tree_artifact",
+          "command-code": "resource.artifact",
+          "process-namespace": "resource.process_namespace_limits",
+          "process-tree": "resource.process_tree_limits",
+          "project-execute": "resource.directory",
+          "terminal-runtime": "resource.process_local"
+        },
+        "name": "workspace-command",
+        "parameters": {
+          "enabled": {
+            "$parameter": "/command_enabled"
+          },
+          "environment": {
+            "$parameter": "/command_environment_resolved"
+          },
+          "namespace_enabled": {
+            "$parameter": "/command_namespace_enabled"
+          },
+          "process_namespace": {
+            "$parameter": "/command_process_namespace"
+          },
+          "process_tree": {
+            "$parameter": "/command_process_tree"
+          },
+          "process_tree_enabled": {
+            "$parameter": "/command_process_tree_enabled"
+          },
+          "workspace": {
+            "$parameter": "/command_workspace"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "compaction": {
+        "bindings": {
+          "model": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.model"
+                  },
+                  "then": {
+                    "$module": "provider-messages.model"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.model"
+              }
+            }
+          }
+        },
+        "digest": "c48a1cce4db8f15bfd690d9a27faa96a5389b07bfbfb0205a2bcf690fa78e803",
+        "exports": {
+          "journal": "journal",
+          "policy": "policy"
+        },
+        "factories": {
+          "journal": "binding.model_journal",
+          "policy": "context.programmed"
+        },
+        "name": "context-compaction",
+        "parameters": {
+          "context_window": {
+            "$parameter": "/context_window"
+          },
+          "keep_turns": {
+            "$parameter": "/compaction_keep_turns"
+          },
+          "threshold_percent": {
+            "$parameter": "/compaction_threshold_percent"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.2.2"
+      },
+      "coordination": {
+        "bindings": {
+          "children": {
+            "$module": "children"
+          }
+        },
+        "digest": "0202953941ce576580752ac00f27ee4e3c06be7482d7b4d8b356dee6c02c9573",
+        "exports": {
+          "binding": "binding",
+          "messages": "messages",
+          "tools": "tools"
+        },
+        "factories": {
+          "binding": "binding.agent_tasks",
+          "messages": "tool.agent_messages",
+          "tasks": "resource.agent_tasks",
+          "tools": "tool.agent_tasks"
+        },
+        "name": "agent-collaboration",
+        "parameters": {},
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "delegate": {
+        "bindings": {
+          "model": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.model"
+                  },
+                  "then": {
+                    "$module": "provider-messages.model"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.model"
+              }
+            }
+          },
+          "tools": {
+            "$module": "child-tools"
+          }
+        },
+        "digest": "1fec3e86b29853977d6d07cbea3c5e26f0a31868b0c6ba48ff4cbedbd268e7f9",
+        "exports": {
+          "tools": "delegate"
+        },
+        "factories": {
+          "delegate": "tool.skills"
+        },
+        "name": "main-agent-delegate",
+        "parameters": {
+          "child_allowed_tools": {
+            "$parameter": "/child_allowed_tools"
+          },
+          "child_max_steps": {
+            "$parameter": "/child_max_steps"
+          },
+          "model_settings": {
+            "$parameter": "/model_settings"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "files": {
+        "bindings": {},
+        "digest": "4ae061824cd89e83cf13edf2c1de999b1901c920e28d0b9c4f324d198b7c93b8",
+        "exports": {
+          "cwd": "cwd",
+          "edit": "file-edit",
+          "list": "file-list",
+          "mkdir": "directory-create",
+          "read": "file-read",
+          "rules": "rules",
+          "search": "file-search",
+          "write": "file-write"
+        },
+        "factories": {
+          "cwd": "binding.cwd",
+          "directory-create": "tool.process_artifact",
+          "file-edit": "tool.process_artifact",
+          "file-list": "tool.process_artifact",
+          "file-read": "tool.process_artifact",
+          "file-search": "tool.process_artifact",
+          "file-write": "tool.process_artifact",
+          "files-code": "resource.artifact",
+          "project-read": "resource.directory",
+          "project-write": "resource.directory",
+          "rules": "context.rules",
+          "runtime": "resource.process_local"
+        },
+        "name": "workspace-files",
+        "parameters": {
+          "enabled": {
+            "$parameter": "/workspace_enabled"
+          },
+          "environment": {
+            "$parameter": "/files_environment"
+          },
+          "workspace": {
+            "$parameter": "/files_workspace"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.2.0"
+      },
+      "guardrails": {
+        "bindings": {},
+        "digest": "863cf0c0f426e02170793b9279553e328b6f1f2bc1581b366a45d6de9639254d",
+        "exports": {
+          "floor": "floor",
+          "quota": "quota"
+        },
+        "factories": {
+          "floor": "policy.tool_scope",
+          "ledger": "resource.budget",
+          "quota": "governance.budget_connected"
+        },
+        "name": "main-agent-guardrails",
+        "parameters": {
+          "allowed_tools": {
+            "$parameter": "/allowed_tools"
+          },
+          "budget": {
+            "$parameter": "/budget"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "human": {
+        "bindings": {},
+        "digest": "fcfd938ca4260de18d2f4bc675ef692ca85996f66e0aaabae15a68a57755c90b",
+        "exports": {
+          "tool": "tool"
+        },
+        "factories": {
+          "tool": "tool.workflow_connected",
+          "workflow": "resource.workflow"
+        },
+        "name": "ask-user",
+        "parameters": {},
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "provider": {
+        "bindings": {},
+        "digest": "8621bc2758b20e5941eb7e9a9893d9096d3c77a16b494202889a5ebadc01a7bd",
+        "exports": {
+          "model": "model"
+        },
+        "factories": {
+          "artifact": "resource.artifact",
+          "connection": "resource.model_connection",
+          "model": "model.programmed",
+          "protocol": "resource.model_protocol"
+        },
+        "name": "model-chat-completions",
+        "parameters": {
+          "connection": {
+            "$parameter": "/connection"
+          },
+          "model": {
+            "$parameter": "/model"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "provider-messages": {
+        "bindings": {},
+        "digest": "f953156486300f50687443aa181d5e290e205946b5215369ac954d2c20b2f1b5",
+        "exports": {
+          "model": "model"
+        },
+        "factories": {
+          "artifact": "resource.artifact",
+          "connection": "resource.model_connection",
+          "model": "model.programmed",
+          "protocol": "resource.model_protocol"
+        },
+        "name": "model-messages",
+        "parameters": {
+          "connection": {
+            "$parameter": "/messages_connection"
+          },
+          "enabled": {
+            "$parameter": "/use_messages"
+          },
+          "model": {
+            "$parameter": "/messages_model"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "provider-responses": {
+        "bindings": {},
+        "digest": "68f0f9521f2689fcc3bc968cd322861ee2b37fb106e086b65fa5020b6d9b77b7",
+        "exports": {
+          "model": "model"
+        },
+        "factories": {
+          "artifact": "resource.artifact",
+          "connection": "resource.model_connection",
+          "model": "model.programmed",
+          "protocol": "resource.model_protocol"
+        },
+        "name": "model-responses",
+        "parameters": {
+          "connection": {
+            "$parameter": "/responses_connection"
+          },
+          "enabled": {
+            "$parameter": "/use_responses"
+          },
+          "model": {
+            "$parameter": "/responses_model"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
+      "resilience": {
+        "bindings": {},
+        "digest": "a43dd953be6625751fe3a09f697056ffe3b46ed40b145fb63845f958490aad31",
+        "exports": {
+          "recipe": "recipe"
+        },
+        "factories": {
+          "length": "stage.length",
+          "recipe": "runtime.recipe",
+          "repeat": "stage.repeat"
+        },
+        "name": "resilience",
+        "parameters": {
+          "max_consecutive_malformed": {
+            "$parameter": "/malformed_tool_call_limit"
+          },
+          "max_continues": {
+            "$parameter": "/length_max_continues"
+          }
+        },
+        "repository": "nofy",
+        "version": "0.1.0"
+      }
+    },
+    "modules": [
+      {
+        "config": {
+          "packs": [
+            "messages"
+          ]
+        },
+        "dependencies": {
+          "messages": {
+            "$module": "coordination.messages"
+          }
+        },
+        "factory": "tool.compose",
+        "reference": {
+          "$module": "child-tools"
+        }
+      },
+      {
+        "config": {
+          "packs": [
+            "delegate",
+            "assembly"
+          ]
+        },
+        "dependencies": {
+          "assembly": {
+            "$module": "assembly.tools"
+          },
+          "delegate": {
+            "$module": "delegate.delegate"
+          }
+        },
+        "factory": "tool.compose",
+        "reference": {
+          "$module": "children"
+        }
+      },
+      {
+        "config": {
+          "packs": [
+            "messages",
+            "human",
+            "assembly"
+          ]
+        },
+        "dependencies": {
+          "assembly": {
+            "$module": "assembly.tools"
+          },
+          "human": {
+            "$module": "human.tool"
+          },
+          "messages": {
+            "$module": "coordination.messages"
+          }
+        },
+        "factory": "tool.compose",
+        "reference": {
+          "$module": "main-tools"
+        }
+      },
+      {
+        "config": {
+          "text": {
+            "$file": "prompt.md"
+          }
+        },
+        "factory": "prompt.static",
+        "reference": {
+          "$module": "omni-prompt"
+        }
+      },
+      {
+        "config": {},
+        "factory": "policy.approval",
+        "reference": {
+          "$module": "approval"
+        }
+      },
+      {
+        "config": {
+          "tools": [
+            "write_file",
+            "edit_file",
+            "make_directory",
+            "run_command"
+          ]
+        },
+        "dependencies": {
+          "policy": {
+            "$module": "approval"
+          }
+        },
+        "factory": "policy.on_tools",
+        "reference": {
+          "$module": "effect-approval"
+        }
+      },
+      {
+        "config": {},
+        "factory": "tool.sdk_authoring",
+        "reference": {
+          "$module": "sdk-tools"
+        }
+      },
+      {
+        "config": {},
+        "factory": "tool.sdk_work",
+        "reference": {
+          "$module": "sdk-work"
+        }
+      },
+      {
+        "$when": {
+          "parameter": "/evolution_enabled",
+          "value": {
+            "config": {},
+            "factory": "tool.sdk_evolution",
+            "reference": {
+              "$module": "sdk-evolution"
+            }
+          }
+        }
+      }
+    ],
+    "name": {
+      "$parameter": "/system_name"
+    },
+    "programs": {
+      "main": {
+        "definition": {
+          "bindings": [
+            {
+              "$module": "coordination.binding"
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.cwd"
+                }
+              }
+            },
+            {
+              "$module": "compaction.journal"
+            }
+          ],
+          "context_policies": [
+            {
+              "$module": "compaction.policy"
+            }
+          ],
+          "context_sources": [
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.rules"
+                }
+              }
+            }
+          ],
+          "model": {
+            "$if": {
+              "condition": {
+                "$parameter": "/use_responses"
+              },
+              "else": {
+                "$if": {
+                  "condition": {
+                    "$parameter": "/use_messages"
+                  },
+                  "else": {
+                    "$module": "provider.model"
+                  },
+                  "then": {
+                    "$module": "provider-messages.model"
+                  }
+                }
+              },
+              "then": {
+                "$module": "provider-responses.model"
+              }
+            }
+          },
+          "name": "omni",
+          "prompt": {
+            "$module": "omni-prompt"
+          },
+          "recipe": {
+            "$module": "resilience.recipe"
+          },
+          "schema_version": 1,
+          "settings": {
+            "input_delivery": {
+              "duplex": true
+            },
+            "max_steps": {
+              "$parameter": "/max_steps"
+            },
+            "model": {
+              "$parameter": "/model_settings"
+            },
+            "scope_identity": "hashed_v2",
+            "tool_argument_coercion": {
+              "$parameter": "/tool_argument_coercion"
+            }
+          },
+          "tool_packs": [
+            {
+              "$module": "main-tools"
+            },
+            {
+              "$module": "sdk-tools"
+            },
+            {
+              "$module": "sdk-work"
+            },
+            {
+              "$when": {
+                "parameter": "/evolution_enabled",
+                "value": {
+                  "$module": "sdk-evolution"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.file-read"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.file-write"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.file-edit"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.directory-create"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.file-list"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/workspace_enabled",
+                "value": {
+                  "$module": "files.file-search"
+                }
+              }
+            },
+            {
+              "$when": {
+                "parameter": "/command_enabled",
+                "value": {
+                  "$module": "command.command"
+                }
+              }
+            }
+          ]
+        },
+        "kind": "agent"
+      }
+    },
+    "required_governance": [
+      {
+        "$module": "guardrails.quota"
+      }
+    ],
+    "required_policies": [
+      {
+        "$module": "guardrails.floor"
+      },
+      {
+        "$module": "effect-approval"
+      }
+    ],
+    "schema_version": 1
+  }
+}
