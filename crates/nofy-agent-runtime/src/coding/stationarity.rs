@@ -10,10 +10,11 @@ const _: () = assert!(
 const _: () = assert!(NUDGE_AFTER_IDENTICAL_TOOL_CALLS < MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS);
 
 fn hash_step_signature(signature: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    signature.hash(&mut hasher);
-    hasher.finish()
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(signature.as_bytes());
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,5 +94,25 @@ impl IdenticalToolCallRun {
         } else {
             MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_hash_is_stable_sha256_prefix() {
+        // Stable across Rust versions and process restarts (unlike DefaultHasher).
+        assert_eq!(
+            hash_step_signature("tool:read:Cargo.toml"),
+            hash_step_signature("tool:read:Cargo.toml")
+        );
+        assert_ne!(
+            hash_step_signature("tool:read:Cargo.toml"),
+            hash_step_signature("tool:read:README.md")
+        );
+        // SHA-256("") starts with e3b0c44298fc1c14 -> LE u64 0x141cfc9842c4b0e3
+        assert_eq!(hash_step_signature(""), 0x141c_fc98_42c4_b0e3);
     }
 }

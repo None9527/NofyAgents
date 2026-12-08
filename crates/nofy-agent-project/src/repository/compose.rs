@@ -345,7 +345,11 @@ pub fn unuse_package(source: &mut Source, alias: &str) -> Result<()> {
     *source = candidate;
     Ok(())
 }
-pub(crate) fn expand_cached(source: &Source, kinds: &FactoryKinds) -> Result<Source> {
+pub(crate) fn expand_cached_with(
+    source: &Source,
+    kinds: &FactoryKinds,
+    stand_in: &Value,
+) -> Result<Source> {
     let all = imports(source)?;
     let mut out = source.clone();
     let mut doc = source.json(&source.declaration)?;
@@ -409,11 +413,14 @@ pub(crate) fn expand_cached(source: &Source, kinds: &FactoryKinds) -> Result<Sou
                 "module import metadata does not match its frozen source",
             ));
         }
-        for (port, value) in &imported.bindings {
-            let expected = manifest
-                .inputs
-                .get(port)
-                .ok_or_else(|| Error::new("local_input", "undeclared package input"))?;
+        fn check_binding_refs(
+            value: &Value,
+            alias: &str,
+            port: &str,
+            expected: &str,
+            known: &BTreeMap<String, String>,
+            kinds: &FactoryKinds,
+        ) -> Result<()> {
             if let Some(id) = value.get("$module").and_then(Value::as_str)
                 && let Some(kind) = known.get(id).and_then(|f| kinds.get(f))
                 && kind != expected
@@ -423,10 +430,26 @@ pub(crate) fn expand_cached(source: &Source, kinds: &FactoryKinds) -> Result<Sou
                     format!("package port {alias}.{port} expects {expected}, received {kind}"),
                 ));
             }
+            if let Some(branch) = value.get("$if").and_then(Value::as_object) {
+                for key in ["then", "else"] {
+                    if let Some(sub) = branch.get(key) {
+                        check_binding_refs(sub, alias, port, expected, known, kinds)?;
+                    }
+                }
+            }
+            Ok(())
         }
-        let parameters = crate::render::evaluate_parameters(
+        for (port, value) in &imported.bindings {
+            let expected = manifest
+                .inputs
+                .get(port)
+                .ok_or_else(|| Error::new("local_input", "undeclared package input"))?;
+            check_binding_refs(value, alias, port, expected, &known, kinds)?;
+        }
+        let parameters = crate::render::evaluate_parameters_with(
             source,
             &serde_json::to_value(&imported.parameters)?,
+            stand_in,
         )?;
         generated.extend(crate::render::package_modules(
             &package,

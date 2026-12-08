@@ -27,6 +27,13 @@ impl Native {
 }
 impl KernelClient {
     pub fn new(endpoint: &str, token: Option<String>, timeout: Duration) -> Result<Self> {
+        Self::new_zeroized(endpoint, token.map(Zeroizing::new), timeout)
+    }
+    pub fn new_zeroized(
+        endpoint: &str,
+        token: Option<Zeroizing<String>>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let endpoint = Url::parse(endpoint)
             .map_err(|_| Error::new("local_input", "invalid kernel endpoint"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
@@ -61,7 +68,7 @@ impl KernelClient {
             .map_err(|_| Error::new("local_io", "HTTP client initialization failed"))?;
         Ok(Self {
             endpoint,
-            token: token.map(|s| Arc::new(Zeroizing::new(s))),
+            token: token.map(Arc::new),
             http,
         })
     }

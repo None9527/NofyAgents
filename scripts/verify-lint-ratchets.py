@@ -53,7 +53,7 @@ LINT_TO_CLASS = {lint: name for name, c in CLASSES.items() for lint in c["lints"
 def scan():
     command = [
         "cargo", "clippy", "--locked", "--offline", "--keep-going",
-        "--workspace", "--lib", "--bins", "--message-format=json", "--",
+        "--workspace", "--all-features", "--lib", "--bins", "--message-format=json", "--",
         "-A", "clippy::all",
     ]
     for lint in LINT_TO_CLASS:

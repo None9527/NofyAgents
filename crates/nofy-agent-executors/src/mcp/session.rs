@@ -411,19 +411,39 @@ impl Session {
             received = received.saturating_add(chunk.len());
             if received > limit {
                 guard.pending = false;
+                self.invalidate_http_session(active_session.as_deref(), true)
+                    .await;
                 return Err(crate::tool_error(
                     "output_limit",
                     "MCP response exceeds configured byte limit",
                 ));
             }
             if sse {
-                for message in decoder.push(&chunk)? {
-                    if let Some(result) = self
-                        .message(message, id, discovered_session.as_deref(), context)
-                        .await?
-                    {
+                let messages = match decoder.push(&chunk) {
+                    Ok(messages) => messages,
+                    Err(error) => {
                         guard.pending = false;
-                        return result.map(|value| (value, discovered_session));
+                        self.invalidate_http_session(active_session.as_deref(), true)
+                            .await;
+                        return Err(error);
+                    }
+                };
+                for message in messages {
+                    match self
+                        .message(message, id, discovered_session.as_deref(), context)
+                        .await
+                    {
+                        Ok(Some(result)) => {
+                            guard.pending = false;
+                            return result.map(|value| (value, discovered_session));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            guard.pending = false;
+                            self.invalidate_http_session(active_session.as_deref(), true)
+                                .await;
+                            return Err(error);
+                        }
                     }
                 }
             } else {
@@ -431,14 +451,30 @@ impl Session {
             }
         }
         if !sse {
-            let message =
-                serde_json::from_slice(&bytes).map_err(|_| protocol("MCP response is not JSON"))?;
-            if let Some(result) = self
+            let message = match serde_json::from_slice(&bytes) {
+                Ok(message) => message,
+                Err(_) => {
+                    guard.pending = false;
+                    self.invalidate_http_session(active_session.as_deref(), true)
+                        .await;
+                    return Err(protocol("MCP response is not JSON"));
+                }
+            };
+            match self
                 .message(message, id, discovered_session.as_deref(), context)
-                .await?
+                .await
             {
-                guard.pending = false;
-                return result.map(|value| (value, discovered_session));
+                Ok(Some(result)) => {
+                    guard.pending = false;
+                    return result.map(|value| (value, discovered_session));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    guard.pending = false;
+                    self.invalidate_http_session(active_session.as_deref(), true)
+                        .await;
+                    return Err(error);
+                }
             }
         }
         guard.pending = false;

@@ -29,24 +29,28 @@ fn merge(a: &mut Value, b: Value) {
         (a, b) => *a = b,
     }
 }
-fn defaults(schema: &Value) -> Value {
-    if let Some(value) = schema.get("default") {
-        return value.clone();
-    }
-    let mut out = Map::new();
+fn defaults_opt(schema: &Value) -> Option<Value> {
+    let mut prop_defaults = Map::new();
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {
         for (k, s) in props {
-            let v = defaults(s);
-            if !v.is_null() {
-                out.insert(k.clone(), v);
+            if let Some(v) = defaults_opt(s) {
+                prop_defaults.insert(k.clone(), v);
             }
         }
     }
-    if out.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(out)
+    match schema.get("default") {
+        Some(Value::Object(explicit)) if !prop_defaults.is_empty() => {
+            let mut merged = Value::Object(prop_defaults);
+            merge(&mut merged, Value::Object(explicit.clone()));
+            Some(merged)
+        }
+        Some(value) => Some(value.clone()),
+        None if !prop_defaults.is_empty() => Some(Value::Object(prop_defaults)),
+        None => None,
     }
+}
+fn defaults(schema: &Value) -> Value {
+    defaults_opt(schema).unwrap_or(Value::Null)
 }
 impl<'a> Renderer<'a> {
     fn new(source: &'a Source) -> Result<Self> {
@@ -125,9 +129,9 @@ impl<'a> Renderer<'a> {
                     return Err(Error::new("local_input", "cyclic parameter derivation"));
                 }
                 let expression = self.bindings[&first].clone();
-                let node = self.expand(&expression, 0)?;
-                let value = plain(node)?;
+                let result = self.expand(&expression, 0).and_then(plain);
                 self.active.remove(&first);
+                let value = result?;
                 self.ready.insert(first.clone(), value);
             }
             let suffix = &path[1..]
@@ -545,7 +549,7 @@ fn render_with(source: &Source, kinds: &crate::FactoryKinds, stand_in: &Value) -
         .get("module_imports")
         .is_some()
     {
-        expanded = crate::repository::expand_cached(source, kinds)?;
+        expanded = crate::repository::expand_cached_with(source, kinds, stand_in)?;
         &expanded
     } else {
         source
@@ -602,8 +606,14 @@ fn render_with(source: &Source, kinds: &crate::FactoryKinds, stand_in: &Value) -
     normalize_tools(&mut system, kinds)?;
     Ok(system)
 }
-pub(crate) fn evaluate_parameters(source: &Source, expression: &Value) -> Result<Value> {
-    Renderer::new(source)?.data(expression, 0)
+pub(crate) fn evaluate_parameters_with(
+    source: &Source,
+    expression: &Value,
+    stand_in: &Value,
+) -> Result<Value> {
+    let mut renderer = Renderer::new(source)?;
+    merge(&mut renderer.settings, stand_in.clone());
+    renderer.data(expression, 0)
 }
 pub(crate) fn package_modules(
     source: &Source,
@@ -928,4 +938,64 @@ pub(crate) fn module_dependencies(value: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     walk(value, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_merges_object_properties_and_preserves_explicit_null() {
+        let schema = json!({
+            "type": "object",
+            "default": {},
+            "properties": {
+                "model": { "type": "string", "default": "gpt-test" },
+                "optional_key": { "type": ["string", "null"], "default": null },
+                "nested": {
+                    "type": "object",
+                    "default": { "a": 1 },
+                    "properties": {
+                        "a": { "type": "integer", "default": 0 },
+                        "b": { "type": "integer", "default": 2 }
+                    }
+                }
+            }
+        });
+        let value = defaults(&schema);
+        assert_eq!(value["model"], "gpt-test");
+        assert!(value.get("optional_key").is_some_and(Value::is_null));
+        assert_eq!(value["nested"]["a"], 1);
+        assert_eq!(value["nested"]["b"], 2);
+    }
+
+    #[test]
+    fn coalesce_clears_active_binding_after_failed_branch() {
+        let mut source = Source::empty("app", "agent").unwrap();
+        source
+            .put_json("project.json", &json!({ "prepare": "prepare.json" }))
+            .unwrap();
+        source
+            .put_json(
+                "prepare.json",
+                &json!({
+                    "parameters": {
+                        "derived": { "$parameter": "/missing_leaf" }
+                    }
+                }),
+            )
+            .unwrap();
+        let mut renderer = Renderer::new(&source).unwrap();
+        // First branch fails on derived parameter; referencing the same derived
+        // parameter again inside $coalesce must NOT falsely report a cycle.
+        let expr = json!({
+            "$coalesce": [
+                { "$parameter": "/derived" },
+                { "$parameter": "/derived" },
+                "fallback-value"
+            ]
+        });
+        let resolved = renderer.data(&expr, 0).unwrap();
+        assert_eq!(resolved, "fallback-value");
+    }
 }

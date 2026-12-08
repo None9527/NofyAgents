@@ -7,7 +7,6 @@ use std::{
 };
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) fn base(value: &str) -> Result<reqwest::Url, Error> {
@@ -228,7 +227,6 @@ pub(crate) fn build_client(
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .dns_resolver(resolver);
     if no_retry {

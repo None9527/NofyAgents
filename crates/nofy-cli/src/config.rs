@@ -169,11 +169,11 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
             return Err(Error::new("local_input", "choose one access token source"));
         }
         if let Some(path) = token_file {
-            Some(private_text(&path)?.to_string())
+            Some(private_text(&path)?)
         } else {
             let name = token_env.unwrap_or_else(|| "NOFY_ACCESS_TOKEN".into());
             match std::env::var(&name) {
-                Ok(token) => Some(token),
+                Ok(token) => Some(Zeroizing::new(token)),
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => {
                     return Err(Error::new(
@@ -184,7 +184,7 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
             }
         }
     };
-    let mut engine = Engine::new(KernelClient::new(&endpoint, token, timeout)?);
+    let mut engine = Engine::new(KernelClient::new_zeroized(&endpoint, token, timeout)?);
     let preset_dir = get(m, "preset_dir")
         .map(PathBuf::from)
         .or(profile.preset_dir)

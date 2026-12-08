@@ -12,6 +12,9 @@ pub enum First {
 }
 
 pub fn first(op: &str) -> Option<First> {
+    if op == "project.delete" {
+        return Some(First::Field("project_id"));
+    }
     if op.starts_with("project.") {
         return Some(First::Project);
     }
@@ -47,5 +50,20 @@ pub fn second(op: &str, has_module_field: bool) -> Option<&'static str> {
         "session.command" => Some("command_id"),
         _ if has_module_field => Some("module"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_delete_uses_project_id_instead_of_local_dir() {
+        assert!(matches!(
+            first("project.delete"),
+            Some(First::Field("project_id"))
+        ));
+        assert!(matches!(first("project.inspect"), Some(First::Project)));
+        assert!(matches!(first("agent.delete"), Some(First::Field("agent"))));
     }
 }

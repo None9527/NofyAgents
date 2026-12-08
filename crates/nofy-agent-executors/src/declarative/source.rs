@@ -133,6 +133,7 @@ impl ToolSource for HttpSource {
                 },
                 credential_ref: self.config.credential_ref.clone(),
             },
+            bound: Default::default(),
         };
         let call_context = nofy_agent_runtime::tools::call_context(
             &format!("catalog_{}", self.identity),
@@ -192,6 +193,7 @@ impl ToolSource for HttpSource {
                             input: JsonBinding::Object { fields },
                             credential_ref: self.config.credential_ref.clone(),
                         },
+                        bound: Default::default(),
                     },
                 }),
             })?;
@@ -205,6 +207,10 @@ struct PinnedDispatch {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for PinnedDispatch {
+    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+        self.inner.approval_effect()
+    }
+
     async fn call(
         &self,
         id: ToolId,

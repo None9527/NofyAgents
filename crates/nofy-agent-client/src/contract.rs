@@ -318,6 +318,7 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
                     operation_name,
                     "agent.configure"
                         | "agent.create"
+                        | "agent.delete"
                         | "agent.module.add"
                         | "agent.module.set"
                         | "agent.module.bind"

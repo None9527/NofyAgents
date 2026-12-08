@@ -202,16 +202,73 @@ impl ModuleFactory for ConnectedHttpToolFactory {
         let contract = config.contract.clone();
         Ok(ModuleInstance::ToolPack(crate::catalog(
             &contract,
-            Arc::new(ConnectedDispatch { resource, config }),
+            Arc::new(ConnectedDispatch {
+                resource,
+                config,
+                bound: Default::default(),
+            }),
         )?))
     }
 }
 struct ConnectedDispatch {
     resource: Arc<HttpResource>,
     config: ToolConfig,
+    bound: tokio::sync::OnceCell<Arc<dyn ToolDispatch>>,
+}
+impl ConnectedDispatch {
+    async fn dispatch(&self) -> Result<Arc<dyn ToolDispatch>, ToolError> {
+        self.bound
+            .get_or_try_init(|| async {
+                let connection = self.resource.client().await?;
+                let factory = HttpToolFactory::new(
+                    "declarative-v1",
+                    BTreeMap::from([("bound".into(), connection)]),
+                )
+                .map_err(|_| crate::tool_error("http_connection", "HTTP connection cannot bind"))?;
+                let config = HttpToolConfig {
+                    contract: self.config.contract.clone(),
+                    connection: "bound".into(),
+                    path: self.config.path.clone(),
+                    method: self.config.method.clone(),
+                    input: self.config.input.clone(),
+                    credential_ref: self.config.credential_ref.clone(),
+                };
+                let config = serde_json::to_value(config).map_err(|_| {
+                    crate::tool_error("http_connection", "HTTP configuration cannot serialize")
+                })?;
+                let ModuleInstance::ToolPack(catalog) = factory
+                    .build(&config, &Default::default())
+                    .map_err(|_| crate::tool_error("http_connection", "HTTP tool cannot bind"))?
+                else {
+                    return Err(crate::tool_error(
+                        "http_connection",
+                        "HTTP tool binding type changed",
+                    ));
+                };
+                catalog
+                    .get(&self.config.contract.name)
+                    .ok_or_else(|| {
+                        crate::tool_error("http_connection", "HTTP tool binding missing")
+                    })
+                    .map(|entry| entry.dispatch.clone())
+            })
+            .await
+            .cloned()
+    }
 }
 #[async_trait::async_trait]
 impl ToolDispatch for ConnectedDispatch {
+    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+        if matches!(
+            self.config.contract.effect,
+            crate::config::EffectSemantics::ReadOnly
+        ) {
+            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+        } else {
+            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+        }
+    }
+
     async fn call(
         &self,
         id: nofy_tool_protocol::ToolId,
@@ -223,37 +280,7 @@ impl ToolDispatch for ConnectedDispatch {
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let operation = async {
-            let connection = self.resource.client().await?;
-            let factory = HttpToolFactory::new(
-                "declarative-v1",
-                BTreeMap::from([("bound".into(), connection)]),
-            )
-            .map_err(|_| crate::tool_error("http_connection", "HTTP connection cannot bind"))?;
-            let config = HttpToolConfig {
-                contract: self.config.contract.clone(),
-                connection: "bound".into(),
-                path: self.config.path.clone(),
-                method: self.config.method.clone(),
-                input: self.config.input.clone(),
-                credential_ref: self.config.credential_ref.clone(),
-            };
-            let config = serde_json::to_value(config).map_err(|_| {
-                crate::tool_error("http_connection", "HTTP configuration cannot serialize")
-            })?;
-            let ModuleInstance::ToolPack(catalog) = factory
-                .build(&config, &Default::default())
-                .map_err(|_| crate::tool_error("http_connection", "HTTP tool cannot bind"))?
-            else {
-                return Err(crate::tool_error(
-                    "http_connection",
-                    "HTTP tool binding type changed",
-                ));
-            };
-            let dispatch = catalog
-                .get(&self.config.contract.name)
-                .ok_or_else(|| crate::tool_error("http_connection", "HTTP tool binding missing"))?
-                .dispatch
-                .clone();
+            let dispatch = self.dispatch().await?;
             Ok::<_, ToolError>(dispatch.call(id, args, context).await)
         };
         match tokio::select! {biased;

@@ -352,10 +352,14 @@ impl Control {
             store.protect_snapshot(&record.target.path)?;
             // Persist every new generation directory entry before publishing
             // a pointer. The destination may be on a different filesystem.
+            let stop_dir = self.backend_directory(&record.target.backend)?;
+            let canonical_stop = std::fs::canonicalize(&stop_dir).unwrap_or(stop_dir);
             let mut directory = Some(stage.as_path());
             while let Some(path) = directory {
                 nofy_durable_fs::sync_directory(path).map_err(storage::unavailable)?;
-                if path == self.backend_directory(&record.target.backend)? {
+                let canonical_current =
+                    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if canonical_current == canonical_stop {
                     break;
                 }
                 directory = path.parent();

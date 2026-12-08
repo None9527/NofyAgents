@@ -418,6 +418,13 @@ fn uses(system: &Value, target: &Value, except: usize) -> Vec<String> {
             }
         }
     }
+    if let Some(imports) = system["module_imports"].as_object() {
+        for (alias, entry) in imports {
+            if has(&entry["bindings"], target) {
+                found.push(format!("module import {alias}"));
+            }
+        }
+    }
     found
 }
 

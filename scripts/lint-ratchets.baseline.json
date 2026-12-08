@@ -5,7 +5,7 @@
     "nofy-agent-host": 24,
     "nofy-agent-modules": 15,
     "nofy-agent-runtime": 101,
-    "nofy-memory": 13
+    "nofy-memory": 12
   },
   "unsafe": {}
 }

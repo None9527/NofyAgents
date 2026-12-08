@@ -251,6 +251,27 @@ fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
         .map(str::to_owned)
 }
+fn decode_uri_segment(s: &str) -> nofy_agent_client::Result<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let digit = |at: usize| b.get(at).and_then(|d| char::from(*d).to_digit(16));
+            let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) else {
+                return Err(Error::new("local_input", "invalid resource URI escaping"));
+            };
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| Error::new("local_input", "resource URI segment must be UTF-8"))
+}
+
 async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<String> {
     match uri {
         "nofy://schemas/contracts" if engine.operation_view().toolset() == Toolset::Full => {
@@ -279,14 +300,16 @@ async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<
     match url.host_str() {
         Some("projects") if parts.len() == 2 && parts[1] == "source" && url.query().is_none() => {
             engine.require_operation("agent.export")?;
+            let project_id = decode_uri_segment(parts[0])?;
             Ok(engine
                 .client
-                .get(&["api", "v1", "projects", parts[0], "source"])
+                .get(&["api", "v1", "projects", &project_id, "source"])
                 .await?
                 .text)
         }
         Some("source-archives") if parts.len() == 1 => {
             engine.require_operation("project.pack")?;
+            let archive_id = decode_uri_segment(parts[0])?;
             let mut query = vec![];
             let mut seen = std::collections::BTreeSet::new();
             for (k, v) in url.query_pairs() {
@@ -305,7 +328,7 @@ async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<
                 .client
                 .request(
                     "GET",
-                    &["api", "v1", "source-archives", parts[0], "chunks"],
+                    &["api", "v1", "source-archives", &archive_id, "chunks"],
                     &query,
                     None,
                 )
@@ -362,6 +385,48 @@ async fn authenticate(
         }
     }
 }
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        inside
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn require_loopback_host(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let allowed = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_loopback_host_header);
+    if !allowed {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({"error":"untrusted Host header"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 pub fn http_router(
     mut engine: Engine,
     origins: Vec<String>,
@@ -379,7 +444,8 @@ pub fn http_router(
         .enforce_origin_validation()
         .with_cancellation_token(cancel);
     config.max_request_body_bytes = 32 * 1024 * 1024;
-    if !hosts.is_empty() {
+    let enforce_default_loopback = hosts.is_empty();
+    if !enforce_default_loopback {
         config = config.with_allowed_hosts(hosts);
     }
     let service = StreamableHttpService::new(
@@ -387,12 +453,14 @@ pub fn http_router(
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    axum::Router::new()
-        .nest_service("/mcp", service)
-        .layer(axum::middleware::from_fn_with_state(
-            HttpAuth { engine },
-            authenticate,
-        ))
+    let router = axum::Router::new().nest_service("/mcp", service).layer(
+        axum::middleware::from_fn_with_state(HttpAuth { engine }, authenticate),
+    );
+    if enforce_default_loopback {
+        router.layer(axum::middleware::from_fn(require_loopback_host))
+    } else {
+        router
+    }
 }
 pub fn check_listen(address: SocketAddr, allow_non_loopback: bool) -> Result<(), String> {
     if address.ip().is_loopback() {
@@ -793,5 +861,19 @@ mod tests {
         cancel.cancel();
         mcp_server.abort();
         auth_server.abort();
+    }
+
+    #[test]
+    fn uri_segment_decodes_without_double_encoding_and_host_guard_blocks_non_loopback() {
+        assert_eq!(decode_uri_segment("my%20project").unwrap(), "my project");
+        assert!(decode_uri_segment("bad%2").is_err());
+
+        assert!(is_loopback_host_header("localhost"));
+        assert!(is_loopback_host_header("localhost:8080"));
+        assert!(is_loopback_host_header("127.0.0.1:4321"));
+        assert!(is_loopback_host_header("[::1]:4321"));
+        assert!(!is_loopback_host_header("attacker.example"));
+        assert!(!is_loopback_host_header("attacker.example:8080"));
+        assert!(!is_loopback_host_header(""));
     }
 }

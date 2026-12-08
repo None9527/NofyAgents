@@ -54,7 +54,7 @@ pub(super) fn restore_scope(
             "managed snapshot is missing a current host floor".into(),
         ));
     }
-    let mut scope = host.clone();
+    let mut scope = host.without_definitions();
     for reference in policies {
         scope.require_policy(reference.clone());
     }

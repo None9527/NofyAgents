@@ -14,9 +14,17 @@ cargo check --workspace --all-features --all-targets --locked
 # package that `cargo test -p nofy-cli` does not build. A clean checkout has none.
 cargo build --locked -p nofy-agent-host -p nofy-cli
 cargo test --locked \
+  -p nofy-tool-protocol \
+  -p nofy-tool-types \
+  -p nofy-tool-runtime \
+  -p nofy-memory-types \
+  -p nofy-test-support \
   -p nofy-agent-project \
   -p nofy-agent-client \
   -p nofy-agent-mcp \
+  -p nofy-agent-models \
+  -p nofy-agent-modules \
+  -p nofy-agent-executors \
   -p nofy-isolation \
   -p nofy-host-path \
   -p nofy-durable-fs \
@@ -24,6 +32,8 @@ cargo test --locked \
   -p nofy-tty-utils \
   -p nofy-sqlite-journal \
   -p nofy-cli
+cargo test --locked -p nofy-agent-runtime --all-features --lib --test sessions
+cargo test --locked -p nofy-memory --all-features --lib --test consolidation_recovery --test unified_search
 # A real kernel starts and serves the control plane through the command line.
 bash scripts/smoke-kernel.sh
 cargo test --locked -p nofy-agent-host --lib

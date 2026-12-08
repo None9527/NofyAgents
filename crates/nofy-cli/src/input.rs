@@ -732,6 +732,7 @@ pub fn is_edit(op: &str) -> bool {
     matches!(
         op,
         "agent.create"
+            | "agent.delete"
             | "agent.configure"
             | "agent.module.add"
             | "agent.tool.add"

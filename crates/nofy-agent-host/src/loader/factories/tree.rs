@@ -125,6 +125,17 @@ enum ExecutionLimits {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for TreeDispatch {
+    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+        if matches!(
+            self.config.contract.effect,
+            nofy_agent_executors::config::EffectSemantics::ReadOnly
+        ) {
+            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+        } else {
+            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+        }
+    }
+
     async fn call(
         &self,
         id: nofy_tool_protocol::ToolId,

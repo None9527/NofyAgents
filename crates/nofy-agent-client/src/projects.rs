@@ -516,7 +516,7 @@ fn project_envelope(op: &str, mut view: Value, include_source: bool) -> Envelope
         if let Some(object) = view.as_object_mut() {
             object.remove("source");
         }
-        view["source_read"] = json!({"operation":"project.source","arguments":{"target":{"kind":"project","project_id":view["project_id"]}}});
+        view["source_read"] = json!({"operation":"agent.export","arguments":{"target":{"kind":"project","project_id":view["project_id"]}}});
     }
     let mut out = Envelope::ok(op, view);
     for (key, field) in [

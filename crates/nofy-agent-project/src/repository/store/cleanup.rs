@@ -55,7 +55,8 @@ impl ModuleStore {
             if retained.contains(digest) {
                 continue;
             }
-            self.blob(digest)?;
+            // Reclaim unreferenced orphan blobs even if their JSON body was
+            // truncated or corrupted by an interrupted upload.
             bytes = bytes.saturating_add(path.metadata()?.len());
             candidates.push(digest.to_owned());
         }
