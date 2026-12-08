@@ -430,6 +430,37 @@ impl UnifiedState {
         Ok(())
     }
 
+    pub fn renew_operation_lease(
+        &self,
+        claim: &OperationClaim,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), StateError> {
+        let lease_until = now.saturating_add(lease_secs.max(1));
+        let changed = self.scope.execute(
+            "UPDATE operation_claims
+             SET lease_until = ?4
+             WHERE operation_id = ?1 AND worker_id = ?2 AND generation = ?3",
+            params![
+                claim.operation_id.as_uuid().to_string(),
+                claim.worker_id,
+                claim.generation,
+                lease_until
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StateError::StaleOperationLease);
+        }
+        Ok(())
+    }
+
+    pub fn remove_file_record(&self, path: &Path) -> Result<(), StateError> {
+        let path = path.to_string_lossy();
+        self.scope
+            .execute("DELETE FROM files WHERE path = ?1", [path.as_ref()])?;
+        Ok(())
+    }
+
     /// Register an immutable observation file without storing a second copy of
     /// its statement or `supersedes` relation in SQLite.
     pub fn record_observation_file(
@@ -527,6 +558,29 @@ impl UnifiedState {
         transaction.execute("DELETE FROM files WHERE id = ?1", [&observation_id])?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn observations_superseded_by(
+        &self,
+        resolver_id: ObservationId,
+    ) -> Result<Vec<ObservationId>, StateError> {
+        let mut statement = self
+            .scope
+            .prepare("SELECT observation_id FROM observation_states WHERE resolved_by = ?1")?;
+        let rows = statement
+            .query_map([resolver_id.as_uuid().to_string()], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for raw in rows {
+            if let Ok(uuid) = uuid::Uuid::parse_str(&raw)
+                && let Ok(id) = ObservationId::try_from(uuid)
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     pub fn complete_forget_operations(&self, target_id: &str, now: i64) -> Result<(), StateError> {

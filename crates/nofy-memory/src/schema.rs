@@ -1,12 +1,10 @@
 //! SQL schema constants for the memory index.
 //!
-//! The index uses three tables:
+//! The index uses four tables:
 //! - `meta` — key-value metadata (embedding dimensions, schema version)
 //! - `chunks` — indexed text chunks with blake3 content hashes
 //! - `chunks_fts` — contentless FTS5 virtual table for BM25 keyword search
-//!
-//! When sqlite-vec is available, a fourth table is created:
-//! - `chunks_vec` — vec0 virtual table for KNN vector search
+//! - `chunks_embeddings` — optional pure-SQLite BLOB embeddings for vector search
 
 /// Schema version. Bump when making breaking schema changes that require
 /// dropping and recreating tables.
@@ -14,14 +12,14 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// Generate the SQL schema for the memory index.
 ///
-/// `dimensions` controls the embedding vector size for `chunks_vec`.
-/// If `vec_available` is false, the `chunks_vec` table is not created.
+/// `_dimensions` is retained for callers validating vector sizes in `meta`.
+/// If `vec_available` is false, the `chunks_embeddings` table is not created.
 ///
 /// Connection pragmas (busy_timeout, journal_mode) are applied on the open
 /// path (`nofy_sqlite_journal::JournalMode::open`) — the journal mode depends
 /// on the database's filesystem.
-pub fn schema_sql(dimensions: usize, vec_available: bool) -> String {
-    let mut sql = format!(
+pub fn schema_sql(_dimensions: usize, vec_available: bool) -> String {
+    let mut sql = String::from(
         r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -60,15 +58,15 @@ CREATE INDEX IF NOT EXISTS idx_chunks_hash ON chunks(hash);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='');
 
 INSERT OR IGNORE INTO meta(key, value) VALUES ('reindex_claim', '');
-"#
+"#,
     );
 
     if vec_available {
-        sql.push_str(&format!(
-            "\nCREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(\n    \
+        sql.push_str(
+            "\nCREATE TABLE IF NOT EXISTS chunks_embeddings (\n    \
              chunk_id TEXT PRIMARY KEY,\n    \
-             embedding FLOAT[{dimensions}]\n);\n"
-        ));
+             embedding BLOB NOT NULL\n);\n",
+        );
     }
 
     sql
@@ -188,7 +186,7 @@ mod tests {
         let sql = schema_sql(1536, false);
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS chunks"));
         assert!(sql.contains("CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts"));
-        assert!(!sql.contains("chunks_vec"));
+        assert!(!sql.contains("chunks_embeddings"));
         // Connection pragmas live on the open path, not in the schema batch.
         assert!(!sql.contains("PRAGMA"));
     }
@@ -196,13 +194,12 @@ mod tests {
     #[test]
     fn test_schema_sql_with_vec() {
         let sql = schema_sql(384, true);
-        assert!(sql.contains("chunks_vec"));
-        assert!(sql.contains("FLOAT[384]"));
+        assert!(sql.contains("CREATE TABLE IF NOT EXISTS chunks_embeddings"));
     }
 
     #[test]
     fn test_schema_sql_different_dimensions() {
         let sql = schema_sql(768, true);
-        assert!(sql.contains("FLOAT[768]"));
+        assert!(sql.contains("chunks_embeddings"));
     }
 }

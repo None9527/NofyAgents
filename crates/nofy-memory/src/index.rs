@@ -1,18 +1,12 @@
-//! SQLite-backed memory index with FTS5 keyword search and optional sqlite-vec KNN.
+//! SQLite-backed memory index with FTS5 keyword search and built-in vector KNN.
 //!
 //! The index stores chunked text from memory files, with:
 //! - A `chunks` table for structured metadata
 //! - A contentless FTS5 virtual table for BM25 keyword search
-//! - An optional `chunks_vec` vec0 table for vector similarity (when sqlite-vec is available)
-//!
-//! ## sqlite-vec Initialization
-//!
-//! Call [`init_sqlite_vec()`] once before creating any `MemoryIndex`.
-//! This registers the sqlite-vec extension globally via `std::sync::Once`.
+//! - A `chunks_embeddings` BLOB table for safe, extension-free L2 vector search
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 
 use nofy_sqlite_journal::JournalMode;
 use rusqlite::{OptionalExtension, params};
@@ -24,32 +18,6 @@ use super::model::{MemoryScope, Observation, ObservationKind, ProjectId, Project
 use super::schema;
 use crate::config::MemoryIndexConfig;
 pub(crate) mod semantic;
-
-static SQLITE_VEC_INIT: Once = Once::new();
-
-/// Register the sqlite-vec extension globally. Must be called before any
-/// `MemoryIndex::open_or_create()`. Safe to call multiple times (Once guard).
-pub fn init_sqlite_vec() {
-    SQLITE_VEC_INIT.call_once(|| {
-        // SAFETY: sqlite_vec::sqlite3_vec_init has the C ABI signature expected by
-        // sqlite3_auto_extension. The explicit type annotation on transmute makes
-        // this compiler-verified — if sqlite-vec changes its init signature, the
-        // annotation will cause a compile error instead of silent UB.
-        // We pin sqlite-vec to exact version =0.1.7-alpha.2; any bump must re-verify.
-        unsafe {
-            rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
-                *const (),
-                unsafe extern "C" fn(
-                    *mut rusqlite::ffi::sqlite3,
-                    *mut *mut std::ffi::c_char,
-                    *const rusqlite::ffi::sqlite3_api_routines,
-                ) -> i32,
-            >(
-                sqlite_vec::sqlite3_vec_init as *const (),
-            )));
-        }
-    });
-}
 
 /// A record from the `chunks` table.
 #[derive(Debug, Clone)]
@@ -303,21 +271,8 @@ impl MemoryIndex {
         // busy_timeout + journal pragma live in the helper (see JournalMode::open).
         let db = journal_mode.open(db_path)?;
 
-        // Check if sqlite-vec loaded (graceful fallback if not)
-        let vec_available =
-            match db.query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0)) {
-                Ok(v) => {
-                    tracing::info!(version = %v, "sqlite-vec loaded");
-                    true
-                }
-                Err(_) => {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| {
-                        tracing::warn!("sqlite-vec not available, falling back to FTS-only search");
-                    });
-                    false
-                }
-            };
+        // Built-in pure-Rust BLOB vector storage needs no C extension.
+        let vec_available = true;
 
         // Create schema
         db.execute_batch(&schema::schema_sql(dimensions, vec_available))?;
@@ -368,19 +323,14 @@ impl MemoryIndex {
                 // Dimensions match — nothing to do
             }
             Some(ref s) => {
-                // Dimension mismatch — recreate vec table
+                // Dimension mismatch — clear stored embeddings so callers re-embed
                 tracing::warn!(
                     stored = %s,
                     requested = dimensions,
-                    "embedding dimension mismatch, recreating chunks_vec"
+                    "embedding dimension mismatch, clearing chunks_embeddings"
                 );
                 if vec_available {
-                    let _ = db.execute("DROP TABLE IF EXISTS chunks_vec", []);
-                    db.execute_batch(&format!(
-                        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(\n    \
-                         chunk_id TEXT PRIMARY KEY,\n    \
-                         embedding FLOAT[{dimensions}]\n);"
-                    ))?;
+                    let _ = db.execute("DELETE FROM chunks_embeddings", []);
                 }
                 db.execute(
                     schema::UPSERT_META_SQL,
@@ -505,7 +455,7 @@ impl MemoryIndex {
                     // Delete stale embedding (will be re-embedded later)
                     if self.vec_available {
                         let _ = tx.execute(
-                            "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+                            "DELETE FROM chunks_embeddings WHERE chunk_id = ?1",
                             params![chunk_id],
                         );
                     }
@@ -548,7 +498,7 @@ impl MemoryIndex {
                 )?;
                 if self.vec_available {
                     let _ = tx.execute(
-                        "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+                        "DELETE FROM chunks_embeddings WHERE chunk_id = ?1",
                         params![old_id],
                     );
                 }
@@ -993,7 +943,7 @@ impl MemoryIndex {
             [],
         )?;
         if self.vec_available {
-            transaction.execute("DELETE FROM chunks_vec", [])?;
+            transaction.execute("DELETE FROM chunks_embeddings", [])?;
         }
         transaction.execute("DELETE FROM chunks", [])?;
         transaction.execute("DELETE FROM indexed_files", [])?;
@@ -1154,12 +1104,29 @@ impl MemoryIndex {
         // small, so an instr() scan over chunk text is cheap.
         let probes = super::query_expansion::cjk_probes(query);
         if !probes.is_empty() {
+            let best_fts_rank = results.iter().map(|r| r.rank).fold(f64::INFINITY, f64::min);
+            let anchor = if best_fts_rank.is_finite() && best_fts_rank < 0.0 {
+                best_fts_rank
+            } else {
+                -2.0
+            };
+            let max_probe_chars = probes
+                .iter()
+                .map(|probe| probe.chars().count())
+                .max()
+                .unwrap_or(1);
             let mut seen: std::collections::HashSet<i64> =
                 results.iter().map(|r| r.rowid).collect();
             let mut stmt = self
                 .db
                 .prepare("SELECT rowid FROM chunks WHERE instr(text, ?1) > 0 LIMIT ?2")?;
             for probe in probes {
+                let probe_chars = probe.chars().count();
+                let rank = if probe_chars >= 2 || max_probe_chars == 1 {
+                    anchor * 0.9
+                } else {
+                    anchor * 0.5
+                };
                 let rowids = stmt
                     .query_map(params![probe, limit], |row| row.get::<_, i64>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1168,7 +1135,7 @@ impl MemoryIndex {
                         results.push(FtsResult {
                             chunk_id: String::new(),
                             rowid,
-                            rank: 0.0,
+                            rank,
                         });
                     }
                 }
@@ -1288,8 +1255,8 @@ impl MemoryIndex {
         }
         let mut stmt = self.db.prepare(
             "SELECT c.id, c.text FROM chunks c \
-             LEFT JOIN chunks_vec_rowids v ON v.id = c.id \
-             WHERE v.id IS NULL",
+             LEFT JOIN chunks_embeddings v ON v.chunk_id = c.id \
+             WHERE v.chunk_id IS NULL",
         )?;
         let results = stmt
             .query_map([], |row| {
@@ -1308,37 +1275,61 @@ impl MemoryIndex {
         if !self.vec_available {
             return Ok(());
         }
+        if embedding.len() != self.embedding_dimensions
+            || embedding.iter().any(|value| !value.is_finite())
+        {
+            return Err(rusqlite::Error::InvalidParameterCount(
+                embedding.len(),
+                self.embedding_dimensions,
+            ));
+        }
         let embedding_bytes: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
         self.db.execute(
-            "INSERT OR REPLACE INTO chunks_vec(chunk_id, embedding) VALUES (?1, ?2)",
+            "INSERT OR REPLACE INTO chunks_embeddings(chunk_id, embedding) VALUES (?1, ?2)",
             params![chunk_id, embedding_bytes],
         )?;
         Ok(())
     }
 
-    /// KNN vector search. Returns (chunk_id, distance) pairs.
+    /// KNN vector search using Euclidean L2 distance. Returns (chunk_id, distance) pairs.
     pub fn vector_search(
         &self,
         query_embedding: &[f32],
         k: usize,
     ) -> Result<Vec<(String, f32)>, rusqlite::Error> {
-        if !self.vec_available {
+        if !self.vec_available || k == 0 || query_embedding.len() != self.embedding_dimensions {
             return Ok(vec![]);
         }
-        let query_bytes: Vec<u8> = query_embedding
-            .iter()
-            .flat_map(|f| f.to_le_bytes())
-            .collect();
-        let mut stmt = self.db.prepare(
-            "SELECT chunk_id, distance FROM chunks_vec \
-             WHERE embedding MATCH ?1 AND k = ?2 ORDER BY distance",
-        )?;
-        let results = stmt
-            .query_map(params![query_bytes, k], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f32>(1)?))
+        let expected_bytes = self.embedding_dimensions.saturating_mul(4);
+        let mut stmt = self
+            .db
+            .prepare("SELECT chunk_id, embedding FROM chunks_embeddings")?;
+        let mut scored = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(results)
+            .filter_map(|row| {
+                let (chunk_id, blob) = row.ok()?;
+                if blob.len() != expected_bytes {
+                    return None;
+                }
+                let mut sum_sq = 0.0f32;
+                for (q, bytes) in query_embedding.iter().zip(blob.chunks_exact(4)) {
+                    let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let diff = *q - v;
+                    sum_sq += diff * diff;
+                }
+                let dist = sum_sq.sqrt();
+                dist.is_finite().then_some((chunk_id, dist))
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
     }
 
     // -----------------------------------------------------------------------
@@ -1412,7 +1403,7 @@ impl MemoryIndex {
             )?;
             if self.vec_available {
                 let _ = tx.execute(
-                    "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+                    "DELETE FROM chunks_embeddings WHERE chunk_id = ?1",
                     params![chunk_id],
                 );
             }
@@ -1551,16 +1542,24 @@ fn parse_topic_metadata(text: &str) -> TopicIndexMetadata {
 }
 
 fn collect_markdown_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
+    match std::fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     let mut entries = std::fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_markdown_files(&path, files)?;
-        } else if path.extension().is_some_and(|extension| extension == "md") {
+        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md")
+        {
             files.push(path);
         }
     }
@@ -1569,10 +1568,10 @@ fn collect_markdown_files(directory: &Path, files: &mut Vec<PathBuf>) -> std::io
 
 fn read_observation_statuses(database: &Path) -> Result<HashMap<String, String>, rusqlite::Error> {
     let mode = JournalMode::for_db_path(database);
-    if !mode.effective_db_path(database).is_file() {
+    if !database.is_file() {
         return Ok(HashMap::new());
     }
-    let connection = mode.open_readonly(database)?;
+    let connection = mode.open_readonly_exact(database)?;
     let mut statement =
         connection.prepare("SELECT observation_id, status FROM observation_states")?;
     statement
@@ -1784,7 +1783,7 @@ fn delete_path_in_tx(
         )?;
         if vec_available {
             let _ = tx.execute(
-                "DELETE FROM chunks_vec WHERE chunk_id = ?1",
+                "DELETE FROM chunks_embeddings WHERE chunk_id = ?1",
                 params![chunk_id],
             );
         }
@@ -2250,13 +2249,31 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlite_vec_loads_and_reports_version() {
-        init_sqlite_vec();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let version: String = conn
-            .query_row("SELECT vec_version()", [], |r| r.get(0))
+    fn test_builtin_vector_storage_roundtrip_without_extension() {
+        let tmp = TempDir::new().unwrap();
+        let mut idx = MemoryIndex::open_or_create(
+            &tmp.path().join("vec.db"),
+            MemoryIndexConfig::default(),
+            4,
+        )
+        .unwrap();
+        assert!(idx.vec_available());
+
+        let file_path = tmp.path().join("vec.md");
+        std::fs::write(&file_path, "# Vec\n\nSafe Rust vector test.").unwrap();
+        idx.reindex_file(&file_path, "workspace", "agent").unwrap();
+
+        let path_str = file_path.to_string_lossy().to_string();
+        let chunk_id = format!("{path_str}:0");
+        assert_eq!(idx.chunks_without_embeddings().unwrap().len(), 1);
+        idx.upsert_embedding(&chunk_id, &[1.0, 0.0, 0.0, 0.0])
             .unwrap();
-        assert!(!version.is_empty(), "sqlite-vec should report a version");
+        assert!(idx.chunks_without_embeddings().unwrap().is_empty());
+
+        let hits = idx.vector_search(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, chunk_id);
+        assert!(hits[0].1 < 1e-6);
     }
 
     // -----------------------------------------------------------------------

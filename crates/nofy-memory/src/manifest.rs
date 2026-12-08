@@ -40,16 +40,24 @@ pub fn rebuild(scope: &ScopeLayout) -> std::io::Result<TopicManifest> {
 }
 
 fn collect_markdown(directory: &Path, paths: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
+    match std::fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     }
     let mut entries = std::fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_markdown(&path, paths)?;
-        } else if path.extension().is_some_and(|extension| extension == "md") {
+        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "md")
+        {
             paths.push(path);
         }
     }

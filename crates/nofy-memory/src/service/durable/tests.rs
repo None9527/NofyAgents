@@ -166,9 +166,9 @@ async fn remember_recovers_a_committed_native_operation_without_an_index_receipt
         );
         let (target, generation) = {
             let _guard = crate::scope_write_lock::ScopeWriteGuard::acquire(scope.root()).unwrap();
-            let (target, entry) = service.write_remembered_topic(&request, id).unwrap();
+            let (target, entry, obs_id) = service.write_remembered_topic(&request, id).unwrap();
             let generation = if snapshot_committed {
-                service.remember_undo(id, entry).unwrap();
+                service.remember_undo(id, entry, obs_id, None).unwrap();
                 store.remember_generation(&call, id).unwrap()
             } else {
                 service.snapshot_generation().unwrap() + 1
@@ -234,8 +234,8 @@ async fn remember_requires_the_committed_topic_hash_to_recover_a_pending_receipt
     assert!(store.claim_remember(&call, id).unwrap());
     {
         let _guard = crate::scope_write_lock::ScopeWriteGuard::acquire(scope.root()).unwrap();
-        let (target, entry) = service.write_remembered_topic(&request, id).unwrap();
-        service.remember_undo(id, entry).unwrap();
+        let (target, entry, obs_id) = service.write_remembered_topic(&request, id).unwrap();
+        service.remember_undo(id, entry, obs_id, None).unwrap();
         std::fs::write(
             scope
                 .topics_directory()
@@ -276,8 +276,8 @@ async fn remember_pending_receipt_rejects_a_different_native_path_or_operation()
     assert!(store.claim_remember(&call, id).unwrap());
     let path = {
         let _guard = crate::scope_write_lock::ScopeWriteGuard::acquire(scope.root()).unwrap();
-        let (target, entry) = service.write_remembered_topic(&request, id).unwrap();
-        service.remember_undo(id, entry).unwrap();
+        let (target, entry, obs_id) = service.write_remembered_topic(&request, id).unwrap();
+        service.remember_undo(id, entry, obs_id, None).unwrap();
         scope
             .topics_directory()
             .join(format!("remembered-{}.md", target.id))

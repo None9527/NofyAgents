@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    path::{Component, Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -141,40 +140,121 @@ fn compile_cached(program: &Program, engine: &Engine) -> Result<Rc<rhai::AST>, E
     Ok(ast)
 }
 
-fn normalize(path: &Path) -> Option<PathBuf> {
-    let mut result = PathBuf::new();
-    for part in path.components() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathRoot {
+    Posix,
+    WindowsDrive(u8),
+}
+
+struct LexicalPath {
+    root: Option<PathRoot>,
+    segments: Vec<String>,
+}
+
+fn parse_lexical_path(raw: &str) -> Option<LexicalPath> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    // Reject Windows UNC/device paths except standard verbatim drive paths (`\\?\C:\...`).
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            rest
+        } else {
+            return None;
+        }
+    } else if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return None;
+    } else {
+        raw
+    };
+
+    let bytes = stripped.as_bytes();
+    let (root, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase();
+        let after = &stripped[2..];
+        if let Some(tail) = after.strip_prefix('/').or_else(|| after.strip_prefix('\\')) {
+            (Some(PathRoot::WindowsDrive(drive)), tail)
+        } else {
+            // Drive-relative paths like `C:foo` depend on per-drive ambient CWD.
+            return None;
+        }
+    } else if let Some(tail) = stripped.strip_prefix('/') {
+        // POSIX absolute path: disallow backslashes so Windows separators cannot
+        // smuggle alternate interpretations on POSIX hosts.
+        if stripped.contains('\\') {
+            return None;
+        }
+        (Some(PathRoot::Posix), tail)
+    } else {
+        (None, stripped)
+    };
+
+    let split_sep = |c: char| match root {
+        Some(PathRoot::Posix) => c == '/',
+        Some(PathRoot::WindowsDrive(_)) | None => c == '/' || c == '\\',
+    };
+
+    let mut segments = Vec::new();
+    for part in rest.split(split_sep) {
         match part {
-            Component::RootDir => result.push(part.as_os_str()),
-            Component::Normal(value) => result.push(value),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !result.pop() {
-                    return None;
-                }
+            "" | "." => {}
+            ".." => {
+                segments.push("..".to_owned());
             }
-            Component::Prefix(_) => return None,
+            other => segments.push(other.to_owned()),
         }
     }
-    Some(result)
+    Some(LexicalPath { root, segments })
 }
+
+fn collapse_segments(base: &[String], extra: &[String]) -> Option<Vec<String>> {
+    let mut out = base.to_vec();
+    for seg in extra {
+        if seg == ".." {
+            out.pop()?;
+        } else {
+            out.push(seg.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Lexical only. Actual filesystem confinement must also reject symlink escapes.
 fn relative_path(base: &str, value: &str) -> Option<String> {
-    if base.len() > 4096
-        || value.len() > 16384
-        || [base, value]
+    if base.len() > 4096 || value.len() > 16384 {
+        return None;
+    }
+    let parsed_base = parse_lexical_path(base)?;
+    let base_root = parsed_base.root?;
+    if base_root == PathRoot::Posix && value.contains('\\') {
+        return None;
+    }
+    let base_segments = collapse_segments(&[], &parsed_base.segments)?;
+    let parsed_value = parse_lexical_path(value)?;
+    let resolved = match parsed_value.root {
+        Some(value_root) => {
+            if value_root != base_root {
+                return None;
+            }
+            collapse_segments(&[], &parsed_value.segments)?
+        }
+        None => collapse_segments(&base_segments, &parsed_value.segments)?,
+    };
+    if resolved.len() < base_segments.len() {
+        return None;
+    }
+    let matches_prefix = match base_root {
+        PathRoot::Posix => resolved[..base_segments.len()] == base_segments[..],
+        PathRoot::WindowsDrive(_) => resolved[..base_segments.len()]
             .iter()
-            .any(|s| s.contains('\\') || s.chars().any(char::is_control))
-    {
+            .zip(&base_segments)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b)),
+    };
+    if !matches_prefix {
         return None;
     }
-    let base = normalize(Path::new(base))?;
-    if !base.is_absolute() {
-        return None;
-    }
-    let path = normalize(&base.join(value))?;
-    let relative = path.strip_prefix(base).ok()?;
-    Some(relative.to_str()?.to_owned())
+    Some(resolved[base_segments.len()..].join("/"))
 }
 pub(super) fn validate(program: &Program) -> Result<(), Error> {
     let engine = engine(program, &RunContext::default());
@@ -249,5 +329,34 @@ mod tests {
         );
         let result = evaluate(&bomb, serde_json::json!({}), &RunContext::default());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn relative_path_handles_posix_and_windows_roots_and_blocks_escapes() {
+        // POSIX paths
+        assert_eq!(
+            relative_path("/workspace/repo", "src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            relative_path("/workspace/repo", "/workspace/repo/src/../Cargo.toml").as_deref(),
+            Some("Cargo.toml")
+        );
+        assert!(relative_path("/workspace/repo", "../secret").is_none());
+        assert!(relative_path("/workspace/repo", r"src\lib.rs").is_none());
+
+        // Windows drive and verbatim paths (work identically on any host OS)
+        assert_eq!(
+            relative_path(r"C:\Users\dev\repo", r"src\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            relative_path(r"\\?\C:\Users\dev\repo", r"c:\users\dev\repo\a\..\b\mod.rs").as_deref(),
+            Some("b/mod.rs")
+        );
+        assert!(relative_path(r"C:\Users\dev\repo", r"D:\Users\dev\repo\file.rs").is_none());
+        assert!(relative_path(r"C:\Users\dev\repo", r"..\other\file.rs").is_none());
+        assert!(relative_path(r"C:\Users\dev\repo", r"C:relative.rs").is_none());
+        assert!(relative_path(r"\\server\share\repo", "a.rs").is_none());
     }
 }

@@ -320,17 +320,16 @@ pub(crate) fn unified_search_ranked(
         let mut scope_config = config.clone();
         scope_config.max_results = candidate_limit;
         scope_config.mmr.enabled = false;
-        let scope_results = hybrid_search_merge_scoped(
+        let scope_results = hybrid_search_merge_ranked(
             scope_index,
             fts,
             query_embedding,
             &scope_config,
             Some(context),
-            false,
             vectors.map(|v| v[slot].as_slice()),
         )?;
-        for result in scope_results {
-            ranking.push(result.score * scope_index.object_priority(&result.chunk_id));
+        for (raw_score, result) in scope_results {
+            ranking.push(raw_score);
             candidates.push(result);
         }
     }
@@ -381,6 +380,45 @@ fn hybrid_search_merge_scoped(
     apply_mmr: bool,
     vectors: Option<&[(String, f32)]>,
 ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
+    let ranked = hybrid_search_merge_ranked(
+        index,
+        fts_results,
+        query_embedding,
+        config,
+        context,
+        vectors,
+    )?;
+
+    let mmr_enabled = apply_mmr && config.mmr.enabled;
+    let mut relevance: Vec<f64> = if mmr_enabled {
+        Vec::with_capacity(ranked.len())
+    } else {
+        Vec::new()
+    };
+    let mut results: Vec<SearchResult> = Vec::with_capacity(ranked.len());
+    for (raw, res) in ranked {
+        if mmr_enabled {
+            relevance.push(raw);
+        }
+        results.push(res);
+    }
+
+    if mmr_enabled {
+        super::mmr::mmr_rerank(&mut results, &relevance, &config.mmr)?;
+    }
+
+    results.truncate(config.max_results);
+    Ok(results)
+}
+
+fn hybrid_search_merge_ranked(
+    index: &MemoryIndex,
+    fts_results: Vec<super::index::FtsResult>,
+    query_embedding: Option<&[f32]>,
+    config: &MemorySearchConfig,
+    context: Option<&UnifiedSearchContext>,
+    vectors: Option<&[(String, f32)]>,
+) -> Result<Vec<(f64, SearchResult)>, Box<dyn std::error::Error>> {
     let candidate_limit = config.max_results * 3;
 
     let vec_results = if let Some(vectors) = vectors {
@@ -407,25 +445,25 @@ fn hybrid_search_merge_scoped(
     let mut fts_scores: HashMap<String, f64> = HashMap::new();
     let mut vec_scores: HashMap<String, f64> = HashMap::new();
 
-    // Normalize FTS BM25 scores to [0,1] (BM25 scores are negative in FTS5,
-    // more negative = better match)
+    // Normalize FTS BM25 scores to [0,1] against the zero floor (BM25 scores
+    // are negative in FTS5, more negative = better match). Anchoring at 0.0
+    // instead of `max_rank` preserves positive scores for weaker BM25 hits and
+    // CJK fallback hits instead of collapsing them to 0.0.
     if !fts_results.is_empty() {
         let min_rank = fts_results
             .iter()
             .map(|r| r.rank)
             .fold(f64::INFINITY, f64::min);
-        let max_rank = fts_results
-            .iter()
-            .map(|r| r.rank)
-            .fold(f64::NEG_INFINITY, f64::max);
-        // When there's only 1 FTS result, min_rank == max_rank, so range = EPSILON
-        // and normalized = 1.0. This is correct: a single result gets full score.
-        let range = (max_rank - min_rank).max(f64::EPSILON);
-
-        for r in &fts_results {
-            // FTS5 rank: more negative = better. Normalize so best = 1.0
-            let normalized = 1.0 - (r.rank - min_rank) / range;
-            fts_scores.insert(r.chunk_id.clone(), normalized);
+        if min_rank < 0.0 {
+            let scale = -min_rank;
+            for r in &fts_results {
+                let normalized = ((-r.rank) / scale).clamp(0.0, 1.0);
+                fts_scores.insert(r.chunk_id.clone(), normalized);
+            }
+        } else {
+            for r in &fts_results {
+                fts_scores.insert(r.chunk_id.clone(), 1.0);
+            }
         }
     }
 
@@ -551,31 +589,7 @@ fn hybrid_search_merge_scoped(
 
     ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Split into aligned `relevance` (unclamped) + `results` (clamped) vectors
-    // so MMR can rank on relevance. Only build `relevance` when MMR is enabled;
-    // otherwise `mmr_rerank` early-returns before reading it.
-    let mmr_enabled = config.mmr.enabled;
-    let mut relevance: Vec<f64> = if mmr_enabled {
-        Vec::with_capacity(ranked.len())
-    } else {
-        Vec::new()
-    };
-    let mut results: Vec<SearchResult> = Vec::with_capacity(ranked.len());
-    for (raw_score, result) in ranked {
-        if mmr_enabled {
-            relevance.push(raw_score);
-        }
-        results.push(result);
-    }
-
-    // MMR diversity re-ranking (opt-in, applied before truncation)
-    if apply_mmr {
-        super::mmr::mmr_rerank(&mut results, &relevance, &config.mmr)?;
-    }
-
-    results.truncate(config.max_results);
-
-    Ok(results)
+    Ok(ranked)
 }
 
 #[cfg(test)]
@@ -583,12 +597,11 @@ mod tests {
     use super::*;
     use crate::config::{MemoryIndexConfig, MemorySearchConfig};
     use crate::embedding::MockEmbeddingProvider;
-    use crate::index::{MemoryIndex, init_sqlite_vec};
+    use crate::index::MemoryIndex;
     use crate::layout::UnifiedMemoryLayout;
     use tempfile::TempDir;
 
     fn test_index(tmp: &TempDir) -> MemoryIndex {
-        init_sqlite_vec();
         let db_path = UnifiedMemoryLayout::new(tmp.path())
             .personal_scope()
             .root()

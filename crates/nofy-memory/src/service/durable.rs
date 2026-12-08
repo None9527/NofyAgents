@@ -85,8 +85,8 @@ impl NofyMemoryService {
         let store = self.durable_store()?;
         let fresh_id = OperationId::new();
         let (native_id, target) = if !lookup_only && store.claim_remember(&call, fresh_id)? {
-            let (target, entry) = self.write_remembered_topic(&request, fresh_id)?;
-            self.remember_undo(fresh_id, entry)?;
+            let (target, entry, obs_id) = self.write_remembered_topic(&request, fresh_id)?;
+            self.remember_undo(fresh_id, entry, obs_id, None)?;
             (fresh_id, target)
         } else {
             let Some(RememberClaim { commit, native_id }) = store.load_remember(&call)? else {
@@ -632,6 +632,29 @@ impl NofyMemoryService {
         }
         Ok(())
     }
+    pub(super) fn abort_prepared_undo(
+        &self,
+        id: OperationId,
+        area: &MemoryArea,
+    ) -> MemoryServiceResult<()> {
+        if self.durable_undo.is_none() {
+            return Ok(());
+        }
+        let phase = self
+            .memory_state(area)?
+            .operation_phase(id)
+            .map_err(internal_error)?;
+        if matches!(phase, None | Some(crate::model::OperationPhase::Failed)) {
+            self.durable_store()?
+                .0
+                .execute(
+                    "DELETE FROM nofy_service_undo_v1 WHERE owner=?1 AND token=?2 AND phase='prepared'",
+                    params![self.undo_owner(), id.as_uuid().to_string()],
+                )
+                .map_err(internal_error)?;
+        }
+        Ok(())
+    }
     pub(super) fn activate_undo(
         &self,
         id: OperationId,
@@ -666,6 +689,47 @@ impl NofyMemoryService {
         let Some(store) = Store::open(&self.layout().meta_database(), false)? else {
             return Ok(());
         };
+        // Callers hold ScopeWriteGuard for `area`, so any `prepared` row left
+        // behind in this scope belongs to a previously crashed/aborted write:
+        // promote completed operations to `available` and remove uncommitted ones
+        // so they neither leak quota nor permanently block snapshots.
+        let prepared_rows = {
+            let mut query = store
+                .0
+                .prepare(
+                    "SELECT owner,token FROM nofy_service_undo_v1
+                     WHERE phase='prepared' AND area=?1 AND (area='personal' OR owner=?2)",
+                )
+                .map_err(internal_error)?;
+            query
+                .query_map(params![area_name(area), self.undo_owner()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(internal_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal_error)?
+        };
+        for (row_owner, token) in prepared_rows {
+            if except == Some(token.as_str()) {
+                continue;
+            }
+            let op_id = operation(&token)?;
+            match state.operation_phase(op_id).map_err(internal_error)? {
+                Some(crate::model::OperationPhase::Completed) => {
+                    store.activate(&row_owner, &token)?;
+                }
+                None | Some(crate::model::OperationPhase::Failed) => {
+                    store
+                        .0
+                        .execute(
+                            "DELETE FROM nofy_service_undo_v1 WHERE owner=?1 AND token=?2 AND phase='prepared'",
+                            params![row_owner, token],
+                        )
+                        .map_err(internal_error)?;
+                }
+                Some(_) => {}
+            }
+        }
         let mut query = store.0.prepare("SELECT token,undo_id FROM nofy_service_undo_v1 WHERE phase='executing' AND area=?1 AND (area='personal' OR owner=?2)").map_err(internal_error)?;
         let pending = query
             .query_map(params![area_name(area), self.undo_owner()], |row| {

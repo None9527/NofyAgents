@@ -27,4 +27,4 @@ pub mod state;
 pub mod threat_scan;
 pub mod transport;
 
-pub use index::{MemoryIndex, init_sqlite_vec};
+pub use index::MemoryIndex;

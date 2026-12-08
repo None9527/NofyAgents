@@ -166,7 +166,7 @@ impl NofyMemoryService {
             }
         }
         let mut config = self.config.search.clone();
-        config.max_results = max_results;
+        config.max_results = max_results.saturating_mul(2);
         config.min_score = min_score;
         let results = crate::search::unified_search_ranked(
             &index,
@@ -178,27 +178,7 @@ impl NofyMemoryService {
             Some(&vectors),
         )
         .map_err(internal_error)?;
-        let hits = results
-            .into_iter()
-            .filter_map(|result| {
-                let id = result.chunk_id.split(':').nth(1)?.to_owned();
-                let bytes = std::fs::read(&result.path).ok()?;
-                Some(MemoryHit {
-                    target: MemoryTarget {
-                        id,
-                        expected_hash: Some(hash_bytes(&bytes)),
-                    },
-                    area: if result.source.starts_with("personal_") {
-                        MemoryArea::Personal
-                    } else {
-                        MemoryArea::Project
-                    },
-                    summary: result.snippet,
-                    score: result.score,
-                    created_at: result.created_at,
-                })
-            })
-            .collect();
+        let hits = self.resolve_search_hits(results, &plan.areas, max_results);
         Ok(SearchPage { hits })
     }
 }

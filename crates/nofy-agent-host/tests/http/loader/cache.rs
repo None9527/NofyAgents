@@ -319,19 +319,17 @@ async fn real_helper_cannot_release_its_own_lease_and_preserves_it_across_second
     let kernel = host(&state, Arc::new(AtomicUsize::new(0))).await;
     let server = serve(kernel.router()).await;
     let scratch = tempfile::tempdir_in(state.join("loader/scratch")).unwrap();
-    let mut roots = [
-        "/usr/lib",
-        "/usr/local/lib",
-        "/lib",
-        "/lib64",
-        "/etc/ld.so.cache",
-    ]
-    .into_iter()
-    .filter_map(|p| std::fs::canonicalize(p).ok())
-    .collect::<Vec<_>>();
+    let mut runtime_roots = ["/usr/lib", "/usr/local/lib", "/lib", "/lib64"]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect::<Vec<_>>();
     let python = std::fs::canonicalize("/usr/bin/python3").unwrap();
-    roots.push(python.clone());
-    let profile = json!({"scratch":scratch.path(),"scratch_files":[],"read_only":roots,"private_root":&state,"parent_pid":std::process::id(),"cpu_seconds":10,
+    runtime_roots.push(python.clone());
+    let read_only = ["/etc/ld.so.cache"]
+        .into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect::<Vec<_>>();
+    let profile = json!({"scratch":scratch.path(),"scratch_files":[],"read_only":read_only,"runtime_roots":runtime_roots,"private_root":&state,"parent_pid":std::process::id(),"cpu_seconds":10,
         "cache_lease":state.join("loader/lifecycle/lease.lock")});
     let script = r#"import os,sys,ctypes,errno,json
 libc=ctypes.CDLL(None,use_errno=True)

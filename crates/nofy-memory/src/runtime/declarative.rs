@@ -167,6 +167,9 @@ struct Connection {
     installed: tokio::sync::Mutex<Option<(Option<String>, Arc<InstalledMemory>)>>,
 }
 impl Connection {
+    pub(super) fn is_stopping(&self) -> bool {
+        self.work.stop.is_cancelled()
+    }
     async fn module(
         &self,
         config: MemoryModuleConfig,

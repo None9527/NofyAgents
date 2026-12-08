@@ -101,20 +101,48 @@ impl ObservationStore {
         scope: &MemoryScope,
         observation_id: ObservationId,
     ) -> Result<(), ObservationStoreError> {
+        const MAX_CHAIN_DEPTH: usize = 4096;
         let scope_layout = self.layout.scope(scope);
         let _scope_write = crate::scope_write_lock::ScopeWriteGuard::acquire(scope_layout.root())?;
-        let path = scope_layout
-            .observations_directory()
-            .join(format!("{}.md", observation_id.as_uuid()));
-        match std::fs::remove_file(&path) {
-            Ok(()) => atomic_file::sync_parent_directory(
-                path.parent().expect("observation path always has a parent"),
-            )?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
         let state = UnifiedState::open(self.layout.meta_database(), scope_layout.state_database())?;
-        state.finalize_forgotten_observation(observation_id)?;
+        let obs_dir = scope_layout.observations_directory();
+
+        // Walk the full supersedes chain (both on-disk `supersedes` links and
+        // `observation_states.resolved_by` pointers) so forgetting a revised
+        // topic purges all superseded historical plaintext observations too.
+        let mut queue = std::collections::VecDeque::from([observation_id]);
+        let mut visited = std::collections::HashSet::from([observation_id]);
+        let mut removed_any = false;
+
+        while let Some(current_id) = queue.pop_front() {
+            let path = obs_dir.join(format!("{}.md", current_id.as_uuid()));
+            if let Ok(content) = std::fs::read_to_string(&path)
+                && let Some(json) = content
+                    .split_once("```json\n")
+                    .and_then(|(_, tail)| tail.rsplit_once("\n```").map(|(json, _)| json))
+                && let Ok(obs) = serde_json::from_str::<Observation>(json)
+            {
+                for ancestor in obs.supersedes {
+                    if visited.len() < MAX_CHAIN_DEPTH && visited.insert(ancestor) {
+                        queue.push_back(ancestor);
+                    }
+                }
+            }
+            for ancestor in state.observations_superseded_by(current_id)? {
+                if visited.len() < MAX_CHAIN_DEPTH && visited.insert(ancestor) {
+                    queue.push_back(ancestor);
+                }
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed_any = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            state.finalize_forgotten_observation(current_id)?;
+        }
+        if removed_any {
+            atomic_file::sync_parent_directory(&obs_dir)?;
+        }
         Ok(())
     }
 }

@@ -120,6 +120,40 @@ mod installed_program_tests {
             .await
             .unwrap();
     }
+
+    struct DummyGuard;
+    impl EnvironmentGuard for DummyGuard {
+        fn revision(&self) -> &str {
+            "dummy-1"
+        }
+        fn prepare(&self, _: &mut tokio::process::Command) -> Result<(), ToolError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_with_symlinked_root_allows_cwd_inside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real-workspace");
+        let sub = real_root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link_root = dir.path().join("link-workspace");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let prog = InstalledProgram::load(Path::new("/usr/bin/true"), None).unwrap();
+        let env = ProcessEnvironment::bind(
+            link_root,
+            [("true".into(), prog)].into(),
+            Default::default(),
+            Arc::new(DummyGuard),
+            "logical-test",
+        )
+        .unwrap();
+
+        let resolved = env.cwd(Path::new("sub")).await.unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&sub).unwrap());
+        assert!(env.cwd(Path::new("../escape")).await.is_err());
+    }
 }
 
 #[derive(Clone)]
@@ -199,19 +233,25 @@ impl ProcessEnvironment {
     }
     pub(crate) async fn cwd(&self, relative: &Path) -> Result<PathBuf, ToolError> {
         if relative.is_absolute()
-            || relative
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !relative.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
         {
             return Err(crate::tool_error(
                 "cwd_denied",
                 "cwd must stay inside the admitted workspace",
             ));
         }
-        let path = tokio::fs::canonicalize(self.root.join(relative))
+        let root = tokio::fs::canonicalize(&self.root)
+            .await
+            .map_err(|_| crate::tool_error("cwd", "workspace root does not exist"))?;
+        let path = tokio::fs::canonicalize(root.join(relative))
             .await
             .map_err(|_| crate::tool_error("cwd", "working directory does not exist"))?;
-        if !path.starts_with(&self.root) || !path.is_dir() {
+        if !path.starts_with(&root) || !path.is_dir() {
             return Err(crate::tool_error(
                 "cwd_denied",
                 "working directory escapes admitted workspace",

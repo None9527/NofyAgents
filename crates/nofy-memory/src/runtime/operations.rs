@@ -152,28 +152,42 @@ impl MemoryModule {
                     encode(MemoryList { items })?
                 }
                 MemoryOperation::Get(target) => {
-                    let document = service.get(target).await?;
-                    require(read, &document.area)?;
-                    encode(document)?
+                    if read.is_empty() {
+                        return Err(MemoryServiceError::Rejected(
+                            "memory area is not admitted".into(),
+                        ));
+                    }
+                    encode(service.get_in(target, read).await?)?
                 }
                 MemoryOperation::Explain(target) => {
-                    let document = service.get(target.clone()).await?;
-                    require(read, &document.area)?;
-                    encode(service.explain(target).await?)?
+                    if read.is_empty() {
+                        return Err(MemoryServiceError::Rejected(
+                            "memory area is not admitted".into(),
+                        ));
+                    }
+                    encode(service.explain_in(target, read).await?)?
                 }
                 MemoryOperation::Remember(request) => {
                     require(self.areas(context, true), &request.area)?;
                     encode(service.remember(request).await?)?
                 }
                 MemoryOperation::Revise(request) => {
-                    let document = service.get(request.target.clone()).await?;
-                    require(self.areas(context, true), &document.area)?;
-                    encode(service.revise(request).await?)?
+                    let write = self.areas(context, true);
+                    if write.is_empty() {
+                        return Err(MemoryServiceError::Rejected(
+                            "memory area is not admitted".into(),
+                        ));
+                    }
+                    encode(service.revise_in(request, write).await?)?
                 }
                 MemoryOperation::Forget(request) => {
-                    let document = service.get(request.target.clone()).await?;
-                    require(self.areas(context, true), &document.area)?;
-                    encode(service.forget(request).await?)?
+                    let write = self.areas(context, true);
+                    if write.is_empty() {
+                        return Err(MemoryServiceError::Rejected(
+                            "memory area is not admitted".into(),
+                        ));
+                    }
+                    encode(service.forget_in(request, write).await?)?
                 }
                 MemoryOperation::Undo(token) => {
                     require(self.areas(context, true), &service.undo_area(&token)?)?;

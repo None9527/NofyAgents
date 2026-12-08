@@ -192,21 +192,27 @@ pub fn is_cjk(c: char) -> bool {
 pub fn cjk_probes(query: &str) -> Vec<String> {
     const MAX_PROBES: usize = 12;
     let mut probes: Vec<String> = Vec::new();
+    let mut seen_probes: HashSet<String> = HashSet::new();
     let mut run = String::new();
     for c in query.chars() {
         if is_cjk(c) {
             run.push(c);
         } else if !run.is_empty() {
-            probes.push(std::mem::take(&mut run));
+            let piece = std::mem::take(&mut run);
+            if seen_probes.insert(piece.clone()) {
+                probes.push(piece);
+            }
         }
     }
-    if !run.is_empty() {
+    if !run.is_empty() && seen_probes.insert(run.clone()) {
         probes.push(run);
     }
-    let mut seen: HashSet<char> = probes.iter().flat_map(|p| p.chars()).collect();
     for c in query.chars() {
-        if is_cjk(c) && seen.insert(c) {
-            probes.push(c.to_string());
+        if is_cjk(c) {
+            let single = c.to_string();
+            if seen_probes.insert(single.clone()) {
+                probes.push(single);
+            }
         }
     }
     probes.truncate(MAX_PROBES);
@@ -315,7 +321,7 @@ mod tests {
     #[test]
     fn cjk_probes_whole_run_then_chars() {
         let probes = cjk_probes("碧螺春");
-        assert_eq!(probes, vec!["碧螺春"]);
+        assert_eq!(probes, vec!["碧螺春", "碧", "螺", "春"]);
     }
 
     #[test]
@@ -325,16 +331,30 @@ mod tests {
     }
 
     #[test]
-    fn cjk_probes_mixed_query_dedupes_run_chars() {
+    fn cjk_probes_mixed_query_emits_whole_run_then_distinct_chars() {
         let probes = cjk_probes("favorite tea 碧螺春 preferences");
-        // Whole run first; its chars are not re-added individually.
-        assert_eq!(probes, vec!["碧螺春"]);
+        assert_eq!(probes, vec!["碧螺春", "碧", "螺", "春"]);
     }
 
     #[test]
     fn cjk_probes_multiple_runs_and_gap_chars() {
         let probes = cjk_probes("记住 口令 闲庭花开");
-        assert_eq!(probes, vec!["记住", "口令", "闲庭花开"]);
+        assert_eq!(
+            probes,
+            vec![
+                "记住",
+                "口令",
+                "闲庭花开",
+                "记",
+                "住",
+                "口",
+                "令",
+                "闲",
+                "庭",
+                "花",
+                "开"
+            ]
+        );
     }
 
     #[test]

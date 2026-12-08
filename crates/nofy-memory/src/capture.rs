@@ -171,13 +171,16 @@ impl CaptureWorker {
             };
             let worker_id = format!("capture-worker-{}", Uuid::new_v4());
             let mut shutdown = None;
+            let mut idle_wait = Duration::from_millis(25);
             loop {
-                match receiver.recv_timeout(Duration::from_millis(25)) {
+                let mut woke_with_work = false;
+                match receiver.recv_timeout(idle_wait) {
                     Ok(WorkerCommand::Enqueue {
                         turn,
                         now,
                         response,
                     }) => {
+                        woke_with_work = true;
                         let _ = response.send(queue.enqueue(&turn, now));
                     }
                     Ok(WorkerCommand::Shutdown(mode)) => shutdown = Some(mode),
@@ -192,6 +195,7 @@ impl CaptureWorker {
                 let now = Utc::now().timestamp();
                 match queue.claim(&worker_id, now, lease_secs.max(1)) {
                     Ok(Some(claim)) => {
+                        woke_with_work = true;
                         let _ = queue.process_claim(
                             &claim,
                             worker_root.clone(),
@@ -204,6 +208,11 @@ impl CaptureWorker {
                     Ok(None) => {}
                     Err(_) if shutdown.is_some() => break,
                     Err(_) => {}
+                }
+                if woke_with_work {
+                    idle_wait = Duration::from_millis(25);
+                } else {
+                    idle_wait = (idle_wait * 2).min(Duration::from_millis(500));
                 }
             }
         });

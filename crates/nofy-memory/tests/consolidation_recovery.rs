@@ -328,3 +328,53 @@ fn merge_rejects_a_source_that_changed_after_planning() {
     ));
     assert!(scope.topics_directory().join("source.md").is_file());
 }
+
+#[test]
+fn consolidation_rejects_path_traversal_and_absolute_paths() {
+    let (temp, engine, mut plan) = setup();
+    let escaped = temp.path().join("escaped.md");
+    std::fs::write(&escaped, content("outside")).unwrap();
+
+    for bad_path in [
+        std::path::PathBuf::from("../escaped.md"),
+        std::path::PathBuf::from("../../escaped.md"),
+        escaped.clone(),
+    ] {
+        plan.operation_id = OperationId::new();
+        plan.actions = vec![ConsolidationAction::Create {
+            path: bad_path.clone(),
+            content: content("evil"),
+        }];
+        assert!(
+            matches!(
+                engine.execute(&plan, ConsolidationMode::Active, "worker", 100, None),
+                Err(ConsolidationError::Access(
+                    nofy_memory::access::AccessError::InvalidPath(_)
+                ))
+            ),
+            "expected InvalidPath for Create {:?}",
+            bad_path
+        );
+
+        plan.operation_id = OperationId::new();
+        plan.actions = vec![ConsolidationAction::Merge {
+            sources: vec![TopicRef {
+                path: bad_path.clone(),
+                expected_hash: hash("outside"),
+            }],
+            target: "merged.md".into(),
+            content: content("merged"),
+        }];
+        assert!(
+            matches!(
+                engine.execute(&plan, ConsolidationMode::Active, "worker", 100, None),
+                Err(ConsolidationError::Access(
+                    nofy_memory::access::AccessError::InvalidPath(_)
+                ))
+            ),
+            "expected InvalidPath for Merge source {:?}",
+            bad_path
+        );
+    }
+    assert!(escaped.is_file());
+}

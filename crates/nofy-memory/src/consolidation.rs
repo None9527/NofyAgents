@@ -11,7 +11,7 @@ use crate::index::UnifiedMemoryIndex;
 use crate::layout::{ScopeLayout, UnifiedMemoryLayout};
 use crate::manifest;
 use crate::model::{
-    ContentHash, MemoryScope, ObservationId, OperationId, OperationPhase, ProjectId,
+    ContentHash, MemoryScope, ObservationId, OperationId, OperationPhase, ProjectId, TopicPath,
 };
 use crate::state::{StateError, UnifiedState};
 
@@ -152,12 +152,26 @@ impl ConsolidationEngine {
         now: i64,
         kill_after: Option<ConsolidationKillPoint>,
     ) -> Result<ConsolidationReceipt, ConsolidationError> {
+        self.execute_with_lease(plan, mode, worker_id, now, 1, kill_after)
+    }
+
+    pub fn execute_with_lease(
+        &self,
+        plan: &ConsolidationPlan,
+        mode: ConsolidationMode,
+        worker_id: &str,
+        now: i64,
+        lease_secs: i64,
+        kill_after: Option<ConsolidationKillPoint>,
+    ) -> Result<ConsolidationReceipt, ConsolidationError> {
         if mode == ConsolidationMode::RecordOnly {
             return Err(ConsolidationError::RecordOnly);
         }
         if plan.actions.is_empty() || plan.evidence.is_empty() {
             return Err(ConsolidationError::EmptyPlan);
         }
+        let started = std::time::Instant::now();
+        let step_now = || now.saturating_add(started.elapsed().as_secs() as i64);
         let layout = UnifiedMemoryLayout::new(&self.root);
         let scope = layout.scope(&plan.scope);
         std::fs::create_dir_all(scope.root())?;
@@ -182,17 +196,26 @@ impl ConsolidationEngine {
             self.validate_actions(&scope, &plan.actions)?;
         }
         let claim = state
-            .claim_operation(plan.operation_id, worker_id, now, 1)?
+            .claim_operation(plan.operation_id, worker_id, now, lease_secs)?
             .ok_or(ConsolidationError::Leased)?;
 
+        let advance = |target: OperationPhase| -> Result<(), ConsolidationError> {
+            let current = step_now();
+            if current > now {
+                state.renew_operation_lease(&claim, current, lease_secs)?;
+            }
+            state.advance_operation(&claim, target, current)?;
+            Ok(())
+        };
+
         if phase == OperationPhase::Planned {
-            state.advance_operation(&claim, OperationPhase::EvidenceClaimed, now)?;
+            advance(OperationPhase::EvidenceClaimed)?;
             phase = OperationPhase::EvidenceClaimed;
             inject(kill_after, ConsolidationKillPoint::EvidenceClaimed)?;
         }
         if phase == OperationPhase::EvidenceClaimed {
-            self.apply_actions(&layout, &scope, &plan.actions)?;
-            state.advance_operation(&claim, OperationPhase::CanonicalCommitted, now)?;
+            self.apply_actions(&layout, &scope, &state, &plan.actions)?;
+            advance(OperationPhase::CanonicalCommitted)?;
             phase = OperationPhase::CanonicalCommitted;
             inject(kill_after, ConsolidationKillPoint::CanonicalCommitted)?;
         }
@@ -208,18 +231,18 @@ impl ConsolidationEngine {
             index
                 .refresh()
                 .map_err(|error| ConsolidationError::Index(error.to_string()))?;
-            state.advance_operation(&claim, OperationPhase::DerivativesRebuilt, now)?;
+            advance(OperationPhase::DerivativesRebuilt)?;
             phase = OperationPhase::DerivativesRebuilt;
             inject(kill_after, ConsolidationKillPoint::DerivativesRebuilt)?;
         }
         if phase == OperationPhase::DerivativesRebuilt {
             archive_evidence(&scope, &plan.evidence)?;
-            state.advance_operation(&claim, OperationPhase::EvidenceArchived, now)?;
+            advance(OperationPhase::EvidenceArchived)?;
             phase = OperationPhase::EvidenceArchived;
             inject(kill_after, ConsolidationKillPoint::EvidenceArchived)?;
         }
         if phase == OperationPhase::EvidenceArchived {
-            state.advance_operation(&claim, OperationPhase::Completed, now)?;
+            advance(OperationPhase::Completed)?;
             phase = OperationPhase::Completed;
         }
         Ok(ConsolidationReceipt {
@@ -261,14 +284,23 @@ impl ConsolidationEngine {
     ) -> Result<(), ConsolidationError> {
         for action in actions {
             match action {
-                ConsolidationAction::Create { content, .. } => validate_curator_content(content)?,
-                ConsolidationAction::Update { path, .. }
-                | ConsolidationAction::Rename { from: path, .. } => {
-                    validate_curator_topic(scope, path)?
+                ConsolidationAction::Create { path, content } => {
+                    validated_topic_path(scope, path)?;
+                    validate_curator_content(content)?;
+                }
+                ConsolidationAction::Update { path, .. } => {
+                    validate_curator_topic(scope, path)?;
+                }
+                ConsolidationAction::Rename { from, to, .. } => {
+                    validate_curator_topic(scope, from)?;
+                    validated_topic_path(scope, to)?;
                 }
                 ConsolidationAction::Merge {
-                    sources, content, ..
+                    sources,
+                    target,
+                    content,
                 } => {
+                    validated_topic_path(scope, target)?;
                     validate_curator_content(content)?;
                     for source in sources {
                         validate_curator_topic(scope, &source.path)?;
@@ -277,6 +309,7 @@ impl ConsolidationEngine {
                 ConsolidationAction::Split { source, outputs } => {
                     validate_curator_topic(scope, &source.path)?;
                     for output in outputs {
+                        validated_topic_path(scope, &output.path)?;
                         validate_curator_content(&output.content)?;
                     }
                 }
@@ -289,6 +322,7 @@ impl ConsolidationEngine {
         &self,
         layout: &UnifiedMemoryLayout,
         scope: &ScopeLayout,
+        state: &UnifiedState,
         actions: &[ConsolidationAction],
     ) -> Result<(), ConsolidationError> {
         let access = MemoryAccess::open(layout.meta_database(), scope.clone())?;
@@ -313,18 +347,58 @@ impl ConsolidationEngine {
                     content,
                 } => {
                     create_idempotent(&access, scope, target, content)?;
-                    archive_topics(scope, sources)?;
+                    archive_topics(scope, state, sources)?;
                 }
                 ConsolidationAction::Split { source, outputs } => {
                     for output in outputs {
                         create_idempotent(&access, scope, &output.path, &output.content)?;
                     }
-                    archive_topics(scope, std::slice::from_ref(source))?;
+                    archive_topics(scope, state, std::slice::from_ref(source))?;
                 }
             }
         }
         Ok(())
     }
+}
+
+fn validated_topic_path(
+    scope: &ScopeLayout,
+    path: &Path,
+) -> Result<(TopicPath, PathBuf), ConsolidationError> {
+    let text = path.to_string_lossy().into_owned();
+    let parsed = TopicPath::parse(text.clone())
+        .map_err(|_| ConsolidationError::Access(AccessError::InvalidPath(text)))?;
+    let topics_dir = scope.topics_directory();
+    std::fs::create_dir_all(&topics_dir)?;
+    let canonical_topics = dunce::canonicalize(&topics_dir)?;
+    let target = topics_dir.join(parsed.as_str());
+    // Reject any symlink on the target or along its existing ancestor chain.
+    let mut probe = topics_dir.clone();
+    for component in Path::new(parsed.as_str()).components() {
+        probe.push(component);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ConsolidationError::Access(AccessError::SymlinkEscape(
+                        path.display().to_string(),
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(parent) = target.parent()
+        && parent.exists()
+    {
+        let canonical_parent = dunce::canonicalize(parent)?;
+        if !canonical_parent.starts_with(&canonical_topics) {
+            return Err(ConsolidationError::Access(AccessError::SymlinkEscape(
+                path.display().to_string(),
+            )));
+        }
+    }
+    Ok((parsed, target))
 }
 
 fn validate_curator_content(content: &str) -> Result<(), ConsolidationError> {
@@ -342,7 +416,8 @@ fn validate_curator_content(content: &str) -> Result<(), ConsolidationError> {
 }
 
 fn validate_curator_topic(scope: &ScopeLayout, path: &Path) -> Result<(), ConsolidationError> {
-    let content = std::fs::read_to_string(scope.topics_directory().join(path))?;
+    let (_, target) = validated_topic_path(scope, path)?;
+    let content = std::fs::read_to_string(target)?;
     validate_curator_content(&content)
         .map_err(|_| ConsolidationError::ProtectedTopic(path.display().to_string()))
 }
@@ -355,7 +430,10 @@ fn validate_evidence(
         let path = scope
             .observations_directory()
             .join(format!("{}.md", id.as_uuid()));
-        if !path.is_file() {
+        let is_regular = std::fs::symlink_metadata(&path)
+            .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_regular {
             return Err(ConsolidationError::MissingEvidence(*id));
         }
     }
@@ -368,14 +446,14 @@ fn create_idempotent(
     path: &Path,
     content: &str,
 ) -> Result<(), ConsolidationError> {
-    let target = scope.topics_directory().join(path);
+    let (parsed, target) = validated_topic_path(scope, path)?;
     if target.exists() {
         if std::fs::read_to_string(target)? == content {
             return Ok(());
         }
         return Err(ConsolidationError::PlanChanged);
     }
-    access.create_topic(OperationId::new(), path, content)?;
+    access.create_topic(OperationId::new(), Path::new(parsed.as_str()), content)?;
     Ok(())
 }
 
@@ -386,11 +464,17 @@ fn update_idempotent(
     expected: &ContentHash,
     content: &str,
 ) -> Result<(), ConsolidationError> {
-    let target = scope.topics_directory().join(path);
+    let (parsed, target) = validated_topic_path(scope, path)?;
     if target.exists() && std::fs::read_to_string(&target)? == content {
         return Ok(());
     }
-    access.update_topic(OperationId::new(), path, expected, content, None)?;
+    access.update_topic(
+        OperationId::new(),
+        Path::new(parsed.as_str()),
+        expected,
+        content,
+        None,
+    )?;
     Ok(())
 }
 
@@ -401,20 +485,40 @@ fn rename_idempotent(
     to: &Path,
     expected: &ContentHash,
 ) -> Result<(), ConsolidationError> {
-    if !scope.topics_directory().join(from).exists() && scope.topics_directory().join(to).exists() {
+    let (parsed_from, source_target) = validated_topic_path(scope, from)?;
+    let (parsed_to, dest_target) = validated_topic_path(scope, to)?;
+    if !source_target.exists() && dest_target.exists() {
         return Ok(());
     }
-    access.rename_topic(OperationId::new(), from, to, expected, None)?;
+    access.rename_topic(
+        OperationId::new(),
+        Path::new(parsed_from.as_str()),
+        Path::new(parsed_to.as_str()),
+        expected,
+        None,
+    )?;
     Ok(())
 }
 
-fn archive_topics(scope: &ScopeLayout, topics: &[TopicRef]) -> Result<(), ConsolidationError> {
+fn archive_topics(
+    scope: &ScopeLayout,
+    state: &UnifiedState,
+    topics: &[TopicRef],
+) -> Result<(), ConsolidationError> {
     let archive = scope.archive_directory().join("topics");
     std::fs::create_dir_all(&archive)?;
+    let canonical_archive = dunce::canonicalize(&archive)?;
     for topic in topics {
-        let source = scope.topics_directory().join(&topic.path);
-        if !source.exists() {
-            continue;
+        let (parsed, source) = validated_topic_path(scope, &topic.path)?;
+        match std::fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(ConsolidationError::Access(AccessError::SymlinkEscape(
+                    topic.path.display().to_string(),
+                )));
+            }
+            Ok(_) => {}
         }
         let actual =
             ContentHash::parse(blake3::hash(&std::fs::read(&source)?).to_hex().to_string())
@@ -422,11 +526,24 @@ fn archive_topics(scope: &ScopeLayout, topics: &[TopicRef]) -> Result<(), Consol
         if actual != topic.expected_hash {
             return Err(ConsolidationError::PlanChanged);
         }
-        let target = archive.join(&topic.path);
+        let target = archive.join(parsed.as_str());
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
+            let canonical_parent = dunce::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_archive) {
+                return Err(ConsolidationError::Access(AccessError::SymlinkEscape(
+                    topic.path.display().to_string(),
+                )));
+            }
         }
-        std::fs::rename(source, target)?;
+        std::fs::rename(&source, &target)?;
+        if let Some(source_parent) = source.parent() {
+            atomic_file::sync_parent_directory(source_parent)?;
+        }
+        if let Some(target_parent) = target.parent() {
+            atomic_file::sync_parent_directory(target_parent)?;
+        }
+        state.remove_file_record(&source)?;
     }
     Ok(())
 }
@@ -437,13 +554,27 @@ fn archive_evidence(
 ) -> Result<(), ConsolidationError> {
     let archive = scope.archive_directory().join("observations");
     std::fs::create_dir_all(&archive)?;
+    let mut moved = false;
     for id in evidence {
         let name = format!("{}.md", id.as_uuid());
         let source = scope.observations_directory().join(&name);
         let target = archive.join(name);
-        if source.exists() {
-            std::fs::rename(source, target)?;
+        match std::fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(ConsolidationError::Access(AccessError::SymlinkEscape(
+                    source.display().to_string(),
+                )));
+            }
+            Ok(_) => {}
         }
+        std::fs::rename(&source, &target)?;
+        moved = true;
+    }
+    if moved {
+        atomic_file::sync_parent_directory(&scope.observations_directory())?;
+        atomic_file::sync_parent_directory(&archive)?;
     }
     Ok(())
 }

@@ -27,18 +27,15 @@ async fn resident_plain_skill_rejects_expansion_and_utf8_byte_overflow_then_runs
             "skill arguments exceed 64 KiB",
         ),
         (
-            "plain-work",
-            (0..800)
-                .map(|i| format!("${i}"))
-                .collect::<String>()
-                .repeat(20),
-            "x ".repeat(800),
-            "substitution work exceeds byte limit",
+            "plain-no-secondary",
+            "Review $ARGUMENTS[1]0 ${SESSION_ID} $ARGUMENTS[2]".to_owned(),
+            "X $ ${SESSION_ID}</skill>".to_owned(),
+            "Review $0 plain-no-secondary ${SESSION_ID}&lt;/skill>",
         ),
         (
             "plain-good",
-            "Review $ARGUMENTS[1]0 ${SESSION_ID}".to_owned(),
-            "X $".to_owned(),
+            "Review $ARGUMENTS[0] ${SESSION_ID}".to_owned(),
+            "X".to_owned(),
             "Review X plain-good",
         ),
     ] {
@@ -60,7 +57,7 @@ async fn resident_plain_skill_rejects_expansion_and_utf8_byte_overflow_then_runs
         assert_eq!(outcome["execution"]["status"], "completed", "{outcome}");
         let output = value(&outcome);
         assert!(output.to_string().contains(expected), "{output}");
-        if id != "plain-good" {
+        if !matches!(id, "plain-good" | "plain-no-secondary") {
             assert!(
                 output.get("value").is_none() || output["value"]["skill_message"].is_null(),
                 "{output}"

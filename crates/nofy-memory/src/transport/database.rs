@@ -98,7 +98,7 @@ pub(super) fn inspect(path: &Path, root: &Path, meta: bool) -> TransportResult<S
     }
     if meta {
         if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM capture_jobs WHERE state NOT IN ('succeeded','failed'))",
+            "SELECT EXISTS(SELECT 1 FROM capture_jobs WHERE state NOT IN ('succeeded','failed','terminal'))",
             [],
             |row| row.get::<_, bool>(0),
         )? {
