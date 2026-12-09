@@ -4,14 +4,24 @@ impl Frame {
         let Some(observer) = self.context.capabilities.get::<ChildObserverBinding>() else {
             return Ok(());
         };
-        let plan = &self.environment.plans[&self.state.reference];
+        let plan = self
+            .environment
+            .plans
+            .get(&self.state.reference)
+            .ok_or_else(|| {
+                Error::Checkpoint("control state references unknown workflow plan".into())
+            })?;
         let node = plan
             .spec()
             .nodes
             .iter()
             .find(|n| n.id == id)
             .ok_or_else(|| Error::Checkpoint("control state references unknown node".into()))?;
-        let progress = &self.state.nodes[id];
+        let progress = self
+            .state
+            .nodes
+            .get(id)
+            .ok_or_else(|| Error::Checkpoint("control state node progress missing".into()))?;
         let attempt = match progress {
             NodeProgress::Running { attempt, .. }
             | NodeProgress::Waiting { attempt, .. }
@@ -99,7 +109,7 @@ pub(super) async fn observe_iteration(
                     kind: "workflow_iteration".into(),
                     reference: reference.clone(),
                     node_id: format!("{node_id}:{iteration}"),
-                    checkpoint_key: graph_key(&child.thread_id, &child.run_id, reference),
+                    checkpoint_key: graph_key(&child.thread_id, &child.run_id, reference)?,
                     composition: environment.identity.clone(),
                     status: status.into(),
                     error: None,

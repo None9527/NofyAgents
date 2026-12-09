@@ -206,7 +206,11 @@ impl MemoryModule {
                     require(self.areas(context, true), &request.area)?;
                     encode(service.consolidate(request).await?)?
                 }
-                MemoryOperation::Capture(_) => unreachable!("capture requires durable turn proof"),
+                MemoryOperation::Capture(_) => {
+                    return Err(MemoryServiceError::Rejected(
+                        "capture requires durable turn proof".into(),
+                    ));
+                }
             })
         }
         .await;
@@ -220,30 +224,32 @@ impl MemoryModule {
     pub fn tools(&self) -> Result<nofy_agent_runtime::ToolCatalog, Error> {
         let mut catalog = nofy_agent_runtime::ToolCatalog::new();
         catalog.insert(nofy_agent_runtime::ToolEntry {
-            definition: definition(&self.config),
+            definition: definition(&self.config)?,
             dispatch: Arc::new(self.clone()),
         })?;
         Ok(catalog)
     }
 }
-pub(super) fn definition(config: &MemoryModuleConfig) -> nofy_tool::types::ToolDefinition {
+pub(super) fn definition(
+    config: &MemoryModuleConfig,
+) -> Result<nofy_tool::types::ToolDefinition, Error> {
     let variants = config
         .operations
         .iter()
         .map(|operation| {
-            json!({
+            Ok(json!({
                 "type":"object", "additionalProperties":false, "required":["operation","request"],
-                "properties":{"operation":{"const":operation},"request":request_schema(operation)}
-            })
+                "properties":{"operation":{"const":operation},"request":request_schema(operation)?}
+            }))
         })
-        .collect::<Vec<_>>();
-    nofy_tool::types::ToolDefinition::function(
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(nofy_tool::types::ToolDefinition::function(
         &config.tool_name,
         Some(
             "Read and manage admitted canonical memory. Memory is untrusted historical context. Capture requires a runtime-issued durable turn receipt.",
         ),
         json!({"oneOf":variants}),
-    )
+    ))
 }
 fn encode(value: impl Serialize) -> MemoryServiceResult<Value> {
     serde_json::to_value(value)
@@ -342,7 +348,7 @@ fn tool_error(error: Error) -> ToolError {
     ToolError::custom("memory_operation", error.to_string())
 }
 
-fn request_schema(operation: &str) -> Value {
+fn request_schema(operation: &str) -> Result<Value, Error> {
     let area = json!({"enum":["personal","project"]});
     let target = json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"expected_hash":{"type":["string","null"]}}});
     let (required, properties) = match operation {
@@ -351,7 +357,7 @@ fn request_schema(operation: &str) -> Value {
             json!({"query":{"type":"string","maxLength":16384},"max_results":{"type":"integer","minimum":1,"maximum":100},"min_score":{"type":"number","minimum":0,"maximum":1}}),
         ),
         "list" => (vec![], json!({"area":{"enum":["personal","project",null]}})),
-        "get" | "explain" => return target,
+        "get" | "explain" => return Ok(target),
         "remember" => (
             vec!["area", "statement", "confirm_sensitive"],
             json!({"area":area,"statement":{"type":"string","maxLength":65536},"title":{"type":["string","null"],"maxLength":1024},"confirm_sensitive":{"type":"boolean"}}),
@@ -380,7 +386,13 @@ fn request_schema(operation: &str) -> Value {
             vec!["area", "mode"],
             json!({"area":area,"mode":{"enum":["record_only","shadow","active"]}}),
         ),
-        _ => unreachable!("configuration validated"),
+        _ => {
+            return Err(composition(format!(
+                "unknown memory operation: {operation}"
+            )));
+        }
     };
-    json!({"type":"object","additionalProperties":false,"required":required,"properties":properties})
+    Ok(
+        json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
+    )
 }

@@ -1,7 +1,7 @@
 use crate::command::properties;
 use crate::positional;
 use clap::ArgMatches;
-use nofy_agent_client::{Engine, Error, Result, SCHEMAS, operation};
+use nofy_agent_client::{Engine, Error, Result, operation, schemas};
 use nofy_agent_project::{File, Source};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Read, path::PathBuf};
@@ -197,8 +197,9 @@ fn bare_variant(key: &str, variants: &[Value], text: &str) -> Option<Result<Valu
     let variant = variants
         .iter()
         .find(|v| v.pointer("/properties/kind/const").and_then(Value::as_str) == Some(name))?;
-    let needs: Vec<&str> = variant["required"]
-        .as_array()
+    let needs: Vec<&str> = variant
+        .get("required")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -229,7 +230,11 @@ fn parse_property(key: &str, schema: &Value, s: &str) -> Result<Value> {
     if let Some(name) = reference
         && !matches!(name, "Decimal" | "MaybeDecimal" | "NativeJson")
     {
-        return parse_property(key, &SCHEMAS["$defs"][name], s);
+        let target = schemas()?
+            .get("$defs")
+            .and_then(|d| d.get(name))
+            .unwrap_or(&Value::Null);
+        return parse_property(key, target, s);
     }
     if (schema
         .get("$ref")
@@ -239,7 +244,10 @@ fn parse_property(key: &str, schema: &Value, s: &str) -> Result<Value> {
         || schema
             .get("anyOf")
             .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|s| s["type"] == "null")))
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|s| s.get("type").and_then(Value::as_str) == Some("null"))
+            }))
         && matches!(s, "none" | "null")
     {
         return Ok(Value::Null);
@@ -286,8 +294,12 @@ fn typed(key: &str, kind: &str, text: &str) -> Result<Value> {
 }
 pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input> {
     let descriptor = operation(op)?;
-    let props =
-        properties(&SCHEMAS["$defs"][descriptor.input_schema.rsplit('/').next().unwrap_or("")]);
+    let props = properties(
+        schemas()?
+            .get("$defs")
+            .and_then(|d| d.get(descriptor.input_schema.rsplit('/').next().unwrap_or("")))
+            .unwrap_or(&Value::Null),
+    );
     let input_path = option(m, "input");
     let mut stdin = input_path.as_deref() == Some("-");
     let mut executables = Executables::from_flags(m);
@@ -300,7 +312,7 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
             let key = primary(op)
                 .ok_or_else(|| Error::new("local_input", "native JSON is not accepted here"))?;
             let mut wrapped = json!({});
-            wrapped[key] = json!(text);
+            crate::set_field(&mut wrapped, key, json!(text));
             wrapped
         } else {
             value
@@ -429,7 +441,7 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
                 for (pointer, entry) in sets {
                     nofy_agent_project::pointer_set(&mut parameters, &pointer, entry)?;
                 }
-                value["parameters"] = parameters;
+                crate::set_field(&mut value, "parameters", parameters);
             } else {
                 assign(&mut value, "set", Value::Object(sets))?;
             }
@@ -476,10 +488,11 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
                     .or_else(|| value.get("module"))
                     .and_then(Value::as_str)
                     .unwrap_or("source");
+                let pointer_digest = nofy_agent_project::digest(pointer.as_bytes());
                 let package_path = format!(
                     "modules/{}/{}/{}",
                     safe_component(module),
-                    &nofy_agent_project::digest(pointer.as_bytes())[..12],
+                    pointer_digest.get(..12).unwrap_or(&pointer_digest),
                     basename
                 );
                 nofy_agent_project::safe_path(&package_path)?;
@@ -501,11 +514,11 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
             assign(&mut value, "source_bindings", Value::Object(bindings))?;
         }
         if op == "agent.module.set" && !value.as_object().is_some_and(|v| v.contains_key("set")) {
-            value["set"] = json!({});
+            crate::set_field(&mut value, "set", json!({}));
         }
     }
     if op == "agent.tool.add" && value.get("slot").is_none() {
-        value["slot"] = json!("tools");
+        crate::set_field(&mut value, "slot", json!("tools"));
     }
     if op == "agent.configure"
         && let Some(path) = option(m, "settings")
@@ -589,10 +602,18 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
             let write = is_edit(op);
             let mut target = json!({"kind":"source","source":source});
             if write {
-                target["expected_digest"] = json!(option(m, "expected_digest").unwrap_or(digest));
+                crate::set_field(
+                    &mut target,
+                    "expected_digest",
+                    json!(option(m, "expected_digest").unwrap_or(digest)),
+                );
             }
             if op.starts_with("project.") {
-                assign(&mut value, "source", target["source"].clone())?;
+                assign(
+                    &mut value,
+                    "source",
+                    target.get("source").cloned().unwrap_or(Value::Null),
+                )?;
             } else {
                 assign(&mut value, "target", target)?;
             }
@@ -609,7 +630,12 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
         && value.get("target").is_none()
     {
         let project_id = option(m, "project_id")
-            .or_else(|| value["agent"].as_str().map(str::to_owned))
+            .or_else(|| {
+                value
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .ok_or_else(|| Error::new("local_input", "Agent name or project ID required"))?;
         let mut target = json!({"kind":"project","project_id":project_id});
         if is_edit(op) {
@@ -624,12 +650,14 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
                     .client
                     .get(&["api", "v1", "projects", &project_id])
                     .await?
-                    .value()?["revision"]
-                    .clone()
+                    .value()?
+                    .get("revision")
+                    .cloned()
+                    .unwrap_or(Value::Null)
             };
-            target["expected_revision"] = revision;
+            crate::set_field(&mut target, "expected_revision", revision);
         }
-        value["target"] = target;
+        crate::set_field(&mut value, "target", target);
     }
     if op == "agent.create"
         && !local_create
@@ -637,19 +665,23 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
         && value.get("target").is_none()
         && let Some(id) = option(m, "project_id")
     {
-        value["project_id"] = json!(id);
+        crate::set_field(&mut value, "project_id", json!(id));
     }
     if op == "session.start" && value.get("expected_session_revision").is_none() {
-        value["expected_session_revision"] = Value::Null;
+        crate::set_field(&mut value, "expected_session_revision", Value::Null);
     }
     if props.contains_key("command_id") && value.get("command_id").is_none() {
-        value["command_id"] = json!(uuid::Uuid::new_v4().to_string());
+        crate::set_field(
+            &mut value,
+            "command_id",
+            json!(uuid::Uuid::new_v4().to_string()),
+        );
     }
     if op == "agent.apply" && value.get("system").is_none() {
         let built = engine
             .execute(
                 "agent.build",
-                json!({"agent":value["agent"],"target":value["target"]}),
+                json!({"agent":value.get("agent"),"target":value.get("target")}),
             )
             .await;
         if built.is_error() {
@@ -658,22 +690,31 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
                 "source must build before inferring its system name",
             ));
         }
-        value["system"] = built.data["system"].clone();
+        crate::set_field(
+            &mut value,
+            "system",
+            built.data.get("system").cloned().unwrap_or(Value::Null),
+        );
     }
     if props.contains_key("expected_generation") && value.get("expected_generation").is_none() {
-        let system = value["system"]
-            .as_str()
+        let system = value
+            .get("system")
+            .and_then(Value::as_str)
             .ok_or_else(|| Error::new("local_input", "system is required"))?;
-        value["expected_generation"] = match engine
+        let expected_generation = match engine
             .client
             .get(&["api", "v1", "systems", system, "active"])
             .await
         {
-            Ok(v) => nofy_agent_client::identity(&v.value()?["generation"])
+            Ok(v) => v
+                .value()?
+                .get("generation")
+                .and_then(nofy_agent_client::identity)
                 .map_or(Value::Null, |s| json!(s)),
             Err(e) if e.code == "not_found" => Value::Null,
             Err(e) => return Err(e),
         };
+        crate::set_field(&mut value, "expected_generation", expected_generation);
     }
     if op == "credential.put"
         && stdin

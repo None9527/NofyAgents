@@ -431,7 +431,8 @@ async fn cli_and_official_stdio_client_share_source_publish_run_and_session_stat
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(
         tools.len(),
-        nofy_agent_client::OPERATIONS
+        nofy_agent_client::operations()
+            .unwrap()
             .iter()
             .filter(|o| o.mcp_tool.is_some())
             .count()

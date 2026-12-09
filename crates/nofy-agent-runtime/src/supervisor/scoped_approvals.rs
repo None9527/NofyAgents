@@ -90,20 +90,52 @@ impl SqliteStore {
             if let Some(session)=session{anchors.insert("session".into(),format!("session:{session}"));}
             let offer=Offer{hint,anchors,request_digest:digest(&request)?};let key=request.key()?;
             let call=serde_json::to_string(&request.call).map_err(db_error)?;
-            let mut payload=serde_json::to_value(&request).map_err(db_error)?;payload["_rule_offer"]=serde_json::to_value(&offer).map_err(db_error)?;
+            let mut payload = serde_json::to_value(&request).map_err(db_error)?;
+            let offer_value = serde_json::to_value(&offer).map_err(db_error)?;
+            payload
+                .as_object_mut()
+                .ok_or_else(|| invalid("approval payload must be a JSON object"))?
+                .insert("_rule_offer".into(), offer_value.clone());
             if serde_json::to_vec(&payload).map_err(db_error)?.len()>512*1024{return Err(invalid("approval offer exceeds 512 KiB"));}
             let mut remembered=None;
             for anchor in offer.anchors.values(){
                 let id:Option<String>=tx.query_row("SELECT grant_id FROM agent_runtime_approval_grants WHERE anchor=?1 AND policy_id=?2 AND rule_key=?3 AND active=1 ORDER BY json_extract(payload,'$.allow'),grant_id LIMIT 1",params![anchor,offer.hint.policy_id,offer.hint.rule_key],|r|r.get(0)).optional().map_err(db_error)?;
                 if let Some(id)=id {let record=grant(tx,&id)?.ok_or_else(||invalid("matching grant disappeared"))?;remembered=Some((record.allow,id));if !record.allow{break;}}
             }
-            if let Some((_,id))=&remembered{payload["_decision_scope"]=json!("once");payload["_grant_id"]=json!(id);}
+            if let Some((_, id)) = &remembered {
+                let obj = payload
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("approval payload must be a JSON object"))?;
+                obj.insert("_decision_scope".into(), json!("once"));
+                obj.insert("_grant_id".into(), json!(id));
+            }
             tx.execute("INSERT INTO agent_runtime_approvals(key,run_id,call_json,payload,decision) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",params![key,request.run_id,call,serde_json::to_string(&payload).map_err(db_error)?,remembered.as_ref().map(|(allow,_)|allow)]).map_err(db_error)?;
             let (original,old_payload,mut decision):(String,String,Option<bool>)=tx.query_row("SELECT call_json,payload,decision FROM agent_runtime_approvals WHERE key=?1",[&key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?;
             if original!=call{return Err(invalid("call identity changed"));}
             let mut old:Value=serde_json::from_str(&old_payload).map_err(db_error)?;
-            if decision.is_none()&& let Some((allow,id))=&remembered{old["_decision_scope"]=json!("once");old["_grant_id"]=json!(id);decision=Some(*allow);tx.execute("UPDATE agent_runtime_approvals SET decision=?1,payload=?2 WHERE key=?3",params![allow,serde_json::to_string(&old).map_err(db_error)?,key]).map_err(db_error)?;}
-            if old.get("_rule_offer").is_none()&&decision.is_none(){old["_rule_offer"]=payload["_rule_offer"].clone();tx.execute("UPDATE agent_runtime_approvals SET payload=?1 WHERE key=?2",params![serde_json::to_string(&old).map_err(db_error)?,key]).map_err(db_error)?;}
+            if decision.is_none() && let Some((allow, id)) = &remembered {
+                let obj = old
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("stored approval payload must be a JSON object"))?;
+                obj.insert("_decision_scope".into(), json!("once"));
+                obj.insert("_grant_id".into(), json!(id));
+                decision = Some(*allow);
+                tx.execute(
+                    "UPDATE agent_runtime_approvals SET decision=?1,payload=?2 WHERE key=?3",
+                    params![allow, serde_json::to_string(&old).map_err(db_error)?, key],
+                )
+                .map_err(db_error)?;
+            }
+            if old.get("_rule_offer").is_none() && decision.is_none() {
+                old.as_object_mut()
+                    .ok_or_else(|| invalid("stored approval payload must be a JSON object"))?
+                    .insert("_rule_offer".into(), offer_value);
+                tx.execute(
+                    "UPDATE agent_runtime_approvals SET payload=?1 WHERE key=?2",
+                    params![serde_json::to_string(&old).map_err(db_error)?, key],
+                )
+                .map_err(db_error)?;
+            }
             let original_offer=old.get("_rule_offer").cloned().unwrap_or(Value::Null);
             let mut public=json!({"scopes":["once"],"memory":"not_offered"});
             if !original_offer.is_null(){let offer:Offer=serde_json::from_value(original_offer).map_err(db_error)?;if offer.request_digest!=digest(&request)?{return Err(invalid("stored offer request changed"));}public=json!({"policy_id":offer.hint.policy_id,"match":offer.hint.summary,"scopes":std::iter::once("once".to_string()).chain(offer.anchors.keys().cloned()).collect::<Vec<_>>(),"memory":"only this compiled rule and the selected original scope"});}
@@ -188,7 +220,10 @@ impl SqliteStore {
                 if !belongs {
                     return Err(invalid("approval is outside this managed run tree"));
                 }
-                payload["_continue_root"] = json!(root);
+                payload
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("stored approval payload must be a JSON object"))?
+                    .insert("_continue_root".into(), json!(root));
             }
             if scope != ApprovalScope::Once {
                 let offer: Offer = serde_json::from_value(
@@ -239,7 +274,10 @@ impl SqliteStore {
                     )?;
                 }
             }
-            payload["_decision_scope"] = json!(scope.name());
+            payload
+                .as_object_mut()
+                .ok_or_else(|| invalid("stored approval payload must be a JSON object"))?
+                .insert("_decision_scope".into(), json!(scope.name()));
             tx.execute(
                 "UPDATE agent_runtime_approvals SET decision=?1,payload=?2 WHERE key=?3",
                 params![

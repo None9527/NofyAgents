@@ -1821,7 +1821,7 @@ fn summarize(statement: &str) -> String {
 }
 
 fn content_hash(text: &str) -> ContentHash {
-    ContentHash::parse(hash_bytes(text.as_bytes())).expect("blake3 is a valid content hash")
+    ContentHash::from_blake3(blake3::hash(text.as_bytes()))
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {

@@ -198,7 +198,11 @@ impl CacheLifecycle {
             );
             self.write(&data)?;
         }
-        let mut receipt = data.receipts[&revision].clone();
+        let mut receipt = data
+            .receipts
+            .get(&revision)
+            .cloned()
+            .ok_or_else(|| invalid("cache lifecycle receipt missing"))?;
         let trash = storage::directory(&self.root.join("trash").join(revision.to_string()))?;
         for entry in receipt.entries.clone() {
             let source = self.source(&entry)?;

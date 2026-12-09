@@ -490,15 +490,31 @@ impl SkillsFactory {
 }
 impl ModuleFactory for SkillsFactory {
     fn descriptor(&self) -> ModuleDescriptor {
-        let mut properties = json!({
-            "skills":{"type":"array","maxItems":1024,"items":skill_schema()},
-            "cwd":{"type":["string","null"]},
-            "skill_tool_name":{"type":"string"},
-            "max_listing_bytes":{"type":"integer","minimum":256,"maximum":262144},
-            "execution":if self.kind==ModuleKind::ToolPack {execution::schema()} else {json!({"type":"null"})}
-        });
+        let mut properties = serde_json::Map::from_iter([
+            (
+                "skills".into(),
+                json!({"type":"array","maxItems":1024,"items":skill_schema()}),
+            ),
+            ("cwd".into(), json!({"type":["string","null"]})),
+            ("skill_tool_name".into(), json!({"type":"string"})),
+            (
+                "max_listing_bytes".into(),
+                json!({"type":"integer","minimum":256,"maximum":262144}),
+            ),
+            (
+                "execution".into(),
+                if self.kind == ModuleKind::ToolPack {
+                    execution::schema()
+                } else {
+                    json!({"type":"null"})
+                },
+            ),
+        ]);
         if self.kind == ModuleKind::ToolPack {
-            properties["scope"] = json!({"type":"string","minLength":1,"maxLength":128});
+            properties.insert(
+                "scope".into(),
+                json!({"type":"string","minLength":1,"maxLength":128}),
+            );
         }
         let mut descriptor = ModuleDescriptor {
             factory: if self.kind == ModuleKind::ToolPack {

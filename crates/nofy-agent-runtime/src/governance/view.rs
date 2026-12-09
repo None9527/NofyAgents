@@ -34,7 +34,9 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            let next = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
+            let next = (rows.len() > limit)
+                .then(|| rows.get(limit.saturating_sub(1)).map(|row| row.0.clone()))
+                .flatten();
             let ledgers = rows
                 .into_iter()
                 .take(limit)

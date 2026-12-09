@@ -1,9 +1,7 @@
 use super::{BudgetActivity, BudgetCost, BudgetRequest};
-use sha2::{Digest, Sha256};
 
 pub(crate) fn child_fingerprint(composition: &str, input: &str) -> String {
-    let value = serde_json::to_vec(&(composition, input)).expect("child fingerprint serializes");
-    format!("child-group/v1:{:x}", Sha256::digest(value))
+    crate::identity::key_hash("child-group/v1", &[composition, input])
 }
 
 /// A new representation may identify an original reservation, never replace

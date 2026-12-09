@@ -80,6 +80,7 @@ pub struct CompiledWorkflow {
 pub(crate) struct Environment {
     pub identity: String,
     pub entry: ModuleRef,
+    pub entry_plan: ValidatedWorkflow,
     pub plans: BTreeMap<ModuleRef, ValidatedWorkflow>,
     pub agents: BTreeMap<ModuleRef, Agent>,
     pub tools: BTreeMap<ModuleRef, ToolRuntime>,
@@ -90,7 +91,7 @@ impl CompiledWorkflow {
         &self.environment.identity
     }
     pub fn entry(&self) -> &WorkflowSpec {
-        self.environment.plans[&self.environment.entry].spec()
+        self.environment.entry_plan.spec()
     }
 }
 
@@ -143,13 +144,20 @@ pub fn compile_workflow(
             .map(|node| (node.id.clone(), node.output_schema.clone()))
             .collect();
         for node in &plan.spec().nodes {
-            if let NodeKind::Tool { runtime, tool } = &node.action
-                && let Some(schema) = tools[runtime].tool_schema(tool)?
-            {
-                check_binding_schema(&node.input, &schema, &plan.spec().input_schema, &schemas)
-                    .map_err(|error| {
-                        invalid(format!("node {} tool arguments: {error}", node.id))
-                    })?;
+            if let NodeKind::Tool { runtime, tool } = &node.action {
+                let tool_runtime = tools.get(runtime).ok_or_else(|| {
+                    invalid(format!(
+                        "node {} references missing tool runtime {}",
+                        node.id,
+                        runtime.key()
+                    ))
+                })?;
+                if let Some(schema) = tool_runtime.tool_schema(tool)? {
+                    check_binding_schema(&node.input, &schema, &plan.spec().input_schema, &schemas)
+                        .map_err(|error| {
+                            invalid(format!("node {} tool arguments: {error}", node.id))
+                        })?;
+                }
             }
         }
     }
@@ -199,8 +207,13 @@ pub fn compile_workflow(
     }
     let identity = format!("{:x}", Sha256::digest(&encoded));
     let entry = snapshot.document.entry.clone();
+    let entry_plan = plans
+        .get(&entry)
+        .cloned()
+        .ok_or_else(|| invalid("workflow entry plan missing"))?;
     let environment = Arc::new(Environment {
         entry,
+        entry_plan,
         identity,
         plans,
         agents,
@@ -209,7 +222,6 @@ pub fn compile_workflow(
     });
     let graph_tool = super::graph::entry(
         environment.clone(),
-        environment.entry.clone(),
         "workflow_execute".into(),
         "Execute the frozen workflow".into(),
     );
@@ -310,19 +322,34 @@ fn validate_document(
             if depths.contains_key(id) || !needs.iter().all(|n| depths.contains_key(n)) {
                 continue;
             }
-            let depth = 1 + needs.iter().map(|n| depths[n]).max().unwrap_or(0);
+            let depth = 1 + needs
+                .iter()
+                .filter_map(|n| depths.get(n).copied())
+                .max()
+                .unwrap_or(0);
             if depth > 16 {
                 return Err(invalid("workflow nesting exceeds 16"));
             }
+            let plan = plans
+                .get(id)
+                .ok_or_else(|| invalid("workflow plan missing during depth check"))?;
             let mut work = 0usize;
-            for node in &plans[id].spec().nodes {
+            for node in &plan.spec().nodes {
                 let nested = match &node.action {
-                    NodeKind::Subworkflow { workflow } => expanded[workflow],
+                    NodeKind::Subworkflow { workflow } => {
+                        expanded.get(workflow).copied().ok_or_else(|| {
+                            invalid("subworkflow expansion missing during depth check")
+                        })?
+                    }
                     NodeKind::Loop {
                         workflow,
                         max_iterations,
                         ..
-                    } => expanded[workflow].saturating_mul(*max_iterations as usize),
+                    } => expanded
+                        .get(workflow)
+                        .copied()
+                        .ok_or_else(|| invalid("loop subworkflow expansion missing"))?
+                        .saturating_mul(*max_iterations as usize),
                     _ => 0,
                 };
                 work = work.saturating_add(

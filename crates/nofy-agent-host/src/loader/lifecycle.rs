@@ -196,6 +196,10 @@ impl CacheLifecycle {
     }
     fn source(&self, entry: &CacheEntry) -> Result<PathBuf> {
         component(&entry.name)?;
-        Ok(self.caches[&entry.kind].join(&entry.name))
+        let cache = self
+            .caches
+            .get(&entry.kind)
+            .ok_or_else(|| invalid("unregistered cache kind"))?;
+        Ok(cache.join(&entry.name))
     }
 }

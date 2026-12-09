@@ -75,7 +75,7 @@ async fn invoke_child(
     task.spawn(async move { child.invoke(input, context).await });
     task.join_next()
         .await
-        .expect("one owned child task")
+        .ok_or_else(|| Error::Checkpoint("child execution task missing".into()))?
         .map_err(|error| Error::Checkpoint(format!("child execution interrupted: {error}")))?
 }
 
@@ -164,7 +164,9 @@ async fn child_hook(
                 "child hook suspension requires a control rail",
             )
         })?;
-        *control.0.lock().expect("control lock") = Some(ChildOutcome::Paused(reason));
+        *control.0.lock().map_err(|_| {
+            nofy_tool::runtime::ToolError::custom("control_poisoned", "child control poisoned")
+        })? = Some(ChildOutcome::Paused(reason));
         return Err(nofy_tool::runtime::ToolError::custom(
             "child_control",
             "child hook paused",
@@ -258,7 +260,10 @@ impl ToolDispatch for ChildAgent {
                     }
             }
             let cost = crate::governance::BudgetCost { child_calls: 1, ..Default::default() };
-            let operation = serde_json::to_string(&("child", &child_context.run_id, "control", epoch)).expect("child identity serializes");
+            let operation = crate::identity::key_hash(
+                "child-control",
+                &[&child_context.run_id, &epoch.to_string()],
+            );
             let fingerprint = crate::governance::child_fingerprint(child.composition_identity(), input);
             let admission = crate::governance::reserve(&child_context, &operation, &fingerprint, cost,
                 crate::governance::BudgetActivity::Child, false, resume).await;
@@ -299,25 +304,37 @@ impl ToolDispatch for ChildAgent {
                 let status=match &outcome {Ok(RunOutcome::Completed{..})=>"completed",Ok(RunOutcome::Cancelled{..})=>"cancelled",Ok(RunOutcome::BudgetExceeded{..})=>"budget_exceeded",Err(_)=>"failed",_=>"paused"};
                 child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.name(),"status":status}),&context).await?;
             }
-            match outcome {
-                Ok(RunOutcome::Completed { output, state }) => Ok(TypedToolOutput::from_value(
-                    id,
-                    serde_json::json!({"output":output,"info":state.completion_info}),
-                )),
-                result => {
-                    let control=context.get::<ChildControl>().ok_or_else(|| nofy_tool::runtime::ToolError::custom("missing_control","child suspension requires a runtime control rail"))?;
-                    let result=match result {
-                        Ok(RunOutcome::Paused {reason,..})=>ChildOutcome::Paused(serde_json::json!({"kind":"child_paused","thread_id":child_context.thread_id,"run_id":child_context.run_id,"reason":reason})),
-                        Ok(RunOutcome::Cancelled {..})=>ChildOutcome::Cancelled,
-                        Ok(RunOutcome::BudgetExceeded {..})=>ChildOutcome::BudgetExceeded,
-                        Err(Error::Checkpoint(error))=>ChildOutcome::Checkpoint(error),
-                        Err(error)=>ChildOutcome::Failed(error.to_string()),
-                        Ok(RunOutcome::Completed {..})=>unreachable!(),
-                    };
-                    *control.0.lock().map_err(|_| nofy_tool::runtime::ToolError::custom("control_poisoned","child control poisoned"))?=Some(result);
-                    Err(nofy_tool::runtime::ToolError::custom("child_control","child returned a nonterminal control outcome"))
+            let nonterminal = match outcome {
+                Ok(RunOutcome::Completed { output, state }) => {
+                    return Ok(TypedToolOutput::from_value(
+                        id,
+                        serde_json::json!({"output":output,"info":state.completion_info}),
+                    ));
                 }
-            }
+                Ok(RunOutcome::Paused { reason, .. }) => ChildOutcome::Paused(serde_json::json!({
+                    "kind": "child_paused",
+                    "thread_id": child_context.thread_id,
+                    "run_id": child_context.run_id,
+                    "reason": reason
+                })),
+                Ok(RunOutcome::Cancelled { .. }) => ChildOutcome::Cancelled,
+                Ok(RunOutcome::BudgetExceeded { .. }) => ChildOutcome::BudgetExceeded,
+                Err(Error::Checkpoint(error)) => ChildOutcome::Checkpoint(error),
+                Err(error) => ChildOutcome::Failed(error.to_string()),
+            };
+            let control = context.get::<ChildControl>().ok_or_else(|| {
+                nofy_tool::runtime::ToolError::custom(
+                    "missing_control",
+                    "child suspension requires a runtime control rail",
+                )
+            })?;
+            *control.0.lock().map_err(|_| {
+                nofy_tool::runtime::ToolError::custom("control_poisoned", "child control poisoned")
+            })? = Some(nonterminal);
+            Err(nofy_tool::runtime::ToolError::custom(
+                "child_control",
+                "child returned a nonterminal control outcome",
+            ))
         }
         .await;
         nofy_tool::runtime::terminal_only(result)
@@ -349,15 +366,20 @@ impl crate::Model for SequenceModel {
         request: crate::ModelRequest,
         _: &RunContext,
     ) -> Result<crate::ModelResponse, Error> {
-        let start = request
+        let (start, input) = request
             .messages
             .iter()
-            .rposition(|message| matches!(message, crate::Message::User { .. }))
+            .enumerate()
+            .rev()
+            .find_map(|(idx, message)| match message {
+                crate::Message::User { content } => Some((idx, content)),
+                _ => None,
+            })
             .ok_or_else(|| Error::Composition("sequence requires user input".into()))?;
-        let crate::Message::User { content: input } = &request.messages[start] else {
-            unreachable!()
-        };
-        let results: Vec<_> = request.messages[start + 1..]
+        let results: Vec<_> = request
+            .messages
+            .get(start.saturating_add(1)..)
+            .unwrap_or(&[])
             .iter()
             .filter_map(|message| match message {
                 crate::Message::Tool {

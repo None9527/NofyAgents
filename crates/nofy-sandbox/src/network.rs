@@ -388,11 +388,13 @@ mod broker {
         if first.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(std::io::Error::other("invalid proxy request line"));
         }
-        let parts = first.split(' ').collect::<Vec<_>>();
-        if parts.len() != 3
-            || !is_http_token(parts[0])
-            || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
-        {
+        let mut parts = first.split(' ');
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(std::io::Error::other("invalid proxy request line"));
+        };
+        if !is_http_token(method) || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
             return Err(std::io::Error::other("invalid proxy request line"));
         }
         let mut headers = Vec::new();
@@ -435,15 +437,15 @@ mod broker {
                 "conflicting Transfer-Encoding and Content-Length headers",
             ));
         }
-        if parts[0] == "CONNECT" {
-            let (host, port) = parse_connect_authority(parts[1])?;
+        if method == "CONNECT" {
+            let (host, port) = parse_connect_authority(target)?;
             return Ok(ParsedRequest {
                 host,
                 port,
                 request: None,
             });
         }
-        let url = url::Url::parse(parts[1])
+        let url = url::Url::parse(target)
             .map_err(|_| std::io::Error::other("HTTP proxy requires absolute URI"))?;
         if url.scheme() != "http"
             || !url.username().is_empty()
@@ -467,9 +469,9 @@ mod broker {
         );
         let mut request = format!(
             "{} {} {}\r\nHost: {}\r\nConnection: close\r\n",
-            parts[0],
+            method,
             path,
-            parts[2],
+            version,
             &url[url::Position::BeforeHost..url::Position::AfterPort]
         );
         for (name, lower, value) in headers {
@@ -511,7 +513,10 @@ mod broker {
                 if n == 0 {
                     return Ok(());
                 }
-                header.extend_from_slice(&buffer[..n]);
+                let chunk = buffer
+                    .get(..n)
+                    .ok_or_else(|| std::io::Error::other("proxy read exceeded buffer"))?;
+                header.extend_from_slice(chunk);
                 if (header.len() as u64) > config.max_bytes_per_connection {
                     return Err(std::io::Error::other(
                         "proxy connection byte limit exceeded",
@@ -521,10 +526,12 @@ mod broker {
             if end > 16384 {
                 return Err(std::io::Error::other("proxy header exceeds 16 KiB"));
             }
-            let head = std::str::from_utf8(&header[..end])
+            let (head_bytes, trailing) = header
+                .split_at_checked(end)
+                .ok_or_else(|| std::io::Error::other("invalid proxy header boundary"))?;
+            let head = std::str::from_utf8(head_bytes)
                 .map_err(|_| std::io::Error::other("invalid proxy header"))?;
             let parsed = parse_proxy_head(head)?;
-            let trailing = &header[end..];
             let initial_bytes = if let Some(request) = &parsed.request {
                 let written = (request.len() as u64).saturating_add(trailing.len() as u64);
                 (header.len() as u64).max(written)
@@ -618,7 +625,10 @@ mod broker {
                     "proxy connection byte limit exceeded",
                 ));
             }
-            tokio::time::timeout(idle, write.write_all(&buffer[..n]))
+            let chunk = buffer
+                .get(..n)
+                .ok_or_else(|| std::io::Error::other("proxy copy read exceeded buffer"))?;
+            tokio::time::timeout(idle, write.write_all(chunk))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy write timeout")

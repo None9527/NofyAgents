@@ -194,7 +194,7 @@ pub fn validate_local_mounts(paths: &[LocalMount], private_root: &Path) -> Resul
     }
     for (index, mount) in paths.iter().enumerate() {
         mount.validate(private_root)?;
-        if paths[..index].iter().any(|p| {
+        if paths.iter().take(index).any(|p| {
             nofy_fs::path::starts_with(&mount.path, &p.path)
                 || nofy_fs::path::starts_with(&p.path, &mount.path)
         }) {
@@ -347,7 +347,7 @@ fn validate_writable_directories(dirs: &BTreeSet<String>) -> Result<()> {
         || dirs.iter().any(|alias| {
             alias.is_empty()
                 || alias.len() > 32
-                || !alias.as_bytes()[0].is_ascii_uppercase()
+                || !alias.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 || !alias
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -684,7 +684,7 @@ impl SandboxSpec {
         for (alias, _) in &self.directories {
             if alias.is_empty()
                 || alias.len() > 32
-                || !alias.as_bytes()[0].is_ascii_uppercase()
+                || !alias.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 || !alias
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -857,7 +857,7 @@ impl RingBuffer {
         let start = after_cursor.max(self.offset).min(end);
         let rel = (start - self.offset) as usize;
         let stop = rel.saturating_add(limit).min(self.data.len());
-        let bytes = self.data[rel..stop].to_vec();
+        let bytes = self.data.get(rel..stop).unwrap_or_default().to_vec();
         let next_cursor = start.saturating_add(bytes.len() as u64);
         StreamView {
             cursor: start,
@@ -954,18 +954,18 @@ pub fn redact_secrets(stderr: &[u8], truncated: bool, env: &BTreeMap<String, Str
         .collect();
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut redacted = Vec::with_capacity(stderr.len());
-    let mut cursor = 0;
-    while cursor < stderr.len() {
-        let remaining = &stderr[cursor..];
+    let mut remaining = stderr;
+    while let Some((&first, rest)) = remaining.split_first() {
         if let Some(secret) = secrets.iter().find(|secret| {
             remaining.starts_with(secret.as_bytes())
                 || (truncated && secret.as_bytes().starts_with(remaining))
         }) {
             redacted.extend_from_slice(b"[redacted]");
-            cursor += secret.len().min(remaining.len());
+            let advance = secret.len().min(remaining.len());
+            remaining = remaining.get(advance..).unwrap_or_default();
         } else {
-            redacted.push(stderr[cursor]);
-            cursor += 1;
+            redacted.push(first);
+            remaining = rest;
         }
     }
     String::from_utf8_lossy(&redacted).into_owned()

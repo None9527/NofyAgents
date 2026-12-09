@@ -64,12 +64,13 @@ pub fn receipt_identity(context: &crate::RunContext) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     ledgers.sort();
-    let value = serde_json::to_value(("budget.receipts/v1", ledgers))
-        .expect("budget receipt identities serialize");
-    Some(format!(
-        "budget.receipts/v1:{}",
-        profile::digest(&value).expect("budget receipt identity hashes")
-    ))
+    let mut parts = Vec::with_capacity(ledgers.len().saturating_mul(3));
+    for (scope, identity) in &ledgers {
+        parts.push(scope.root_run_id.as_str());
+        parts.push(scope.identity.as_str());
+        parts.push(identity.as_str());
+    }
+    Some(crate::identity::key_hash("budget.receipts/v1", &parts))
 }
 /// Await an adapter's resource work with the original cancellation rail.
 /// Budget-triggered cancellation retains its typed budget outcome. This does
@@ -98,7 +99,11 @@ pub struct BudgetScope {
 impl BudgetScope {
     #[cfg(feature = "sqlite")]
     pub(crate) fn key(&self) -> String {
-        serde_json::to_string(self).expect("string scope serialization")
+        format!(
+            "{{\"root_run_id\":{},\"identity\":{}}}",
+            serde_json::Value::String(self.root_run_id.clone()),
+            serde_json::Value::String(self.identity.clone()),
+        )
     }
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,26 +187,34 @@ pub(crate) fn effective_limits(
     requested: &BudgetLimits,
     ceilings: &BudgetLimits,
 ) -> Result<BudgetLimits, Error> {
-    let requested =
-        serde_json::to_value(requested).map_err(|e| Error::Composition(e.to_string()))?;
-    let mut effective =
-        serde_json::to_value(ceilings).map_err(|e| Error::Composition(e.to_string()))?;
-    for (key, value) in requested.as_object().expect("limits serialize as object") {
-        if value.is_null() {
-            continue;
-        }
-        if effective[key]
-            .as_u64()
-            .zip(value.as_u64())
-            .is_some_and(|(ceiling, value)| value > ceiling)
-        {
-            return Err(Error::Composition(format!(
-                "budget limit {key} exceeds host ceiling"
-            )));
-        }
-        effective[key] = value.clone();
+    let mut effective = ceilings.clone();
+    macro_rules! apply {
+        ($field:ident) => {
+            if let Some(value) = requested.$field {
+                if let Some(ceiling) = ceilings.$field
+                    && value > ceiling
+                {
+                    return Err(Error::Composition(format!(
+                        "budget limit {} exceeds host ceiling",
+                        stringify!($field)
+                    )));
+                }
+                effective.$field = Some(value);
+            }
+        };
     }
-    serde_json::from_value(effective).map_err(|e| Error::Composition(e.to_string()))
+    apply!(max_steps);
+    apply!(max_model_calls);
+    apply!(max_tool_calls);
+    apply!(max_child_calls);
+    apply!(max_input_tokens);
+    apply!(max_output_tokens);
+    apply!(max_total_tokens);
+    apply!(max_concurrent_operations);
+    apply!(max_active_children);
+    apply!(max_depth);
+    apply!(max_duration_ms);
+    Ok(effective)
 }
 #[cfg(feature = "sqlite")]
 pub(crate) fn merge_amended_limits(

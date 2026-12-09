@@ -46,11 +46,18 @@ impl SqliteStore {
             let mut execution = None;
             if let Some((mut status, model_failure)) = result {
                 if let Some(failure) = model_failure {
-                    status["model_failure"] = serde_json::from_str(&failure).map_err(db_error)?;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&failure).map_err(db_error)?;
+                    if let Some(obj) = status.as_object_mut() {
+                        obj.insert("model_failure".into(), parsed);
+                    }
                 }
                 execution = Some(status);
             }
-            if execution.as_ref().is_some_and(|e| e["run_id"] != id) {
+            if execution
+                .as_ref()
+                .is_some_and(|e| e.get("run_id").and_then(serde_json::Value::as_str) != Some(id.as_str()))
+            {
                 return Err(Error::Checkpoint("execution status owner changed".into()));
             }
             let mut statement = tx

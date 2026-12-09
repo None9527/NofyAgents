@@ -22,22 +22,33 @@ pub(super) fn check_package(registry: &ModuleRegistry, manifest: &PackageManifes
     // Kinds of the package's own modules, for checking what is wired to what.
     let mut kinds: BTreeMap<&str, ModuleKind> = BTreeMap::new();
     for module in &definitions {
-        let descriptor = module["factory"]
-            .as_str()
+        let descriptor = module
+            .get("factory")
+            .and_then(Value::as_str)
             .and_then(|factory| registry.descriptor(factory));
-        if let (Some(id), Some(descriptor)) = (module["reference"]["$module"].as_str(), descriptor)
-        {
+        if let (Some(id), Some(descriptor)) = (
+            module
+                .get("reference")
+                .and_then(|r| r.get("$module"))
+                .and_then(Value::as_str),
+            descriptor,
+        ) {
             kinds.insert(id, descriptor.kind);
         }
     }
     let mut issues = Vec::new();
     for (index, module) in definitions.iter().enumerate() {
         let at = format!("/modules/{index}");
-        let id = module["reference"]["$module"].as_str().unwrap_or("?");
-        let Some(factory) = module["factory"].as_str() else {
+        let id = module
+            .get("reference")
+            .and_then(|r| r.get("$module"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let Some(factory) = module.get("factory").and_then(Value::as_str) else {
             continue;
         };
-        let check = match registry.check_module(factory, &module["config"], &is_expression) {
+        let config = module.get("config").unwrap_or(&Value::Null);
+        let check = match registry.check_module(factory, config, &is_expression) {
             Ok(check) => check,
             Err(_) => {
                 issues.push(Issue {

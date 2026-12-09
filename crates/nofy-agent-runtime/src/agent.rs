@@ -313,8 +313,7 @@ impl Agent {
     pub fn with_hooks(mut self, hooks: crate::hooks::HookBus) -> Self {
         self.composition = crate::identity::extend(
             self.settings.scope_identity,
-            serde_json::to_string(&(&self.composition, "hooks", hooks.identity()))
-                .expect("hook identity serializes"),
+            crate::identity::key_hash("composition-hooks", &[&self.composition, hooks.identity()]),
         );
         self.hooks = Some(hooks);
         self
@@ -369,10 +368,10 @@ impl Agent {
         revision: impl Into<String>,
         binding: Arc<dyn crate::context::ContextBinding>,
     ) -> Self {
+        let revision = revision.into();
         self.composition = crate::identity::extend(
             self.settings.scope_identity,
-            serde_json::to_string(&(self.composition, revision.into()))
-                .expect("binding composition contains only strings"),
+            crate::identity::key_hash("composition-binding", &[&self.composition, &revision]),
         );
         self.bindings.push(binding);
         self

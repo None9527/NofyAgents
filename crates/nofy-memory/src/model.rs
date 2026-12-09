@@ -194,6 +194,10 @@ impl ContentHash {
         Ok(Self(value))
     }
 
+    pub(crate) fn from_blake3(hash: blake3::Hash) -> Self {
+        Self(hash.to_hex().to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

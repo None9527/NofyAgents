@@ -13,8 +13,8 @@ pub fn emit(envelope: &Envelope, format: &str) -> Result<()> {
             writeln!(
                 out,
                 "{}: {}",
-                error["code"].as_str().unwrap_or("error"),
-                error["message"].as_str().unwrap_or("")
+                error.get("code").and_then(Value::as_str).unwrap_or("error"),
+                error.get("message").and_then(Value::as_str).unwrap_or("")
             )?;
         } else {
             writeln!(out, "{}", serde_json::to_string_pretty(&envelope.data)?)?;
@@ -134,7 +134,8 @@ pub fn persist_local(input: &Input, output: &mut Envelope) -> Result<()> {
         expected_digest,
     }) = &input.local
     {
-        let source: Source = serde_json::from_value(output.data["source"].clone())?;
+        let source: Source =
+            serde_json::from_value(output.data.get("source").cloned().unwrap_or(Value::Null))?;
         nofy_agent_project::write_directory(path, &source, expected_digest.as_deref())?;
         output.refs.insert(
             "local_project".into(),
@@ -150,7 +151,8 @@ pub fn persist_template(op: &str, directory: Option<&String>, output: &mut Envel
     else {
         return Ok(());
     };
-    let source: Source = serde_json::from_value(output.data["source"].clone())?;
+    let source: Source =
+        serde_json::from_value(output.data.get("source").cloned().unwrap_or(Value::Null))?;
     let path = std::path::absolute(directory)?;
     nofy_agent_project::write_directory(&path, &source, None)?;
     output.refs.insert(
@@ -185,13 +187,16 @@ pub async fn persist_output(
                 Ok(())
             });
         }
-        let digest = output.data["sha256"]
-            .as_str()
+        let digest = output
+            .data
+            .get("sha256")
+            .and_then(Value::as_str)
             .ok_or_else(|| Error::new("unsupported_protocol", "archive digest missing"))?;
         return download(engine, digest, path, replace).await;
     }
     if matches!(op, "agent.export" | "module.export") {
-        let source: Source = serde_json::from_value(output.data["source"].clone())?;
+        let source: Source =
+            serde_json::from_value(output.data.get("source").cloned().unwrap_or(Value::Null))?;
         return save(path, replace, |f| {
             nofy_agent_project::pack_to(&source, f)?;
             Ok(())
@@ -248,17 +253,21 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
         let total = number(&chunk, "total")?;
         let start = number(&chunk, "offset")?;
         let next = number(&chunk, "next_offset")?;
-        let bytes =
-            base64::engine::general_purpose::STANDARD
-                .decode(chunk["content"].as_str().ok_or_else(|| {
-                    Error::new("unsupported_protocol", "archive chunk bytes missing")
-                })?)
-                .map_err(|_| Error::new("unsupported_protocol", "archive base64 is invalid"))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(
+                chunk
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new("unsupported_protocol", "archive chunk bytes missing")
+                    })?,
+            )
+            .map_err(|_| Error::new("unsupported_protocol", "archive base64 is invalid"))?;
         if start != offset
             || start.checked_add(bytes.len() as u64) != Some(next)
             || next > total
             || expected_total.is_some_and(|old| old != total)
-            || chunk["sha256"] != digest
+            || chunk.get("sha256").and_then(Value::as_str) != Some(digest)
         {
             return Err(Error::new(
                 "unsupported_protocol",
@@ -269,7 +278,7 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
         file.write_all(&bytes)?;
         hash.update(&bytes);
         offset = next;
-        if chunk["eof"] == true {
+        if chunk.get("eof").and_then(Value::as_bool) == Some(true) {
             if offset != total {
                 return Err(Error::new(
                     "unsupported_protocol",
@@ -294,8 +303,8 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
     persist_temp_file(file, parent, path, replace)
 }
 fn number(v: &Value, key: &str) -> Result<u64> {
-    v[key]
-        .as_str()
+    v.get(key)
+        .and_then(Value::as_str)
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| Error::new("unsupported_protocol", "archive offset/total is malformed"))
 }
@@ -307,10 +316,15 @@ pub async fn wait(engine: &Engine, id: &str, timeout: Duration) -> Result<(Envel
             let code = exit_code(&envelope);
             return Ok((envelope, code));
         }
-        let record: Value =
-            serde_json::from_str(envelope.data["native_json"].as_str().ok_or_else(|| {
-                Error::new("unsupported_protocol", "run inspection payload missing")
-            })?)?;
+        let record: Value = serde_json::from_str(
+            envelope
+                .data
+                .get("native_json")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::new("unsupported_protocol", "run inspection payload missing")
+                })?,
+        )?;
         let status = record
             .pointer("/execution/status")
             .and_then(Value::as_str)
@@ -346,7 +360,7 @@ pub async fn wait(engine: &Engine, id: &str, timeout: Duration) -> Result<(Envel
 }
 pub async fn follow(engine: &Engine, input: Value, format: &str) -> Result<i32> {
     let mut input = input;
-    input["wait_seconds"] = json!(30);
+    crate::set_field(&mut input, "wait_seconds", json!(30));
     loop {
         let output = engine.execute("run.events", input.clone()).await;
         if output.is_error() {
@@ -355,15 +369,21 @@ pub async fn follow(engine: &Engine, input: Value, format: &str) -> Result<i32> 
             return Ok(code);
         }
         let events: Value = serde_json::from_str(
-            output.data["native_json"]
-                .as_str()
+            output
+                .data
+                .get("native_json")
+                .and_then(Value::as_str)
                 .ok_or_else(|| Error::new("unsupported_protocol", "event payload missing"))?,
         )?;
-        if events["events"].as_array().is_some_and(|a| !a.is_empty()) {
+        if events
+            .get("events")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
             emit(&output, format)?;
         }
         if let Some(cursor) = output.next_cursor {
-            input["after"] = json!(cursor);
+            crate::set_field(&mut input, "after", json!(cursor));
         }
     }
 }
@@ -392,7 +412,8 @@ pub fn exit_code(output: &Envelope) -> i32 {
     let code = output
         .error
         .as_ref()
-        .and_then(|v| v["code"].as_str())
+        .and_then(|v| v.get("code"))
+        .and_then(Value::as_str)
         .unwrap_or("invalid");
     ERROR_CODES
         .iter()

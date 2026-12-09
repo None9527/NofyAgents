@@ -40,7 +40,7 @@ impl Board {
             .map_or_else(|| context.run_id.clone(), |r| r.root_run_id.clone());
         let journal = Journal::open(
             store,
-            serde_json::to_string(&("agent-messages/v1", &root)).expect("message key"),
+            crate::identity::key_hash("agent-messages/v1", &[&root]),
             composition.into(),
         )
         .await?;
@@ -117,7 +117,12 @@ impl Board {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let result = self.peek(context, after).await?;
-        if wait_ms > 0 && result["messages"].as_array().is_some_and(Vec::is_empty) {
+        if wait_ms > 0
+            && result
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
             tokio::select! { _ = notified => {}, _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms.min(60000))) => {}, _ = context.cancel.cancelled() => return Err(Error::Cancelled) }
             return self.peek(context, after).await;
         }

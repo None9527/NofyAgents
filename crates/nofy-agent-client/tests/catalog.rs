@@ -1,13 +1,13 @@
 //! What every client of the operation catalog (CLI help, MCP tool listings, the
 //! assembly guides) relies on: each operation says what it does, in English, and
 //! says it differently from every other operation.
-use nofy_agent_client::OPERATIONS;
+use nofy_agent_client::{operations, schemas};
 use std::collections::BTreeMap;
 
 #[test]
 fn every_operation_has_its_own_english_summary() {
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for operation in OPERATIONS.iter() {
+    for operation in operations().unwrap().iter() {
         let summary = operation.summary.trim();
         assert!(
             summary.len() >= 20,
@@ -114,7 +114,7 @@ fn every_field_definition_in_the_contract_is_described() {
         }
     }
     let mut missing = Vec::new();
-    for (name, definition) in nofy_agent_client::SCHEMAS["$defs"].as_object().unwrap() {
+    for (name, definition) in schemas().unwrap()["$defs"].as_object().unwrap() {
         walk(definition, name, false, &mut missing);
     }
     assert!(
@@ -128,7 +128,7 @@ fn every_field_definition_in_the_contract_is_described() {
 #[test]
 fn unknown_names_point_to_the_nearest_real_ones() {
     use nofy_agent_client::nearest;
-    let names = || OPERATIONS.iter().map(|o| o.operation.as_str());
+    let names = || operations().unwrap().iter().map(|o| o.operation.as_str());
     assert_eq!(
         nearest("run.inspekt", names()).first().map(String::as_str),
         Some("run.inspect")

@@ -234,7 +234,12 @@ impl SqliteStore {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let next_cursor = (records.len() > limit)
-                .then(|| json!([1, root, records[limit - 1].run_id]).to_string());
+                .then(|| {
+                    records
+                        .get(limit.saturating_sub(1))
+                        .map(|record| json!([1, root, record.run_id]).to_string())
+                })
+                .flatten();
             let items = records
                 .into_iter()
                 .take(limit)

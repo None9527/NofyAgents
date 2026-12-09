@@ -177,25 +177,25 @@ impl Connection {
             .storage_generation(&self.config.backend, context)
             .await?;
         let mut cached = self.installed.lock().await;
-        if cached
-            .as_ref()
-            .is_none_or(|(current, _)| current != &generation)
-        {
-            let service = self
-                .provider
-                .open_with_learning(&self.config.backend, context, self.config.learning)
-                .await?;
-            let resource = InstalledMemory::install_logical(
-                service,
-                &self.identity,
-                PROTOCOL,
-                self.config.grants.clone(),
-                self.config.excluded_categories.clone(),
-            )?;
-            self.work.opened.fetch_add(1, Ordering::Relaxed);
-            *cached = Some((generation, Arc::new(resource)));
-        }
-        let installed = cached.as_ref().expect("installed resource").1.clone();
+        let installed = match cached.as_ref() {
+            Some((current, installed)) if current == &generation => installed.clone(),
+            _ => {
+                let service = self
+                    .provider
+                    .open_with_learning(&self.config.backend, context, self.config.learning)
+                    .await?;
+                let resource = Arc::new(InstalledMemory::install_logical(
+                    service,
+                    &self.identity,
+                    PROTOCOL,
+                    self.config.grants.clone(),
+                    self.config.excluded_categories.clone(),
+                )?);
+                self.work.opened.fetch_add(1, Ordering::Relaxed);
+                *cached = Some((generation, resource.clone()));
+                resource
+            }
+        };
         drop(cached);
         MemoryModule::bind(installed, config)
     }
@@ -413,7 +413,7 @@ impl ModuleFactory for ConnectedMemoryFactory {
         }
         let mut catalog = ToolCatalog::new();
         catalog.insert(ToolEntry {
-            definition: operations::definition(&connected.config),
+            definition: operations::definition(&connected.config)?,
             dispatch: connected,
         })?;
         Ok(ModuleInstance::ToolPack(catalog))

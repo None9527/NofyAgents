@@ -272,9 +272,15 @@ impl AgentHost<'_> {
                         .recipe_progress
                         .text_buffers
                         .remove(&binding.name)
-                        .expect("text accumulator exists");
+                        .ok_or_else(|| {
+                            Error::Checkpoint("recipe text accumulator missing".into())
+                        })?;
                 }
-                StageAction::Pause { .. } => unreachable!("pause returned before mutation"),
+                StageAction::Pause { .. } => {
+                    return Err(Error::Checkpoint(
+                        "unexpected recipe pause stage action after pause guard".into(),
+                    ));
+                }
             }
             if serde_json::to_vec(&self.state.recipe_progress)
                 .map_err(|e| Error::Checkpoint(e.to_string()))?

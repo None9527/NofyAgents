@@ -65,17 +65,20 @@ pub(super) async fn execute_node(
             child
                 .capabilities
                 .insert(crate::prompt::PromptVariables(variables));
-            let output = crate::governance::await_resource(
-                &child,
-                environment.prompts[prompt].render(&child, &[]),
-            )
-            .await?;
+            let prompt_impl = environment.prompts.get(prompt).ok_or_else(|| {
+                Error::Composition(format!("missing workflow prompt module: {}", prompt.key()))
+            })?;
+            let output =
+                crate::governance::await_resource(&child, prompt_impl.render(&child, &[])).await?;
             bounded_value(&Value::String(output.clone()), 1024 * 1024, "prompt output")?;
             Ok(GraphOutcome::Completed(Value::String(output)))
         }
         NodeKind::Tool { runtime, tool } => {
+            let tool_runtime = environment.tools.get(runtime).cloned().ok_or_else(|| {
+                Error::Composition(format!("missing workflow tool runtime: {}", runtime.key()))
+            })?;
             run_tool_node(
-                environment.tools[runtime].clone(),
+                tool_runtime,
                 ToolCall {
                     id: format!("node:{}:{attempt}", node.id),
                     name: tool.clone(),
@@ -91,8 +94,11 @@ pub(super) async fn execute_node(
             let prompt = input
                 .as_str()
                 .ok_or_else(|| invalid("Agent node input must be a prompt string"))?;
+            let agent_impl = environment.agents.get(agent).ok_or_else(|| {
+                Error::Composition(format!("missing workflow agent module: {}", agent.key()))
+            })?;
             let runtime = crate::tool_program::ToolRuntime::single(
-                environment.agents[agent].as_tool("workflow_agent", "Execute the node Agent"),
+                agent_impl.as_tool("workflow_agent", "Execute the node Agent"),
             )?;
             run_tool_node(
                 runtime,

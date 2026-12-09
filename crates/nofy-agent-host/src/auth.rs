@@ -33,8 +33,8 @@ pub struct Authorizer {
 /// Returns `1` when equal and `0` otherwise.
 pub(crate) fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> u8 {
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= std::hint::black_box(a[i] ^ b[i]);
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(*left ^ *right);
     }
     let mut folded = std::hint::black_box(diff);
     folded |= folded >> 4;

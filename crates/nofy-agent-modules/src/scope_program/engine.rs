@@ -165,14 +165,23 @@ struct LexicalPath {
     segments: Vec<String>,
 }
 
+fn split_windows_drive(s: &str) -> Option<(u8, &str)> {
+    let [drive, b':', ..] = s.as_bytes() else {
+        return None;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    Some((drive.to_ascii_uppercase(), s.get(2..)?))
+}
+
 fn parse_lexical_path(raw: &str) -> Option<LexicalPath> {
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
     // Reject Windows UNC/device paths except standard verbatim drive paths (`\\?\C:\...`).
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if split_windows_drive(rest).is_some() {
             rest
         } else {
             return None;
@@ -183,10 +192,7 @@ fn parse_lexical_path(raw: &str) -> Option<LexicalPath> {
         raw
     };
 
-    let bytes = stripped.as_bytes();
-    let (root, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = bytes[0].to_ascii_uppercase();
-        let after = &stripped[2..];
+    let (root, rest) = if let Some((drive, after)) = split_windows_drive(stripped) {
         if let Some(tail) = after.strip_prefix('/').or_else(|| after.strip_prefix('\\')) {
             (Some(PathRoot::WindowsDrive(drive)), tail)
         } else {
@@ -255,12 +261,10 @@ fn relative_path(base: &str, value: &str) -> Option<String> {
         }
         None => collapse_segments(&base_segments, &parsed_value.segments)?,
     };
-    if resolved.len() < base_segments.len() {
-        return None;
-    }
+    let (prefix, suffix) = resolved.split_at_checked(base_segments.len())?;
     let matches_prefix = match base_root {
-        PathRoot::Posix => resolved[..base_segments.len()] == base_segments[..],
-        PathRoot::WindowsDrive(_) => resolved[..base_segments.len()]
+        PathRoot::Posix => prefix == base_segments.as_slice(),
+        PathRoot::WindowsDrive(_) => prefix
             .iter()
             .zip(&base_segments)
             .all(|(a, b)| a.eq_ignore_ascii_case(b)),
@@ -268,7 +272,7 @@ fn relative_path(base: &str, value: &str) -> Option<String> {
     if !matches_prefix {
         return None;
     }
-    Some(resolved[base_segments.len()..].join("/"))
+    Some(suffix.join("/"))
 }
 pub(super) fn validate(program: &Program) -> Result<(), Error> {
     let engine = engine(program, &RunContext::default());

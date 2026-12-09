@@ -121,7 +121,7 @@ impl FileCatalogStore {
         if bytes.len() > 64 * 1024 * 1024 {
             return Err(ControlError::Invalid("catalog file exceeds 64 MiB".into()));
         }
-        let parent = self.path.parent().expect("validated catalog parent");
+        let parent = nofy_fs::path::parent_checked(&self.path).map_err(storage)?;
         let temporary = parent.join(format!(
             ".nofy-catalog-{}.tmp",
             nofy_tool::protocol::ToolCallId::new_v7()

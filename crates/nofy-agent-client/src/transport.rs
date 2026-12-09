@@ -183,7 +183,7 @@ impl KernelClient {
                 .flatten();
             let mut details = json!({"origin":"kernel","http_status":status.as_u16()});
             if let Some(field) = missing {
-                details["missing_field"] = json!(field);
+                set_field(&mut details, "missing_field", json!(field));
             }
             // Current kernels classify their own rejections. Only plain
             // identifiers are carried over, never free text.
@@ -219,15 +219,15 @@ impl KernelClient {
                     .take(50)
                     .collect();
                 if !issues.is_empty() {
-                    details["issues"] = Value::Array(issues);
+                    set_field(&mut details, "issues", Value::Array(issues));
                 }
             }
             if let Some(reason) = kernel("reason") {
-                details["reason"] = json!(reason);
+                set_field(&mut details, "reason", json!(reason));
                 if reason == "missing_field"
                     && let Some(field) = kernel("field")
                 {
-                    details["missing_field"] = json!(field);
+                    set_field(&mut details, "missing_field", json!(field));
                 }
             }
             let mut message = value
@@ -254,7 +254,7 @@ impl KernelClient {
                         "authentication required: no access token was sent",
                     )
                 };
-                details["reason"] = json!(reason);
+                set_field(&mut details, "reason", json!(reason));
                 message = text.to_owned();
             }
             let code: String = value

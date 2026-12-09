@@ -126,13 +126,10 @@ impl ControllerBinding {
     pub fn new(store: Arc<dyn Checkpointer>, composition: &str, context: &RunContext) -> Self {
         Self {
             store,
-            key: serde_json::to_string(&(
+            key: crate::identity::key_hash(
                 "child-controls-v1",
-                composition,
-                &context.thread_id,
-                &context.run_id,
-            ))
-            .expect("controller key"),
+                &[composition, &context.thread_id, &context.run_id],
+            ),
             composition: composition.into(),
         }
     }
@@ -358,7 +355,7 @@ fn advance(
     }
     for route in hook_routes {
         let key = serde_json::to_string(&("hook-v1", &route.event.id, &route.hook_identity))
-            .expect("Hook key");
+            .map_err(|e| Error::Checkpoint(e.to_string()))?;
         saved.hook_retries.insert(
             key,
             HookRetry {

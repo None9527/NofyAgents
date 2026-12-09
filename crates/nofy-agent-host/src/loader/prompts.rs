@@ -100,9 +100,14 @@ impl ModuleFactory for PromptFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         let mut descriptor = DocumentPromptFactory.descriptor();
         descriptor.revision = format!("{}:{PROTOCOL}", descriptor.revision);
-        descriptor.config_schema["description"] = serde_json::json!(
-            "Bounded in-process document prompt: 2 MiB definition, 4096 template tokens, 1 MiB emitted output"
-        );
+        if let Some(obj) = descriptor.config_schema.as_object_mut() {
+            obj.insert(
+                "description".into(),
+                serde_json::json!(
+                    "Bounded in-process document prompt: 2 MiB definition, 4096 template tokens, 1 MiB emitted output"
+                ),
+            );
+        }
         descriptor
     }
     fn build(

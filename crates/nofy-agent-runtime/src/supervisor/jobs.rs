@@ -266,6 +266,7 @@ struct InitialReceipt {
     store: SqliteStore,
     lease: Lease,
     saved: Saved,
+    proof: InitialInputProof,
 }
 
 impl RunSupervisor {
@@ -326,6 +327,7 @@ impl RunSupervisor {
             store: self.store.clone(),
             lease: lease.clone(),
             saved,
+            proof,
         });
         if initialized {
             receipt.acknowledge().await?;

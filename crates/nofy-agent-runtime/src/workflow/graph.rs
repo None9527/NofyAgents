@@ -46,13 +46,9 @@ struct GraphDispatch {
     environment: Arc<Environment>,
     entry: crate::registry::ModuleRef,
 }
-pub(super) fn entry(
-    environment: Arc<Environment>,
-    reference: crate::registry::ModuleRef,
-    name: String,
-    description: String,
-) -> ToolEntry {
-    let spec = environment.plans[&reference].spec();
+pub(super) fn entry(environment: Arc<Environment>, name: String, description: String) -> ToolEntry {
+    let reference = environment.entry.clone();
+    let spec = environment.entry_plan.spec();
     ToolEntry {
         definition: ToolDefinition::function(
             name,
@@ -71,12 +67,7 @@ impl CompiledWorkflow {
         self
     }
     pub fn as_tool(&self, name: impl Into<String>, description: impl Into<String>) -> ToolEntry {
-        let mut tool = entry(
-            self.environment.clone(),
-            self.environment.entry.clone(),
-            name.into(),
-            description.into(),
-        );
+        let mut tool = entry(self.environment.clone(), name.into(), description.into());
         tool.dispatch = Arc::new(HostedGraphDispatch {
             runtime: self.host.clone(),
             identity: self.identity().into(),
@@ -158,17 +149,28 @@ impl ToolDispatch for GraphDispatch {
         let result = match outcome {
             GraphOutcome::Completed(value) => Ok(TypedToolOutput::from_value(id, value)),
             other => {
-                let control = context.get::<ChildControl>();
-                if let Some(control) = control {
-                    let outcome = match other {
-                        GraphOutcome::Paused(reason) => ChildOutcome::Paused(reason),
-                        GraphOutcome::Cancelled => ChildOutcome::Cancelled,
-                        GraphOutcome::BudgetExceeded => ChildOutcome::BudgetExceeded,
-                        GraphOutcome::Failed(error) => ChildOutcome::Failed(error),
-                        GraphOutcome::Checkpoint(error) => ChildOutcome::Checkpoint(error),
-                        _ => unreachable!(),
-                    };
-                    *control.0.lock().expect("workflow control lock") = Some(outcome);
+                let child_outcome = match other {
+                    GraphOutcome::Paused(reason) => ChildOutcome::Paused(reason),
+                    GraphOutcome::Cancelled => ChildOutcome::Cancelled,
+                    GraphOutcome::BudgetExceeded => ChildOutcome::BudgetExceeded,
+                    GraphOutcome::Failed(error) => ChildOutcome::Failed(error),
+                    GraphOutcome::Checkpoint(error) => ChildOutcome::Checkpoint(error),
+                    GraphOutcome::Completed(_) => {
+                        ChildOutcome::Checkpoint("unexpected completed graph outcome".into())
+                    }
+                };
+                if let Some(control) = context.get::<ChildControl>() {
+                    match control.0.lock() {
+                        Ok(mut guard) => *guard = Some(child_outcome),
+                        Err(_) => {
+                            return nofy_tool::runtime::terminal_only(Err(
+                                nofy_tool::runtime::ToolError::custom(
+                                    "control_poisoned",
+                                    "workflow control lock poisoned",
+                                ),
+                            ));
+                        }
+                    }
                 }
                 Err(nofy_tool::runtime::ToolError::custom(
                     "workflow_control",
@@ -309,7 +311,7 @@ fn run_graph(
             .ok_or_else(|| invalid("unknown workflow version"))?
             .clone();
         crate::settings::validate_json_value(&plan.spec().input_schema, &input)?;
-        let key = graph_key(&context.thread_id, &context.run_id, &reference);
+        let key = graph_key(&context.thread_id, &context.run_id, &reference)?;
         let old = store.load(&key).await?;
         let revision = old.as_ref().map(|c| c.revision);
         let state = if let Some(cp) = old {
@@ -456,7 +458,9 @@ fn run_graph(
                     .nodes
                     .iter()
                     .find(|n| n.id == id)
-                    .expect("validated node")
+                    .ok_or_else(|| {
+                        Error::Checkpoint(format!("validated workflow node missing: {id}"))
+                    })?
                     .clone();
                 if !frame.state.nodes.contains_key(&id) {
                     let blocked = node.needs.iter().any(|n| {
@@ -494,19 +498,15 @@ fn run_graph(
                             mode: JoinMode::AllSettledRecords
                         }
                     ) {
-                        let records = node
-                            .needs
-                            .iter()
-                            .map(|id| {
-                                (
-                                    id.clone(),
-                                    serde_json::to_value(
-                                        frame.state.nodes.get(id).expect("settled dependency"),
-                                    )
-                                    .expect("node progress"),
-                                )
-                            })
-                            .collect::<serde_json::Map<_, _>>();
+                        let mut records = serde_json::Map::new();
+                        for dep_id in &node.needs {
+                            let settled = frame.state.nodes.get(dep_id).ok_or_else(|| {
+                                Error::Checkpoint(format!("settled dependency missing: {dep_id}"))
+                            })?;
+                            let encoded = serde_json::to_value(settled)
+                                .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                            records.insert(dep_id.clone(), encoded);
+                        }
                         Value::Object(records)
                     } else {
                         node.input.evaluate(&frame.state.input, &values)?
@@ -527,9 +527,11 @@ fn run_graph(
                     );
                     frame.commit().await?;
                 }
-                let (attempt, input) = match &frame.state.nodes[&id] {
-                    NodeProgress::Running { attempt, input }
-                    | NodeProgress::Waiting { attempt, input, .. } => (*attempt, input.clone()),
+                let (attempt, input) = match frame.state.nodes.get(&id) {
+                    Some(
+                        NodeProgress::Running { attempt, input }
+                        | NodeProgress::Waiting { attempt, input, .. },
+                    ) => (*attempt, input.clone()),
                     _ => continue,
                 };
                 if matches!(node.action, NodeKind::Human { .. })

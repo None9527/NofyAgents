@@ -434,10 +434,16 @@ async fn execute(
                 tokens(&mut output_tokens, response.output_tokens)?;
                 response.input_tokens = input_tokens;
                 response.output_tokens = output_tokens;
-                if !response.info.provider.is_object() {
-                    response.info.provider = json!({"native":response.info.provider});
-                }
-                response.info.provider["_model_runtime"] = json!({"calls":calls});
+                let mut provider = match std::mem::take(&mut response.info.provider) {
+                    Value::Object(map) => map,
+                    other => {
+                        let mut map = serde_json::Map::new();
+                        map.insert("native".into(), other);
+                        map
+                    }
+                };
+                provider.insert("_model_runtime".into(), json!({"calls":calls}));
+                response.info.provider = Value::Object(provider);
                 encoded(&response, program.limits.max_state_bytes)?;
                 tx.send(Ok(ModelChunk::Completed(response)))
                     .await

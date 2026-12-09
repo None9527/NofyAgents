@@ -5,7 +5,13 @@ use nofy_agent_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
+
+static REMINDER_PATTERN: LazyLock<Result<regex::Regex, regex::Error>> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)<(\s*/?\s*system[-_]reminder)"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,8 +43,9 @@ impl ContextSource for FrozenRules {
         if self.files.is_empty() {
             return Ok(vec![]);
         }
-        let pattern = regex::Regex::new(r"(?i)<(\s*/?\s*system[-_]reminder)")
-            .expect("static reminder grammar");
+        let pattern = REMINDER_PATTERN
+            .as_ref()
+            .map_err(|e| Error::Composition(format!("invalid system-reminder grammar: {e}")))?;
         let mut text = String::from(
             "<system-reminder>\nDeclared project instructions in order; later entries take precedence.\n",
         );

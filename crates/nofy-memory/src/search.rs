@@ -168,10 +168,7 @@ pub async fn hybrid_search(
     let query_embedding = if vec_available {
         if let Some(provider) = embedding_provider {
             match provider.embed_batch(&[query]).await {
-                Ok(embeddings) if !embeddings.is_empty() => {
-                    Some(embeddings.into_iter().next().unwrap())
-                }
-                Ok(_) => None,
+                Ok(embeddings) => embeddings.into_iter().next(),
                 Err(e) => {
                     tracing::warn!(error = %e, "embedding query failed, falling back to FTS-only");
                     None
@@ -251,8 +248,7 @@ pub(crate) fn unified_search_ranked(
 ) -> Result<Vec<SearchResult>, Box<dyn std::error::Error>> {
     let candidate_limit = config.max_results.saturating_mul(3).max(1);
 
-    let mut candidates = Vec::new();
-    let mut ranking = Vec::new();
+    let mut ranked_candidates = Vec::new();
     for (slot, (scope_index, enabled)) in index.indexes().into_iter().zip(scopes).enumerate() {
         if !enabled {
             continue;
@@ -269,27 +265,20 @@ pub(crate) fn unified_search_ranked(
             query_embedding,
             &scope_config,
             Some(context),
-            vectors.map(|v| v[slot].as_slice()),
+            vectors.and_then(|v| v.get(slot)).map(Vec::as_slice),
         )?;
-        for (raw_score, result) in scope_results {
-            ranking.push(raw_score);
-            candidates.push(result);
-        }
+        ranked_candidates.extend(scope_results);
     }
 
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by(|left, right| {
-        ranking[*right]
-            .partial_cmp(&ranking[*left])
+    ranked_candidates.sort_by(|left, right| {
+        right
+            .0
+            .partial_cmp(&left.0)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| candidates[*left].chunk_id.cmp(&candidates[*right].chunk_id))
+            .then_with(|| left.1.chunk_id.cmp(&right.1.chunk_id))
     });
-    let mut sorted_results = Vec::with_capacity(candidates.len());
-    let mut sorted_relevance = Vec::with_capacity(candidates.len());
-    for position in order {
-        sorted_results.push(candidates[position].clone());
-        sorted_relevance.push(ranking[position]);
-    }
+    let (sorted_relevance, mut sorted_results): (Vec<_>, Vec<_>) =
+        ranked_candidates.into_iter().unzip();
     super::mmr::mmr_rerank(&mut sorted_results, &sorted_relevance, &config.mmr)?;
     sorted_results.truncate(config.max_results);
     Ok(sorted_results)

@@ -33,9 +33,13 @@ fn decode(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, rusqlite::Error> 
     if bytes.len() != dimensions * 4 {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    let vector = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let vector = chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect::<Vec<_>>();
     if vector.iter().any(|v| !v.is_finite()) {
         return Err(rusqlite::Error::InvalidQuery);

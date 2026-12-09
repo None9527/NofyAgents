@@ -413,7 +413,7 @@ fn hostname_raw() -> Option<String> {
         return None;
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..len].to_vec()).ok()
+    String::from_utf8(buf.get(..len)?.to_vec()).ok()
 }
 
 #[cfg(windows)]

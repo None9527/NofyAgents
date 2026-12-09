@@ -25,15 +25,13 @@ fn event_operation(event: &HookEvent) -> Result<String, Error> {
     Ok(operation)
 }
 fn without_control(operation: &str) -> String {
-    let parts = operation.split(':').collect::<Vec<_>>();
+    let mut parts = operation.split(':').peekable();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < parts.len() {
-        if parts[i] == "control" && parts.get(i + 1).is_some_and(|p| p.parse::<u64>().is_ok()) {
-            i += 2;
+    while let Some(part) = parts.next() {
+        if part == "control" && parts.peek().is_some_and(|p| p.parse::<u64>().is_ok()) {
+            let _ = parts.next();
         } else {
-            out.push(parts[i]);
-            i += 1;
+            out.push(part);
         }
     }
     out.join(":")
@@ -63,7 +61,7 @@ impl ControllerBinding {
     pub async fn hook_key(&self, key: &str) -> Result<String, Error> {
         Ok(match self.load().await?.1.hook_retries.get(key) {
             Some(retry) => serde_json::to_string(&("hook-control-v1", key, retry.epoch))
-                .expect("Hook control key"),
+                .map_err(|e| Error::Checkpoint(e.to_string()))?,
             None => key.into(),
         })
     }

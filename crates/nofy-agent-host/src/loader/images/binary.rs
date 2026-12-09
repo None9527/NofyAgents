@@ -1,32 +1,47 @@
 //! Bounds-checked ELF64 dynamic dependency inventory; never executes a source.
 use super::*;
-fn bytes(data: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
-    let end = offset
-        .checked_add(size)
-        .filter(|end| *end <= data.len() as u64)
+pub(super) fn bytes(data: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
+    let start = usize::try_from(offset).map_err(|_| invalid("ELF range exceeds file"))?;
+    let len = usize::try_from(size).map_err(|_| invalid("ELF range exceeds file"))?;
+    let end = start
+        .checked_add(len)
         .ok_or_else(|| invalid("ELF range exceeds file"))?;
-    Ok(&data[offset as usize..end as usize])
+    data.get(start..end)
+        .ok_or_else(|| invalid("ELF range exceeds file"))
 }
-fn u64_at(data: &[u8], offset: u64) -> Result<u64> {
-    Ok(u64::from_le_bytes(
-        bytes(data, offset, 8)?.try_into().unwrap(),
-    ))
+pub(super) fn read_le_u16(data: &[u8], offset: u64) -> Result<u16> {
+    let raw: [u8; 2] = bytes(data, offset, 2)?
+        .try_into()
+        .map_err(|_| invalid("ELF range exceeds file"))?;
+    Ok(u16::from_le_bytes(raw))
+}
+pub(super) fn read_le_u32(data: &[u8], offset: u64) -> Result<u32> {
+    let raw: [u8; 4] = bytes(data, offset, 4)?
+        .try_into()
+        .map_err(|_| invalid("ELF range exceeds file"))?;
+    Ok(u32::from_le_bytes(raw))
+}
+pub(super) fn read_le_u64(data: &[u8], offset: u64) -> Result<u64> {
+    let raw: [u8; 8] = bytes(data, offset, 8)?
+        .try_into()
+        .map_err(|_| invalid("ELF range exceeds file"))?;
+    Ok(u64::from_le_bytes(raw))
 }
 pub(super) fn needed(data: &[u8]) -> Result<Vec<String>> {
     if !data.starts_with(b"\x7fELF") {
         return Ok(Vec::new());
     }
-    if data.len() < 64 || data[4] != 2 || data[5] != 1 {
+    if data.len() < 64 || data.get(4) != Some(&2) || data.get(5) != Some(&1) {
         return Err(invalid("image contains incompatible ELF format"));
     }
-    let kind = u16::from_le_bytes([data[16], data[17]]);
+    let kind = read_le_u16(data, 16)?;
     if kind == 1 {
         return Ok(Vec::new());
     }
     elf(data, false)?;
-    let offset = u64_at(data, 32)?;
-    let stride = u16::from_le_bytes([data[54], data[55]]) as u64;
-    let count = u16::from_le_bytes([data[56], data[57]]) as u64;
+    let offset = read_le_u64(data, 32)?;
+    let stride = u64::from(read_le_u16(data, 54)?);
+    let count = u64::from(read_le_u16(data, 56)?);
     let mut segments = Vec::new();
     let mut dynamic = None;
     for index in 0..count {
@@ -41,10 +56,10 @@ pub(super) fn needed(data: &[u8]) -> Result<Vec<String>> {
                 .checked_add(delta)
                 .ok_or_else(|| invalid("ELF program header offset overflow"))
         };
-        let kind = u32::from_le_bytes(bytes(data, header, 4)?.try_into().unwrap());
-        let file_offset = u64_at(data, field(8)?)?;
-        let virtual_address = u64_at(data, field(16)?)?;
-        let size = u64_at(data, field(32)?)?;
+        let kind = read_le_u32(data, header)?;
+        let file_offset = read_le_u64(data, field(8)?)?;
+        let virtual_address = read_le_u64(data, field(16)?)?;
+        let size = read_le_u64(data, field(32)?)?;
         if kind == 1 {
             segments.push((virtual_address, file_offset, size));
         }
@@ -63,8 +78,8 @@ pub(super) fn needed(data: &[u8]) -> Result<Vec<String>> {
     let mut required = Vec::new();
     let mut terminated = false;
     for entry in dynamic.chunks_exact(16) {
-        let tag = u64::from_le_bytes(entry[..8].try_into().unwrap());
-        let value = u64::from_le_bytes(entry[8..].try_into().unwrap());
+        let tag = read_le_u64(entry, 0)?;
+        let value = read_le_u64(entry, 8)?;
         match tag {
             0 => {
                 terminated = true;
@@ -101,15 +116,20 @@ pub(super) fn needed(data: &[u8]) -> Result<Vec<String>> {
     required
         .into_iter()
         .map(|offset| {
+            let start = usize::try_from(offset)
+                .map_err(|_| invalid("ELF dependency string out of range"))?;
             let value = table
-                .get(offset as usize..)
+                .get(start..)
                 .ok_or_else(|| invalid("ELF dependency string out of range"))?;
             let end = value
                 .iter()
                 .position(|b| *b == 0)
                 .filter(|end| *end > 0 && *end <= 256)
                 .ok_or_else(|| invalid("ELF dependency name invalid"))?;
-            std::str::from_utf8(&value[..end])
+            let slice = value
+                .get(..end)
+                .ok_or_else(|| invalid("ELF dependency name invalid"))?;
+            std::str::from_utf8(slice)
                 .map(str::to_owned)
                 .map_err(|_| invalid("ELF dependency name is not UTF-8"))
         })

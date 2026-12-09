@@ -128,7 +128,13 @@ pub(crate) fn imported_modules(system: &Value) -> Result<Vec<Value>> {
     for (alias, p) in read_imports(system)? {
         for id in p.exports.values().collect::<BTreeSet<_>>() {
             let name = format!("{alias}.{id}");
-            modules.push(json!({"id":name,"reference":{"$module":name},"factory":p.factories[id],"import_alias":alias,"package":{"repository":p.repository,"name":p.name,"version":p.version,"digest":p.digest},"exports":p.exports.iter().filter(|(_,v)|*v==id).map(|(k,_)|k).collect::<Vec<_>>()}));
+            let factory = p.factories.get(id).ok_or_else(|| {
+                Error::new(
+                    "local_input",
+                    format!("imported module factory missing: {id}"),
+                )
+            })?;
+            modules.push(json!({"id":name,"reference":{"$module":name},"factory":factory,"import_alias":alias,"package":{"repository":p.repository,"name":p.name,"version":p.version,"digest":p.digest},"exports":p.exports.iter().filter(|(_,v)|*v==id).map(|(k,_)|k).collect::<Vec<_>>()}));
         }
     }
     Ok(modules)
@@ -185,7 +191,9 @@ pub fn use_package(
         safe_id(&name)?;
         if system["modules"].as_array().into_iter().flatten().any(|m| {
             let m = m.get("$when").and_then(|v| v.get("value")).unwrap_or(m);
-            m["reference"]["$module"] == name || m["reference"]["id"] == name
+            let r = m.get("reference");
+            r.and_then(|r| r.get("$module")).and_then(Value::as_str) == Some(name.as_str())
+                || r.and_then(|r| r.get("id")).and_then(Value::as_str) == Some(name.as_str())
         }) {
             return Err(Error::new(
                 "conflict",
@@ -281,7 +289,17 @@ pub fn use_package(
                 ),
             )
         })?;
-        let factory = package.manifest.factories()?[id].clone();
+        let factory = package
+            .manifest
+            .factories()?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    "local_input",
+                    format!("package export `{export}` references missing module `{id}`"),
+                )
+            })?;
         let kind = kinds.get(&factory).map(String::as_str);
         let slot = match input.get("slot") {
             Some(slot) => slot
@@ -365,10 +383,12 @@ pub(crate) fn expand_cached_with(
     let mut known = BTreeMap::new();
     for m in root["modules"].as_array().into_iter().flatten() {
         let m = m.get("$when").and_then(|v| v.get("value")).unwrap_or(m);
-        if let Some(id) = m["reference"]["$module"]
-            .as_str()
-            .or_else(|| m["reference"]["id"].as_str())
-            && let Some(factory) = m["factory"].as_str()
+        let reference = m.get("reference");
+        if let Some(id) = reference
+            .and_then(|r| r.get("$module"))
+            .and_then(Value::as_str)
+            .or_else(|| reference.and_then(|r| r.get("id")).and_then(Value::as_str))
+            && let Some(factory) = m.get("factory").and_then(Value::as_str)
         {
             known.insert(id.to_owned(), factory.to_owned());
         }

@@ -30,6 +30,23 @@ pub(crate) fn bind(
     Ok(())
 }
 
+/// Collision-free, infallible SHA-256 hex digest over `tag` and length-prefixed `parts`.
+pub(crate) fn key_hash_hex(tag: &str, parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((tag.len() as u64).to_be_bytes());
+    hasher.update(tag.as_bytes());
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Collision-free, infallible scalar key digest: `{tag}:{sha256_hex}`.
+pub(crate) fn key_hash(tag: &str, parts: &[&str]) -> String {
+    format!("{tag}:{}", key_hash_hex(tag, parts))
+}
+
 pub(crate) fn child_id(
     _context: &RunContext,
     parent_thread: &str,
@@ -37,7 +54,6 @@ pub(crate) fn child_id(
     sequence: Option<u64>,
     call_id: &str,
 ) -> String {
-    let identity = serde_json::to_vec(&(parent_thread, parent_run, sequence, call_id))
-        .expect("scope identity contains strings and an integer");
-    format!("child-hash-v2:{:x}", Sha256::digest(identity))
+    let seq = sequence.map_or_else(|| "none".to_string(), |n| format!("some:{n}"));
+    key_hash("child-hash-v2", &[parent_thread, parent_run, &seq, call_id])
 }

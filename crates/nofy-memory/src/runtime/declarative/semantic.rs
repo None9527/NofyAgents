@@ -46,14 +46,13 @@ impl Config {
         }
     }
     fn settings(&self, purpose: &str) -> Value {
-        let mut value = if self.settings.is_null() {
-            json!({})
-        } else {
-            self.settings.clone()
+        let mut map = match self.settings.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
         };
-        value["dimensions"] = json!(self.dimensions);
-        value["purpose"] = json!(purpose);
-        value
+        map.insert("dimensions".into(), json!(self.dimensions));
+        map.insert("purpose".into(), json!(purpose));
+        Value::Object(map)
     }
 }
 impl ModuleFactory for ConnectedSemanticFactory {
@@ -399,7 +398,10 @@ impl ContextSource for Semantic {
             config.dimensions,
         )
         .await?;
-        let query_vector = vectors[0].clone();
+        let query_vector = vectors
+            .into_iter()
+            .next()
+            .ok_or_else(|| composition("embedding provider returned no query vector"))?;
         let max_items = config.max_items;
         let min_score = config.min_score;
         let page = self

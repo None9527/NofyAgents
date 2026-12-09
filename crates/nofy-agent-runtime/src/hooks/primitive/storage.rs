@@ -78,7 +78,7 @@ struct Frame {
 }
 
 fn effect_id(event: &str, hook: &str, journal: &str) -> String {
-    crate::system::content_digest(&(event, hook, journal)).expect("string tuple")
+    crate::identity::key_hash_hex("hook-effect", &[event, hook, journal])
 }
 fn effect_key(id: &str) -> String {
     format!("hook-effect-v1:{id}")
@@ -220,16 +220,15 @@ impl Scope {
         }
     }
     pub(super) fn identity(&self) -> String {
-        format!(
-            "hook.effects/v1:{}",
-            crate::system::content_digest(&(
+        crate::identity::key_hash(
+            "hook.effects/v1",
+            &[
                 &self.control.storage,
                 &self.control.root,
                 &self.event.id,
                 &self.bus,
-                &self.hook
-            ))
-            .expect("native Hook identity")
+                &self.hook,
+            ],
         )
     }
     async fn intent(
@@ -386,9 +385,21 @@ impl Scope {
                     frame.result=Some(receipt.value.clone());save(tx,&key,old.as_ref().map(|p|p.revision),frame_checkpoint(&frame)?)?;
                     Ok(Replay::Result(receipt.value))
                 }
-                crate::governance::sqlite::PrimitiveState::Uncertain if !intent.scopes.is_empty()=>{
-                    if old.is_none(){save(tx,&key,None,frame_checkpoint(&frame)?)?;}
-                    Ok(Replay::Pause(json!({"kind":"budget_uncertain","operation_id":intent.operation,"scope":intent.scopes[0]})))
+                crate::governance::sqlite::PrimitiveState::Uncertain => {
+                    if let Some(first_scope) = intent.scopes.first() {
+                        if old.is_none() {
+                            save(tx, &key, None, frame_checkpoint(&frame)?)?;
+                        }
+                        Ok(Replay::Pause(
+                            json!({"kind":"budget_uncertain","operation_id":intent.operation,"scope":first_scope}),
+                        ))
+                    } else if old.is_some() {
+                        Ok(Replay::Pause(
+                            json!({"kind":"uncertain_hook","event_id":intent.event_id,"hook":intent.hook}),
+                        ))
+                    } else {
+                        Ok(Replay::Empty)
+                    }
                 }
                 _ if old.is_some() && intent.scopes.is_empty()=>Ok(Replay::Pause(json!({"kind":"uncertain_hook","event_id":intent.event_id,"hook":intent.hook}))),
                 _=>Ok(Replay::Empty),

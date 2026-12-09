@@ -1,19 +1,19 @@
 {
   "crates/nofy-agent-client/src/guides/factory.rs": 1,
-  "crates/nofy-agent-client/src/operations.rs": 3,
+  "crates/nofy-agent-client/src/operations.rs": 2,
   "crates/nofy-agent-executors/src/mcp/transport.rs": 1,
   "crates/nofy-agent-host/src/loader/sources/fetch.rs": 1,
   "crates/nofy-agent-modules/src/skills/execution.rs": 4,
   "crates/nofy-agent-project/src/render.rs": 1,
-  "crates/nofy-agent-runtime/src/composition.rs": 15,
+  "crates/nofy-agent-runtime/src/composition.rs": 13,
   "crates/nofy-agent-runtime/src/durable.rs": 4,
   "crates/nofy-agent-runtime/src/hooks/journal.rs": 1,
-  "crates/nofy-agent-runtime/src/hooks/primitive/storage.rs": 9,
+  "crates/nofy-agent-runtime/src/hooks/primitive/storage.rs": 8,
   "crates/nofy-agent-runtime/src/hooks/primitive/storage/recovery.rs": 6,
   "crates/nofy-agent-runtime/src/model/image_fallback.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/jobs/managed/abandonment/closed_receipts.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/jobs/managed/abandonment/support.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/reconciliation.rs": 1,
-  "crates/nofy-agent-runtime/src/supervisor/scoped_approvals.rs": 14,
+  "crates/nofy-agent-runtime/src/supervisor/scoped_approvals.rs": 12,
   "crates/nofy-memory/src/index/semantic.rs": 1
 }

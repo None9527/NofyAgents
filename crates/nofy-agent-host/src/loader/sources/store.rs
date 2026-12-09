@@ -305,18 +305,20 @@ impl SourceStore {
         };
         Ok(AcquisitionPage { entries, next })
     }
-    fn authorized(data: &Data, command: &AcquireImage) -> Result<SourceEntry> {
+    fn authorized(data: &Data, command: &AcquireImage) -> Result<(u64, SourcePolicy)> {
         let entry = data
             .sources
             .get(&command.source)
-            .filter(|e| e.policy.is_some())
             .ok_or_else(|| invalid("source is not authorized"))?;
-        let policy = entry.policy.as_ref().unwrap();
+        let policy = entry
+            .policy
+            .as_ref()
+            .ok_or_else(|| invalid("source is not authorized"))?;
         if policy.digest()? != command.policy_digest {
             return Err(invalid("source authorization digest changed"));
         }
         command.attestation.verify(policy)?;
-        Ok(entry.clone())
+        Ok((entry.revision, policy.clone()))
     }
     pub fn preflight(&self, command: &AcquireImage) -> Result<()> {
         let digest = command.digest()?;
@@ -381,13 +383,13 @@ impl SourceStore {
         if attempt > 16 {
             return Err(invalid("source acquisition retry limit exceeded"));
         }
-        let source = Self::authorized(&data, &command)?;
+        let (policy_revision, policy) = Self::authorized(&data, &command)?;
         let record = Acquisition {
             request: command.clone(),
             request_digest: digest,
             attempt,
-            policy_revision: source.revision,
-            policy: source.policy.unwrap(),
+            policy_revision,
+            policy,
             status: AcquisitionState::Pending,
             revision: Self::advance(&mut data)?,
         };
@@ -416,7 +418,7 @@ impl SourceStore {
         let record = data
             .acquisitions
             .get_mut(&attempt.request.command_id)
-            .unwrap();
+            .ok_or(HostError::NotFound)?;
         record.status = AcquisitionState::Failed { code: code.into() };
         record.revision = revision;
         self.write(&data)
@@ -441,8 +443,8 @@ impl SourceStore {
         if matches!(current.status, AcquisitionState::Complete) {
             return Ok(current.clone());
         }
-        let source = Self::authorized(&data, &attempt.request)?;
-        if source.revision != attempt.policy_revision || current.attempt != attempt.attempt {
+        let (source_revision, _) = Self::authorized(&data, &attempt.request)?;
+        if source_revision != attempt.policy_revision || current.attempt != attempt.attempt {
             return Err(invalid(
                 "source authorization/attempt changed before admission",
             ));
@@ -459,7 +461,7 @@ impl SourceStore {
         let record = data
             .acquisitions
             .get_mut(&attempt.request.command_id)
-            .unwrap();
+            .ok_or(HostError::NotFound)?;
         record.status = AcquisitionState::Complete;
         record.revision = revision;
         let result = record.clone();

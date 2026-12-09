@@ -179,11 +179,11 @@ async fn external(
 impl WorkService {
     async fn inspect_run(&self, args: Value, caller: &WorkCaller) -> Result<Value> {
         validate(RUN_INSPECT, &args).map_err(|e| HostError::Invalid(e.to_string()))?;
-        let id = required(args["run_id"].as_str(), "run_id")?;
+        let id = required(args.get("run_id").and_then(Value::as_str), "run_id")?;
         if !self.store.work_scope_allows(caller.run_id(), id).await? {
             return Err(HostError::Forbidden);
         }
-        let view = if args["view"] == "full" {
+        let view = if args.get("view").and_then(Value::as_str) == Some("full") {
             crate::api::RunView::Full
         } else {
             crate::api::RunView::Status
@@ -203,7 +203,7 @@ impl WorkService {
         }
         validate(&format!("work.{path}"), &args).map_err(|e| HostError::Invalid(e.to_string()))?;
         let caller = proof.map(WorkCaller::run_id);
-        let explicit = args["session_id"].as_str();
+        let explicit = args.get("session_id").and_then(Value::as_str);
         let own_session = match caller {
             Some(run) => self.store.work_session(run).await?,
             None => None,
@@ -217,15 +217,15 @@ impl WorkService {
         {
             return Err(HostError::NotFound);
         }
-        let work = args["work_id"].as_str();
-        let run = args["run_id"].as_str();
-        let limit = args["limit"].as_u64().unwrap_or(24) as usize;
-        let after = args["after"].as_str().map(str::to_owned);
+        let work = args.get("work_id").and_then(Value::as_str);
+        let run = args.get("run_id").and_then(Value::as_str);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(24) as usize;
+        let after = args.get("after").and_then(Value::as_str).map(str::to_owned);
         let session_view = run.is_none()
             && work.is_none()
             && session.is_some()
             && (explicit.is_some()
-                || args["view"] == "session"
+                || args.get("view").and_then(Value::as_str) == Some("session")
                 || matches!(path, "targets" | "start" | "wait"));
         let root = match (run, work, session_view) {
             (Some(id), _, _) => Some(self.store.work_root_run(id).await?),
@@ -274,7 +274,8 @@ impl WorkService {
                     .work_inspect(root, work)
                     .await?
                     .ok_or(HostError::NotFound)?;
-                let include_result = args["include_result"] == true;
+                let include_result =
+                    args.get("include_result").and_then(Value::as_bool) == Some(true);
                 let is_root = node.run_id == root;
                 let workflow = node.kind == "workflow";
                 let mut value = serde_json::to_value(node)
@@ -285,13 +286,22 @@ impl WorkService {
                     && let Some(RunOutcome::Completed { output, .. }) = record.outcome
                 {
                     let truncated = output.chars().count() > 16384;
-                    value["result"] = json!({"output":output.chars().take(16384).collect::<String>(),"truncated":truncated});
+                    let mut result_obj = serde_json::Map::from_iter([
+                        (
+                            "output".into(),
+                            json!(output.chars().take(16384).collect::<String>()),
+                        ),
+                        ("truncated".into(), json!(truncated)),
+                    ]);
                     if workflow
                         && !truncated
                         && let Ok(envelope) = serde_json::from_str::<Value>(&output)
                         && let Some(result) = envelope.get("value")
                     {
-                        value["result"]["value"] = result.clone();
+                        result_obj.insert("value".into(), result.clone());
+                    }
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("result".into(), Value::Object(result_obj));
                     }
                 }
                 Ok(value)
@@ -306,14 +316,17 @@ impl WorkService {
                 if !session_view && self.store.work_inspect(scope, scope).await?.is_none() {
                     return Err(HostError::NotFound);
                 }
-                let ids = args["work_ids"]
-                    .as_array()
+                let ids = args
+                    .get("work_ids")
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect();
-                let timeout = Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(0));
+                let timeout = Duration::from_millis(
+                    args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0),
+                );
                 Ok(json!(
                     self.store
                         .wait_work(session_view, scope, after, ids, limit, timeout)
@@ -331,7 +344,7 @@ impl WorkService {
             }
             "control" => {
                 let root = required(root.as_deref(), "run_id or work_id")?;
-                let kind = required(args["action"].as_str(), "action")?;
+                let kind = required(args.get("action").and_then(Value::as_str), "action")?;
                 if let Some(caller) = caller {
                     let node = self
                         .store
@@ -348,14 +361,18 @@ impl WorkService {
                     owner.as_deref().unwrap_or(root),
                 ))?;
                 let action = if kind == "retry_model" {
-                    let ticket = parse_json(args["ticket_json"].as_str(), "ticket_json")?
-                        .ok_or_else(|| HostError::Invalid("ticket_json is required".into()))?;
+                    let ticket = parse_json(
+                        args.get("ticket_json").and_then(Value::as_str),
+                        "ticket_json",
+                    )?
+                    .ok_or_else(|| HostError::Invalid("ticket_json is required".into()))?;
                     json!({"kind":kind,"ticket":ticket})
                 } else if kind == "human" {
-                    let mut answer = parse_json(args["response_json"].as_str(), "response_json")?
-                        .ok_or_else(|| {
-                        HostError::Invalid("response_json is required".into())
-                    })?;
+                    let mut answer = parse_json(
+                        args.get("response_json").and_then(Value::as_str),
+                        "response_json",
+                    )?
+                    .ok_or_else(|| HostError::Invalid("response_json is required".into()))?;
                     answer
                         .as_object_mut()
                         .ok_or_else(|| {
@@ -367,8 +384,10 @@ impl WorkService {
                     json!({"kind":kind})
                 };
                 let command: WorkCommand = serde_json::from_value(json!({
-                    "work_id":work,"command_id":args["command_id"],
-                    "expected_revision":args["expected_revision"],"action":action,
+                    "work_id": work,
+                    "command_id": args.get("command_id").unwrap_or(&Value::Null),
+                    "expected_revision": args.get("expected_revision").unwrap_or(&Value::Null),
+                    "action": action,
                 }))
                 .map_err(|e| HostError::Invalid(e.to_string()))?;
                 let receipt = self
@@ -490,8 +509,9 @@ fn granted_targets<'a>(bundle: &'a SystemBundle, origin: &str) -> Vec<&'a str> {
         .iter()
         .filter(|m| m.factory == "tool.sdk_work" && definition.tool_packs.contains(&m.reference))
         .flat_map(|m| {
-            m.config["background_targets"]
-                .as_array()
+            m.config
+                .get("background_targets")
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
         })

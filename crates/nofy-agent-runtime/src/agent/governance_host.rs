@@ -8,8 +8,10 @@ impl Agent {
     pub fn with_governance(mut self, profile: Arc<crate::governance::GovernanceProfile>) -> Self {
         self.composition = crate::identity::extend(
             self.settings.scope_identity,
-            serde_json::to_string(&(&self.composition, "governance", profile.identity()))
-                .expect("profile identity serializes"),
+            crate::identity::key_hash(
+                "composition-governance",
+                &[&self.composition, profile.identity()],
+            ),
         );
         self.governance.push(profile);
         self

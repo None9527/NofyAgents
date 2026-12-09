@@ -128,15 +128,25 @@ impl ModuleFactory for DynamicAssemblyFactory {
             config.max_nodes
         );
         let prompt_ref = ModuleRef::new("instructions", "1");
-        let agent_example = allowed.iter().find(|(_, kind)| **kind == ModuleKind::Model).map(|(model, _)| {
-            let packs = allowed.iter().filter(|(_, kind)| **kind == ModuleKind::ToolPack).map(|(reference, _)| reference).collect::<Vec<_>>();
-            json!({"kind":"agent","prompt":"Task to execute","document":{"modules":[{"reference":prompt_ref,"factory":"prompt.static","config":{"text":"Specialist instructions"}}],"agent":{"name":"specialist","model":model,"prompt":prompt_ref,"tool_packs":packs,"settings":{"max_steps":config.max_steps,"model":{}}}}})
-        });
+        let agent_example = allowed
+            .iter()
+            .find(|(_, kind)| **kind == ModuleKind::Model)
+            .map(|(model, _)| {
+                let packs = allowed
+                    .iter()
+                    .filter(|(_, kind)| **kind == ModuleKind::ToolPack)
+                    .map(|(reference, _)| reference)
+                    .collect::<Vec<_>>();
+                let modules = json!([{"reference":prompt_ref,"factory":"prompt.static","config":{"text":"Specialist instructions"}}]);
+                let agent = json!({"name":"specialist","model":model,"prompt":prompt_ref,"tool_packs":packs,"settings":{"max_steps":config.max_steps,"model":{}}});
+                let example = json!({"kind":"agent","prompt":"Task to execute","document":{"modules":modules,"agent":agent}});
+                (example, modules, agent)
+            });
         let flow_ref = ModuleRef::new("flow", "1");
         let workflow_example = json!({"kind":"workflow","input":{"task":"work"},"document":{"modules":[],"agents":[],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{},"output_schema":{},"nodes":[{"id":"copy","action":{"kind":"transform"},"input":{"from":"input"}}],"output":{"from":"node","node":"copy"}}]}});
-        let workflow_example = if let Some(example) = &agent_example {
+        let workflow_example = if let Some((_, modules, agent)) = &agent_example {
             let agent_ref = ModuleRef::new("specialist", "1");
-            json!({"kind":"workflow","input":"Task to execute","document":{"modules":example["document"]["modules"],"agents":[{"reference":agent_ref,"definition":example["document"]["agent"]}],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{"type":"string"},"output_schema":{},"nodes":[{"id":"prepare","action":{"kind":"transform"},"input":{"from":"input"}},{"id":"execute","needs":["prepare"],"action":{"kind":"agent","agent":agent_ref},"input":{"from":"node","node":"prepare"}}],"output":{"from":"node","node":"execute"}}]}})
+            json!({"kind":"workflow","input":"Task to execute","document":{"modules":modules,"agents":[{"reference":agent_ref,"definition":agent}],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{"type":"string"},"output_schema":{},"nodes":[{"id":"prepare","action":{"kind":"transform"},"input":{"from":"input"}},{"id":"execute","needs":["prepare"],"action":{"kind":"agent","agent":agent_ref},"input":{"from":"node","node":"prepare"}}],"output":{"from":"node","node":"execute"}}]}})
         } else {
             workflow_example
         };
@@ -144,7 +154,7 @@ impl ModuleFactory for DynamicAssemblyFactory {
             "{description} Complete request examples: agent={}; workflow={}. Workflow agents are {{reference,definition}} entries (definition uses the agent example); Agent nodes use action={{kind:agent,agent:reference}} and a prompt STRING input. Tool runtimes are {{reference,definition:{{name,tool_packs}}}}; Tool nodes use action={{kind:tool,runtime:reference,tool:name}}. Add needs edges before reading another node output; inputs support from=literal (value), input (pointer), node (node,pointer), object (fields), array (items).",
             agent_example.map_or_else(
                 || "unavailable (no allowed model)".into(),
-                |v| v.to_string()
+                |(v, _, _)| v.to_string()
             ),
             workflow_example
         );
@@ -227,8 +237,10 @@ impl Assembly {
                 &StaticPromptFactory.descriptor().config_schema,
                 &module.config,
             )?;
-            if module.config["text"]
-                .as_str()
+            if module
+                .config
+                .get("text")
+                .and_then(Value::as_str)
                 .is_none_or(|s| s.len() > 65536)
             {
                 return Err(invalid("dynamic prompt exceeds 64 KiB"));

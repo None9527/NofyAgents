@@ -44,10 +44,11 @@ fn push_checked(
 
 fn parse_index(bytes: &[u8]) -> Option<(usize, usize)> {
     let digits = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 || (digits > 1 && bytes[0] == b'0') {
+    let digit_bytes = bytes.get(..digits)?;
+    if digits == 0 || (digits > 1 && digit_bytes.first() == Some(&b'0')) {
         return None;
     }
-    let index = bytes[..digits].iter().try_fold(0usize, |n, byte| {
+    let index = digit_bytes.iter().try_fold(0usize, |n, byte| {
         n.checked_mul(10)?.checked_add(usize::from(byte - b'0'))
     })?;
     Some((index, digits))
@@ -103,7 +104,10 @@ pub(super) fn apply_substitutions_bounded(
     let mut segment_start = 0usize;
 
     while cursor < bytes.len() {
-        let Some(rel) = bytes[cursor..].iter().position(|&b| b == b'$') else {
+        let Some(rel) = bytes
+            .get(cursor..)
+            .and_then(|slice| slice.iter().position(|&b| b == b'$'))
+        else {
             break;
         };
         let pos = cursor + rel;
@@ -136,7 +140,7 @@ pub(super) fn apply_substitutions_bounded(
             matched = Some(("$ARGUMENTS".len(), arguments, true));
         }
         if matched.is_none()
-            && let Some((index, digits)) = parse_index(&bytes[pos + 1..])
+            && let Some((index, digits)) = bytes.get(pos + 1..).and_then(parse_index)
             && index < ceiling
         {
             let value = values.get(index).copied().unwrap_or("");

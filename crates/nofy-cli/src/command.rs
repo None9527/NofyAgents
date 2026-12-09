@@ -1,6 +1,6 @@
 use crate::positional;
 use clap::{Arg, ArgAction, Command};
-use nofy_agent_client::{OPERATIONS, Operation, SCHEMAS, Toolset};
+use nofy_agent_client::{Operation, Toolset, operations, schemas};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,6 +9,9 @@ struct Node {
     children: BTreeMap<String, Node>,
     operation: Option<&'static Operation>,
 }
+fn schema_def(name: &str) -> Option<&'static Value> {
+    schemas().ok()?.get("$defs")?.get(name)
+}
 pub fn properties(schema: &Value) -> BTreeMap<String, Value> {
     fn walk(schema: &Value, out: &mut BTreeMap<String, Value>, seen: &mut BTreeSet<String>) {
         if let Some(r) = schema
@@ -16,14 +19,15 @@ pub fn properties(schema: &Value) -> BTreeMap<String, Value> {
             .and_then(Value::as_str)
             .and_then(|s| s.strip_prefix("#/$defs/"))
             && seen.insert(r.into())
+            && let Some(target) = schema_def(r)
         {
-            walk(&SCHEMAS["$defs"][r], out, seen);
+            walk(target, out, seen);
         }
-        if let Some(p) = schema["properties"].as_object() {
+        if let Some(p) = schema.get("properties").and_then(Value::as_object) {
             out.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         for k in ["oneOf", "anyOf", "allOf"] {
-            if let Some(a) = schema[k].as_array() {
+            if let Some(a) = schema.get(k).and_then(Value::as_array) {
                 for s in a {
                     walk(s, out, seen);
                 }
@@ -35,7 +39,8 @@ pub fn properties(schema: &Value) -> BTreeMap<String, Value> {
     out
 }
 fn operation_schema(o: &Operation) -> &'static Value {
-    &SCHEMAS["$defs"][o.input_schema.rsplit('/').next().unwrap_or("")]
+    static EMPTY: Value = Value::Null;
+    schema_def(o.input_schema.rsplit('/').next().unwrap_or("")).unwrap_or(&EMPTY)
 }
 /// One line for `--help`: the schema's own description when it has one, else
 /// what kind of value the flag takes, and whether it is required.
@@ -58,19 +63,21 @@ fn flag_help(key: &str, schema: &Value, required: bool, default: Option<&str>) -
         .get("$ref")
         .and_then(Value::as_str)
         .and_then(|s| s.strip_prefix("#/$defs/"))
-        .map_or(schema, |name| &SCHEMAS["$defs"][name]);
-    let note = if let Some(text) = schema["description"]
-        .as_str()
-        .or_else(|| target["description"].as_str())
+        .and_then(schema_def)
+        .unwrap_or(schema);
+    let note = if let Some(text) = schema
+        .get("description")
+        .and_then(Value::as_str)
+        .or_else(|| target.get("description").and_then(Value::as_str))
     {
         text.to_owned()
     } else if key.ends_with("_json") {
         "JSON text, or @FILE".to_owned()
-    } else if let Some(options) = target["enum"].as_array() {
+    } else if let Some(options) = target.get("enum").and_then(Value::as_array) {
         let names: Vec<_> = options.iter().filter_map(Value::as_str).collect();
         format!("one of: {}", names.join(", "))
     } else {
-        match target["type"].as_str() {
+        match target.get("type").and_then(Value::as_str) {
             Some("integer") => "integer",
             Some("number") => "number",
             Some("boolean") => "true or false",
@@ -118,8 +125,9 @@ fn leaf(mut cmd: Command, o: &Operation) -> Command {
         "Operation: {op}\nScopes: {scopes}\nContract and assembly guide: nofy schema --operation {op}\nGive the complete input with --input FILE (or --input - for stdin). Flags named *_json take literal JSON text or @FILE.",
         op = o.operation
     ));
-    let required: BTreeSet<String> = operation_schema(o)["required"]
-        .as_array()
+    let required: BTreeSet<String> = operation_schema(o)
+        .get("required")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
@@ -143,7 +151,7 @@ fn leaf(mut cmd: Command, o: &Operation) -> Command {
         let mut arg = Arg::new(key.clone()).long(key.replace('_', "-"));
         if key == "empty" {
             arg = arg.action(ArgAction::SetTrue);
-        } else if value["type"] == "boolean" {
+        } else if value.get("type").and_then(Value::as_str) == Some("boolean") {
             arg = arg
                 .num_args(0..=1)
                 .default_missing_value("true")
@@ -490,7 +498,8 @@ pub fn selected<'a>(matches: &'a clap::ArgMatches) -> (String, &'a clap::ArgMatc
         );
     }
     (
-        OPERATIONS
+        operations()
+            .unwrap_or(&[])
             .iter()
             .find(|o| o.cli == path)
             .map(|o| o.operation.clone())
@@ -535,7 +544,7 @@ mod tests {
 
     #[test]
     fn positional_arguments_fill_real_input_fields() {
-        for operation in OPERATIONS.iter() {
+        for operation in operations().unwrap().iter() {
             let props = properties(operation_schema(operation));
             if let Some(positional::First::Field(field)) = positional::first(&operation.operation) {
                 assert!(
@@ -559,7 +568,7 @@ mod tests {
     #[test]
     fn leaf_help_is_the_catalog_summary() {
         let root = cli(Toolset::Full);
-        for operation in OPERATIONS.iter() {
+        for operation in operations().unwrap().iter() {
             let mut node = &root;
             for name in operation.cli.split_whitespace().skip(1) {
                 node = node

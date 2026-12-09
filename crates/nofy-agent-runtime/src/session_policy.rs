@@ -9,12 +9,149 @@ use tokio_util::sync::CancellationToken;
 
 pub type Labels = BTreeMap<String, String>;
 pub fn input_schema() -> serde_json::Value {
-    serde_json::from_str(include_str!("session_policy/input.schema.json"))
-        .expect("built-in policy input Schema")
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:nofy:session-policy:SessionPolicyInput:v1",
+        "$ref": "#/$defs/SessionPolicyInput",
+        "$defs": {
+            "Decimal": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "MaybeDecimal": {
+                "anyOf": [
+                    { "$ref": "#/$defs/Decimal" },
+                    { "type": "null" }
+                ]
+            },
+            "NativeJson": {
+                "type": "string",
+                "minLength": 1,
+                "contentMediaType": "application/json",
+                "description": "Strict native DTO JSON text. Parse and validate with the actual kernel DTO; retain integer precision."
+            },
+            "SessionLabels": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+            },
+            "SessionPolicyInput": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "protocol": { "const": "nofy.session-policy/v1" },
+                    "phase": {
+                        "enum": ["create", "admit_turn", "route", "retention"]
+                    },
+                    "now_ms": { "$ref": "#/$defs/Decimal" },
+                    "idle_since_ms": { "$ref": "#/$defs/MaybeDecimal" },
+                    "session": {
+                        "anyOf": [
+                            { "$ref": "#/$defs/SessionSummary" },
+                            { "type": "null" }
+                        ]
+                    },
+                    "request": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "session_id": {
+                                "anyOf": [
+                                    { "type": "string", "minLength": 1 },
+                                    { "type": "null" }
+                                ]
+                            },
+                            "request_digest": { "type": "string", "minLength": 1 },
+                            "labels": { "$ref": "#/$defs/SessionLabels" }
+                        },
+                        "required": ["session_id", "request_digest", "labels"]
+                    },
+                    "candidates": {
+                        "type": "array",
+                        "items": { "$ref": "#/$defs/SessionSummary" }
+                    },
+                    "parameters_json": { "$ref": "#/$defs/NativeJson" }
+                },
+                "required": [
+                    "protocol",
+                    "phase",
+                    "now_ms",
+                    "idle_since_ms",
+                    "session",
+                    "request",
+                    "candidates",
+                    "parameters_json"
+                ]
+            },
+            "SessionSummary": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 1 },
+                    "session_revision": { "$ref": "#/$defs/Decimal" },
+                    "policy_revision": { "$ref": "#/$defs/Decimal" },
+                    "display_name": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "null" }
+                        ]
+                    },
+                    "labels": { "$ref": "#/$defs/SessionLabels" },
+                    "lifecycle": { "enum": ["open", "closed"] },
+                    "archived": { "type": "boolean" },
+                    "busy": { "type": "boolean" },
+                    "has_queued_input": { "type": "boolean" }
+                },
+                "required": [
+                    "session_id",
+                    "session_revision",
+                    "policy_revision",
+                    "display_name",
+                    "labels",
+                    "lifecycle",
+                    "archived",
+                    "busy",
+                    "has_queued_input"
+                ]
+            }
+        }
+    })
 }
 pub fn proposal_schema() -> serde_json::Value {
-    serde_json::from_str(include_str!("session_policy/proposal.schema.json"))
-        .expect("built-in policy result Schema")
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:nofy:session-policy:SessionPolicyProposal:v1",
+        "$ref": "#/$defs/SessionPolicyProposal",
+        "$defs": {
+            "SessionPolicyProposal": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "decision": { "enum": ["allow", "deny", "ambiguous"] },
+                    "reason": { "type": "string", "minLength": 1 },
+                    "session_id": {
+                        "anyOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "null" }
+                        ]
+                    },
+                    "display_name": {
+                        "anyOf": [
+                            { "type": "string" },
+                            { "type": "null" }
+                        ]
+                    },
+                    "archive": { "type": "boolean" }
+                },
+                "required": [
+                    "decision",
+                    "reason",
+                    "session_id",
+                    "display_name",
+                    "archive"
+                ]
+            }
+        }
+    })
 }
 pub fn diagnostic(error: impl std::fmt::Display) -> String {
     error.to_string().chars().take(4000).collect()
@@ -230,5 +367,20 @@ pub fn agent_snapshot(
     match &snapshot.program {
         ProgramSnapshot::Agent { snapshot } => Some(snapshot),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::{input_schema, proposal_schema};
+
+    #[test]
+    fn static_schemas_match_checked_in_json_files() {
+        let expected_input: serde_json::Value =
+            serde_json::from_str(include_str!("session_policy/input.schema.json")).unwrap();
+        let expected_proposal: serde_json::Value =
+            serde_json::from_str(include_str!("session_policy/proposal.schema.json")).unwrap();
+        assert_eq!(input_schema(), expected_input);
+        assert_eq!(proposal_schema(), expected_proposal);
     }
 }

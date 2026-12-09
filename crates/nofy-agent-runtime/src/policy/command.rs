@@ -85,8 +85,10 @@ fn analyze(value: &serde_json::Value, depth: u8) -> Result<CommandAnalysis, Erro
                             result.commands.push(std::mem::take(&mut words));
                         }
                         let mut op = c.to_string();
-                        if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
-                            op.push(chars.next().expect("peeked operator"));
+                        if matches!(c, '|' | '&')
+                            && let Some(next) = chars.next_if_eq(&c)
+                        {
+                            op.push(next);
                         }
                         result.operators.push(op);
                     }
@@ -194,14 +196,14 @@ fn analyze(value: &serde_json::Value, depth: u8) -> Result<CommandAnalysis, Erro
                 .position(|v| matches!(v.as_str(), "-c" | "-lc" | "-cl"));
             if let Some(index) = position.filter(|i| {
                 *i + 2 == words.len()
-                    && words[1..*i]
-                        .iter()
-                        .all(|v| matches!(v.as_str(), "--noprofile" | "--norc"))
-            }) {
-                let nested = analyze(
-                    &serde_json::Value::String(words[index + 1].clone()),
-                    depth + 1,
-                )?;
+                    && words.get(1..*i).is_some_and(|flags| {
+                        flags
+                            .iter()
+                            .all(|v| matches!(v.as_str(), "--noprofile" | "--norc"))
+                    })
+            }) && let Some(script) = words.get(index + 1)
+            {
+                let nested = analyze(&serde_json::Value::String(script.clone()), depth + 1)?;
                 result.dynamic |= nested.dynamic;
                 result.redirects |= nested.redirects;
                 result.operators.extend(nested.operators);

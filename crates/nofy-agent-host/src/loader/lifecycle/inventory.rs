@@ -69,7 +69,11 @@ impl CacheLifecycle {
         candidates.truncate(limit);
         let mut entries = Vec::new();
         for (kind, name) in candidates {
-            let entry = inspect(kind, &name, &self.caches[&kind].join(&name))?;
+            let cache = self
+                .caches
+                .get(&kind)
+                .ok_or_else(|| invalid("unregistered cache kind"))?;
+            let entry = inspect(kind, &name, &cache.join(&name))?;
             if identity(&self.root.join("trash"))?.map(|v| v.0) != Some(entry.device) {
                 return Err(invalid("cache and quarantine must share a filesystem"));
             }

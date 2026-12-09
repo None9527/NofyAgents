@@ -78,7 +78,8 @@ async fn shared_module_cli_and_mcp_pin_edit_export_and_offline_rebuild() {
     // The catalog says how many tools there are; a literal here only goes stale.
     assert_eq!(
         client.list_all_tools().await.unwrap().len(),
-        nofy_agent_client::OPERATIONS
+        nofy_agent_client::operations()
+            .unwrap()
             .iter()
             .filter(|o| o.mcp_tool.is_some())
             .count()

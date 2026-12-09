@@ -47,7 +47,7 @@ impl RunStreamLimiter {
         let mut counts = self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .map_err(|_| HostError::Unavailable("run stream limiter lock poisoned".into()))?;
         if counts.total >= self.max_global {
             return Err(HostError::Unavailable(
                 "too many concurrent run event streams".into(),
@@ -70,17 +70,14 @@ impl RunStreamLimiter {
 
 impl Drop for RunStreamPermit {
     fn drop(&mut self) {
-        let mut counts = self
-            .limiter
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counts.total = counts.total.saturating_sub(1);
-        if let Some(count) = counts.per_run.get_mut(&self.run_id) {
-            if *count <= 1 {
-                counts.per_run.remove(&self.run_id);
-            } else {
-                *count -= 1;
+        if let Ok(mut counts) = self.limiter.state.lock() {
+            counts.total = counts.total.saturating_sub(1);
+            if let Some(count) = counts.per_run.get_mut(&self.run_id) {
+                if *count <= 1 {
+                    counts.per_run.remove(&self.run_id);
+                } else {
+                    *count -= 1;
+                }
             }
         }
     }
@@ -196,10 +193,17 @@ pub(crate) async fn inspect_run(store: &SqliteStore, id: &str, view: RunView) ->
     let run = store.managed_run(id).await?.ok_or(HostError::NotFound)?;
     if matches!(view, RunView::Status) {
         let mut result = store.execution_status(id).await?;
-        result["format"] = json!("nofy.run-status/v1");
-        result["run"] = json!({"sequence":run.sequence,"status":run.status,"request":{"run_id":run.request.run_id,"thread_id":run.request.thread_id,"system":run.request.system,"release":run.request.release,"program":run.request.program}});
-        result["details_read"] =
-            json!({"operation":"run.inspect","arguments":{"run_id":id,"view":"full"}});
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("format".into(), json!("nofy.run-status/v1"));
+            obj.insert(
+                "run".into(),
+                json!({"sequence":run.sequence,"status":run.status,"request":{"run_id":run.request.run_id,"thread_id":run.request.thread_id,"system":run.request.system,"release":run.request.release,"program":run.request.program}}),
+            );
+            obj.insert(
+                "details_read".into(),
+                json!({"operation":"run.inspect","arguments":{"run_id":id,"view":"full"}}),
+            );
+        }
         return Ok(result);
     }
     Ok(json!({
@@ -326,7 +330,7 @@ async fn stream(
     managed(&host, &id).await?;
     let after = page.resume_after(&headers)?;
     let permit = limiter.try_acquire(&id)?;
-    Ok(build_run_stream(host, id, page, after, permit, MAX_RUN_STREAM_LIFETIME).into_response())
+    Ok(build_run_stream(host, id, page, after, permit, MAX_RUN_STREAM_LIFETIME)?.into_response())
 }
 
 fn build_run_stream(
@@ -336,8 +340,8 @@ fn build_run_stream(
     after: u64,
     permit: RunStreamPermit,
     max_lifetime: Duration,
-) -> Sse<impl futures::Stream<Item = std::result::Result<Event, Infallible>>> {
-    let mut changes = host.store.watch_run(&id);
+) -> Result<Sse<impl futures::Stream<Item = std::result::Result<Event, Infallible>>>> {
+    let mut changes = host.store.watch_run(&id)?;
     let frames = async_stream::stream! {
         let _permit = permit;
         let deadline = tokio::time::Instant::now() + max_lifetime;
@@ -415,7 +419,7 @@ fn build_run_stream(
             }
         }
     };
-    Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+    Ok(Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
 }
 async fn approvals(
     State(host): State<KernelHost>,
@@ -689,6 +693,7 @@ mod tests {
             permit,
             Duration::from_millis(80),
         )
+        .unwrap()
         .into_response();
         let mut body = response.into_body().into_data_stream();
         let ended = tokio::time::timeout(Duration::from_secs(2), body.next())

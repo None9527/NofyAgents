@@ -38,8 +38,10 @@ fn choices(document: &SystemDocument, program: &str) -> Result<(usize, String, V
             .find(|(_, module)| &module.reference == reference)
             .ok_or_else(|| HostError::Invalid("model component is missing".into()))?;
         if module.factory == "model.programmed" {
-            let current = module.config["model"]
-                .as_str()
+            let current = module
+                .config
+                .get("model")
+                .and_then(Value::as_str)
                 .ok_or_else(|| HostError::Invalid("model name is missing".into()))?
                 .to_owned();
             let connection = module
@@ -52,8 +54,10 @@ fn choices(document: &SystemDocument, program: &str) -> Result<(usize, String, V
                         .find(|module| &module.reference == reference)
                 })
                 .ok_or_else(|| HostError::Invalid("model connection is missing".into()))?;
-            let models: Vec<String> = connection.config["models"]
-                .as_array()
+            let models: Vec<String> = connection
+                .config
+                .get("models")
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(|value| value.as_str().map(str::to_owned))
@@ -114,7 +118,15 @@ async fn select(
     let release = if current == request.model {
         request.release
     } else {
-        document.modules[index].config["model"] = json!(request.model);
+        let target = document
+            .modules
+            .get_mut(index)
+            .ok_or_else(|| HostError::Invalid("model component is missing".into()))?;
+        target
+            .config
+            .as_object_mut()
+            .ok_or_else(|| HostError::Invalid("model config must be a JSON object".into()))?
+            .insert("model".into(), json!(request.model));
         host.control
             .install_file(SystemFile::Source(document))
             .await?

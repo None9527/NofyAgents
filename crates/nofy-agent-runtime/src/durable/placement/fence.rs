@@ -59,16 +59,18 @@ pub(crate) fn state(db: &Connection) -> Result<Option<(String, bool, Option<Stri
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    if rows.len() != 1
-        || rows[0].0 != 1
-        || rows[0].1 != 1
-        || rows[0].2.is_empty()
-        || !matches!(rows[0].3, 0 | 1)
-        || (rows[0].3 == 0) != rows[0].4.is_some()
+    let mut iter = rows.into_iter();
+    let (Some((id, version, owner, writable, command)), None) = (iter.next(), iter.next()) else {
+        return Err(db_error("invalid runtime placement ownership"));
+    };
+    if id != 1
+        || version != 1
+        || owner.is_empty()
+        || !matches!(writable, 0 | 1)
+        || (writable == 0) != command.is_some()
     {
         return Err(db_error("invalid runtime placement ownership"));
     }
-    let (_, _, owner, writable, command) = rows.into_iter().next().expect("one owner");
     Ok(Some((owner, writable == 1, command)))
 }
 /// Verify every excluded metadata object; unknown objects never disappear

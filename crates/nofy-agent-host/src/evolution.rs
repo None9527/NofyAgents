@@ -781,7 +781,7 @@ fn candidate(base: &SystemBundle, prompt: &str) -> Result<SystemFile> {
         .iter()
         .find(|module| module.reference == definition.prompt && module.factory == "prompt.static")
         .ok_or_else(|| HostError::Invalid("Omni evolution requires a static main prompt".into()))?;
-    if original.config["text"].as_str() == Some(prompt) {
+    if original.config.get("text").and_then(Value::as_str) == Some(prompt) {
         return Err(HostError::Invalid(
             "Omni proposal does not change the prompt".into(),
         ));

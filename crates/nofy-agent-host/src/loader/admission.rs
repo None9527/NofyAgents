@@ -36,7 +36,9 @@ impl CommitFence {
     }
     pub fn shared(&self) -> Result<CommitLease> {
         let file = acquire(&self.path, false)?;
-        super::unload::ensure_no_pending(self.path.parent().expect("commit fence parent"))?;
+        super::unload::ensure_no_pending(
+            nofy_fs::path::parent_checked(&self.path).map_err(storage::unavailable)?,
+        )?;
         Ok(file)
     }
     /// Only excludes commits; future unloading also needs the cache-use lease,
@@ -54,7 +56,9 @@ pub(super) fn resource_lease(root: &Path) -> Result<Option<CommitLease>> {
         return Ok(None);
     }
     let file = acquire(&path, false)?;
-    super::unload::ensure_no_pending(path.parent().expect("commit fence parent"))?;
+    super::unload::ensure_no_pending(
+        nofy_fs::path::parent_checked(&path).map_err(storage::unavailable)?,
+    )?;
     Ok(Some(file))
 }
 fn acquire(path: &Path, exclusive: bool) -> Result<CommitLease> {

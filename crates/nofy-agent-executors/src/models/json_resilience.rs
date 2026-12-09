@@ -53,8 +53,7 @@ pub(crate) fn repair_lexical(text: &str, max_bytes: usize) -> Result<String, &'s
     let mut out = String::with_capacity(trimmed.len());
     let mut in_string = false;
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if !in_string {
             if b == b'"' {
                 in_string = true;
@@ -77,20 +76,20 @@ pub(crate) fn repair_lexical(text: &str, max_bytes: usize) -> Result<String, &'s
             continue;
         }
         if b == b'\\' {
-            if i + 1 >= bytes.len() {
+            let Some(&next) = bytes.get(i + 1) else {
                 if out.len().saturating_add(2) > max_bytes {
                     return Err("JSON byte limit");
                 }
                 out.push_str("\\\\");
                 i += 1;
                 continue;
-            }
-            let next = bytes[i + 1];
+            };
             let valid_simple =
                 matches!(next, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't');
             let valid_unicode = next == b'u'
-                && i + 6 <= bytes.len()
-                && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit);
+                && bytes
+                    .get(i + 2..i + 6)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit));
             if valid_simple {
                 if out.len().saturating_add(2) > max_bytes {
                     return Err("JSON byte limit");

@@ -16,7 +16,10 @@ struct Saved {
     composition: String,
 }
 fn key(root: &str, child: &str, sequence: u64, call: &str) -> String {
-    serde_json::to_string(&(root, child, sequence, call)).expect("scalar tuple")
+    crate::identity::key_hash(
+        "child-reconcile/v1",
+        &[root, child, &sequence.to_string(), call],
+    )
 }
 fn same(receipt: &ChildReconciliation, old: &ChildReconciliation) -> bool {
     receipt.child_run_id == old.child_run_id

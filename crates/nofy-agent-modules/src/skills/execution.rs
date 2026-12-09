@@ -326,10 +326,12 @@ impl ScopedSkills {
             return Err(Error::Composition("scoped model disappeared".into()));
         };
         let base = if let Some(alias) = &self.spec.prompt {
-            match &self.modules[alias] {
-                ModuleInstance::Prompt(prompt) => Some(prompt.clone()),
-                _ => unreachable!("validated prompt kind"),
-            }
+            let Some(ModuleInstance::Prompt(prompt)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill prompt dependency missing or invalid: {alias}"
+                )));
+            };
+            Some(prompt.clone())
         } else {
             None
         };
@@ -340,8 +342,10 @@ impl ScopedSkills {
             .insert("skill".into(), Arc::new(SkillPrompt { base, body }));
         let mut tools = ToolCatalog::new();
         for alias in &self.spec.tool_packs {
-            let ModuleInstance::ToolPack(pack) = &self.modules[alias] else {
-                unreachable!("validated pack kind")
+            let Some(ModuleInstance::ToolPack(pack)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill tool pack dependency missing or invalid: {alias}"
+                )));
             };
             tools.extend(pack.clone())?;
         }
@@ -350,12 +354,14 @@ impl ScopedSkills {
             .tool_sources
             .iter()
             .map(|alias| {
-                let ModuleInstance::ToolSource(source) = &self.modules[alias] else {
-                    unreachable!("validated source kind")
+                let Some(ModuleInstance::ToolSource(source)) = self.modules.get(alias) else {
+                    return Err(Error::Composition(format!(
+                        "scoped skill tool source dependency missing or invalid: {alias}"
+                    )));
                 };
-                (alias.clone(), source.clone())
+                Ok((alias.clone(), source.clone()))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let scope = self.scopes.get(&skill.dedup_key()).cloned();
         c.tool_sources.insert(
             "scoped-tools".into(),
@@ -376,15 +382,19 @@ impl ScopedSkills {
                 ..Default::default()
             });
         for alias in &self.spec.context_sources {
-            let ModuleInstance::ContextSource(source) = &self.modules[alias] else {
-                unreachable!("validated context kind")
+            let Some(ModuleInstance::ContextSource(source)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill context source dependency missing or invalid: {alias}"
+                )));
             };
             c.context_sources.insert(alias.clone(), source.clone());
             builder = builder.context_source(alias);
         }
         for alias in &self.spec.policies {
-            let ModuleInstance::Policy(policy) = &self.modules[alias] else {
-                unreachable!("validated policy kind")
+            let Some(ModuleInstance::Policy(policy)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill policy dependency missing or invalid: {alias}"
+                )));
             };
             c.policies.insert(alias.clone(), policy.clone());
             builder = builder.policy(alias);
@@ -400,15 +410,19 @@ impl ScopedSkills {
             )?;
         }
         for alias in &self.spec.context_policies {
-            let ModuleInstance::ContextPolicy(policy) = &self.modules[alias] else {
-                unreachable!("validated context policy kind")
+            let Some(ModuleInstance::ContextPolicy(policy)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill context policy dependency missing or invalid: {alias}"
+                )));
             };
             child =
                 child.with_context_policy(format!("{}:{alias}", self.identity), policy.clone())?;
         }
         if let Some(alias) = &self.spec.recipe {
-            let ModuleInstance::Recipe(recipe) = &self.modules[alias] else {
-                unreachable!("validated recipe kind")
+            let Some(ModuleInstance::Recipe(recipe)) = self.modules.get(alias) else {
+                return Err(Error::Composition(format!(
+                    "scoped skill recipe dependency missing or invalid: {alias}"
+                )));
             };
             child = child.with_recipe(recipe.clone())?;
         }
@@ -418,12 +432,14 @@ impl ScopedSkills {
                 .hooks
                 .iter()
                 .map(|alias| {
-                    let ModuleInstance::Hook(hook) = &self.modules[alias] else {
-                        unreachable!("validated hook kind")
+                    let Some(ModuleInstance::Hook(hook)) = self.modules.get(alias) else {
+                        return Err(Error::Composition(format!(
+                            "scoped skill hook dependency missing or invalid: {alias}"
+                        )));
                     };
-                    hook.clone()
+                    Ok(hook.clone())
                 })
-                .collect::<Vec<Arc<HookRegistration>>>();
+                .collect::<Result<Vec<Arc<HookRegistration>>, Error>>()?;
             let mut catalog = EventCatalog::runtime();
             for hook in &hooks {
                 if catalog.get(&hook.declaration().name).is_none() {

@@ -81,6 +81,34 @@ impl EventCatalog {
     pub fn get(&self, name: &str) -> Option<&EventDeclaration> {
         self.events.get(name)
     }
+    fn builtin_declaration(name: &str) -> EventDeclaration {
+        let gate = matches!(
+            name,
+            "user_input"
+                | "before_model"
+                | "before_tool"
+                | "before_compact"
+                | "before_stop"
+                | "subagent_stop"
+        );
+        EventDeclaration {
+            name: name.into(),
+            owner: runtime_owner(),
+            payload_schema: json!({"type":"object"}),
+            deny: gate,
+            pause: gate,
+            patch: matches!(name, "user_input" | "before_model" | "before_tool"),
+            stop: matches!(name, "before_stop" | "subagent_stop"),
+        }
+    }
+    pub(crate) fn session_builtins() -> Self {
+        let mut catalog = Self::default();
+        for name in ["session_idle", "session_end"] {
+            let decl = Self::builtin_declaration(name);
+            catalog.events.insert(decl.name.clone(), decl);
+        }
+        catalog
+    }
     pub fn runtime() -> Self {
         let mut catalog = Self::default();
         for name in [
@@ -111,26 +139,8 @@ impl EventCatalog {
             "node_failure",
             "before_stop",
         ] {
-            let gate = matches!(
-                name,
-                "user_input"
-                    | "before_model"
-                    | "before_tool"
-                    | "before_compact"
-                    | "before_stop"
-                    | "subagent_stop"
-            );
-            catalog
-                .declare(EventDeclaration {
-                    name: name.into(),
-                    owner: runtime_owner(),
-                    payload_schema: json!({"type":"object"}),
-                    deny: gate,
-                    pause: gate,
-                    patch: matches!(name, "user_input" | "before_model" | "before_tool"),
-                    stop: matches!(name, "before_stop" | "subagent_stop"),
-                })
-                .expect("builtin declaration");
+            let decl = Self::builtin_declaration(name);
+            catalog.events.insert(decl.name.clone(), decl);
         }
         catalog
     }

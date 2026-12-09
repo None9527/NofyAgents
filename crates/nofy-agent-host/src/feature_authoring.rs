@@ -325,7 +325,10 @@ impl Grant {
     }
 
     fn check_id(&self, candidate: &CompiledSystem, revision: u64, index: usize) -> Result<String> {
-        let case = &self.auth.cases[index];
+        let case =
+            self.auth.cases.get(index).ok_or_else(|| {
+                HostError::Invalid("feature check case index out of bounds".into())
+            })?;
         Ok(format!(
             "feature-check-{}",
             content_digest(&(
@@ -345,7 +348,10 @@ impl Grant {
         index: usize,
     ) -> Result<Value> {
         let id = self.check_id(candidate, revision, index)?;
-        let case = &self.auth.cases[index];
+        let case =
+            self.auth.cases.get(index).ok_or_else(|| {
+                HostError::Invalid("feature check case index out of bounds".into())
+            })?;
         let record = self.store.execution_record(&id).await?;
         let Some(RunOutcome::Completed { output, .. }) =
             record.as_ref().and_then(|r| r.outcome.as_ref())
@@ -391,14 +397,16 @@ impl Grant {
                         if let Some(call) = calls.get(call_id) {
                             passed.insert(call.name.clone());
                             if call.name == "memory"
-                                && let Some(operation) = call.arguments["operation"].as_str()
+                                && let Some(operation) =
+                                    call.arguments.get("operation").and_then(Value::as_str)
                             {
                                 memory.insert(operation.to_owned());
                                 if let Some(extension) = &self.auth.extensions {
-                                    let value = &result["value"];
+                                    let value = result.get("value").unwrap_or(&Value::Null);
                                     if operation == "remember"
                                         && Some(call_id) == approval.as_ref()
-                                        && value["summary"] == extension.approved_note
+                                        && value.get("summary").and_then(Value::as_str)
+                                            == Some(extension.approved_note.as_str())
                                     {
                                         stored = value
                                             .pointer("/target/id")
@@ -407,12 +415,21 @@ impl Grant {
                                     }
                                     if operation == "list" {
                                         recalled |= stored.as_ref().is_some_and(|id| {
-                                            value["items"].as_array().is_some_and(|items| {
-                                                items.iter().any(|item| {
-                                                    item["summary"] == extension.approved_note
-                                                        && item["target"]["id"] == *id
+                                            value
+                                                .get("items")
+                                                .and_then(Value::as_array)
+                                                .is_some_and(|items| {
+                                                    items.iter().any(|item| {
+                                                        item.get("summary").and_then(Value::as_str)
+                                                            == Some(
+                                                                extension.approved_note.as_str(),
+                                                            )
+                                                            && item
+                                                                .pointer("/target/id")
+                                                                .and_then(Value::as_str)
+                                                                == Some(id.as_str())
+                                                    })
                                                 })
-                                            })
                                         });
                                     }
                                 }
@@ -425,7 +442,7 @@ impl Grant {
                         is_error: true,
                     } if failures.len() < 8 => {
                         if let Some(call) = calls.get(call_id) {
-                            failures.push(json!({"tool":call.name,"arguments":call.arguments,"error":result["error"]}));
+                            failures.push(json!({"tool":call.name,"arguments":call.arguments,"error":result.get("error").unwrap_or(&Value::Null)}));
                         }
                     }
                     RunEvent::Hook {
@@ -564,14 +581,20 @@ impl Grant {
             cases.push(self.evidence(&candidate, revision, index).await?);
         }
         Ok(
-            json!({"revision":revision,"passed":cases.iter().all(|case| case["matched"]==true),"cases":cases}),
+            json!({"revision":revision,"passed":cases.iter().all(|case| case.get("matched").and_then(Value::as_bool) == Some(true)),"cases":cases}),
         )
     }
 
     async fn publish(&self, revision: u64) -> Result<Value> {
         let candidate = self.candidate(revision).await?;
         for index in 0..self.auth.cases.len() {
-            if self.evidence(&candidate, revision, index).await?["matched"] != true {
+            if self
+                .evidence(&candidate, revision, index)
+                .await?
+                .get("matched")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
                 return Err(HostError::Invalid(
                     "finish verification on this revision before publishing".into(),
                 ));

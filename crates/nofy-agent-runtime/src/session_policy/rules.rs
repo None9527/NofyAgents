@@ -121,10 +121,9 @@ impl SessionPolicy for RulesConfig {
                         }
                     })
                     .collect();
-                result.session_id = if matches.len() == 1 {
-                    Some(matches[0].session_id.clone())
-                } else {
-                    None
+                result.session_id = match matches.as_slice() {
+                    [single] => Some(single.session_id.clone()),
+                    _ => None,
                 };
                 if matches.len() > 1 {
                     result.decision = Decision::Ambiguous;

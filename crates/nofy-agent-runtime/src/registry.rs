@@ -55,8 +55,8 @@ impl ModuleRef {
         }
     }
     pub(crate) fn key(&self) -> String {
-        // A tuple encoding avoids ambiguities in IDs containing '@' or ':'.
-        serde_json::to_string(self).expect("module reference contains only strings")
+        // A JSON object encoding avoids ambiguities in IDs containing '@' or ':'.
+        serde_json::json!({"id": &self.id, "version": &self.version}).to_string()
     }
     fn validate(&self) -> Result<(), Error> {
         if self.id.trim().is_empty() || self.version.trim().is_empty() {
@@ -329,9 +329,13 @@ impl ModuleRegistry {
             self.visit(root, &mut marks, &mut order)?;
         }
         for (reference, kind) in expected {
-            let actual = self.factories[&self.definitions[reference].factory]
-                .descriptor
-                .kind;
+            let definition = self.definitions.get(reference).ok_or_else(|| {
+                Error::Composition(format!("missing module: {}", reference.key()))
+            })?;
+            let factory = self.factories.get(&definition.factory).ok_or_else(|| {
+                Error::Composition(format!("missing factory: {}", definition.factory))
+            })?;
+            let actual = factory.descriptor.kind;
             if actual != *kind {
                 return Err(Error::Composition(format!(
                     "agent slot expects {kind:?}, module {} is {actual:?}",
@@ -342,13 +346,22 @@ impl ModuleRegistry {
         let mut instances: BTreeMap<ModuleRef, ModuleInstance> = BTreeMap::new();
         let mut snapshot = Vec::new();
         for reference in order {
-            let definition = &self.definitions[&reference];
-            let entry = &self.factories[&definition.factory];
-            let dependencies = definition
-                .dependencies
-                .iter()
-                .map(|(name, reference)| (name.clone(), instances[reference].clone()))
-                .collect();
+            let definition = self.definitions.get(&reference).ok_or_else(|| {
+                Error::Composition(format!("missing module: {}", reference.key()))
+            })?;
+            let entry = self.factories.get(&definition.factory).ok_or_else(|| {
+                Error::Composition(format!("missing factory: {}", definition.factory))
+            })?;
+            let mut dependencies = BTreeMap::new();
+            for (name, dep_ref) in &definition.dependencies {
+                let instance = instances.get(dep_ref).cloned().ok_or_else(|| {
+                    Error::Composition(format!(
+                        "unresolved dependency {name} for module {}",
+                        reference.key()
+                    ))
+                })?;
+                dependencies.insert(name.clone(), instance);
+            }
             let instance = entry
                 .factory
                 .build_with_context(
@@ -460,8 +473,20 @@ impl ModuleRegistry {
         marks.insert(reference.clone(), false);
         for (name, dependency) in &definition.dependencies {
             self.visit(dependency, marks, order)?;
-            let dep = &self.definitions[dependency];
-            if self.factories[&dep.factory].descriptor.kind != dependency_kinds[name] {
+            let dep = self.definitions.get(dependency).ok_or_else(|| {
+                Error::Composition(format!("missing dependency: {}", dependency.key()))
+            })?;
+            let dep_factory = self
+                .factories
+                .get(&dep.factory)
+                .ok_or_else(|| Error::Composition(format!("missing factory: {}", dep.factory)))?;
+            let expected_kind = dependency_kinds.get(name).ok_or_else(|| {
+                Error::Composition(format!(
+                    "unexpected dependency {name} for module {}",
+                    reference.key()
+                ))
+            })?;
+            if dep_factory.descriptor.kind != *expected_kind {
                 return Err(Error::Composition(format!(
                     "module {} dependency {name} has wrong kind",
                     reference.key()

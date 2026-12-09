@@ -94,56 +94,44 @@ pub fn mmr_rerank(
     let range = (max_score - min_score).max(f64::EPSILON);
 
     let lambda = config.lambda;
-    let mut selected: Vec<usize> = Vec::with_capacity(results.len());
-    let mut remaining: Vec<usize> = (0..results.len()).collect();
+    let mut selected: Vec<(SearchResult, HashSet<&str>)> = Vec::with_capacity(results.len());
+    let mut remaining: Vec<(SearchResult, f64, HashSet<&str>)> = results
+        .drain(..)
+        .zip(relevance.iter().copied())
+        .zip(token_cache)
+        .map(|((item, rel), tokens)| (item, rel, tokens))
+        .collect();
 
     while !remaining.is_empty() {
         let mut best_pos = 0;
         let mut best_mmr = f64::NEG_INFINITY;
+        let mut best_rel = remaining.first().map_or(f64::NEG_INFINITY, |item| item.1);
 
-        for (pos, &candidate) in remaining.iter().enumerate() {
-            let normalized = (relevance[candidate] - min_score) / range;
+        for (pos, (_, candidate_rel, candidate_tokens)) in remaining.iter().enumerate() {
+            let normalized = (*candidate_rel - min_score) / range;
 
             let max_sim = selected
                 .iter()
-                .map(|&sel| jaccard_similarity(&token_cache[candidate], &token_cache[sel]))
+                .map(|(_, sel_tokens)| jaccard_similarity(candidate_tokens, sel_tokens))
                 .fold(0.0_f64, f64::max);
 
             let mmr_score = lambda * normalized - (1.0 - lambda) * max_sim;
 
-            if mmr_score > best_mmr
-                || (mmr_score == best_mmr && relevance[candidate] > relevance[remaining[best_pos]])
-            {
+            if mmr_score > best_mmr || (mmr_score == best_mmr && *candidate_rel > best_rel) {
                 best_mmr = mmr_score;
+                best_rel = *candidate_rel;
                 best_pos = pos;
             }
         }
 
-        selected.push(remaining.remove(best_pos));
+        let (item, _, tokens) = remaining.remove(best_pos);
+        selected.push((item, tokens));
     }
 
-    let reordered: Vec<SearchResult> = selected
-        .into_iter()
-        .map(|i| std::mem::replace(&mut results[i], placeholder_result()))
-        .collect();
-    *results = reordered;
+    *results = selected.into_iter().map(|(item, _)| item).collect();
     // `results` is now reordered, so the caller's `relevance` slice is stale
     // and must not be read again.
     Ok(())
-}
-
-/// Placeholder to enable moving results out of the vec without Clone.
-fn placeholder_result() -> SearchResult {
-    SearchResult {
-        chunk_id: String::new(),
-        path: String::new(),
-        start_line: 0,
-        end_line: 0,
-        score: 0.0,
-        snippet: String::new(),
-        source: String::new(),
-        created_at: 0,
-    }
 }
 
 #[cfg(test)]

@@ -42,8 +42,7 @@ impl AgentHost<'_> {
             .map(|p| p.messages.clone())
             .unwrap_or_default();
         let mut next = progress.as_ref().map_or(0, |p| p.next);
-        while next < count {
-            let source = self.agent.context_sources[next].clone();
+        while let Some(source) = self.agent.context_sources.get(next).cloned() {
             let pending = if let Some(pending) = progress.as_ref().and_then(|p| p.pending.clone()) {
                 Some(pending)
             } else {

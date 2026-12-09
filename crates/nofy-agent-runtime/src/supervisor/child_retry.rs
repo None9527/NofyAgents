@@ -510,10 +510,10 @@ pub(super) async fn recovery_path(
                 ));
             }
         }
-        if parent.is_none() {
+        let Some(next) = parent else {
             break;
-        }
-        current = parent.expect("parent checked");
+        };
+        current = next;
     }
     Ok(RecoveryPath {
         runs: path,

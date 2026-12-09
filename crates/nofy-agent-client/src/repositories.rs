@@ -15,13 +15,16 @@ impl Engine {
             Ok(resolved) => nofy_agent_project::inspect(&resolved, kinds)?,
             Err(error) => {
                 let mut inspection = nofy_agent_project::inspect(source, kinds)?;
-                inspection["status"] = json!("incomplete");
-                inspection["issue"] =
-                    json!({"code":error.code,"message":error.message,"details":error.details});
+                set_field(&mut inspection, "status", json!("incomplete"));
+                set_field(
+                    &mut inspection,
+                    "issue",
+                    json!({"code":error.code,"message":error.message,"details":error.details}),
+                );
                 inspection
             }
         };
-        inspection["source_digest"] = json!(source.digest()?);
+        set_field(&mut inspection, "source_digest", json!(source.digest()?));
         Ok(inspection)
     }
     /// Include pinned package bytes from the kernel cache; never acquire Git sources.
@@ -92,8 +95,8 @@ impl Engine {
             // repository gets the same thing from the command line and from MCP.
             "repository.add" => self.client.send("PUT",&["api","v1","module-repositories",text(input,"repository")?],&json!({"origin":input.get("origin").cloned().unwrap_or_else(|| json!({"kind":"managed"})),"expected_revision":input.get("expected_revision").cloned().unwrap_or(Value::Null)})).await?.value()?,
             "repository.inspect" => self.client.get(&["api","v1","module-repositories",text(input,"repository")?]).await?.value()?,
-            "repository.remove" => self.client.send("DELETE",&["api","v1","module-repositories",text(input,"repository")?],&json!({"expected_revision":input["expected_revision"]})).await?.value()?,
-            "repository.sync" => self.client.send("POST",&["api","v1","module-repositories",text(input,"repository")?,"sync"],&json!({"expected_revision":input["expected_revision"]})).await?.value()?,
+            "repository.remove" => self.client.send("DELETE",&["api","v1","module-repositories",text(input,"repository")?],&json!({"expected_revision":input.get("expected_revision")})).await?.value()?,
+            "repository.sync" => self.client.send("POST",&["api","v1","module-repositories",text(input,"repository")?,"sync"],&json!({"expected_revision":input.get("expected_revision")})).await?.value()?,
             "module.publish" => {
                 let repository = text(input, "repository")?;
                 // Omitted: publish against the revision the repository has now. A
@@ -101,9 +104,16 @@ impl Engine {
                 // authors publishing different packages refuse each other.
                 let expected = match input.get("expected_revision") {
                     Some(revision) => revision.clone(),
-                    None => self.client.get(&["api","v1","module-repositories",repository]).await?.value()?["revision"].clone(),
+                    None => self
+                        .client
+                        .get(&["api", "v1", "module-repositories", repository])
+                        .await?
+                        .value()?
+                        .get("revision")
+                        .cloned()
+                        .unwrap_or(Value::Null),
                 };
-                self.client.send("POST",&["api","v1","module-repositories",repository,"packages"],&json!({"expected_revision":expected,"source":input["source"]})).await?.value()?
+                self.client.send("POST",&["api","v1","module-repositories",repository,"packages"],&json!({"expected_revision":expected,"source":input.get("source")})).await?.value()?
             }
             "module.list" => {
                 let mut query = vec![];
@@ -112,7 +122,7 @@ impl Engine {
                 }
                 let result = self.client.request("GET",&["api","v1","module-packages"],&query,None).await?.value()?;
                 let mut out = Envelope::ok(op,result.clone());
-                out.next_cursor = result["next_cursor"].as_str().map(str::to_owned);
+                out.next_cursor = result.get("next_cursor").and_then(Value::as_str).map(str::to_owned);
                 return Ok(out);
             }
             "module.inspect" => serde_json::to_value(self.package_view(input).await?)?,
@@ -125,7 +135,7 @@ impl Engine {
             _ => return Err(Error::new("unsupported_operation","unknown module repository operation")),
         };
         let mut out = Envelope::ok(op, value.clone());
-        if let Some(repository) = input["repository"].as_str() {
+        if let Some(repository) = input.get("repository").and_then(Value::as_str) {
             out.refs
                 .insert("repository".into(), Some(repository.into()));
         }
@@ -139,11 +149,11 @@ impl Engine {
                 .insert("repository_revision".into(), Some(revision.into()));
         }
         let package = value.get("package").unwrap_or(&value);
-        if let Some(digest) = package["digest"].as_str() {
+        if let Some(digest) = package.get("digest").and_then(Value::as_str) {
             out.refs
                 .insert("package_digest".into(), Some(digest.into()));
         }
-        if let Some(version) = package["version"].as_str() {
+        if let Some(version) = package.get("version").and_then(Value::as_str) {
             out.refs
                 .insert("package_version".into(), Some(version.into()));
         }
@@ -151,8 +161,9 @@ impl Engine {
             out.refs.insert(
                 "source_digest".into(),
                 Some(
-                    package["digest"]
-                        .as_str()
+                    package
+                        .get("digest")
+                        .and_then(Value::as_str)
                         .ok_or_else(|| {
                             Error::new("unsupported_protocol", "package digest missing")
                         })?

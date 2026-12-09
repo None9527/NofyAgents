@@ -218,7 +218,9 @@ impl HookHandler for WorkflowHandler {
                     )?,
                     composition: program.composition_identity().into(),
                     workflow_identity: self.0.identity().into(),
-                    controller_identity: self.recovery_identity().expect("workflow controller"),
+                    controller_identity: self.recovery_identity().ok_or_else(|| {
+                        Error::Checkpoint("workflow hook controller identity missing".into())
+                    })?,
                     bus_identity: bus.0.identity().into(),
                     hook_identity: invocation.hook_identity.clone(),
                     source: source.event.clone(),

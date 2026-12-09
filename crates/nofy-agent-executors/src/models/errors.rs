@@ -62,8 +62,8 @@ pub(crate) async fn http_failure(
                 }
             };
         let remaining = cap.saturating_sub(body.len());
-        if chunk.len() >= remaining {
-            body.extend_from_slice(&chunk[..remaining]);
+        if let Some(prefix) = chunk.get(..remaining) {
+            body.extend_from_slice(prefix);
             break;
         }
         body.extend_from_slice(&chunk);

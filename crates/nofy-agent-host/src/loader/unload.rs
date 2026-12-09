@@ -152,8 +152,10 @@ impl ObjectStore {
             revision: data.revision,
             pending: data.pending().cloned(),
             admission_blocked: data.pending().is_some()
-                || journal::barrier_pending(self.root.parent().expect("unload lifecycle"))?
-                    .unwrap_or(false),
+                || journal::barrier_pending(
+                    nofy_fs::path::parent_checked(&self.root).map_err(storage::unavailable)?,
+                )?
+                .unwrap_or(false),
         })
     }
     pub fn receipt(&self, revision: u64) -> Result<UnloadReceipt> {
@@ -223,8 +225,9 @@ impl Loader {
                 self.unload.settle_barrier(&state)?;
             }
             drop(lease);
-        } else if journal::barrier_pending(self.unload.root.parent().expect("unload lifecycle"))?
-            != Some(false)
+        } else if journal::barrier_pending(
+            nofy_fs::path::parent_checked(&self.unload.root).map_err(storage::unavailable)?,
+        )? != Some(false)
         {
             // Seeding a derived barrier must not prevent an existing cache-GC
             // intent from reopening its host and reaching its recovery API.
@@ -345,8 +348,9 @@ impl KernelHost {
             let complete = tokio::task::spawn_blocking(move || -> Result<_> {
                 if let Some(receipt) = store.replay(&candidate)?
                     && receipt.state == UnloadState::Complete
-                    && journal::barrier_pending(store.root.parent().expect("unload lifecycle"))?
-                        == Some(false)
+                    && journal::barrier_pending(
+                        nofy_fs::path::parent_checked(&store.root).map_err(storage::unavailable)?,
+                    )? == Some(false)
                 {
                     return Ok(Some(receipt));
                 }

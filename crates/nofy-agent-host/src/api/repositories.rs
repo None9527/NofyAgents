@@ -191,7 +191,7 @@ async fn publish(
             // becomes an immutable version.
             let manifest = nofy_agent_project::repository::PackageManifest::from_source(&q.source)?;
             let issues = check::check_package(&registry, &manifest);
-            if !issues.is_empty() {
+            if let Some(first) = issues.first() {
                 let listed: Vec<Value> = issues
                     .iter()
                     .map(|i| json!({"path": i.path, "message": i.message}))
@@ -203,8 +203,8 @@ async fn publish(
                         manifest.name,
                         manifest.version,
                         issues.len(),
-                        issues[0].message,
-                        issues[0].path
+                        first.message,
+                        first.path
                     ),
                 );
                 error.details = json!({"issues": listed});

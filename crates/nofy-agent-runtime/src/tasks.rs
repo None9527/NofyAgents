@@ -71,7 +71,10 @@ pub(crate) struct Owner {
 }
 impl Owner {
     pub async fn shutdown(&self) {
-        let mut tasks = std::mem::take(&mut *self.tasks.lock().expect("task owner lock"));
+        let mut tasks = match self.tasks.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
@@ -93,7 +96,7 @@ impl Scope {
         let journal = Journal::open(
             store.clone(),
             serde_json::to_string(&("agent-tasks/v1", &context.thread_id, &context.run_id))
-                .expect("task key"),
+                .map_err(|e| Error::Checkpoint(e.to_string()))?,
             composition.into(),
         )
         .await?;
@@ -153,7 +156,7 @@ impl Scope {
             return Err(error);
         }
         for launch in prepared {
-            self.start_prepared(&owner, launch);
+            self.start_prepared(&owner, launch)?;
         }
         Ok(())
     }
@@ -186,7 +189,7 @@ impl Scope {
             if task.tool != tool || task.arguments != arguments || task.identity != identity {
                 return Err(Error::Tool("task_id already names different input".into()));
             }
-            return Ok(view(task_id, task));
+            return view(task_id, task);
         }
         if journal.value.tasks.len() >= 64 {
             return Err(Error::Tool(
@@ -211,8 +214,8 @@ impl Scope {
             journal.value.tasks.remove(task_id);
             return Err(error);
         }
-        self.start_prepared(&owner, prepared);
-        Ok(view(task_id, &task))
+        self.start_prepared(&owner, prepared)?;
+        view(task_id, &task)
     }
     fn prepare_launch(
         &self,
@@ -251,7 +254,7 @@ impl Scope {
             control,
         })
     }
-    fn start_prepared(&self, owner: &Arc<Owner>, prepared: PreparedLaunch) {
+    fn start_prepared(&self, owner: &Arc<Owner>, prepared: PreparedLaunch) -> Result<(), Error> {
         let PreparedLaunch {
             task_id,
             tool_id,
@@ -264,14 +267,14 @@ impl Scope {
         owner
             .cancels
             .lock()
-            .expect("task cancellation lock")
+            .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?
             .insert(task_id.clone(), token);
         let shared = self.shared.clone();
         let failure = owner.failure.clone();
         owner
             .tasks
             .lock()
-            .expect("task owner lock")
+            .map_err(|_| Error::Checkpoint("task owner lock poisoned".into()))?
             .spawn(async move {
                 let mut stream = entry.dispatch.call(tool_id, arguments, ctx).await;
                 let mut result = None;
@@ -289,25 +292,31 @@ impl Scope {
                         });
                     }
                 }
-                let outcome = match control.0.lock().expect("task control lock").take() {
-                    Some(ChildOutcome::Paused(reason)) => TaskOutcome::Paused(reason),
-                    Some(ChildOutcome::Cancelled) => TaskOutcome::Cancelled,
-                    Some(ChildOutcome::BudgetExceeded) => TaskOutcome::BudgetExceeded,
-                    Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(error),
-                    Some(ChildOutcome::Checkpoint(error)) => TaskOutcome::Checkpoint(error),
-                    None => result.unwrap_or_else(|| {
-                        TaskOutcome::Failed("child ended without a terminal result".into())
-                    }),
+                let outcome = match control.0.lock() {
+                    Ok(mut guard) => match guard.take() {
+                        Some(ChildOutcome::Paused(reason)) => TaskOutcome::Paused(reason),
+                        Some(ChildOutcome::Cancelled) => TaskOutcome::Cancelled,
+                        Some(ChildOutcome::BudgetExceeded) => TaskOutcome::BudgetExceeded,
+                        Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(error),
+                        Some(ChildOutcome::Checkpoint(error)) => TaskOutcome::Checkpoint(error),
+                        None => result.unwrap_or_else(|| {
+                            TaskOutcome::Failed("child ended without a terminal result".into())
+                        }),
+                    },
+                    Err(_) => TaskOutcome::Checkpoint("task control lock poisoned".into()),
                 };
                 let mut journal = shared.journal.lock().await;
                 if let Some(task) = journal.value.tasks.get_mut(&task_id) {
                     task.outcome = Some(outcome);
                 }
-                if let Err(error) = journal.commit().await {
-                    *failure.lock().expect("task failure lock") = Some(error.to_string());
+                if let Err(error) = journal.commit().await
+                    && let Ok(mut guard) = failure.lock()
+                {
+                    *guard = Some(error.to_string());
                 }
                 shared.notify.notify_waiters();
             });
+        Ok(())
     }
     pub async fn read(&self, task_id: Option<&str>, wait_ms: u64) -> Result<Value, Error> {
         let deadline =
@@ -328,7 +337,11 @@ impl Scope {
     }
     async fn peek(&self, task_id: Option<&str>) -> Result<Value, Error> {
         let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
-        if let Some(error) = &*owner.failure.lock().expect("task failure lock") {
+        if let Some(error) = &*owner
+            .failure
+            .lock()
+            .map_err(|_| Error::Checkpoint("task failure lock poisoned".into()))?
+        {
             return Err(Error::Checkpoint(error.clone()));
         }
         let journal = self.shared.journal.lock().await;
@@ -337,23 +350,27 @@ impl Scope {
                 .value
                 .tasks
                 .get(id)
-                .map(|task| view(id, task))
-                .ok_or_else(|| Error::Tool("task not found in this parent invocation".into()));
+                .ok_or_else(|| Error::Tool("task not found in this parent invocation".into()))
+                .and_then(|task| view(id, task));
         }
-        Ok(
-            json!({"tasks":journal.value.tasks.iter().map(|(id, task)| view(id, task)).collect::<Vec<_>>()}),
-        )
+        let tasks = journal
+            .value
+            .tasks
+            .iter()
+            .map(|(id, task)| view(id, task))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(json!({ "tasks": tasks }))
     }
     pub async fn cancel(&self, id: &str) -> Result<Value, Error> {
         self.peek(Some(id)).await?;
-        if let Some(owner) = self.owner.upgrade()
-            && let Some(token) = owner
+        if let Some(owner) = self.owner.upgrade() {
+            let cancels = owner
                 .cancels
                 .lock()
-                .expect("task cancellation lock")
-                .get(id)
-        {
-            token.cancel();
+                .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?;
+            if let Some(token) = cancels.get(id) {
+                token.cancel();
+            }
         }
         self.peek(Some(id)).await
     }
@@ -417,15 +434,18 @@ impl Scope {
         }
     }
 }
-fn view(id: &str, task: &Task) -> Value {
-    let mut value = task
-        .outcome
-        .as_ref()
-        .map(|v| serde_json::to_value(v).expect("task outcome"))
-        .unwrap_or(json!({"status":"running"}));
-    value["task_id"] = json!(id);
-    value["tool"] = json!(task.tool);
-    value
+fn view(id: &str, task: &Task) -> Result<Value, Error> {
+    let mut value = match &task.outcome {
+        Some(outcome) => serde_json::to_value(outcome)
+            .map_err(|e| Error::Checkpoint(format!("task outcome serialization failed: {e}")))?,
+        None => json!({"status": "running"}),
+    };
+    let obj = value
+        .as_object_mut()
+        .ok_or_else(|| Error::Checkpoint("task outcome must serialize as object".into()))?;
+    obj.insert("task_id".into(), json!(id));
+    obj.insert("tool".into(), json!(task.tool));
+    Ok(value)
 }
 fn valid_id(id: &str) -> Result<(), Error> {
     if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {

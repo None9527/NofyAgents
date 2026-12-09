@@ -78,8 +78,11 @@ impl SystemBundle {
             if b.map(|(_, h)| h) == a.map(|(_, h)| h) {
                 continue;
             }
+            let Some((kind, _)) = a.or(b) else {
+                continue;
+            };
             changes.push(SystemChange {
-                kind: a.or(b).expect("union entry").0.clone(),
+                kind: kind.clone(),
                 name: name.clone(),
                 before: b.map(|(_, h)| h.clone()),
                 after: a.map(|(_, h)| h.clone()),

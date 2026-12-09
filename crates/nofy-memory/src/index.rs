@@ -1280,8 +1280,9 @@ impl MemoryIndex {
                     return None;
                 }
                 let mut sum_sq = 0.0f32;
-                for (q, bytes) in query_embedding.iter().zip(blob.chunks_exact(4)) {
-                    let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let (chunks, _) = blob.as_chunks::<4>();
+                for (q, chunk) in query_embedding.iter().zip(chunks) {
+                    let v = f32::from_le_bytes(*chunk);
                     let diff = *q - v;
                     sum_sq += diff * diff;
                 }

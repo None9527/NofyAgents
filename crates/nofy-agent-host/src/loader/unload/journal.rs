@@ -146,7 +146,7 @@ pub(super) fn read_at(lifecycle: &Path) -> Result<Data> {
 }
 impl ObjectStore {
     pub(super) fn read(&self) -> Result<Data> {
-        read_at(self.root.parent().expect("unload lifecycle root"))
+        read_at(nofy_fs::path::parent_checked(&self.root).map_err(storage::unavailable)?)
     }
     fn write(&self, data: &Data) -> Result<()> {
         let bytes =
@@ -247,7 +247,9 @@ impl ObjectStore {
                             == part.fingerprint =>
                     {
                         std::fs::rename(&source, &target).map_err(storage::unavailable)?;
-                        sync(source.parent().expect("unload source parent"))?;
+                        sync(
+                            nofy_fs::path::parent_checked(&source).map_err(storage::unavailable)?,
+                        )?;
                         sync(&trash)?;
                         #[cfg(test)]
                         if self.test_exit == Some("move") {
@@ -284,7 +286,7 @@ impl ObjectStore {
             }
         }
         std::fs::remove_dir(&trash).map_err(storage::unavailable)?;
-        sync(trash.parent().expect("unload quarantine parent"))?;
+        sync(nofy_fs::path::parent_checked(&trash).map_err(storage::unavailable)?)?;
         receipt.state = UnloadState::Complete;
         data.receipts.insert(revision, receipt.clone());
         self.write(&data)?;

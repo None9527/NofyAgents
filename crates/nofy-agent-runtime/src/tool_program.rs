@@ -197,19 +197,19 @@ pub fn compile_tools(
     let resolved = registry.resolve_typed(&roots)?;
     let mut catalog = ToolCatalog::new();
     for reference in &definition.tool_packs {
-        if let ModuleInstance::ToolPack(pack) = &resolved.instances[reference] {
+        if let Some(ModuleInstance::ToolPack(pack)) = resolved.instances.get(reference) {
             catalog.extend(pack.clone())?;
         }
     }
     let mut agent = Agent::tool_program(definition.name.clone(), catalog);
     agent.set_scope_identity(definition.scope_identity);
     for reference in &definition.tool_sources {
-        if let ModuleInstance::ToolSource(source) = &resolved.instances[reference] {
+        if let Some(ModuleInstance::ToolSource(source)) = resolved.instances.get(reference) {
             agent.tool_source(reference.key(), source.clone());
         }
     }
     for reference in &definition.policies {
-        if let ModuleInstance::Policy(policy) = &resolved.instances[reference] {
+        if let Some(ModuleInstance::Policy(policy)) = resolved.instances.get(reference) {
             if registry.required_policies().contains(reference) {
                 let identity = serde_json::to_string(&(reference, &resolved.snapshot))
                     .map_err(|e| Error::Composition(e.to_string()))?;
@@ -220,12 +220,12 @@ pub fn compile_tools(
         }
     }
     for reference in &definition.governance {
-        if let ModuleInstance::Governance(profile) = &resolved.instances[reference] {
+        if let Some(ModuleInstance::Governance(profile)) = resolved.instances.get(reference) {
             agent = agent.with_governance(profile.clone());
         }
     }
     for reference in &definition.bindings {
-        if let ModuleInstance::Binding(binding) = &resolved.instances[reference] {
+        if let Some(ModuleInstance::Binding(binding)) = resolved.instances.get(reference) {
             agent = agent.with_binding(reference.key(), binding.clone());
         }
     }
@@ -234,8 +234,11 @@ pub fn compile_tools(
             .hooks
             .iter()
             .map(|reference| {
-                let ModuleInstance::Hook(hook) = &resolved.instances[reference] else {
-                    unreachable!()
+                let Some(ModuleInstance::Hook(hook)) = resolved.instances.get(reference) else {
+                    return Err(Error::Composition(format!(
+                        "hook module missing or wrong kind: {}",
+                        reference.key()
+                    )));
                 };
                 hook.versioned(
                     serde_json::to_string(&(reference, &resolved.snapshot))
@@ -249,7 +252,7 @@ pub fn compile_tools(
         )?);
     }
     if let Some(reference) = &definition.checkpointer
-        && let ModuleInstance::Checkpointer(store) = &resolved.instances[reference]
+        && let Some(ModuleInstance::Checkpointer(store)) = resolved.instances.get(reference)
     {
         agent = agent.with_checkpointer(store.clone());
     }

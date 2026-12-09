@@ -22,13 +22,15 @@ pub(crate) fn with_cli(mut value: Value) -> Value {
                         .map(str::to_owned)
                         .or_else(|| {
                             let tool = map.get("tool")?.as_str()?;
-                            OPERATIONS
+                            operations()
+                                .unwrap_or(&[])
                                 .iter()
                                 .find(|o| o.mcp_tool.as_deref() == Some(tool))
                                 .map(|o| o.operation.clone())
                         })
                         .and_then(|name| {
-                            OPERATIONS
+                            operations()
+                                .unwrap_or(&[])
                                 .iter()
                                 .find(|o| o.operation == name)
                                 .map(|o| o.cli.clone())
@@ -69,7 +71,7 @@ impl Engine {
         if let Some(id) = input.get("preset").and_then(Value::as_str) {
             self.require_operation("project.template")?;
             let source = self
-                .template_source(&json!({"preset":id,"version":input["version"]}))
+                .template_source(&json!({"preset":id,"version":input.get("version")}))
                 .await?;
             return Ok(Envelope::ok("schema", with_cli(preset_guide(id, &source)?)));
         }
@@ -86,11 +88,12 @@ impl Engine {
         }
         let name = text(input, "factory")?;
         let catalog = self.client.factories().await?;
-        let descriptor = catalog["factories"]
-            .as_array()
+        let descriptor = catalog
+            .get("factories")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .find(|f| f["factory"] == name)
+            .find(|f| f.get("factory").and_then(Value::as_str) == Some(name))
             .cloned()
             .ok_or_else(|| {
                 Error::new(

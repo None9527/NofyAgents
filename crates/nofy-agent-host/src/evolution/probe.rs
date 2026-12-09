@@ -171,6 +171,9 @@ pub(super) async fn advance(host: &KernelHost, grant: &Grant, job: &mut Job) -> 
         };
         let thread_id = probe_run_id(&receipt.proposal, phase, index, 0)?;
         let run_id = thread_id.clone();
+        let first_turn = turns
+            .first()
+            .ok_or_else(|| HostError::Invalid("Omni probe case has no turns".into()))?;
         let request = ManagedRunRequest {
             approval_mode: None,
             run_id: run_id.clone(),
@@ -179,7 +182,7 @@ pub(super) async fn advance(host: &KernelHost, grant: &Grant, job: &mut Job) -> 
             release: compiled.bundle.digest.clone(),
             program: "main".into(),
             input: Some(PendingInterjection {
-                text: turns[0].to_owned(),
+                text: (*first_turn).to_owned(),
                 attachments: vec![],
             }),
             parameters: None,
@@ -268,7 +271,9 @@ pub(super) async fn advance(host: &KernelHost, grant: &Grant, job: &mut Job) -> 
             None => return Ok(false),
         };
 
-    if failure_detail.is_none() && turn_index + 1 < turns.len() {
+    if failure_detail.is_none()
+        && let Some(next_text) = turns.get(turn_index + 1)
+    {
         let next_turn = turn_index + 1;
         let original = host.control.export(release).await?;
         let registry = host.registry.clone();
@@ -289,7 +294,7 @@ pub(super) async fn advance(host: &KernelHost, grant: &Grant, job: &mut Job) -> 
             release: compiled.bundle.digest.clone(),
             program: "main".into(),
             input: Some(PendingInterjection {
-                text: turns[next_turn].to_owned(),
+                text: (*next_text).to_owned(),
                 attachments: vec![],
             }),
             parameters: None,

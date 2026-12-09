@@ -244,10 +244,15 @@ impl ImageStore {
             };
             for (name, file) in &manifest.files {
                 let path = tmp.path().join(name);
-                storage::directory(path.parent().unwrap())?;
+                let parent = nofy_fs::path::parent_checked(&path).map_err(storage::unavailable)?;
+                storage::directory(parent)?;
+                let blob = image
+                    .blobs
+                    .get(&file.digest)
+                    .ok_or_else(|| invalid("runtime image blob missing"))?;
                 storage::atomic(
                     &path,
-                    &decode(&image.blobs[&file.digest], file)?,
+                    &decode(blob, file)?,
                     if file.executable { 0o500 } else { 0o400 },
                     false,
                 )?;

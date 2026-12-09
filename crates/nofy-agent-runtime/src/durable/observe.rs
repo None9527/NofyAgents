@@ -107,7 +107,7 @@ impl Observer {
             let mut events = self
                 .pending_events
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .map_err(|_| Error::Checkpoint("observer pending events lock poisoned".into()))?;
             let overflow = events.overflow;
             let rowids = std::mem::take(&mut events.rowids);
             events.overflow = false;
@@ -140,10 +140,10 @@ impl Observer {
         })
     }
 
-    pub(super) fn committed(&self, event_roots: CommittedEvents) {
+    pub(super) fn committed(&self, event_roots: CommittedEvents) -> Result<(), Error> {
         let topics = self.pending.swap(0, Ordering::Relaxed);
         if topics == 0 {
-            return;
+            return Ok(());
         }
         if topics & (SESSIONS | RUNS) != 0 {
             self.workspace.send_modify(|workspace| {
@@ -159,7 +159,7 @@ impl Observer {
             let mut runs = self
                 .runs
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .map_err(|_| Error::Checkpoint("observer runs lock poisoned".into()))?;
             match event_roots {
                 CommittedEvents::None => {}
                 CommittedEvents::Runs(roots) => {
@@ -192,32 +192,30 @@ impl Observer {
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn subscribe_workspace(&self) -> watch::Receiver<WorkspaceChanges> {
         self.workspace.subscribe()
     }
 
-    pub(super) fn watch_run(&self, run_id: &str) -> watch::Receiver<u64> {
+    pub(super) fn watch_run(&self, run_id: &str) -> Result<watch::Receiver<u64>, Error> {
         let mut runs = self
             .runs
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .map_err(|_| Error::Checkpoint("observer runs lock poisoned".into()))?;
         runs.retain(|_, sender| !sender.is_closed());
         if let Some(sender) = runs.get(run_id) {
-            return sender.subscribe();
+            return Ok(sender.subscribe());
         }
         let (sender, receiver) = watch::channel(0u64);
         runs.insert(run_id.to_owned(), sender);
-        receiver
+        Ok(receiver)
     }
 
     #[cfg(test)]
     pub(super) fn tracked_run_watchers(&self) -> usize {
-        self.runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+        self.runs.lock().expect("observer runs lock").len()
     }
 }
 
@@ -268,8 +266,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
 
-        let mut run_a = store.watch_run("run_a");
-        let run_b = store.watch_run("run_b");
+        let mut run_a = store.watch_run("run_a").unwrap();
+        let run_b = store.watch_run("run_b").unwrap();
         let mut workspace = store.observe_workspace();
 
         // Rolled-back event writes must not notify any watcher.
@@ -345,7 +343,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let run_c = store.watch_run("run_c");
+        let run_c = store.watch_run("run_c").unwrap();
         assert_eq!(store.observer.tracked_run_watchers(), 1);
         drop(run_c);
     }

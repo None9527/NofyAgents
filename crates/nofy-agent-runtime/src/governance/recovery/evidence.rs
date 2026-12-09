@@ -120,7 +120,7 @@ struct Saved {
 }
 impl ModelRecovery {
     fn evidence_key(&self) -> String {
-        serde_json::to_string(&("model-evidence-v1", &self.key)).expect("string tuple")
+        crate::identity::key_hash("model-evidence-v1", &[&self.key])
     }
     async fn load_evidence(&self) -> Result<(Option<u64>, Saved), Error> {
         match self.store.load(&self.evidence_key()).await? {

@@ -104,9 +104,12 @@ impl HookBus {
             }
             let cached = record.as_ref().and_then(|record| record.cached.clone());
             if record.as_ref().is_some_and(|record| record.uncertain) {
+                let control = cached.ok_or_else(|| {
+                    Error::Checkpoint("uncertain hook record missing pause decision".into())
+                })?;
                 return Ok(HookResult {
                     payload: event.payload,
-                    control: cached.expect("uncertain hook has a pause"),
+                    control,
                 });
             }
             let decision = if let Some(cached) = cached {

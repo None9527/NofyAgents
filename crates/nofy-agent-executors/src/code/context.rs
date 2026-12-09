@@ -140,7 +140,12 @@ enum Preparation {
 }
 impl ProgrammedContext {
     async fn evaluate(&self, mut input: Value, context: &RunContext) -> Result<Value, Error> {
-        input["parameters"] = self.config.parameters.clone();
+        let Some(obj) = input.as_object_mut() else {
+            return Err(Error::Composition(
+                "context input must be a JSON object".into(),
+            ));
+        };
+        obj.insert("parameters".into(), self.config.parameters.clone());
         let cancel = context.cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
         governance::await_resource(context, async {

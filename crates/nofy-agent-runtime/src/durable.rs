@@ -602,33 +602,26 @@ impl SqliteStore {
             // Only declaration-bearing commits contend with maintenance. Read
             // views, receipts, budget settlement and cancellation must remain
             // available while a persistent deletion is being recovered.
-            let changed = admission.is_some() && retention::commit::needed(&tx)?;
-            let inherited = if changed {
-                retention::commit::inherited_scope(
-                    &tx,
-                    owner.as_ref(),
-                    admission
-                        .as_deref()
-                        .expect("managed declaration transaction"),
-                )?
-            } else {
-                None
-            };
-            let permit = match &admission {
-                Some(policy) if changed && inherited.is_none() => Some(policy.enter()?),
-                _ => None,
-            };
-            if changed {
+            let _permit = if let Some(policy) = admission.as_deref()
+                && retention::commit::needed(&tx)?
+            {
+                let inherited = retention::commit::inherited_scope(&tx, owner.as_ref(), policy)?;
+                let permit = if inherited.is_none() {
+                    Some(policy.enter()?)
+                } else {
+                    None
+                };
                 retention::commit::validate(
                     &tx,
                     permit.as_deref(),
                     owner.as_ref(),
                     inherited.as_deref(),
-                    admission
-                        .as_deref()
-                        .expect("managed declaration transaction"),
+                    policy,
                 )?;
-            }
+                permit
+            } else {
+                None
+            };
             placement::check(
                 &location.path,
                 store.placement.as_deref(),
@@ -637,7 +630,7 @@ impl SqliteStore {
             let event_roots = store.observer.resolve_event_roots(&tx)?;
             tx.commit().map_err(db_error)?;
             placed.schema = schema;
-            store.observer.committed(event_roots);
+            store.observer.committed(event_roots)?;
             Ok(result)
         })
         .await
@@ -648,7 +641,7 @@ impl SqliteStore {
         self.observer.subscribe_workspace()
     }
     /// Event stream invalidations scoped to a single root run.
-    pub fn watch_run(&self, run_id: &str) -> tokio::sync::watch::Receiver<u64> {
+    pub fn watch_run(&self, run_id: &str) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
         self.observer.watch_run(run_id)
     }
     pub async fn acquire(

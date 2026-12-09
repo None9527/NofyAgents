@@ -93,9 +93,12 @@ impl IntoResponse for HostError {
             }
             _ => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         };
-        let mut error = json!({"code":code,"message":self.to_string()});
+        let mut error = serde_json::Map::from_iter([
+            ("code".into(), json!(code)),
+            ("message".into(), json!(self.to_string())),
+        ]);
         if matches!(&self, Self::RuntimeHistoryPlanStale) {
-            error["details"] = json!({"reason":"stale_plan"});
+            error.insert("details".into(), json!({"reason": "stale_plan"}));
         }
         // A source error can say more than its message: which paths, which
         // references, which digests. It is structured data the kernel itself
@@ -104,9 +107,9 @@ impl IntoResponse for HostError {
             && !source.details.is_null()
             && source.details.to_string().len() <= 16 * 1024
         {
-            error["details"] = source.details.clone();
+            error.insert("details".into(), source.details.clone());
         }
-        (status, Json(json!({ "error": error }))).into_response()
+        (status, Json(json!({ "error": Value::Object(error) }))).into_response()
     }
 }
 async fn authenticate(
@@ -282,7 +285,9 @@ async fn save_draft(
         .resolve_file(SystemFile::Source(request.document))
         .await?
     else {
-        unreachable!("source resolver preserves source");
+        return Err(HostError::Unavailable(
+            "source resolver did not preserve source document".into(),
+        ));
     };
     Ok(Json(
         host.control

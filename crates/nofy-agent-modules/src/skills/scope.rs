@@ -24,7 +24,10 @@ pub trait SkillToolScope: Policy {
         let mut filtered = ToolCatalog::new();
         for name in catalog.names() {
             if self.permits_name(&name) {
-                filtered.insert(catalog.get(&name).expect("catalog name").clone())?;
+                let entry = catalog.get(&name).ok_or_else(|| {
+                    Error::Composition(format!("catalog entry disappeared: {name}"))
+                })?;
+                filtered.insert(entry.clone())?;
             }
         }
         Ok(filtered)

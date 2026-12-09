@@ -224,12 +224,11 @@ impl ControlPlane {
             let noop = previous
                 .as_ref()
                 .is_some_and(|a| a.release == command.release);
-            let generation = if noop {
-                actual.expect("active release")
-            } else {
-                actual.unwrap_or(0).checked_add(1).ok_or_else(|| {
+            let generation = match previous.as_ref() {
+                Some(active) if active.release == command.release => active.generation,
+                _ => actual.unwrap_or(0).checked_add(1).ok_or_else(|| {
                     ControlError::Invalid("activation generation exhausted".into())
-                })?
+                })?,
             };
             let active = Activation {
                 generation,

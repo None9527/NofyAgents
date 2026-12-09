@@ -55,8 +55,11 @@ fn invalid(message: &str) -> TransportError {
 }
 fn scope_file(path: &Path) -> bool {
     let components = path.components().collect::<Vec<_>>();
-    components.len() == 2 && components[0].as_os_str() == "personal"
-        || components.len() == 3 && components[0].as_os_str() == "projects"
+    match components.as_slice() {
+        [first, _] => first.as_os_str() == "personal",
+        [first, _, _] => first.as_os_str() == "projects",
+        _ => false,
+    }
 }
 fn skipped(path: &Path) -> bool {
     if path
@@ -108,7 +111,10 @@ fn digest_file(path: &Path) -> TransportResult<(String, u64)> {
         if n == 0 {
             break;
         }
-        hash.update(&buffer[..n]);
+        let Some(chunk) = buffer.get(..n) else {
+            return Err(invalid("short read exceeded buffer size"));
+        };
+        hash.update(chunk);
         size += n as u64;
     }
     Ok((hash.finalize().to_hex().to_string(), size))

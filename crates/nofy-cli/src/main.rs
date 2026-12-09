@@ -7,6 +7,15 @@ use nofy_agent_client::{Envelope, Error, Result, Toolset, refs_from_input};
 use serde_json::{Value, json};
 use std::{io::Read, path::Path};
 
+pub(crate) fn set_field(target: &mut Value, key: &str, value: Value) {
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = target.as_object_mut() {
+        map.insert(key.to_owned(), value);
+    }
+}
+
 fn main() {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(nofy_tty_utils::runtime::capped_worker_threads().get())
@@ -116,8 +125,13 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
                 "local project pack requires --output",
             ));
         }
-        let source = serde_json::from_value(prepared.value["source"].clone())?;
-        prepared.value["source"] = serde_json::to_value(engine.resolve_source(&source).await?)?;
+        let source =
+            serde_json::from_value(prepared.value.get("source").cloned().unwrap_or(Value::Null))?;
+        set_field(
+            &mut prepared.value,
+            "source",
+            serde_json::to_value(engine.resolve_source(&source).await?)?,
+        );
     }
     if m.get_flag("follow") {
         if op != "run.events" {
@@ -133,14 +147,14 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
     }
     let execute = async {
         if prepared.local_create && op == "agent.create" {
-            let mut template = json!({"agent":prepared.value["agent"]});
+            let mut template = json!({"agent":prepared.value.get("agent")});
             if let Some(preset) = prepared.value.get("preset") {
-                template["preset"] = preset.clone();
+                set_field(&mut template, "preset", preset.clone());
                 if let Some(version) = prepared.value.get("preset_version") {
-                    template["version"] = version.clone();
+                    set_field(&mut template, "version", version.clone());
                 }
             } else {
-                template["empty"] = json!(true);
+                set_field(&mut template, "empty", json!(true));
             }
             let mut output = engine.execute("project.template", template).await;
             output.operation = op.into();
@@ -247,7 +261,11 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
             result = output::wait(engine, id, settings.timeout) => result?,
             _ = tokio::signal::ctrl_c() => return Ok(130),
         };
-        result.data["wait_result"] = serde_json::to_value(waited.0)?;
+        set_field(
+            &mut result.data,
+            "wait_result",
+            serde_json::to_value(waited.0)?,
+        );
         code = waited.1;
     }
     output::emit(&result, &settings.format)?;

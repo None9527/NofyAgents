@@ -168,22 +168,33 @@ impl ToolDispatch for HostedGraphDispatch {
                     .map(|value| TypedToolOutput::from_value(id, value))
             }
             other => {
-                let control = context.get::<ChildControl>();
-                if let Some(control) = control {
-                    let outcome = match other {
-                        Ok(RunOutcome::Paused { reason, .. })
-                        | Err(Error::GovernancePaused(reason)) => ChildOutcome::Paused(reason),
-                        Ok(RunOutcome::Cancelled { .. }) | Err(Error::Cancelled) => {
-                            ChildOutcome::Cancelled
+                let child_outcome = match other {
+                    Ok(RunOutcome::Paused { reason, .. })
+                    | Err(Error::GovernancePaused(reason)) => ChildOutcome::Paused(reason),
+                    Ok(RunOutcome::Cancelled { .. }) | Err(Error::Cancelled) => {
+                        ChildOutcome::Cancelled
+                    }
+                    Ok(RunOutcome::BudgetExceeded { .. }) | Err(Error::BudgetExceeded) => {
+                        ChildOutcome::BudgetExceeded
+                    }
+                    Err(Error::Checkpoint(error)) => ChildOutcome::Checkpoint(error),
+                    Err(error) => ChildOutcome::Failed(error.to_string()),
+                    Ok(RunOutcome::Completed { .. }) => ChildOutcome::Checkpoint(
+                        "unexpected completed workflow host outcome".into(),
+                    ),
+                };
+                if let Some(control) = context.get::<ChildControl>() {
+                    match control.0.lock() {
+                        Ok(mut guard) => *guard = Some(child_outcome),
+                        Err(_) => {
+                            return nofy_tool::runtime::terminal_only(Err(
+                                nofy_tool::runtime::ToolError::custom(
+                                    "control_poisoned",
+                                    "workflow host control lock poisoned",
+                                ),
+                            ));
                         }
-                        Ok(RunOutcome::BudgetExceeded { .. }) | Err(Error::BudgetExceeded) => {
-                            ChildOutcome::BudgetExceeded
-                        }
-                        Err(Error::Checkpoint(error)) => ChildOutcome::Checkpoint(error),
-                        Err(error) => ChildOutcome::Failed(error.to_string()),
-                        _ => unreachable!(),
-                    };
-                    *control.0.lock().expect("workflow host control") = Some(outcome);
+                    }
                 }
                 Err(nofy_tool::runtime::ToolError::custom(
                     "workflow_control",

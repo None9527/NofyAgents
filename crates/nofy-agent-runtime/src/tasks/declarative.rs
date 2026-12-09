@@ -45,7 +45,9 @@ impl ModuleFactory for TasksResourceFactory {
         };
         let mut identities = vec![];
         for name in children.names() {
-            let entry = children.get(&name).expect("catalog name");
+            let entry = children
+                .get(&name)
+                .ok_or_else(|| Error::Composition(format!("missing task child tool: {name}")))?;
             if !entry.dispatch.is_resumable() {
                 return Err(Error::Composition(
                     "all task children must be resumable".into(),
@@ -274,7 +276,9 @@ impl ToolDispatch for TasksDispatch {
                     scope
                         .read(
                             Some(field(&args, "task_id")?),
-                            args["timeout_ms"].as_u64().unwrap_or(60000),
+                            args.get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(60000),
                         )
                         .await
                 }
@@ -356,15 +360,21 @@ impl ToolDispatch for MessagesDispatch {
                 }
                 "read" => {
                     board
-                        .read(&context, args["after"].as_u64().unwrap_or(0), 0)
+                        .read(
+                            &context,
+                            args.get("after").and_then(Value::as_u64).unwrap_or(0),
+                            0,
+                        )
                         .await
                 }
                 "wait" => {
                     board
                         .read(
                             &context,
-                            args["after"].as_u64().unwrap_or(0),
-                            args["timeout_ms"].as_u64().unwrap_or(60000),
+                            args.get("after").and_then(Value::as_u64).unwrap_or(0),
+                            args.get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(60000),
                         )
                         .await
                 }

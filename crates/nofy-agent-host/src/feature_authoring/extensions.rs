@@ -18,12 +18,17 @@ impl FeatureExtensions {
 
     pub(super) fn authorizes(&self, request: &ApprovalRequest) -> bool {
         let args = &request.call.arguments;
+        let req = args.get("request");
         request.call.name == "memory"
             && request.policy_id.is_some()
-            && args["operation"] == "remember"
-            && args["request"]["area"] == "project"
-            && args["request"]["statement"] == self.approved_note
-            && args["request"]["confirm_sensitive"].as_bool() != Some(true)
+            && args.get("operation").and_then(Value::as_str) == Some("remember")
+            && req.and_then(|r| r.get("area")).and_then(Value::as_str) == Some("project")
+            && req.and_then(|r| r.get("statement")).and_then(Value::as_str)
+                == Some(self.approved_note.as_str())
+            && req
+                .and_then(|r| r.get("confirm_sensitive"))
+                .and_then(Value::as_bool)
+                != Some(true)
     }
 }
 

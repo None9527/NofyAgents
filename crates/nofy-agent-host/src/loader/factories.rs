@@ -57,7 +57,7 @@ impl ToolConfig {
         for (alias, slot) in &self.directories {
             if alias.is_empty()
                 || alias.len() > 32
-                || !alias.as_bytes()[0].is_ascii_uppercase()
+                || !alias.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 || !alias
                     .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -284,11 +284,17 @@ impl ModuleFactory for ProcessToolFactory {
                 }
                 for (index, slot) in config.scratch_files.iter().enumerate() {
                     nofy_agent_runtime::artifact::entry_path(slot)?;
-                    if config.scratch_files[..index].iter().any(|other| {
-                        slot == other
-                            || slot.starts_with(&format!("{other}/"))
-                            || other.starts_with(&format!("{slot}/"))
-                    }) {
+                    if config
+                        .scratch_files
+                        .get(..index)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|other| {
+                            slot == other
+                                || slot.starts_with(&format!("{other}/"))
+                                || other.starts_with(&format!("{slot}/"))
+                        })
+                    {
                         return Err(error("conflicting scratch file paths"));
                     }
                 }

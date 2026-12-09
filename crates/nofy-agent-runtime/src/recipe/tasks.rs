@@ -67,11 +67,17 @@ impl AgentStage for TodoStage {
         let backed = observation.in_progress.len().min(observation.backing_tasks);
         let task = TodoGateInput {
             pending: observation.pending.iter().map(String::as_str).collect(),
-            in_progress_backed: observation.in_progress[..backed]
+            in_progress_backed: observation
+                .in_progress
+                .get(..backed)
+                .unwrap_or(&[])
                 .iter()
                 .map(String::as_str)
                 .collect(),
-            in_progress_unbacked: observation.in_progress[backed..]
+            in_progress_unbacked: observation
+                .in_progress
+                .get(backed..)
+                .unwrap_or(&[])
                 .iter()
                 .map(String::as_str)
                 .collect(),

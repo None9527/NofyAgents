@@ -14,11 +14,10 @@ pub(super) fn guarded_command(call: &ToolCall) -> Result<bool, Error> {
         return Ok(true);
     }
     Ok(analysis.commands.iter().any(|words| {
-        let Some(program) = words.first() else {
+        let Some((program, args)) = words.split_first() else {
             return false;
         };
         let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
-        let args = &words[1..];
         let has = |flag: &str| args.iter().any(|arg| arg == flag);
         match program {
             "rm" => {
@@ -104,7 +103,7 @@ fn git_command(args: &[String]) -> bool {
     let Some(command) = args.get(position) else {
         return false;
     };
-    let args = &args[position + 1..];
+    let args = args.get(position + 1..).unwrap_or(&[]);
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     if has("--help") || has("-h") {
         return false;
@@ -148,7 +147,9 @@ fn git_command(args: &[String]) -> bool {
 }
 
 fn short_flag(argument: &str, flag: char) -> bool {
-    argument.starts_with('-') && !argument.starts_with("--") && argument[1..].contains(flag)
+    argument
+        .strip_prefix('-')
+        .is_some_and(|rest| !rest.starts_with('-') && rest.contains(flag))
 }
 
 #[cfg(test)]

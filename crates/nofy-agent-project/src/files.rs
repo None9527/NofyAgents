@@ -114,7 +114,7 @@ fn load_unlocked(path: &Path) -> Result<Source> {
     crate::executables::apply_declaration(&mut files)?;
     let declaration = if let Some(project) = files.get("project.json") {
         let project: Value = serde_json::from_str(&project.utf8()?)?;
-        if project["format"] != "nofy.project/v1" {
+        if project.get("format").and_then(Value::as_str) != Some("nofy.project/v1") {
             return Err(Error::new(
                 "local_input",
                 "unsupported source project format",
@@ -356,8 +356,10 @@ fn effective(source: &Source) -> Result<Source> {
     let mut source = source.clone();
     if let Some(settings) = source.settings_json.take() {
         let p = if source.files.contains_key("project.json") {
-            source.json("project.json")?["settings"]
-                .as_str()
+            source
+                .json("project.json")?
+                .get("settings")
+                .and_then(Value::as_str)
                 .unwrap_or("settings.json")
                 .to_owned()
         } else {

@@ -1,6 +1,6 @@
 use nofy_agent_client::{
-    Engine, Envelope, Error, Operation, SCHEMA_JSON, SCHEMAS, Toolset, nearest, refs_from_input,
-    schema,
+    Engine, Envelope, Error, Operation, SCHEMA_JSON, Toolset, nearest, refs_from_input, schema,
+    schemas,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext,
@@ -255,8 +255,8 @@ fn decode_uri_segment(s: &str) -> nofy_agent_client::Result<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
+    while let Some(&byte) = b.get(i) {
+        if byte == b'%' {
             let digit = |at: usize| b.get(at).and_then(|d| char::from(*d).to_digit(16));
             let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) else {
                 return Err(Error::new("local_input", "invalid resource URI escaping"));
@@ -264,7 +264,7 @@ fn decode_uri_segment(s: &str) -> nofy_agent_client::Result<String> {
             out.push((high * 16 + low) as u8);
             i += 3;
         } else {
-            out.push(b[i]);
+            out.push(byte);
             i += 1;
         }
     }
@@ -277,7 +277,7 @@ async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<
         "nofy://schemas/contracts" if engine.operation_view().toolset() == Toolset::Full => {
             return Ok(SCHEMA_JSON.into());
         }
-        "nofy://schemas/operations" => return Ok(engine.operation_view().catalog().to_string()),
+        "nofy://schemas/operations" => return Ok(engine.operation_view().catalog()?.to_string()),
         "nofy://presets/index" => {
             engine.require_operation("project.template")?;
             return Ok(match &engine.templates {
@@ -297,19 +297,19 @@ async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<
         return Err(Error::new("local_input", "unsupported resource URI"));
     }
     let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
-    match url.host_str() {
-        Some("projects") if parts.len() == 2 && parts[1] == "source" && url.query().is_none() => {
+    match (url.host_str(), parts.as_slice()) {
+        (Some("projects"), [project_segment, "source"]) if url.query().is_none() => {
             engine.require_operation("agent.export")?;
-            let project_id = decode_uri_segment(parts[0])?;
+            let project_id = decode_uri_segment(project_segment)?;
             Ok(engine
                 .client
                 .get(&["api", "v1", "projects", &project_id, "source"])
                 .await?
                 .text)
         }
-        Some("source-archives") if parts.len() == 1 => {
+        (Some("source-archives"), [archive_segment]) => {
             engine.require_operation("project.pack")?;
-            let archive_id = decode_uri_segment(parts[0])?;
+            let archive_id = decode_uri_segment(archive_segment)?;
             let mut query = vec![];
             let mut seen = std::collections::BTreeSet::new();
             for (k, v) in url.query_pairs() {
@@ -534,7 +534,11 @@ fn tool_description(operation: &Operation) -> String {
 /// carry a caller-chosen `command_id`. The kernel replays the recorded outcome of
 /// a command it has already seen instead of executing it again.
 fn idempotent(operation: &Operation) -> bool {
-    fn carries_command_id(node: &Value, depth: usize) -> bool {
+    fn carries_command_id(
+        defs: Option<&serde_json::Map<String, Value>>,
+        node: &Value,
+        depth: usize,
+    ) -> bool {
         let Some(map) = node.as_object() else {
             return false;
         };
@@ -552,18 +556,27 @@ fn idempotent(operation: &Operation) -> bool {
             .get("$ref")
             .and_then(Value::as_str)
             .and_then(|r| r.strip_prefix("#/$defs/"))
-            && carries_command_id(&SCHEMAS["$defs"][target], depth + 1)
+            && let Some(resolved) = defs.and_then(|d| d.get(target))
+            && carries_command_id(defs, resolved, depth + 1)
         {
             return true;
         }
         ["allOf", "oneOf", "anyOf"].iter().any(|key| {
             map.get(*key)
                 .and_then(Value::as_array)
-                .is_some_and(|items| items.iter().any(|item| carries_command_id(item, depth + 1)))
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| carries_command_id(defs, item, depth + 1))
+                })
         })
     }
+    let defs = schemas()
+        .ok()
+        .and_then(|s| s.get("$defs"))
+        .and_then(Value::as_object);
     readonly(&operation.operation)
-        || schema(&operation.input_schema).is_ok_and(|s| carries_command_id(&s, 0))
+        || schema(&operation.input_schema).is_ok_and(|s| carries_command_id(defs, &s, 0))
 }
 /// Whether the operation only reads. The catalog's read-only scope hint
 /// (`scope_hint == ["read"]`) must imply membership here; a test enforces it, so
@@ -626,16 +639,19 @@ fn readonly(op: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nofy_agent_client::OPERATIONS;
+    use nofy_agent_client::operations;
     use std::collections::BTreeSet;
 
     fn tools() -> impl Iterator<Item = &'static Operation> {
-        OPERATIONS.iter().filter(|o| o.mcp_tool.is_some())
+        operations()
+            .unwrap()
+            .iter()
+            .filter(|o| o.mcp_tool.is_some())
     }
 
     #[test]
     fn read_only_annotation_follows_the_catalog_scopes() {
-        for operation in OPERATIONS.iter() {
+        for operation in operations().unwrap().iter() {
             let needs_only_read = operation.scope_hint == ["read"];
             if needs_only_read {
                 assert!(
@@ -660,7 +676,11 @@ mod tests {
 
     #[test]
     fn read_only_list_names_only_real_operations() {
-        let known: BTreeSet<_> = OPERATIONS.iter().map(|o| o.operation.as_str()).collect();
+        let known: BTreeSet<_> = operations()
+            .unwrap()
+            .iter()
+            .map(|o| o.operation.as_str())
+            .collect();
         for name in READ_ONLY {
             assert!(
                 known.contains(name),
@@ -708,7 +728,7 @@ mod tests {
                 .rsplit('/')
                 .next()
                 .is_some_and(|name| {
-                    SCHEMAS["$defs"][name]
+                    schemas().unwrap()["$defs"][name]
                         .to_string()
                         .contains("\"command_id\"")
                 });
@@ -733,7 +753,8 @@ mod tests {
             "{replayable:?}"
         );
         assert!(!idempotent(
-            OPERATIONS
+            operations()
+                .unwrap()
                 .iter()
                 .find(|o| o.operation == "agent.module.set")
                 .unwrap()
@@ -742,7 +763,8 @@ mod tests {
 
     #[test]
     fn only_secret_writes_are_missing_from_mcp() {
-        let missing: Vec<_> = OPERATIONS
+        let missing: Vec<_> = operations()
+            .unwrap()
             .iter()
             .filter(|o| o.mcp_tool.is_none())
             .map(|o| o.operation.as_str())

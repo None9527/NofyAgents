@@ -10,7 +10,7 @@ async fn every_operation_exposes_a_typed_guide_without_framework_source_or_kerne
         full_engine(KernelClient::new("http://127.0.0.1:1", None, Duration::from_secs(1)).unwrap());
     let contract = schema("AssemblyGuide").unwrap();
     let validator = jsonschema::validator_for(&contract).unwrap();
-    for operation in OPERATIONS.iter() {
+    for operation in operations().unwrap().iter() {
         let result = engine
             .execute("schema", json!({"operation":operation.operation}))
             .await;
@@ -63,7 +63,7 @@ async fn every_guide_call_that_names_a_tool_also_names_its_cli_command() {
                     *calls += 1;
                     let cli = map.get("cli").and_then(Value::as_str);
                     assert!(
-                        cli.is_some_and(|c| OPERATIONS.iter().any(|o| o.cli == c)),
+                        cli.is_some_and(|c| operations().unwrap().iter().any(|o| o.cli == c)),
                         "{operation}: a call names a tool but not a real CLI command: {map:?}"
                     );
                 }
@@ -76,7 +76,7 @@ async fn every_guide_call_that_names_a_tool_also_names_its_cli_command() {
     let engine =
         full_engine(KernelClient::new("http://127.0.0.1:1", None, Duration::from_secs(1)).unwrap());
     let mut calls = 0;
-    for operation in OPERATIONS.iter() {
+    for operation in operations().unwrap().iter() {
         let result = engine
             .execute("schema", json!({"operation": operation.operation}))
             .await;

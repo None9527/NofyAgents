@@ -102,8 +102,12 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            let next_cursor =
-                (runs.len() > limit).then(|| json!([1, session_id, runs[limit - 1]]).to_string());
+            let next_cursor = (runs.len() > limit)
+                .then(|| {
+                    runs.get(limit.saturating_sub(1))
+                        .map(|run| json!([1, session_id, run]).to_string())
+                })
+                .flatten();
             let mut items = Vec::new();
             for run in runs.into_iter().take(limit) {
                 if let Some(node) = root_node(tx, &run)? {

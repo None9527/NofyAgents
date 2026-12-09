@@ -5,10 +5,12 @@ use std::{collections::BTreeMap, sync::LazyLock};
 pub const PROTOCOL: &str = "nofy.kernel/v1";
 pub const CATALOG_JSON: &str = include_str!("../contracts/operations.json");
 pub const SCHEMA_JSON: &str = include_str!("../contracts/contracts.schema.json");
-pub static SCHEMAS: LazyLock<Value> =
-    LazyLock::new(|| serde_json::from_str(SCHEMA_JSON).expect("embedded contract JSON"));
-pub static CATALOG: LazyLock<Value> =
-    LazyLock::new(|| serde_json::from_str(CATALOG_JSON).expect("embedded operation catalog"));
+static SCHEMAS: LazyLock<std::result::Result<Value, String>> = LazyLock::new(|| {
+    serde_json::from_str(SCHEMA_JSON).map_err(|e| format!("embedded contract JSON: {e}"))
+});
+static CATALOG: LazyLock<std::result::Result<Value, String>> = LazyLock::new(|| {
+    serde_json::from_str(CATALOG_JSON).map_err(|e| format!("embedded operation catalog: {e}"))
+});
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Operation {
     pub operation: String,
@@ -22,9 +24,37 @@ pub struct Operation {
     #[serde(default, skip_serializing)]
     pub summary: String,
 }
-pub static OPERATIONS: LazyLock<Vec<Operation>> = LazyLock::new(|| {
-    serde_json::from_value(CATALOG["operations"].clone()).expect("embedded catalog operations")
+static OPERATIONS: LazyLock<std::result::Result<Vec<Operation>, String>> = LazyLock::new(|| {
+    let catalog = CATALOG.as_ref().map_err(Clone::clone)?;
+    let ops = catalog
+        .get("operations")
+        .cloned()
+        .ok_or_else(|| "embedded catalog missing operations".to_owned())?;
+    serde_json::from_value(ops).map_err(|e| format!("embedded catalog operations: {e}"))
 });
+pub fn schemas() -> Result<&'static Value> {
+    SCHEMAS
+        .as_ref()
+        .map_err(|e| Error::new("unsupported_protocol", e.clone()))
+}
+pub fn catalog() -> Result<&'static Value> {
+    CATALOG
+        .as_ref()
+        .map_err(|e| Error::new("unsupported_protocol", e.clone()))
+}
+pub fn operations() -> Result<&'static [Operation]> {
+    OPERATIONS
+        .as_deref()
+        .map_err(|e| Error::new("unsupported_protocol", e.clone()))
+}
+pub(crate) fn set_field(target: &mut Value, key: &str, value: Value) {
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    if let Some(map) = target.as_object_mut() {
+        map.insert(key.to_owned(), value);
+    }
+}
 /// One entry of the contract's error vocabulary: the single place that says
 /// which codes exist, what status carries them, which exit status the command
 /// line gives them and whether a retry with the same ids is safe.
@@ -42,8 +72,11 @@ pub struct ErrorCode {
 /// An entry that does not parse is left out rather than panicking the kernel's
 /// neighbour; `every_catalogued_error_code_parses` fails the build if one does.
 pub static ERROR_CODES: LazyLock<Vec<ErrorCode>> = LazyLock::new(|| {
-    CATALOG["error_codes"]
-        .as_array()
+    CATALOG
+        .as_ref()
+        .ok()
+        .and_then(|c| c.get("error_codes"))
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
@@ -55,19 +88,20 @@ pub static ERROR_CODES: LazyLock<Vec<ErrorCode>> = LazyLock::new(|| {
 pub fn nearest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     fn distance(a: &str, b: &str) -> usize {
         let b: Vec<char> = b.chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut curr = Vec::with_capacity(b.len() + 1);
         for (i, ca) in a.chars().enumerate() {
-            let mut previous = row[0];
-            row[0] = i + 1;
-            for (j, cb) in b.iter().enumerate() {
-                let current = row[j + 1];
-                row[j + 1] = (previous + usize::from(ca != *cb))
-                    .min(row[j] + 1)
-                    .min(current + 1);
-                previous = current;
+            curr.clear();
+            curr.push(i + 1);
+            let mut left = i + 1;
+            for ((cb, &diag), &up) in b.iter().zip(prev.iter()).zip(prev.iter().skip(1)) {
+                let cost = (diag + usize::from(ca != *cb)).min(left + 1).min(up + 1);
+                curr.push(cost);
+                left = cost;
             }
+            std::mem::swap(&mut prev, &mut curr);
         }
-        row[b.len()]
+        prev.last().copied().unwrap_or(0)
     }
     let wanted = name.trim().to_lowercase();
     if wanted.is_empty() {
@@ -92,78 +126,95 @@ pub fn nearest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) ->
         .collect()
 }
 pub fn operation(name: &str) -> Result<&'static Operation> {
-    OPERATIONS
-        .iter()
-        .find(|o| o.operation == name)
-        .ok_or_else(|| {
-            let suggestions = nearest(name, OPERATIONS.iter().map(|o| o.operation.as_str()));
-            let mut error = Error::new(
-                "unsupported_operation",
-                if suggestions.is_empty() {
-                    format!("unknown operation: {name}; `describe` lists the operations")
-                } else {
-                    format!(
-                        "unknown operation: {name}; did you mean {}?",
-                        suggestions.join(" or ")
-                    )
-                },
-            );
-            error.details = json!({"origin": "adapter", "suggestions": suggestions});
-            error
-        })
+    let ops = operations()?;
+    ops.iter().find(|o| o.operation == name).ok_or_else(|| {
+        let suggestions = nearest(name, ops.iter().map(|o| o.operation.as_str()));
+        let mut error = Error::new(
+            "unsupported_operation",
+            if suggestions.is_empty() {
+                format!("unknown operation: {name}; `describe` lists the operations")
+            } else {
+                format!(
+                    "unknown operation: {name}; did you mean {}?",
+                    suggestions.join(" or ")
+                )
+            },
+        );
+        error.details = json!({"origin": "adapter", "suggestions": suggestions});
+        error
+    })
 }
 pub fn schema(name: &str) -> Result<Value> {
     let name = name.rsplit('/').next().unwrap_or(name);
-    if SCHEMAS["$defs"].get(name).is_none() {
+    let defs_root = schemas()?
+        .get("$defs")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Error::new(
+                "unsupported_protocol",
+                "embedded contract Schema missing $defs",
+            )
+        })?;
+    let Some(root_def) = defs_root.get(name) else {
         return Err(Error::new("local_input", "unknown contract Schema"));
-    }
-    fn collect(value: &Value, names: &mut std::collections::BTreeSet<String>) {
+    };
+    fn collect(
+        defs_root: &serde_json::Map<String, Value>,
+        value: &Value,
+        names: &mut std::collections::BTreeSet<String>,
+    ) {
         if let Some(m) = value.as_object() {
             if let Some(name) = m
                 .get("$ref")
                 .and_then(Value::as_str)
                 .and_then(|s| s.strip_prefix("#/$defs/"))
                 && names.insert(name.into())
+                && let Some(target) = defs_root.get(name)
             {
-                collect(&SCHEMAS["$defs"][name], names);
+                collect(defs_root, target, names);
             }
             for child in m.values() {
-                collect(child, names);
+                collect(defs_root, child, names);
             }
         } else if let Some(a) = value.as_array() {
             for child in a {
-                collect(child, names);
+                collect(defs_root, child, names);
             }
         }
     }
     let reference = json!({"$ref":format!("#/$defs/{name}")});
     let mut names = std::collections::BTreeSet::new();
-    collect(&reference, &mut names);
+    collect(defs_root, &reference, &mut names);
     let defs: serde_json::Map<String, Value> = names
         .into_iter()
         .map(|name| {
-            let value = SCHEMAS["$defs"][&name].clone();
+            let value = defs_root.get(&name).cloned().unwrap_or(Value::Null);
             (name, value)
         })
         .collect();
-    let mut result = SCHEMAS["$defs"][name].clone();
-    let (properties, required) = exposed_fields(&result, &mut Default::default());
+    let mut result = root_def.clone();
+    let (properties, required) = exposed_fields(defs_root, &result, &mut Default::default());
     if !properties.is_empty() {
-        result["properties"] = Value::Object(properties);
+        set_field(&mut result, "properties", Value::Object(properties));
     }
     if !required.is_empty() {
-        result["required"] = json!(required);
+        set_field(&mut result, "required", json!(required));
     }
     if result.get("type").is_none() {
-        result["type"] = json!("object");
+        set_field(&mut result, "type", json!("object"));
     }
-    result["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
-    result["$defs"] = Value::Object(defs);
+    set_field(
+        &mut result,
+        "$schema",
+        json!("https://json-schema.org/draft/2020-12/schema"),
+    );
+    set_field(&mut result, "$defs", Value::Object(defs));
     Ok(result)
 }
 // Model gateways commonly read only top-level properties. Surface the union
 // of admissible fields while keeping the original combinators authoritative.
 fn exposed_fields(
+    defs_root: &serde_json::Map<String, Value>,
     value: &Value,
     seen: &mut std::collections::BTreeSet<String>,
 ) -> (
@@ -200,16 +251,18 @@ fn exposed_fields(
         .and_then(|r| r.strip_prefix("#/$defs/"))
         && seen.insert(name.into())
     {
-        let (more, keys) = exposed_fields(&SCHEMAS["$defs"][name], seen);
-        merge(more);
-        required.extend(keys);
+        if let Some(target) = defs_root.get(name) {
+            let (more, keys) = exposed_fields(defs_root, target, seen);
+            merge(more);
+            required.extend(keys);
+        }
         seen.remove(name);
     }
     for mode in ["allOf", "oneOf", "anyOf"] {
         if let Some(branches) = value.get(mode).and_then(Value::as_array) {
             let mut common: Option<std::collections::BTreeSet<String>> = None;
             for branch in branches {
-                let (more, keys) = exposed_fields(branch, seen);
+                let (more, keys) = exposed_fields(defs_root, branch, seen);
                 merge(more);
                 if mode == "allOf" {
                     required.extend(keys);
@@ -308,10 +361,12 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
             .take(8)
             .map(|error| issue(&error, ""))
             .collect::<Vec<_>>();
-        if issues.iter().any(|i| i["path"] == "/target")
+        if issues
+            .iter()
+            .any(|i| i.get("path").and_then(Value::as_str) == Some("/target"))
             && let Some(target) = input.get("target")
         {
-            let mode = target["kind"].as_str();
+            let mode = target.get("kind").and_then(Value::as_str);
             let write = target.get("expected_revision").is_some()
                 || target.get("expected_digest").is_some()
                 || matches!(
@@ -329,15 +384,18 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
                         | "agent.tool.add"
                 );
             let name = if write { "WriteTarget" } else { "ReadTarget" };
-            if let Some(branch) = SCHEMAS["$defs"][name]["oneOf"]
-                .as_array()
+            let defs_val = schemas()?.get("$defs");
+            if let Some(branch) = defs_val
+                .and_then(|d| d.get(name))
+                .and_then(|t| t.get("oneOf"))
+                .and_then(Value::as_array)
                 .and_then(|branches| {
-                    branches
-                        .iter()
-                        .find(|b| b["properties"]["kind"]["const"].as_str() == mode)
+                    branches.iter().find(|b| {
+                        b.pointer("/properties/kind/const").and_then(Value::as_str) == mode
+                    })
                 })
             {
-                let target_schema = json!({"allOf":[branch],"$defs":SCHEMAS["$defs"]});
+                let target_schema = json!({"allOf":[branch],"$defs":defs_val});
                 if let Ok(check) = jsonschema::validator_for(&target_schema) {
                     let exact = check
                         .iter_errors(target)
@@ -345,7 +403,7 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
                         .map(|error| issue(&error, "/target"))
                         .collect::<Vec<_>>();
                     if !exact.is_empty() {
-                        issues.retain(|i| i["path"] != "/target");
+                        issues.retain(|i| i.get("path").and_then(Value::as_str) != Some("/target"));
                         issues.extend(exact);
                     }
                 }
@@ -353,11 +411,13 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
         }
         let path = issues
             .first()
-            .and_then(|v| v["path"].as_str())
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str)
             .unwrap_or("");
         let first = issues
             .first()
-            .and_then(|v| v["message"].as_str())
+            .and_then(|v| v.get("message"))
+            .and_then(Value::as_str)
             .unwrap_or("invalid value");
         let at = if path.is_empty() {
             "the input root"

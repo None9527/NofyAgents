@@ -36,8 +36,11 @@ impl BudgetCost {
     }
     fn add(self, other: Self) -> Result<Self, Error> {
         let mut values = [0; 6];
-        for (i, (left, right)) in self.fields().into_iter().zip(other.fields()).enumerate() {
-            values[i] = left
+        for (slot, (left, right)) in values
+            .iter_mut()
+            .zip(self.fields().into_iter().zip(other.fields()))
+        {
+            *slot = left
                 .checked_add(right)
                 .ok_or_else(|| invalid("budget arithmetic overflow"))?;
         }
@@ -45,8 +48,11 @@ impl BudgetCost {
     }
     fn sub(self, other: Self) -> Result<Self, Error> {
         let mut values = [0; 6];
-        for (i, (left, right)) in self.fields().into_iter().zip(other.fields()).enumerate() {
-            values[i] = left
+        for (slot, (left, right)) in values
+            .iter_mut()
+            .zip(self.fields().into_iter().zip(other.fields()))
+        {
+            *slot = left
                 .checked_sub(right)
                 .ok_or_else(|| invalid("budget reservation underflow"))?;
         }
@@ -60,8 +66,11 @@ impl BudgetCost {
     }
     fn saturating_add(self, other: Self) -> Self {
         let mut values = [0; 6];
-        for (i, (left, right)) in self.fields().into_iter().zip(other.fields()).enumerate() {
-            values[i] = left.saturating_add(right);
+        for (slot, (left, right)) in values
+            .iter_mut()
+            .zip(self.fields().into_iter().zip(other.fields()))
+        {
+            *slot = left.saturating_add(right);
         }
         Self::from_fields(values)
     }

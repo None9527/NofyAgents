@@ -8,7 +8,7 @@ impl CompiledWorkflow {
         run_id: &str,
         reference: &crate::registry::ModuleRef,
     ) -> Result<Option<WorkflowProgress>, Error> {
-        let key = graph_key(thread_id, run_id, reference);
+        let key = graph_key(thread_id, run_id, reference)?;
         let Some(cp) = store.load(&key).await? else {
             return Ok(None);
         };
@@ -56,7 +56,7 @@ impl CompiledWorkflow {
             return Err(invalid("response targets a non-human node"));
         };
         crate::settings::validate_json_value(response_schema, &response.value)?;
-        let key = graph_key(&response.thread_id, &response.run_id, &response.reference);
+        let key = graph_key(&response.thread_id, &response.run_id, &response.reference)?;
         let cp = store
             .load(&key)
             .await?

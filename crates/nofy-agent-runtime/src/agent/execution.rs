@@ -261,15 +261,11 @@ impl Agent {
         }
         state.tool_revision = tool_revision;
         if let Some((id, value, is_error)) = input.reconciled {
-            if state.in_flight.as_ref().map(|c| c.id.as_str()) != Some(id.as_str()) {
+            let Some(call) = state.in_flight.as_ref().filter(|c| c.id == id) else {
                 return Err(Error::Checkpoint(
                     "reconciliation does not match pending intent".into(),
                 ));
-            }
-            let call = state
-                .in_flight
-                .as_ref()
-                .expect("reconciliation identity checked");
+            };
             let dispatch = &tools
                 .get(&call.name)
                 .ok_or_else(|| Error::Checkpoint("reconciled tool is no longer installed".into()))?
@@ -336,7 +332,9 @@ impl Agent {
                     _ = context.cancel.cancelled() => return Ok(RunOutcome::Cancelled { state }),
                     result = self.prompt.render(&context, &names) => result?,
                 };
-                state.messages[0] = Message::System { content };
+                if let Some(first) = state.messages.first_mut() {
+                    *first = Message::System { content };
+                }
             }
             state.context_progress = Default::default();
             state.recipe_progress = Default::default();

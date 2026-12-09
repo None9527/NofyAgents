@@ -144,14 +144,16 @@ impl ImageFallback {
                     })
                     .collect::<Vec<_>>();
                 let start = *turns.get(turns.len().saturating_sub(keep_turns))?;
-                let removed = request.messages[..start]
+                let head = request.messages.get(..start)?;
+                let tail = request.messages.get(start..)?;
+                let removed = head
                     .iter()
                     .filter(|m| !matches!(m, Message::System { .. }))
                     .count();
                 if removed == 0 {
                     return None;
                 }
-                let mut messages = request.messages[..start]
+                let mut messages = head
                     .iter()
                     .filter(|m| matches!(m, Message::System { .. }))
                     .cloned()
@@ -159,14 +161,20 @@ impl ImageFallback {
                 messages.push(Message::System {
                     content: self.config.replacement.clone(),
                 });
-                messages.extend_from_slice(&request.messages[start..]);
+                messages.extend_from_slice(tail);
                 request.messages = messages;
                 Some((request, removed as u64))
             }
         }
     }
-    fn accepts(&self, error: &Error) -> bool {
-        matches!(error,Error::ModelFailure(f) if f.status.is_some_and(|s|self.config.statuses.contains(&s)) || f.code.as_ref().is_some_and(|c|self.config.codes.contains(c)))
+    fn accepts_failure(&self, failure: &crate::model::ModelFailure) -> bool {
+        failure
+            .status
+            .is_some_and(|s| self.config.statuses.contains(&s))
+            || failure
+                .code
+                .as_ref()
+                .is_some_and(|c| self.config.codes.contains(c))
     }
 }
 struct StreamState {
@@ -195,7 +203,12 @@ impl Model for ImageFallback {
         self.model.validate_live_history(messages).await
     }
     fn calls_used(&self, response: &ModelResponse) -> Option<u64> {
-        response.info.provider[self.key()]["calls"].as_u64()
+        response
+            .info
+            .provider
+            .get(self.key())
+            .and_then(|v| v.get("calls"))
+            .and_then(Value::as_u64)
     }
     async fn request_bound(
         &self,
@@ -265,27 +278,20 @@ impl Model for ImageFallback {
                         .stream(state.request.clone(), &state.context)
                         .await
                     {
-                        Ok(stream) => {
-                            state.active = Some(stream);
-                            state.active.as_mut().expect("opened stream").next().await
-                        }
+                        Ok(stream) => state.active.insert(stream).next().await,
                         Err(error) => Some(Err(error)),
                     }
                 };
                 match next {
-                    Some(Err(error))
+                    Some(Err(Error::ModelFailure(f)))
                         if !state.observed
                             && state.fallback.is_none()
-                            && state.wrapper.accepts(&error) =>
+                            && state.wrapper.accepts_failure(&f) =>
                     {
                         if let Some((request, removed)) = state.wrapper.view(state.request.clone())
                         {
-                            let failure = match error {
-                                Error::ModelFailure(f) => {
-                                    json!({"status":f.status,"code":f.code,"category":f.category})
-                                }
-                                _ => unreachable!(),
-                            };
+                            let failure =
+                                json!({"status": f.status, "code": f.code, "category": f.category});
                             state.request = request;
                             state.active = None;
                             state.removed = removed;
@@ -299,7 +305,7 @@ impl Model for ImageFallback {
                             ))
                         } else {
                             state.done = true;
-                            Some((Err(error), state))
+                            Some((Err(Error::ModelFailure(f)), state))
                         }
                     }
                     Some(Ok(ModelChunk::Completed(mut response))) => {
@@ -325,7 +331,12 @@ impl Model for ImageFallback {
                             response.info.provider = json!({"underlying":response.info.provider});
                         }
                         let key = state.wrapper.key();
-                        response.info.provider[key] = json!({"calls":calls,"removed_images":if matches!(state.wrapper.mode,Mode::Images){state.removed}else{0},"removed_messages":if matches!(state.wrapper.mode,Mode::Context {..}){state.removed}else{0},"first_rejection":state.fallback,"failed_attempt_accounting":"reserved_upper_bound"});
+                        if let Some(provider) = response.info.provider.as_object_mut() {
+                            provider.insert(
+                                key.to_owned(),
+                                json!({"calls":calls,"removed_images":if matches!(state.wrapper.mode,Mode::Images){state.removed}else{0},"removed_messages":if matches!(state.wrapper.mode,Mode::Context {..}){state.removed}else{0},"first_rejection":state.fallback,"failed_attempt_accounting":"reserved_upper_bound"}),
+                            );
+                        }
                         state.done = true;
                         Some((Ok(ModelChunk::Completed(response)), state))
                     }

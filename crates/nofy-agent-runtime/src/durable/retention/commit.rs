@@ -97,14 +97,11 @@ pub(crate) fn inherited_scope(
         };
         decode::record(&kind, &payload, &origin, &mut scan, |_, modules| {
             if !modules.is_empty() {
-                if parent.is_none() {
-                    parent = Some(owner_declarations(tx, owner)?);
-                }
-                let refs = parent
-                    .as_ref()
-                    .expect("loaded owner declarations")
-                    .iter()
-                    .collect::<Vec<_>>();
+                let loaded = match &parent {
+                    Some(loaded) => loaded,
+                    None => parent.insert(owner_declarations(tx, owner)?),
+                };
+                let refs = loaded.iter().collect::<Vec<_>>();
                 inherited &= policy.permits_inherited(&refs, &kind, modules)?;
             }
             Ok(())

@@ -97,7 +97,7 @@ pub(super) fn reject_for_root(
 #[async_trait::async_trait]
 impl InitialInputReceipt for InitialReceipt {
     fn proof(&self) -> InitialInputProof {
-        self.saved.proof().expect("validated saved submission")
+        self.proof.clone()
     }
     async fn acknowledge(&self) -> Result<(), Error> {
         let lease = self.lease.clone();

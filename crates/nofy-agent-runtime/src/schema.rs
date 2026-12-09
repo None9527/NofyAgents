@@ -24,15 +24,18 @@ struct Cache {
 }
 impl Cache {
     fn slot(&mut self, key: Vec<u8>) -> Slot {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            let entry = self.entries.remove(index).expect("known cache entry");
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key)
+            && let Some(entry) = self.entries.remove(index)
+        {
             let slot = entry.slot.clone();
             self.entries.push_back(entry);
             return slot;
         }
         while self.entries.len() >= MAX_ENTRIES || self.bytes + key.len() > MAX_KEYS {
-            let old = self.entries.pop_front().expect("nonempty bounded cache");
-            self.bytes -= old.key.len();
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old.key.len());
         }
         self.bytes += key.len();
         let slot = Arc::new(OnceLock::new());

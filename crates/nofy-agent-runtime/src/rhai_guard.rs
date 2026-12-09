@@ -161,7 +161,12 @@ impl MemoryGuard {
         let level = call_level.min(MAX_CALL_LEVELS);
         let prev_high = self.high_level.load(Ordering::Relaxed);
         if prev_high > level {
-            for slot in &self.frame_bytes[(level + 1)..=prev_high.min(MAX_CALL_LEVELS)] {
+            for slot in self
+                .frame_bytes
+                .get((level + 1)..=prev_high.min(MAX_CALL_LEVELS))
+                .into_iter()
+                .flatten()
+            {
                 slot.store(0, Ordering::Relaxed);
             }
             self.high_level.store(level, Ordering::Relaxed);
@@ -170,7 +175,7 @@ impl MemoryGuard {
         }
 
         let mut other_frames = 0usize;
-        for slot in &self.frame_bytes[..level] {
+        for slot in self.frame_bytes.get(..level).into_iter().flatten() {
             other_frames = other_frames.saturating_add(slot.load(Ordering::Relaxed));
             if other_frames > self.limit {
                 return Err(self.trip());
@@ -195,7 +200,10 @@ impl MemoryGuard {
         // Charge any unmetered frame growth (e.g. `Expr::InterpolatedString`, `sub_string`,
         // `extract`, or engine-internal literals) into `alloc_bytes` without double-counting
         // already-metered operator/method allocations.
-        let prev_frame = self.frame_bytes[level].swap(scope_bytes, Ordering::Relaxed);
+        let prev_frame = self
+            .frame_bytes
+            .get(level)
+            .map_or(0, |slot| slot.swap(scope_bytes, Ordering::Relaxed));
         self.last_level.store(level, Ordering::Relaxed);
         let cur_alloc = self.alloc_bytes.load(Ordering::Relaxed);
         let prev_alloc = self.last_alloc_snapshot.swap(cur_alloc, Ordering::Relaxed);

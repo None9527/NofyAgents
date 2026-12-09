@@ -115,27 +115,7 @@ impl GovernanceProfile {
                 "model retry policy exceeds the installed ceiling".into(),
             ));
         }
-        let requested =
-            serde_json::to_value(limits).map_err(|e| Error::Composition(e.to_string()))?;
-        let mut effective = serde_json::to_value(&resource.ceilings)
-            .map_err(|e| Error::Composition(e.to_string()))?;
-        for (key, value) in requested.as_object().expect("limits serialize as object") {
-            if value.is_null() {
-                continue;
-            }
-            if effective[key]
-                .as_u64()
-                .zip(value.as_u64())
-                .is_some_and(|(ceiling, value)| value > ceiling)
-            {
-                return Err(Error::Composition(format!(
-                    "budget limit {key} exceeds host ceiling"
-                )));
-            }
-            effective[key] = value.clone();
-        }
-        let limits: BudgetLimits =
-            serde_json::from_value(effective).map_err(|e| Error::Composition(e.to_string()))?;
+        let limits = super::effective_limits(&limits, &resource.ceilings)?;
         let identity = digest(
             &serde_json::to_value((&resource.identity, &limits, &retry))
                 .map_err(|e| Error::Composition(e.to_string()))?,

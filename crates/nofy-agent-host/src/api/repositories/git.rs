@@ -392,15 +392,15 @@ pub(super) async fn collect(
             .split_once('\t')
             .ok_or_else(|| invalid("invalid Git tree record"))?;
         let parts: Vec<_> = metadata.split_whitespace().collect();
-        if parts.len() != 3 {
+        let [mode, kind, sha] = parts.as_slice() else {
             return Err(invalid("invalid Git tree record"));
-        }
-        let object = if parts[1] == "blob" && matches!(parts[0], "100644" | "100755") {
-            parts[2].to_owned()
+        };
+        let object = if *kind == "blob" && matches!(*mode, "100644" | "100755") {
+            (*sha).to_owned()
         } else {
             String::new()
         };
-        entries.insert(name.to_owned(), (object, parts[0] == "100755"));
+        entries.insert(name.to_owned(), (object, *mode == "100755"));
     }
     let mut tree = Tree {
         directory: path,

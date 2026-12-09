@@ -235,7 +235,9 @@ pub fn compile_agent(
     );
     let resolved = registry.resolve_typed(&roots)?;
     let get = |reference: &ModuleRef, expected: ModuleKind| -> Result<&ModuleInstance, Error> {
-        let instance = &resolved.instances[reference];
+        let instance = resolved.instances.get(reference).ok_or_else(|| {
+            Error::Composition(format!("missing resolved module: {}", reference.key()))
+        })?;
         if instance.kind() != expected {
             return Err(Error::Composition(format!(
                 "agent slot expects {expected:?}, module {} is {:?}",
@@ -313,7 +315,12 @@ pub fn compile_agent(
                 .snapshot
                 .iter()
                 .find(|module| &module.definition.reference == reference)
-                .expect("resolved context policy");
+                .ok_or_else(|| {
+                    Error::Composition(format!(
+                        "missing resolved context policy snapshot: {}",
+                        reference.key()
+                    ))
+                })?;
             agent = agent.with_context_policy(
                 serde_json::to_string(resolved_policy)
                     .map_err(|e| Error::Composition(e.to_string()))?,
@@ -327,7 +334,12 @@ pub fn compile_agent(
                 .snapshot
                 .iter()
                 .find(|module| &module.definition.reference == reference)
-                .expect("resolved required policy");
+                .ok_or_else(|| {
+                    Error::Composition(format!(
+                        "missing resolved required policy snapshot: {}",
+                        reference.key()
+                    ))
+                })?;
             agent = agent.with_required_policy(
                 serde_json::to_string(resolved).map_err(|e| Error::Composition(e.to_string()))?,
                 policy.clone(),

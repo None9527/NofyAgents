@@ -277,7 +277,12 @@ impl Model for FallbackModel {
     }
 
     fn calls_used(&self, response: &ModelResponse) -> Option<u64> {
-        response.info.provider["_model_fallback"]["calls"].as_u64()
+        response
+            .info
+            .provider
+            .get("_model_fallback")
+            .and_then(|v| v.get("calls"))
+            .and_then(Value::as_u64)
     }
 
     async fn request_bound(
@@ -484,13 +489,18 @@ impl Model for FallbackModel {
                         if !response.info.provider.is_object() {
                             response.info.provider = json!({"underlying": response.info.provider});
                         }
-                        response.info.provider["_model_fallback"] = json!({
-                            "selected": selected_slot,
-                            "attempts": state.failures.iter().filter(|f| f.get("skipped").is_none()).count() + 1,
-                            "calls": total_calls,
-                            "failures": state.failures,
-                            "failed_attempt_accounting": "reserved_upper_bound",
-                        });
+                        if let Some(provider) = response.info.provider.as_object_mut() {
+                            provider.insert(
+                                "_model_fallback".into(),
+                                json!({
+                                    "selected": selected_slot,
+                                    "attempts": state.failures.iter().filter(|f| f.get("skipped").is_none()).count() + 1,
+                                    "calls": total_calls,
+                                    "failures": state.failures,
+                                    "failed_attempt_accounting": "reserved_upper_bound",
+                                }),
+                            );
+                        }
                         state.done = true;
                         Some((Ok(ModelChunk::Completed(response)), state))
                     }
@@ -860,7 +870,12 @@ impl Model for RouterModel {
     }
 
     fn calls_used(&self, response: &ModelResponse) -> Option<u64> {
-        response.info.provider["_model_router"]["calls"].as_u64()
+        response
+            .info
+            .provider
+            .get("_model_router")
+            .and_then(|v| v.get("calls"))
+            .and_then(Value::as_u64)
     }
 
     async fn request_bound(
@@ -905,17 +920,19 @@ impl Model for RouterModel {
                 if !response.info.provider.is_object() {
                     response.info.provider = json!({"underlying": response.info.provider});
                 }
-                let mut meta = json!({
-                    "route": route_name,
-                    "target": target_slot,
-                });
+                let mut meta = serde_json::Map::from_iter([
+                    ("route".into(), json!(route_name)),
+                    ("target".into(), json!(target_slot)),
+                ]);
                 if let Some(req_route) = &requested_route {
-                    meta["requested_route"] = Value::String(req_route.clone());
+                    meta.insert("requested_route".into(), Value::String(req_route.clone()));
                 }
                 if let Some(used) = calls {
-                    meta["calls"] = json!(used);
+                    meta.insert("calls".into(), json!(used));
                 }
-                response.info.provider["_model_router"] = meta;
+                if let Some(provider) = response.info.provider.as_object_mut() {
+                    provider.insert("_model_router".into(), Value::Object(meta));
+                }
                 Ok(ModelChunk::Completed(response))
             }
             other => other,

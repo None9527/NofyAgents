@@ -23,6 +23,7 @@ def _load(name: str, filename: str):
 
 sqlite_gate = _load("verify_sqlite_journal", "verify-sqlite-journal.py")
 doc_claims = _load("verify_doc_claims", "verify-doc-claims.py")
+lint_ratchets = _load("verify_lint_ratchets", "verify-lint-ratchets.py")
 
 
 class RustScanTests(unittest.TestCase):
@@ -228,6 +229,81 @@ class DocClaimsGateTests(unittest.TestCase):
             self.assertTrue(any("has no meaning" in p for p in problems), problems)
             self.assertTrue(any("listed twice" in p for p in problems), problems)
             self.assertTrue(any("invalid origin" in p for p in problems), problems)
+
+
+class LintRatchetsGateTests(unittest.TestCase):
+    def test_classes_include_indexing_slicing_and_zero_baseline(self):
+        self.assertIn("indexing_slicing", lint_ratchets.CLASSES)
+        self.assertIn(
+            "clippy::indexing_slicing",
+            lint_ratchets.CLASSES["indexing_slicing"]["lints"],
+        )
+        baseline = json.loads(lint_ratchets.BASELINE.read_text(encoding="utf-8"))
+        self.assertEqual(baseline.get("panic"), {})
+        self.assertEqual(baseline.get("unsafe"), {})
+        self.assertEqual(baseline.get("indexing_slicing"), {})
+
+    def test_static_scan_forbids_poison_into_inner_and_allow_bypasses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prod = root / "crates/nofy-sample/src/lib.rs"
+            prod.parent.mkdir(parents=True)
+            prod.write_text(
+                "\n".join(
+                    [
+                        "pub fn ok(decoder: Dec, m: std::sync::Mutex<()>) {",
+                        "    let _ = decoder.into_inner();",
+                        '    let _doc = "unwrap_or_else(|e| e.into_inner()) #[allow(clippy::unwrap_used)]";',
+                        "    // #[allow(clippy::indexing_slicing)]",
+                        "    let _ = m.lock();",
+                        "}",
+                        "pub fn into_inner(self) -> String { String::new() }",
+                        "pub fn bad_lock1(m: std::sync::Mutex<u32>) {",
+                        "    let _g = m.lock().unwrap_or_else(|e| e.into_inner());",
+                        "}",
+                        "pub fn bad_lock2(m: std::sync::Mutex<u32>) {",
+                        "    let _g = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);",
+                        "}",
+                        "pub fn bad_lock3(m: std::sync::Mutex<u32>) {",
+                        "    let _g = match m.lock() { Ok(g) => g, Err(p) => p.into_inner() };",
+                        "}",
+                        "#[allow(clippy::unwrap_used)]",
+                        "pub fn bad_allow1() {}",
+                        "#[cfg_attr(all(), allow(clippy::indexing_slicing))]",
+                        "pub fn bad_allow2() {}",
+                        "#[allow(",
+                        "    dead_code,",
+                        "    clippy::expect_used",
+                        ")]",
+                        "pub fn bad_allow3() {}",
+                        "#[expect(clippy::panic)]",
+                        "pub fn bad_expect() {}",
+                        "#[cfg(test)]",
+                        "mod tests {",
+                        "    #[allow(clippy::unwrap_used)]",
+                        "    fn t(m: std::sync::Mutex<u32>) {",
+                        "        let _g = m.lock().unwrap_or_else(|e| e.into_inner());",
+                        "    }",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            test_file = root / "crates/nofy-sample/src/extra_tests.rs"
+            test_file.write_text(
+                "#[allow(clippy::unwrap_used)]\nfn t(m: std::sync::Mutex<u32>) { let _ = m.lock().unwrap_or_else(|e| e.into_inner()); }\n",
+                encoding="utf-8",
+            )
+
+            counts, where = lint_ratchets.scan_static(root)
+            self.assertEqual(counts["into_inner"], {"nofy-sample": 3}, where["into_inner"])
+            self.assertEqual(counts["allow_bypass"], {"nofy-sample": 4}, where["allow_bypass"])
+
+    def test_repo_production_has_zero_into_inner_and_allow_bypasses(self):
+        counts, where = lint_ratchets.scan_static(REPO_ROOT)
+        self.assertEqual(counts["into_inner"], {}, where["into_inner"])
+        self.assertEqual(counts["allow_bypass"], {}, where["allow_bypass"])
 
 
 if __name__ == "__main__":

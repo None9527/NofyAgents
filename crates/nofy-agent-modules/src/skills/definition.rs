@@ -61,9 +61,12 @@ impl SkillInfo {
     pub(super) fn validate(&self) -> Result<usize, nofy_agent_runtime::Error> {
         let error =
             || nofy_agent_runtime::Error::Composition("invalid or oversized declared skill".into());
-        if self.name.trim().is_empty() || self.body.is_none() {
+        if self.name.trim().is_empty() {
             return Err(error());
         }
+        let Some(body) = self.body.as_ref() else {
+            return Err(error());
+        };
         let mut bytes = 0usize;
         let mut check = |text: &str, max: usize| {
             if text.len() > max {
@@ -77,7 +80,7 @@ impl SkillInfo {
             (&self.description, 65536),
             (&self.path, 4096),
             (&self.scope, 128),
-            (self.body.as_ref().unwrap(), 1048576),
+            (body, 1048576),
         ] {
             check(text, max)?;
         }

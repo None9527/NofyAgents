@@ -404,11 +404,14 @@ impl TemplateRegistry {
         use std::io::Read;
         dir.open("index.json")?.read_to_string(&mut text)?;
         let index: Value = serde_json::from_str(&text)?;
-        if index["format"] != "nofy.preset-registry/v1" || !index["presets"].is_array() {
+        let Some(presets) = index.get("presets").and_then(Value::as_array) else {
+            return Err(Error::new("local_input", "invalid template registry"));
+        };
+        if index.get("format").and_then(Value::as_str) != Some("nofy.preset-registry/v1") {
             return Err(Error::new("local_input", "invalid template registry"));
         }
         let mut seen = std::collections::BTreeSet::new();
-        for p in index["presets"].as_array().into_iter().flatten() {
+        for p in presets {
             safe_path(crate::text(p, "path")?)?;
             if !seen.insert((crate::text(p, "id")?, crate::text(p, "version")?)) {
                 return Err(Error::new("local_input", "duplicate preset version"));
@@ -418,11 +421,15 @@ impl TemplateRegistry {
     }
     pub fn get(&self, id: &str, version: Option<&str>, agent: Option<&str>) -> Result<Source> {
         let index = self.list()?;
-        let entries: Vec<_> = index["presets"]
-            .as_array()
+        let entries: Vec<_> = index
+            .get("presets")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|p| p["id"] == id && version.is_none_or(|v| p["version"] == v))
+            .filter(|p| {
+                p.get("id").and_then(Value::as_str) == Some(id)
+                    && version.is_none_or(|v| p.get("version").and_then(Value::as_str) == Some(v))
+            })
             .collect();
         let p = match entries.as_slice() {
             [p] => *p,
@@ -450,12 +457,14 @@ impl TemplateRegistry {
         if let Some(agent) = agent {
             let mut doc = source.json(&source.declaration)?;
             let s = if doc.get("system").is_some() {
-                &mut doc["system"]
+                doc.get_mut("system")
+                    .ok_or_else(|| Error::new("local_input", "template system missing"))?
             } else {
                 &mut doc
             };
-            let programs = s["programs"]
-                .as_object_mut()
+            let programs = s
+                .get_mut("programs")
+                .and_then(Value::as_object_mut)
                 .ok_or_else(|| Error::new("local_input", "template programs missing"))?;
             if programs.len() != 1 {
                 return Err(Error::new(
@@ -471,7 +480,17 @@ impl TemplateRegistry {
             let mut program = programs
                 .remove(&key)
                 .ok_or_else(|| Error::new("local_input", "template Agent missing"))?;
-            program["definition"]["name"] = json!(agent);
+            let program_obj = program
+                .as_object_mut()
+                .ok_or_else(|| Error::new("local_input", "template Agent must be an object"))?;
+            let definition = program_obj
+                .entry("definition")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    Error::new("local_input", "template Agent definition must be an object")
+                })?;
+            definition.insert("name".into(), json!(agent));
             programs.insert(agent.into(), program);
             source.put_json(&source.declaration.clone(), &doc)?;
             source.refresh_manifest()?;

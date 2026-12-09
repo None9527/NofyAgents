@@ -120,8 +120,8 @@ impl MemoryAccess {
             (None, Some(bytes)) => require_hash(&bytes, before)?,
             _ => return Err(AccessError::StaleHash),
         }
-        atomic_file::sync_parent_directory(target.parent().expect("validated topic parent"))?;
-        atomic_file::sync_parent_directory(stage.parent().expect("owned stage parent"))?;
+        atomic_file::sync_parent_directory(nofy_fs::path::parent_checked(target)?)?;
+        atomic_file::sync_parent_directory(nofy_fs::path::parent_checked(&stage)?)?;
         self.state
             .commit_durable_delete(id, target, before.as_str())?;
         Ok(())
@@ -136,7 +136,7 @@ impl MemoryAccess {
         if let Some(bytes) = regular_optional(&stage)? {
             require_hash(&bytes, before)?;
             std::fs::remove_file(&stage)?;
-            atomic_file::sync_parent_directory(stage.parent().expect("owned stage parent"))?;
+            atomic_file::sync_parent_directory(nofy_fs::path::parent_checked(&stage)?)?;
         }
         Ok(())
     }

@@ -84,26 +84,31 @@ impl Engine {
                 if !e.details.is_object() {
                     e.details = json!({"cause":e.details});
                 }
-                e.details["recovery"] = crate::guides::with_cli(crate::guides::recovery(
-                    &e.code,
-                    operation_name,
-                    &input,
-                    e.unconfirmed,
-                ));
+                set_field(
+                    &mut e.details,
+                    "recovery",
+                    crate::guides::with_cli(crate::guides::recovery(
+                        &e.code,
+                        operation_name,
+                        &input,
+                        e.unconfirmed,
+                    )),
+                );
                 Envelope::failed(operation_name, e)
             }
         }
     }
     pub(crate) async fn kinds(&self) -> Result<FactoryKinds> {
         let factories = self.client.factories().await?;
-        Ok(factories["factories"]
-            .as_array()
+        Ok(factories
+            .get("factories")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|d| {
                 Some((
-                    d["factory"].as_str()?.to_owned(),
-                    d["kind"].as_str()?.to_owned(),
+                    d.get("factory").and_then(Value::as_str)?.to_owned(),
+                    d.get("kind").and_then(Value::as_str)?.to_owned(),
                 ))
             })
             .collect())
@@ -122,14 +127,16 @@ impl Engine {
             "work.list" | "work.inspect" | "work.targets" | "work.start" | "work.wait" | "work.control" => {
                 let path = op.trim_start_matches("work.");
                 let data = self.client.send("POST", &["api", "v1", "work", path], input).await?.value()?;
-                let next_cursor = if op == "work.wait" && data["more"] == true {
-                    data["watermark"].as_str()
+                let next_cursor = if op == "work.wait"
+                    && data.get("more").and_then(Value::as_bool) == Some(true)
+                {
+                    data.get("watermark").and_then(Value::as_str)
                 } else {
-                    data["next_cursor"].as_str()
+                    data.get("next_cursor").and_then(Value::as_str)
                 }.map(str::to_owned);
                 let mut result = Envelope::ok(op, data);
                 for key in ["work_id","run_id","session_id","command_id"] {
-                    if let Some(id) = result.data[key].as_str() {
+                    if let Some(id) = result.data.get(key).and_then(Value::as_str) {
                         result.refs.insert(key.into(),Some(id.into()));
                     }
                 }
@@ -138,24 +145,26 @@ impl Engine {
             }
             "run.steer" | "run.follow_up" => {
                 let kind = if op == "run.steer" { "interject" } else { "follow_up" };
-                let envelope = json!({"address":{"root_run_id":input["root_run_id"],"run_id":input["run_id"],"thread_id":input["thread_id"],"agent":input["agent"]},"input_id":input["input_id"],"input":{"kind":kind,"message":{"text":input["text"],"attachments":input.get("attachments").cloned().unwrap_or(json!([]))}}});
+                let envelope = json!({"address":{"root_run_id":input.get("root_run_id"),"run_id":input.get("run_id"),"thread_id":input.get("thread_id"),"agent":input.get("agent")},"input_id":input.get("input_id"),"input":{"kind":kind,"message":{"text":input.get("text"),"attachments":input.get("attachments").cloned().unwrap_or(json!([]))}}});
                 native(op,self.client.send("POST", &["api","v1","runs",text(input,"root_run_id")?,"inputs"], &envelope).await?)
             }
             "permission.grants"=>{
                 let mut query=page(input);if let Some(value)=input.get("include_revoked"){query.push(("include_revoked".into(),value.to_string()));}
-                let response=self.client.request("GET",&["api","v1","approval-grants"],&query,None).await?;let value=response.value()?;let mut output=native(op,response)?;output.next_cursor=value.as_array().and_then(|items|items.last()).and_then(|item|identity(&item["grant_id"]));Ok(output)
+                let response=self.client.request("GET",&["api","v1","approval-grants"],&query,None).await?;let value=response.value()?;let mut output=native(op,response)?;output.next_cursor=value.as_array().and_then(|items|items.last()).and_then(|item|item.get("grant_id").and_then(identity));Ok(output)
             }
             "permission.revoke"=>native(op,self.client.send("POST",&["api","v1","approval-grants",text(input,"grant_id")?,"revoke"],&json!({"command_id":text(input,"command_id")?,"expected_revision":text(input,"expected_revision")?})).await?),
             "command.analyze"=>native(op,self.client.send("POST",&["api","v1","command-analysis"],input).await?),
             "terminal.start" | "terminal.poll" | "terminal.write" | "terminal.resize"
             | "terminal.close" => {
                 let mut action = input.clone();
-                let object = action.as_object_mut().expect("validated terminal input");
+                let object = action.as_object_mut().ok_or_else(|| {
+                    Error::new("local_input", "terminal input must be a JSON object")
+                })?;
                 for key in ["release", "module_ref", "owner"] {
                     object.remove(key);
                 }
                 object.insert("op".into(), json!(op.trim_start_matches("terminal.")));
-                native(op,self.client.send("POST",&["api","v1","terminal"],&json!({"release":text(input,"release")?,"module_ref":input["module_ref"],"owner":text(input,"owner")?,"action":action})).await?)
+                native(op,self.client.send("POST",&["api","v1","terminal"],&json!({"release":text(input,"release")?,"module_ref":input.get("module_ref"),"owner":text(input,"owner")?,"action":action})).await?)
             }
             "describe" => {
                 let access = self.client.authorize().await?;
@@ -163,12 +172,13 @@ impl Engine {
                 let server_revision = factories
                     .pointer("/development/contract_revision")
                     .and_then(Value::as_str);
-                if server_revision != CATALOG["contract_revision"].as_str() {
+                let client_revision = catalog()?.get("contract_revision");
+                if server_revision != client_revision.and_then(Value::as_str) {
                     let mut error = Error::new(
                         "unsupported_protocol",
                         "client and kernel development contracts differ; start a matching kernel before composing agents",
                     );
-                    error.details = json!({"client_contract_revision":CATALOG["contract_revision"],"kernel_contract_revision":server_revision,"remedy":"Use the kernel built with this operation catalog, then reconnect MCP and call describe again."});
+                    error.details = json!({"client_contract_revision":client_revision,"kernel_contract_revision":server_revision,"remedy":"Use the kernel built with this operation catalog, then reconnect MCP and call describe again."});
                     return Err(error);
                 }
                 let templates = if self.require_operation("project.template").is_ok() {
@@ -189,9 +199,10 @@ impl Engine {
                 } else {
                     Value::Null
                 };
-                let catalog = self.visibility.catalog();
-                let mut operations: Vec<_> = catalog["operations"]
-                    .as_array()
+                let catalog = self.visibility.catalog()?;
+                let mut operations: Vec<_> = catalog
+                    .get("operations")
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter(|o| {
@@ -199,15 +210,21 @@ impl Engine {
                             .get("group")
                             .and_then(Value::as_str)
                             .is_none_or(|group| {
-                                o["operation"].as_str().is_some_and(|name| {
+                                o.get("operation").and_then(Value::as_str).is_some_and(|name| {
                                     name == group || name.starts_with(&format!("{group}."))
                                 })
                             })
                     })
                     .cloned()
                     .collect();
-                let mut inventory = if self.visibility.toolset() == Toolset::Run { json!([]) } else { factories["factories"].clone() };
-                if input["include_details"] != true {
+                let mut inventory = if self.visibility.toolset() == Toolset::Run {
+                    json!([])
+                } else {
+                    factories.get("factories").cloned().unwrap_or(Value::Null)
+                };
+                let include_details =
+                    input.get("include_details").and_then(Value::as_bool) == Some(true);
+                if !include_details {
                     for operation in &mut operations {
                         if let Some(fields) = operation.as_object_mut() {
                             fields.retain(|name, _| matches!(name.as_str(), "operation"|"cli"|"mcp_tool"|"summary"|"scope_hint"|"input_schema"|"output_schema"));
@@ -222,10 +239,18 @@ impl Engine {
                 // A kernel started with nothing to offer says how to give it something,
                 // rather than leaving an empty list to be puzzled over.
                 let mut hints = Vec::new();
-                if templates["presets"].as_array().is_some_and(Vec::is_empty) {
+                if templates
+                    .get("presets")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
                     hints.push(json!({"about":"presets","message":"This kernel offers no presets. Start it with --preset-dir to offer source templates. A model's wire protocol comes from a preset or an installed package, so an Agent cannot be built to run without one."}));
                 }
-                if repositories["repositories"].as_array().is_some_and(Vec::is_empty) {
+                if repositories
+                    .get("repositories")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
                     hints.push(json!({"about":"module_repositories","message":"No module repositories are registered. Create one with `nofy repository add <id>` and publish packages with `nofy module publish <id> --directory <dir>`, or start the kernel with --module-dir <id>=<absolute path> to serve a directory of packages."}));
                 }
                 let guide = if self.visibility.toolset() == Toolset::Full {
@@ -233,7 +258,7 @@ impl Engine {
                 } else {
                     json!({"summary":"Choose an operation from this toolset and query schema(operation) for its contract and guide."})
                 };
-                let data = json!({"protocol":PROTOCOL,"contract_revision":CATALOG["contract_revision"],"toolset":self.visibility.toolset().name(),"hints":hints,"inventory_view":if input["include_details"]==true {"full"}else{"summary"},"operations":operations,"access":access,"factories":inventory,"presets":templates["presets"],"session_control":sessions,"module_repositories":repositories["repositories"],"kernel_capabilities":factories["development"],"guide":guide,"native_json":"Native DTO JSON is returned as data.native_json for the explicitly selected endpoint/view; refs contain exact public identities. Query schema(factory/operation) for precise contracts."});
+                let data = json!({"protocol":PROTOCOL,"contract_revision":client_revision,"toolset":self.visibility.toolset().name(),"hints":hints,"inventory_view":if include_details {"full"}else{"summary"},"operations":operations,"access":access,"factories":inventory,"presets":templates.get("presets"),"session_control":sessions,"module_repositories":repositories.get("repositories"),"kernel_capabilities":factories.get("development"),"guide":guide,"native_json":"Native DTO JSON is returned as data.native_json for the explicitly selected endpoint/view; refs contain exact public identities. Query schema(factory/operation) for precise contracts."});
                 Ok(Envelope::ok(op, data))
             }
             "schema" => self.schema_result(input).await,
@@ -253,7 +278,7 @@ impl Engine {
                 )
             }
             "draft.put" => {
-                let body = json!({"expected_revision":exact(&input["expected_revision"] )?,"document":raw(input,"document_json")?});
+                let body = json!({"expected_revision":exact(input.get("expected_revision").unwrap_or(&Value::Null))?,"document":raw(input,"document_json")?});
                 native(
                     op,
                     self.client
@@ -267,7 +292,7 @@ impl Engine {
                     .send(
                         "DELETE",
                         &["api", "v1", "drafts", text(input, "name")?],
-                        &json!({"revision":exact(&input["revision"])?}),
+                        &json!({"revision":exact(input.get("revision").unwrap_or(&Value::Null))?}),
                     )
                     .await?,
             ),
@@ -293,7 +318,13 @@ impl Engine {
                         )
                         .await?
                 } else {
-                    self.client.send("POST",&["api","v1","publish"],&json!({"draft":text(input,"draft")?,"revision":exact(&input["revision"])?})).await?
+                    self.client
+                        .send(
+                            "POST",
+                            &["api", "v1", "publish"],
+                            &json!({"draft":text(input,"draft")?,"revision":exact(input.get("revision").unwrap_or(&Value::Null))?}),
+                        )
+                        .await?
                 };
                 native(op, response)
             }
@@ -362,7 +393,7 @@ impl Engine {
                 out.next_cursor = value
                     .as_array()
                     .and_then(|a| a.last())
-                    .and_then(|v| identity(&v["sequence"]));
+                    .and_then(|v| v.get("sequence").and_then(identity));
                 Ok(out)
             }
             "run.inspect" | "run.approvals" => {
@@ -460,7 +491,7 @@ impl Engine {
                     value
                         .as_array()
                         .and_then(|items| items.last())
-                        .and_then(|v| identity(&v["digest"]))
+                        .and_then(|v| v.get("digest").and_then(identity))
                 };
                 Ok(out)
             }
@@ -482,7 +513,7 @@ impl Engine {
                     .send(
                         "DELETE",
                         &["api", "v1", "credentials", text(input, "reference")?],
-                        &json!({"expected_revision":exact(&input["expected_revision"])?}),
+                        &json!({"expected_revision":exact(input.get("expected_revision").unwrap_or(&Value::Null))?}),
                     )
                     .await?,
             ),
@@ -501,8 +532,21 @@ impl Engine {
         input: Value,
         secret: zeroize::Zeroizing<String>,
     ) -> Envelope {
-        let result=async{self.require_operation("credential.put")?;validate("credential.put",&input)?;
-            native("credential.put",self.client.send("PUT",&["api","v1","credentials",text(&input,"reference")?],&json!({"expected_revision":exact(&input["expected_revision"] )?,"value":secret.as_str()})).await?)}.await;
+        let result = async {
+            self.require_operation("credential.put")?;
+            validate("credential.put", &input)?;
+            native(
+                "credential.put",
+                self.client
+                    .send(
+                        "PUT",
+                        &["api", "v1", "credentials", text(&input, "reference")?],
+                        &json!({"expected_revision":exact(input.get("expected_revision").unwrap_or(&Value::Null))?,"value":secret.as_str()}),
+                    )
+                    .await?,
+            )
+        }
+        .await;
         match result {
             Ok(mut v) => {
                 v.refs.extend(refs_from_input(&input));
@@ -531,7 +575,7 @@ impl Engine {
                 )
                 .await?;
             let v = r.value()?;
-            let events = v["events"].as_array().ok_or_else(|| {
+            let events = v.get("events").and_then(Value::as_array).ok_or_else(|| {
                 Error::new(
                     "unsupported_protocol",
                     "kernel events response is malformed",
@@ -541,7 +585,7 @@ impl Engine {
                 let mut out = native(op, r)?;
                 out.next_cursor = events
                     .last()
-                    .and_then(|v| identity(&v["cursor"]))
+                    .and_then(|v| v.get("cursor").and_then(identity))
                     .or_else(|| input.get("after").and_then(identity));
                 return Ok(out);
             }
@@ -558,7 +602,7 @@ impl Engine {
             .get(&["api", "v1", "sessions", "capabilities"])
             .await?
             .value()?;
-        if capabilities["protocol"] != "nofy.session-control/v1" {
+        if capabilities.get("protocol").and_then(Value::as_str) != Some("nofy.session-control/v1") {
             return Err(Error::new(
                 "unsupported_protocol",
                 "kernel does not advertise modular Session control",
@@ -567,7 +611,9 @@ impl Engine {
         let kind = op.strip_prefix("session.").unwrap_or("");
         let body = if matches!(kind, "fork" | "rewind") {
             let mut start = input.clone();
-            let start = start.as_object_mut().expect("validated session fork input");
+            let start = start.as_object_mut().ok_or_else(|| {
+                Error::new("local_input", "session fork input must be a JSON object")
+            })?;
             let mut source = serde_json::Map::new();
             for key in [
                 "source_session_id",
@@ -580,10 +626,12 @@ impl Engine {
                     source.insert(key.into(), value);
                 }
             }
-            source.insert(
-                "expected_source_revision".into(),
-                exact(&source["expected_source_revision"])?,
-            );
+            let expected_source_revision = exact(
+                source
+                    .get("expected_source_revision")
+                    .unwrap_or(&Value::Null),
+            )?;
+            source.insert("expected_source_revision".into(), expected_source_revision);
             json!({"start":start,"source":source})
         } else {
             input.clone()
@@ -658,16 +706,19 @@ impl Engine {
             let items = value.as_array().ok_or_else(|| {
                 Error::new("unsupported_protocol", "kernel Session list is malformed")
             })?;
-            out.next_cursor = items.last().and_then(|v| identity(&v["session_id"]));
+            out.next_cursor = items
+                .last()
+                .and_then(|v| v.get("session_id").and_then(identity));
             value = json!({"sessions":value});
         }
         if kind == "turns" {
-            out.next_cursor = value["turns_json"]
-                .as_array()
+            out.next_cursor = value
+                .get("turns_json")
+                .and_then(Value::as_array)
                 .and_then(|a| a.last())
                 .and_then(Value::as_str)
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| identity(&v["sequence"]));
+                .and_then(|v| v.get("sequence").and_then(identity));
         }
         for key in [
             "session_id",

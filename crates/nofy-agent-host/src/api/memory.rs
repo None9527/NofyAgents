@@ -102,9 +102,13 @@ async fn inspect(
                 .and_then(Value::as_str)
                 .ok_or(HostError::NotFound)?;
             if let Some(state) = provider.namespace_view(namespace)? {
-                result["effective_open"] = json!(local.open && state.active);
-                result["namespace"] = serde_json::to_value(state)
+                let encoded = serde_json::to_value(&state)
                     .map_err(|_| HostError::Unavailable("memory namespace cannot encode".into()))?;
+                let obj = result.as_object_mut().ok_or_else(|| {
+                    HostError::Unavailable("memory state is not an object".into())
+                })?;
+                obj.insert("effective_open".into(), json!(local.open && state.active));
+                obj.insert("namespace".into(), encoded);
             }
             Ok::<_, HostError>(result)
         })

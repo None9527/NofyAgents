@@ -158,9 +158,14 @@ impl NofyMemoryService {
             plan.areas.contains(&MemoryArea::Project),
         ];
         let limit = max_results.saturating_mul(3);
-        for (slot, scope) in index.indexes().into_iter().enumerate() {
-            if scopes[slot] {
-                vectors[slot] = scope
+        for ((scope, enabled), slot_vectors) in index
+            .indexes()
+            .into_iter()
+            .zip(scopes)
+            .zip(vectors.iter_mut())
+        {
+            if enabled {
+                *slot_vectors = scope
                     .semantic_nearest(&plan.space, query_vector, &plan.context, limit)
                     .map_err(internal_error)?;
             }

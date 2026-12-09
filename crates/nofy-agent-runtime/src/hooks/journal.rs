@@ -34,9 +34,9 @@ impl HookJournal {
     pub(crate) fn checkpoint_store(&self) -> Arc<dyn Checkpointer> {
         self.store.clone()
     }
-    fn key(registration: &HookRegistration, event: &HookEvent) -> String {
+    fn key(registration: &HookRegistration, event: &HookEvent) -> Result<String, Error> {
         serde_json::to_string(&("hook-v1", &event.id, &registration.identity))
-            .expect("string tuple")
+            .map_err(|e| Error::Checkpoint(e.to_string()))
     }
     pub(crate) async fn begin(
         &self,
@@ -45,7 +45,7 @@ impl HookJournal {
         event: &HookEvent,
         context: &RunContext,
     ) -> Result<Record, Error> {
-        let key = Self::key(registration, event);
+        let key = Self::key(registration, event)?;
         let resume = registration.handler.resume_identity(context);
         #[cfg(feature = "workflow")]
         let key = if let Some(controller) = context
@@ -185,7 +185,7 @@ impl HookJournal {
                 "hook reconciliation must settle the gate".into(),
             ));
         }
-        let key = Self::key(registration, event);
+        let key = Self::key(registration, event)?;
         #[cfg(feature = "workflow")]
         let key = self.active_key(&bus.identity, &key, None).await?;
         let checkpoint = self
@@ -263,8 +263,7 @@ impl HookJournal {
         base: &str,
         selected: Option<&str>,
     ) -> Result<String, Error> {
-        let locator_key =
-            serde_json::to_string(&("hook-authority-v1", base)).expect("Hook authority key");
+        let locator_key = crate::identity::key_hash("hook-authority-v1", &[base]);
         let active = if let Some(cp) = self.store.load(&locator_key).await? {
             if cp.version != 1 || cp.composition != identity {
                 return Err(Error::Checkpoint(
@@ -294,8 +293,9 @@ impl HookJournal {
         hook: &str,
         location: crate::controllers::ControllerLocation,
     ) -> Result<(), Error> {
-        let base = serde_json::to_string(&("hook-v1", &event.id, hook)).expect("Hook source key");
-        let key = serde_json::to_string(&("hook-authority-v1", base)).expect("Hook authority key");
+        let base = serde_json::to_string(&("hook-v1", &event.id, hook))
+            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+        let key = crate::identity::key_hash("hook-authority-v1", &[&base]);
         let data = serde_json::to_value(location).map_err(|e| Error::Checkpoint(e.to_string()))?;
         if let Some(cp) = self.store.load(&key).await? {
             return if cp.version == 1 && cp.composition == identity && cp.state.data == data {

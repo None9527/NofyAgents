@@ -51,12 +51,14 @@ async fn plan(
     let source = backend(&host, selection.source).await?;
     let target = backend(&host, selection.target).await?;
     let names = [
-        source["namespace"]
-            .as_str()
+        source
+            .get("namespace")
+            .and_then(Value::as_str)
             .ok_or(HostError::NotFound)?
             .into(),
-        target["namespace"]
-            .as_str()
+        target
+            .get("namespace")
+            .and_then(Value::as_str)
             .ok_or(HostError::NotFound)?
             .into(),
     ];
@@ -96,12 +98,14 @@ async fn prepare(
             .ensure_quiescent(
                 &host.store,
                 &[
-                    source["namespace"]
-                        .as_str()
+                    source
+                        .get("namespace")
+                        .and_then(Value::as_str)
                         .ok_or(HostError::NotFound)?
                         .into(),
-                    target["namespace"]
-                        .as_str()
+                    target
+                        .get("namespace")
+                        .and_then(Value::as_str)
                         .ok_or(HostError::NotFound)?
                         .into(),
                 ],

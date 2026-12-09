@@ -106,7 +106,8 @@ fn hash_file(file: &mut File) -> Result<(String, FileStamp)> {
         if total > MAX_HELPER_BYTES {
             return Err(helper_changed());
         }
-        hasher.update(&chunk[..count]);
+        let slice = chunk.get(..count).ok_or_else(helper_changed)?;
+        hasher.update(slice);
     }
     if before != FileStamp::of_file(file)? {
         return Err(helper_changed());
@@ -267,14 +268,16 @@ impl Workers {
         Ok(())
     }
 
-    fn stop(&self) {
-        let _gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+    fn stop(&self) -> Result<()> {
+        let gate = self.0.gate.lock().map_err(tree_unavailable);
         self.0.stop.cancel();
         self.0.tasks.close();
+        drop(gate?);
+        Ok(())
     }
 
     async fn drain(&self) -> Result<()> {
-        self.stop();
+        self.stop()?;
         tokio::time::timeout(Duration::from_secs(15), self.0.tasks.wait())
             .await
             .map_err(|_| {
@@ -848,7 +851,7 @@ impl DaemonClient {
             _ = async {
                 heartbeat.await;
                 std::future::pending::<()>().await
-            } => unreachable!(),
+            } => Err(std::io::Error::other("daemon heartbeat terminated unexpectedly")),
         }
         .map_err(fs_util::unavailable)?;
 
@@ -957,7 +960,7 @@ impl DaemonClient {
             _ = async {
                 heartbeat.await;
                 std::future::pending::<()>().await
-            } => unreachable!(),
+            } => Err(std::io::Error::other("daemon heartbeat terminated unexpectedly")),
         }
         .map_err(fs_util::unavailable)?;
 
@@ -1227,7 +1230,9 @@ impl ProcessTreeManager {
     }
 
     pub fn shutdown(&self) {
-        self.workers.stop();
+        if let Err(err) = self.workers.stop() {
+            eprintln!("nofy-sandbox: {err}");
+        }
     }
 
     pub fn active(&self) -> usize {
@@ -1667,5 +1672,20 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(dir.path().join("outside"), &path).unwrap();
         assert!(helper.path().is_err());
+    }
+
+    #[test]
+    fn workers_stop_reports_poisoned_gate_and_still_cancels() {
+        let workers = Workers::default();
+        let state = workers.0.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = state.gate.lock().unwrap();
+            panic!("intentional gate poison");
+        })
+        .join();
+        let err = workers.stop().unwrap_err();
+        assert!(matches!(err, SandboxError::Unavailable(_)));
+        assert!(workers.stopped());
+        assert!(workers.0.tasks.is_closed());
     }
 }

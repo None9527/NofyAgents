@@ -342,16 +342,14 @@ impl ModuleStore {
             ));
         }
         for (key, (view, _)) in &prepared {
-            if catalog
-                .packages
-                .get(key)
-                .is_some_and(|old| old.digest != view.digest)
+            if let Some(old) = catalog.packages.get(key)
+                && old.digest != view.digest
             {
                 let mut e = Error::new(
                     "conflict",
                     "published module versions are immutable; select a new version",
                 );
-                e.details = json!({"package":key,"existing_digest":catalog.packages[key].digest,"candidate_digest":view.digest});
+                e.details = json!({"package":key,"existing_digest":old.digest,"candidate_digest":view.digest});
                 return Err(e);
             }
         }

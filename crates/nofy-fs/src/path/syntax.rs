@@ -181,8 +181,7 @@ mod windows {
     }
 
     fn drive_letter(s: &str) -> bool {
-        let b = s.as_bytes();
-        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        matches!(s.as_bytes(), [first, b':', ..] if first.is_ascii_alphabetic())
     }
 
     /// Bytes of `server<sep>share` at the start of `s`, if both are non-empty.
@@ -223,9 +222,12 @@ mod windows {
             let first = tail.find('\\').unwrap_or(tail.len());
             return split(Prefix::Device, 4 + first);
         }
-        let b = s.as_bytes();
-        if b.len() >= 2 && is_separator(char::from(b[0])) && is_separator(char::from(b[1])) {
-            return match share_len(&s[2..], is_separator) {
+        if let [first, second, ..] = s.as_bytes()
+            && is_separator(char::from(*first))
+            && is_separator(char::from(*second))
+            && let Some(tail) = s.get(2..)
+        {
+            return match share_len(tail, is_separator) {
                 Some(n) => split(Prefix::Unc, 2 + n),
                 None => split(Prefix::None, 0),
             };

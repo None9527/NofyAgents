@@ -25,9 +25,15 @@ impl ModuleStore {
                 .revision = increment(revision)?;
             self.write(&catalog)?;
         }
-        Ok(
-            json!({"repository":catalog.repositories[repository],"package":catalog.packages[&coordinate]}),
-        )
+        let repo = catalog
+            .repositories
+            .get(repository)
+            .ok_or_else(|| Error::new("not_found", "module repository not found"))?;
+        let pkg = catalog
+            .packages
+            .get(&coordinate)
+            .ok_or_else(|| Error::new("not_found", "module version not found"))?;
+        Ok(json!({"repository": repo, "package": pkg}))
     }
     /// Reclaim interrupted/unreferenced uploads only. Published identities,
     /// including yanked versions and external digest pins, retain their bytes.

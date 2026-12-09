@@ -155,8 +155,16 @@ fn pack_in_memory(cache: &ArchiveCache, source: &Source) -> Result<Value> {
     let digest = nofy_agent_project::digest(&bytes);
     let mut info = nofy_agent_project::archive_info(source, &bytes)?;
     cache.insert(digest.clone(), bytes)?;
-    info["uri"] = json!(format!("nofy://source-archives/{digest}"));
-    info["download_path"] = json!(format!("/api/v1/source-archives/{digest}"));
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert(
+            "uri".into(),
+            json!(format!("nofy://source-archives/{digest}")),
+        );
+        obj.insert(
+            "download_path".into(),
+            json!(format!("/api/v1/source-archives/{digest}")),
+        );
+    }
     Ok(info)
 }
 
@@ -219,13 +227,19 @@ fn view(
         Ok(source) => nofy_agent_project::inspect(&source, kinds)?,
         Err(error) => {
             let mut inspection = nofy_agent_project::inspect(&project.source, kinds)?;
-            inspection["status"] = json!("incomplete");
-            inspection["issue"] =
-                json!({"code":error.code,"message":error.message,"details":error.details});
+            if let Some(obj) = inspection.as_object_mut() {
+                obj.insert("status".into(), json!("incomplete"));
+                obj.insert(
+                    "issue".into(),
+                    json!({"code":error.code,"message":error.message,"details":error.details}),
+                );
+            }
             inspection
         }
     };
-    inspection["source_digest"] = json!(project.source_digest);
+    if let Some(obj) = inspection.as_object_mut() {
+        obj.insert("source_digest".into(), json!(project.source_digest));
+    }
     Ok(
         json!({"project_id":project.project_id,"revision":project.revision,"source_digest":project.source_digest,"source":project.source,"inspection":inspection}),
     )
@@ -491,9 +505,11 @@ async fn build(
         blocking(move || {
             let p = store.get(&id)?;
             let mut result = nofy_agent_project::build(&library.hydrate(&p.source)?, &kinds)?;
-            result["source_digest"] = json!(p.source_digest);
-            result["project_id"] = json!(p.project_id);
-            result["revision"] = json!(p.revision);
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("source_digest".into(), json!(p.source_digest));
+                obj.insert("project_id".into(), json!(p.project_id));
+                obj.insert("revision".into(), json!(p.revision));
+            }
             Ok(result)
         })
         .await?,
@@ -511,12 +527,19 @@ async fn preview(
     let built = blocking(move || {
         let project = store.get(&id)?;
         let mut result = nofy_agent_project::build(&library.hydrate(&project.source)?, &kinds)?;
-        result["source_digest"] = json!(project.source_digest);
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("source_digest".into(), json!(project.source_digest));
+        }
         Ok(result)
     })
     .await?;
-    let file =
-        DeploymentFile::from_json(built["deployment_json"].as_str().unwrap_or("").as_bytes())?;
+    let file = DeploymentFile::from_json(
+        built
+            .get("deployment_json")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .as_bytes(),
+    )?;
     let file = host.loader.prepare_deployment(file, false).await?;
     let registry = host.registry.clone();
     let system = blocking(move || Ok(file.prepare(&registry)?)).await?;
@@ -620,7 +643,9 @@ async fn chunk(
     let start = usize::try_from(q.offset)
         .map_err(|_| HostError::Invalid("archive offset exceeds total size".into()))?;
     let end = start.saturating_add(q.limit).min(archive_bytes.len());
-    let slice = &archive_bytes[start..end];
+    let slice = archive_bytes
+        .get(start..end)
+        .ok_or_else(|| HostError::Invalid("archive slice out of range".into()))?;
     let next = q.offset + slice.len() as u64;
     Ok(Json(ChunkView {
         offset: q.offset.to_string(),
@@ -648,12 +673,11 @@ async fn download(
     let total = archive_bytes.len();
     let stream = async_stream::stream! {
         let mut offset = 0usize;
-        while offset < archive_bytes.len() {
-            let end = offset.saturating_add(64 * 1024).min(archive_bytes.len());
-            yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(
-                &archive_bytes[offset..end],
-            ));
-            offset = end;
+        while let Some(chunk) = archive_bytes.get(offset..offset.saturating_add(64 * 1024).min(archive_bytes.len()))
+            && !chunk.is_empty()
+        {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk));
+            offset = offset.saturating_add(chunk.len());
         }
     };
     Ok((

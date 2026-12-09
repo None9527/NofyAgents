@@ -27,7 +27,7 @@ fn key(target: &ModelReconciliationTarget) -> Result<String, Error> {
 }
 impl ModelRecovery {
     fn unmetered_key(&self) -> String {
-        serde_json::to_string(&("model-unmetered-v1", &self.key)).expect("string tuple")
+        crate::identity::key_hash("model-unmetered-v1", &[&self.key])
     }
     async fn load_unmetered(&self) -> Result<(Option<u64>, Saved), Error> {
         match self.store.load(&self.unmetered_key()).await? {

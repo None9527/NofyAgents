@@ -99,7 +99,7 @@ impl ModuleFactory for SessionFactory {
         for (alias, slot) in config.directories {
             if alias.is_empty()
                 || alias.len() > 32
-                || !alias.as_bytes()[0].is_ascii_uppercase()
+                || !alias.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                 || !alias
                     .bytes()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
@@ -499,8 +499,9 @@ impl StdioProvider for Provider {
             .start(&owner, &start_id, Some(false))
             .await
             .map_err(tool_error)?;
-        let id = started["session_id"]
-            .as_str()
+        let id = started
+            .get("session_id")
+            .and_then(Value::as_str)
             .ok_or_else(|| tool_error("missing stdio receipt"))?
             .to_string();
         Ok(Arc::new(Channel {
@@ -558,7 +559,10 @@ impl StdioChannel for Channel {
                     return Err(tool_error("MCP stdio frame exceeds response limit"));
                 }
                 let frame: Vec<_> = cursor.1.drain(..=end).collect();
-                if frame[..end].iter().all(u8::is_ascii_whitespace) {
+                if frame
+                    .get(..end)
+                    .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_whitespace))
+                {
                     continue;
                 }
                 return serde_json::from_slice(&frame).map_err(|_| {
@@ -595,20 +599,27 @@ impl StdioChannel for Channel {
             }
             use base64::Engine;
             let bytes = base64::engine::general_purpose::STANDARD
-                .decode(view["stdout"]["data_base64"].as_str().unwrap_or(""))
+                .decode(
+                    view.pointer("/stdout/data_base64")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
                 .map_err(tool_error)?;
-            cursor.0 = view["stdout"]["next_cursor"]
-                .as_u64()
+            cursor.0 = view
+                .pointer("/stdout/next_cursor")
+                .and_then(Value::as_u64)
                 .ok_or_else(|| tool_error("invalid stdio cursor"))?;
             cursor.1.extend(bytes);
             if cursor.1.contains(&b'\n') {
                 continue;
             }
-            if view["eof"].as_bool() == Some(true) {
+            if view.get("eof").and_then(Value::as_bool) == Some(true) {
                 return Err(tool_error(format!(
                     "MCP stdio ended (code {}): {}",
-                    view["exit_code"],
-                    view["stderr"]["text"].as_str().unwrap_or("")
+                    view.get("exit_code").unwrap_or(&Value::Null),
+                    view.pointer("/stderr/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
                 )));
             }
         }

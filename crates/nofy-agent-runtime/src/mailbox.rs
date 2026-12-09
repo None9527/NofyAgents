@@ -387,8 +387,10 @@ pub(crate) fn finish_user_command(
         .len()
         .checked_sub(1)
         .ok_or_else(|| Error::Checkpoint("user command has no result".into()))?;
-    if !matches!(&state.messages[index], crate::Message::Tool {call_id: result,..} if result == call_id)
-    {
+    if !matches!(
+        state.messages.get(index),
+        Some(crate::Message::Tool { call_id: result, .. }) if result == call_id
+    ) {
         return Err(Error::Checkpoint(
             "user command result is not paired".into(),
         ));
@@ -397,7 +399,7 @@ pub(crate) fn finish_user_command(
         .input_progress
         .command
         .take()
-        .expect("validated command");
+        .ok_or_else(|| Error::Checkpoint("pending user command missing".into()))?;
     state.hook_progress.synthetic_inputs.push(index);
     state
         .input_progress

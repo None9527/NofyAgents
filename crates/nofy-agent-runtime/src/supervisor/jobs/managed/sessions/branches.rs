@@ -138,7 +138,11 @@ fn history(record: &ExecutionRecord, through: Option<usize>) -> Result<Vec<crate
             "fork message boundary is outside history".into(),
         ));
     }
-    let messages = state.messages[..end].to_vec();
+    let messages = state
+        .messages
+        .get(..end)
+        .ok_or_else(|| Error::Composition("fork message boundary is outside history".into()))?
+        .to_vec();
     if opaque_turn_boundary(&state.messages, end)? {
         // Native calls can live entirely inside Opaque messages. The closed
         // source proves their effects settled; never parse provider internals.
@@ -186,13 +190,15 @@ fn history(record: &ExecutionRecord, through: Option<usize>) -> Result<Vec<crate
 }
 
 fn opaque_turn_boundary(messages: &[crate::Message], end: usize) -> Result<bool, Error> {
-    let opaque = messages[..end]
+    let opaque = messages
+        .get(..end)
+        .unwrap_or(&[])
         .iter()
         .any(|m| matches!(m, crate::Message::Opaque { .. }));
     if opaque
-        && end < messages.len()
+        && let Some(next) = messages.get(end)
         && !matches!(
-            messages[end],
+            next,
             crate::Message::User { .. } | crate::Message::UserParts { .. }
         )
     {

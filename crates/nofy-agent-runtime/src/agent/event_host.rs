@@ -36,7 +36,10 @@ impl Agent {
         context: &RunContext,
         resume: bool,
     ) -> Result<(), Error> {
-        let event = self.event_program.as_ref().expect("event program");
+        let event = self
+            .event_program
+            .as_ref()
+            .ok_or_else(|| Error::Composition("event program is not bound".into()))?;
         if resume {
             if state.execution_run_id.as_deref() != Some(&context.run_id) {
                 return Err(Error::Checkpoint(
@@ -79,7 +82,11 @@ impl AgentHost<'_> {
                 state: self.state.clone(),
             }));
         }
-        let event = self.agent.event_program.as_ref().expect("event program");
+        let event = self
+            .agent
+            .event_program
+            .as_ref()
+            .ok_or_else(|| Error::Composition("event program is not bound".into()))?;
         let fact = self
             .state
             .hook_progress
@@ -111,7 +118,7 @@ impl AgentHost<'_> {
             .agent
             .hooks
             .as_ref()
-            .expect("event bus")
+            .ok_or_else(|| Error::Composition("event hook bus is not installed".into()))?
             .emit(
                 &event.declaration.owner,
                 &fact.name,

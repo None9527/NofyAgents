@@ -62,7 +62,10 @@ impl<'a> ModuleBuildContext<'a> {
             required_governance: self.registry.required_governance.clone(),
         };
         for reference in self.closure()? {
-            registry.define(self.registry.definitions[&reference].clone())?;
+            let definition = self.registry.definitions.get(&reference).ok_or_else(|| {
+                Error::Composition(format!("composite dependency missing: {}", reference.key()))
+            })?;
+            registry.define(definition.clone())?;
         }
         Ok(registry)
     }

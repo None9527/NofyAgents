@@ -286,7 +286,7 @@ impl MemoryAccess {
             .register_operation(operation_id, "topic_delete", now)?;
 
         std::fs::remove_file(&target)?;
-        atomic_file::sync_parent_directory(target.parent().expect("validated topic parent"))?;
+        atomic_file::sync_parent_directory(nofy_fs::path::parent_checked(&target)?)?;
         if let Err(error) =
             self.state
                 .record_operation_phase(operation_id, OperationPhase::CanonicalCommitted, now)
@@ -464,9 +464,7 @@ fn restore_manifest(path: &Path, previous: Option<&[u8]>) -> std::io::Result<()>
     match previous {
         Some(bytes) => atomic_file::replace(path, bytes),
         None => match std::fs::remove_file(path) {
-            Ok(()) => atomic_file::sync_parent_directory(
-                path.parent().expect("manifest always has a parent"),
-            ),
+            Ok(()) => atomic_file::sync_parent_directory(nofy_fs::path::parent_checked(path)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         },
@@ -474,8 +472,8 @@ fn restore_manifest(path: &Path, previous: Option<&[u8]>) -> std::io::Result<()>
 }
 
 fn sync_rename(previous: &Path, next: &Path) -> std::io::Result<()> {
-    let previous_parent = previous.parent().expect("validated topic parent");
-    let next_parent = next.parent().expect("validated topic parent");
+    let previous_parent = nofy_fs::path::parent_checked(previous)?;
+    let next_parent = nofy_fs::path::parent_checked(next)?;
     atomic_file::sync_parent_directory(previous_parent)?;
     if previous_parent != next_parent {
         atomic_file::sync_parent_directory(next_parent)?;

@@ -93,8 +93,13 @@ pub struct HumanResponse {
     pub value: Value,
 }
 
-pub(super) fn graph_key(thread: &str, run: &str, reference: &crate::registry::ModuleRef) -> String {
-    serde_json::to_string(&("workflow-graph-v1", thread, run, reference)).expect("workflow key")
+pub(super) fn graph_key(
+    thread: &str,
+    run: &str,
+    reference: &crate::registry::ModuleRef,
+) -> Result<String, Error> {
+    serde_json::to_string(&("workflow-graph-v1", thread, run, reference))
+        .map_err(|e| Error::Checkpoint(e.to_string()))
 }
 pub(super) fn validate_state(
     state: &WorkflowProgress,

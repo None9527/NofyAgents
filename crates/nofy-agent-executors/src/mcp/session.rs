@@ -94,7 +94,7 @@ impl Session {
                 limit,
             )
             .await?;
-        if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL)
+        let server = if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL)
             || !result
                 .pointer("/capabilities/tools")
                 .is_some_and(Value::is_object)
@@ -106,6 +106,11 @@ impl Session {
                 .pointer("/serverInfo/version")
                 .is_some_and(Value::is_string)
         {
+            None
+        } else {
+            result.get("serverInfo").cloned()
+        };
+        let Some(server) = server else {
             if new_session.is_some() {
                 self.connection.close(new_session, Some(context.clone()));
             }
@@ -115,8 +120,7 @@ impl Session {
             return Err(protocol(
                 "MCP initialize requires the supported version, tools capability and server identity",
             ));
-        }
-        let server = result["serverInfo"].clone();
+        };
         // Server instructions are data, never implicitly installed as a Prompt.
         if let Err(error) = self
             .connection

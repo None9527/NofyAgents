@@ -101,7 +101,10 @@ impl AgentHost<'_> {
             self.reject_hook_tool(&call, reason, "validation").await?;
             return Ok(Step::Continue);
         }
-        let dispatch = entry.expect("validated catalog entry").dispatch.clone();
+        let dispatch = entry
+            .ok_or_else(|| Error::Tool(format!("unknown tool: {}", call.name)))?
+            .dispatch
+            .clone();
         if let Some(control) = self
             .run_recipe(crate::recipe::Boundary::BeforeTool, Some(call.clone()))
             .await?
@@ -129,7 +132,7 @@ impl AgentHost<'_> {
                 let session_control = match dispatch.recovery_identity().as_deref() {
                     Some("agent-messages/v1") => true,
                     Some("agent-tasks/v1") => matches!(
-                        call.arguments["action"].as_str(),
+                        call.arguments.get("action").and_then(Value::as_str),
                         Some("poll" | "list" | "wait" | "cancel")
                     ),
                     _ => false,

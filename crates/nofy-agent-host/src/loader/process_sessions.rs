@@ -144,8 +144,10 @@ impl Record {
             }
         } else {
             let skip = (cur_end - view.cursor) as usize;
-            if skip < view.data.len() {
-                buf.append(&view.data[skip..], limit);
+            if let Some(tail) = view.data.get(skip..)
+                && !tail.is_empty()
+            {
+                buf.append(tail, limit);
             }
         }
     }
@@ -505,7 +507,10 @@ impl Manager {
         }
         let manager = self.clone();
         let live = live.clone();
-        let _gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(_gate) = self.0.gate.lock() else {
+            live.persist_scheduled.store(false, Ordering::Release);
+            return;
+        };
         if self.0.stop.is_cancelled() {
             live.persist_scheduled.store(false, Ordering::Release);
             return;
@@ -776,8 +781,7 @@ impl Manager {
     }
 
     async fn mark_failed(&self, live: &Arc<Live>, message: &str) {
-        {
-            let mut rec = live.record.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut rec) = live.record.lock() {
             rec.state = "failed".into();
             rec.finished_at_ms = Some(now_ms());
             rec.error = Some(message.to_string());
@@ -1076,25 +1080,29 @@ impl Manager {
     }
 
     pub fn shutdown(&self) {
-        let _gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = self.0.gate.lock().ok();
         self.0.stop.cancel();
         self.0.tasks.close();
     }
 
     pub async fn drain(&self) -> Result<()> {
-        self.shutdown();
+        {
+            let _gate = self.0.gate.lock().map_err(unavailable)?;
+            self.0.stop.cancel();
+            self.0.tasks.close();
+        }
         // Close non-surviving sessions inside `nofy-proc-daemon` while leaving
         // `survive_host_restart: true` PTYs completely untouched!
         if let Some(daemon) = &self.0.daemon {
             let _ = daemon.cleanup_ephemeral().await;
         }
         let entries: Vec<Arc<Live>> = {
-            let guard = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.0.entries.lock().map_err(unavailable)?;
             guard.values().cloned().collect()
         };
         for live in entries {
             let is_ephemeral_active = {
-                let mut rec = live.record.lock().unwrap_or_else(|e| e.into_inner());
+                let mut rec = live.record.lock().map_err(unavailable)?;
                 if !rec.is_terminal() && !rec.survive_host_restart {
                     rec.state = "closed".into();
                     rec.finished_at_ms = Some(now_ms());

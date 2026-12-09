@@ -504,7 +504,7 @@ async fn missing_settled_failure_proof_requires_recovery_before_retry_and_never_
     let path = temp.path().join("runtime.db");
     let store = SqliteStore::open(&path).unwrap();
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("CREATE TRIGGER lose_failure_proof BEFORE INSERT ON agent_runtime_checkpoints WHEN NEW.key LIKE '[\"child-controls-v1\",%' BEGIN SELECT RAISE(ABORT,'lost failure proof'); END;").unwrap();
+    sql.execute_batch("CREATE TRIGGER lose_failure_proof BEFORE INSERT ON agent_runtime_checkpoints WHEN NEW.key LIKE 'child-controls-v1:%' BEGIN SELECT RAISE(ABORT,'lost failure proof'); END;").unwrap();
     let (compiled, effects, requests, parents, _) = setup(&store, true, 1, 20, None);
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
@@ -562,7 +562,7 @@ async fn authorized_command_survives_lost_child_model_generation_commit_and_data
     );
     let command = leaf_command(&supervisor, &store, "durable-authorization").await;
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE '[\"model-recovery-v1\",%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost child model generation'); END;").unwrap();
+    sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE 'model-recovery-v1:%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost child model generation'); END;").unwrap();
     assert!(matches!(
         supervisor
             .execute_program(&compiled, RunInput::retry_model(command), context())
@@ -659,7 +659,7 @@ async fn child_retry_process_worker() {
         }
         "authorize" => {
             let sql = rusqlite::Connection::open(&path).unwrap();
-            sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE '[\"model-recovery-v1\",%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost child model generation'); END;").unwrap();
+            sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE 'model-recovery-v1:%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost child model generation'); END;").unwrap();
             let command =
                 serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                     .unwrap();
@@ -1212,7 +1212,7 @@ mod workflows {
             }
             "authorize" => {
                 let sql = rusqlite::Connection::open(&path).unwrap();
-                sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE '[\"model-recovery-v1\",%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost workflow child generation'); END;").unwrap();
+                sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE 'model-recovery-v1:%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost workflow child generation'); END;").unwrap();
                 let command =
                     serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                         .unwrap();

@@ -180,7 +180,10 @@ where
         )
         .await;
         let admission = match admission {
-            Err(Error::GovernancePaused(reason)) if reason["kind"] == "budget_uncertain" => {
+            Err(Error::GovernancePaused(reason))
+                if reason.get("kind").and_then(serde_json::Value::as_str)
+                    == Some("budget_uncertain") =>
+            {
                 evidence.note().await?;
                 return Err(Error::GovernancePaused(reason));
             }

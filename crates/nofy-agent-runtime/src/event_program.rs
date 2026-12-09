@@ -43,15 +43,9 @@ impl EventProducer {
     /// Explicit host authority for session coordinator signals only. This does
     /// not authorize publishing model, permission or tool lifecycle events.
     pub fn session() -> Self {
-        let runtime = EventCatalog::runtime();
-        Self::owned(
-            runtime_owner(),
-            ["session_idle", "session_end"]
-                .into_iter()
-                .map(|name| runtime.get(name).expect("session declaration").clone())
-                .collect(),
-        )
-        .expect("session producer")
+        Self {
+            catalog: EventCatalog::session_builtins(),
+        }
     }
     pub fn catalog(&self) -> EventCatalog {
         self.catalog.clone()
@@ -111,10 +105,11 @@ impl EventCompilationSnapshot {
 pub struct CompiledEventProgram {
     pub snapshot: EventCompilationSnapshot,
     pub(crate) agent: Agent,
+    hook_bus: HookBus,
 }
 impl CompiledEventProgram {
     pub fn hook_bus(&self) -> &HookBus {
-        self.agent.hook_bus().expect("compiled event bus")
+        &self.hook_bus
     }
     pub fn composition_identity(&self) -> &str {
         self.agent.composition_identity()
@@ -153,8 +148,13 @@ pub fn compile_event(
     }
     let resolved =
         registry.resolve_typed(&[(definition.producer.clone(), ModuleKind::EventProducer)])?;
-    let ModuleInstance::EventProducer(producer) = &resolved.instances[&definition.producer] else {
-        unreachable!("typed producer resolution")
+    let Some(ModuleInstance::EventProducer(producer)) =
+        resolved.instances.get(&definition.producer)
+    else {
+        return Err(Error::Composition(format!(
+            "event producer module missing or wrong kind: {}",
+            definition.producer.key()
+        )));
     };
     let declaration = producer
         .catalog
@@ -183,5 +183,13 @@ pub fn compile_event(
         },
         identity,
     )?;
-    Ok(CompiledEventProgram { snapshot, agent })
+    let hook_bus = agent
+        .hook_bus()
+        .cloned()
+        .ok_or_else(|| Error::Composition("compiled event program missing hook bus".into()))?;
+    Ok(CompiledEventProgram {
+        snapshot,
+        agent,
+        hook_bus,
+    })
 }

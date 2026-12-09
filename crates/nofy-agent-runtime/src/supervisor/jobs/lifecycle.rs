@@ -96,10 +96,10 @@ pub(in crate::supervisor) fn finish(
     let checkpoint = checkpoint
         .map(|payload| serde_json::from_str::<crate::Checkpoint>(&payload).map_err(db_error))
         .transpose()?;
-    let initialized = checkpoint.as_ref().is_some_and(|checkpoint| {
-        checkpoint.state.input_progress.initial.as_ref()
-            == Some(&saved.proof().expect("saved job digest"))
-    });
+    let proof = saved.proof()?;
+    let initialized = checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| checkpoint.state.input_progress.initial.as_ref() == Some(&proof));
     let safe = initialized
         && job_state == "running"
         && checkpoint

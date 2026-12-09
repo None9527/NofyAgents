@@ -3,7 +3,7 @@ use crate::durable::Lease;
 use crate::governance::{BudgetCost, BudgetReceipt, sqlite::PrimitiveState};
 
 fn command_key(root: &str, id: &str) -> String {
-    serde_json::to_string(&("hook-resolution-v1", root, id)).expect("string tuple")
+    crate::identity::key_hash("hook-resolution-v1", &[root, id])
 }
 
 #[derive(Serialize, Deserialize)]

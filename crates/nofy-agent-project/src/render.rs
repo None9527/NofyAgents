@@ -111,34 +111,35 @@ impl<'a> Renderer<'a> {
         if path.is_empty() {
             return Ok(self.settings.clone());
         }
-        if !path.starts_with('/') {
+        let Some(rest_path) = path.strip_prefix('/') else {
             return Err(Error::new(
                 "local_input",
                 "parameter must be a JSON Pointer",
             ));
-        }
-        let first = path[1..]
+        };
+        let first = rest_path
             .split('/')
             .next()
             .unwrap_or("")
             .replace("~1", "/")
             .replace("~0", "~");
-        if self.bindings.contains_key(&first) {
+        if let Some(expression) = self.bindings.get(&first).cloned() {
             if !self.ready.contains_key(&first) {
                 if !self.active.insert(first.clone()) {
                     return Err(Error::new("local_input", "cyclic parameter derivation"));
                 }
-                let expression = self.bindings[&first].clone();
                 let result = self.expand(&expression, 0).and_then(plain);
                 self.active.remove(&first);
                 let value = result?;
                 self.ready.insert(first.clone(), value);
             }
-            let suffix = &path[1..]
+            let suffix = rest_path
                 .split_once('/')
-                .map_or("".to_owned(), |(_, rest)| format!("/{rest}"));
-            return self.ready[&first]
-                .pointer(suffix)
+                .map_or_else(String::new, |(_, rest)| format!("/{rest}"));
+            return self
+                .ready
+                .get(&first)
+                .and_then(|value| value.pointer(&suffix))
                 .cloned()
                 .ok_or_else(|| Error::incomplete(format!("missing parameter {path}")));
         }
@@ -889,21 +890,25 @@ fn missing_settings(
             } else {
                 break;
             };
-        if found.iter().any(|f| f["path"] == path) {
+        if found
+            .iter()
+            .any(|f| f.get("path").and_then(Value::as_str) == Some(path.as_str()))
+        {
             break;
         }
         let node = schema_node(&schema, &path);
-        let mut entry = json!({"path": path});
+        let mut entry = Map::new();
+        entry.insert("path".into(), json!(path));
         if let Some(kind) = node.and_then(|n| n.get("type")) {
-            entry["type"] = kind.clone();
+            entry.insert("type".into(), kind.clone());
         }
         if let Some(text) = node.and_then(|n| n.get("description")) {
-            entry["description"] = text.clone();
+            entry.insert("description".into(), text.clone());
         }
         if let Some(list) = alternatives {
-            entry["any_of"] = json!(list);
+            entry.insert("any_of".into(), json!(list));
         }
-        found.push(entry);
+        found.push(Value::Object(entry));
         if !set_at(&mut stand_in, &path, stand_in_for(node)) {
             break;
         }
@@ -949,8 +954,9 @@ pub fn inspect(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
 }
 pub fn build(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
     let readiness = inspect(source, kinds)?;
-    if !readiness["missing_slots"]
-        .as_array()
+    if !readiness
+        .get("missing_slots")
+        .and_then(Value::as_array)
         .is_some_and(Vec::is_empty)
     {
         let mut e = Error::incomplete("Agent model/prompt slots are missing");
@@ -958,9 +964,15 @@ pub fn build(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
         return Err(e);
     }
     let system = render(source, kinds)?;
+    let system_name = system.get("name").cloned().unwrap_or(Value::Null);
+    let programs = system
+        .get("programs")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
     let value = json!({"format":"nofy.deployment/v2","system":system,"runtime_sources":[]});
     Ok(
-        json!({"deployment_json":serde_json::to_string_pretty(&value)?,"source_digest":source.digest()?,"system":value["system"]["name"],"programs":value["system"]["programs"].as_object().map(|m|m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()}),
+        json!({"deployment_json":serde_json::to_string_pretty(&value)?,"source_digest":source.digest()?,"system":system_name,"programs":programs}),
     )
 }
 pub(crate) fn module_dependencies(value: &Value) -> BTreeSet<String> {

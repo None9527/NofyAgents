@@ -95,13 +95,10 @@ impl ModelRecovery {
         Self {
             evidence_lock: Arc::new(tokio::sync::Mutex::new(())),
             store,
-            key: serde_json::to_string(&(
+            key: crate::identity::key_hash(
                 "model-recovery-v1",
-                composition,
-                &context.thread_id,
-                &context.run_id,
-            ))
-            .expect("string tuple"),
+                &[composition, &context.thread_id, &context.run_id],
+            ),
             composition: composition.into(),
             thread_id: context.thread_id.clone(),
             run_id: context.run_id.clone(),

@@ -12,9 +12,11 @@ const _: () = assert!(NUDGE_AFTER_IDENTICAL_TOOL_CALLS < MAX_CONSECUTIVE_IDENTIC
 fn hash_step_signature(signature: &str) -> u64 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(signature.as_bytes());
-    u64::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    let mut prefix = [0u8; 8];
+    for (dst, src) in prefix.iter_mut().zip(digest.iter()) {
+        *dst = *src;
+    }
+    u64::from_le_bytes(prefix)
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

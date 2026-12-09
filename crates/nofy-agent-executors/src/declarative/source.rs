@@ -145,13 +145,11 @@ impl ToolSource for HttpSource {
         )?;
         // Discovery is a repeatable resource read. Business calls below use the
         // ordinary runtime tool admission, receipt and uncertain-effect rail.
+        let catalog_tool_id =
+            ToolId::new("catalog_list").map_err(|e| crate::composition(e.to_string()))?;
         let output = nofy_agent_runtime::governance::await_resource(context, async {
             query
-                .call_terminal(
-                    ToolId::new("catalog_list").expect("static tool ID"),
-                    json!({}),
-                    call_context,
-                )
+                .call_terminal(catalog_tool_id, json!({}), call_context)
                 .await
                 .map_err(|e| Error::Tool(e.to_string()))
         })

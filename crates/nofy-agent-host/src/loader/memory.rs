@@ -116,7 +116,7 @@ impl Backend {
 }
 fn schema() -> Value {
     let unit = json!({"type":"number","minimum":0,"maximum":1});
-    let mut schema = json!({"type":"object","additionalProperties":false,"required":["namespace","project_id"],"properties":{
+    json!({"type":"object","additionalProperties":false,"required":["namespace","project_id"],"properties":{
         "namespace":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"},
         "project_id":{"type":"string","minLength":36,"maxLength":36},
         "embedding_dimensions":{"type":"integer","minimum":1,"maximum":4096},
@@ -127,12 +127,12 @@ fn schema() -> Value {
             "temporal_decay":{"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"half_life_days":{"type":"number","exclusiveMinimum":0,"maximum":365000}}},
             "mmr":{"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"lambda":unit}},
             "source_weights":{"type":"object","maxProperties":64,"propertyNames":{"minLength":1,"maxLength":128},"additionalProperties":{"type":"number","minimum":0,"maximum":100}}
-        }}
-    }});
-    schema["properties"]["undo_limits"] = json!({"type":"object","additionalProperties":false,"properties":{
+        }},
+        "undo_limits":{"type":"object","additionalProperties":false,"properties":{
             "max_pending":{"type":"integer","minimum":1,"maximum":65536},
-            "max_bytes":{"type":"integer","minimum":4096,"maximum":1073741824}}});
-    schema
+            "max_bytes":{"type":"integer","minimum":4096,"maximum":1073741824}
+        }}
+    }})
 }
 #[async_trait::async_trait]
 impl MemoryProvider for Provider {

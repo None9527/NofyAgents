@@ -341,7 +341,9 @@ impl WorkflowSpec {
                 }
                 let mut parents: BTreeSet<String> = node.needs.iter().cloned().collect();
                 for need in &node.needs {
-                    parents.extend(ancestors[need].iter().cloned());
+                    if let Some(prev) = ancestors.get(need) {
+                        parents.extend(prev.iter().cloned());
+                    }
                 }
                 let mut refs = node.input.references()?;
                 if let Some(when) = &node.when {

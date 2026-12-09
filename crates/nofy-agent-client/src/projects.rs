@@ -25,7 +25,7 @@ impl Engine {
         let mut selection =
             json!({"preset":text(default,"id")?,"version":text(default,"version")?});
         if let Some(agent) = input.get("agent") {
-            selection["agent"] = agent.clone();
+            set_field(&mut selection, "agent", agent.clone());
         }
         self.template_source(&selection).await
     }
@@ -68,14 +68,18 @@ impl Engine {
             .get("target")
             .ok_or_else(|| Error::new("local_input", "source target is required"))?;
         match text(target, "kind")? {
-            "source" => Ok((serde_json::from_value(target["source"].clone())?, None)),
+            "source" => Ok((
+                serde_json::from_value(target.get("source").cloned().unwrap_or(Value::Null))?,
+                None,
+            )),
             "project" => {
                 let view = self
                     .client
                     .get(&["api", "v1", "projects", text(target, "project_id")?])
                     .await?
                     .value()?;
-                let source = serde_json::from_value(view["source"].clone())?;
+                let source =
+                    serde_json::from_value(view.get("source").cloned().unwrap_or(Value::Null))?;
                 Ok((source, Some(view)))
             }
             _ => Err(Error::new("local_input", "invalid source target")),
@@ -86,9 +90,15 @@ impl Engine {
         // `tools` needs live factory metadata to choose its typed Agent slot.
         let doc = source.json(&source.declaration)?;
         let needs_kinds = !nofy_agent_project::repository::imports(source)?.is_empty()
-            || doc.get("system").unwrap_or(&doc)["programs"]
-                .as_object()
-                .is_some_and(|p| p.values().any(|p| p["definition"].get("tools").is_some()));
+            || doc
+                .get("system")
+                .unwrap_or(&doc)
+                .get("programs")
+                .and_then(Value::as_object)
+                .is_some_and(|p| {
+                    p.values()
+                        .any(|p| p.get("definition").and_then(|d| d.get("tools")).is_some())
+                });
         if !needs_kinds || self.offline {
             return Ok(FactoryKinds::new());
         }
@@ -117,7 +127,7 @@ impl Engine {
             let mut out = Envelope::ok(op, json!({"source":source,"inspection":inspection}));
             out.refs.insert(
                 "source_digest".into(),
-                identity(&inspection["source_digest"]),
+                inspection.get("source_digest").and_then(identity),
             );
             return Ok(out);
         }
@@ -128,14 +138,23 @@ impl Engine {
                 .await?
                 .value()?;
             let mut agents = vec![];
-            for project in response["projects"].as_array().into_iter().flatten() {
-                let source: Source = serde_json::from_value(project["source"].clone())?;
+            for project in response
+                .get("projects")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let source: Source =
+                    serde_json::from_value(project.get("source").cloned().unwrap_or(Value::Null))?;
                 for agent in nofy_agent_project::agent_names(&source)? {
-                    agents.push(json!({"agent":agent,"project_id":project["project_id"],"source_revision":project["revision"],"source_digest":project["source_digest"],"inspection":project["inspection"]}));
+                    agents.push(json!({"agent":agent,"project_id":project.get("project_id"),"source_revision":project.get("revision"),"source_digest":project.get("source_digest"),"inspection":project.get("inspection")}));
                 }
             }
             let mut out = Envelope::ok(op, json!({"agents":agents}));
-            out.next_cursor = response["next_cursor"].as_str().map(str::to_owned);
+            out.next_cursor = response
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             return Ok(out);
         }
         if op == "agent.create" && input.get("target").is_none() {
@@ -143,7 +162,7 @@ impl Engine {
                 let source: Source = serde_json::from_value(s.clone())?;
                 if !nofy_agent_project::agent_names(&source)?
                     .iter()
-                    .any(|id| Some(id.as_str()) == input["agent"].as_str())
+                    .any(|id| Some(id.as_str()) == input.get("agent").and_then(Value::as_str))
                 {
                     return Err(Error::new(
                         "local_input",
@@ -154,13 +173,17 @@ impl Engine {
             } else {
                 self.template_source(input).await?
             };
-            let body = json!({"project_id":input.get("project_id").unwrap_or(&input["agent"]),"agent":input["agent"],"source":source,"expected_revision":input.get("expected_revision").cloned().unwrap_or(Value::Null)});
+            let body = json!({"project_id":input.get("project_id").or_else(|| input.get("agent")),"agent":input.get("agent"),"source":source,"expected_revision":input.get("expected_revision").cloned().unwrap_or(Value::Null)});
             let view = self
                 .client
                 .send("POST", &["api", "v1", "projects"], &body)
                 .await?
                 .value()?;
-            return Ok(project_envelope(op, view, input["include_source"] == true));
+            return Ok(project_envelope(
+                op,
+                view,
+                input.get("include_source").and_then(Value::as_bool) == Some(true),
+            ));
         }
         let (mut source, project) = self.source(input).await?;
         let kinds = if op == "project.pack" {
@@ -171,8 +194,14 @@ impl Engine {
         let mut captured = std::collections::BTreeMap::new();
         captured.insert("source_digest".to_owned(), Some(source.digest()?));
         if let Some(project) = &project {
-            captured.insert("project_id".to_owned(), identity(&project["project_id"]));
-            captured.insert("source_revision".to_owned(), identity(&project["revision"]));
+            captured.insert(
+                "project_id".to_owned(),
+                project.get("project_id").and_then(identity),
+            );
+            captured.insert(
+                "source_revision".to_owned(),
+                project.get("revision").and_then(identity),
+            );
         }
         let original_digest = source.digest()?;
         if matches!(
@@ -196,7 +225,7 @@ impl Engine {
                     check_agent(&source, text(input, "agent")?)?;
                 }
                 let mut built = nofy_agent_project::build(&source, &kinds)?;
-                built["source_digest"] = json!(original_digest);
+                set_field(&mut built, "source_digest", json!(original_digest));
                 Ok(Envelope::ok(op, built))
             }
             "project.pack" => {
@@ -210,7 +239,7 @@ impl Engine {
                     .await?
                     .value()?;
                 let mut out = Envelope::ok(op, archive.clone());
-                if let Some(digest) = archive["source_digest"].as_str() {
+                if let Some(digest) = archive.get("source_digest").and_then(Value::as_str) {
                     out.refs.insert("source_digest".into(), Some(digest.into()));
                 }
                 out.refs.insert(
@@ -222,14 +251,22 @@ impl Engine {
             "agent.inspect" | "agent.module.list" | "agent.module.inspect" => {
                 let mut data = nofy_agent_project::edit(&mut source, op, input, &kinds)?;
                 if op == "agent.inspect" {
-                    data["inspection"] = self.inspect_source(&source, &kinds).await?;
+                    set_field(
+                        &mut data,
+                        "inspection",
+                        self.inspect_source(&source, &kinds).await?,
+                    );
                 }
                 let mut out = Envelope::ok(op, data);
                 if let Some(project) = project {
-                    out.refs
-                        .insert("project_id".into(), identity(&project["project_id"]));
-                    out.refs
-                        .insert("source_revision".into(), identity(&project["revision"]));
+                    out.refs.insert(
+                        "project_id".into(),
+                        project.get("project_id").and_then(identity),
+                    );
+                    out.refs.insert(
+                        "source_revision".into(),
+                        project.get("revision").and_then(identity),
+                    );
                 }
                 out.refs
                     .insert("source_digest".into(), Some(source.digest()?));
@@ -256,9 +293,12 @@ impl Engine {
                         .send("POST", &["api", "v1", "validate"], &document)
                         .await?
                         .value()?;
-                    let name = validated["document"]["name"].as_str().ok_or_else(|| {
-                        Error::new("unsupported_protocol", "validated system name missing")
-                    })?;
+                    let name = validated
+                        .pointer("/document/name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            Error::new("unsupported_protocol", "validated system name missing")
+                        })?;
                     let active = match self
                         .client
                         .get(&["api", "v1", "systems", name, "active"])
@@ -268,23 +308,24 @@ impl Engine {
                         Err(e) if e.code == "not_found" => Value::Null,
                         Err(e) => return Err(e),
                     };
-                    let previous = if let Some(release) = active["release"].as_str() {
-                        self.client
-                            .get(&["api", "v1", "releases", release])
-                            .await?
-                            .value()?
-                    } else {
-                        Value::Null
-                    };
+                    let previous =
+                        if let Some(release) = active.get("release").and_then(Value::as_str) {
+                            self.client
+                                .get(&["api", "v1", "releases", release])
+                                .await?
+                                .value()?
+                        } else {
+                            Value::Null
+                        };
                     let mut out = Envelope::ok(
                         op,
-                        json!({"system":name,"candidate_release":validated["digest"],"expected_generation":identity(&active["generation"]),"published":false,"changes":structural_diff(&previous["document"],&validated["document"])}),
+                        json!({"system":name,"candidate_release":validated.get("digest"),"expected_generation":active.get("generation").and_then(identity),"published":false,"changes":structural_diff(previous.get("document").unwrap_or(&Value::Null),validated.get("document").unwrap_or(&Value::Null))}),
                     );
                     out.refs.extend(captured);
                     return Ok(out);
                 }
                 if document.pointer("/system/name").and_then(Value::as_str)
-                    != input["system"].as_str()
+                    != input.get("system").and_then(Value::as_str)
                 {
                     return Err(Error::new(
                         "local_input",
@@ -302,7 +343,9 @@ impl Engine {
                     .ok_or_else(|| {
                         Error::new("unsupported_protocol", "publication release missing")
                     })?;
-                let apply = json!({"command_id":input["command_id"],"system":input["system"],"release":release,"expected_generation":exact(&input["expected_generation"])?});
+                let apply = json!({"command_id":input.get("command_id"),"system":input.get("system"),"release":release,"expected_generation":exact(input.get("expected_generation").unwrap_or(&Value::Null))?});
+                let include_publication =
+                    input.get("include_publication").and_then(Value::as_bool) == Some(true);
                 match self
                     .client
                     .send("POST", &["api", "v1", "apply"], &apply)
@@ -311,22 +354,36 @@ impl Engine {
                     Ok(receipt) => {
                         let mut out = native("system.apply", receipt)?;
                         out.operation = op.into();
-                        out.data["publication"] = json!({"release":release,"catalog_revision":identity(&published["created_revision"]),"read":{"operation":"system.export","arguments":{"release":release}}});
-                        if input["include_publication"] == true {
-                            out.data["publication_json"] = json!(publication.text);
+                        set_field(
+                            &mut out.data,
+                            "publication",
+                            json!({"release":release,"catalog_revision":published.get("created_revision").and_then(identity),"read":{"operation":"system.export","arguments":{"release":release}}}),
+                        );
+                        if include_publication {
+                            set_field(&mut out.data, "publication_json", json!(publication.text));
                         }
                         Ok(out)
                     }
                     Err(mut e) => {
                         e.refs.insert("release".into(), Some(release.into()));
-                        e.refs
-                            .insert("command_id".into(), identity(&input["command_id"]));
-                        e.details["completed_stages"] = json!(["build", "publish"]);
-                        e.details["publication"] = json!({"release":release,"catalog_revision":identity(&published["created_revision"]),"read":{"operation":"system.export","arguments":{"release":release}}});
-                        if input["include_publication"] == true {
-                            e.details["publication_json"] = json!(publication.text);
+                        e.refs.insert(
+                            "command_id".into(),
+                            input.get("command_id").and_then(identity),
+                        );
+                        set_field(
+                            &mut e.details,
+                            "completed_stages",
+                            json!(["build", "publish"]),
+                        );
+                        set_field(
+                            &mut e.details,
+                            "publication",
+                            json!({"release":release,"catalog_revision":published.get("created_revision").and_then(identity),"read":{"operation":"system.export","arguments":{"release":release}}}),
+                        );
+                        if include_publication {
+                            set_field(&mut e.details, "publication_json", json!(publication.text));
                         }
-                        e.details["pending_stage"] = json!("apply");
+                        set_field(&mut e.details, "pending_stage", json!("apply"));
                         Err(e)
                     }
                 }
@@ -342,7 +399,7 @@ impl Engine {
             | "agent.module.remove"
             | "agent.module.use"
             | "agent.module.unuse" => {
-                let target = &input["target"];
+                let target = input.get("target").unwrap_or(&Value::Null);
                 match text(target, "kind")? {
                     "source" => {
                         if source.digest()?.as_str() != text(target, "expected_digest")? {
@@ -372,9 +429,9 @@ impl Engine {
                 };
                 if let Some(project) = project {
                     if !imported.is_empty() {
-                        input["imported_modules"] = json!(imported);
+                        set_field(&mut input, "imported_modules", json!(imported));
                     }
-                    let body = json!({"expected_revision":target["expected_revision"],"operation":op,"input":input});
+                    let body = json!({"expected_revision":target.get("expected_revision"),"operation":op,"input":input});
                     let view = self
                         .client
                         .send(
@@ -390,7 +447,11 @@ impl Engine {
                         )
                         .await?
                         .value()?;
-                    Ok(project_envelope(op, view, input["include_source"] == true))
+                    Ok(project_envelope(
+                        op,
+                        view,
+                        input.get("include_source").and_then(Value::as_bool) == Some(true),
+                    ))
                 } else {
                     nofy_agent_project::import_modules(&mut source, &imported)?;
                     match op {
@@ -459,12 +520,11 @@ impl Engine {
             ));
         }
         let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
-        if parts.len() != 4 || parts[1] != "modules" {
+        let [release, "modules", mod_id, mod_version] = parts.as_slice() else {
             return Err(Error::new("local_input", "invalid release module URI"));
-        }
+        };
         let decode = |s: &str| -> Result<String> { percent_decode(s) };
-        let release = parts[0];
-        let reference = json!({"id":decode(parts[2])?,"version":decode(parts[3])?});
+        let reference = json!({"id":decode(mod_id)?,"version":decode(mod_version)?});
         let bundle = self
             .client
             .get(&["api", "v1", "releases", release])
@@ -486,18 +546,22 @@ impl Engine {
             }
             let m = definitions
                 .iter()
-                .find(|m| m["reference"] == r)
+                .find(|m| m.get("reference") == Some(&r))
                 .ok_or_else(|| Error::new("not_found", "release module dependency is absent"))?;
-            if let Some(deps) = m["dependencies"].as_object() {
+            if let Some(deps) = m.get("dependencies").and_then(Value::as_object) {
                 todo.extend(deps.values().cloned());
             }
             out.push(m.clone());
         }
-        input["module_ref"] = json!(format!(
-            "{}@{}",
-            text(&reference, "id")?,
-            text(&reference, "version")?
-        ));
+        set_field(
+            input,
+            "module_ref",
+            json!(format!(
+                "{}@{}",
+                text(&reference, "id")?,
+                text(&reference, "version")?
+            )),
+        );
         Ok(out)
     }
 }
@@ -516,7 +580,12 @@ fn project_envelope(op: &str, mut view: Value, include_source: bool) -> Envelope
         if let Some(object) = view.as_object_mut() {
             object.remove("source");
         }
-        view["source_read"] = json!({"operation":"agent.export","arguments":{"target":{"kind":"project","project_id":view["project_id"]}}});
+        let project_id = view.get("project_id").cloned();
+        set_field(
+            &mut view,
+            "source_read",
+            json!({"operation":"agent.export","arguments":{"target":{"kind":"project","project_id":project_id}}}),
+        );
     }
     let mut out = Envelope::ok(op, view);
     for (key, field) in [
@@ -524,7 +593,8 @@ fn project_envelope(op: &str, mut view: Value, include_source: bool) -> Envelope
         ("source_revision", "revision"),
         ("source_digest", "source_digest"),
     ] {
-        out.refs.insert(key.into(), identity(&out.data[field]));
+        out.refs
+            .insert(key.into(), out.data.get(field).and_then(identity));
     }
     out
 }
@@ -554,10 +624,10 @@ fn structural_diff(before: &Value, after: &Value) -> Value {
 }
 fn percent_decode(s: &str) -> Result<String> {
     let b = s.as_bytes();
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
+    while let Some(&byte) = b.get(i) {
+        if byte == b'%' {
             // Work on bytes: slicing the `str` here would panic when a
             // multi-byte character follows the `%`.
             let digit = |at: usize| b.get(at).and_then(|d| char::from(*d).to_digit(16));
@@ -567,7 +637,7 @@ fn percent_decode(s: &str) -> Result<String> {
             out.push((high * 16 + low) as u8);
             i += 3;
         } else {
-            out.push(b[i]);
+            out.push(byte);
             i += 1;
         }
     }

@@ -100,8 +100,11 @@ fn select(
             ));
         }
         let resolved = registry.resolve_typed(&[(reference.clone(), ModuleKind::Resource)])?;
-        let ModuleInstance::Resource(resource) = &resolved.instances[reference] else {
-            unreachable!("typed resource")
+        let Some(ModuleInstance::Resource(resource)) = resolved.instances.get(reference) else {
+            return Err(Error::Composition(format!(
+                "human path resource missing or wrong kind: {}",
+                reference.key()
+            )));
         };
         let workflow = resource
             .get::<CompiledWorkflow>()
@@ -119,7 +122,9 @@ fn select(
             &workflow.snapshot.required_governance,
         )?;
     }
-    unreachable!("nonempty bounded workflow path")
+    Err(Error::Composition(
+        "human workflow path cannot be empty".into(),
+    ))
 }
 
 pub(super) async fn respond(
@@ -137,7 +142,7 @@ pub(super) async fn respond(
         ..
     } = &action.command
     else {
-        unreachable!("human command")
+        return Err(Error::Composition("expected human managed command".into()));
     };
     let store = supervisor.store.guarded(lease);
     let root = store

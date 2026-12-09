@@ -63,7 +63,7 @@ pub struct ChildRunRecord {
 }
 
 fn child_key(root: &str, child: &str) -> String {
-    serde_json::to_string(&(root, child)).expect("child key contains strings")
+    serde_json::json!([root, child]).to_string()
 }
 fn outcome_status(outcome: &RunOutcome) -> &'static str {
     match outcome {

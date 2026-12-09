@@ -421,12 +421,16 @@ impl AgentHost<'_> {
             });
             self.commit().await?;
         }
-        let mut payload = json!({"call":call});
+        let mut payload = serde_json::Map::from_iter([("call".into(), json!(call))]);
         if let Some(command) = &self.state.input_progress.command
             && command.call.id == call.id
         {
-            payload["input_source"] = json!({"kind":"user_command","input_id":command.delivery.envelope.input_id,"sequence":command.delivery.sequence});
+            payload.insert(
+                "input_source".into(),
+                json!({"kind":"user_command","input_id":command.delivery.envelope.input_id,"sequence":command.delivery.sequence}),
+            );
         }
+        let payload = Value::Object(payload);
         let result = self
             .hook(
                 "before_tool",

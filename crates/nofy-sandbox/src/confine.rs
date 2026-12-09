@@ -441,15 +441,16 @@ pub fn std_command(
     #[cfg(target_os = "linux")]
     if confined.args.first().and_then(|s| s.to_str()) == Some(isolation::WORKER_ARG)
         && confined.args.len() >= 3
+        && let Some(wire_arg) = confined.args.get_mut(1)
     {
-        let mut wire = confined.args[1].as_encoded_bytes().to_vec();
+        let mut wire = wire_arg.as_encoded_bytes().to_vec();
         match isolation::attach_profile_fd(&mut command, &wire) {
             Ok(token) => {
-                confined.args[1] = token;
+                *wire_arg = token;
             }
             Err(error) => {
                 let code = error.raw_os_error().unwrap_or(libc::EIO);
-                confined.args[1] = OsString::from("fd:invalid");
+                *wire_arg = OsString::from("fd:invalid");
                 use std::os::unix::process::CommandExt;
                 // SAFETY: Returns a constant OS error between fork and exec without
                 // allocating, ensuring fail-closed refusal if profile FD setup fails.
@@ -588,11 +589,11 @@ pub mod seatbelt {
             return;
         };
         let parts: Vec<&str> = relative.split('/').collect();
-        if parts.len() <= 1 {
+        let Some((_, ancestors)) = parts.split_last() else {
             return;
-        }
+        };
         let mut prefix = root.to_owned();
-        for component in &parts[..parts.len() - 1] {
+        for component in ancestors {
             prefix.push('/');
             prefix.push_str(component);
             out.insert(prefix.clone());

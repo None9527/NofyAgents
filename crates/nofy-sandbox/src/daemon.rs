@@ -254,21 +254,43 @@ pub fn run_daemon(config: DaemonConfig) -> Result<()> {
                             .map(|d| d.exists())
                             .unwrap_or(true);
                         if !sock_ok || !dir_ok {
-                            watch_state.cancel_all_sessions(true);
+                            if let Err(err) = watch_state.cancel_all_sessions(true) {
+                                eprintln!(
+                                    "nofy-proc-daemon: watchdog failed to cancel sessions: {err}"
+                                );
+                            }
                             watch_state.stop.cancel();
                             break;
                         }
-                        watch_state.prune_terminal_sessions();
+                        if let Err(err) = watch_state.prune_terminal_sessions() {
+                            eprintln!(
+                                "nofy-proc-daemon: watchdog detected poisoned session state: {err}"
+                            );
+                            watch_state.stop.cancel();
+                            break;
+                        }
                         if idle_timeout_ms > 0
                             && watch_state.active_conns.load(Ordering::Acquire) == 0
                             && watch_state.active_one_shots.load(Ordering::Acquire) == 0
-                            && !watch_state.has_non_terminal_sessions()
                         {
-                            let idle_for = now_ms()
-                                .saturating_sub(watch_state.last_activity_ms.load(Ordering::Acquire));
-                            if idle_for >= idle_timeout_ms {
-                                watch_state.stop.cancel();
-                                break;
+                            match watch_state.has_non_terminal_sessions() {
+                                Ok(false) => {
+                                    let idle_for = now_ms().saturating_sub(
+                                        watch_state.last_activity_ms.load(Ordering::Acquire),
+                                    );
+                                    if idle_for >= idle_timeout_ms {
+                                        watch_state.stop.cancel();
+                                        break;
+                                    }
+                                }
+                                Ok(true) => {}
+                                Err(err) => {
+                                    eprintln!(
+                                        "nofy-proc-daemon: watchdog detected poisoned session state: {err}"
+                                    );
+                                    watch_state.stop.cancel();
+                                    break;
+                                }
                             }
                         }
                     }
@@ -356,17 +378,28 @@ impl DaemonState {
         self.last_activity_ms.store(now_ms(), Ordering::Release);
     }
 
-    fn has_non_terminal_sessions(&self) -> bool {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.values().any(|s| {
-            let rec = s.state.lock().unwrap_or_else(|e| e.into_inner());
-            !rec.is_terminal()
-        })
+    fn lock_sessions(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, Arc<LiveSession>>>> {
+        self.sessions
+            .lock()
+            .map_err(|_| SandboxError::Unavailable("daemon session registry mutex poisoned".into()))
     }
 
-    fn cancel_all_sessions(&self, include_surviving: bool) {
+    fn has_non_terminal_sessions(&self) -> Result<bool> {
+        let guard = self.lock_sessions()?;
+        for session in guard.values() {
+            let rec = session.lock_state()?;
+            if !rec.is_terminal() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn cancel_all_sessions(&self, include_surviving: bool) -> Result<()> {
         let targets: Vec<Arc<LiveSession>> = {
-            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.lock_sessions()?;
             guard
                 .values()
                 .filter(|s| include_surviving || !s.survive_host_restart)
@@ -376,15 +409,16 @@ impl DaemonState {
         for session in targets {
             session.stop.cancel();
         }
+        Ok(())
     }
 
-    fn prune_terminal_sessions(&self) {
+    fn prune_terminal_sessions(&self) -> Result<()> {
         let now = now_ms();
         let ttl_ms = TERMINAL_SESSION_TTL.as_millis() as u64;
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_sessions()?;
         let mut terminal_ids: Vec<(u64, String)> = Vec::new();
         for (id, entry) in guard.iter() {
-            let rec = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = entry.lock_state()?;
             if rec.is_terminal() {
                 terminal_ids.push((rec.finished_at_ms.unwrap_or(0), id.clone()));
             }
@@ -398,6 +432,7 @@ impl DaemonState {
                 remaining = remaining.saturating_sub(1);
             }
         }
+        Ok(())
     }
 }
 
@@ -475,6 +510,14 @@ struct LiveSession {
     commands: mpsc::Sender<SessionCmd>,
     changed: Arc<Notify>,
     stop: CancellationToken,
+}
+
+impl LiveSession {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, SessionData>> {
+        self.state
+            .lock()
+            .map_err(|_| SandboxError::Unavailable("daemon session state mutex poisoned".into()))
+    }
 }
 
 #[cfg(unix)]
@@ -700,29 +743,32 @@ async fn handle_connection(state: Arc<DaemonState>, stream: tokio::net::UnixStre
             let _ = write_frame(&mut writer, &response).await;
         }
         DaemonRequest::SessionList => {
-            let sessions: Vec<SessionSummary> = {
-                let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .values()
-                    .map(|entry| {
-                        entry
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .summary()
-                    })
-                    .collect()
+            let response = match handle_session_list(&state) {
+                Ok(sessions) => DaemonResponse::Sessions { sessions },
+                Err(err) => DaemonResponse::from_error(err),
             };
-            let _ = write_frame(&mut writer, &DaemonResponse::Sessions { sessions }).await;
+            let _ = write_frame(&mut writer, &response).await;
         }
         DaemonRequest::CleanupEphemeral => {
-            handle_cleanup_ephemeral(&state).await;
-            let _ = write_frame(&mut writer, &DaemonResponse::Ok).await;
+            let response = match handle_cleanup_ephemeral(&state).await {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::from_error(err),
+            };
+            let _ = write_frame(&mut writer, &response).await;
         }
         DaemonRequest::Shutdown { force } => {
-            state.cancel_all_sessions(force);
-            let _ = write_frame(&mut writer, &DaemonResponse::Ok).await;
-            if force || !state.has_non_terminal_sessions() {
+            let cancel_res = state.cancel_all_sessions(force);
+            let has_active_res = if force {
+                Ok(false)
+            } else {
+                state.has_non_terminal_sessions()
+            };
+            let (response, should_stop) = match (cancel_res, has_active_res) {
+                (Ok(()), Ok(has_active)) => (DaemonResponse::Ok, force || !has_active),
+                (Err(err), _) | (_, Err(err)) => (DaemonResponse::from_error(err), true),
+            };
+            let _ = write_frame(&mut writer, &response).await;
+            if should_stop {
                 state.stop.cancel();
             }
         }
@@ -868,7 +914,10 @@ async fn read_strict(
                 "supervised output exceeds declared limit",
             ));
         }
-        bytes.extend_from_slice(&buffer[..count]);
+        let slice = buffer
+            .get(..count)
+            .ok_or_else(|| std::io::Error::other("supervised output read exceeded buffer"))?;
+        bytes.extend_from_slice(slice);
     }
 }
 
@@ -887,7 +936,10 @@ async fn read_bounded(
         }
         let room = limit.saturating_sub(bytes.len());
         if room > 0 {
-            bytes.extend_from_slice(&buffer[..count.min(room)]);
+            let slice = buffer
+                .get(..count.min(room))
+                .ok_or_else(|| std::io::Error::other("supervised output read exceeded buffer"))?;
+            bytes.extend_from_slice(slice);
         }
         if count > room {
             truncated = true;
@@ -1849,15 +1901,15 @@ async fn handle_session_start(
         .map_err(fs_util::unavailable)?,
     );
 
-    state.prune_terminal_sessions();
+    state.prune_terminal_sessions()?;
 
     // Idempotent check for already-registered session_id.
     let existing = {
-        let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = state.lock_sessions()?;
         guard.get(&session_id).cloned()
     };
     if let Some(entry) = existing {
-        let data = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let data = entry.lock_state()?;
         if data.launch_digest != launch_digest {
             return Err(SandboxError::Conflict(
                 "session_id already exists with different parameters".into(),
@@ -1896,9 +1948,9 @@ async fn handle_session_start(
     });
 
     {
-        let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state.lock_sessions()?;
         if let Some(existing) = guard.get(&session_id) {
-            let data = existing.state.lock().unwrap_or_else(|e| e.into_inner());
+            let data = existing.lock_state()?;
             if data.launch_digest != launch_digest {
                 return Err(SandboxError::Conflict(
                     "session_id already exists with different parameters".into(),
@@ -1931,7 +1983,7 @@ async fn handle_session_start(
     });
 
     ready_rx.await.map_err(fs_util::unavailable)??;
-    let data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+    let data = live.lock_state()?;
     Ok(data.snapshot(0, 0, 65536))
 }
 
@@ -2065,10 +2117,13 @@ async fn run_session_task(
             }
         };
 
-        {
-            let mut data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = live.lock_state().map(|mut data| {
             data.state = "running".into();
             data.revision += 1;
+        }) {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(err);
         }
         let handoff = crate::io::commit(&gate).map_err(fs_util::unavailable);
         drop(gate);
@@ -2180,7 +2235,7 @@ async fn run_session_task(
         };
 
         {
-            let mut data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut data = live.lock_state()?;
             data.state = final_state.into();
             data.exit_code = exit_code;
             data.finished_at_ms = Some(now_ms());
@@ -2202,19 +2257,25 @@ async fn run_session_task(
     }
 
     if let Err(err) = result {
-        {
-            let mut data = live.state.lock().unwrap_or_else(|e| e.into_inner());
-            data.state = "failed".into();
-            data.finished_at_ms = Some(now_ms());
-            data.error = Some(err.to_string());
-            data.revision += 1;
+        match live.lock_state() {
+            Ok(mut data) => {
+                data.state = "failed".into();
+                data.finished_at_ms = Some(now_ms());
+                data.error = Some(err.to_string());
+                data.revision += 1;
+            }
+            Err(lock_err) => {
+                eprintln!("nofy-proc-daemon: failed to record session failure ({err}): {lock_err}");
+            }
         }
         if let Some(tx) = ready.take() {
             let _ = tx.send(Err(err));
         }
     }
     live.changed.notify_waiters();
-    daemon.prune_terminal_sessions();
+    if let Err(err) = daemon.prune_terminal_sessions() {
+        eprintln!("nofy-proc-daemon: failed to prune terminal sessions: {err}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2232,11 +2293,14 @@ async fn pump_session(
             return Ok(());
         }
         {
-            let mut data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+            let slice = buffer
+                .get(..count)
+                .ok_or_else(|| std::io::Error::other("session output read exceeded buffer"))?;
+            let mut data = live.lock_state().map_err(std::io::Error::other)?;
             if is_stderr {
-                data.stderr.append(&buffer[..count], limit);
+                data.stderr.append(slice, limit);
             } else {
-                data.stdout.append(&buffer[..count], limit);
+                data.stdout.append(slice, limit);
             }
             data.revision += 1;
         }
@@ -2245,11 +2309,19 @@ async fn pump_session(
 }
 
 fn find_session(state: &Arc<DaemonState>, session_id: &str) -> Result<Arc<LiveSession>> {
-    let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = state.lock_sessions()?;
     guard
         .get(session_id)
         .cloned()
         .ok_or_else(|| SandboxError::NotFound(format!("process session not found: {session_id}")))
+}
+
+fn handle_session_list(state: &DaemonState) -> Result<Vec<SessionSummary>> {
+    let guard = state.lock_sessions()?;
+    guard
+        .values()
+        .map(|entry| Ok(entry.lock_state()?.summary()))
+        .collect()
 }
 
 async fn handle_session_attach(
@@ -2269,7 +2341,7 @@ async fn handle_session_attach(
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+                let data = live.lock_state()?;
                 let has_new = data.stdout.end_cursor() > stdout_after
                     || data.stderr.end_cursor() > stderr_after;
                 if has_new || data.is_terminal() {
@@ -2284,7 +2356,7 @@ async fn handle_session_attach(
             }
         }
     }
-    let data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+    let data = live.lock_state()?;
     Ok(data.snapshot(stdout_after, stderr_after, limit))
 }
 
@@ -2304,7 +2376,7 @@ async fn handle_session_write(
     let digest = fs_util::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(fs_util::unavailable)?);
 
     {
-        let mut data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = live.lock_state()?;
         if let Some(prev_digest) = data.input_digests.get(&input_seq) {
             if *prev_digest != digest {
                 return Err(SandboxError::Conflict(
@@ -2349,11 +2421,7 @@ async fn handle_session_write(
         .map_err(fs_util::unavailable)?;
     reply_rx.await.map_err(fs_util::unavailable)??;
 
-    let revision = live
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .revision;
+    let revision = live.lock_state()?.revision;
     Ok(WriteAck {
         session_id: session_id.into(),
         input_seq,
@@ -2396,7 +2464,7 @@ async fn handle_session_close(
         tokio::pin!(notified);
         notified.as_mut().enable();
         {
-            let data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+            let data = live.lock_state()?;
             if data.is_terminal() {
                 return Ok(data.snapshot(0, 0, 65536));
             }
@@ -2407,18 +2475,14 @@ async fn handle_session_close(
             _ = tokio::time::sleep_until(deadline) => break,
         }
     }
-    let data = live.state.lock().unwrap_or_else(|e| e.into_inner());
+    let data = live.lock_state()?;
     Ok(data.snapshot(0, 0, 65536))
 }
 
 fn handle_session_remove(state: &Arc<DaemonState>, session_id: &str) -> Result<()> {
-    let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.lock_sessions()?;
     if let Some(entry) = guard.get(session_id) {
-        let is_terminal = entry
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_terminal();
+        let is_terminal = entry.lock_state()?.is_terminal();
         if !is_terminal {
             return Err(SandboxError::Conflict(
                 "cannot remove an active process session; close it first".into(),
@@ -2429,9 +2493,9 @@ fn handle_session_remove(state: &Arc<DaemonState>, session_id: &str) -> Result<(
     Ok(())
 }
 
-async fn handle_cleanup_ephemeral(state: &Arc<DaemonState>) {
+async fn handle_cleanup_ephemeral(state: &Arc<DaemonState>) -> Result<()> {
     let targets: Vec<Arc<LiveSession>> = {
-        let guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = state.lock_sessions()?;
         guard
             .values()
             .filter(|s| !s.survive_host_restart)
@@ -2442,18 +2506,24 @@ async fn handle_cleanup_ephemeral(state: &Arc<DaemonState>) {
         session.stop.cancel();
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut first_error: Option<SandboxError> = None;
     for session in &targets {
         loop {
             let notified = session.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let done = session
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_terminal();
-            if done {
-                break;
+            match session.lock_state() {
+                Ok(data) => {
+                    if data.is_terminal() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    break;
+                }
             }
             tokio::select! {
                 biased;
@@ -2462,8 +2532,12 @@ async fn handle_cleanup_ephemeral(state: &Arc<DaemonState>) {
             }
         }
     }
-    let mut guard = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.lock_sessions()?;
     guard.retain(|_, entry| entry.survive_host_restart);
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2543,5 +2617,90 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert!(bind_daemon_socket(&fresh).unwrap().is_none());
         drop(listener);
+    }
+
+    #[test]
+    fn poisoned_session_mutexes_return_unavailable_errors() {
+        let state = Arc::new(DaemonState {
+            own_exe: PathBuf::from("/bin/true"),
+            _own_exe_file: None,
+            #[cfg(target_os = "linux")]
+            cgroup_store: None,
+            sessions: Mutex::new(BTreeMap::new()),
+            session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            active_one_shots: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        });
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let live = Arc::new(LiveSession {
+            survive_host_restart: false,
+            state: Mutex::new(SessionData {
+                session_id: "s1".into(),
+                launch_digest: "d1".into(),
+                terminal: false,
+                survive_host_restart: false,
+                revision: 0,
+                state: "running".into(),
+                exit_code: None,
+                error: None,
+                stdout: RingBuffer::default(),
+                stderr: RingBuffer::default(),
+                last_input_seq: 0,
+                input_digests: BTreeMap::new(),
+                finished_at_ms: None,
+            }),
+            commands: cmd_tx,
+            changed: Arc::new(Notify::new()),
+            stop: CancellationToken::new(),
+        });
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("s1".into(), live.clone());
+
+        let live_poison = live.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = live_poison.state.lock().unwrap();
+            panic!("intentional session state poison");
+        })
+        .join();
+
+        assert!(matches!(
+            state.has_non_terminal_sessions(),
+            Err(SandboxError::Unavailable(_))
+        ));
+        assert!(matches!(
+            state.prune_terminal_sessions(),
+            Err(SandboxError::Unavailable(_))
+        ));
+        assert!(matches!(
+            handle_session_list(&state),
+            Err(SandboxError::Unavailable(_))
+        ));
+        assert!(matches!(
+            handle_session_remove(&state, "s1"),
+            Err(SandboxError::Unavailable(_))
+        ));
+
+        let state_poison = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = state_poison.sessions.lock().unwrap();
+            panic!("intentional registry poison");
+        })
+        .join();
+
+        assert!(matches!(
+            state.cancel_all_sessions(true),
+            Err(SandboxError::Unavailable(_))
+        ));
+        assert!(matches!(
+            find_session(&state, "s1"),
+            Err(SandboxError::Unavailable(_))
+        ));
     }
 }

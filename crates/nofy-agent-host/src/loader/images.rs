@@ -249,36 +249,40 @@ fn elf(bytes: &[u8], static_required: bool) -> Result<()> {
         0
     };
     if bytes.len() < 64
-        || &bytes[..4] != b"\x7fELF"
-        || bytes[4] != 2
-        || bytes[5] != 1
+        || bytes.get(..4) != Some(b"\x7fELF".as_slice())
+        || bytes.get(4) != Some(&2)
+        || bytes.get(5) != Some(&1)
         || machine == 0
-        || u16::from_le_bytes([bytes[18], bytes[19]]) != machine
-        || !matches!(u16::from_le_bytes([bytes[16], bytes[17]]), 2 | 3)
+        || binary::read_le_u16(bytes, 18)? != machine
+        || !matches!(binary::read_le_u16(bytes, 16)?, 2 | 3)
     {
         return Err(invalid("runtime requires a compatible executable ELF64"));
     }
-    let offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
-    let stride = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as u64;
-    let count = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as u64;
+    let offset = binary::read_le_u64(bytes, 32)?;
+    let stride = u64::from(binary::read_le_u16(bytes, 54)?);
+    let count = u64::from(binary::read_le_u16(bytes, 56)?);
     if stride < 56
         || count == 0
         || count > 4096
-        || offset
-            .checked_add(stride * count)
+        || stride
+            .checked_mul(count)
+            .and_then(|total| offset.checked_add(total))
             .is_none_or(|n| n > bytes.len() as u64)
     {
         return Err(invalid("invalid ELF program headers"));
     }
-    if static_required
-        && (0..count).any(|i| {
-            let start = (offset + i * stride) as usize;
-            u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) == 3
-        })
-    {
-        return Err(invalid(
-            "ELF interpreter must be provided inside the runtime image",
-        ));
+    if static_required {
+        for i in 0..count {
+            let start = i
+                .checked_mul(stride)
+                .and_then(|delta| offset.checked_add(delta))
+                .ok_or_else(|| invalid("invalid ELF program headers"))?;
+            if binary::read_le_u32(bytes, start)? == 3 {
+                return Err(invalid(
+                    "ELF interpreter must be provided inside the runtime image",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -309,7 +313,11 @@ impl RuntimeImage {
             return Err(invalid("runtime image blob closure mismatch"));
         }
         for file in self.manifest.files.values() {
-            let bytes = decode(&self.blobs[&file.digest], file)?;
+            let blob = self
+                .blobs
+                .get(&file.digest)
+                .ok_or_else(|| invalid("runtime image blob missing"))?;
+            let bytes = decode(blob, file)?;
             for dependency in binary::needed(&bytes)? {
                 if dependency.contains('/')
                     || !self.manifest.library_dirs.iter().any(|directory| {
@@ -327,14 +335,30 @@ impl RuntimeImage {
                 }
             }
         }
-        let executable = &self.manifest.files[&self.manifest.executable];
+        let executable = self
+            .manifest
+            .files
+            .get(&self.manifest.executable)
+            .ok_or_else(|| invalid("runtime image executable missing"))?;
+        let exec_blob = self
+            .blobs
+            .get(&executable.digest)
+            .ok_or_else(|| invalid("runtime image executable blob missing"))?;
         elf(
-            &decode(&self.blobs[&executable.digest], executable)?,
+            &decode(exec_blob, executable)?,
             self.manifest.loader.is_none(),
         )?;
         if let Some(loader) = &self.manifest.loader {
-            let file = &self.manifest.files[loader];
-            elf(&decode(&self.blobs[&file.digest], file)?, true)?;
+            let file = self
+                .manifest
+                .files
+                .get(loader)
+                .ok_or_else(|| invalid("runtime image loader missing"))?;
+            let loader_blob = self
+                .blobs
+                .get(&file.digest)
+                .ok_or_else(|| invalid("runtime image loader blob missing"))?;
+            elf(&decode(loader_blob, file)?, true)?;
         }
         Ok(())
     }

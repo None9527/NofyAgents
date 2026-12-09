@@ -20,8 +20,8 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--probe") => {
+    match args.split_first() {
+        Some((cmd, _)) if cmd == "--probe" => {
             let report = serde_json::json!({
                 "platform_supported": confine::platform_supported(),
                 "cgroup_v2_mounted": confine::cgroup_v2_mounted(),
@@ -31,8 +31,8 @@ fn main() {
             });
             println!("{report}");
         }
-        Some("--daemon") => {
-            let config = match parse_daemon_args(&args[1..]) {
+        Some((cmd, rest)) if cmd == "--daemon" => {
+            let config = match parse_daemon_args(rest) {
                 Ok(cfg) => cfg,
                 Err(message) => {
                     eprintln!("nofy-proc-daemon: {message}");
@@ -65,37 +65,33 @@ fn parse_daemon_args(args: &[String]) -> Result<daemon::DaemonConfig, String> {
     let mut idle_timeout_secs: u64 = 300;
     let mut daemonize = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
             "--daemonize" => {
                 daemonize = true;
             }
             "--socket" => {
-                i += 1;
-                let value = args
-                    .get(i)
+                let value = iter
+                    .next()
                     .ok_or_else(|| "missing value for --socket".to_string())?;
                 socket_path = Some(PathBuf::from(value));
             }
             "--cgroup-journal" => {
-                i += 1;
-                let value = args
-                    .get(i)
+                let value = iter
+                    .next()
                     .ok_or_else(|| "missing value for --cgroup-journal".to_string())?;
                 cgroup_journal = Some(PathBuf::from(value));
             }
             "--watch-dir" => {
-                i += 1;
-                let value = args
-                    .get(i)
+                let value = iter
+                    .next()
                     .ok_or_else(|| "missing value for --watch-dir".to_string())?;
                 watch_dir = Some(PathBuf::from(value));
             }
             "--idle-timeout-secs" => {
-                i += 1;
-                let value = args
-                    .get(i)
+                let value = iter
+                    .next()
                     .ok_or_else(|| "missing value for --idle-timeout-secs".to_string())?;
                 idle_timeout_secs = value
                     .parse::<u64>()
@@ -103,7 +99,6 @@ fn parse_daemon_args(args: &[String]) -> Result<daemon::DaemonConfig, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
-        i += 1;
     }
 
     let socket_path = socket_path.ok_or_else(|| "--socket <path> is required".to_string())?;

@@ -9,22 +9,39 @@ pub type FactoryKinds = BTreeMap<String, String>;
 fn body(v: &Value) -> &Value {
     v.get("$when").and_then(|v| v.get("value")).unwrap_or(v)
 }
-fn body_mut(v: &mut Value) -> &mut Value {
+fn body_mut(v: &mut Value) -> Result<&mut Value> {
     if v.get("$when").is_some() {
-        &mut v["$when"]["value"]
+        v.get_mut("$when")
+            .and_then(|w| w.get_mut("value"))
+            .ok_or_else(|| Error::new("local_input", "conditional module value missing"))
     } else {
-        v
+        Ok(v)
     }
 }
 fn root(doc: &Value) -> &Value {
     doc.get("system").unwrap_or(doc)
 }
-fn root_mut(doc: &mut Value) -> &mut Value {
+fn root_mut(doc: &mut Value) -> Result<&mut Value> {
     if doc.get("system").is_some() {
-        &mut doc["system"]
+        doc.get_mut("system")
+            .ok_or_else(|| Error::new("local_input", "system definition missing"))
     } else {
-        doc
+        Ok(doc)
     }
+}
+fn module_at(system: &Value, i: usize) -> Result<&Value> {
+    system
+        .get("modules")
+        .and_then(Value::as_array)
+        .and_then(|modules| modules.get(i))
+        .ok_or_else(|| Error::new("not_found", "module entry missing"))
+}
+fn module_at_mut(system: &mut Value, i: usize) -> Result<&mut Value> {
+    system
+        .get_mut("modules")
+        .and_then(Value::as_array_mut)
+        .and_then(|modules| modules.get_mut(i))
+        .ok_or_else(|| Error::new("not_found", "module entry missing"))
 }
 fn name(module: &Value) -> Result<&str> {
     let r = &body(module)["reference"];
@@ -76,8 +93,11 @@ fn agent<'a>(system: &'a Value, id: &str) -> Result<&'a Value> {
 }
 fn agent_mut<'a>(system: &'a mut Value, id: &str) -> Result<&'a mut Map<String, Value>> {
     agent(system, id)?;
-    system["programs"][id]["definition"]
-        .as_object_mut()
+    system
+        .get_mut("programs")
+        .and_then(|programs| programs.get_mut(id))
+        .and_then(|program| program.get_mut("definition"))
+        .and_then(Value::as_object_mut)
         .ok_or_else(|| Error::new("local_input", "Agent definition must be an object"))
 }
 pub(crate) fn reference(system: &Value, requested: &Value) -> Result<Value> {
@@ -97,7 +117,10 @@ pub(crate) fn reference(system: &Value, requested: &Value) -> Result<Value> {
         }
         Err(e) => return Err(e),
     };
-    Ok(body(&system["modules"][i])["reference"].clone())
+    Ok(body(module_at(system, i)?)
+        .get("reference")
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 /// The Agent slot a module of `kind` is mounted on when the caller names none.
 /// Kinds that are only ever wired to another module's port (a resource, a stage,
@@ -258,8 +281,10 @@ fn configure(base: Value, sets: Value, bindings: Value, source: &Source) -> Resu
         }
     }
     for pair in pointers.windows(2) {
-        if pair[0] == pair[1] || pair[0].is_empty() || pair[1].starts_with(&(pair[0].clone() + "/"))
-        {
+        let [first, second] = pair else {
+            continue;
+        };
+        if first == second || first.is_empty() || second.starts_with(&format!("{first}/")) {
             return Err(Error::new("local_input", "configuration pointers overlap"));
         }
     }
@@ -316,7 +341,10 @@ fn change_refs(v: &mut Value, old: &Value, new: &Value) {
     }
 }
 fn promote(system: &mut Value, i: usize) -> Result<()> {
-    let old = body(&system["modules"][i])["reference"].clone();
+    let old = body(module_at(system, i)?)
+        .get("reference")
+        .cloned()
+        .unwrap_or(Value::Null);
     if old.get("$module").is_some() {
         return Ok(());
     }
@@ -356,13 +384,16 @@ fn promote(system: &mut Value, i: usize) -> Result<()> {
     }
     if let Some(modules) = system["modules"].as_array_mut() {
         for m in modules {
-            if let Some(d) = body_mut(m).get_mut("dependencies") {
+            if let Some(d) = body_mut(m)?.get_mut("dependencies") {
                 change_refs(d, &old, &new);
             }
         }
     }
-    body_mut(&mut system["modules"][i])["reference"] = new;
-    let config = body_mut(&mut system["modules"][i])
+    let target = body_mut(module_at_mut(system, i)?)?
+        .as_object_mut()
+        .ok_or_else(|| Error::new("local_input", "module definition must be an object"))?;
+    target.insert("reference".into(), new);
+    let config = target
         .get_mut("config")
         .ok_or_else(|| Error::new("local_input", "module config missing"))?;
     if config.get("$literal").is_none() {
@@ -442,7 +473,7 @@ pub fn edit(
     let mut candidate = source.clone();
     source_files(&mut candidate, input)?;
     let mut doc = candidate.json(&candidate.declaration)?;
-    let system = root_mut(&mut doc);
+    let system = root_mut(&mut doc)?;
     let agent_id = text(input, "agent")?;
     if operation == "agent.create" {
         let programs = system["programs"]
@@ -511,7 +542,7 @@ pub fn edit(
                 }
                 let i = index(system, text(input, "module")?)?;
                 return Ok(
-                    json!({"agent":agent_id,"module_json":serde_json::to_string(body(&system["modules"][i]))?}),
+                    json!({"agent":agent_id,"module_json":serde_json::to_string(body(module_at(system, i)?))?}),
                 );
             }
             "agent.module.add" | "agent.tool.add" => {
@@ -534,7 +565,13 @@ pub fn edit(
                                 ));
                             }
                         }
-                        module["config"] = json!({"$literal":module["config"].clone()});
+                        let obj = module.as_object_mut().ok_or_else(|| {
+                            Error::new("local_input", "native module must be an object")
+                        })?;
+                        let raw_config = obj.get("config").cloned().ok_or_else(|| {
+                            Error::new("local_input", "native module config missing")
+                        })?;
+                        obj.insert("config".into(), json!({"$literal": raw_config}));
                         module
                     } else {
                         let id = text(input, "id")?;
@@ -557,7 +594,7 @@ pub fn edit(
                     };
                     let id = name(&module)?.to_owned();
                     if let Ok(i) = index(system, &id) {
-                        if body(&system["modules"][i]) != &module {
+                        if body(module_at(system, i)?) != &module {
                             return Err(Error::new(
                                 "conflict",
                                 "module ID already has a different definition",
@@ -569,7 +606,7 @@ pub fn edit(
                             .ok_or_else(|| Error::new("local_input", "modules must be an array"))?
                             .push(module.clone());
                     }
-                    module["reference"].clone()
+                    module.get("reference").cloned().unwrap_or(Value::Null)
                 };
                 let factory = if let Some(factory) =
                     crate::repository::imported_factory(system, &r)?
@@ -583,8 +620,9 @@ pub fn edit(
                             .and_then(Value::as_str)
                             .ok_or_else(|| Error::new("local_input", "module reference missing"))?,
                     )?;
-                    body(&system["modules"][i])["factory"]
-                        .as_str()
+                    body(module_at(system, i)?)
+                        .get("factory")
+                        .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned()
                 };
@@ -616,9 +654,13 @@ pub fn edit(
                 }
                 let i = index(system, text(input, "module")?)?;
                 promote(system, i)?;
-                let m = body_mut(&mut system["modules"][i]);
-                m["config"] = configure(
-                    m["config"].clone(),
+                let m = body_mut(module_at_mut(system, i)?)?
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        Error::new("local_input", "module definition must be an object")
+                    })?;
+                let next_config = configure(
+                    m.get("config").cloned().unwrap_or(Value::Null),
                     input.get("set").cloned().unwrap_or_else(|| json!({})),
                     input
                         .get("source_bindings")
@@ -626,15 +668,18 @@ pub fn edit(
                         .unwrap_or_else(|| json!({})),
                     &candidate,
                 )?;
-                if let Some(unset) = input.get("unset") {
+                let final_config = if let Some(unset) = input.get("unset") {
                     if !unset.is_array() {
                         return Err(Error::new(
                             "local_input",
                             "unset must be an array of JSON Pointers",
                         ));
                     }
-                    m["config"] = json!({"$remove":{"base":m["config"],"pointers":unset}});
-                }
+                    json!({"$remove":{"base":next_config,"pointers":unset}})
+                } else {
+                    next_config
+                };
+                m.insert("config".into(), final_config);
             }
             "agent.module.bind" => {
                 if crate::repository::resolve_reference(system, text(input, "module")?)?.is_some() {
@@ -646,14 +691,16 @@ pub fn edit(
                 let i = index(system, text(input, "module")?)?;
                 promote(system, i)?;
                 let deps = dependencies(system, input)?;
-                let m = body_mut(&mut system["modules"][i]);
+                let m = body_mut(module_at_mut(system, i)?)?
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        Error::new("local_input", "module definition must be an object")
+                    })?;
                 if input["replace_dependencies"] == true {
-                    m["dependencies"] = deps;
+                    m.insert("dependencies".into(), deps);
                 } else {
-                    if m.get("dependencies").is_none() {
-                        m["dependencies"] = json!({});
-                    }
-                    m["dependencies"]
+                    m.entry("dependencies")
+                        .or_insert_with(|| json!({}))
                         .as_object_mut()
                         .ok_or_else(|| Error::new("local_input", "dependencies must be an object"))?
                         .extend(deps.as_object().cloned().unwrap_or_default());
@@ -665,8 +712,8 @@ pub fn edit(
                         let slot = slot.as_str().ok_or_else(|| {
                             Error::new("local_input", "dependency names must be strings")
                         })?;
-                        m["dependencies"]
-                            .as_object_mut()
+                        m.get_mut("dependencies")
+                            .and_then(Value::as_object_mut)
                             .ok_or_else(|| {
                                 Error::new("local_input", "dependencies must be an object")
                             })?
@@ -687,8 +734,9 @@ pub fn edit(
                         factory
                     } else {
                         let i = index(system, text(input, "module")?)?;
-                        body(&system["modules"][i])["factory"]
-                            .as_str()
+                        body(module_at(system, i)?)
+                            .get("factory")
+                            .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned()
                     };
@@ -705,7 +753,10 @@ pub fn edit(
             }
             "agent.module.remove" => {
                 let i = index(system, text(input, "module")?)?;
-                let r = body(&system["modules"][i])["reference"].clone();
+                let r = body(module_at(system, i)?)
+                    .get("reference")
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 let users = uses(system, &r, i);
                 if !users.is_empty() {
                     let mut e = Error::new(
@@ -739,13 +790,17 @@ pub fn edit(
 /// interpreted as a dependency and a conflicting definition is never replaced.
 pub fn import_modules(source: &mut Source, modules: &[Value]) -> Result<()> {
     let mut doc = source.json(&source.declaration)?;
-    let system = root_mut(&mut doc);
+    let system = root_mut(&mut doc)?;
     let existing = system["modules"]
         .as_array_mut()
         .ok_or_else(|| Error::new("local_input", "modules must be an array"))?;
     for module in modules {
         let mut normalized = module.clone();
-        normalized["config"] = json!({"$literal":module["config"].clone()});
+        let obj = normalized
+            .as_object_mut()
+            .ok_or_else(|| Error::new("local_input", "imported module must be an object"))?;
+        let raw_config = module.get("config").cloned().unwrap_or(Value::Null);
+        obj.insert("config".into(), json!({"$literal": raw_config}));
         let module = &normalized;
         let id = name(module)?;
         if let Some(old) = existing.iter().find(|m| name(m).is_ok_and(|n| n == id)) {

@@ -323,11 +323,17 @@ mod linux {
                 filter.push(stmt(libc::BPF_RET | libc::BPF_K, ALLOW));
                 let jf = u8::try_from(filter.len() - ioctl_start - 1)
                     .map_err(|_| io::Error::other("ioctl seccomp jump overflow"))?;
-                filter[ioctl_start].jf = jf;
+                let start_insn = filter
+                    .get_mut(ioctl_start)
+                    .ok_or_else(|| io::Error::other("ioctl seccomp start instruction missing"))?;
+                start_insn.jf = jf;
                 for idx in [ioctl_start + 2, ioctl_start + 3] {
                     let jt = u8::try_from(allow_idx - idx - 1)
                         .map_err(|_| io::Error::other("ioctl seccomp allow jump overflow"))?;
-                    filter[idx].jt = jt;
+                    let insn = filter.get_mut(idx).ok_or_else(|| {
+                        io::Error::other("ioctl seccomp allow instruction missing")
+                    })?;
+                    insn.jt = jt;
                 }
 
                 denied.push(libc::SYS_memfd_create);

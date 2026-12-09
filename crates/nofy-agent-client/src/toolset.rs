@@ -1,5 +1,5 @@
 //! Shared operation visibility for SDK discovery and its transport adapters.
-use crate::{CATALOG, Error, OPERATIONS, Operation, Result, nearest};
+use crate::{Error, Operation, Result, catalog, nearest, operations, set_field};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -140,16 +140,18 @@ impl OperationView {
     }
 
     pub fn operations(self) -> impl Iterator<Item = &'static Operation> {
-        OPERATIONS
+        operations()
+            .unwrap_or(&[])
             .iter()
             .filter(move |operation| self.allows(operation))
     }
 
     pub fn require(self, name: &str) -> Result<()> {
-        if self
-            .operations()
-            .any(|operation| operation.operation == name)
-        {
+        let visible: Vec<&'static Operation> = operations()?
+            .iter()
+            .filter(|operation| self.allows(operation))
+            .collect();
+        if visible.iter().any(|operation| operation.operation == name) {
             return Ok(());
         }
         let mut error = Error::new(
@@ -161,28 +163,29 @@ impl OperationView {
         );
         let suggestions = nearest(
             name,
-            self.operations()
-                .map(|operation| operation.operation.as_str()),
+            visible.iter().map(|operation| operation.operation.as_str()),
         );
         error.details =
             json!({"toolset":self.toolset.name(),"operation":name,"suggestions":suggestions});
         Err(error)
     }
 
-    pub fn catalog(self) -> Value {
-        let mut catalog = CATALOG.clone();
-        if let Some(entries) = catalog["operations"].as_array_mut() {
-            let visible: BTreeSet<_> = self
-                .operations()
-                .map(|operation| operation.operation.as_str())
-                .collect();
+    pub fn catalog(self) -> Result<Value> {
+        let mut catalog = catalog()?.clone();
+        let visible: BTreeSet<_> = operations()?
+            .iter()
+            .filter(|operation| self.allows(operation))
+            .map(|operation| operation.operation.as_str())
+            .collect();
+        if let Some(entries) = catalog.get_mut("operations").and_then(Value::as_array_mut) {
             entries.retain(|entry| {
-                entry["operation"]
-                    .as_str()
+                entry
+                    .get("operation")
+                    .and_then(Value::as_str)
                     .is_some_and(|name| visible.contains(name))
             });
         }
-        catalog["toolset"] = json!(self.toolset.name());
-        catalog
+        set_field(&mut catalog, "toolset", json!(self.toolset.name()));
+        Ok(catalog)
     }
 }

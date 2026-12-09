@@ -13,8 +13,8 @@ pub use durable::{
 };
 pub use path::{
     FileIdentity, FileKind, PathError, Syntax, Timestamp, check_normalized_absolute, fold,
-    open_no_follow, open_no_follow_nonblocking, pinned_executable_path, starts_with,
-    windows_cannot_hold,
+    open_no_follow, open_no_follow_nonblocking, parent_checked, pinned_executable_path,
+    starts_with, windows_cannot_hold,
 };
 pub use private::{
     PrivateDirGuard, ensure_private_dir, verify_private_dir, verify_private_open_file,

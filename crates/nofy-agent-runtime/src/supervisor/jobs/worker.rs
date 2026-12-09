@@ -200,11 +200,11 @@ impl RunSupervisor {
                         serde_json::from_str::<crate::Checkpoint>(&payload).map_err(db_error)
                     })
                     .transpose()?;
-                if active.as_ref().is_some_and(|active| *active != root) {
+                if let Some(active_run) = active.as_ref().filter(|active| **active != root) {
                     let payload: String = tx
                         .query_row(
                             "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
-                            [active.as_ref().expect("active run")],
+                            [active_run],
                             |row| row.get(0),
                         )
                         .map_err(db_error)?;
@@ -218,9 +218,9 @@ impl RunSupervisor {
                         return Ok(None);
                     }
                 }
+                let proof = saved.proof()?;
                 let initialized = checkpoint.as_ref().is_some_and(|checkpoint| {
-                    checkpoint.state.input_progress.initial.as_ref()
-                        == Some(&saved.proof().expect("saved job digest"))
+                    checkpoint.state.input_progress.initial.as_ref() == Some(&proof)
                 });
                 if initialized {
                     tx.execute(

@@ -225,11 +225,14 @@ pub(crate) fn header_level(line: &str) -> Option<usize> {
 
 /// Format header stack into a context string like `"## Section > ### Subsection"`.
 fn format_header_context(stack: &[(usize, String)]) -> String {
-    if stack.len() <= 1 {
+    let Some((_, ancestors)) = stack.split_last() else {
+        return String::new();
+    };
+    if ancestors.is_empty() {
         return String::new();
     }
     // Skip the last entry (it's the current section's own header)
-    stack[..stack.len() - 1]
+    ancestors
         .iter()
         .map(|(_, text)| text.trim().to_string())
         .collect::<Vec<_>>()

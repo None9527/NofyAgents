@@ -119,7 +119,7 @@ impl ArtifactStore {
             let tmp = tempfile::tempdir_in(&self.trees).map_err(storage::unavailable)?;
             for (path, text) in &bundle.files {
                 let file = tmp.path().join(path);
-                let parent = file.parent().expect("relative artifact file");
+                let parent = nofy_fs::path::parent_checked(&file).map_err(storage::unavailable)?;
                 storage::directory(parent)?;
                 storage::atomic(&file, text.as_bytes(), 0o400, false)?;
             }

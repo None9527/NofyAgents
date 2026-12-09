@@ -41,7 +41,11 @@ impl Frame {
                 "workflow retry no longer matches its frozen failure".into(),
             ));
         }
-        let plan = &self.environment.plans[&self.state.reference];
+        let plan = self
+            .environment
+            .plans
+            .get(&self.state.reference)
+            .ok_or_else(|| Error::Checkpoint("workflow recovery plan missing".into()))?;
         let node = plan
             .spec()
             .nodes
@@ -83,7 +87,11 @@ impl Frame {
         if self.state.halted.is_some() || self.state.recovering.is_some() {
             return Ok(());
         }
-        let plan = &self.environment.plans[&self.state.reference];
+        let plan = self
+            .environment
+            .plans
+            .get(&self.state.reference)
+            .ok_or_else(|| Error::Checkpoint("workflow recovery plan missing".into()))?;
         for node in &plan.spec().nodes {
             let Some(NodeProgress::Failed { error, .. }) = self.state.nodes.get(&node.id) else {
                 continue;
