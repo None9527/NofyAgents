@@ -21,8 +21,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let mut source: Value =
-        serde_json::from_str(include_str!("../../examples/budget-system.json")).unwrap();
+    let mut source = example_system(include_str!("../../examples/budget-system.json"));
     source["modules"][2] = json!({"reference":{"id":"compute","version":"1"},"factory":"tool.http_connected","config":{"contract":{"name":"compute"},"path":"compute","method":"POST"},"dependencies":{"connection":{"id":"connection","version":"1"}}});
     source["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"connection","version":"1"},"factory":"resource.http","config":{"base_url":format!("{}/service/",service.url),"methods":["POST"]}}));
     let prepared = host

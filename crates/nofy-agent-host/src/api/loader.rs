@@ -7,7 +7,7 @@ pub(super) struct ManagementAdmission(pub std::sync::Arc<tokio::sync::OwnedSemap
 pub(super) const MANAGEMENT_ADMISSION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
-pub(super) async fn acquire_management_work(
+pub(crate) async fn acquire_management_work(
     host: &KernelHost,
     context: &str,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -36,8 +36,23 @@ pub(super) async fn acquire_management_work_within(
     }
 }
 
+#[derive(Clone)]
+pub(super) struct BackpressureState {
+    host: KernelHost,
+    extra_heavy_paths: std::sync::Arc<Vec<&'static str>>,
+}
+
+impl BackpressureState {
+    pub(super) fn new(host: KernelHost, extra_heavy_paths: Vec<&'static str>) -> Self {
+        Self {
+            host,
+            extra_heavy_paths: std::sync::Arc::new(extra_heavy_paths),
+        }
+    }
+}
+
 pub(super) async fn resource_backpressure(
-    State(host): State<KernelHost>,
+    State(state): State<BackpressureState>,
     mut request: axum::extract::Request,
     next: Next,
 ) -> Result<Response> {
@@ -58,12 +73,12 @@ pub(super) async fn resource_backpressure(
             | "/api/v1/loader/cache"
             | "/api/v1/loader/references"
             | "/api/v1/prompts/preview"
-    );
+    ) || state.extra_heavy_paths.contains(&path);
     // Runs, cancellation, approvals, actions and event streams never wait here.
     // This layer executes after authentication and before JSON extraction.
     let _permit = if heavy {
         Some(std::sync::Arc::new(
-            acquire_management_work(&host, "management work").await?,
+            acquire_management_work(&state.host, "management work").await?,
         ))
     } else {
         None
@@ -243,7 +258,9 @@ mod tests {
         .unwrap();
         let auth =
             Authorizer::new(vec![(token.into(), [Scope::Read, Scope::Execute].into())]).unwrap();
-        let host = KernelHost::open(&dir.path().join("state"), registry, auth)
+        let host = KernelHost::builder(dir.path().join("state"), auth)
+            .with_registry(registry)
+            .build()
             .await
             .unwrap();
         let held = host
@@ -357,7 +374,9 @@ mod tests {
             [Scope::Read].into(),
         )])
         .unwrap();
-        let host = KernelHost::open(&dir.path().join("state"), registry, auth)
+        let host = KernelHost::builder(dir.path().join("state"), auth)
+            .with_registry(registry)
+            .build()
             .await
             .unwrap();
         let held = host

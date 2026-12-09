@@ -58,7 +58,7 @@ async fn omni_learns_and_recalls_a_note_through_real_semantic_context() {
     .unwrap();
     let r = |id: &str| json!({"id":id,"version":"1"});
     let modules = deployment["system"]["modules"].as_array_mut().unwrap();
-    for module in examples["modules"].as_array().unwrap() {
+    for module in examples["system"]["modules"].as_array().unwrap() {
         let mut node = module.clone();
         match module["reference"]["id"].as_str().unwrap() {
             "embedding-code" | "embedding-protocol" => {}

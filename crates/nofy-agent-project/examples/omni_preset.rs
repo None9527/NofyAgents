@@ -701,8 +701,7 @@ fn base_settings_schema() -> Value {
                     "sdk_work_control",
                     "sdk_work_task",
                     "sdk_module_template",
-                    "sdk_module_list",
-                    "sdk_propose_prompt"
+                    "sdk_module_list"
                 ]
             },
             "assembly_max_steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 32},
@@ -835,15 +834,7 @@ fn main() -> Result<()> {
                     "reference": reference("sdk-work"),
                     "factory": "tool.sdk_work",
                     "config": {}
-                },
-                conditional(
-                    "/evolution_enabled",
-                    json!({
-                        "reference": reference("sdk-evolution"),
-                        "factory": "tool.sdk_evolution",
-                        "config": {}
-                    }),
-                )
+                }
             ],
             "programs": {
                 "main": {
@@ -857,7 +848,6 @@ fn main() -> Result<()> {
                             reference("main-tools"),
                             reference("sdk-tools"),
                             reference("sdk-work"),
-                            conditional("/evolution_enabled", reference("sdk-evolution")),
                             conditional("/workspace_enabled", reference("files.file-read")),
                             conditional("/workspace_enabled", reference("files.file-write")),
                             conditional("/workspace_enabled", reference("files.file-edit")),
@@ -1200,7 +1190,7 @@ fn main() -> Result<()> {
             ]
         }),
     );
-    for flag in ["workspace_enabled", "command_enabled", "evolution_enabled"] {
+    for flag in ["workspace_enabled", "command_enabled"] {
         properties.insert(flag.into(), json!({"type": "boolean", "default": false}));
     }
     properties.insert(

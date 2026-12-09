@@ -1,6 +1,6 @@
 use super::*;
 fn source() -> Value {
-    serde_json::from_str(include_str!("../../examples/event-system.json")).unwrap()
+    example_system(include_str!("../../examples/event-system.json"))
 }
 fn run(release: &str, id: &str) -> Value {
     json!({"run_id":id,"thread_id":id,"system":"portable-business-event","release":release,"program":"received"})

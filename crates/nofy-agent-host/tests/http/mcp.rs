@@ -80,8 +80,10 @@ async fn mcp_declarations_approval_restart_credentials_budget_and_receipt_use_or
     let reads = Arc::new(AtomicUsize::new(0));
     let kernel = host(directory.path(), reads.clone()).await;
     let server = serve(kernel.router()).await;
-    let example: SystemDocument =
-        serde_json::from_str(include_str!("../../examples/mcp-system.json")).unwrap();
+    let example: SystemDocument = serde_json::from_value(example_system(include_str!(
+        "../../examples/mcp-system.json"
+    )))
+    .unwrap();
     kernel.control().prepare(example).unwrap();
     let document = source(&protocol.url, true, 1);
     let validated = post(&server, "/api/v1/validate", document.clone()).await;

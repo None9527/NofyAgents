@@ -2,13 +2,15 @@
 
 [workspace]
 resolver = "2"
-default-members = ["crates/nofy-agent-host"]
+default-members = ["crates/nofy-server"]
 members = [
+    "crates/nofy-protocol",
     "crates/nofy-agent-executors",
     "crates/nofy-agent-host",
     "crates/nofy-agent-project",
     "crates/nofy-agent-client",
     "crates/nofy-agent-mcp",
+    "crates/nofy-server",
     "crates/nofy-cli",
     "crates/nofy-agent-modules",
     "crates/nofy-agent-runtime",
@@ -41,7 +43,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
 futures = "0.3"
 globset = "0.4"
-jsonschema = "0.30.0"
+jsonschema = { version = "0.30.0", default-features = false }
 libc = "0.2"
 nix = { version = "0.30", features = ["process", "signal"] }
 regex = "1"
@@ -60,6 +62,7 @@ tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects"] }
+nofy-protocol = { path = "crates/nofy-protocol" }
 nofy-fs = { path = "crates/nofy-fs" }
 nofy-test-support = { path = "crates/nofy-test-support" }
 nofy-sqlite-journal = { path = "crates/nofy-sqlite-journal" }

@@ -10,6 +10,7 @@ name = "nofy"
 path = "src/main.rs"
 
 [dependencies]
+nofy-protocol = { workspace = true }
 nofy-agent-client = { path = "../nofy-agent-client" }
 nofy-agent-project = { path = "../nofy-agent-project" }
 nofy-agent-mcp = { path = "../nofy-agent-mcp" }
@@ -31,7 +32,8 @@ libc = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 tokio-util = { workspace = true }
-nofy-agent-host = { path = "../nofy-agent-host", features = ["feature-authoring"] }
+nofy-agent-host = { path = "../nofy-agent-host" }
+nofy-server = { path = "../nofy-server" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite","workflow","control-file"] }
 nofy-test-support = { workspace = true }
 axum = { workspace = true }

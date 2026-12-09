@@ -22,15 +22,16 @@ async fn ready(path: &Path) -> KernelHost {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    KernelHost::open(
+    KernelHost::builder(
         path,
-        crate::native::registry(Arc::new(Credentials)).unwrap(),
         crate::auth::Authorizer::new(vec![(
             "unload-administrator-token-00000000000000001".into(),
             [crate::auth::Scope::Read, crate::auth::Scope::Resources].into(),
         )])
         .unwrap(),
     )
+    .with_registry(crate::native::registry(Arc::new(Credentials)).unwrap())
+    .build()
     .await
     .unwrap()
 }

@@ -349,7 +349,7 @@ def verify(output):
     if inventory.get("format") != "nofy.main-agent-distribution/v1":
         raise ValueError("invalid inventory format")
     suffix = ".exe" if inventory.get("platform", "").startswith("windows-") else ""
-    mandatory = {"bin/nofy" + suffix, "bin/nofy-agent-host" + suffix,
+    mandatory = {"bin/nofy" + suffix, "bin/nofyd" + suffix,
                  "modules/module-repository.json", "presets/index.json"}
     if not mandatory.issubset(records):
         raise ValueError("missing required binaries or registries")
@@ -381,7 +381,7 @@ def assemble(root, output, cli, host, kernel_version, platform):
     files, packages = collect_sources(root)
     inputs = {relative: regular(root / relative) for relative in files}
     suffix = ".exe" if platform.startswith("windows-") else ""
-    inputs.update({"bin/nofy" + suffix: regular(cli), "bin/nofy-agent-host" + suffix: regular(host)})
+    inputs.update({"bin/nofy" + suffix: regular(cli), "bin/nofyd" + suffix: regular(host)})
     if any(p.stat().st_size == 0 for p in inputs.values()):
         raise ValueError("empty package input")
     if any(output == p or output in p.parents for p in inputs.values()):

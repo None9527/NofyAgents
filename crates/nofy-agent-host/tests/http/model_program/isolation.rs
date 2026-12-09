@@ -147,13 +147,11 @@ async fn model_status_is_read_only_metadata_without_work_or_private_configuratio
         (execute.clone(), [Scope::Execute].into()),
     ])
     .unwrap();
-    let kernel = KernelHost::open(
-        &dir.path().join("state"),
-        native::registry(Arc::new(Credentials(reads.clone()))).unwrap(),
-        auth,
-    )
-    .await
-    .unwrap();
+    let kernel = KernelHost::builder(dir.path().join("state"), auth)
+        .with_registry(native::registry(Arc::new(Credentials(reads.clone()))).unwrap())
+        .build()
+        .await
+        .unwrap();
     let server = serve(kernel.router()).await;
     assert_eq!(
         request(
@@ -227,8 +225,9 @@ async fn unbound_host_runs_model_admission_and_history_in_process_with_identical
     assert!(kernel.loader().model_status().worker_pids.is_empty());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
-    let kernel = kernel
-        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
+    kernel
+        .loader()
+        .set_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap();
     let rebound = kernel
         .control()

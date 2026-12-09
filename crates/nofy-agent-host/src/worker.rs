@@ -59,9 +59,6 @@ pub(crate) async fn run(
         let Some(history) = host.runtime_history.execution()? else {
             continue;
         };
-        if let Err(error) = host.evolution.advance(&host).await {
-            eprintln!("Omni evolution: {error}");
-        }
         let mut cursor = 0;
         while tasks.len() < concurrency {
             let actions = host.store.managed_action_heads(cursor, 256).await?;
@@ -82,10 +79,11 @@ pub(crate) async fn run(
                 tasks.spawn(async move {
                     let _history = history;
                     let result = async {
-                        let _memory = host
-                            .loader
-                            .memory_provider
-                            .admit_execution(&host.store, &run, Some(&command))
+                        let _admitted = host
+                            .admit(extension::AdmissionTarget::Execution {
+                                run_id: &run,
+                                action_id: Some(&command),
+                            })
                             .await?;
                         host.supervisor
                             .execute_managed_action(&host.registry, &command)
@@ -118,10 +116,11 @@ pub(crate) async fn run(
                 tasks.spawn(async move {
                     let _history = history;
                     let result = async {
-                        let _memory = host
-                            .loader
-                            .memory_provider
-                            .admit_execution(&host.store, &id, None)
+                        let _admitted = host
+                            .admit(extension::AdmissionTarget::Execution {
+                                run_id: &id,
+                                action_id: None,
+                            })
                             .await?;
                         host.supervisor
                             .execute_queue_head(&host.registry, &id)

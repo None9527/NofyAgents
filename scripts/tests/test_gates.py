@@ -24,6 +24,7 @@ def _load(name: str, filename: str):
 sqlite_gate = _load("verify_sqlite_journal", "verify-sqlite-journal.py")
 doc_claims = _load("verify_doc_claims", "verify-doc-claims.py")
 lint_ratchets = _load("verify_lint_ratchets", "verify-lint-ratchets.py")
+framework_boundaries = _load("verify_framework_boundaries", "verify-framework-boundaries.py")
 
 
 class RustScanTests(unittest.TestCase):
@@ -304,6 +305,147 @@ class LintRatchetsGateTests(unittest.TestCase):
         counts, where = lint_ratchets.scan_static(REPO_ROOT)
         self.assertEqual(counts["into_inner"], {}, where["into_inner"])
         self.assertEqual(counts["allow_bypass"], {}, where["allow_bypass"])
+
+
+class FrameworkBoundariesGateTests(unittest.TestCase):
+    def test_shipped_source_gates_and_whitelist_cover_all_members(self):
+        self.assertEqual(framework_boundaries.verify_source_gates(REPO_ROOT), [])
+        members = set(framework_boundaries.load_workspace_members(REPO_ROOT))
+        self.assertEqual(members, set(framework_boundaries.ALLOWED_INTERNAL_CLOSURE))
+        self.assertEqual(
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-protocol"],
+            {"nofy-protocol"},
+        )
+        self.assertNotIn(
+            "nofy-memory",
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
+        )
+        self.assertNotIn(
+            "nofy-agent-client",
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
+        )
+        self.assertNotIn(
+            "nofy-agent-project",
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
+        )
+
+    def test_anti_monolith_packaging_cross_crate_includes_and_literals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Clean host lib-only fixture passes.
+            host_dir = root / "crates/nofy-agent-host"
+            (host_dir / "src").mkdir(parents=True)
+            (host_dir / "Cargo.toml").write_text(
+                '[package]\nname = "nofy-agent-host"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (host_dir / "src/lib.rs").write_text(
+                "\n".join(
+                    [
+                        "// omni main-agent /api/v1/projects in comments are ignored",
+                        "pub fn ok() -> &'static str { \"kernel\" }",
+                        "#[cfg(test)]",
+                        "mod tests {",
+                        '    const ALLOWED_IN_TESTS: &str = "omni";',
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            proto_dir = root / "crates/nofy-protocol"
+            (proto_dir / "src").mkdir(parents=True)
+            (proto_dir / "src/discovery.rs").write_text(
+                'pub const DOC: &str = include_str!("../contracts/http-client.json");\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(framework_boundaries.verify_source_gates(root), [])
+
+            # 2. Reintroducing main.rs, [[bin]], feature-authoring, or retired host modules fails.
+            (host_dir / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (host_dir / "src/work.rs").write_text("// retired\n", encoding="utf-8")
+            (host_dir / "src/api").mkdir(parents=True, exist_ok=True)
+            (host_dir / "src/api/memory.rs").write_text("// retired\n", encoding="utf-8")
+            (host_dir / "src/loader").mkdir(parents=True, exist_ok=True)
+            (host_dir / "src/loader/memory.rs").write_text("// retired\n", encoding="utf-8")
+            (host_dir / "Cargo.toml").write_text(
+                '[package]\nname = "nofy-agent-host"\nversion = "0.1.0"\n'
+                '[[bin]]\nname = "nofy-agent-host"\npath = "src/main.rs"\n'
+                '[features]\nfeature-authoring = []\n',
+                encoding="utf-8",
+            )
+            pkg_problems = framework_boundaries.check_microkernel_packaging(root)
+            self.assertTrue(any("main.rs" in p for p in pkg_problems), pkg_problems)
+            self.assertTrue(any("work.rs" in p for p in pkg_problems), pkg_problems)
+            self.assertTrue(any("api/memory.rs" in p for p in pkg_problems), pkg_problems)
+            self.assertTrue(any("loader/memory.rs" in p for p in pkg_problems), pkg_problems)
+            self.assertTrue(any("[[bin]]" in p for p in pkg_problems), pkg_problems)
+            self.assertTrue(any("feature-authoring" in p for p in pkg_problems), pkg_problems)
+
+            # 3. Cross-crate include_str!/include_bytes!/include! (including nested concat!/env!)
+            #    and raw-string #[path] smuggling fail, while safe OUT_DIR include! passes.
+            (proto_dir / "src/generated.rs").write_text(
+                'include!(concat!(env!("OUT_DIR"), "/generated.rs"));\n'
+                'pub const SAFE_WS: &str = "/api/v1/workspace/changes";\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(framework_boundaries.scan_cross_crate_includes(root), [])
+
+            (host_dir / "src/smuggle.rs").write_text(
+                "\n".join(
+                    [
+                        'const A: &str = include_str!("../../../nofy-agent-client/contracts/http-client.json");',
+                        'const B: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../nofy-agent-client/contracts/http-client.json"));',
+                        'const C: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/.", "./nofy-agent-client/contracts/http-client.json"));',
+                        'const D: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../other/data.bin"));',
+                        'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../other/mod.rs"));',
+                        'include!("../../other/mod.rs");',
+                        '#[path = "../other.rs"]',
+                        "mod other1;",
+                        '#[path = r"../other_raw.rs"]',
+                        "mod other2;",
+                        '#[path = r#"../other_hash.rs"#]',
+                        "mod other3;",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            inc_problems = framework_boundaries.scan_cross_crate_includes(root)
+            self.assertEqual(len(inc_problems), 9, inc_problems)
+            self.assertTrue(any("include_str!" in p and "escapes crate" in p for p in inc_problems), inc_problems)
+            self.assertTrue(any("include_str!" in p and "smuggle parent traversal" in p for p in inc_problems), inc_problems)
+            self.assertTrue(any("include_bytes!" in p and "smuggle parent traversal" in p for p in inc_problems), inc_problems)
+            self.assertTrue(any("include!" in p and "smuggle parent traversal" in p for p in inc_problems), inc_problems)
+            self.assertTrue(any("include!" in p and "escapes crate" in p for p in inc_problems), inc_problems)
+            self.assertEqual(
+                sum(1 for p in inc_problems if "#[path" in p),
+                3,
+                inc_problems,
+            )
+
+            # 4. Product/monolith literals in host or runtime production src fail,
+            #    while legitimate /api/v1/workspace/changes stays allowed.
+            (host_dir / "src/leak.rs").write_text(
+                "\n".join(
+                    [
+                        'pub const OK: &str = "/api/v1/workspace/changes";',
+                        'pub const P: &str = "/api/v1/projects";',
+                        'pub const N: &str = "omni";',
+                        'pub const T: &str = "tool.sdk_authoring";',
+                        'pub const W1: &str = "tool.sdk_work";',
+                        'pub const W2: &str = "/api/v1/work/list";',
+                        'pub const M1: &str = "/api/v1/memory/items";',
+                        'pub const M2: &str = "resource.memory";',
+                        'pub const S1: &str = "/api/v1/source-archives";',
+                        'pub const MP: &str = "/api/v1/module-packages";',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            lit_problems = framework_boundaries.scan_monolith_literals(root)
+            self.assertEqual(len(lit_problems), 9, lit_problems)
 
 
 if __name__ == "__main__":

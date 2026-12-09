@@ -20,14 +20,28 @@ fn deployment_parsing_has_no_package_byte_quota() {
 }
 
 #[test]
-fn sourced_declarations_reject_embedded_dependency_payloads() {
-    let system: serde_json::Value =
+fn single_v2_deployment_rejects_legacy_v1_and_embedded_images() {
+    let raw: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../examples/native-system.json")).unwrap();
-    let mut source =
-        serde_json::json!({"format":"nofy.deployment/v2","system":system,"runtime_sources":[]});
-    assert!(DeploymentFile::from_json(&serde_json::to_vec(&source).unwrap()).is_ok());
-    source["runtime_images"] = serde_json::json!([]);
-    assert!(DeploymentFile::from_json(&serde_json::to_vec(&source).unwrap()).is_err());
+    assert_eq!(raw["format"], "nofy.deployment/v2");
+    assert!(DeploymentFile::from_json(&serde_json::to_vec(&raw).unwrap()).is_ok());
+
+    // Bare SystemDocument (retired Legacy format) must be rejected.
+    let legacy = raw["system"].clone();
+    assert!(DeploymentFile::from_json(&serde_json::to_vec(&legacy).unwrap()).is_err());
+
+    // Retired nofy.deployment/v1 portable envelope must be rejected.
+    let portable_v1 = serde_json::json!({
+        "format": "nofy.deployment/v1",
+        "system": legacy,
+        "runtime_images": []
+    });
+    assert!(DeploymentFile::from_json(&serde_json::to_vec(&portable_v1).unwrap()).is_err());
+
+    // v2 with embedded runtime_images must be rejected.
+    let mut mixed = raw;
+    mixed["runtime_images"] = serde_json::json!([]);
+    assert!(DeploymentFile::from_json(&serde_json::to_vec(&mixed).unwrap()).is_err());
 }
 
 #[test]
@@ -38,6 +52,7 @@ fn file_entry_rejects_directories_and_fifos_without_blocking() {
     {
         let fifo = directory.path().join("pipe");
         let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated C string.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(DeploymentFile::read(&fifo).is_err());
     }

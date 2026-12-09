@@ -101,7 +101,7 @@ fn packaged_model_examples_use_exact_external_artifacts_and_no_legacy_factories(
     let artifact = protocol_artifact();
     let manifest = protocol_manifest();
     for (name, text) in model_examples() {
-        let source: Value = serde_json::from_str(text).unwrap();
+        let source = example_system(text);
         let modules = source["modules"].as_array().unwrap();
         for old in ["resource.sampler", "model.connected"] {
             assert!(!modules.iter().any(|m| m["factory"] == old), "{name}");
@@ -166,7 +166,7 @@ async fn managed_preview_accepts_new_examples_and_rejects_removed_factories_with
             reqwest::Method::POST,
             "/api/v1/validate",
             ADMIN,
-            source,
+            v2(source),
         )
         .await;
         assert!((400..500).contains(&status), "{old}: {status}: {result}");

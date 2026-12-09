@@ -41,7 +41,7 @@ pub(crate) fn recovery(code: &str, operation: &str, input: &Value, unconfirmed: 
             _ => (
                 crate::ERROR_CODES.iter().find(|entry| entry.code == code).map_or(
                     "Inspect the original run events and structured tool diagnostics before choosing a corrective action.",
-                    |entry| entry.meaning.as_str(),
+                    |entry| entry.meaning,
                 ),
                 "inspect_diagnostics",
             ),

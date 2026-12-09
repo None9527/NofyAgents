@@ -11,6 +11,8 @@ pub mod consolidation;
 pub mod embedding;
 pub mod index;
 pub mod layout;
+#[cfg(feature = "agent-runtime")]
+pub mod managed;
 pub mod manifest;
 pub mod mmr;
 pub mod model;

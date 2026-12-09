@@ -213,10 +213,15 @@ async fn default_mcp_starts_session_approves_and_completes_one_effect() {
         .unwrap();
     main.remove("hooks");
     main.insert("tool_packs".into(), json!([reference("effect")]));
+    let deployment = json!({
+        "format": "nofy.deployment/v2",
+        "system": document,
+        "runtime_sources": []
+    });
     let release = engine(&server.url, ADMIN)
         .execute(
             "system.publish",
-            json!({"document_json":document.to_string()}),
+            json!({"document_json": deployment.to_string()}),
         )
         .await;
     assert!(!release.is_error(), "{release:?}");

@@ -167,11 +167,18 @@ impl Drop for HistoryLease {
         storage::unlock_local(&self.0, self.1)
     }
 }
+
+/// Opaque shared execution guard handed to extensions through `KernelContext`.
+pub struct ExecutionGuard {
+    _lease: Arc<HistoryLease>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Control {
     root: PathBuf,
     host_root: PathBuf,
     authority: Authority,
+    managed_sqlite_files: Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
 impl Control {
     pub(crate) fn open(host_root: &Path, origin: &Path) -> Result<Self> {
@@ -227,6 +234,7 @@ impl Control {
             root,
             host_root: host_root.into(),
             authority,
+            managed_sqlite_files: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         if !pointer.try_exists().map_err(storage::unavailable)? {
             // An authority without a pointer is repairable only before any
@@ -373,6 +381,30 @@ impl Control {
         }
         Ok(Some(Arc::new(lease)))
     }
+    pub(crate) fn execution_guard(&self) -> Result<Option<ExecutionGuard>> {
+        Ok(self
+            .execution()?
+            .map(|lease| ExecutionGuard { _lease: lease }))
+    }
+    pub(crate) fn register_managed_sqlite_files(&self, files: Vec<PathBuf>) -> Result<()> {
+        let mut guard = self
+            .managed_sqlite_files
+            .lock()
+            .map_err(|_| unavailable())?;
+        for path in files {
+            if !guard.contains(&path) {
+                guard.push(path);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn managed_sqlite_files(&self) -> Result<Vec<PathBuf>> {
+        let guard = self
+            .managed_sqlite_files
+            .lock()
+            .map_err(|_| unavailable())?;
+        Ok(guard.clone())
+    }
     fn backend_directory(&self, backend: &BackendDefinition) -> Result<PathBuf> {
         let directory = backend
             .directory
@@ -387,6 +419,16 @@ impl Control {
             return Err(invalid(
                 "runtime history cannot be placed inside another owned state role",
             ));
+        }
+        for sqlite_file in self.managed_sqlite_files()? {
+            if let Some(parent) = sqlite_file.parent()
+                && (nofy_fs::path::starts_with(&directory, parent)
+                    || nofy_fs::path::starts_with(parent, &directory))
+            {
+                return Err(invalid(
+                    "runtime history cannot overlap an extension-managed SQLite directory",
+                ));
+            }
         }
         Ok(directory)
     }

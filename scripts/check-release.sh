@@ -10,11 +10,12 @@ python3 scripts/verify-doc-claims.py
 python3 scripts/verify-sqlite-journal.py
 python3 scripts/verify-module-sync.py
 cargo check --workspace --all-features --all-targets --locked
-# Build the standalone sandbox daemon (`nofy-proc-daemon`), kernel host, and CLI
+# Build the standalone sandbox daemon (`nofy-proc-daemon`), resident server (`nofyd`), and CLI
 # before integration tests run (`cargo test -p nofy-agent-host` / `-p nofy-cli`
 # do not automatically build binaries from sibling crates).
-cargo build --locked -p nofy-sandbox -p nofy-agent-host -p nofy-cli
+cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli
 cargo test --locked \
+  -p nofy-protocol \
   -p nofy-tool \
   -p nofy-fs \
   -p nofy-test-support \
@@ -37,6 +38,7 @@ cargo test --locked -p nofy-agent-host --test http real_api_enforces_scopes_and_
 cargo test --locked -p nofy-agent-host --test http accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch -- --exact
 cargo test --locked -p nofy-agent-host --test http session_policy::
 cargo test --locked -p nofy-agent-host --test http credentials::
+cargo test --locked -p nofy-server --lib --bins --test dev_proxy --test http_security --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests
 
 # Sandbox acceptance: real namespaces, cgroups and seccomp under a delegated
@@ -44,9 +46,9 @@ python3 -m unittest discover -s scripts/tests
 # first; when it is missing, say what was skipped instead of dropping the core
 # security checks silently. Set NOFY_REQUIRE_SANDBOX=1 to make a skip an error.
 if systemd-run --user --scope -p Delegate=yes true >/dev/null 2>&1; then
-  cargo test --locked -p nofy-agent-host --test process_tree
+  cargo test --locked -p nofy-server --test process_tree
 else
-  message="SKIPPED sandbox acceptance (nofy-agent-host --test process_tree): no systemd user manager with cgroup delegation"
+  message="SKIPPED sandbox acceptance (nofy-server --test process_tree): no systemd user manager with cgroup delegation"
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "::warning title=Sandbox acceptance skipped::$message"
   else

@@ -477,7 +477,7 @@ impl BackgroundHostProcess {
             .unwrap()
             .parent()
             .unwrap()
-            .join("nofy-agent-host");
+            .join(format!("nofyd{}", std::env::consts::EXE_SUFFIX));
         let executable = if probe.is_some() {
             PathBuf::from(
                 std::env::var_os("NOFY_LIVE_PROBE_HOST").expect("set NOFY_LIVE_PROBE_HOST"),
@@ -510,7 +510,7 @@ impl BackgroundHostProcess {
         }
         let mut child = command.spawn().unwrap_or_else(|error| {
             panic!(
-                "start {}; build it with cargo build -p nofy-agent-host: {error}",
+                "start {}; build it with cargo build -p nofy-server: {error}",
                 executable.display()
             )
         });

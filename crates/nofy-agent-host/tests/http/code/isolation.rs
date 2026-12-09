@@ -71,8 +71,8 @@ async fn in_process_code_execution_needs_no_helper_and_enforces_deterministic_li
     );
     assert_eq!(host.loader().code_status().started, 1);
 
-    let host = host
-        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
+    host.loader()
+        .set_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap();
     let after = host
         .control()
@@ -157,13 +157,11 @@ async fn code_status_requires_read_and_never_runs_code_or_reads_credentials() {
     assert!(!body.to_string().contains(state.to_str().unwrap()));
     let execute = Authorizer::new(vec![(ADMIN.into(), [Scope::Execute].into())]).unwrap();
     let other = tempfile::tempdir().unwrap();
-    let limited = KernelHost::open(
-        &other.path().join("state"),
-        native::registry(Arc::new(Credentials(reads))).unwrap(),
-        execute,
-    )
-    .await
-    .unwrap();
+    let limited = KernelHost::builder(other.path().join("state"), execute)
+        .with_registry(native::registry(Arc::new(Credentials(reads))).unwrap())
+        .build()
+        .await
+        .unwrap();
     let limited = serve(limited.router()).await;
     assert_eq!(
         request(

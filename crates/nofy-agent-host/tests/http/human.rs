@@ -214,7 +214,9 @@ async fn human_accept_then_exit_child() {
     let registry = native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
     let dir_path = std::path::Path::new(&directory);
     make_test_state_dir_private(dir_path);
-    let host = KernelHost::open(dir_path, registry.clone(), auth())
+    let host = KernelHost::builder(dir_path, auth())
+        .with_registry(registry.clone())
+        .build()
         .await
         .unwrap();
     let server = serve(host.router()).await;

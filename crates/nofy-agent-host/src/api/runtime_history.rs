@@ -108,21 +108,15 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
                 .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
         },
     );
-    let (trees, sessions, prompts, scopes, models, code, memory) = tokio::join!(
+    let (trees, sessions, core_workers, extensions) = tokio::join!(
         trees,
         sessions,
-        host.loader.drain_prompt_workers(),
-        host.loader.drain_scope_workers(),
-        host.loader.drain_model_workers(),
-        host.loader.drain_code_workers(),
-        host.loader.memory.drain()
+        host.loader.drain_core_workers(),
+        host.drain_extensions(),
     );
     let workers: Box<dyn std::any::Any + Send> = Box::new((trees?, sessions?));
-    prompts?;
-    scopes?;
-    models?;
-    code?;
-    memory?;
+    core_workers?;
+    extensions?;
     let controller = host.runtime_history.clone();
     let resources = tokio::task::spawn_blocking(move || controller.exclusive_resources())
         .await

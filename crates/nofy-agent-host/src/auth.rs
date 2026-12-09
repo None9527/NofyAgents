@@ -14,24 +14,28 @@ pub enum Scope {
     Resources,
     Execute,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessKeyReference {
     pub token_env: String,
     pub scopes: BTreeSet<Scope>,
 }
+
 struct Key {
     digest: [u8; 32],
     scopes: BTreeSet<Scope>,
 }
+
+/// Bearer-token scope authorizer. Immutable once built; no bypass or
+/// development backdoors exist inside the microkernel.
 pub struct Authorizer {
     keys: Vec<Key>,
-    development_scopes: Option<BTreeSet<Scope>>,
 }
 
 /// Branchless constant-time comparison of two 32-byte digests.
 /// Returns `1` when equal and `0` otherwise.
-pub(crate) fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> u8 {
+fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> u8 {
     let mut diff = 0u8;
     for (left, right) in a.iter().zip(b.iter()) {
         diff |= std::hint::black_box(*left ^ *right);
@@ -51,6 +55,7 @@ impl Authorizer {
             .collect();
         Self::from_zeroizing(wrapped)
     }
+
     fn from_zeroizing(keys: Vec<(Zeroizing<String>, BTreeSet<Scope>)>) -> Result<Self> {
         if keys.is_empty() || keys.len() > 64 {
             return Err(HostError::Invalid("1..=64 access keys required".into()));
@@ -73,66 +78,9 @@ impl Authorizer {
             }
             result.push(Key { digest, scopes });
         }
-        Ok(Self {
-            keys: result,
-            development_scopes: None,
-        })
+        Ok(Self { keys: result })
     }
-    pub fn default_development_scopes() -> BTreeSet<Scope> {
-        BTreeSet::from([Scope::Read, Scope::Execute])
-    }
-    pub fn parse_development_scopes(items: &[String]) -> Result<BTreeSet<Scope>> {
-        let mut scopes = BTreeSet::new();
-        for raw in items {
-            let name = raw.trim();
-            if name.is_empty() {
-                return Err(HostError::Invalid(
-                    "--dev-web-scopes contains an empty scope".into(),
-                ));
-            }
-            let scope = match name {
-                "read" => Scope::Read,
-                "execute" => Scope::Execute,
-                "edit" => Scope::Edit,
-                "publish" => Scope::Publish,
-                _ => {
-                    return Err(HostError::Invalid(format!(
-                        "unsupported --dev-web-scopes value `{name}` (allowed: read, execute, edit, publish)"
-                    )));
-                }
-            };
-            scopes.insert(scope);
-        }
-        if scopes.is_empty() {
-            return Err(HostError::Invalid(
-                "--dev-web-scopes requires at least one scope".into(),
-            ));
-        }
-        Ok(scopes)
-    }
-    pub fn development_with_scopes(scopes: BTreeSet<Scope>) -> Result<Self> {
-        if scopes.is_empty() {
-            return Err(HostError::Invalid(
-                "development authorizer requires at least one scope".into(),
-            ));
-        }
-        if scopes.contains(&Scope::Resources) {
-            return Err(HostError::Invalid(
-                "development authorizer cannot grant resources scope".into(),
-            ));
-        }
-        Ok(Self {
-            keys: Vec::new(),
-            development_scopes: Some(scopes),
-        })
-    }
-    #[cfg(test)]
-    pub(crate) fn development() -> Self {
-        Self {
-            keys: Vec::new(),
-            development_scopes: Some(Self::default_development_scopes()),
-        }
-    }
+
     pub fn from_environment(references: Vec<AccessKeyReference>) -> Result<Self> {
         let mut keys = Vec::new();
         for reference in references {
@@ -157,10 +105,12 @@ impl Authorizer {
         }
         Self::from_zeroizing(keys)
     }
-    pub(crate) fn authenticate(&self, headers: &HeaderMap) -> Result<()> {
+
+    pub fn authenticate(&self, headers: &HeaderMap) -> Result<()> {
         self.check(headers, None)
     }
-    pub(crate) fn grants(&self, headers: &HeaderMap) -> Result<BTreeSet<Scope>> {
+
+    pub fn grants(&self, headers: &HeaderMap) -> Result<BTreeSet<Scope>> {
         let mut granted = BTreeSet::new();
         for scope in [
             Scope::Read,
@@ -179,17 +129,12 @@ impl Authorizer {
         }
         Ok(granted)
     }
-    pub(crate) fn require(&self, headers: &HeaderMap, scope: Scope) -> Result<()> {
+
+    pub fn require(&self, headers: &HeaderMap, scope: Scope) -> Result<()> {
         self.check(headers, Some(scope))
     }
+
     fn check(&self, headers: &HeaderMap, scope: Option<Scope>) -> Result<()> {
-        if let Some(scopes) = &self.development_scopes {
-            return if scope.is_none_or(|scope| scopes.contains(&scope)) {
-                Ok(())
-            } else {
-                Err(HostError::Forbidden)
-            };
-        }
         let token = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -228,36 +173,5 @@ mod tests {
             b[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(ct_eq_digest(&a, &b), 0);
         }
-    }
-
-    #[test]
-    fn development_scopes_default_to_read_and_execute_and_refuse_resources() {
-        let auth =
-            Authorizer::development_with_scopes(Authorizer::default_development_scopes()).unwrap();
-        let headers = HeaderMap::new();
-        assert!(auth.require(&headers, Scope::Read).is_ok());
-        assert!(auth.require(&headers, Scope::Execute).is_ok());
-        assert!(matches!(
-            auth.require(&headers, Scope::Edit),
-            Err(HostError::Forbidden)
-        ));
-        assert!(matches!(
-            auth.require(&headers, Scope::Publish),
-            Err(HostError::Forbidden)
-        ));
-        assert!(matches!(
-            auth.require(&headers, Scope::Resources),
-            Err(HostError::Forbidden)
-        ));
-
-        assert!(Authorizer::development_with_scopes(BTreeSet::new()).is_err());
-        assert!(Authorizer::development_with_scopes(BTreeSet::from([Scope::Resources])).is_err());
-        assert_eq!(
-            Authorizer::parse_development_scopes(&["read".into(), "edit".into()]).unwrap(),
-            BTreeSet::from([Scope::Read, Scope::Edit])
-        );
-        assert!(Authorizer::parse_development_scopes(&["resources".into()]).is_err());
-        assert!(Authorizer::parse_development_scopes(&["unknown".into()]).is_err());
-        assert!(Authorizer::parse_development_scopes(&[]).is_err());
     }
 }

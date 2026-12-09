@@ -17,5 +17,6 @@ pub use path::{
     starts_with, windows_cannot_hold,
 };
 pub use private::{
-    PrivateDirGuard, ensure_private_dir, verify_private_dir, verify_private_open_file,
+    PrivateDirGuard, create_private_dir_all, ensure_private_dir, null_device,
+    open_private_lock_file, set_file_mode, verify_private_dir, verify_private_open_file,
 };

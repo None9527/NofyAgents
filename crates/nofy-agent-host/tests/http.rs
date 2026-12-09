@@ -61,12 +61,8 @@ mod credentials;
 mod deadline;
 #[path = "http/declarative.rs"]
 mod declarative;
-#[path = "support/dependencies.rs"]
-mod dependencies;
 #[path = "http/event.rs"]
 mod event;
-#[path = "http/foundation.rs"]
-mod foundation;
 #[path = "http/hook_recovery.rs"]
 mod hook_recovery;
 #[path = "http/human.rs"]
@@ -77,56 +73,26 @@ mod human_hook;
 mod input_receipts;
 #[path = "http/lifecycle.rs"]
 mod lifecycle;
-#[cfg(target_os = "linux")]
-#[path = "http/loader.rs"]
-mod loader;
-/// The loader tests drive Linux-only calls (`libc::SYS_keyctl`, descriptors, the
-/// system C compiler for a probe program) and a Linux runtime image; they cannot be
-/// compiled elsewhere. This stand-in puts the unit in every platform's results.
-#[cfg(not(target_os = "linux"))]
-mod loader {
-    #[test]
-    fn unit_loader_cache_images_sources_and_process_artifacts() {
-        nofy_test_support::skip(
-            "a Linux runtime image, cache maintenance and Linux-only system calls",
-            "tests/http/loader.rs is compiled for Linux only",
-        );
-    }
-}
 #[path = "http/mcp.rs"]
 mod mcp;
-#[path = "http/memory.rs"]
-mod memory;
 #[path = "http/model_program.rs"]
 mod model_program;
 #[path = "http/model_reconciliation.rs"]
 mod model_reconciliation;
-#[path = "http/module_publish.rs"]
-mod module_publish;
-#[path = "http/native_capabilities.rs"]
-mod native_capabilities;
 #[path = "http/parameters.rs"]
 mod parameters;
 #[path = "http/permissions.rs"]
 mod permissions;
-#[path = "http/process.rs"]
-mod process;
 #[path = "http/reconciliation.rs"]
 mod reconciliation;
 #[path = "http/root_reconciliation.rs"]
 mod root_reconciliation;
 #[path = "http/run_status.rs"]
 mod run_status;
-#[path = "http/runtime_history.rs"]
-mod runtime_history;
-#[path = "http/semantic.rs"]
-mod semantic;
 #[path = "http/session_policy.rs"]
 mod session_policy;
 #[path = "http/sessions.rs"]
 mod sessions;
-#[path = "http/transfers.rs"]
-mod transfers;
 #[path = "http/workflow.rs"]
 mod workflow;
 struct Credentials(Arc<AtomicUsize>);
@@ -174,8 +140,25 @@ async fn provider(
         events.into_iter().map(Ok::<_, Infallible>),
     ))
 }
+fn v2(body: Value) -> Value {
+    if body.get("format").is_some() {
+        body
+    } else {
+        json!({
+            "format": "nofy.deployment/v2",
+            "system": body,
+            "runtime_sources": []
+        })
+    }
+}
+
+fn example_system(raw: &str) -> Value {
+    let parsed: Value = serde_json::from_str(raw).unwrap();
+    parsed["system"].clone()
+}
+
 fn document(url: &str) -> SystemDocument {
-    let mut value: Value = serde_json::from_str(include_str!("../examples/system.json")).unwrap();
+    let mut value = example_system(include_str!("../examples/system.json"));
     value["modules"][0]["config"]["base_url"] = json!(format!("{url}/v1/"));
     value["modules"][0]["config"]["models"] = json!(["test-model"]);
     value["modules"][1]["config"]["model"] = json!("test-model");
@@ -205,58 +188,13 @@ fn auth() -> Authorizer {
     .unwrap()
 }
 async fn host(path: &std::path::Path, reads: Arc<AtomicUsize>) -> KernelHost {
-    unbound_host(path, reads)
+    make_test_state_dir_private(path);
+    KernelHost::builder(path, auth())
+        .with_registry(native::registry(Arc::new(Credentials(reads))).unwrap())
+        .with_loader_helper(nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
+        .build()
         .await
-        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap()
-}
-/// What the kernel's own workers can be confined to on this machine: the probe
-/// from its discovery report (`development.worker_isolation`), read once.
-fn worker_probe() -> &'static nofy_isolation::Probe {
-    static PROBE: std::sync::OnceLock<nofy_isolation::Probe> = std::sync::OnceLock::new();
-    PROBE.get_or_init(|| {
-        std::thread::spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let dir = tempfile::tempdir().unwrap();
-                    let host = unbound_host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
-                    let server = serve(host.router()).await;
-                    let (_, modules) = request(
-                        &server,
-                        reqwest::Method::GET,
-                        "/api/v1/modules",
-                        VIEW,
-                        Value::Null,
-                    )
-                    .await;
-                    nofy_test_support::probe_from_report(
-                        &modules["development"]["worker_isolation"],
-                    )
-                    .expect("discovery reports the worker isolation probe")
-                })
-        })
-        .join()
-        .unwrap()
-    })
-}
-/// What an isolated worker needs from the platform: the capabilities the kernel
-/// asks of its backend when it launches one (`loader::confine::confinement`).
-const WORKER_NEEDS: [nofy_isolation::Capability; 6] = [
-    nofy_isolation::Capability::Filesystem,
-    nofy_isolation::Capability::NetworkDeny,
-    nofy_isolation::Capability::ProcessSpawnDeny,
-    nofy_isolation::Capability::DieWithParent,
-    nofy_isolation::Capability::CpuLimit,
-    nofy_isolation::Capability::MemoryLimit,
-];
-/// Whether the running test may use the kernel's isolated workers. When this
-/// machine cannot confine them the skip line says which capability is missing and
-/// the test returns; the kernel never runs a worker unconfined.
-fn workers_confined() -> bool {
-    nofy_test_support::capability::require_capability(worker_probe(), &WORKER_NEEDS)
 }
 fn make_test_state_dir_private(path: &std::path::Path) {
     let _ = path;
@@ -268,13 +206,11 @@ fn make_test_state_dir_private(path: &std::path::Path) {
 }
 async fn unbound_host(path: &std::path::Path, reads: Arc<AtomicUsize>) -> KernelHost {
     make_test_state_dir_private(path);
-    KernelHost::open(
-        path,
-        native::registry(Arc::new(Credentials(reads))).unwrap(),
-        auth(),
-    )
-    .await
-    .unwrap()
+    KernelHost::builder(path, auth())
+        .with_registry(native::registry(Arc::new(Credentials(reads))).unwrap())
+        .build()
+        .await
+        .unwrap()
 }
 async fn request(
     server: &Serving,
@@ -300,12 +236,20 @@ async fn request(
     (status, value)
 }
 async fn post(server: &Serving, path: &str, body: Value) -> Value {
-    let (status, value) = request(server, reqwest::Method::POST, path, ADMIN, body).await;
+    let payload = if matches!(path, "/api/v1/validate" | "/api/v1/import")
+        && body.get("format").is_none()
+        && body.get("schema_version").is_some()
+    {
+        v2(body)
+    } else {
+        body
+    };
+    let (status, value) = request(server, reqwest::Method::POST, path, ADMIN, payload).await;
     assert!((200..300).contains(&status), "{status}: {value}");
     value
 }
 async fn import(server: &Serving, document: &SystemDocument) -> String {
-    post(server, "/api/v1/import", json!(document)).await["bundle"]["digest"]
+    post(server, "/api/v1/import", v2(json!(document))).await["bundle"]["digest"]
         .as_str()
         .unwrap()
         .into()
@@ -431,11 +375,36 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
             reqwest::Method::POST,
             "/api/v1/import",
             VIEW,
-            json!(&document)
+            v2(json!(&document))
         )
         .await
         .0,
         403
+    );
+    // Single-track deployment format: bare legacy SystemDocument and v1 are rejected.
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/validate",
+            ADMIN,
+            json!(&document)
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/validate",
+            ADMIN,
+            json!({"format":"nofy.deployment/v1","system":&document,"runtime_images":[]})
+        )
+        .await
+        .0,
+        422
     );
     assert_eq!(
         request(

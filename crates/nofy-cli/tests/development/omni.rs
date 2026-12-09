@@ -977,17 +977,13 @@ async fn omni_model_supply_handles_failover_role_routing_and_api_key_ref() {
         .parent()
         .unwrap()
         .join(format!("nofy-proc-daemon{}", std::env::consts::EXE_SUFFIX));
-    let kernel = KernelHost::open(
-        directory.path(),
-        native::registry(credentials).unwrap(),
-        auth,
-    )
-    .await
-    .unwrap()
-    .with_templates(&presets())
-    .unwrap()
-    .with_loader_helper(&binary)
-    .unwrap();
+    let kernel = nofy_server::ServerBuilder::new(directory.path(), auth)
+        .with_registry(native::registry(credentials).unwrap())
+        .with_templates(presets())
+        .with_loader_helper(binary)
+        .build()
+        .await
+        .unwrap();
     let server = serve(kernel.router()).await;
     let sdk = engine(&server.url, ADMIN);
     let stop = tokio_util::sync::CancellationToken::new();
@@ -1044,30 +1040,7 @@ async fn omni_model_supply_handles_failover_role_routing_and_api_key_ref() {
     .await;
     let release = publish_release(&sdk, &configured.data["source"]).await;
 
-    // 1. Composer model discovery still traverses supply.main -> context_fallback -> fallback -> programmed.
-    let composer_models: Value = reqwest::Client::new()
-        .get(format!(
-            "{}/api/v1/composer/models?release={release}&program=main",
-            server.url
-        ))
-        .bearer_auth(ADMIN)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(composer_models["current"], "primary-model");
-    assert!(
-        composer_models["models"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("backup-model"))
-    );
-
-    // 2. Main turn: primary returns 429 -> fails over to backup-model; Bearer header resolved via api_key_ref.
+    // 1. Main turn: primary returns 429 -> fails over to backup-model; Bearer header resolved via api_key_ref.
     let main_turn =
         run_session_with_input(&sdk, "omni", &release, "supply-failover", "hello").await;
     assert_eq!(

@@ -29,16 +29,13 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
     let state = dir.path().join("state");
     let path = state.join("credentials.json");
     let credentials = Arc::new(FileCredentials::open(&path, "live-project", None).unwrap());
-    let host = KernelHost::open(
-        &state,
-        native::registry(credentials.clone()).unwrap(),
-        auth(),
-    )
-    .await
-    .unwrap()
-    .with_credentials(credentials.clone())
-    .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
-    .unwrap();
+    let host = KernelHost::builder(&state, auth())
+        .with_registry(native::registry(credentials.clone()).unwrap())
+        .with_credentials(credentials.clone())
+        .with_loader_helper(nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
+        .build()
+        .await
+        .unwrap();
     let server = serve(host.router()).await;
     let release = import(&server, &document(&provider.url)).await;
     assert!(!path.exists());

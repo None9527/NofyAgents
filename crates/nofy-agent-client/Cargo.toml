@@ -6,6 +6,7 @@ license.workspace = true
 description = "Shared Nofy operation contract and authenticated kernel client"
 
 [dependencies]
+nofy-protocol = { workspace = true }
 nofy-agent-project = { path = "../nofy-agent-project" }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

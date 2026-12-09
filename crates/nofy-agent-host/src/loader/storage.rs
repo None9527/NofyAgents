@@ -9,14 +9,7 @@ pub(super) fn directory(path: &Path) -> Result<PathBuf> {
         return Err(HostError::Invalid("loader path must be absolute".into()));
     }
     if !path.exists() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(path).map_err(unavailable)?;
+        nofy_fs::private::create_private_dir_all(path).map_err(unavailable)?;
     }
     let meta = std::fs::symlink_metadata(path).map_err(unavailable)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -26,6 +19,7 @@ pub(super) fn directory(path: &Path) -> Result<PathBuf> {
     }
     std::fs::canonicalize(path).map_err(unavailable)
 }
+
 pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -45,16 +39,19 @@ pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
 pub(super) struct StoreLock {
     _native: File,
     _commit: Option<super::admission::CommitLease>,
     owner: u32,
 }
+
 impl Drop for StoreLock {
     fn drop(&mut self) {
         unlock_local(&self._native, self.owner);
     }
 }
+
 /// A metadata transaction ends in its creating process. Closing an inherited
 /// descriptor is not permission for a fork child to unlock the live parent.
 pub(super) fn unlock_local(file: &File, owner: u32) {
@@ -68,17 +65,11 @@ pub(super) fn unlock_local(file: &File, owner: u32) {
         }
     }
 }
+
 pub(super) fn lock(root: &Path) -> Result<StoreLock> {
     let commit = super::admission::resource_lease(root)?;
     let path = root.join("catalog.lock");
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = nofy_fs::path::open_no_follow(&options, &path).map_err(unavailable)?;
+    let file = nofy_fs::private::open_private_lock_file(&path).map_err(unavailable)?;
     if !file.metadata().map_err(unavailable)?.is_file() {
         return Err(HostError::Unavailable("invalid loader lock".into()));
     }
@@ -102,20 +93,13 @@ pub(super) fn lock(root: &Path) -> Result<StoreLock> {
         }
     }
 }
+
 pub(super) fn atomic(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| HostError::Invalid("loader file has no parent".into()))?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(unavailable)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(unavailable)?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
+    nofy_fs::private::set_file_mode(tmp.as_file(), mode).map_err(unavailable)?;
     tmp.write_all(bytes).map_err(unavailable)?;
     tmp.as_file().sync_all().map_err(unavailable)?;
     if replace {
@@ -140,13 +124,16 @@ pub(super) fn atomic(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Res
     })?;
     Ok(())
 }
+
 pub(super) fn unavailable(error: impl std::fmt::Display) -> HostError {
     HostError::Unavailable(format!("loader storage: {error}"))
 }
+
 pub(super) fn hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
 }
+
 pub(super) fn digest(value: &str) -> Result<()> {
     if value.len() != 64
         || !value

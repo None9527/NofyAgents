@@ -81,8 +81,7 @@
         "sdk_work_control",
         "sdk_work_task",
         "sdk_module_template",
-        "sdk_module_list",
-        "sdk_propose_prompt"
+        "sdk_module_list"
       ],
       "description": "Root allow-list inherited by descendants. Adding a tool does not automatically authorize it.",
       "items": {
@@ -486,10 +485,6 @@
       "maximum": 10000000,
       "minimum": 256,
       "type": "integer"
-    },
-    "evolution_enabled": {
-      "default": false,
-      "type": "boolean"
     },
     "length_max_continues": {
       "default": 2,

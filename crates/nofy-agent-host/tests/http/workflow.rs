@@ -38,14 +38,8 @@ async fn rejected_workflow_entry_is_failed_work() {
         )
         .await;
         let finished = outcome(&server, run).await;
-        let work = post(
-            &server,
-            "/api/v1/work/inspect",
-            json!({"work_id":run,"include_result":true}),
-        )
-        .await;
         assert_eq!(
-            work["status"],
+            finished["execution"]["status"],
             if program == "flow" && !permitted {
                 "failed"
             } else {
@@ -53,7 +47,6 @@ async fn rejected_workflow_entry_is_failed_work() {
             },
             "{finished}"
         );
-        assert_eq!(work["status"], finished["execution"]["status"]);
         if program == "tool" {
             assert_eq!(
                 result(&finished)["error"],
@@ -61,7 +54,13 @@ async fn rejected_workflow_entry_is_failed_work() {
             );
         }
         if permitted {
-            assert_eq!(work["result"]["value"], "allowed");
+            let output: Value = serde_json::from_str(
+                finished["execution"]["outcome"]["Completed"]["output"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(output["value"], "allowed");
         }
     }
     stop.cancel();
@@ -83,7 +82,7 @@ async fn inline_workflow_resources_require_resource_scope_before_any_publication
             reqwest::Method::POST,
             "/api/v1/import",
             PUBLISH,
-            source.clone()
+            v2(source.clone())
         )
         .await
         .0,
@@ -134,8 +133,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     let reads = Arc::new(AtomicUsize::new(0));
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
-    let mut source: Value =
-        serde_json::from_str(include_str!("../../examples/workflow-system.json")).unwrap();
+    let mut source = example_system(include_str!("../../examples/workflow-system.json"));
     module(&mut source, "provider")["config"]["base_url"] = json!(format!("{}/v1/", provider.url));
     module(&mut source, "provider")["config"]["models"] = json!(["test-model"]);
     module(&mut source, "model")["config"]["model"] = json!("test-model");

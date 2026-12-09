@@ -4,7 +4,7 @@ The browser and a future desktop shell share the same server-authoritative HTTP/
 
 ## Discovery and authentication
 
-Read `GET /api/v1/protocol` after authenticating. The version is `nofy.client/v1`; its source contract is `crates/nofy-agent-client/contracts/http-client.json`. `GET /api/v1/access` provides the current caller scopes. Discovery requires `read`, and each mutation retains its existing scope and runtime checks. A feature being advertised is not permission to invoke it.
+Read `GET /api/v1/protocol` after authenticating. The version is `nofy.client/v1`; its source contract is `crates/nofy-protocol/contracts/http-client.json`. `GET /api/v1/access` provides the current caller scopes. Discovery requires `read`, and each mutation retains its existing scope and runtime checks. A feature being advertised is not permission to invoke it.
 
 Use a fetch-based SSE reader with `Authorization: Bearer …`, `Accept: text/event-stream`, and an AbortController. Do not place access tokens in URLs, log them, or forward them through redirects. Native EventSource cannot supply this authorization header. Deploy the web UI behind a same-origin reverse proxy (or use a local development proxy); this change adds no CORS relaxation and no cookie/token persistence.
 

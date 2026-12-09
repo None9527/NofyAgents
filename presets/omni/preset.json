@@ -783,18 +783,6 @@
         "reference": {
           "$module": "sdk-work"
         }
-      },
-      {
-        "$when": {
-          "parameter": "/evolution_enabled",
-          "value": {
-            "config": {},
-            "factory": "tool.sdk_evolution",
-            "reference": {
-              "$module": "sdk-evolution"
-            }
-          }
-        }
       }
     ],
     "name": {
@@ -899,14 +887,6 @@
             },
             {
               "$module": "sdk-work"
-            },
-            {
-              "$when": {
-                "parameter": "/evolution_enabled",
-                "value": {
-                  "$module": "sdk-evolution"
-                }
-              }
             },
             {
               "$when": {

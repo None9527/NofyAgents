@@ -158,6 +158,16 @@ impl Control {
                 "runtime history contains an undecodable retained authority; resolve it before relocating private state",
             ));
         }
+        for managed in self.managed_sqlite_files()? {
+            let target_path = managed.parent().unwrap_or(&managed);
+            let canonical =
+                std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+            if overlap(&bucket, &canonical) {
+                return Err(invalid(
+                    "runtime destination overlaps an extension-managed SQLite directory; choose a separate storage directory",
+                ));
+            }
+        }
         Ok(())
     }
     pub(crate) fn exclusive_resources(&self) -> Result<HistoryLease> {

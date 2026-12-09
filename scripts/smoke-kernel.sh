@@ -2,17 +2,17 @@
 # Start a real kernel and drive it through the command line: the control plane
 # working end to end on this platform, without running any isolated tool. Then
 # kill it hard and start it again on the same state, to show that what it said
-# was committed is still there. Needs `cargo build -p nofy-agent-host -p
-# nofy-cli` first. Works on Linux, macOS and Windows (Git Bash).
+# was committed is still there. Needs `cargo build -p nofy-sandbox -p nofy-server
+# -p nofy-cli` first. Works on Linux, macOS and Windows (Git Bash).
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 exe=""
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=".exe" ;; esac
-host="$root/target/debug/nofy-agent-host$exe"
+host="$root/target/debug/nofyd$exe"
 cli="$root/target/debug/nofy$exe"
 for binary in "$host" "$cli"; do
-  [ -f "$binary" ] || { echo "missing $binary; build nofy-agent-host and nofy-cli first" >&2; exit 2; }
+  [ -f "$binary" ] || { echo "missing $binary; build nofy-server and nofy-cli first" >&2; exit 2; }
 done
 
 work="$(mktemp -d)"

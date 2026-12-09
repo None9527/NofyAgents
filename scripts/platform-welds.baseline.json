@@ -7,7 +7,7 @@
     "nofy-sqlite-journal": 5
   },
   "unix_fork": {
-    "nofy-agent-host": 7,
+    "nofy-agent-host": 3,
     "nofy-agent-project": 6,
     "nofy-agent-runtime": 5,
     "nofy-memory": 4,
@@ -15,15 +15,15 @@
   },
   "proc_sys": {},
   "unix_path_literal": {
-    "nofy-agent-client": 3,
-    "nofy-agent-host": 1
+    "nofy-agent-client": 3
   },
   "slash_absolute": {},
   "inode_identity": {},
   "unix_ipc": {},
   "process_signal": {},
   "linux_only_tests": {
-    "nofy-agent-host": 3
+    "nofy-agent-host": 2,
+    "nofy-server": 1
   },
   "linux_only_factories": {}
 }

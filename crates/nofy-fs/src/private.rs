@@ -161,6 +161,57 @@ pub fn verify_private_dir(path: &Path) -> io::Result<PrivateDirGuard> {
     }
 }
 
+/// Create `path` and any missing parent directories with owner-only permissions
+/// (`0o700` on Unix).
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Apply a Unix permission mode to an already-open file handle (no-op on
+/// non-Unix targets where ACL inheritance governs access).
+pub fn set_file_mode(file: &std::fs::File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (file, mode);
+    Ok(())
+}
+
+/// Open or create a private lock file without following symlinks (`0o600` on
+/// Unix).
+pub fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    crate::path::open_no_follow(&options, path)
+}
+
+/// Platform null device path (`/dev/null` on Unix, `NUL` on Windows).
+pub fn null_device() -> &'static str {
+    #[cfg(unix)]
+    {
+        "/dev/null"
+    }
+    #[cfg(windows)]
+    {
+        "NUL"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

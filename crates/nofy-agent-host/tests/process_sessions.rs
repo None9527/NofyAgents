@@ -28,9 +28,8 @@ async fn host(path: &Path) -> KernelHost {
     }
     let credentials =
         Arc::new(FileCredentials::open(path.join("credentials.json"), "sessions", None).unwrap());
-    KernelHost::open(
+    KernelHost::builder(
         path,
-        native::registry(credentials).unwrap(),
         Authorizer::new(vec![(
             TOKEN.into(),
             [
@@ -44,9 +43,10 @@ async fn host(path: &Path) -> KernelHost {
         )])
         .unwrap(),
     )
+    .with_registry(native::registry(credentials).unwrap())
+    .with_loader_helper(daemon_bin())
+    .build()
     .await
-    .unwrap()
-    .with_loader_helper(&daemon_bin())
     .unwrap()
 }
 fn source(code: &str, terminal: bool) -> Value {
@@ -87,7 +87,15 @@ async fn request(url: &str, method: reqwest::Method, path: &str, body: Value) ->
     )
 }
 async fn post(url: &str, path: &str, body: Value) -> Value {
-    let (status, value) = request(url, reqwest::Method::POST, path, body).await;
+    let payload = if matches!(path, "/validate" | "/import")
+        && body.get("format").is_none()
+        && body.get("schema_version").is_some()
+    {
+        json!({"format": "nofy.deployment/v2", "system": body, "runtime_sources": []})
+    } else {
+        body
+    };
+    let (status, value) = request(url, reqwest::Method::POST, path, payload).await;
     assert!((200..300).contains(&status), "{status}: {value}");
     value
 }

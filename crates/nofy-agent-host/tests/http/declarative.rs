@@ -10,8 +10,7 @@ fn config<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap()["config"]
 }
 fn source(service: &str, provider: &str) -> Value {
-    let mut value: Value =
-        serde_json::from_str(include_str!("../../examples/http-system.json")).unwrap();
+    let mut value = example_system(include_str!("../../examples/http-system.json"));
     config(&mut value, "provider")["base_url"] = json!(format!("{provider}/v1/"));
     config(&mut value, "provider")["models"] = json!(["test-model"]);
     config(&mut value, "model")["model"] = json!("test-model");
@@ -75,16 +74,13 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
     let state = dir.path().join("state");
     let path = state.join("credentials.json");
     let credentials = Arc::new(FileCredentials::open(&path, "http-project", None).unwrap());
-    let host = KernelHost::open(
-        &state,
-        native::registry(credentials.clone()).unwrap(),
-        auth(),
-    )
-    .await
-    .unwrap()
-    .with_credentials(credentials)
-    .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
-    .unwrap();
+    let host = KernelHost::builder(&state, auth())
+        .with_registry(native::registry(credentials.clone()).unwrap())
+        .with_credentials(credentials)
+        .with_loader_helper(nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
+        .build()
+        .await
+        .unwrap();
     let server = serve(host.router()).await;
     let source = source(&service.url, &provider.url);
     let locked = post(&server, "/api/v1/validate", source.clone()).await;

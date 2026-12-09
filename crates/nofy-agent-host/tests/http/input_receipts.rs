@@ -31,9 +31,8 @@ async fn lookup(url: reqwest::Url, token: Option<&str>) -> (u16, Value) {
 #[tokio::test]
 async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     let dir = tempfile::tempdir().unwrap();
-    let kernel = KernelHost::open(
-        &dir.path().join("state"),
-        native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap(),
+    let kernel = KernelHost::builder(
+        dir.path().join("state"),
         Authorizer::new(vec![
             (
                 ADMIN.into(),
@@ -51,6 +50,8 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         ])
         .unwrap(),
     )
+    .with_registry(native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap())
+    .build()
     .await
     .unwrap();
     let server = serve(kernel.router()).await;

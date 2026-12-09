@@ -17,7 +17,9 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     .await;
     let directory = tempfile::tempdir().unwrap();
     let registry = native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
-    let host = KernelHost::open(&directory.path().join("state"), registry, auth())
+    let host = KernelHost::builder(directory.path().join("state"), auth())
+        .with_registry(registry)
+        .build()
         .await
         .unwrap();
     let server = serve(host.router()).await;

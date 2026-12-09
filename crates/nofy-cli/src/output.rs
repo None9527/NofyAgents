@@ -1,6 +1,7 @@
 use crate::input::{Input, Local};
-use nofy_agent_client::{ERROR_CODES, Engine, Envelope, Error, Result};
+use nofy_agent_client::{Engine, Envelope, Error, Result};
 use nofy_agent_project::Source;
+use nofy_protocol::ERROR_CODES;
 use serde_json::{Value, json};
 use std::{io::Write, path::Path, time::Duration};
 
@@ -435,7 +436,7 @@ pub fn root_help() -> String {
         let codes: Vec<&str> = ERROR_CODES
             .iter()
             .filter(|entry| entry.exit_code == *status)
-            .map(|entry| entry.code.as_str())
+            .map(|entry| entry.code)
             .collect();
         text.push_str(&format!("  {status:<4} {meaning} ({})\n", codes.join(", ")));
     }
@@ -472,7 +473,7 @@ mod tests {
     fn exit_codes_follow_the_contract_and_default_to_seven() {
         for entry in ERROR_CODES.iter() {
             assert_eq!(
-                exit_code(&failed(&entry.code)),
+                exit_code(&failed(entry.code)),
                 entry.exit_code,
                 "{}",
                 entry.code
@@ -485,11 +486,7 @@ mod tests {
     fn no_error_code_has_two_exit_statuses() {
         let mut seen = std::collections::BTreeSet::new();
         for entry in ERROR_CODES.iter() {
-            assert!(
-                seen.insert(entry.code.as_str()),
-                "{} is listed twice",
-                entry.code
-            );
+            assert!(seen.insert(entry.code), "{} is listed twice", entry.code);
         }
     }
 
@@ -567,7 +564,7 @@ mod tests {
                 entry.exit_code
             );
             assert!(
-                help.contains(&entry.code),
+                help.contains(entry.code),
                 "`{}` is missing from --help",
                 entry.code
             );

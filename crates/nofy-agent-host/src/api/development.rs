@@ -5,11 +5,13 @@ use super::*;
 pub(super) fn capabilities(host: &KernelHost) -> Value {
     let abi = nofy_sandbox::landlock_abi();
     let platform_supported = nofy_sandbox::platform_supported();
+    let has_authoring = host.has_extension("authoring");
     json!({
-        "protocol":"nofy.development-capabilities/v1",
-        "contract_revision":"0.7",
+        "protocol": nofy_protocol::DEVELOPMENT_CAPABILITIES_PROTOCOL_V1,
+        "contract_revision": nofy_protocol::CONTRACT_REVISION,
         "platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH},
-        "source_projects":true,"module_repositories":true,
+        "source_projects": has_authoring,
+        "module_repositories": has_authoring,
         "worker_isolation":nofy_sandbox::worker_isolation_report(),
         "process_isolation":{"helper_configured":host.loader.helper_ready(),"landlock_abi":abi,
             "platform_supported":platform_supported,"landlock_requirement":3,

@@ -222,10 +222,10 @@ async fn start(
     let root: ManagedRunRequest = serde_json::from_str(&request.request_json)
         .map_err(|e| HostError::Invalid(e.to_string()))?;
     let compiled = system(&host, &root.release).await?;
-    let _memory = host
-        .loader
-        .memory_provider
-        .admit_program(compiled.program(&root.program)?)
+    let _admitted = host
+        .admit(extension::AdmissionTarget::Program(
+            compiled.program(&root.program)?,
+        ))
         .await?;
     let receipt = host.supervisor.start_session(request, &compiled).await?;
     host.wake.notify_one();
@@ -243,10 +243,10 @@ async fn fork(
     let root: ManagedRunRequest = serde_json::from_str(&request.start.request_json)
         .map_err(|e| HostError::Invalid(e.to_string()))?;
     let compiled = system(&host, &root.release).await?;
-    let _memory = host
-        .loader
-        .memory_provider
-        .admit_program(compiled.program(&root.program)?)
+    let _admitted = host
+        .admit(extension::AdmissionTarget::Program(
+            compiled.program(&root.program)?,
+        ))
         .await?;
     let receipt = host.supervisor.fork_session(request, &compiled).await?;
     host.wake.notify_one();
@@ -310,15 +310,14 @@ fn zero() -> String {
     "0".into()
 }
 fn exact(value: &str) -> Result<u64> {
-    let n = value
-        .parse::<u64>()
-        .map_err(|_| HostError::Invalid("invalid exact session version/cursor".into()))?;
-    if n.to_string() != value {
-        return Err(HostError::Invalid(
-            "noncanonical session version/cursor".into(),
-        ));
-    }
-    Ok(n)
+    nofy_protocol::ExactU64::parse_canonical(value)
+        .map(nofy_protocol::ExactU64::value)
+        .map_err(|err| match err {
+            nofy_protocol::ExactU64Error::NonCanonical => {
+                HostError::Invalid("noncanonical session version/cursor".into())
+            }
+            _ => HostError::Invalid("invalid exact session version/cursor".into()),
+        })
 }
 async fn turns(
     State(host): State<KernelHost>,
@@ -360,7 +359,7 @@ async fn submit_turn(
         SessionTurnInput::New { run_id, .. } => run_id.clone(),
     };
     let mut target_system = None;
-    let mut _memory_guard = None;
+    let mut _admitted_guard = None;
     if let Some(view) = host.store.session(&id).await? {
         let desired_release = match &view.session.pin_mode {
             SessionPinMode::FollowActive => host
@@ -381,7 +380,10 @@ async fn submit_turn(
         {
             let compiled = system(&host, &release).await?;
             if let Ok(program) = compiled.program(&view.session.program) {
-                _memory_guard = Some(host.loader.memory_provider.admit_program(program).await?);
+                _admitted_guard = Some(
+                    host.admit(extension::AdmissionTarget::Program(program))
+                        .await?,
+                );
             }
             target_system = Some(compiled);
         }
@@ -550,7 +552,9 @@ mod tests {
             [Scope::Read, Scope::Execute, Scope::Publish].into(),
         )])
         .unwrap();
-        let host = KernelHost::open(&dir.path().join("state"), registry, auth)
+        let host = KernelHost::builder(dir.path().join("state"), auth)
+            .with_registry(registry)
+            .build()
             .await
             .unwrap();
         let document: SystemDocument = serde_json::from_value(json!({

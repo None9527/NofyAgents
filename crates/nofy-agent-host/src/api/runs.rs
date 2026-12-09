@@ -89,7 +89,6 @@ pub(super) fn router() -> Router<KernelHost> {
         MAX_STREAMS_PER_RUN,
     ));
     Router::new()
-        .merge(crate::work::router())
         .route("/api/v1/runs", post(submit).get(list))
         .route("/api/v1/runs/{id}", get(inspect))
         .route("/api/v1/runs/{id}/events", get(events))
@@ -139,10 +138,10 @@ async fn submit(
     let system = tokio::task::spawn_blocking(move || bundle.restore(&registry))
         .await
         .map_err(|e| HostError::Unavailable(e.to_string()))??;
-    let _memory = host
-        .loader
-        .memory_provider
-        .admit_program(system.program(&request.program)?)
+    let _admitted = host
+        .admit(extension::AdmissionTarget::Program(
+            system.program(&request.program)?,
+        ))
         .await?;
     let result = host.supervisor.submit_managed(request, &system).await?;
     host.wake.notify_one();
@@ -595,7 +594,9 @@ mod tests {
             [Scope::Read, Scope::Execute, Scope::Publish].into(),
         )])
         .unwrap();
-        let host = KernelHost::open(&dir.path().join("state"), registry, auth)
+        let host = KernelHost::builder(dir.path().join("state"), auth)
+            .with_registry(registry)
+            .build()
             .await
             .unwrap();
         let document: SystemDocument = serde_json::from_value(json!({

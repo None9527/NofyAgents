@@ -70,12 +70,12 @@ async fn omni_finishes_a_real_todo_after_the_runtime_nudge() {
         .parent()
         .unwrap()
         .join(format!("nofy-proc-daemon{}", std::env::consts::EXE_SUFFIX));
-    let kernel = KernelHost::open(&directory.path().join("state"), registry, auth)
+    let kernel = nofy_server::ServerBuilder::new(directory.path().join("state"), auth)
+        .with_registry(registry)
+        .with_templates(presets())
+        .with_loader_helper(binary)
+        .build()
         .await
-        .unwrap()
-        .with_templates(&presets())
-        .unwrap()
-        .with_loader_helper(&binary)
         .unwrap();
     let service = serve(kernel.router()).await;
     let sdk = engine(&service.url, ADMIN);

@@ -297,10 +297,11 @@ fn incomplete_unpublished_drafts_do_not_grant_authority_or_block_history_transfe
     };
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let (control, store) = setup(&dir.path().join("host"));
-    let mut document: SystemDocument = serde_json::from_str(include_str!(
-        "../../../examples/runtime-history-system.json"
-    ))
-    .unwrap();
+    let mut document: SystemDocument = crate::loader::deployment::DeploymentFile::from_json(
+        include_bytes!("../../../examples/runtime-history-system.json"),
+    )
+    .unwrap()
+    .into_document();
     document
         .modules
         .push(nofy_agent_runtime::registry::ModuleDefinition {

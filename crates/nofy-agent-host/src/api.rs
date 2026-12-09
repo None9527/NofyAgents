@@ -1,5 +1,4 @@
 use crate::loader::deployment::DeploymentFile;
-mod composer;
 use crate::{auth::Scope, *};
 use axum::{
     Json, Router,
@@ -14,84 +13,121 @@ use nofy_agent_runtime::{
     registry::ModuleKind,
     system::*,
 };
+use nofy_protocol::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
 mod budgets;
 mod cache;
 mod client_protocol;
 mod credentials;
 mod development;
 mod loader;
-mod memory;
 mod permissions;
-mod projects;
 mod prompts;
 mod references;
 mod rejections;
-mod repositories;
 mod runs;
-pub(crate) use runs::{RunView, inspect_run};
 mod runtime_history;
 mod sessions;
 mod sources;
 mod terminal;
 mod unload;
 
+pub(crate) use loader::acquire_management_work;
+pub(crate) use runs::{RunView, inspect_run};
+
+fn status_for_error_code(code: ErrorCode) -> (StatusCode, &'static str) {
+    let status = match code {
+        ErrorCode::Conflict
+        | ErrorCode::RuntimeConflict
+        | ErrorCode::SessionClosed
+        | ErrorCode::SessionArchived
+        | ErrorCode::SessionBusy => StatusCode::CONFLICT,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::ResultUnconfirmed => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+        ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::Incomplete
+        | ErrorCode::PolicyInvalid
+        | ErrorCode::PolicyRejected
+        | ErrorCode::Invalid
+        | ErrorCode::LocalInput
+        | ErrorCode::LocalIo
+        | ErrorCode::UnsupportedProtocol
+        | ErrorCode::UnsupportedOperation
+        | ErrorCode::HttpError
+        | ErrorCode::Cancelled => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, code.as_str())
+}
+
 impl IntoResponse for HostError {
     fn into_response(self) -> Response {
         use nofy_agent_runtime::control::ControlError;
         let (status, code) = match &self {
-            Self::Source(e) => match e.code.as_str() {
-                "conflict" => (StatusCode::CONFLICT, "conflict"),
-                "not_found" => (StatusCode::NOT_FOUND, "not_found"),
-                "local_io" => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-                "incomplete" => (StatusCode::UNPROCESSABLE_ENTITY, "incomplete"),
-                _ => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
-            },
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::Structured { code, .. } => status_for_error_code(*code),
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized.as_str()),
+            Self::Forbidden => (StatusCode::FORBIDDEN, ErrorCode::Forbidden.as_str()),
             Self::NotFound | Self::Control(ControlError::NotFound(_)) => {
-                (StatusCode::NOT_FOUND, "not_found")
+                (StatusCode::NOT_FOUND, ErrorCode::NotFound.as_str())
             }
             Self::Control(ControlError::Conflict { .. } | ControlError::CommandConflict)
-            | Self::RuntimeHistoryPlanStale => (StatusCode::CONFLICT, "conflict"),
-            Self::Control(ControlError::Busy) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            | Self::RuntimeHistoryPlanStale => (StatusCode::CONFLICT, ErrorCode::Conflict.as_str()),
+            Self::Control(ControlError::Busy) => {
+                (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Busy.as_str())
+            }
             // The kernel does not know whether the write landed. That is the
             // protocol's `result_unconfirmed`, not a retryable "unavailable".
-            Self::Control(ControlError::CommitUncertain(_)) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "result_unconfirmed")
-            }
+            Self::Control(ControlError::CommitUncertain(_)) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ResultUnconfirmed.as_str(),
+            ),
             Self::Control(ControlError::Storage(_) | ControlError::CompileTask(_))
-            | Self::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            | Self::Unavailable(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Unavailable.as_str(),
+            ),
             Self::Runtime(nofy_agent_runtime::Error::Composition(message))
                 if message.starts_with("policy_invalid:") =>
             {
-                (StatusCode::UNPROCESSABLE_ENTITY, "policy_invalid")
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ErrorCode::PolicyInvalid.as_str(),
+                )
             }
             Self::Runtime(nofy_agent_runtime::Error::Composition(message))
                 if message.starts_with("policy_rejected:") =>
             {
-                (StatusCode::UNPROCESSABLE_ENTITY, "policy_rejected")
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ErrorCode::PolicyRejected.as_str(),
+                )
             }
             Self::Runtime(nofy_agent_runtime::Error::Composition(message))
                 if message == "session_closed" =>
             {
-                (StatusCode::CONFLICT, "session_closed")
+                (StatusCode::CONFLICT, ErrorCode::SessionClosed.as_str())
             }
             Self::Runtime(nofy_agent_runtime::Error::Composition(message))
                 if message == "session_archived" =>
             {
-                (StatusCode::CONFLICT, "session_archived")
+                (StatusCode::CONFLICT, ErrorCode::SessionArchived.as_str())
             }
             Self::Runtime(nofy_agent_runtime::Error::Checkpoint(message))
                 if message.starts_with("session busy:") =>
             {
-                (StatusCode::CONFLICT, "session_busy")
+                (StatusCode::CONFLICT, ErrorCode::SessionBusy.as_str())
             }
             Self::Runtime(nofy_agent_runtime::Error::Checkpoint(_)) => {
-                (StatusCode::CONFLICT, "runtime_conflict")
+                (StatusCode::CONFLICT, ErrorCode::RuntimeConflict.as_str())
             }
-            _ => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+            _ => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::Invalid.as_str(),
+            ),
         };
         let mut error = serde_json::Map::from_iter([
             ("code".into(), json!(code)),
@@ -100,18 +136,17 @@ impl IntoResponse for HostError {
         if matches!(&self, Self::RuntimeHistoryPlanStale) {
             error.insert("details".into(), json!({"reason": "stale_plan"}));
         }
-        // A source error can say more than its message: which paths, which
-        // references, which digests. It is structured data the kernel itself
-        // built, so it travels, within a bound.
-        if let Self::Source(source) = &self
-            && !source.details.is_null()
-            && source.details.to_string().len() <= 16 * 1024
+        // Structured extension errors can carry bounded machine-readable details.
+        if let Self::Structured { details, .. } = &self
+            && !details.is_null()
+            && details.to_string().len() <= 16 * 1024
         {
-            error.insert("details".into(), source.details.clone());
+            error.insert("details".into(), details.clone());
         }
         (status, Json(json!({ "error": Value::Object(error) }))).into_response()
     }
 }
+
 async fn authenticate(
     State(host): State<KernelHost>,
     request: axum::extract::Request,
@@ -123,8 +158,9 @@ async fn authenticate(
     }
     Ok(next.run(request).await)
 }
+
 pub(crate) fn router(host: KernelHost) -> Router {
-    Router::new()
+    let core = Router::new()
         .route("/api/v1/access", get(access))
         .route("/api/v1/protocol", get(client_protocol::describe))
         .route("/api/v1/catalog", get(catalog))
@@ -145,11 +181,8 @@ pub(crate) fn router(host: KernelHost) -> Router {
         .route("/api/v1/systems/{name}/history", get(history))
         .route("/api/v1/systems/{name}/active", get(active))
         .merge(runs::router())
-        .merge(repositories::router())
         .merge(runtime_history::router())
         .merge(prompts::router())
-        .merge(projects::router())
-        .merge(memory::router())
         .merge(budgets::router())
         .merge(cache::router())
         .merge(references::router())
@@ -160,20 +193,32 @@ pub(crate) fn router(host: KernelHost) -> Router {
         .merge(unload::router())
         .merge(credentials::router())
         .merge(loader::router())
-        .merge(composer::router())
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .with_state(host.clone());
+
+    let ctx = host.context();
+    let mut app = core;
+    let mut extra_heavy_paths = Vec::new();
+    for ext in host.extensions.iter() {
+        let ext_routes = ext.routes(ctx.clone());
+        app = app.merge(ext_routes.router);
+        extra_heavy_paths.extend(ext_routes.heavy_paths);
+    }
+
+    let backpressure = loader::BackpressureState::new(host.clone(), extra_heavy_paths);
+    app.layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
-            host.clone(),
+            backpressure,
             loader::resource_backpressure,
         ))
-        .layer(middleware::from_fn_with_state(host.clone(), authenticate))
+        .layer(middleware::from_fn_with_state(host, authenticate))
         // Outermost, so the framework's own rejections wear the same envelope.
         .layer(middleware::from_fn(rejections::envelope))
-        .with_state(host)
 }
+
 async fn access(State(host): State<KernelHost>, headers: HeaderMap) -> Result<Json<Value>> {
-    Ok(Json(json!({"scopes":host.auth.grants(&headers)?})))
+    Ok(Json(json!({"scopes": host.auth.grants(&headers)?})))
 }
+
 fn resources(host: &KernelHost, headers: &HeaderMap, document: &SystemDocument) -> Result<()> {
     let descriptors = host.registry.descriptors();
     let mut modules = document.modules.iter().collect::<Vec<_>>();
@@ -191,6 +236,7 @@ fn resources(host: &KernelHost, headers: &HeaderMap, document: &SystemDocument) 
     }
     Ok(())
 }
+
 async fn catalog(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -198,12 +244,16 @@ async fn catalog(
     host.auth.require(&headers, Scope::Read)?;
     Ok(Json(host.control.inspect().await?))
 }
+
 async fn modules(State(host): State<KernelHost>, headers: HeaderMap) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(
-        json!({"protocol":"nofy.runtime/v1","factories":host.registry.descriptors(),"development":development::capabilities(&host)}),
-    ))
+    Ok(Json(json!({
+        "protocol": nofy_protocol::RUNTIME_PROTOCOL_V1,
+        "factories": host.registry.descriptors(),
+        "development": development::capabilities(&host),
+    })))
 }
+
 async fn programs(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -224,22 +274,25 @@ async fn programs(
     .map_err(|e| HostError::Unavailable(e.to_string()))??;
     Ok(Json(interfaces))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dependencies {
     factory: String,
     config: Value,
 }
+
 async fn dependencies(
     State(host): State<KernelHost>,
     headers: HeaderMap,
     Json(request): Json<Dependencies>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(
-        json!({"dependencies":host.registry.required_dependencies(&request.factory,&request.config)?}),
-    ))
+    Ok(Json(json!({
+        "dependencies": host.registry.required_dependencies(&request.factory, &request.config)?
+    })))
 }
+
 async fn validate(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -253,6 +306,7 @@ async fn validate(
         .map_err(|e| HostError::Unavailable(e.to_string()))??;
     Ok(Json(system.bundle))
 }
+
 async fn import(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -266,12 +320,14 @@ async fn import(
     let file = host.loader.prepare_deployment(file, true).await?;
     Ok(Json(host.control.install_file(file).await?))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveDraft {
     expected_revision: Option<u64>,
     document: SystemDocument,
 }
+
 async fn save_draft(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -295,11 +351,13 @@ async fn save_draft(
             .await?,
     ))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
     revision: u64,
 }
+
 async fn delete_draft(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -310,12 +368,14 @@ async fn delete_draft(
     host.control.delete_draft(&name, request.revision).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Publish {
     draft: String,
     revision: u64,
 }
+
 async fn publish(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -343,6 +403,7 @@ async fn publish(
             .await?,
     ))
 }
+
 async fn export(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -351,12 +412,14 @@ async fn export(
     host.auth.require(&headers, Scope::Read)?;
     Ok(Json(host.control.export(&release).await?))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     system: String,
     release: String,
 }
+
 async fn plan(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -367,6 +430,7 @@ async fn plan(
         host.control.plan(&request.system, &request.release).await?,
     ))
 }
+
 async fn apply(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -377,6 +441,7 @@ async fn apply(
     resources(&host, &headers, &bundle.document)?;
     Ok(Json(host.control.apply(request).await?))
 }
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 struct ActiveSystemSummary {
     name: String,
@@ -411,12 +476,7 @@ fn default_program_name(
 }
 
 fn select_default_system(systems: &[ActiveSystemSummary]) -> Option<String> {
-    for preferred in ["omni", "main-agent"] {
-        if systems.iter().any(|system| system.name == preferred) {
-            return Some(preferred.to_owned());
-        }
-    }
-    systems.first().map(|system| system.name.clone())
+    systems.iter().map(|system| &system.name).min().cloned()
 }
 
 async fn systems(
@@ -465,6 +525,7 @@ async fn history(
     host.auth.require(&headers, Scope::Read)?;
     Ok(Json(host.control.history(&name).await?))
 }
+
 async fn active(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -484,10 +545,8 @@ async fn active(
 mod tests {
     use super::*;
     use nofy_agent_runtime::{Error as RuntimeError, control::ControlError};
+    use nofy_protocol::{ERROR_CODES, ErrorOrigin};
     use std::collections::BTreeSet;
-
-    /// The contract owns the vocabulary (`error_codes`); this binds the mapping to it.
-    const CONTRACT: &str = include_str!("../../nofy-agent-client/contracts/operations.json");
 
     async fn answer(error: HostError) -> (u16, Value) {
         let response = error.into_response();
@@ -499,15 +558,19 @@ mod tests {
     }
 
     fn samples() -> Vec<HostError> {
-        let source = |code: &str| HostError::Source(nofy_agent_project::Error::new(code, "x"));
+        let structured = |code: ErrorCode| HostError::Structured {
+            code,
+            message: "x".into(),
+            details: Value::Null,
+        };
         let composition = |text: &str| HostError::Runtime(RuntimeError::Composition(text.into()));
         let checkpoint = |text: &str| HostError::Runtime(RuntimeError::Checkpoint(text.into()));
         vec![
-            source("conflict"),
-            source("not_found"),
-            source("local_io"),
-            source("incomplete"),
-            source("local_input"),
+            structured(ErrorCode::Conflict),
+            structured(ErrorCode::NotFound),
+            structured(ErrorCode::Unavailable),
+            structured(ErrorCode::Incomplete),
+            structured(ErrorCode::Invalid),
             HostError::Unauthorized,
             HostError::Forbidden,
             HostError::NotFound,
@@ -536,62 +599,50 @@ mod tests {
     }
 
     #[test]
-    fn every_status_and_code_the_kernel_sends_is_in_the_contract() {
-        let contract: Value = serde_json::from_str(CONTRACT).unwrap();
-        let listed: Vec<(String, BTreeSet<u64>, String)> = contract["error_codes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                (
-                    e["code"].as_str().unwrap().to_owned(),
-                    e["http_status"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|s| s.as_u64().unwrap())
-                        .collect(),
-                    e["origin"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
+    fn every_status_and_code_the_kernel_sends_is_in_the_protocol() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let mut sent: BTreeSet<(u64, String)> = BTreeSet::new();
+        let mut sent: BTreeSet<(u16, String)> = BTreeSet::new();
         for error in samples() {
             let (status, body) = rt.block_on(answer(error));
-            sent.insert((
-                u64::from(status),
-                body["error"]["code"].as_str().unwrap().to_owned(),
-            ));
+            sent.insert((status, body["error"]["code"].as_str().unwrap().to_owned()));
         }
         // The framework's own rejections go through the same envelope.
         for status in [400, 404, 405, 413, 415, 422, 500] {
             let (code, _, _) = rejections::classify(StatusCode::from_u16(status).unwrap(), "");
-            sent.insert((u64::from(status), code.to_owned()));
+            sent.insert((status, code.to_owned()));
         }
         for (status, code) in &sent {
-            let entry = listed.iter().find(|(name, _, _)| name == code);
-            let (_, statuses, origin) =
-                entry.unwrap_or_else(|| panic!("`{code}` ({status}) is not in the contract"));
+            let spec = nofy_protocol::lookup_error_code(code)
+                .unwrap_or_else(|| panic!("`{code}` ({status}) is not in nofy-protocol"));
             assert!(
-                statuses.contains(status),
-                "`{code}` is sent with {status}; the contract lists {statuses:?}"
+                spec.http_status.contains(status),
+                "`{code}` is sent with {status}; protocol lists {:?}",
+                spec.http_status
             );
-            assert!(origin != "adapter", "`{code}` is an adapter code");
+            assert_ne!(
+                spec.origin,
+                ErrorOrigin::Adapter,
+                "`{code}` is an adapter code"
+            );
         }
-        // And the other way: no code the contract promises is unreachable.
+        // And the other way: no code the protocol promises for kernel is unreachable.
         let sent_codes: BTreeSet<&str> = sent.iter().map(|(_, c)| c.as_str()).collect();
-        for (code, statuses, origin) in &listed {
-            if origin == "adapter" {
+        for spec in ERROR_CODES {
+            if spec.origin == ErrorOrigin::Adapter {
                 continue;
             }
-            assert!(sent_codes.contains(code.as_str()), "`{code}` is never sent");
-            for status in statuses {
+            assert!(
+                sent_codes.contains(spec.code),
+                "`{}` is never sent",
+                spec.code
+            );
+            for status in spec.http_status {
                 assert!(
-                    sent.contains(&(*status, code.clone())),
-                    "the contract lists {status} for `{code}`, which is never sent"
+                    sent.contains(&(*status, spec.code.to_owned())),
+                    "protocol lists {status} for `{}`, which is never sent",
+                    spec.code
                 );
             }
         }
@@ -614,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn default_system_and_program_selection_prefers_omni_then_main_agent_then_lexicographical() {
+    fn default_system_and_program_selection_is_product_neutral_lexicographical() {
         assert_eq!(select_default_system(&[]), None);
 
         let summary = |name: &str| ActiveSystemSummary {
@@ -625,26 +676,22 @@ mod tests {
             programs: vec!["main".into()],
         };
         assert_eq!(
-            select_default_system(&[summary("alpha"), summary("zeta")]),
+            select_default_system(&[summary("zeta"), summary("alpha")]),
             Some("alpha".into())
         );
         assert_eq!(
-            select_default_system(&[summary("alpha"), summary("main-agent"), summary("zeta")]),
-            Some("main-agent".into())
+            select_default_system(&[summary("alpha"), summary("beta"), summary("zeta")]),
+            Some("alpha".into())
         );
         assert_eq!(
-            select_default_system(&[summary("alpha"), summary("main-agent"), summary("omni")]),
-            Some("omni".into())
-        );
-        assert_eq!(
-            select_default_system(&[summary("omni")]),
-            Some("omni".into())
+            select_default_system(&[summary("only")]),
+            Some("only".into())
         );
 
         // Agent programs are preferred over tool programs; `main` agent wins over other agents.
         let doc: SystemDocument = serde_json::from_value(json!({
             "schema_version": 1,
-            "name": "coding",
+            "name": "sample",
             "modules": [],
             "programs": {
                 "alpha": {

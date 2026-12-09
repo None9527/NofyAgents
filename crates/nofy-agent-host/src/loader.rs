@@ -10,7 +10,6 @@ pub mod images;
 mod launch;
 pub mod lifecycle;
 mod local;
-pub mod memory;
 pub mod models;
 mod module_walk;
 #[cfg(test)]
@@ -26,6 +25,7 @@ mod storage;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod unload;
+
 use crate::{HostError, Result};
 use nofy_agent_runtime::{
     registry::ModuleDefinition,
@@ -48,9 +48,6 @@ pub struct Loader {
     pub process_trees: process_tree::Manager,
     pub process_sessions: process_sessions::Manager,
     pub(crate) private_root: PathBuf,
-    pub(crate) memory: nofy_memory::runtime::declarative::MemoryResourceFactory,
-    pub(crate) memory_provider: Arc<memory::Provider>,
-    pub memory_control: Arc<memory::control::MemoryControl>,
     scratch: PathBuf,
     pub(crate) management_work: Arc<tokio::sync::Semaphore>,
     preparation_work: Arc<tokio::sync::Semaphore>,
@@ -74,13 +71,6 @@ impl Loader {
         let root = storage::directory(&private_root.join("loader"))?;
         let cache = lifecycle::CacheLifecycle::open(&root)?;
         let commits = admission::CommitFence::open(&root)?;
-        let memory_control = Arc::new(memory::control::MemoryControl::open(&root)?);
-        let memory_provider = Arc::new(memory::Provider::new(
-            private_root.join("memory"),
-            memory_control.clone(),
-        ));
-        let memory =
-            nofy_memory::runtime::declarative::MemoryResourceFactory::new(memory_provider.clone())?;
         let daemon = nofy_sandbox::DaemonClient::open_for_state_dir(&private_root)
             .map_err(process_tree::map_sandbox_err)?;
         let process_trees =
@@ -101,9 +91,6 @@ impl Loader {
             process_trees,
             process_sessions,
             scratch: storage::directory(&root.join("scratch"))?,
-            memory,
-            memory_provider,
-            memory_control,
             private_root,
             management_work: Arc::new(tokio::sync::Semaphore::new(2)),
             preparation_work: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -131,9 +118,22 @@ impl Loader {
 
     pub(crate) fn stop_acquisitions(&self) {
         self.acquisition_stop.cancel();
-        self.memory.shutdown();
         self.process_trees.shutdown();
         self.process_sessions.shutdown();
+    }
+
+    pub(crate) async fn drain_core_workers(&self) -> Result<()> {
+        let (prompts, scopes, models, code) = tokio::join!(
+            self.drain_prompt_workers(),
+            self.drain_scope_workers(),
+            self.drain_model_workers(),
+            self.drain_code_workers(),
+        );
+        prompts?;
+        scopes?;
+        models?;
+        code?;
+        Ok(())
     }
 
     pub fn set_helper(&self, path: &Path) -> Result<()> {
@@ -206,19 +206,6 @@ impl Loader {
             nofy_agent_executors::models::declarative::ProtocolFactory::new(Arc::new(self.clone())),
         ))?;
         registry.register_factory(Arc::new(prompts::PromptFactory(self.clone())))?;
-        registry.register_factory(Arc::new(self.memory.clone()))?;
-        registry.register_factory(Arc::new(
-            nofy_memory::runtime::declarative::ConnectedCaptureFactory,
-        ))?;
-        registry.register_factory(Arc::new(
-            nofy_memory::runtime::declarative::ConnectedMemoryFactory::tools(),
-        ))?;
-        registry.register_factory(Arc::new(
-            nofy_memory::runtime::declarative::ConnectedMemoryFactory::context(),
-        ))?;
-        registry.register_factory(Arc::new(
-            nofy_memory::runtime::declarative::ConnectedSemanticFactory,
-        ))?;
         registry.register_factory(Arc::new(nofy_agent_modules::scope_program::Factory::new(
             Arc::new(self.clone()),
         )?))?;
@@ -237,7 +224,7 @@ impl Loader {
     }
 
     pub async fn resolve_file(&self, file: SystemFile) -> Result<SystemFile> {
-        self.prepare_deployment(deployment::DeploymentFile::Legacy(file), false)
+        self.prepare_deployment(deployment::DeploymentFile::from_system(file), false)
             .await
     }
 

@@ -287,13 +287,25 @@ async fn free_text_in_a_kernel_reason_is_not_carried_over() {
 }
 
 #[test]
-fn every_catalogued_error_code_parses() {
-    let catalogued = serde_json::from_str::<Value>(CATALOG_JSON).unwrap()["error_codes"]
-        .as_array()
-        .unwrap()
-        .len();
-    assert!(catalogued > 0);
-    assert_eq!(ERROR_CODES.len(), catalogued);
+fn every_catalogued_error_code_matches_protocol_vocabulary() {
+    let catalog = serde_json::from_str::<Value>(CATALOG_JSON).unwrap();
+    let catalogued = catalog["error_codes"].as_array().unwrap();
+    assert!(!catalogued.is_empty());
+    assert_eq!(ERROR_CODES.len(), catalogued.len());
+    for (spec, entry) in ERROR_CODES.iter().zip(catalogued.iter()) {
+        assert_eq!(entry["code"].as_str(), Some(spec.code));
+        assert_eq!(entry["origin"].as_str(), Some(spec.origin_str()));
+        let statuses: Vec<u16> = entry["http_status"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| u16::try_from(v.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(statuses.as_slice(), spec.http_status);
+        assert_eq!(entry["exit_code"].as_i64(), Some(i64::from(spec.exit_code)));
+        assert_eq!(entry["retryable"].as_bool(), Some(spec.retryable));
+        assert_eq!(entry["meaning"].as_str(), Some(spec.meaning));
+    }
 }
 
 #[tokio::test]
@@ -316,8 +328,7 @@ async fn a_catalogued_code_without_its_own_guidance_explains_itself_from_the_con
         .iter()
         .find(|entry| entry.code == "session_busy")
         .unwrap()
-        .meaning
-        .clone();
+        .meaning;
     let error = result.error.as_ref().unwrap();
     assert_eq!(error["code"], "session_busy");
     assert_eq!(error["details"]["recovery"]["message"], json!(meaning));

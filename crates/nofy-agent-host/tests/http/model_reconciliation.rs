@@ -7,8 +7,7 @@ fn r(id: &str) -> Value {
     json!({"id":id,"version":"1"})
 }
 pub(super) fn source(url: &str, child: bool, unmetered: bool) -> Value {
-    let mut source: Value =
-        serde_json::from_str(include_str!("../../examples/system.json")).unwrap();
+    let mut source = example_system(include_str!("../../examples/system.json"));
     source["name"] = json!("model-evidence");
     source["modules"][0]["config"]["base_url"] = json!(format!("{url}/v1/"));
     source["modules"][0]["config"]["models"] = json!(["test-model"]);

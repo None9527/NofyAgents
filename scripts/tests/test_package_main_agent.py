@@ -74,7 +74,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_missing_file(self):
         self.build()
-        (self.out / "bin/nofy-agent-host").unlink()
+        (self.out / "bin/nofyd").unlink()
         with self.assertRaises(ValueError):
             pkg.verify(self.out)
 

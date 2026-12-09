@@ -98,11 +98,11 @@ jobs:
           # them 3x slower than on a 16-core machine (the http binary: 37 min against 12)
           # and seven of them timed out, so the host suites run two at a time.
           status=0
-          # Integration tests in nofy-agent-host and nofy-cli require the standalone
-          # sandbox daemon binary (`nofy-proc-daemon`) and host binary built first.
-          cargo build --locked -p nofy-sandbox -p nofy-agent-host --all-features || status=1
-          cargo test --locked --workspace --exclude nofy-agent-host --all-features --no-fail-fast -- "${skip[@]}" || status=1
-          cargo test --locked -p nofy-agent-host --all-features --no-fail-fast -- --test-threads=2 "${skip[@]}" || status=1
+          # Integration tests in nofy-agent-host, nofy-server and nofy-cli require the standalone
+          # sandbox daemon binary (`nofy-proc-daemon`) and resident server (`nofyd`) built first.
+          cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli --all-features || status=1
+          cargo test --locked --workspace --exclude nofy-agent-host --exclude nofy-server --all-features --no-fail-fast -- "${skip[@]}" || status=1
+          cargo test --locked -p nofy-agent-host -p nofy-server --all-features --no-fail-fast -- --test-threads=2 "${skip[@]}" || status=1
           exit $status
 
   # The kernel is meant to behave the same on every platform: its protocol, the
@@ -136,7 +136,7 @@ jobs:
       - name: Build the nofy command line
         run: cargo build --locked -p nofy-cli
       - name: Test the portable crates
-        run: cargo test --locked --no-fail-fast -p nofy-agent-project -p nofy-agent-client -p nofy-agent-mcp -p nofy-isolation -p nofy-fs -p nofy-tool
+        run: cargo test --locked --no-fail-fast -p nofy-protocol -p nofy-agent-project -p nofy-agent-client -p nofy-agent-mcp -p nofy-isolation -p nofy-fs -p nofy-tool
       # Needs the command line only, not a kernel: the same source directory must
       # collect to the same package on every platform.
       - name: Test the command line without a kernel
@@ -237,7 +237,7 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Build the sandbox daemon, kernel, and command line
-        run: cargo build --locked -p nofy-sandbox -p nofy-agent-host -p nofy-cli
+      - name: Build the sandbox daemon, resident server (`nofyd`), and command line
+        run: cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli
       - name: Start a kernel and drive it
         run: bash scripts/smoke-kernel.sh

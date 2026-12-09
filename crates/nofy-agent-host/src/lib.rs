@@ -1,34 +1,40 @@
-//! Optional resident host. All business execution remains in the shared
-//! Supervisor; HTTP connections only admit commands and replay durable facts.
+//! Pure Layer 3 microkernel library. All business execution remains in the
+//! shared Supervisor; HTTP connections admit commands, replay durable facts,
+//! and compose upper-layer services strictly via [`HostExtension`].
+
 mod api;
 pub mod auth;
-mod authoring;
 pub mod credentials;
-pub mod dev_web;
-pub mod evolution;
-#[cfg(feature = "feature-authoring")]
-pub mod feature_authoring;
+pub mod extension;
 pub mod loader;
 pub mod native;
-mod title_worker;
-mod work;
 mod worker;
+
 use auth::Authorizer;
+use extension::{
+    AdmissionLease, AdmissionTarget, BootstrapContext, DrainHook, HostExtension, KernelContext,
+    ShutdownHook,
+};
 use nofy_agent_runtime::{
     control::{ControlPlane, FileCatalogStore},
+    credentials::CredentialProvider,
     durable::SqliteStore,
     registry::ModuleRegistry,
     supervisor::RunSupervisor,
+    system::SystemDocument,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     #[error(transparent)]
     Runtime(#[from] nofy_agent_runtime::Error),
-    #[error(transparent)]
-    Source(#[from] nofy_agent_project::Error),
     #[error(transparent)]
     Control(#[from] nofy_agent_runtime::control::ControlError),
     #[error("runtime history changed since planning. Obtain and review a fresh transfer plan")]
@@ -43,51 +49,104 @@ pub enum HostError {
     Forbidden,
     #[error("host is unavailable: {0}")]
     Unavailable(String),
+    #[error("{message}")]
+    Structured {
+        code: nofy_protocol::ErrorCode,
+        message: String,
+        details: serde_json::Value,
+    },
 }
+
 pub type Result<T> = std::result::Result<T, HostError>;
+
 /// Host execution includes deeply composed debug-build futures. A resident
 /// runtime must not depend on Cargo injecting RUST_MIN_STACK. Embedded hosts
 /// should set this explicit stack floor on their Tokio worker threads too.
 pub const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
-#[derive(Clone)]
-pub struct KernelHost {
-    pub(crate) control: ControlPlane,
-    pub(crate) store: SqliteStore,
-    pub(crate) supervisor: Arc<RunSupervisor>,
-    // Bootstrap metadata is immutable; request/worker clones share its schemas.
-    pub(crate) registry: Arc<ModuleRegistry>,
-    pub(crate) auth: Arc<Authorizer>,
-    pub(crate) wake: Arc<tokio::sync::Notify>,
-    pub(crate) work: Arc<work::WorkService>,
-    pub(crate) stop: CancellationToken,
-    pub(crate) credentials: Option<Arc<credentials::FileCredentials>>,
-    pub(crate) loader: loader::Loader,
-    pub(crate) runtime_history: Arc<loader::runtime_history::Control>,
-    /// Keeps the checked state directory in place for the life of the host.
-    pub(crate) _state_guard: Arc<nofy_fs::private::PrivateDirGuard>,
-    pub(crate) projects: nofy_agent_project::ProjectStore,
-    pub(crate) module_library: nofy_agent_project::repository::ModuleStore,
-    pub(crate) templates: Option<nofy_agent_project::TemplateRegistry>,
-    pub(crate) evolution: evolution::Evolution,
-    #[cfg(feature = "feature-authoring")]
-    feature_authoring: Arc<feature_authoring::Authoring>,
+
+/// Builder for assembling a [`KernelHost`] with explicit credentials, sandbox
+/// helper, and zero or more [`HostExtension`] plugins.
+pub struct KernelHostBuilder {
+    state_dir: PathBuf,
+    auth: Authorizer,
+    registry: Option<ModuleRegistry>,
+    credentials: Option<Arc<credentials::FileCredentials>>,
+    credential_provider: Option<Arc<dyn CredentialProvider>>,
+    loader_helper: Option<PathBuf>,
+    extensions: Vec<Arc<dyn HostExtension>>,
 }
-impl KernelHost {
-    /// Explicit paths and installed factories are process bootstrap concerns.
-    /// Agent definitions, prompts and model resources come from system files.
-    pub async fn open(
-        directory: &Path,
-        mut registry: ModuleRegistry,
-        auth: Authorizer,
-    ) -> Result<Self> {
-        if !directory.is_absolute() {
+
+impl KernelHostBuilder {
+    fn new(state_dir: PathBuf, auth: Authorizer) -> Self {
+        Self {
+            state_dir,
+            auth,
+            registry: None,
+            credentials: None,
+            credential_provider: None,
+            loader_helper: None,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Supply a pre-populated [`ModuleRegistry`] (for embedded hosts or tests
+    /// installing custom model/tool factories).
+    pub fn with_registry(mut self, registry: ModuleRegistry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Install the managed file credential authority used by resource factories
+    /// and `/api/v1/credentials/*` routes.
+    pub fn with_credentials(mut self, store: Arc<credentials::FileCredentials>) -> Self {
+        self.credential_provider = Some(store.clone());
+        self.credentials = Some(store);
+        self
+    }
+
+    /// Install an arbitrary read-only [`CredentialProvider`] for source fetching
+    /// and default native registry construction without exposing credential writes.
+    pub fn with_credential_provider(mut self, provider: Arc<dyn CredentialProvider>) -> Self {
+        self.credential_provider = Some(provider);
+        self
+    }
+
+    /// Pin the standalone `nofy-proc-daemon` helper binary for sandboxed tools.
+    pub fn with_loader_helper(mut self, path: impl Into<PathBuf>) -> Self {
+        self.loader_helper = Some(path.into());
+        self
+    }
+
+    /// Mount a [`HostExtension`] into the microkernel.
+    pub fn with_extension<E: HostExtension>(self, ext: E) -> Self {
+        self.with_extension_arc(Arc::new(ext))
+    }
+
+    /// Mount an `Arc`-wrapped [`HostExtension`] into the microkernel.
+    pub fn with_extension_arc(mut self, ext: Arc<dyn HostExtension>) -> Self {
+        self.extensions.push(ext);
+        self
+    }
+
+    /// Open durable stores, register core + extension factories, and assemble [`KernelHost`].
+    pub async fn build(self) -> Result<KernelHost> {
+        if !self.state_dir.is_absolute() {
             return Err(HostError::Invalid(
                 "host state directory must be absolute".into(),
             ));
         }
-        let directory = directory.to_path_buf();
-        let project_directory = directory.join("projects");
-        let module_directory = directory.join("module-repositories");
+
+        let mut seen_names = BTreeSet::new();
+        for ext in &self.extensions {
+            if !seen_names.insert(ext.name()) {
+                return Err(HostError::Invalid(format!(
+                    "duplicate host extension: {}",
+                    ext.name()
+                )));
+            }
+        }
+
+        let directory = self.state_dir.clone();
         let (catalog, store, loader, runtime_history, state_guard) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 // The state directory holds credentials, releases and run history.
@@ -119,6 +178,22 @@ impl KernelHost {
             })
             .await
             .map_err(|e| HostError::Unavailable(e.to_string()))??;
+
+        if let Some(provider) = &self.credential_provider {
+            loader.set_source_credentials(provider.clone());
+        }
+        if let Some(helper) = &self.loader_helper {
+            loader.set_helper(helper)?;
+        }
+
+        let mut registry = match self.registry {
+            Some(reg) => reg,
+            None => match &self.credential_provider {
+                Some(provider) => native::registry(provider.clone())?,
+                None => ModuleRegistry::default(),
+            },
+        };
+
         registry.register_factory(Arc::new(native::ApprovalFactory(store.clone())))?;
         registry.register_factory(Arc::new(loader::runtime_history::BackendFactory))?;
         registry.register_factory(Arc::new(
@@ -133,154 +208,236 @@ impl KernelHost {
             nofy_agent_runtime::governance::declarative::ConnectedBudgetFactory,
         ))?;
         loader.register(&mut registry)?;
-        let module_library = nofy_agent_project::repository::ModuleStore::open(&module_directory)?;
-        registry.register_factory(Arc::new(authoring::AuthoringFactory(
-            module_library.clone(),
-        )))?;
-        let work = Arc::new(work::WorkService {
-            store: store.clone(),
-            background: Default::default(),
-        });
-        registry.register_factory(Arc::new(work::Factory(Arc::downgrade(&work))))?;
-        let evolution = evolution::Evolution::new(
-            store.clone(),
-            loader.private_root.join("omni-evolution.sqlite"),
-        );
-        registry.register_factory(Arc::new(evolution::ProposalFactory(evolution.clone())))?;
-        #[cfg(feature = "feature-authoring")]
-        let feature_authoring = {
-            let feature_authoring = Arc::new(feature_authoring::Authoring::default());
-            registry.register_factory(Arc::new(feature_authoring::Factory(Arc::downgrade(
-                &feature_authoring,
-            ))))?;
-            feature_authoring
-        };
+
+        let bootstrap =
+            BootstrapContext::new(loader.private_root.clone(), store.clone(), loader.clone());
+        for ext in &self.extensions {
+            ext.register_factories(&bootstrap, &mut registry)?;
+        }
+
         let control = ControlPlane::new(Arc::new(catalog), registry.clone());
         let supervisor =
             Arc::new(RunSupervisor::new(store.clone()).with_session_registry(registry.clone()));
         let registry = Arc::new(registry);
         let wake = Arc::new(tokio::sync::Notify::new());
-        work.background
-            .set(work::Background {
-                control: control.clone(),
-                registry: registry.clone(),
-                supervisor: supervisor.clone(),
-                loader: loader.clone(),
-                wake: wake.clone(),
-            })
-            .map_err(|_| HostError::Unavailable("work service already initialized".into()))?;
-        Ok(Self {
+        let stop = CancellationToken::new();
+
+        let mut host = KernelHost {
+            state_dir: loader.private_root.clone(),
             _state_guard: Arc::new(state_guard),
-            projects: nofy_agent_project::ProjectStore::open(&project_directory)?,
-            module_library,
-            templates: None,
-            evolution,
-            #[cfg(feature = "feature-authoring")]
-            feature_authoring,
             control,
             supervisor,
             store,
             registry,
-            auth: Arc::new(auth),
+            auth: Arc::new(self.auth),
             wake,
-            work,
-            stop: CancellationToken::new(),
-            credentials: None,
+            stop,
+            credentials: self.credentials,
             loader,
             runtime_history,
-        })
+            extensions: Arc::new(self.extensions),
+            extension_drains: Arc::new(Vec::new()),
+            extension_shutdowns: Arc::new(Vec::new()),
+        };
+
+        // Collect static lifecycle declarations (managed SQLite files, shutdown
+        // signals, and drain hooks) right at build time so `runtime_history`
+        // quiesce/protection works even before `run_worker` starts. Background
+        // task futures are lazy and spawned only inside `run_worker`.
+        let ctx = host.context();
+        let probe_stop = host.stop.child_token();
+        let mut drains = Vec::new();
+        let mut shutdowns = Vec::new();
+        let mut managed_sqlite_files = Vec::new();
+        for ext in host.extensions.iter() {
+            let lifecycle = ext.lifecycle(ctx.clone(), probe_stop.clone());
+            if let Some(drain) = lifecycle.drain {
+                drains.push(drain);
+            }
+            if let Some(on_shutdown) = lifecycle.on_shutdown {
+                shutdowns.push(on_shutdown);
+            }
+            managed_sqlite_files.extend(lifecycle.managed_sqlite_files);
+        }
+        host.runtime_history
+            .register_managed_sqlite_files(managed_sqlite_files)?;
+        host.extension_drains = Arc::new(drains);
+        host.extension_shutdowns = Arc::new(shutdowns);
+
+        Ok(host)
     }
+}
+
+#[derive(Clone)]
+pub struct KernelHost {
+    pub(crate) state_dir: PathBuf,
+    pub(crate) control: ControlPlane,
+    pub(crate) store: SqliteStore,
+    pub(crate) supervisor: Arc<RunSupervisor>,
+    // Bootstrap metadata is immutable; request/worker clones share its schemas.
+    pub(crate) registry: Arc<ModuleRegistry>,
+    pub(crate) auth: Arc<Authorizer>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) stop: CancellationToken,
+    pub(crate) credentials: Option<Arc<credentials::FileCredentials>>,
+    pub(crate) loader: loader::Loader,
+    pub(crate) runtime_history: Arc<loader::runtime_history::Control>,
+    /// Keeps the checked state directory in place for the life of the host.
+    pub(crate) _state_guard: Arc<nofy_fs::private::PrivateDirGuard>,
+    pub(crate) extensions: Arc<Vec<Arc<dyn HostExtension>>>,
+    pub(crate) extension_drains: Arc<Vec<DrainHook>>,
+    pub(crate) extension_shutdowns: Arc<Vec<ShutdownHook>>,
+}
+
+impl KernelHost {
+    /// Start assembling a microkernel [`KernelHost`] via [`KernelHostBuilder`].
+    pub fn builder(state_dir: impl Into<PathBuf>, auth: Authorizer) -> KernelHostBuilder {
+        KernelHostBuilder::new(state_dir.into(), auth)
+    }
+
+    /// Return an immutable read-only [`KernelContext`] handle to this host.
+    pub fn context(&self) -> KernelContext {
+        KernelContext::new(self.clone())
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub fn control(&self) -> &ControlPlane {
         &self.control
     }
-    /// External versioned template registry. Source templates are data; no
-    /// project-provided build script is executed during discovery or rendering.
-    pub fn with_templates(mut self, directory: &Path) -> Result<Self> {
-        let registry = nofy_agent_project::TemplateRegistry::open(directory)?;
-        registry.list()?;
-        self.templates = Some(registry);
-        Ok(self)
-    }
-    /// Explicit operator registration; package discovery never guesses paths
-    /// or acquires external dependencies.
-    pub fn with_module_directory(self, repository: &str, directory: &Path) -> Result<Self> {
-        use nofy_agent_project::repository::{RepositoryOrigin, load_repository_directory};
-        let directory = directory
-            .canonicalize()
-            .map_err(|e| HostError::Unavailable(e.to_string()))?;
-        let origin = RepositoryOrigin::Directory {
-            host_path: directory.clone(),
-        };
-        let previous = match self.module_library.get(repository) {
-            Ok(v) => Some(v),
-            Err(e) if e.code == "not_found" => None,
-            Err(e) => return Err(e.into()),
-        };
-        if previous.as_ref().is_some_and(|v| v.origin != origin) {
-            return Err(HostError::Invalid(
-                "module directory repository already has another origin".into(),
-            ));
-        }
-        let view = self.module_library.put(
-            repository,
-            previous.as_ref().map(|v| v.revision.as_str()),
-            origin,
-        )?;
-        let (sources, revision) = load_repository_directory(&directory)?;
-        self.module_library
-            .synchronize(repository, &view.revision, sources, revision)?;
-        Ok(self)
-    }
-    pub fn with_loader_helper(self, path: &Path) -> Result<Self> {
-        self.loader.set_helper(path)?;
-        Ok(self)
-    }
+
     pub fn loader(&self) -> &loader::Loader {
         &self.loader
     }
-    /// Install the same authority used by the registry's resource factories.
-    /// Custom embedded hosts may omit management of their credential backend.
-    pub fn with_credentials(mut self, store: Arc<credentials::FileCredentials>) -> Self {
-        self.loader.set_source_credentials(store.clone());
-        self.credentials = Some(store);
-        self
-    }
+
     pub fn store(&self) -> &SqliteStore {
         &self.store
     }
+
+    pub fn supervisor(&self) -> &Arc<RunSupervisor> {
+        &self.supervisor
+    }
+
+    pub fn registry(&self) -> &Arc<ModuleRegistry> {
+        &self.registry
+    }
+
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.iter().any(|ext| ext.name() == name)
+    }
+
+    /// Evaluate admission hooks across all mounted extensions.
+    pub(crate) async fn admit(&self, target: AdmissionTarget<'_>) -> Result<Vec<AdmissionLease>> {
+        let mut leases = Vec::new();
+        for ext in self.extensions.iter() {
+            let step = match &target {
+                AdmissionTarget::Program(program) => {
+                    ext.admit(AdmissionTarget::Program(program)).await?
+                }
+                AdmissionTarget::Execution { run_id, action_id } => {
+                    ext.admit(AdmissionTarget::Execution {
+                        run_id,
+                        action_id: *action_id,
+                    })
+                    .await?
+                }
+            };
+            if let Some(lease) = step {
+                leases.push(lease);
+            }
+        }
+        Ok(leases)
+    }
+
+    /// Resolve a managed project ID into a [`SystemDocument`] by querying mounted extensions.
+    pub async fn resolve_project_document(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<SystemDocument>> {
+        for ext in self.extensions.iter() {
+            if let Some(doc) = ext.resolve_project_document(project_id).await? {
+                return Ok(Some(doc));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drain all mounted extensions concurrently without short-circuiting on the first error.
+    pub(crate) async fn drain_extensions(&self) -> Result<()> {
+        let futures = self.extension_drains.iter().map(|hook| hook());
+        let results = futures::future::join_all(futures).await;
+        let mut first_err = None;
+        for res in results {
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub fn router(&self) -> axum::Router {
         api::router(self.clone())
     }
+
     pub fn shutdown(&self) {
         self.stop.cancel();
         self.loader.stop_acquisitions();
+        for hook in self.extension_shutdowns.iter() {
+            hook();
+        }
         self.wake.notify_waiters();
     }
-    /// The worker owns spawned tasks and drains them on shutdown. Dropping a
-    /// client/stream does not cancel them. Dropping this returned future does.
+
+    /// The worker owns spawned tasks and extension background tasks, draining all
+    /// of them on shutdown. Dropping a client/stream does not cancel them.
     pub async fn run_worker(&self, shutdown: CancellationToken, concurrency: usize) -> Result<()> {
-        let result = worker::run(self.clone(), shutdown, concurrency).await;
+        let ctx = self.context();
+        let mut bg_tasks: JoinSet<(&'static str, Result<()>)> = JoinSet::new();
+        for ext in self.extensions.iter() {
+            let name = ext.name();
+            let lifecycle = ext.lifecycle(ctx.clone(), shutdown.clone());
+            for task in lifecycle.background_tasks {
+                bg_tasks.spawn(async move { (name, task.await) });
+            }
+        }
+
+        let result = worker::run(self.clone(), shutdown.clone(), concurrency).await;
         self.shutdown();
+        shutdown.cancel();
+
+        while let Some(joined) = bg_tasks.join_next().await {
+            match joined {
+                Ok((name, Err(err))) => {
+                    eprintln!("extension {name} background task exited with error: {err}");
+                }
+                Ok((_, Ok(()))) => {}
+                Err(err) => {
+                    eprintln!("extension background task panicked or aborted: {err}");
+                }
+            }
+        }
+
         let trees = self.loader.process_trees.drain();
         let sessions = self.loader.process_sessions.drain();
         // Complete every independent drain even when one owner is unknown;
         // an early `?` must not skip waiting for the other resource classes.
-        let (trees, sessions, prompts, scopes, models, code, memory) = tokio::join!(
+        let (trees, sessions, core_workers, extensions) = tokio::join!(
             trees,
             sessions,
-            self.loader.drain_prompt_workers(),
-            self.loader.drain_scope_workers(),
-            self.loader.drain_model_workers(),
-            self.loader.drain_code_workers(),
-            self.loader.memory.drain(),
+            self.loader.drain_core_workers(),
+            self.drain_extensions(),
         );
         trees?;
         sessions?;
-        prompts?;
-        scopes?;
-        models?;
-        code?;
-        memory?;
+        core_workers?;
+        extensions?;
         result
     }
 }

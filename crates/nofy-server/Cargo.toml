@@ -1,0 +1,53 @@
+[package]
+name = "nofy-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Resident Nofy daemon (nofyd) composing the microkernel with memory, authoring, session titles, work/SDK, image tools, and dev-proxy"
+default-run = "nofyd"
+
+[[bin]]
+name = "nofyd"
+path = "src/main.rs"
+
+[dependencies]
+nofy-protocol = { workspace = true }
+nofy-agent-host = { path = "../nofy-agent-host" }
+nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
+nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
+nofy-agent-project = { path = "../nofy-agent-project" }
+nofy-agent-client = { path = "../nofy-agent-client" }
+nofy-sandbox = { path = "../nofy-sandbox" }
+nofy-tool = { workspace = true }
+nofy-fs = { workspace = true }
+nofy-tty-utils = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+futures = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+zeroize = "=1.8.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = "=2.2.0"
+flate2 = { workspace = true }
+fs2 = { workspace = true }
+nofy-agent-modules = { path = "../nofy-agent-modules" }
+nofy-isolation = { path = "../nofy-isolation" }
+nofy-test-support = { workspace = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[lints]
+workspace = true

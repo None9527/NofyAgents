@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::LazyLock};
 
-pub const PROTOCOL: &str = "nofy.kernel/v1";
+pub const PROTOCOL: &str = nofy_protocol::KERNEL_PROTOCOL_V1;
+pub use nofy_protocol::{
+    ERROR_CODES, ErrorCode, ErrorCodeSpec, ErrorOrigin, ExactU64, ProtocolSpec,
+};
 pub const CATALOG_JSON: &str = include_str!("../contracts/operations.json");
 pub const SCHEMA_JSON: &str = include_str!("../contracts/contracts.schema.json");
 static SCHEMAS: LazyLock<std::result::Result<Value, String>> = LazyLock::new(|| {
@@ -55,33 +58,6 @@ pub(crate) fn set_field(target: &mut Value, key: &str, value: Value) {
         map.insert(key.to_owned(), value);
     }
 }
-/// One entry of the contract's error vocabulary: the single place that says
-/// which codes exist, what status carries them, which exit status the command
-/// line gives them and whether a retry with the same ids is safe.
-#[derive(Clone, Debug, Deserialize)]
-pub struct ErrorCode {
-    pub code: String,
-    /// `kernel`, `adapter` (made by this client) or `both`.
-    pub origin: String,
-    /// HTTP statuses a kernel answers this code with; empty for adapter codes.
-    pub http_status: Vec<u16>,
-    pub exit_code: i32,
-    pub retryable: bool,
-    pub meaning: String,
-}
-/// An entry that does not parse is left out rather than panicking the kernel's
-/// neighbour; `every_catalogued_error_code_parses` fails the build if one does.
-pub static ERROR_CODES: LazyLock<Vec<ErrorCode>> = LazyLock::new(|| {
-    CATALOG
-        .as_ref()
-        .ok()
-        .and_then(|c| c.get("error_codes"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
-        .collect()
-});
 /// The names closest to `name`, nearest first, at most three. A name is
 /// suggested when it is a small edit away or one contains the other, so both a
 /// typo (`run.inspekt`) and a fragment (`inspect`) lead somewhere.
@@ -549,13 +525,13 @@ pub fn exact(v: &Value) -> Result<Value> {
     let s = v
         .as_str()
         .ok_or_else(|| Error::new("local_input", "version must be a decimal string or null"))?;
-    let n = s
-        .parse::<u64>()
-        .map_err(|_| Error::new("local_input", "version exceeds native u64 range"))?;
-    if n.to_string() != s {
-        return Err(Error::new("local_input", "noncanonical decimal string"));
-    }
-    Ok(json!(n))
+    let parsed = nofy_protocol::ExactU64::parse_canonical(s).map_err(|err| match err {
+        nofy_protocol::ExactU64Error::NonCanonical => {
+            Error::new("local_input", "noncanonical decimal string")
+        }
+        _ => Error::new("local_input", "version exceeds native u64 range"),
+    })?;
+    Ok(json!(parsed.value()))
 }
 pub fn exact_field(v: &mut Value, key: &str) -> Result<()> {
     if let Some(old) = v.get_mut(key) {

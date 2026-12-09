@@ -87,12 +87,12 @@ async fn host(path: &Path) -> KernelHost {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    KernelHost::open(path, native::registry(credentials).unwrap(), auth)
+    nofy_server::ServerBuilder::new(path, auth)
+        .with_registry(native::registry(credentials).unwrap())
+        .with_templates(presets())
+        .with_loader_helper(binary)
+        .build()
         .await
-        .unwrap()
-        .with_templates(&presets())
-        .unwrap()
-        .with_loader_helper(&binary)
         .unwrap()
 }
 fn engine(url: &str, token: &str) -> Engine {
@@ -609,12 +609,6 @@ mod assembly;
 
 #[path = "development/omni.rs"]
 mod omni;
-
-#[path = "development/evolution.rs"]
-mod evolution;
-
-#[path = "development/feature_evolution.rs"]
-mod feature_evolution;
 
 #[path = "development/toolsets.rs"]
 mod toolsets;
