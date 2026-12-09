@@ -26,9 +26,9 @@ fn source(url: &str, unmetered: bool, event: &str, child: bool) -> Value {
         json!({"reference":r("close-hook"),"factory":"hook.subscription","config":{"event":event,"timeout_ms":30000},"dependencies":{"handler":r("close-handler")}}),
     ]);
     if child {
-        doc["programs"]["execute"]["document"]["host"]["scope_identity"] = json!("hashed_v1");
+        doc["programs"]["execute"]["document"]["host"]["scope_identity"] = json!("hashed_v2");
         doc["programs"]["execute"]["document"]["agents"][0]["definition"]["settings"]["scope_identity"] =
-            json!("hashed_v1");
+            json!("hashed_v2");
         if unmetered {
             doc["programs"]["execute"]["document"]["agents"][0]["definition"]["hooks"] =
                 json!([r("close-hook")]);

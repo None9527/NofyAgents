@@ -103,18 +103,7 @@ fn executable_note(what: &str, source: &Source) -> Option<String> {
     use nofy_agent_project::ExecutableOrigin;
     match source.executable_origin() {
         ExecutableOrigin::Declared => None,
-        ExecutableOrigin::HostMode => {
-            let files = source.executable_files();
-            (!files.is_empty()).then(|| {
-                format!(
-                    "note: {what}: {} executable only because of this host's file modes ({}). A host without an executable bit would digest the same directory differently; declare them in {} (list that file in source-files.json) or pass --executable PATH",
-                    files.len(),
-                    files.join(", "),
-                    nofy_agent_project::EXECUTABLE_DECLARATION
-                )
-            })
-        }
-        ExecutableOrigin::Unavailable => {
+        ExecutableOrigin::Undeclared => {
             let scripts: Vec<_> = source
                 .files
                 .iter()
@@ -123,7 +112,8 @@ fn executable_note(what: &str, source: &Source) -> Option<String> {
                 .collect();
             (!scripts.is_empty()).then(|| {
                 format!(
-                    "note: {what}: this host has no executable bit, so no file is recorded executable, including {} that start with `#!` ({}). Declare the ones that should be in {} (list that file in source-files.json) or pass --executable PATH",
+                    "note: {what}: no {} declaration is present, so no file is recorded executable, including {} that start with `#!` ({}). Declare the ones that should be in {} (list that file in source-files.json) or pass --executable PATH",
+                    nofy_agent_project::EXECUTABLE_DECLARATION,
                     scripts.len(),
                     scripts.join(", "),
                     nofy_agent_project::EXECUTABLE_DECLARATION
@@ -499,11 +489,7 @@ pub async fn prepare(op: &str, m: &ArgMatches, engine: &Engine) -> Result<Input>
                 {
                     return Err(Error::new("local_input", "source pointer provided twice"));
                 }
-                let executable = executables.source_file(pointer, || {
-                    Ok(nofy_agent_project::observed_executable(&std::fs::metadata(
-                        path,
-                    )?))
-                })?;
+                let executable = executables.source_file(pointer, || Ok(false))?;
                 sources.insert(
                     package_path,
                     serde_json::to_value(File::bytes(&bytes, executable))?,
@@ -837,25 +823,14 @@ mod executable_flag_tests {
     }
 
     #[test]
-    fn the_note_names_a_host_dependent_answer_and_stays_silent_when_declared() {
+    fn the_note_names_undeclared_shebang_scripts_and_stays_silent_when_declared() {
         let mut s = source();
-        let note = executable_note("--project p", &s);
-        if nofy_agent_project::host_records_executable_bit() {
-            let note = note.unwrap();
-            assert!(
-                note.contains("run.sh") && note.contains("file modes"),
-                "{note}"
-            );
-        } else {
-            // This host cannot read a bit; the source is non-executable and a
-            // shebang file is worth a word.
-            s.files.get_mut("run.sh").unwrap().executable = false;
-            assert!(
-                executable_note("--project p", &s)
-                    .unwrap()
-                    .contains("run.sh")
-            );
-        }
+        s.files.get_mut("run.sh").unwrap().executable = false;
+        let note = executable_note("--project p", &s).unwrap();
+        assert!(
+            note.contains("run.sh") && note.contains(nofy_agent_project::EXECUTABLE_DECLARATION),
+            "{note}"
+        );
         s.declare_executables(&["run.sh"]).unwrap();
         assert!(executable_note("--project p", &s).is_none());
     }

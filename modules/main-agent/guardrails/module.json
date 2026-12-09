@@ -154,7 +154,7 @@
       "reference": {
         "$module": "quota"
       },
-      "factory": "governance.budget_connected",
+      "factory": "governance.budget",
       "config": {
         "limits": {
           "$parameter": "/budget"

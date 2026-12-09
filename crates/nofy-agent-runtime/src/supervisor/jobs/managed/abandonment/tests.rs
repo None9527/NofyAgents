@@ -40,20 +40,14 @@ async fn unknown_effect_abandonment_fences_preserves_and_seals_with_atomic_recei
             thread_id: "thread".into(),
             agent: root.snapshot.name().into(),
         };
-        let snapshot = match &system.program("chat").unwrap().snapshot.program {
-            crate::program::ProgramSnapshot::Agent { snapshot } => snapshot.clone(),
-            _ => panic!("Agent"),
-        };
-        let next = MailEnvelope {
+        let follow_up = MailEnvelope {
             address: address.clone(),
-            input_id: "next-input".into(),
-            input: MailInput::NextTurn {
-                run_id: "next".into(),
-                snapshot,
+            input_id: "follow-up".into(),
+            input: MailInput::FollowUp {
                 message: message("safe"),
             },
         };
-        store.submit(next.clone()).await.unwrap();
+        store.submit(follow_up.clone()).await.unwrap();
         let interject = MailEnvelope {
             address: address.clone(),
             input_id: "interject".into(),
@@ -62,6 +56,10 @@ async fn unknown_effect_abandonment_fences_preserves_and_seals_with_atomic_recei
             },
         };
         store.submit(interject.clone()).await.unwrap();
+        supervisor
+            .submit_managed(request(&system, "next", "thread", "safe"), &system)
+            .await
+            .unwrap();
         supervisor
             .submit_managed(request(&system, "queued", "thread", "safe"), &system)
             .await
@@ -154,7 +152,7 @@ async fn unknown_effect_abandonment_fences_preserves_and_seals_with_atomic_recei
                 .unwrap()
                 .contains("superseded")
         );
-        for envelope in [next, interject] {
+        for envelope in [follow_up, interject] {
             let delivery = store.submit(envelope.clone()).await.unwrap();
             assert!(matches!(delivery.status, InputStatus::Rejected));
             assert_eq!(
@@ -239,7 +237,17 @@ async fn unknown_effect_abandonment_fences_preserves_and_seals_with_atomic_recei
         );
         // Lost client acknowledgement and an old partially upgraded receipt
         // both read the same terminal fact without touching native storage.
-        store.transaction(|tx| {tx.execute("UPDATE agent_runtime_managed_actions SET result=NULL WHERE command_id='abandon-one'",[]).map_err(db_error)?;Ok(())}).await.unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'abandon-one'",
+                    [],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         drop(supervisor);
         drop(store);
         let store = SqliteStore::open_with_clock(&path, clock).unwrap();

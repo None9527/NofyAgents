@@ -241,6 +241,18 @@ impl NofyMemoryService {
         }
     }
 
+    pub fn with_automatic_learning(&self, enabled: bool) -> Self {
+        let mut config = self.config.clone();
+        config.automatic_learning_enabled = enabled;
+        Self {
+            config,
+            undo: self.undo.clone(),
+            topic_paths: self.topic_paths.clone(),
+            query_context: self.query_context.clone(),
+            durable_undo: self.durable_undo,
+        }
+    }
+
     fn require_enabled(&self) -> MemoryServiceResult<()> {
         if self.config.memory_enabled {
             Ok(())
@@ -1501,9 +1513,13 @@ impl NofyMemoryService {
 
     #[cfg(feature = "agent-runtime")]
     pub(crate) fn runtime_resource_identity(&self) -> String {
-        let legacy = blake3::hash(
+        let undo = self
+            .durable_undo
+            .map(|options| format!("durable:{}:{}", options.max_pending, options.max_bytes))
+            .unwrap_or_else(|| "ephemeral".to_owned());
+        blake3::hash(
             format!(
-                "{:?}:{:?}:{}",
+                "nofy.memory/v2:{:?}:{:?}:{}:{undo}",
                 self.config.root,
                 self.config.workspace,
                 self.config.project_id.as_uuid()
@@ -1511,19 +1527,7 @@ impl NofyMemoryService {
             .as_bytes(),
         )
         .to_hex()
-        .to_string();
-        match self.durable_undo {
-            None => legacy,
-            Some(options) => blake3::hash(
-                format!(
-                    "nofy.memory-undo/v1:{legacy}:{}:{}",
-                    options.max_pending, options.max_bytes
-                )
-                .as_bytes(),
-            )
-            .to_hex()
-            .to_string(),
-        }
+        .to_string()
     }
 
     #[cfg(feature = "agent-runtime")]

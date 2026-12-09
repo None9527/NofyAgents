@@ -21,7 +21,7 @@ pub(crate) async fn run(
     let mut tasks = JoinSet::new();
     let mut active = BTreeSet::new();
     let mut retry = BTreeMap::new();
-    let mut changes = host.store.observe();
+    let mut changes = host.store.observe_workspace();
     let mut seen_runs = changes.borrow_and_update().runs;
     let mut tick = tokio::time::interval(FALLBACK_POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

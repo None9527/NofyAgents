@@ -3,7 +3,6 @@ use nofy_agent_runtime::{
     Checkpointer, ModelResponse,
     governance::{BudgetScope, BudgetStore},
     registry::{ModuleInstance, ModuleRef},
-    system::content_digest,
 };
 #[path = "semantic/concurrent.rs"]
 mod concurrent;

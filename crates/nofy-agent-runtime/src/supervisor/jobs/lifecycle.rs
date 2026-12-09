@@ -7,7 +7,6 @@ pub(in crate::supervisor) fn validate_begin(
     previous: Option<&str>,
     resume: bool,
 ) -> Result<bool, Error> {
-    ensure_live_owner(tx, &lease.key, &record.run_id, &record.snapshot)?;
     let job = load(tx, &record.run_id)?;
     let Some((_, hash, saved, state)) = job else {
         if record.submission.is_some() {
@@ -34,7 +33,7 @@ pub(in crate::supervisor) fn validate_begin(
         }
         let active: Option<String> = tx
             .query_row(
-                "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+                "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
                 [&lease.key],
                 |row| row.get(0),
             )
@@ -47,7 +46,7 @@ pub(in crate::supervisor) fn validate_begin(
     if !resume {
         let checkpoint: Option<String> = tx
             .query_row(
-                "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+                "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
                 [&lease.key],
                 |row| row.get(0),
             )
@@ -62,19 +61,21 @@ pub(in crate::supervisor) fn validate_begin(
                 ));
             }
         }
+    } else if state == "waiting" || state == "failed" {
         tx.execute(
-            "UPDATE agent_runtime_jobs SET status='initializing' WHERE run_id=?1",
+            "UPDATE agent_runtime_jobs SET status = 'running' WHERE run_id = ?1",
             [&record.run_id],
         )
         .map_err(db_error)?;
     }
     Ok(!resume && previous.is_some())
 }
+
 pub(in crate::supervisor) fn finish(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
     record: &ExecutionRecord,
-    now: u64,
+    _now: u64,
 ) -> Result<(), Error> {
     let Some(expected) = &record.submission else {
         return Ok(());
@@ -86,7 +87,7 @@ pub(in crate::supervisor) fn finish(
     }
     let checkpoint: Option<String> = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+            "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
             [&lease.key],
             |row| row.get(0),
         )
@@ -106,18 +107,9 @@ pub(in crate::supervisor) fn finish(
             .is_some_and(|checkpoint| !checkpoint.state.has_pending_work());
     let state = if record.status == "failed" {
         "failed"
-    } else if record.status == "paused" {
+    } else if record.status == "paused" || record.status == "budget_exceeded" {
         "waiting"
     } else if record.status == "cancelled" && !initialized {
-        settle_source(
-            tx,
-            &saved,
-            Some("queued run cancelled before its initial input was applied"),
-            now,
-        )?;
-        if let Some(source) = &saved.source {
-            reject_stale(tx, &source.address, now)?;
-        }
         "cancelled"
     } else if safe {
         "closed"
@@ -125,7 +117,7 @@ pub(in crate::supervisor) fn finish(
         "waiting"
     };
     tx.execute(
-        "UPDATE agent_runtime_jobs SET status=?1 WHERE run_id=?2",
+        "UPDATE agent_runtime_jobs SET status = ?1 WHERE run_id = ?2",
         params![state, record.run_id],
     )
     .map_err(db_error)?;

@@ -3,18 +3,11 @@
 //! `File::executable` is part of the source digest, so two machines that collect
 //! the same directory must agree on it. A host file mode cannot promise that:
 //! Unix has an executable bit, Windows has none, and the same checkout would
-//! digest differently on each. So a source can **declare** its executable files
-//! in `source-executables.json`, a JSON array of package-relative paths that is
-//! an ordinary package file (it must be listed in `source-files.json`, and it is
-//! hashed like any other file). Once a source has the declaration, collecting it
-//! never looks at host file modes, on any platform.
-//!
-//! A source without the declaration keeps the rule it always had, so a package
-//! already published still digests the same: on Unix a file is executable when
-//! any execute bit of its mode is set, and where the host has no such bit
-//! nothing is executable. That inferred answer is an observation about one host,
-//! not a fact about the source; [`Source::executable_origin`] names which of the
-//! two a collected source carries, so a caller can say so instead of guessing.
+//! digest differently on each. Executable files are declared explicitly in
+//! `source-executables.json`, a JSON array of package-relative paths that is an
+//! ordinary package file (listed in `source-files.json` and hashed like any
+//! other file). Without that declaration, no file is executable and host file
+//! modes are never consulted.
 
 use crate::*;
 use cap_std::fs::Dir;
@@ -24,14 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The package file that declares the executable files of a source.
 pub const EXECUTABLE_DECLARATION: &str = "source-executables.json";
 
-/// The one place that knows whether this host has an executable bit.
+/// The one place that knows how to reflect declared executable flags onto disk.
 #[cfg(unix)]
 mod host {
     use std::os::unix::fs::PermissionsExt;
     pub const RECORDS: bool = true;
-    pub fn observed(metadata: &std::fs::Metadata) -> bool {
-        metadata.permissions().mode() & 0o111 != 0
-    }
     pub fn set(file: &std::fs::File, executable: bool) -> std::io::Result<()> {
         let mode = if executable { 0o755 } else { 0o644 };
         file.set_permissions(std::fs::Permissions::from_mode(mode))
@@ -40,51 +30,31 @@ mod host {
 #[cfg(not(unix))]
 mod host {
     pub const RECORDS: bool = false;
-    pub fn observed(_: &std::fs::Metadata) -> bool {
-        false
-    }
-    /// There is no executable bit to set. A flag that matters is kept by
-    /// `source-executables.json`, and `write_directory` refuses a source that has
-    /// the flag without it (`ensure_recordable`), so nothing is dropped silently.
     pub fn set(_: &std::fs::File, _: bool) -> std::io::Result<()> {
         Ok(())
     }
 }
 
-/// Whether this host keeps an executable bit on files, so that it can read one
-/// from a directory and write one back. Unix does; Windows does not. This is the
-/// probe: where it is `false`, an undeclared source is collected with nothing
-/// executable and an undeclared executable file is refused on write rather than
-/// written without its bit.
+/// Whether this host keeps a POSIX executable bit when materializing files to disk.
 pub const fn host_records_executable_bit() -> bool {
     host::RECORDS
 }
 
-/// How the executable flags of a source collected from a directory were decided.
+/// How the executable flags of a collected source were decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutableOrigin {
-    /// `source-executables.json` decided; the host's file modes were not read.
+    /// `source-executables.json` decided explicitly; host file modes are never read.
     Declared,
-    /// Nothing was declared, so this Unix host's file modes decided.
-    HostMode,
-    /// Nothing was declared and this host has no executable bit to read, so no
-    /// file is executable.
-    Unavailable,
+    /// No `source-executables.json` was present, so no file is executable.
+    Undeclared,
 }
 impl ExecutableOrigin {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Declared => "declared",
-            Self::HostMode => "host_mode",
-            Self::Unavailable => "unavailable",
+            Self::Undeclared => "undeclared",
         }
     }
-}
-
-/// The host's own answer for one file already opened: the legacy inference, kept
-/// for sources that declare nothing. It is an observation, never a declaration.
-pub fn observed_executable(metadata: &std::fs::Metadata) -> bool {
-    host::observed(metadata)
 }
 
 /// Write the file's mode from its flag where the host has one (`0755`/`0644`).
@@ -135,13 +105,12 @@ fn declared(files: &BTreeMap<String, File>) -> Result<Option<BTreeSet<String>>> 
     Ok(Some(paths))
 }
 
-/// Collection step: when the files carry a declaration, it replaces whatever the
-/// host reported for every file. Without one the host's observation stands.
+/// Collection step: only files declared in `source-executables.json` are
+/// executable; undeclared sources mark every file non-executable on every host.
 pub(crate) fn apply_declaration(files: &mut BTreeMap<String, File>) -> Result<()> {
-    if let Some(paths) = declared(files)? {
-        for (path, file) in files.iter_mut() {
-            file.executable = paths.contains(path);
-        }
+    let paths = declared(files)?.unwrap_or_default();
+    for (path, file) in files.iter_mut() {
+        file.executable = paths.contains(path);
     }
     Ok(())
 }
@@ -181,11 +150,10 @@ pub(crate) fn reject_unlisted_declaration(dir: &Dir) -> Result<()> {
     }
 }
 
-/// Writing a directory on a host with no executable bit would silently drop the
-/// flag. Only a declaration in the directory can carry it there, so without one
-/// the write is refused instead.
+/// Writing a directory without `source-executables.json` would lose any
+/// executable flag on reload, because collection never reads host file modes.
 pub(crate) fn ensure_recordable(source: &Source) -> Result<()> {
-    if host_records_executable_bit() || source.files.contains_key(EXECUTABLE_DECLARATION) {
+    if source.files.contains_key(EXECUTABLE_DECLARATION) {
         return Ok(());
     }
     let flags: Vec<_> = flagged(&source.files).into_iter().collect();
@@ -195,7 +163,7 @@ pub(crate) fn ensure_recordable(source: &Source) -> Result<()> {
     Err(Error::new(
         "local_input",
         format!(
-            "this host has no executable bit, so a directory written here would lose it for: {}; declare them in {EXECUTABLE_DECLARATION} (and list that file in source-files.json) so the directory keeps them",
+            "executable files require an explicit {EXECUTABLE_DECLARATION} declaration: {}; list {EXECUTABLE_DECLARATION} in source-files.json so directory round-trips remain host-independent",
             flags.join(", ")
         ),
     ))
@@ -207,16 +175,12 @@ impl Source {
         flagged(&self.files).into_iter().collect()
     }
 
-    /// How a source that was just collected from a directory on this host got its
-    /// executable flags. Only meaningful for a source fresh from collection: a
-    /// source that arrived as data has flags that no host decided.
+    /// Whether the source carries an explicit `source-executables.json` declaration.
     pub fn executable_origin(&self) -> ExecutableOrigin {
         if self.files.contains_key(EXECUTABLE_DECLARATION) {
             ExecutableOrigin::Declared
-        } else if host_records_executable_bit() {
-            ExecutableOrigin::HostMode
         } else {
-            ExecutableOrigin::Unavailable
+            ExecutableOrigin::Undeclared
         }
     }
 

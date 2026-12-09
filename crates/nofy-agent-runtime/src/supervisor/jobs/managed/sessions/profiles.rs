@@ -1,8 +1,8 @@
-//! Mutable session metadata augments immutable origin proofs in the same store.
+//! Mutable session metadata consolidated directly onto `agent_runtime_sessions`.
 use super::*;
 use crate::session_policy::{self as policy, Labels};
 pub(in crate::supervisor) mod admission;
-mod commands;
+pub(super) mod commands;
 mod queries;
 mod start;
 pub use commands::{
@@ -28,11 +28,12 @@ pub(super) struct Profile {
     pub last_policy_command: Option<String>,
     pub idle_since_ms: Option<u64>,
 }
+
 impl Profile {
-    pub(super) fn new(binding: &Binding, policy: Option<policy::Frozen>, labels: Labels) -> Self {
+    pub(super) fn new(session_id: &str, policy: Option<policy::Frozen>, labels: Labels) -> Self {
         Self {
             protocol: "nofy.session-profile/v1".into(),
-            session_id: binding.session.id.clone(),
+            session_id: session_id.to_owned(),
             revision: 0,
             policy_revision: 0,
             display_name: None,
@@ -45,6 +46,7 @@ impl Profile {
         }
     }
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -67,6 +69,7 @@ pub struct SessionState {
     pub policy: Option<policy::Identity>,
     pub native_view_json: String,
 }
+
 impl SessionState {
     pub fn summary(&self) -> policy::Summary {
         policy::Summary {
@@ -82,62 +85,23 @@ impl SessionState {
         }
     }
 }
-pub(super) fn profile(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<Profile, Error> {
-    let row: Option<(String, String)> = tx
-        .query_row(
-            "SELECT digest,payload FROM agent_runtime_session_profiles WHERE session_id=?1",
-            [&binding.session.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_error)?;
-    let Some((hash, payload)) = row else {
-        // Supported pre-profile state has no hidden policy. Its immutable v1
-        // enrollment remains the origin proof; the first explicit edit is CAS 0.
-        if binding.session.protocol != "nofy.session/v1" {
-            return Err(Error::Checkpoint(
-                "session profile authority missing".into(),
-            ));
-        }
-        let (_, _, saved, _) = load(tx, &binding.session.root_run_id)?
-            .ok_or_else(|| Error::Checkpoint("session origin missing".into()))?;
-        if policy::agent_snapshot(&saved.submission.snapshot)
-            .is_some_and(|s| s.agent.session_policy.is_some())
-        {
-            return Err(Error::Checkpoint("session policy profile missing".into()));
-        }
-        let edited:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_session_ops WHERE session_id=?1 AND json_extract(payload,'$.receipt.phase')='applied')",[&binding.session.id],|r|r.get(0)).map_err(db_error)?;
-        if edited {
-            return Err(Error::Checkpoint(
-                "session profile removed after a command".into(),
-            ));
-        }
-        return Ok(Profile::new(binding, None, Default::default()));
-    };
-    let value: Profile = serde_json::from_str(&payload).map_err(db_error)?;
+
+pub(super) fn verify_profile(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &Binding,
+) -> Result<(), Error> {
+    let value = &binding.profile;
     if value.protocol != "nofy.session-profile/v1"
         || value.session_id != binding.session.id
         || !matches!(value.lifecycle.as_str(), "open" | "closed")
-        || content_digest(&value)? != hash
     {
         return Err(Error::Checkpoint("session profile identity changed".into()));
     }
     if value.policy_revision == 0 {
-        let branch_row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT digest,payload FROM agent_runtime_session_branches WHERE session_id=?1",
-                [&binding.session.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let expected = if let Some((branch_hash, branch_payload)) = branch_row {
-            let branch: super::branches::SessionBranch =
-                serde_json::from_str(&branch_payload).map_err(db_error)?;
+        let expected = if let Some(branch) = &binding.branch {
             if branch.protocol != "nofy.session-branch/v1"
                 || branch.session_id != binding.session.id
                 || branch.root_run_id != binding.session.root_run_id
-                || content_digest(&branch)? != branch_hash
             {
                 return Err(Error::Checkpoint(
                     "session branch lineage identity changed".into(),
@@ -175,8 +139,11 @@ pub(super) fn profile(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Resu
         } else {
             let (_, _, saved, _) = load(tx, &binding.session.root_run_id)?
                 .ok_or_else(|| Error::Checkpoint("session origin missing".into()))?;
+            let origin_release = read_request(tx, &binding.session.root_run_id)?
+                .map(|r| r.release)
+                .unwrap_or_else(|| binding.session.release.clone());
             policy::agent_snapshot(&saved.submission.snapshot)
-                .map(|s| policy::Frozen::from_snapshot(s, &binding.session.release))
+                .map(|s| policy::Frozen::from_snapshot(s, &origin_release))
                 .transpose()?
                 .flatten()
         };
@@ -206,34 +173,49 @@ pub(super) fn profile(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Resu
                     .map_err(db_error)?
         {
             return Err(Error::Checkpoint(
-                "session policy handoff receipt changed".into(),
+                "session policy reconfiguration receipt changed".into(),
             ));
         }
     }
-    Ok(value)
-}
-pub(super) fn save_profile(tx: &rusqlite::Transaction<'_>, p: &Profile) -> Result<(), Error> {
-    tx.execute("INSERT INTO agent_runtime_session_profiles(session_id,digest,payload) VALUES(?1,?2,?3) ON CONFLICT(session_id) DO UPDATE SET digest=excluded.digest,payload=excluded.payload",
-        params![p.session_id,content_digest(p)?,serde_json::to_string(p).map_err(db_error)?]).map_err(db_error)?;
     Ok(())
 }
+
 pub(super) fn state(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
-    p: &Profile,
 ) -> Result<SessionState, Error> {
+    let p = &binding.profile;
     let owner: Option<String> = tx
         .query_row(
-            "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+            "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
             [&binding.thread_key],
             |r| r.get(0),
         )
         .optional()
         .map_err(db_error)?;
-    let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_runs r JOIN agent_runtime_threads t ON t.active_run=r.id WHERE t.key=?1 AND json_extract(r.payload,'$.status') IN ('running','paused'))",
-        [&binding.thread_key], |r| r.get(0)).map_err(db_error)?;
-    let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_jobs WHERE thread_key=?1 AND status NOT IN ('closed','cancelled','abandoned'))",
-        [&binding.thread_key], |r| r.get(0)).map_err(db_error)?;
+    let busy: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_runtime_runs r
+                JOIN agent_runtime_threads t ON t.active_run = r.id
+                WHERE t.key = ?1
+                  AND t.active_run != ''
+                  AND json_extract(r.payload, '$.status') IN ('running', 'paused')
+             )",
+            [&binding.thread_key],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    let pending: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_runtime_jobs
+                WHERE thread_key = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')
+             )",
+            [&binding.thread_key],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
     let native = SessionView {
         session: binding.session.clone(),
         active_run_id: owner.clone(),
@@ -259,6 +241,7 @@ pub(super) fn state(
         native_view_json: serde_json::to_string(&native).map_err(db_error)?,
     })
 }
+
 pub(super) fn open(p: &Profile) -> Result<(), Error> {
     if p.lifecycle != "open" {
         return Err(Error::Composition("session_closed".into()));
@@ -268,27 +251,9 @@ pub(super) fn open(p: &Profile) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn install(
-    tx: &rusqlite::Transaction<'_>,
-    binding: &Binding,
-    frozen: Option<policy::Frozen>,
-    labels: Labels,
-    input: policy::Input,
-    proposal: policy::Proposal,
-    now: u64,
-) -> Result<(), Error> {
-    let mut p = Profile::new(binding, frozen, labels);
-    p.display_name = proposal.display_name.clone();
-    save_profile(tx, &p)?;
-    admission::enroll_intents(tx, binding, &p, input, proposal, now)?;
-    admission::finish(tx, &binding.thread_key, now)
-}
-pub(super) fn idle(
-    tx: &rusqlite::Transaction<'_>,
-    binding: &Binding,
-    p: &Profile,
-) -> Result<(), Error> {
-    let s = state(tx, binding, p)?;
+
+pub(super) fn idle(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(), Error> {
+    let s = state(tx, binding)?;
     if s.busy || s.has_queued_input {
         return Err(Error::Checkpoint(
             "session busy: unfinished or queued work".into(),
@@ -296,7 +261,7 @@ pub(super) fn idle(
     }
     let cp: Option<String> = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+            "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
             [&binding.thread_key],
             |r| r.get(0),
         )
@@ -310,6 +275,7 @@ pub(super) fn idle(
     }
     Ok(())
 }
+
 pub(super) fn revision(value: &str) -> Result<u64, Error> {
     let n = value
         .parse::<u64>()
@@ -319,6 +285,7 @@ pub(super) fn revision(value: &str) -> Result<u64, Error> {
     }
     Ok(n)
 }
+
 pub(super) fn labels(value: &Labels) -> Result<(), Error> {
     if value.len() > 256
         || value.iter().any(|(k, v)| {
@@ -329,9 +296,7 @@ pub(super) fn labels(value: &Labels) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn command_claimed(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, Error> {
-    Ok(commands::operation(tx, id)?.is_some())
-}
+
 pub(super) fn make_input(
     phase: policy::Phase,
     p: Option<&Profile>,
@@ -356,6 +321,7 @@ pub(super) fn make_input(
         parameters_json: "null".into(),
     }
 }
+
 impl RunSupervisor {
     pub(super) async fn evaluate_policy(
         &self,
@@ -379,6 +345,7 @@ impl RunSupervisor {
         Ok(proposal)
     }
 }
+
 impl SqliteStore {
     pub async fn session_state(&self, id: &str) -> Result<Option<SessionState>, Error> {
         bounded_name(id)?;
@@ -387,10 +354,11 @@ impl SqliteStore {
             let Some(binding) = read(tx, &id)? else {
                 return Ok(None);
             };
-            state(tx, &binding, &profile(tx, &binding)?).map(Some)
+            state(tx, &binding).map(Some)
         })
         .await
     }
+
     pub async fn session_states(
         &self,
         after: &str,
@@ -400,14 +368,30 @@ impl SqliteStore {
         page(limit)?;
         let after = after.to_owned();
         self.transaction(move |tx| {
-            let mut query = tx.prepare("SELECT s.id FROM agent_runtime_sessions s LEFT JOIN agent_runtime_session_profiles p ON p.session_id=s.id WHERE s.id>?1 AND (?3 OR COALESCE(json_extract(p.payload,'$.archived'),0)=0) ORDER BY s.id LIMIT ?2").map_err(db_error)?;
-            let ids = query.query_map(params![after,limit,include_archived], |r| r.get::<_,String>(0)).map_err(db_error)?
-                .collect::<Result<Vec<_>,_>>().map_err(db_error)?;
-            let mut result = vec![];
-            for id in ids { let binding = read(tx,&id)?.ok_or_else(|| Error::Checkpoint("session missing".into()))?;
-                let p=profile(tx,&binding)?; if include_archived || !p.archived { result.push(state(tx,&binding,&p)?); }
+            let mut query = tx
+                .prepare(
+                    "SELECT id FROM agent_runtime_sessions
+                     WHERE id > ?1 AND (?3 OR archived = 0)
+                     ORDER BY id LIMIT ?2",
+                )
+                .map_err(db_error)?;
+            let ids = query
+                .query_map(params![after, limit, include_archived], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            let mut result = Vec::new();
+            for id in ids {
+                let binding =
+                    read(tx, &id)?.ok_or_else(|| Error::Checkpoint("session missing".into()))?;
+                if include_archived || !binding.profile.archived {
+                    result.push(state(tx, &binding)?);
+                }
             }
             Ok(result)
-        }).await
+        })
+        .await
     }
 }

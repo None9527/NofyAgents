@@ -204,7 +204,7 @@ async fn packed_from(
         &mut modules,
         &mut refs,
         "quota",
-        "governance.budget_connected",
+        "governance.budget",
         json!({"limits": {"max_steps": 64}}),
         &[("budget", "ledger")],
     );

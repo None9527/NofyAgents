@@ -1,4 +1,5 @@
 use super::*;
+use nofy_agent_runtime::supervisor::jobs::{ManagedAction, ProgramSubmission, RunCommand};
 
 #[tokio::test]
 async fn tool_root_needs_no_model_and_keeps_real_approval_and_cached_receipts() {
@@ -39,7 +40,6 @@ async fn tool_root_needs_no_model_and_keeps_real_approval_and_cached_receipts() 
     assert_eq!(record.status, "completed");
     assert_eq!(record.snapshot.name(), "tool-root");
     assert!(!record.snapshot.is_agent());
-    assert!(store.record("root").await.is_err());
     let reopened = SqliteStore::open(&path).unwrap();
     assert!(matches!(
         RunSupervisor::new(reopened)
@@ -112,7 +112,7 @@ async fn pure_root_rejects_agent_mail_but_persistent_cancel_preserves_unknown_ef
 }
 
 #[tokio::test]
-async fn legacy_record_wire_and_source_api_survive_next_to_version_two_agent_roots() {
+async fn version_two_agent_roots_execute_and_replay_on_single_program_model() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let setup = setup(&store, false, false, false, false);
@@ -123,22 +123,6 @@ async fn legacy_record_wire_and_source_api_survive_next_to_version_two_agent_roo
     )
     .unwrap();
     let supervisor = RunSupervisor::new(store.clone());
-    assert!(matches!(
-        supervisor
-            .execute(&compiled, RunInput::new("task"), context())
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
-    ));
-    let legacy: RunRecord = store.record("root").await.unwrap().unwrap();
-    assert_eq!(legacy.snapshot.agent.name, "agent");
-    let wire = serde_json::to_value(&legacy).unwrap();
-    assert_eq!(wire["snapshot"]["version"], 1);
-    assert!(wire["snapshot"].get("program").is_none());
-    assert_eq!(
-        wire,
-        serde_json::to_value(store.execution_record("root").await.unwrap().unwrap()).unwrap()
-    );
     let program = CompiledProgram::for_agent(&compiled).unwrap();
     let next = RunContext::new("other", "v2");
     assert!(matches!(
@@ -155,24 +139,10 @@ async fn legacy_record_wire_and_source_api_survive_next_to_version_two_agent_roo
             .unwrap(),
         RunOutcome::Completed { .. }
     ));
-    assert_eq!(
-        store
-            .execution_record("v2")
-            .await
-            .unwrap()
-            .unwrap()
-            .snapshot
-            .name(),
-        "agent"
-    );
-    assert_eq!(setup.models.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        supervisor
-            .execute(&compiled, RunInput::resume(), context())
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
-    ));
+    let record = store.execution_record("v2").await.unwrap().unwrap();
+    assert_eq!(record.snapshot.version, 2);
+    assert_eq!(record.snapshot.name(), "agent");
+    assert_eq!(setup.models.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -254,7 +224,7 @@ async fn tool_root_can_retry_a_real_child_without_a_sampled_coordinator() {
         "children",
         ModuleInstance::ToolPack(pack),
     );
-    let runtime = compile_tools(serde_json::from_value(json!({"name":"delegate-root", "scope_identity":"hashed_v1", "tool_packs":[r("children")], "governance":[r("budget")]})).unwrap(), &setup.registry).unwrap();
+    let runtime = compile_tools(serde_json::from_value(json!({"name":"delegate-root", "scope_identity":"hashed_v2", "tool_packs":[r("children")], "governance":[r("budget")]})).unwrap(), &setup.registry).unwrap();
     let program = CompiledProgram::for_tool(
         &runtime,
         ToolCall {
@@ -265,9 +235,13 @@ async fn tool_root_can_retry_a_real_child_without_a_sampled_coordinator() {
     )
     .unwrap();
     let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(ProgramSubmission::for_program(&program, "thread", "root", None).unwrap())
+        .await
+        .unwrap();
     assert!(
         supervisor
-            .execute_program(&program, RunInput::default(), context())
+            .execute_submitted(&setup.registry, "root")
             .await
             .is_err()
     );
@@ -278,7 +252,7 @@ async fn tool_root_can_retry_a_real_child_without_a_sampled_coordinator() {
         .into_iter()
         .find(|c| c.agent_name == "child")
         .unwrap();
-    assert!(child.run_id.starts_with("child-hash-v1:"));
+    assert!(child.run_id.starts_with("child-hash-v2:"));
     let command = ModelRetryCommand {
         command_id: "retry-child".into(),
         ticket: supervisor
@@ -287,12 +261,23 @@ async fn tool_root_can_retry_a_real_child_without_a_sampled_coordinator() {
             .unwrap()
             .unwrap(),
     };
+    store
+        .enqueue_managed_action(ManagedAction {
+            command_id: "retry-child".into(),
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::RetryModel(command),
+            },
+        })
+        .await
+        .unwrap();
+    let receipt = supervisor
+        .execute_managed_action(&setup.registry, "retry-child")
+        .await
+        .unwrap();
     assert!(matches!(
-        supervisor
-            .control_program(&program, RunControlCommand::RetryModel(command), context())
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
+        receipt.outcome,
+        Some(RunOutcome::Completed { .. })
     ));
     assert_eq!(setup.models.load(Ordering::SeqCst), 2);
     assert_eq!(setup.effects.load(Ordering::SeqCst), 0);

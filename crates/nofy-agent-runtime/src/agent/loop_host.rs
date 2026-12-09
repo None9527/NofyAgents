@@ -54,17 +54,6 @@ impl RunHost for AgentHost<'_> {
         if let Some(call) = self.state.pending_tools.front().cloned() {
             return self.tool(call, false).await;
         }
-        #[cfg(feature = "sqlite")]
-        if let Some(parking) = self
-            .context
-            .capabilities
-            .get::<crate::supervisor::jobs::ParkBinding>()
-            && let Some(outcome) = parking
-                .at_boundary(&self.context, &self.state, self.revision)
-                .await?
-        {
-            return Ok(Step::Complete(outcome));
-        }
         if !self.closing
             && let Some(control) = self.drain_inputs().await?
         {
@@ -104,9 +93,7 @@ impl RunHost for AgentHost<'_> {
                 state: self.state.clone(),
             }));
         }
-        if self.state.pending_model.is_none()
-            && self.state.steps >= self.agent.spec.settings.max_steps
-        {
+        if self.state.pending_model.is_none() && self.state.steps >= self.agent.settings.max_steps {
             return Ok(Step::Complete(RunOutcome::BudgetExceeded {
                 state: self.state.clone(),
             }));

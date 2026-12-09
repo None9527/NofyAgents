@@ -12,7 +12,6 @@ use nofy_agent_runtime::{
     control::ControlPlane,
     durable::SqliteStore,
     events::RunLineage,
-    program::{ProgramSnapshot, RunSnapshot},
     registry::{ModuleDescriptor, ModuleFactory, ModuleInstance, ModuleKind, ModuleRegistry},
     supervisor::{RunSupervisor, WorkCaller, WorkCommand, jobs::ManagedRunRequest},
     system::{ProgramDefinition, SystemBundle},
@@ -409,34 +408,7 @@ impl WorkService {
             .ok_or(HostError::NotFound)?;
         let release = managed.request.release;
         let bundle = service.control.export(&release).await?;
-        let mut grants = granted_targets(&bundle, &managed.request.program);
-        let live = self.store.live_execution(&origin).await?;
-        if let Some(live) = &live {
-            let effective = match &live.snapshot {
-                RunSnapshot::Agent(snapshot)
-                | RunSnapshot::Program(nofy_agent_runtime::program::ExecutionSnapshot {
-                    program: ProgramSnapshot::Agent { snapshot },
-                    ..
-                }) => Some(snapshot),
-                _ => None,
-            };
-            grants.retain(|target| {
-                effective.is_some_and(|snapshot| {
-                    snapshot.modules.iter().any(|module| {
-                        module.definition.factory == "tool.sdk_work"
-                            && snapshot
-                                .agent
-                                .tool_packs
-                                .contains(&module.definition.reference)
-                            && module.definition.config["background_targets"]
-                                .as_array()
-                                .is_some_and(|items| {
-                                    items.iter().any(|value| value.as_str() == Some(target))
-                                })
-                    })
-                })
-            });
-        }
+        let grants = granted_targets(&bundle, &managed.request.program);
         if path == "targets" {
             let targets = grants
                 .into_iter()
@@ -501,7 +473,6 @@ impl WorkService {
                 request,
                 &system,
                 proof.cloned(),
-                live.as_ref().map_or(0, |view| view.revision),
             )
             .await?;
         service.wake.notify_one();

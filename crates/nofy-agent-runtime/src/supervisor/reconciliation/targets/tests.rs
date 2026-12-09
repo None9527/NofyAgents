@@ -39,9 +39,10 @@ async fn seed(store: &SqliteStore, id: &str, kind: Option<&str>, checkpoint: boo
     store
         .transaction(move |tx| {
             tx.execute(
-                "INSERT INTO agent_runtime_children(key,root_id,payload) VALUES(?1,'root',?2)",
+                "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload) VALUES(?1, 'root', 'attached', ?2, ?3)",
                 params![
                     crate::supervisor::child_key("root", &child.run_id),
+                    &child.run_id,
                     serde_json::to_string(&child).map_err(db_error)?
                 ],
             )

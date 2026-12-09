@@ -106,8 +106,9 @@
         "id": "memory-store",
         "version": "1"
       },
-      "factory": "resource.memory_learning",
+      "factory": "resource.memory",
       "config": {
+        "learning": true,
         "backend": {
           "namespace": "project-notes",
           "project_id": "37a9b2ac-9dca-4aae-9235-aed6ac68d141",

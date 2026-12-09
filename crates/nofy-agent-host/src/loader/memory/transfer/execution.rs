@@ -2,7 +2,7 @@ use super::*;
 use nofy_agent_runtime::{
     Checkpointer,
     durable::SqliteStore,
-    supervisor::jobs::{JobStatus, ManagedCommand, ParkStatus},
+    supervisor::jobs::{JobStatus, ManagedCommand},
 };
 use nofy_agent_runtime::{
     program::{ProgramSnapshot, RunSnapshot},
@@ -24,10 +24,7 @@ fn definitions(modules: &[ResolvedModule]) -> Result<BTreeSet<String>> {
                 "memory dependency nesting exceeds the supported bound",
             ));
         }
-        if matches!(
-            module.factory.as_str(),
-            "resource.memory" | "resource.memory_learning"
-        ) {
+        if module.factory == "resource.memory" {
             let namespace = module
                 .config
                 .get("backend")
@@ -73,20 +70,10 @@ fn program_namespaces(program: &ProgramSnapshot) -> Result<BTreeSet<String>> {
     definitions(modules)
 }
 fn namespaces(snapshot: &RunSnapshot) -> Result<BTreeSet<String>> {
-    match snapshot {
-        RunSnapshot::Agent(snapshot) => definitions(&snapshot.modules),
-        RunSnapshot::Program(snapshot) => program_namespaces(&snapshot.program),
-    }
+    program_namespaces(&snapshot.program)
 }
 fn administrative(command: &ManagedCommand) -> bool {
-    matches!(
-        command,
-        ManagedCommand::Park
-            | ManagedCommand::Unpark { .. }
-            | ManagedCommand::Transition { .. }
-            | ManagedCommand::UpdateModules { .. }
-            | ManagedCommand::Abandon { .. }
-    )
+    matches!(command, ManagedCommand::Abandon { .. })
 }
 impl Provider {
     async fn admit_namespaces(&self, names: BTreeSet<String>) -> Result<ExecutionMemoryLease> {
@@ -138,11 +125,7 @@ impl Provider {
         ) {
             return Ok(ExecutionMemoryLease { _leases: vec![] });
         }
-        let live = store.live_execution(run).await?;
-        let snapshot = live
-            .as_ref()
-            .map_or(&job.submission.snapshot, |live| &live.snapshot);
-        let names = namespaces(snapshot)?;
+        let names = namespaces(&job.submission.snapshot)?;
         self.admit_namespaces(names).await
     }
     /// Inspect the current managed roots, not cached UI state or only the
@@ -163,10 +146,7 @@ impl Provider {
                 let Some(job) = store.execution_job(&run.request.run_id).await? else {
                     continue;
                 };
-                let live = store.live_execution(&run.request.run_id).await?;
-                let snapshot = live
-                    .as_ref()
-                    .map_or(&job.submission.snapshot, |live| &live.snapshot);
+                let snapshot = &job.submission.snapshot;
                 let used = namespaces(snapshot)?;
                 if !names.iter().any(|name| used.contains(name)) {
                     continue;
@@ -192,16 +172,9 @@ impl Provider {
                         ));
                     }
                 }
-                if terminal {
-                    continue;
-                }
-                let parked = store
-                    .parking(&run.request.run_id)
-                    .await?
-                    .is_some_and(|park| park.status == ParkStatus::Parked);
-                if !parked {
+                if !terminal {
                     return Err(invalid(
-                        "park every unfinished run using the memory namespace before migration",
+                        "settle or abandon every unfinished run using the memory namespace before migration",
                     ));
                 }
             }

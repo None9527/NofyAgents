@@ -207,10 +207,6 @@ impl Loader {
         ))?;
         registry.register_factory(Arc::new(prompts::PromptFactory(self.clone())))?;
         registry.register_factory(Arc::new(self.memory.clone()))?;
-        registry.register_factory(Arc::new(self.memory.with_capture_provider(
-            "resource.memory_learning",
-            Arc::new(self.memory_provider.with_learning()),
-        )?))?;
         registry.register_factory(Arc::new(
             nofy_memory::runtime::declarative::ConnectedCaptureFactory,
         ))?;
@@ -222,10 +218,6 @@ impl Loader {
         ))?;
         registry.register_factory(Arc::new(
             nofy_memory::runtime::declarative::ConnectedSemanticFactory,
-        ))?;
-        registry.register_factory(Arc::new(
-            nofy_agent_modules::scope_program::DeclaredSkillsFactory::new()
-                .with_substitution_limits(crate::native::skill_substitution_limits()),
         ))?;
         registry.register_factory(Arc::new(nofy_agent_modules::scope_program::Factory::new(
             Arc::new(self.clone()),

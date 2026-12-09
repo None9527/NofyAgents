@@ -48,14 +48,11 @@ pub(crate) struct RunServices {
     events: Option<std::sync::Arc<crate::events::EventSinkBinding>>,
     observer: Option<std::sync::Arc<crate::composition::ChildObserverBinding>>,
     controllers: Option<std::sync::Arc<crate::controllers::ControllerBinding>>,
-    identity: Option<std::sync::Arc<crate::identity::IdentityBinding>>,
     program: Option<std::sync::Arc<crate::program::ProgramRoot>>,
     #[cfg(feature = "sqlite")]
     supervisor: Option<std::sync::Arc<crate::supervisor::SupervisedIdentity>>,
     #[cfg(feature = "sqlite")]
     turn_approval: Option<std::sync::Arc<crate::supervisor::TurnApprovalPolicy>>,
-    #[cfg(feature = "sqlite")]
-    parking: Option<std::sync::Arc<crate::supervisor::jobs::ParkBinding>>,
     #[cfg(feature = "sqlite")]
     hook_effects: Option<std::sync::Arc<crate::hooks::primitive::NativeControl>>,
 }
@@ -68,14 +65,11 @@ impl RunServices {
             events: context.capabilities.get(),
             observer: context.capabilities.get(),
             controllers: context.capabilities.get(),
-            identity: context.capabilities.get(),
             program: context.capabilities.get(),
             #[cfg(feature = "sqlite")]
             supervisor: context.capabilities.get(),
             #[cfg(feature = "sqlite")]
             turn_approval: context.capabilities.get(),
-            #[cfg(feature = "sqlite")]
-            parking: context.capabilities.get(),
             #[cfg(feature = "sqlite")]
             hook_effects: context.capabilities.get(),
         }
@@ -98,19 +92,12 @@ impl RunServices {
         if let Some(controllers) = self.controllers {
             context.capabilities.insert_arc(controllers);
         }
-        if let Some(identity) = self.identity {
-            context.capabilities.insert_arc(identity);
-        }
         if let Some(program) = self.program {
             context.capabilities.insert_arc(program);
         }
         #[cfg(feature = "sqlite")]
         if let Some(supervisor) = self.supervisor {
             context.capabilities.insert_arc(supervisor);
-        }
-        #[cfg(feature = "sqlite")]
-        if let Some(parking) = self.parking {
-            context.capabilities.insert_arc(parking);
         }
         #[cfg(feature = "sqlite")]
         if let Some(effects) = self.hook_effects {

@@ -284,7 +284,7 @@ async fn omni_preserves_facts_across_live_manual_and_automatic_compaction() {
         live_case(&endpoint, &model, true, false).await,
         live_case(&endpoint, &model, false, false).await,
     ];
-    let report = json!({"model":model,"factories":["context.programmed","binding.model_journal","governance.budget_connected","resource.budget"],"cases":cases});
+    let report = json!({"model":model,"factories":["context.programmed","binding.model_journal","governance.budget","resource.budget"],"cases":cases});
     if let Ok(path) = std::env::var("NOFY_LIVE_COMPACTION_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

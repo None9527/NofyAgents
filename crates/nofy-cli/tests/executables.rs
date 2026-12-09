@@ -3,8 +3,7 @@
 //! kernel is needed. Where a test looks at a host file mode it is only to show
 //! that the declared answer ignores it.
 use nofy_agent_project::{
-    EXECUTABLE_DECLARATION, ExecutableOrigin, File, Source, host_records_executable_bit,
-    load_directory, write_directory,
+    EXECUTABLE_DECLARATION, ExecutableOrigin, File, Source, load_directory, write_directory,
 };
 use std::{collections::BTreeMap, path::Path, process::Command};
 
@@ -120,7 +119,7 @@ fn executable_names_the_complete_set_and_the_archive_is_the_same_whatever_the_ho
 }
 
 #[test]
-fn without_a_flag_the_host_decides_as_before_and_the_note_says_so() {
+fn without_a_flag_nothing_is_executable_and_the_note_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let project = project(dir.path());
     let archive = dir.path().join("plain.tar.gz");
@@ -132,23 +131,14 @@ fn without_a_flag_the_host_decides_as_before_and_the_note_says_so() {
         archive.to_str().unwrap(),
     ]);
     let modes = archive_modes(&archive);
-    // No declaration is added behind the user's back.
+    // No declaration is added behind the user's back, and host modes are never read.
     assert!(!modes.contains_key(EXECUTABLE_DECLARATION), "{modes:?}");
-    if host_records_executable_bit() {
-        assert_eq!(modes["scripts/run.sh"], 0o755);
-        assert!(
-            run.stderr.contains("scripts/run.sh") && run.stderr.contains("file modes"),
-            "{}",
-            run.stderr
-        );
-    } else {
-        assert_eq!(modes["scripts/run.sh"], 0o644);
-        assert!(
-            run.stderr.contains("no executable bit") && run.stderr.contains("scripts/run.sh"),
-            "{}",
-            run.stderr
-        );
-    }
+    assert_eq!(modes["scripts/run.sh"], 0o644);
+    assert!(
+        run.stderr.contains(EXECUTABLE_DECLARATION) && run.stderr.contains("scripts/run.sh"),
+        "{}",
+        run.stderr
+    );
     assert_eq!(modes["scripts/note.txt"], 0o644);
 }
 

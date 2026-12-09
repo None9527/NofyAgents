@@ -9,11 +9,9 @@ pub(in crate::supervisor) use abandonment::ensure_thread_open;
 mod human;
 #[cfg(feature = "workflow")]
 pub use human::{HumanRecoveryPage, HumanRecoveryTarget};
-pub(super) mod parking;
 mod query;
 pub(in crate::supervisor) use query::RUNNABLE_JOB;
 pub(super) mod sessions;
-pub(in crate::supervisor) mod transition;
 use crate::system::{CompiledSystem, bounded_name, content_digest};
 
 /// A system may add constraints beyond the host floor. Only accepted managed
@@ -23,23 +21,16 @@ pub(super) fn restore_scope(
     host: &crate::registry::ModuleRegistry,
 ) -> Result<crate::registry::ModuleRegistry, Error> {
     use crate::program::ProgramSnapshot;
-    let (policies, governance) = match snapshot {
-        RunSnapshot::Agent(s) => (&s.required_policies, &s.required_governance),
-        RunSnapshot::Program(s) => match &s.program {
-            ProgramSnapshot::Agent { snapshot: s } => {
-                (&s.required_policies, &s.required_governance)
-            }
-            ProgramSnapshot::Tool { snapshot: s, .. } => {
-                (&s.required_policies, &s.required_governance)
-            }
-            ProgramSnapshot::Event { snapshot: s } => {
-                (&s.host.required_policies, &s.host.required_governance)
-            }
-            #[cfg(feature = "workflow")]
-            ProgramSnapshot::Workflow { snapshot: s, .. } => {
-                (&s.required_policies, &s.required_governance)
-            }
-        },
+    let (policies, governance) = match &snapshot.program {
+        ProgramSnapshot::Agent { snapshot: s } => (&s.required_policies, &s.required_governance),
+        ProgramSnapshot::Tool { snapshot: s, .. } => (&s.required_policies, &s.required_governance),
+        ProgramSnapshot::Event { snapshot: s } => {
+            (&s.host.required_policies, &s.host.required_governance)
+        }
+        #[cfg(feature = "workflow")]
+        ProgramSnapshot::Workflow { snapshot: s, .. } => {
+            (&s.required_policies, &s.required_governance)
+        }
     };
     if !host
         .required_policies()
@@ -84,35 +75,30 @@ pub struct ManagedRunRequest {
     )]
     pub parameters: Option<serde_json::Value>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManagedRun {
     pub sequence: u64,
     pub request: ManagedRunRequest,
     pub status: JobStatus,
 }
+
+/// Unified idempotent control command rail (`agent_runtime_commands`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ManagedCommand {
-    /// Stop at a durable root Agent boundary after admitted work settles.
-    Park,
-    /// Release this exact request without implicitly resuming execution.
-    Unpark {
-        park_command_id: String,
+pub enum RunCommand {
+    /// Atomically raise/amend budget limits in `agent_runtime_budget_roots` and resume.
+    AmendBudget {
+        limits: crate::governance::BudgetLimits,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_identity: Option<String>,
     },
-    /// Atomically install a compatible published configuration while parked.
-    Transition {
-        park_command_id: String,
-        expected_revision: u64,
-        release: String,
-        program: String,
-    },
-    /// Explicit capability replacement at a certified safe root boundary.
-    UpdateModules {
-        park_command_id: String,
-        expected_revision: u64,
-        release: String,
-        program: String,
-        update: transition::ModuleUpdate,
+    /// Record an approval decision and resume the waiting root run.
+    Approve {
+        request: crate::supervisor::ApprovalRequest,
+        allow: bool,
+        #[serde(default)]
+        scope: crate::supervisor::ApprovalScope,
     },
     /// Seal this thread without inventing a result for unresolved effects.
     Abandon {
@@ -147,17 +133,41 @@ pub enum ManagedCommand {
         value: serde_json::Value,
     },
 }
+
+pub type ManagedCommand = RunCommand;
+
+impl RunCommand {
+    pub(super) fn kind_str(&self) -> &'static str {
+        match self {
+            Self::AmendBudget { .. } => "amend_budget",
+            Self::Approve { .. } => "approve",
+            Self::Abandon { .. } => "abandon",
+            Self::ReconcileModel { .. } => "reconcile_model",
+            Self::ReconcileHook { .. } => "reconcile_hook",
+            Self::ReconcileRootTool { .. } => "reconcile_root_tool",
+            Self::ReconcileChild { .. } => "reconcile_child",
+            Self::Resume => "resume",
+            Self::ResumeAfterCancel { .. } => "resume_after_cancel",
+            Self::Control { .. } => "control",
+            #[cfg(feature = "workflow")]
+            Self::Human { .. } => "human",
+        }
+    }
+}
+
 struct PreparedAction {
     #[cfg(feature = "workflow")]
     human: Option<Result<crate::workflow::compile::CompiledWorkflow, Error>>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedAction {
     pub command_id: String,
     pub run_id: String,
-    pub command: ManagedCommand,
+    pub command: RunCommand,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManagedActionRecord {
     pub sequence: u64,
@@ -168,6 +178,7 @@ pub struct ManagedActionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abandonment: Option<Abandonment>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ActionResult {
     outcome: Option<RunOutcome>,
@@ -175,6 +186,7 @@ struct ActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     abandonment: Option<Abandonment>,
 }
+
 impl ActionResult {
     pub(super) fn from_execution(result: Result<RunOutcome, String>) -> Self {
         match result {
@@ -191,7 +203,8 @@ impl ActionResult {
         }
     }
 }
-fn request_digest(request: &ManagedRunRequest) -> Result<String, Error> {
+
+pub(super) fn request_digest(request: &ManagedRunRequest) -> Result<String, Error> {
     for value in [
         &request.run_id,
         &request.thread_id,
@@ -213,58 +226,55 @@ fn request_digest(request: &ManagedRunRequest) -> Result<String, Error> {
     }
     content_digest(request)
 }
+
 const MANAGED_RUN_CAPACITY: u64 = 10_000;
 const MANAGED_RUN_PRUNE_BATCH: usize = 256;
 const MANAGED_RUN_PRUNE_SCAN_PAGE: i64 = 512;
 
-const PRUNABLE_MANAGED_RUNS_SQL: &str = "SELECT j.sequence, m.run_id, j.status,
+const PRUNABLE_MANAGED_RUNS_SQL: &str = "SELECT j.sequence, j.run_id, j.status,
     (
         SELECT p.payload
         FROM agent_runtime_threads t
         JOIN agent_runtime_checkpoints p ON p.key = t.key
-        WHERE t.key = j.thread_key AND t.active_run = m.run_id
+        WHERE t.key = j.thread_key AND t.active_run = j.run_id
     )
-FROM agent_runtime_managed_runs m
-JOIN agent_runtime_jobs j ON j.run_id = m.run_id
-WHERE j.sequence > ?1
-  AND (?2 IS NULL OR m.run_id != ?2)
+FROM agent_runtime_jobs j
+WHERE j.managed_payload IS NOT NULL
+  AND j.sequence > ?1
+  AND (?2 IS NULL OR j.run_id != ?2)
   AND j.status IN ('closed', 'cancelled', 'abandoned', 'failed')
   AND NOT EXISTS (
       SELECT 1 FROM agent_runtime_runs r
-      WHERE r.id = m.run_id
+      WHERE r.id = j.run_id
         AND json_valid(r.payload)
         AND json_extract(r.payload, '$.status') IN ('running', 'paused')
   )
   AND NOT EXISTS (
-      SELECT 1 FROM agent_runtime_managed_actions a
-      WHERE a.run_id = m.run_id AND a.result IS NULL
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM agent_runtime_parks p
-      WHERE p.run_id = m.run_id AND p.status IN ('requested', 'parked')
+      SELECT 1 FROM agent_runtime_commands a
+      WHERE a.scope = '' AND a.kind != 'cancel'
+        AND a.run_id = j.run_id AND a.result IS NULL
   )
   AND NOT EXISTS (
       SELECT 1 FROM agent_runtime_approvals ap
       WHERE ap.decision IS NULL
         AND (
-            ap.run_id = m.run_id
+            ap.run_id = j.run_id
             OR EXISTS (
                 SELECT 1 FROM agent_runtime_children c
-                WHERE c.root_id = m.run_id
-                  AND json_valid(c.payload)
-                  AND json_extract(c.payload, '$.run_id') = ap.run_id
+                WHERE c.root_id = j.run_id AND c.mode = 'attached'
+                  AND c.run_id = ap.run_id
             )
         )
   )
   AND NOT EXISTS (
-      SELECT 1 FROM agent_runtime_cancel k
-      WHERE k.acknowledged = 0
+      SELECT 1 FROM agent_runtime_commands k
+      WHERE k.kind = 'cancel' AND k.acknowledged = 0
         AND json_valid(k.address)
-        AND json_extract(k.address, '$.root_run_id') = m.run_id
+        AND json_extract(k.address, '$.root_run_id') = j.run_id
   )
   AND NOT EXISTS (
       SELECT 1 FROM agent_runtime_children c
-      WHERE c.root_id = m.run_id
+      WHERE c.root_id = j.run_id AND c.mode = 'attached'
         AND json_valid(c.payload)
         AND json_extract(c.payload, '$.status') IN ('running', 'paused')
   )
@@ -273,9 +283,10 @@ WHERE j.sequence > ?1
       WHERE l.key = j.thread_key AND l.expires_ms > ?3
   )
   AND NOT EXISTS (
-      SELECT 1 FROM agent_runtime_work_owners w
+      SELECT 1 FROM agent_runtime_children w
       JOIN agent_runtime_jobs wj ON wj.run_id = w.run_id
-      WHERE (w.run_id = m.run_id OR w.origin_run_id = m.run_id)
+      WHERE w.mode = 'background'
+        AND (w.run_id = j.run_id OR w.origin_run_id = j.run_id)
         AND wj.status NOT IN ('closed', 'cancelled', 'abandoned', 'failed')
   )
 ORDER BY j.sequence ASC
@@ -287,9 +298,11 @@ pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
     protected_run: Option<&str>,
 ) -> Result<(), Error> {
     let count: u64 = tx
-        .query_row("SELECT COUNT(*) FROM agent_runtime_managed_runs", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM agent_runtime_jobs WHERE managed_payload IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
         .map_err(db_error)?;
     if count < MANAGED_RUN_CAPACITY {
         return Ok(());
@@ -346,15 +359,20 @@ pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
         }
     }
     drop(stmt);
-    let mut delete_run = tx
-        .prepare_cached("DELETE FROM agent_runtime_managed_runs WHERE run_id=?1")
+    let mut clear_managed = tx
+        .prepare_cached(
+            "UPDATE agent_runtime_jobs SET managed_digest = NULL, managed_payload = NULL
+             WHERE run_id = ?1 AND managed_payload IS NOT NULL",
+        )
         .map_err(db_error)?;
     let mut delete_owner = tx
-        .prepare_cached("DELETE FROM agent_runtime_work_owners WHERE run_id=?1")
+        .prepare_cached(
+            "DELETE FROM agent_runtime_children WHERE mode = 'background' AND run_id = ?1",
+        )
         .map_err(db_error)?;
     let mut pruned = 0u64;
     for run_id in &prunable {
-        pruned = pruned.saturating_add(delete_run.execute([run_id]).map_err(db_error)? as u64);
+        pruned = pruned.saturating_add(clear_managed.execute([run_id]).map_err(db_error)? as u64);
         delete_owner.execute([run_id]).map_err(db_error)?;
     }
     if count.saturating_sub(pruned) >= MANAGED_RUN_CAPACITY {
@@ -367,25 +385,46 @@ pub(in crate::supervisor) fn read_request(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
 ) -> Result<Option<ManagedRunRequest>, Error> {
-    let row: Option<(String, String)> = tx
+    let row: Option<(Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT digest,payload FROM agent_runtime_managed_runs WHERE run_id=?1",
+            "SELECT managed_digest, managed_payload FROM agent_runtime_jobs WHERE run_id = ?1",
             [run],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(db_error)?;
-    row.map(|(hash, payload)| {
-        let request: ManagedRunRequest = serde_json::from_str(&payload).map_err(db_error)?;
-        if request.run_id != run || request_digest(&request)? != hash {
-            return Err(Error::Checkpoint(
-                "managed run request identity changed".into(),
-            ));
+    match row {
+        Some((Some(hash), Some(payload))) => {
+            let request: ManagedRunRequest = serde_json::from_str(&payload).map_err(db_error)?;
+            if request.run_id != run || request_digest(&request)? != hash {
+                return Err(Error::Checkpoint(
+                    "managed run request identity changed".into(),
+                ));
+            }
+            Ok(Some(request))
         }
-        Ok(request)
-    })
-    .transpose()
+        Some((None, None)) | None => Ok(None),
+        Some(_) => Err(Error::Checkpoint(
+            "managed run request metadata incomplete".into(),
+        )),
+    }
 }
+
+pub(super) fn attach_managed_request(
+    tx: &rusqlite::Transaction<'_>,
+    request: &ManagedRunRequest,
+    hash: &str,
+) -> Result<(), Error> {
+    let payload = serde_json::to_string(request).map_err(db_error)?;
+    tx.execute(
+        "UPDATE agent_runtime_jobs SET managed_digest = ?1, managed_payload = ?2
+         WHERE run_id = ?3 AND managed_payload IS NULL",
+        params![hash, payload, request.run_id],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
 impl RunSupervisor {
     /// Both the exact public request and existing frozen Program job commit
     /// together. Existing IDs never select a newly activated release.
@@ -424,30 +463,39 @@ impl RunSupervisor {
             request.input.clone(),
         )?;
         let clock = self.store.clock.clone();
-        self.store.transaction(move |tx| {
-            let now = clock.now_ms();
-            if let Some(ownership) = &ownership {
-                ownership.admit(tx, &request, &hash, now)?;
-            }
-            if let Some(previous) = read_request(tx, &request.run_id)? {
-                if request_digest(&previous)? != hash {
-                    return Err(Error::Checkpoint("managed run ID reused with different request".into()));
+        self.store
+            .transaction(move |tx| {
+                let now = clock.now_ms();
+                if let Some(ownership) = &ownership {
+                    ownership.admit(tx, &request, &hash, now)?;
                 }
-            } else {
-                ensure_managed_run_capacity(
-                    tx,
-                    now,
-                    ownership.as_ref().map(|item| item.origin.as_str()),
-                )?;
-                // A pre-existing unmanaged job is never adopted by an API call.
-                if load(tx, &request.run_id)?.is_some() {
-                    return Err(Error::Checkpoint("run ID belongs to an unmanaged job".into()));
+                if let Some(previous) = read_request(tx, &request.run_id)? {
+                    if request_digest(&previous)? != hash {
+                        return Err(Error::Checkpoint(
+                            "managed run ID reused with different request".into(),
+                        ));
+                    }
+                } else {
+                    ensure_managed_run_capacity(
+                        tx,
+                        now,
+                        ownership.as_ref().map(|item| item.origin.as_str()),
+                    )?;
+                    // A pre-existing unmanaged job is never adopted by an API call.
+                    if load(tx, &request.run_id)?.is_some() {
+                        return Err(Error::Checkpoint(
+                            "run ID belongs to an unmanaged job".into(),
+                        ));
+                    }
                 }
-            }
-            let job = insert(tx, Saved {submission:submission.stored(),source:None}, now)?;
-            tx.execute("INSERT INTO agent_runtime_managed_runs(run_id,digest,payload) VALUES(?1,?2,?3) ON CONFLICT(run_id) DO NOTHING",
-                params![request.run_id,hash,serde_json::to_string(&request).map_err(db_error)?]).map_err(db_error)?;
-            Ok(ManagedRun {sequence:job.sequence,request,status:job.status})
-        }).await
+                let job = insert(tx, Saved { submission }, now, false)?;
+                attach_managed_request(tx, &request, &hash)?;
+                Ok(ManagedRun {
+                    sequence: job.sequence,
+                    request,
+                    status: job.status,
+                })
+            })
+            .await
     }
 }

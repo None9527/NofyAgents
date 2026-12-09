@@ -1050,19 +1050,22 @@ async fn persistent_child_cancel_reaches_agent_nested_inside_workflow_tool() {
     let mut pack = ToolCatalog::new();
     pack.insert(flow.as_tool("flow", "Child workflow")).unwrap();
     let pack = install(&mut registry, "flow-tools", ModuleInstance::ToolPack(pack));
-    let root = nofy_agent_runtime::compile::compile_agent(
-        serde_json::from_value(
-            json!({"name":"root-agent","model":root_model,"prompt":prompt,"tool_packs":[pack]}),
+    let root = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(
+            serde_json::from_value(
+                json!({"name":"root-agent","model":root_model,"prompt":prompt,"tool_packs":[pack]}),
+            )
+            .unwrap(),
+            &registry,
         )
         .unwrap(),
-        &registry,
     )
     .unwrap();
     let worker = {
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&root, RunInput::new("start"), context())
+                .execute_program(&root, RunInput::new("start"), context())
                 .await
         })
     };
@@ -1132,19 +1135,22 @@ async fn stable_workflow_events_survive_lost_graph_ack_without_duplicate_cursor_
     let mut pack = ToolCatalog::new();
     pack.insert(flow.as_tool("flow", "graph")).unwrap();
     let pack = install(&mut registry, "flow-tools", ModuleInstance::ToolPack(pack));
-    let root = nofy_agent_runtime::compile::compile_agent(
-        serde_json::from_value(
-            json!({"name":"root-agent","model":root_model,"prompt":prompt,"tool_packs":[pack]}),
+    let root = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(
+            serde_json::from_value(
+                json!({"name":"root-agent","model":root_model,"prompt":prompt,"tool_packs":[pack]}),
+            )
+            .unwrap(),
+            &registry,
         )
         .unwrap(),
-        &registry,
     )
     .unwrap();
     let sql = rusqlite::Connection::open(&path).unwrap();
     sql.execute_batch("CREATE TRIGGER lose_graph_event_ack BEFORE UPDATE ON agent_runtime_checkpoints WHEN json_extract(NEW.payload,'$.state.data.nodes.effect.status')='completed' AND json_array_length(json_extract(NEW.payload,'$.state.data.facts'))=0 BEGIN SELECT RAISE(ABORT,'lost graph event ack'); END;").unwrap();
     assert!(matches!(
         RunSupervisor::new(store.clone())
-            .execute(&root, RunInput::new("start"), context())
+            .execute_program(&root, RunInput::new("start"), context())
             .await,
         Err(Error::Checkpoint(_))
     ));
@@ -1159,7 +1165,7 @@ async fn stable_workflow_events_survive_lost_graph_ack_without_duplicate_cursor_
     let reopened = SqliteStore::open(&path).unwrap();
     assert!(matches!(
         RunSupervisor::new(reopened.clone())
-            .execute(&root, RunInput::resume(), context())
+            .execute_program(&root, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -1258,17 +1264,20 @@ async fn control_tree_records_human_branch_join_subworkflow_and_iteration_withou
     let mut pack = ToolCatalog::new();
     pack.insert(flow.as_tool("flow", "Control tree")).unwrap();
     let pack = install(&mut registry, "flow-tools", ModuleInstance::ToolPack(pack));
-    let compiled = nofy_agent_runtime::compile::compile_agent(
-        serde_json::from_value(
-            json!({"name":"root-agent","model":model,"prompt":prompt,"tool_packs":[pack]}),
+    let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(
+            serde_json::from_value(
+                json!({"name":"root-agent","model":model,"prompt":prompt,"tool_packs":[pack]}),
+            )
+            .unwrap(),
+            &registry,
         )
         .unwrap(),
-        &registry,
     )
     .unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     let RunOutcome::Paused { reason, .. } = supervisor
-        .execute(&compiled, RunInput::new("start"), context())
+        .execute_program(&compiled, RunInput::new("start"), context())
         .await
         .unwrap()
     else {
@@ -1306,7 +1315,7 @@ async fn control_tree_records_human_branch_join_subworkflow_and_iteration_withou
     );
     assert!(
         supervisor
-            .reconcile_child(
+            .reconcile_program_child(
                 &compiled,
                 &context(),
                 ChildReconciliation {
@@ -1318,7 +1327,7 @@ async fn control_tree_records_human_branch_join_subworkflow_and_iteration_withou
                     },
                     result: json!({}),
                     is_error: false,
-                    model_sequence: Some(0)
+                    model_sequence: 0
                 }
             )
             .await
@@ -1341,7 +1350,7 @@ async fn control_tree_records_human_branch_join_subworkflow_and_iteration_withou
     .unwrap();
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -1382,7 +1391,7 @@ async fn control_tree_records_human_branch_join_subworkflow_and_iteration_withou
     );
     let snapshot = serde_json::to_value(&children).unwrap();
     supervisor
-        .execute(&compiled, RunInput::resume(), context())
+        .execute_program(&compiled, RunInput::resume(), context())
         .await
         .unwrap();
     assert_eq!(
@@ -1993,15 +2002,18 @@ async fn targeted_child_cancel_marks_only_target_cancelled_and_peer_waiting() {
     pack.insert(flow.as_tool("flow", "Parallel agents"))
         .unwrap();
     let pack = install(&mut registry, "flow-tools", ModuleInstance::ToolPack(pack));
-    let root = nofy_agent_runtime::compile::compile_agent(
-        serde_json::from_value(json!({
-            "name": "root-agent",
-            "model": root_model,
-            "prompt": prompt,
-            "tool_packs": [pack]
-        }))
+    let root = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(
+            serde_json::from_value(json!({
+                "name": "root-agent",
+                "model": root_model,
+                "prompt": prompt,
+                "tool_packs": [pack]
+            }))
+            .unwrap(),
+            &registry,
+        )
         .unwrap(),
-        &registry,
     )
     .unwrap();
 
@@ -2009,7 +2021,7 @@ async fn targeted_child_cancel_marks_only_target_cancelled_and_peer_waiting() {
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&root, RunInput::new("start"), context())
+                .execute_program(&root, RunInput::new("start"), context())
                 .await
         })
     };

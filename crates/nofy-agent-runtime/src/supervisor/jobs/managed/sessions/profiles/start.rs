@@ -12,9 +12,10 @@ pub struct SessionStart {
     #[serde(default)]
     pub labels: Labels,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Prepared {
+pub(in crate::supervisor::jobs::managed::sessions) struct Prepared {
     request: ManagedRunRequest,
     submission: ExecutionSubmission,
     pub(super) policy: Option<policy::Frozen>,
@@ -23,6 +24,7 @@ pub(super) struct Prepared {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) branch: Option<super::super::branches::BranchSeed>,
 }
+
 fn start_hash(command: &SessionStart) -> Result<(serde_json::Value, String), Error> {
     bounded_name(&command.session_id)?;
     bounded_name(&command.command_id)?;
@@ -31,6 +33,7 @@ fn start_hash(command: &SessionStart) -> Result<(serde_json::Value, String), Err
     let hash = content_digest(&("session.start", &value))?;
     Ok((value, hash))
 }
+
 fn branch_identity(
     command: &SessionStart,
     branch: Option<&super::super::branches::ForkSource>,
@@ -42,13 +45,14 @@ fn branch_identity(
         } else {
             "session.fork"
         };
-        let body = serde_json::json!({"start":body,"source":branch});
+        let body = serde_json::json!({"start": body, "source": branch});
         let hash = content_digest(&(operation, &body))?;
         Ok((body, hash))
     } else {
         Ok((body, hash))
     }
 }
+
 impl RunSupervisor {
     pub async fn replay_session_fork(
         &self,
@@ -60,6 +64,7 @@ impl RunSupervisor {
             .transaction(move |tx| Ok(previous(tx, &id, &hash)?.filter(|r| r.phase != "prepared")))
             .await
     }
+
     pub async fn replay_session_start(
         &self,
         command: &SessionStart,
@@ -70,6 +75,7 @@ impl RunSupervisor {
             .transaction(move |tx| Ok(previous(tx, &id, &hash)?.filter(|r| r.phase != "prepared")))
             .await
     }
+
     pub async fn start_session(
         &self,
         command: SessionStart,
@@ -77,6 +83,7 @@ impl RunSupervisor {
     ) -> Result<SessionReceipt, Error> {
         self.start_session_branch(command, system, None).await
     }
+
     pub(in crate::supervisor::jobs::managed::sessions) async fn start_session_branch(
         &self,
         command: SessionStart,
@@ -116,18 +123,26 @@ impl RunSupervisor {
             &request.thread_id,
             &request.run_id,
             request.input.clone(),
-        )?
-        .stored();
+        )?;
         let snapshot = policy::agent_snapshot(&submission.snapshot)
             .ok_or_else(|| Error::Composition("session start requires an Agent program".into()))?;
         let branch = if let Some(branch) = branch {
-            Some(super::super::branches::prepare(&self.store, branch, &submission, &request).await?)
+            Some(
+                super::super::branches::prepare(
+                    &self.store,
+                    branch,
+                    &submission,
+                    program.composition_identity().to_owned(),
+                    &request,
+                )
+                .await?,
+            )
         } else {
             None
         };
         if let Some(seed) = &branch {
-            // Protocol validation is pure and runs outside the SQLite transaction.
-            program.agent.validate_live_history(&seed.messages).await?;
+            // Pure capability & provider-native history check runs outside SQLite.
+            check_agent_history_compatibility(&seed.messages, &program.agent).await?;
         }
         let frozen = if let Some(branch) = &branch {
             branch.policy.clone()
@@ -175,6 +190,7 @@ impl RunSupervisor {
                 proposal: None,
                 branch,
             }),
+            turn_submission_digest: None,
         };
         let id = command.command_id.clone();
         let proposed = candidate.clone();
@@ -268,28 +284,80 @@ impl RunSupervisor {
         let check = lease.clone();
         let id = command.command_id.clone();
         let clock = self.store.clock.clone();
-        let result=self.store.transaction(move|tx|{
-            let mut op=operation(tx,&id)?.ok_or_else(||Error::Checkpoint("start intent missing".into()))?;
-            if op.receipt.phase!="prepared"{return Ok(op.receipt);}
-            let p=op.prepared.clone().ok_or_else(||Error::Checkpoint("start preparation missing".into()))?;
-            let now=clock.now_ms();check_lease(tx,&check,now)?;
-            if read(tx, &op.receipt.session_id)?.is_some() || load(tx, &p.request.run_id)?.is_some()
-            {
-                return Err(Error::Checkpoint(
-                    "session or first root already exists; use explicit enrollment".into(),
-                ));
-            }
-            super::super::super::ensure_managed_run_capacity(tx, now, None)?;
-            if let Some(branch)=&p.branch {super::super::branches::install(tx,branch,&op.receipt.session_id,&id,&p.request,now)?;}
-            insert(tx,Saved{submission:p.submission,source:None},now)?;
-            tx.execute("INSERT INTO agent_runtime_managed_runs(run_id,digest,payload) VALUES(?1,?2,?3)",params![p.request.run_id,request_digest(&p.request)?,serde_json::to_string(&p.request).map_err(db_error)?]).map_err(db_error)?;
-            let b=enroll(tx,SessionRequest{id:op.receipt.session_id.clone(),root_run_id:p.request.run_id},&check,now)?;
-            install(tx,&b,p.policy,command.labels,p.input,p.proposal.ok_or_else(||policy::invalid("missing create decision"))?,now)?;
-            let profile=profile(tx,&b)?;
-            op.receipt.phase="applied".into();op.receipt.session_revision=Some(profile.revision.to_string());
-            op.receipt.policy_revision=Some(profile.policy_revision.to_string());op.receipt.session=Some(state(tx,&b,&profile)?);
-            save_operation(tx,&op)?;check_lease(tx,&check,clock.now_ms())?;Ok(op.receipt)
-        }).await;
+        let result = self
+            .store
+            .transaction(move |tx| {
+                let mut op = operation(tx, &id)?
+                    .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
+                if op.receipt.phase != "prepared" {
+                    return Ok(op.receipt);
+                }
+                let p = op
+                    .prepared
+                    .clone()
+                    .ok_or_else(|| Error::Checkpoint("start preparation missing".into()))?;
+                let now = clock.now_ms();
+                check_lease(tx, &check, now)?;
+                if read(tx, &op.receipt.session_id)?.is_some()
+                    || load(tx, &p.request.run_id)?.is_some()
+                {
+                    return Err(Error::Checkpoint(
+                        "session or first root already exists; use explicit enrollment".into(),
+                    ));
+                }
+                super::super::super::ensure_managed_run_capacity(tx, now, None)?;
+                let branch_record = if let Some(branch) = &p.branch {
+                    Some(super::super::branches::install(
+                        tx,
+                        branch,
+                        &op.receipt.session_id,
+                        &id,
+                        &p.request,
+                        now,
+                    )?)
+                } else {
+                    None
+                };
+                insert(
+                    tx,
+                    Saved {
+                        submission: p.submission,
+                    },
+                    now,
+                    false,
+                )?;
+                let req_hash = request_digest(&p.request)?;
+                attach_managed_request(tx, &p.request, &req_hash)?;
+                let proposal = p
+                    .proposal
+                    .ok_or_else(|| policy::invalid("missing create decision"))?;
+                let display_name = proposal.display_name.clone();
+                let binding = enroll(
+                    tx,
+                    SessionRequest {
+                        id: op.receipt.session_id.clone(),
+                        root_run_id: p.request.run_id,
+                    },
+                    p.policy,
+                    command.labels,
+                    display_name,
+                    branch_record,
+                    &check,
+                    now,
+                )?;
+                admission::enroll_intents(tx, &binding, p.input, proposal, now)?;
+                admission::finish(tx, &binding.thread_key, now)?;
+                let current = read(tx, &binding.session.id)?
+                    .ok_or_else(|| Error::Checkpoint("session disappeared".into()))?;
+                op.receipt.phase = "applied".into();
+                op.receipt.session_revision = Some(current.profile.revision.to_string());
+                op.receipt.policy_revision = Some(current.profile.policy_revision.to_string());
+                op.receipt.session = Some(state(tx, &current)?);
+                save_operation(tx, &op)?;
+                check_lease(tx, &check, clock.now_ms())?;
+                Ok(op.receipt)
+            })
+            .await;
         let released = self.store.release(&lease).await;
         match result {
             Ok(receipt) => {
@@ -302,6 +370,7 @@ impl RunSupervisor {
             }
         }
     }
+
     async fn reject_start(
         &self,
         id: &str,

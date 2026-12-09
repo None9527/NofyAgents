@@ -173,9 +173,14 @@ impl SqliteStore {
             if let Some(root) = &continue_root {
                 let belongs = tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_runs m WHERE m.run_id=?1
-                     AND (m.run_id=?2 OR EXISTS(SELECT 1 FROM agent_runtime_children c
-                       WHERE c.root_id=m.run_id AND json_extract(c.payload,'$.run_id')=?2)))",
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_jobs m
+                            WHERE m.run_id = ?1 AND m.managed_payload IS NOT NULL
+                              AND (m.run_id = ?2 OR EXISTS(
+                                  SELECT 1 FROM agent_runtime_children c
+                                  WHERE c.root_id = m.run_id AND c.mode = 'attached' AND c.run_id = ?2
+                              ))
+                        )",
                         params![root, request.run_id],
                         |row| row.get::<_, bool>(0),
                     )

@@ -294,7 +294,7 @@
         "id": "quota",
         "version": "1"
       },
-      "factory": "governance.budget_connected",
+      "factory": "governance.budget",
       "config": {
         "limits": {
           "max_model_calls": 16,

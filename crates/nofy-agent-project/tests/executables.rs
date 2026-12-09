@@ -167,7 +167,7 @@ fn the_archive_mode_comes_from_the_flag_and_not_the_host() {
 }
 
 #[test]
-fn an_undeclared_directory_keeps_the_rule_published_packages_were_made_with() {
+fn an_undeclared_directory_defaults_every_file_to_non_executable_regardless_of_host_modes() {
     assert_eq!(
         package_in_memory(false).digest().unwrap(),
         UNDECLARED_PACKAGE_DIGEST
@@ -176,17 +176,9 @@ fn an_undeclared_directory_keeps_the_rule_published_packages_were_made_with() {
     write_tree(dir.path(), None);
     set_modes(dir.path(), |path| path == "bin/run.sh");
     let collected = load_package_directory(dir.path()).unwrap();
-    if host_records_executable_bit() {
-        // Unix: the mode decides, exactly as before, so the digest is unchanged.
-        assert_eq!(collected.digest().unwrap(), UNDECLARED_PACKAGE_DIGEST);
-        assert_eq!(collected.executable_files(), ["bin/run.sh"]);
-        assert_eq!(collected.executable_origin(), ExecutableOrigin::HostMode);
-    } else {
-        // A host with no executable bit says so instead of pretending to know.
-        assert!(collected.executable_files().is_empty());
-        assert_eq!(collected.executable_origin(), ExecutableOrigin::Unavailable);
-        assert_ne!(collected.digest().unwrap(), UNDECLARED_PACKAGE_DIGEST);
-    }
+    assert!(collected.executable_files().is_empty());
+    assert_eq!(collected.executable_origin(), ExecutableOrigin::Undeclared);
+    assert_ne!(collected.digest().unwrap(), UNDECLARED_PACKAGE_DIGEST);
 }
 
 #[test]
@@ -351,26 +343,21 @@ fn a_declared_project_directory_round_trips_with_the_same_digest_on_every_host()
 }
 
 #[test]
-fn a_host_with_no_executable_bit_will_not_write_one_it_cannot_keep() {
+fn an_undeclared_executable_flag_is_refused_on_directory_write() {
     let mut undeclared = Source::empty("coder", "coder").unwrap();
     undeclared
         .files
         .insert("run.sh".into(), File::bytes(b"#!/bin/sh\n", true));
     undeclared.refresh_manifest().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let result = write_directory(&dir.path().join("undeclared"), &undeclared, None);
-    // Unix keeps the bit in the file mode; elsewhere nothing would keep it, so the
-    // write is refused instead of silently producing a directory with another digest.
-    assert_eq!(result.is_ok(), host_records_executable_bit());
-    if let Err(error) = result {
-        assert_eq!(error.code, "local_input");
-        assert!(error.message.contains("run.sh"), "{}", error.message);
-        assert!(
-            error.message.contains(EXECUTABLE_DECLARATION),
-            "{}",
-            error.message
-        );
-    }
+    let error = write_directory(&dir.path().join("undeclared"), &undeclared, None).unwrap_err();
+    assert_eq!(error.code, "local_input");
+    assert!(error.message.contains("run.sh"), "{}", error.message);
+    assert!(
+        error.message.contains(EXECUTABLE_DECLARATION),
+        "{}",
+        error.message
+    );
     // With the declaration the bit travels in the directory on every host.
     let mut declared = undeclared.clone();
     declared.declare_executables(&["run.sh"]).unwrap();

@@ -226,12 +226,9 @@ impl Frozen {
 pub fn agent_snapshot(
     snapshot: &crate::program::RunSnapshot,
 ) -> Option<&crate::compile::CompilationSnapshot> {
-    use crate::program::{ProgramSnapshot, RunSnapshot};
-    match snapshot {
-        RunSnapshot::Agent(s) => Some(s),
-        RunSnapshot::Program(s) => match &s.program {
-            ProgramSnapshot::Agent { snapshot } => Some(snapshot),
-            _ => None,
-        },
+    use crate::program::ProgramSnapshot;
+    match &snapshot.program {
+        ProgramSnapshot::Agent { snapshot } => Some(snapshot),
+        _ => None,
     }
 }

@@ -44,8 +44,8 @@ impl Default for DefinitionSettings {
     }
 }
 
-/// Versioned configuration entry point. The legacy AgentSpec remains accepted
-/// by the legacy builder; new definitions reject unknown options explicitly.
+/// Versioned declarative configuration entry point for compiling an `Agent`;
+/// unknown fields are rejected explicitly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDefinition {

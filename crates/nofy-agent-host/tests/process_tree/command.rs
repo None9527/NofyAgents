@@ -347,7 +347,7 @@ fn packed(
         &mut modules,
         &mut refs,
         "quota",
-        "governance.budget_connected",
+        "governance.budget",
         json!({"limits": {"max_steps": 64}}),
         &[("budget", "ledger")],
     );

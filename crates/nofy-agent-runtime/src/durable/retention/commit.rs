@@ -3,39 +3,55 @@ use super::*;
 use crate::admission::CommitPermit;
 
 pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), Error> {
-    tx.execute_batch("CREATE TEMP TABLE nofy_retained_writes(sequence INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL)").map_err(db_error)?;
-    for &(kind, table, _, _, fields) in SOURCES {
+    tx.execute_batch(
+        "CREATE TEMP TABLE nofy_retained_writes(
+            sequence INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            key TEXT NOT NULL,
+            payload TEXT NOT NULL
+        )",
+    )
+    .map_err(db_error)?;
+    for &(kind, table, _, _, payload_col, filter, fields) in SOURCES {
         let changed = fields
             .iter()
             .map(|p| {
-                format!("json_extract(OLD.payload,'{p}') IS NOT json_extract(NEW.payload,'{p}')")
+                format!(
+                    "json_extract(OLD.{payload_col},'{p}') IS NOT json_extract(NEW.{payload_col},'{p}')"
+                )
             })
             .collect::<Vec<_>>()
             .join(" OR ");
-        for (operation, condition) in [
-            ("INSERT", String::new()),
-            ("UPDATE", format!("WHEN {changed}")),
-        ] {
-            let condition = if kind == "input" {
-                let next = "json_extract(NEW.payload,'$.input.kind')='next_turn'";
-                if operation == "INSERT" {
-                    format!("WHEN {next}")
-                } else {
-                    format!("WHEN ({changed}) AND {next}")
-                }
-            } else {
-                condition
+        let new_filter = filter.map(|cond| {
+            cond.replace("mode", "NEW.mode")
+                .replace("admission_payload", "NEW.admission_payload")
+        });
+        for (operation, base_cond) in [("INSERT", None), ("UPDATE", Some(changed))] {
+            let condition = match (&new_filter, base_cond) {
+                (Some(f), Some(c)) => format!("WHEN ({c}) AND ({f})"),
+                (Some(f), None) => format!("WHEN {f}"),
+                (None, Some(c)) => format!("WHEN {c}"),
+                (None, None) => String::new(),
             };
             let key = if matches!(kind, "checkpoint" | "child") {
                 "NEW.key"
             } else {
                 "''"
             };
-            tx.execute_batch(&format!("CREATE TEMP TRIGGER nofy_retained_{kind}_{operation} AFTER {operation} ON main.{table} {condition} BEGIN INSERT INTO nofy_retained_writes(kind,key,payload) VALUES('{kind}',{key},NEW.payload); END")).map_err(db_error)?;
+            tx.execute_batch(&format!(
+                "CREATE TEMP TRIGGER nofy_retained_{kind}_{operation}
+                 AFTER {operation} ON main.{table} {condition}
+                 BEGIN
+                   INSERT INTO nofy_retained_writes(kind, key, payload)
+                   VALUES('{kind}', {key}, NEW.{payload_col});
+                 END"
+            ))
+            .map_err(db_error)?;
         }
     }
     Ok(())
 }
+
 pub(crate) fn needed(tx: &Transaction<'_>) -> Result<bool, Error> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM temp.nofy_retained_writes)",
@@ -44,6 +60,7 @@ pub(crate) fn needed(tx: &Transaction<'_>) -> Result<bool, Error> {
     )
     .map_err(db_error)
 }
+
 pub(crate) fn inherited_scope(
     tx: &Transaction<'_>,
     owner: Option<&Lease>,
@@ -57,7 +74,13 @@ pub(crate) fn inherited_scope(
     }
     let mut parent = None;
     let mut scan = Scan::new(RetentionLimits::default());
-    let mut statement=tx.prepare("SELECT kind,length(CAST(payload AS BLOB)),payload FROM temp.nofy_retained_writes ORDER BY sequence LIMIT 100001").map_err(db_error)?;
+    let mut statement = tx
+        .prepare(
+            "SELECT kind, length(CAST(payload AS BLOB)), payload
+             FROM temp.nofy_retained_writes
+             ORDER BY sequence LIMIT 100001",
+        )
+        .map_err(db_error)?;
     let mut rows = statement.query([]).map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
         let kind: String = row.get(0).map_err(db_error)?;
@@ -95,6 +118,7 @@ pub(crate) fn inherited_scope(
     // remains. It cannot introduce modules beyond that root's frozen closure.
     Ok(Some(parent.unwrap_or_default()))
 }
+
 pub(crate) fn validate(
     tx: &Transaction<'_>,
     permit: Option<&dyn CommitPermit>,
@@ -105,18 +129,19 @@ pub(crate) fn validate(
     if !needed(tx)? {
         return Ok(());
     }
-    // Commit policies may perform bounded local dependency IO; unlike the
-    // observational fold, they are not CPU-only declaration callbacks.
     let mut scan = Scan::new(RetentionLimits {
         timeout_ms: 10_000,
         ..RetentionLimits::default()
     });
     let mut statement = tx
-        .prepare("SELECT kind,length(CAST(payload AS BLOB)),payload,key FROM temp.nofy_retained_writes ORDER BY sequence LIMIT 100001")
+        .prepare(
+            "SELECT kind, length(CAST(payload AS BLOB)), payload, key
+             FROM temp.nofy_retained_writes
+             ORDER BY sequence LIMIT 100001",
+        )
         .map_err(db_error)?;
     let mut rows = statement.query([]).map_err(db_error)?;
     let mut producers = Vec::new();
-    let mut live_versions = Vec::new();
     let mut identities = Vec::new();
     while let Some(row) = rows.next().map_err(db_error)? {
         let kind: String = row.get(0).map_err(db_error)?;
@@ -125,17 +150,13 @@ pub(crate) fn validate(
         account(&mut scan, size, key.len())?;
         let payload: String = row.get(2).map_err(db_error)?;
         match kind.as_str() {
-            "live_version" => live_versions.push((kind, payload, key)),
             "checkpoint" | "child" => identities.push((kind, payload, key)),
             _ => producers.push((kind, payload, key)),
         }
     }
     drop(rows);
     drop(statement);
-    // Identity-only rows may refer to an already admitted job/live snapshot.
-    // Validate producers in this transaction first, then resolve prior coverage
-    // via O(1) indexed lookups in `agent_runtime_composition_digests`.
-    if inherited.is_none() && (!live_versions.is_empty() || !identities.is_empty()) {
+    if inherited.is_none() && !identities.is_empty() {
         schema(tx)?;
     }
     for (kind, payload, _key) in producers {
@@ -149,31 +170,13 @@ pub(crate) fn validate(
         })?;
         scan.check()?;
     }
-    for (kind, payload, _key) in live_versions {
-        if inherited.is_none()
-            && let Some(digest) = live_before_composition_digest(&payload)
-            && !scan.known_compositions.contains(&digest)
-            && has_composition_digest(tx, &digest)?
-        {
-            scan.known_compositions.insert(digest);
-        }
-        let origin = RetentionOrigin {
-            kind: kind.clone(),
-            key: String::new(),
-            slot: String::new(),
-        };
-        decode::record(&kind, &payload, &origin, &mut scan, |origin, modules| {
-            validate_modules(permit, inherited, policy, &origin.kind, modules)
-        })?;
-        scan.check()?;
-    }
     for (kind, payload, key) in identities {
         if inherited.is_none()
             && let Ok(digest) = composition_digest(&payload)
-            && !scan.known_compositions.contains(&digest)
+            && !scan.known_compositions.contains_key(&digest)
             && has_composition_digest(tx, &digest)?
         {
-            scan.known_compositions.insert(digest);
+            scan.known_compositions.insert(digest, Vec::new());
         }
         let origin = RetentionOrigin {
             kind: kind.clone(),
@@ -207,7 +210,8 @@ pub(crate) fn validate(
     if !scan.produced_compositions.is_empty() {
         let mut insert = tx
             .prepare_cached(
-                "INSERT OR IGNORE INTO agent_runtime_composition_digests(digest) VALUES(?1)",
+                "INSERT OR IGNORE INTO agent_runtime_retained_owners(version, kind, key, root_id, composition_digest)
+                 VALUES(1, 'composition_digest', ?1, '', ?1)",
             )
             .map_err(db_error)?;
         for digest in &scan.produced_compositions {
@@ -220,12 +224,10 @@ pub(crate) fn validate(
 }
 
 const NEEDS_COMPOSITION_BACKFILL_SQL: &str = "SELECT
-    NOT EXISTS(SELECT 1 FROM agent_runtime_composition_digests)
+    NOT EXISTS(SELECT 1 FROM agent_runtime_retained_owners WHERE kind = 'composition_digest')
     AND (
         EXISTS(SELECT 1 FROM agent_runtime_jobs)
         OR EXISTS(SELECT 1 FROM agent_runtime_runs)
-        OR EXISTS(SELECT 1 FROM agent_runtime_live_versions)
-        OR EXISTS(SELECT 1 FROM agent_runtime_session_seeds)
         OR EXISTS(
             SELECT 1 FROM agent_runtime_session_ops
             WHERE json_valid(payload)
@@ -241,13 +243,17 @@ pub(crate) fn needs_composition_backfill(tx: &Transaction<'_>) -> Result<bool, E
 pub(crate) fn backfill_composition_digests(tx: &Transaction<'_>) -> Result<(), Error> {
     let mut insert = tx
         .prepare_cached(
-            "INSERT OR IGNORE INTO agent_runtime_composition_digests(digest) VALUES(?1)",
+            "INSERT OR IGNORE INTO agent_runtime_retained_owners(version, kind, key, root_id, composition_digest)
+             VALUES(1, 'composition_digest', ?1, '', ?1)",
         )
         .map_err(db_error)?;
     for sql in [
-        "SELECT json_extract(payload, '$.submission.composition_digest') FROM agent_runtime_jobs WHERE json_valid(payload)",
-        "SELECT json_extract(payload, '$.info.composition_digest') FROM agent_runtime_session_seeds WHERE json_valid(payload)",
-        "SELECT json_extract(payload, '$.prepared.submission.composition_digest') FROM agent_runtime_session_ops WHERE json_valid(payload) AND json_extract(payload, '$.prepared.submission.composition_digest') IS NOT NULL",
+        "SELECT json_extract(payload, '$.submission.composition_digest')
+         FROM agent_runtime_jobs WHERE json_valid(payload)",
+        "SELECT json_extract(payload, '$.prepared.submission.composition_digest')
+         FROM agent_runtime_session_ops
+         WHERE json_valid(payload)
+           AND json_extract(payload, '$.prepared.submission.composition_digest') IS NOT NULL",
     ] {
         let mut stmt = tx.prepare(sql).map_err(db_error)?;
         let mut rows = stmt.query([]).map_err(db_error)?;
@@ -263,18 +269,18 @@ pub(crate) fn backfill_composition_digests(tx: &Transaction<'_>) -> Result<(), E
             }
         }
     }
-    for sql in [
-        "SELECT json_extract(payload, '$.composition') FROM agent_runtime_runs WHERE json_valid(payload)",
-        "SELECT json_extract(payload, '$.after.composition') FROM agent_runtime_live_versions WHERE json_valid(payload)",
-    ] {
-        let mut stmt = tx.prepare(sql).map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
-        while let Some(row) = rows.next().map_err(db_error)? {
-            let value: Option<String> = row.get(0).map_err(db_error)?;
-            if let Some(text) = value {
-                let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-                insert.execute([digest]).map_err(db_error)?;
-            }
+    let mut stmt = tx
+        .prepare(
+            "SELECT json_extract(payload, '$.composition')
+             FROM agent_runtime_runs WHERE json_valid(payload)",
+        )
+        .map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let value: Option<String> = row.get(0).map_err(db_error)?;
+        if let Some(text) = value {
+            let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+            insert.execute([digest]).map_err(db_error)?;
         }
     }
     Ok(())
@@ -282,28 +288,16 @@ pub(crate) fn backfill_composition_digests(tx: &Transaction<'_>) -> Result<(), E
 
 fn has_composition_digest(tx: &Transaction<'_>, digest: &str) -> Result<bool, Error> {
     tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM agent_runtime_composition_digests WHERE digest=?1)",
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_runtime_retained_owners
+            WHERE kind = 'composition_digest' AND key = ?1
+        )",
     )
     .map_err(db_error)?
     .query_row([digest], |r| r.get(0))
     .map_err(db_error)
 }
 
-fn live_before_composition_digest(payload: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct LiveBefore {
-        before: LiveCheckpoint,
-    }
-    #[derive(Deserialize)]
-    struct LiveCheckpoint {
-        composition: String,
-    }
-    let row: LiveBefore = serde_json::from_str(payload).ok()?;
-    Some(format!(
-        "{:x}",
-        Sha256::digest(row.before.composition.as_bytes())
-    ))
-}
 fn composition_digest(payload: &str) -> Result<String, Error> {
     #[derive(Deserialize)]
     struct Identity {
@@ -313,6 +307,7 @@ fn composition_digest(payload: &str) -> Result<String, Error> {
         serde_json::from_str(payload).map_err(|_| failure("invalid retained identity"))?;
     Ok(format!("{:x}", Sha256::digest(row.composition.as_bytes())))
 }
+
 pub(super) fn is_owned(
     tx: &Transaction<'_>,
     kind: &str,
@@ -323,8 +318,18 @@ pub(super) fn is_owned(
         return Ok(false);
     }
     let digest = composition_digest(payload)?;
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_retained_owners o JOIN agent_runtime_runs r ON r.id=o.root_id WHERE o.version=1 AND o.kind=?1 AND o.key=?2 AND o.composition_digest=?3)", params![kind,key,digest], |r| r.get(0)).map_err(db_error)
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_runtime_retained_owners o
+            JOIN agent_runtime_runs r ON r.id = o.root_id
+            WHERE o.version = 1 AND o.kind = ?1 AND o.key = ?2 AND o.composition_digest = ?3
+        )",
+        params![kind, key, digest],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
 }
+
 fn certify(
     tx: &Transaction<'_>,
     kind: &str,
@@ -352,9 +357,18 @@ fn certify(
             None => Ok(()),
         },
     )?;
-    tx.execute("INSERT INTO agent_runtime_retained_owners(kind,key,root_id,composition_digest) VALUES(?1,?2,?3,?4) ON CONFLICT(kind,key) DO UPDATE SET root_id=excluded.root_id,composition_digest=excluded.composition_digest", params![kind,key,root,composition_digest(payload)?]).map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO agent_runtime_retained_owners(kind, key, root_id, composition_digest)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(kind, key) DO UPDATE
+           SET root_id = excluded.root_id,
+               composition_digest = excluded.composition_digest",
+        params![kind, key, root, composition_digest(payload)?],
+    )
+    .map_err(db_error)?;
     Ok(())
 }
+
 fn validate_modules(
     permit: Option<&dyn CommitPermit>,
     inherited: Option<&[ModuleDefinition]>,
@@ -376,11 +390,22 @@ fn validate_modules(
         None => Err(failure("new declarations require a commit permit")),
     }
 }
+
 fn owner_record(tx: &Transaction<'_>, owner: &Lease) -> Result<(String, String), Error> {
-    tx.query_row("SELECT r.id,r.payload FROM agent_runtime_threads t JOIN agent_runtime_runs r ON r.id=t.active_run JOIN agent_runtime_leases l ON l.key=t.key WHERE t.key=?1 AND l.owner=?2 AND l.fence=?3 AND r.thread_key=t.key",params![owner.key,owner.owner,owner.fence],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|failure("retained identity lacks a supervised root owner"))
+    tx.query_row(
+        "SELECT r.id, r.payload
+         FROM agent_runtime_threads t
+         JOIN agent_runtime_runs r ON r.id = t.active_run
+         JOIN agent_runtime_leases l ON l.key = t.key
+         WHERE t.key = ?1 AND l.owner = ?2 AND l.fence = ?3 AND r.thread_key = t.key",
+        params![owner.key, owner.owner, owner.fence],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map_err(|_| failure("retained identity lacks a supervised root owner"))
 }
+
 fn owner_declarations(tx: &Transaction<'_>, owner: &Lease) -> Result<Vec<ModuleDefinition>, Error> {
-    let (root, execution) = owner_record(tx, owner)?;
+    let (_root, execution) = owner_record(tx, owner)?;
     let mut scan = Scan::new(RetentionLimits::default());
     let mut modules = Vec::new();
     let origin = RetentionOrigin {
@@ -393,21 +418,5 @@ fn owner_declarations(tx: &Transaction<'_>, owner: &Lease) -> Result<Vec<ModuleD
         modules.extend(defs.iter().map(|d| (*d).clone()));
         Ok(())
     })?;
-    for (kind, table, order) in [
-        ("live_version", "agent_runtime_live_versions", "revision"),
-        ("session_seed", "agent_runtime_session_seeds", "run_id"),
-    ] {
-        let mut statement=tx.prepare(&format!("SELECT length(CAST(payload AS BLOB)),payload FROM {table} WHERE run_id=?1 ORDER BY {order} LIMIT 100001")).map_err(db_error)?;
-        let mut rows = statement.query([&root]).map_err(db_error)?;
-        while let Some(row) = rows.next().map_err(db_error)? {
-            account(&mut scan, row.get(0).map_err(db_error)?, 0)?;
-            let payload: String = row.get(1).map_err(db_error)?;
-            decode::record(kind, &payload, &origin, &mut scan, |_, defs| {
-                modules.extend(defs.iter().map(|d| (*d).clone()));
-                Ok(())
-            })?;
-            scan.check()?;
-        }
-    }
     Ok(modules)
 }

@@ -1,8 +1,6 @@
 //! Artifact-defined narrowing scopes. Policy vocabulary belongs to the artifact.
 mod engine;
 mod json;
-mod skills;
-pub use skills::DeclaredSkillsFactory;
 
 use crate::skills::{SkillScopeCompiler, SkillToolScope};
 use nofy_agent_runtime::{

@@ -48,7 +48,7 @@ fn document(url: &str) -> Value {
 }
 
 #[tokio::test]
-async fn parked_root_transfers_memory_switches_modules_and_rolls_back_without_repeating_effects() {
+async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked() {
     for rollback in [false, true] {
         let wire = Wire::default();
         let remote = fixture(&wire).await;
@@ -92,6 +92,7 @@ async fn parked_root_transfers_memory_switches_modules_and_rolls_back_without_re
         tokio::time::timeout(Duration::from_secs(30), wire.entered.notified())
             .await
             .unwrap();
+        // While the turn is in flight, memory transfer plan must be rejected.
         assert_eq!(
             request(
                 &server,
@@ -104,40 +105,27 @@ async fn parked_root_transfers_memory_switches_modules_and_rolls_back_without_re
             .0,
             422
         );
-        post(
-            &server,
-            "/api/v1/actions",
-            json!({"command_id":"park-root","run_id":"root","command":{"kind":"park"}}),
-        )
-        .await;
         wire.gate.cancel();
-        let parked = action_result(&server, "park-root").await;
-        assert!(parked["error"].is_null(), "{parked}");
+        let finished = outcome(&server, "root").await;
+        assert_eq!(finished["execution"]["status"], "completed", "{finished}");
+        assert_eq!(
+            finished["execution"]["outcome"]["Completed"]["output"],
+            "history-verified"
+        );
+        assert_eq!(wire.effects.load(Ordering::SeqCst), 1);
+        assert_eq!(wire.requests.lock().unwrap().len(), 2);
+        let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(budget.used.model_calls, 2);
+        assert_eq!(budget.used.tool_calls, 1);
+
         let name = "memory-transfer-agent";
         let key = format!("{}:{name}root", name.len());
         let before = host.store().load(&key).await.unwrap().unwrap();
-        assert!(!before.state.complete);
-        assert!(!before.state.has_pending_work());
-        assert_eq!(wire.effects.load(Ordering::SeqCst), 1);
-        let budget = host.store().inspect(&scope).await.unwrap().unwrap();
-        assert_eq!(budget.used.model_calls, 1);
-        assert_eq!(budget.used.tool_calls, 1);
+        assert!(before.state.complete);
+
         let first = plan(&server, &release, false).await;
         prepare(&server, &release, false, "move-live", &first).await;
         apply(&server, "move-live", &first).await;
-        let mut changed = original;
-        let backend = config(&mut changed, "target-store")["backend"].clone();
-        config(&mut changed, "memory-store")["backend"] = backend;
-        let target = post(&server, "/api/v1/import", changed).await["bundle"]["digest"].clone();
-        let update = |id: &str, release: Value, revision: u64| json!({"command_id":id,"run_id":"root","command":{"kind":"update_modules","park_command_id":"park-root","expected_revision":revision,"release":release,"program":"chat","update":{"tool_catalog":true,"context_sources":true}}});
-        post(
-            &server,
-            "/api/v1/actions",
-            update("switch-store", target, 0),
-        )
-        .await;
-        let updated = action_result(&server, "switch-store").await;
-        assert!(updated["error"].is_null(), "{updated}");
         if rollback {
             write(
                 &server,
@@ -150,40 +138,12 @@ async fn parked_root_transfers_memory_switches_modules_and_rolls_back_without_re
             let reverse = plan(&server, &release, true).await;
             prepare(&server, &release, true, "reverse-live", &reverse).await;
             apply(&server, "reverse-live", &reverse).await;
-            post(
-                &server,
-                "/api/v1/actions",
-                update("restore-modules", json!(release), 1),
-            )
-            .await;
-            let result = action_result(&server, "restore-modules").await;
-            assert!(result["error"].is_null(), "{result}");
         }
         let after = host.store().load(&key).await.unwrap().unwrap();
         assert_eq!(
             content_digest(&before.state).unwrap(),
             content_digest(&after.state).unwrap()
         );
-        let preserved = host.store().inspect(&scope).await.unwrap().unwrap();
-        assert_eq!(preserved.used, budget.used);
-        assert_eq!(preserved.reserved, budget.reserved);
-        post(&server,"/api/v1/actions",json!({"command_id":"unpark-root","run_id":"root","command":{"kind":"unpark","park_command_id":"park-root"}})).await;
-        let unpark = action_result(&server, "unpark-root").await;
-        assert!(unpark["error"].is_null(), "{unpark}");
-        post(
-            &server,
-            "/api/v1/actions",
-            json!({"command_id":"resume-root","run_id":"root","command":{"kind":"resume"}}),
-        )
-        .await;
-        let result = action_result(&server, "resume-root").await;
-        assert!(result["error"].is_null(), "{result}");
-        assert_eq!(result["outcome"]["Completed"]["output"], "history-verified");
-        assert_eq!(wire.effects.load(Ordering::SeqCst), 1);
-        assert_eq!(wire.requests.lock().unwrap().len(), 2);
-        let finished = host.store().inspect(&scope).await.unwrap().unwrap();
-        assert_eq!(finished.used.model_calls, 2);
-        assert_eq!(finished.used.tool_calls, 1);
         let items = listed(&server, &release, "after-live", !rollback).await;
         assert!(items.to_string().contains("lunar launch"));
         if rollback {

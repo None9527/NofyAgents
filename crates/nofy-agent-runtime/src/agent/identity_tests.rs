@@ -187,25 +187,19 @@ fn v2_initial_sampled_identity_is_bounded_deterministic_and_order_sensitive() {
 }
 
 #[test]
-fn previous_framework_identity_formats_keep_exact_append_bytes() {
-    for scheme in [
-        None,
-        Some(IdentityScheme::Legacy),
-        Some(IdentityScheme::HashedV1),
-    ] {
-        let mut agent = base(scheme);
-        let mut expected = agent.composition_identity().to_owned();
-        agent = agent.with_binding("binding", Arc::new(Binding));
-        expected = serde_json::to_string(&(expected, "binding")).unwrap();
-        assert_eq!(agent.composition_identity(), expected);
-        let bus = HookBus::new(EventCatalog::runtime(), vec![]).unwrap();
-        expected = serde_json::to_string(&(&expected, "hooks", bus.identity())).unwrap();
-        agent = agent.with_hooks(bus);
-        assert_eq!(agent.composition_identity(), expected);
-        expected = serde_json::to_string(&(&expected, "required_policy", "policy")).unwrap();
-        agent = agent
-            .with_required_policy("policy", Arc::new(Allow))
-            .unwrap();
-        assert_eq!(agent.composition_identity(), expected);
-    }
+fn default_none_scope_identity_uses_hashed_v2() {
+    let mut agent = base(None);
+    let initial = bounded(&agent);
+    agent = agent.with_binding("binding", Arc::new(Binding));
+    let after_binding = bounded(&agent);
+    assert_ne!(initial, after_binding);
+    let bus = HookBus::new(EventCatalog::runtime(), vec![]).unwrap();
+    agent = agent.with_hooks(bus);
+    let after_hooks = bounded(&agent);
+    assert_ne!(after_binding, after_hooks);
+    agent = agent
+        .with_required_policy("policy", Arc::new(Allow))
+        .unwrap();
+    let after_policy = bounded(&agent);
+    assert_ne!(after_hooks, after_policy);
 }

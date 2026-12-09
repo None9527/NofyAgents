@@ -69,7 +69,7 @@ impl ExecutionSnapshot {
 #[derive(Clone)]
 pub struct CompiledProgram {
     pub snapshot: ExecutionSnapshot,
-    pub(crate) agent: Agent,
+    pub agent: Agent,
 }
 impl CompiledProgram {
     fn new(agent: Agent, program: ProgramSnapshot) -> Result<Self, Error> {
@@ -163,88 +163,27 @@ impl CompiledProgram {
     }
 }
 
-/// The supervisor reads both wire formats, while RunRecord's default type and
-/// original snapshot field remain source-compatible for legacy consumers.
-// Public untagged wire type read by legacy consumers; boxing a variant would
-// break their source compatibility.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub enum RunSnapshot {
-    Program(ExecutionSnapshot),
-    Agent(CompilationSnapshot),
-}
-impl<'de> Deserialize<'de> for RunSnapshot {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        match value.get("version").and_then(serde_json::Value::as_u64) {
-            Some(1) if value.get("program").is_none() => serde_json::from_value(value)
-                .map(Self::Agent)
-                .map_err(serde::de::Error::custom),
-            Some(2) => serde_json::from_value(value)
-                .map(Self::Program)
-                .map_err(serde::de::Error::custom),
-            _ => Err(serde::de::Error::custom(
-                "unsupported or mixed root snapshot version",
-            )),
-        }
-    }
-}
-impl RunSnapshot {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Program(snapshot) => snapshot.name(),
-            Self::Agent(snapshot) => &snapshot.agent.name,
-        }
-    }
-    pub fn is_agent(&self) -> bool {
-        match self {
-            Self::Program(snapshot) => snapshot.is_agent(),
-            Self::Agent(_) => true,
-        }
-    }
-}
+/// Single unified execution snapshot for all supervised roots (`Program` model).
+pub type RunSnapshot = ExecutionSnapshot;
+
 #[cfg(feature = "sqlite")]
 pub(crate) struct ExecutionPlan {
-    pub agent: Agent,
-    pub snapshot: RunSnapshot,
-    pub live: Option<LivePlan>,
-}
-#[cfg(feature = "sqlite")]
-pub(crate) struct LivePlan {
-    pub revision: u64,
-    pub command_id: String,
     pub agent: Agent,
     pub snapshot: RunSnapshot,
 }
 #[cfg(feature = "sqlite")]
 impl ExecutionPlan {
-    pub fn legacy(compiled: &CompiledAgent) -> Self {
-        Self {
-            agent: compiled.agent.clone(),
-            snapshot: RunSnapshot::Agent(compiled.snapshot.clone()),
-            live: None,
-        }
-    }
     pub fn program(compiled: &CompiledProgram) -> Self {
         Self {
             agent: compiled.agent.clone(),
-            snapshot: RunSnapshot::Program(compiled.snapshot.clone()),
-            live: None,
+            snapshot: compiled.snapshot.clone(),
         }
     }
     pub fn runtime_agent(&self) -> &Agent {
-        self.live.as_ref().map_or(&self.agent, |live| &live.agent)
+        &self.agent
     }
     pub fn effective_snapshot(&self) -> &RunSnapshot {
-        self.live
-            .as_ref()
-            .map_or(&self.snapshot, |live| &live.snapshot)
-    }
-    pub fn live_identity(&self) -> Option<(u64, String)> {
-        self.live
-            .as_ref()
-            .map(|live| (live.revision, live.command_id.clone()))
+        &self.snapshot
     }
 }
 #[derive(Clone)]

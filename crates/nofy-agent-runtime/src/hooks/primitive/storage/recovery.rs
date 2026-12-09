@@ -53,7 +53,7 @@ fn verify_root(
 ) -> Result<(), Error> {
     let owner: Option<String> = tx
         .query_row(
-            "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+            "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
             [key],
             |r| r.get(0),
         )

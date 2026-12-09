@@ -128,7 +128,7 @@ pub fn build_system(
         {"reference":r("model"),"factory":"model.effect","config":{}},
         {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"act"}},
         {"reference":r("ledger"),"factory":"resource.budget","config":{}},
-        {"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":1}},"dependencies":{"budget":r("ledger")}}
+        {"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_model_calls":1}},"dependencies":{"budget":r("ledger")}}
     ],"programs":{"chat":{"kind":"agent","definition":{"name":"abandon-agent","model":r("model"),"prompt":r("prompt")}}}});
     if unmetered {
         source

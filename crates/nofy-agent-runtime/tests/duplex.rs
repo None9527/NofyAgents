@@ -273,10 +273,11 @@ fn run(
     input: RunInput,
 ) -> tokio::task::JoinHandle<Result<RunOutcome, Error>> {
     let store = store.clone();
-    let compiled = fixture.compiled.clone();
+    let program =
+        nofy_agent_runtime::program::CompiledProgram::for_agent(&fixture.compiled).unwrap();
     tokio::spawn(async move {
         RunSupervisor::new(store)
-            .execute(&compiled, input, context())
+            .execute_program(&program, input, context())
             .await
     })
 }
@@ -345,17 +346,6 @@ async fn parent_replies_and_receives_user_input_while_child_runs_then_routes_rep
         }));
         assert!(!worker.is_finished());
     }
-    store
-        .submit(envelope(
-            "next",
-            MailInput::NextTurn {
-                run_id: "next-run".into(),
-                snapshot: fixture.compiled.snapshot.clone(),
-                message: message("NEXT-TURN-MUST-STAY-QUEUED"),
-            },
-        ))
-        .await
-        .unwrap();
     fixture.send.notify_one();
     notified(&fixture.sent).await;
     let one = reply(&mut fixture).await;
@@ -374,7 +364,6 @@ async fn parent_replies_and_receives_user_input_while_child_runs_then_routes_rep
         let reports = serde_json::to_string(&reports).unwrap();
         assert!(!reports.contains("SELF-ECHO"));
         assert!(!reports.contains("OTHER-RECIPIENT"));
-        assert!(!text(request).contains("NEXT-TURN-MUST-STAY-QUEUED"));
     }
     assert!(store.pending_approvals("root").await.unwrap().is_empty());
     assert!(!worker.is_finished());
@@ -385,15 +374,6 @@ async fn parent_replies_and_receives_user_input_while_child_runs_then_routes_rep
     assert_eq!(state.agent_message_cursor, 4);
     assert_eq!(report_count(&state.messages), 2);
     assert_eq!(state.input_progress.delivered.len(), 2);
-    assert_eq!(
-        store
-            .input_status(&address(), "next")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Pending
-    );
     assert_eq!(fixture.starts.load(Ordering::SeqCst), 1);
 }
 

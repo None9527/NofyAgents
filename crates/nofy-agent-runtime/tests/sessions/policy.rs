@@ -159,53 +159,22 @@ async fn raw_run_and_next_turn_cannot_bypass_busy_policy_and_keep_input() {
         .execute_submitted(&registry, "one")
         .await
         .unwrap();
-    let program::ProgramSnapshot::Agent { snapshot } =
-        system.program("chat").unwrap().snapshot.program.clone()
-    else {
-        panic!("Agent")
-    };
-    let envelope = MailEnvelope {
-        address: InputAddress::for_run("chat", &RunContext::new("thread", "one")),
-        input_id: "next-mail".into(),
-        input: MailInput::NextTurn {
-            run_id: "three".into(),
-            snapshot,
-            message: PendingInterjection {
-                text: "original mail".into(),
-                attachments: vec![],
-            },
-        },
-    };
-    let accepted = MailboxSender::submit(&store, envelope.clone())
+    // Policy froze a busy decision while a predecessor was queued.
+    let error = supervisor
+        .execute_submitted(&registry, "two")
         .await
-        .unwrap();
-    let original = store.execution_job("three").await.unwrap().unwrap();
-    // Both ingresses froze a busy decision while a predecessor was queued.
-    for (run, digest) in [("two", frozen.digest), ("three", original.digest)] {
-        let error = supervisor
-            .execute_submitted(&registry, run)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("policy_rejected"), "{error}");
-        let rejected = store.execution_job(run).await.unwrap().unwrap();
-        assert_eq!(rejected.digest, digest);
-        assert!(matches!(rejected.status, JobStatus::Cancelled));
-        assert!(store.execution_record(run).await.unwrap().is_none());
-        let proof = store
-            .session_policy_admission("conversation", run)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(proof["phase"], "rejected");
-    }
-    let input = store
-        .input_status(&envelope.address, "next-mail")
+        .unwrap_err();
+    assert!(error.to_string().contains("policy_rejected"), "{error}");
+    let rejected = store.execution_job("two").await.unwrap().unwrap();
+    assert_eq!(rejected.digest, frozen.digest);
+    assert!(matches!(rejected.status, JobStatus::Cancelled));
+    assert!(store.execution_record("two").await.unwrap().is_none());
+    let proof = store
+        .session_policy_admission("conversation", "two")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(input.digest, accepted.digest);
-    assert_eq!(input.status, InputStatus::Rejected);
-    assert!(input.reason.is_some());
+    assert_eq!(proof["phase"], "rejected");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let closed = supervisor
         .session_command(mutation("close", "0", SessionChange::Close), None)
@@ -261,15 +230,21 @@ async fn policy_reconfigure_is_fenced_and_next_seed_records_exact_epoch() {
         serde_json::to_value(&changed).unwrap(),
         serde_json::to_value(supervisor.session_command(request, None).await.unwrap()).unwrap()
     );
-    let command:SessionTurnCommand=serde_json::from_value(json!({"command_id":"turn-two","source_run_id":"one","expected_source_revision":0,"turn":{"kind":"new","run_id":"two","input":{"text":"continue","attachments":[]}}})).unwrap();
+    let command: SessionTurnRequest = serde_json::from_value(json!({
+        "command_id": "turn-two",
+        "source_run_id": "one",
+        "expected_source_revision": 0,
+        "turn": {"kind": "new", "run_id": "two", "input": {"text": "continue", "attachments": []}}
+    }))
+    .unwrap();
     assert!(
         supervisor
-            .submit_session_turn_at("conversation", command.clone(), Some(0))
+            .submit_session_turn("conversation", command.clone(), Some(0), None)
             .await
             .is_err()
     );
     supervisor
-        .submit_session_turn_at("conversation", command, Some(1))
+        .submit_session_turn("conversation", command, Some(1), None)
         .await
         .unwrap();
     assert!(matches!(
@@ -279,9 +254,13 @@ async fn policy_reconfigure_is_fenced_and_next_seed_records_exact_epoch() {
             .unwrap(),
         Some(RunOutcome::Completed { .. })
     ));
-    let seed = store.session_seed("two").await.unwrap().unwrap();
-    assert_eq!(seed.protocol, "nofy.session.seed/v2");
-    assert_eq!(seed.session_policy.as_ref().unwrap().policy_revision, 1);
+    let admission = store
+        .session_policy_admission("conversation", "two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admission["policy_revision"], "1");
+    assert_eq!(admission["phase"], "allowed");
     let after = store.inspect(&scope).await.unwrap().unwrap();
     assert_eq!(after.used.model_calls, before.used.model_calls + 1);
     assert_eq!(after.deadline_ms, before.deadline_ms);
@@ -323,10 +302,25 @@ async fn missing_or_rehashed_policy_authority_cannot_dispatch_the_root() {
         .await
         .unwrap();
     let db = rusqlite::Connection::open(store.path().unwrap()).unwrap();
-    let (hash,payload):(String,String)=db.query_row("SELECT digest,payload FROM agent_runtime_session_profiles WHERE session_id='conversation'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let (hash, payload, policy_json): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT digest, payload, policy_json FROM agent_runtime_sessions WHERE id='conversation'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
     let mut changed: Value = serde_json::from_str(&payload).unwrap();
-    changed["policy"]["identity"]["release"] = json!("forged-release");
-    db.execute("UPDATE agent_runtime_session_profiles SET digest=?1,payload=?2 WHERE session_id='conversation'",rusqlite::params![content_digest(&changed).unwrap(),serde_json::to_string(&changed).unwrap()]).unwrap();
+    changed["profile"]["policy"]["identity"]["release"] = json!("forged-release");
+    let forged_policy = serde_json::to_string(&changed["profile"]["policy"]).unwrap();
+    db.execute(
+        "UPDATE agent_runtime_sessions SET digest=?1, payload=?2, policy_json=?3 WHERE id='conversation'",
+        rusqlite::params![
+            content_digest(&changed).unwrap(),
+            serde_json::to_string(&changed).unwrap(),
+            forged_policy
+        ],
+    )
+    .unwrap();
     assert!(store.session_state("conversation").await.is_err());
     assert!(
         supervisor
@@ -337,12 +331,10 @@ async fn missing_or_rehashed_policy_authority_cannot_dispatch_the_root() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(store.execution_record("one").await.unwrap().is_none());
     db.execute(
-        "DELETE FROM agent_runtime_session_profiles WHERE session_id='conversation'",
-        [],
+        "UPDATE agent_runtime_sessions SET digest=?1, payload=?2, policy_json=?3 WHERE id='conversation'",
+        rusqlite::params![hash, payload, policy_json],
     )
     .unwrap();
-    assert!(store.session_state("conversation").await.is_err());
-    db.execute("INSERT INTO agent_runtime_session_profiles(session_id,digest,payload) VALUES('conversation',?1,?2)",rusqlite::params![hash,payload]).unwrap();
     assert!(matches!(
         supervisor
             .execute_submitted(&registry, "one")

@@ -42,7 +42,7 @@ pub struct SqliteStore {
     observer: Arc<observe::Observer>,
 }
 mod observe;
-pub use observe::{RuntimeChanges, WorkspaceChanges};
+pub use observe::WorkspaceChanges;
 struct PlacedConnection {
     db: Connection,
     path: PathBuf,
@@ -156,61 +156,193 @@ impl SqliteStore {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
-            let had_composition_digests: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runtime_composition_digests')",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
             let had_admission_marker = crate::admission::marker::present(&effective)?;
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS agent_runtime_schema(version INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_checkpoints(key TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_leases(key TEXT PRIMARY KEY,owner TEXT NOT NULL,fence INTEGER NOT NULL,expires_ms INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_runs(id TEXT PRIMARY KEY,thread_key TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_threads(key TEXT PRIMARY KEY,active_run TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_children(key TEXT PRIMARY KEY,root_id TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS idx_agent_runtime_children_run_id ON agent_runtime_children(json_extract(payload,'$.run_id'),root_id);
-            CREATE TABLE IF NOT EXISTS agent_runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,root_id TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS agent_runtime_events_root_cursor ON agent_runtime_events(root_id,id);
-            CREATE TABLE IF NOT EXISTS agent_runtime_event_receipts(root_id TEXT NOT NULL,event_key TEXT NOT NULL,digest TEXT NOT NULL,cursor INTEGER NOT NULL,PRIMARY KEY(root_id,event_key));
-            CREATE TABLE IF NOT EXISTS agent_runtime_budget_roots(key TEXT PRIMARY KEY,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_budget_operations(root_key TEXT NOT NULL,operation_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(root_key,operation_key));
-            CREATE TABLE IF NOT EXISTS agent_runtime_budget_events(id INTEGER PRIMARY KEY AUTOINCREMENT,root_key TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS agent_runtime_budget_event_cursor ON agent_runtime_budget_events(root_key,id);
-            CREATE TABLE IF NOT EXISTS agent_runtime_mailbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,address TEXT NOT NULL,input_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,reason TEXT,UNIQUE(address,input_id));
-            CREATE INDEX IF NOT EXISTS agent_runtime_mailbox_fifo ON agent_runtime_mailbox(address,status,sequence);
-            CREATE TABLE IF NOT EXISTS agent_runtime_cancel(sequence INTEGER PRIMARY KEY AUTOINCREMENT,address TEXT NOT NULL,command_id TEXT NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,UNIQUE(address,command_id));
-            CREATE INDEX IF NOT EXISTS idx_agent_runtime_cancel_unack ON agent_runtime_cancel(acknowledged,json_extract(address,'$.run_id'),json_extract(address,'$.root_run_id')) WHERE acknowledged=0;
-            CREATE TABLE IF NOT EXISTS agent_runtime_reconciliations(key TEXT PRIMARY KEY,root_id TEXT NOT NULL,child_id TEXT NOT NULL,call_id TEXT NOT NULL,payload TEXT NOT NULL,rejection TEXT);
-            CREATE TABLE IF NOT EXISTS agent_runtime_jobs(sequence INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL UNIQUE,thread_key TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,source_sequence INTEGER UNIQUE);
-            CREATE INDEX IF NOT EXISTS agent_runtime_jobs_fifo ON agent_runtime_jobs(thread_key,sequence);
-            CREATE TABLE IF NOT EXISTS agent_runtime_approvals(key TEXT PRIMARY KEY,run_id TEXT NOT NULL,call_json TEXT NOT NULL,payload TEXT NOT NULL,decision INTEGER);
-            CREATE TABLE IF NOT EXISTS agent_runtime_managed_runs(run_id TEXT PRIMARY KEY,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_managed_actions(sequence INTEGER PRIMARY KEY AUTOINCREMENT,command_id TEXT NOT NULL UNIQUE,run_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,result TEXT);
-            CREATE INDEX IF NOT EXISTS agent_runtime_managed_actions_run ON agent_runtime_managed_actions(run_id,sequence);
-            CREATE TABLE IF NOT EXISTS agent_runtime_abandoned_runs(run_id TEXT PRIMARY KEY,thread_key TEXT NOT NULL UNIQUE,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_parks(command_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,thread_key TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE UNIQUE INDEX IF NOT EXISTS agent_runtime_active_park ON agent_runtime_parks(thread_key) WHERE status IN ('requested','parked');
-            CREATE INDEX IF NOT EXISTS agent_runtime_parks_run ON agent_runtime_parks(run_id);
-            CREATE TABLE IF NOT EXISTS agent_runtime_transition_proposals(command_id TEXT PRIMARY KEY,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_live_versions(run_id TEXT NOT NULL,revision INTEGER NOT NULL,command_id TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,revision));
-            CREATE TABLE IF NOT EXISTS agent_runtime_sessions(id TEXT PRIMARY KEY,thread_key TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_turns(run_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,sequence INTEGER NOT NULL UNIQUE,submission_digest TEXT NOT NULL,admitted_at_ms INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS agent_runtime_session_turns_page ON agent_runtime_session_turns(session_id,sequence);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_commands(command_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,run_id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(run_id,revision));
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_seeds(run_id TEXT PRIMARY KEY,command_id TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_profiles(session_id TEXT PRIMARY KEY,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_titles(session_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,title TEXT NOT NULL,pending INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS agent_runtime_session_titles_pending ON agent_runtime_session_titles(session_id) WHERE pending=1;
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_admissions(run_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_ops(command_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_session_branches(session_id TEXT PRIMARY KEY,parent_session_id TEXT NOT NULL,command_id TEXT NOT NULL UNIQUE,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS agent_runtime_approval_grants(grant_id TEXT PRIMARY KEY,anchor TEXT NOT NULL,policy_id TEXT NOT NULL,rule_key TEXT NOT NULL,active INTEGER NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS agent_runtime_approval_grants_match ON agent_runtime_approval_grants(anchor,policy_id,rule_key,active);
-            CREATE INDEX IF NOT EXISTS agent_runtime_session_branch_parent ON agent_runtime_session_branches(parent_session_id,session_id);
-            CREATE TABLE IF NOT EXISTS agent_runtime_retained_owners(version INTEGER NOT NULL DEFAULT 1,kind TEXT NOT NULL,key TEXT NOT NULL,root_id TEXT NOT NULL,composition_digest TEXT NOT NULL,PRIMARY KEY(kind,key));
-            CREATE TABLE IF NOT EXISTS agent_runtime_composition_digests(digest TEXT PRIMARY KEY);")
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_runtime_schema(version INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS agent_runtime_checkpoints(
+                    key TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_leases(
+                    key TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    fence INTEGER NOT NULL,
+                    expires_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_runs(
+                    id TEXT PRIMARY KEY,
+                    thread_key TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_threads(
+                    key TEXT PRIMARY KEY,
+                    active_run TEXT NOT NULL DEFAULT '',
+                    abandoned_run_id TEXT UNIQUE,
+                    abandoned_payload TEXT
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_children(
+                    key TEXT PRIMARY KEY,
+                    root_id TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'attached',
+                    work_id TEXT UNIQUE,
+                    run_id TEXT,
+                    session_id TEXT,
+                    origin_run_id TEXT,
+                    command_id TEXT,
+                    request_digest TEXT,
+                    kind TEXT,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_events(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_id TEXT NOT NULL,
+                    event_key TEXT,
+                    digest TEXT,
+                    payload TEXT NOT NULL,
+                    UNIQUE(root_id, event_key)
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_events_root_cursor
+                    ON agent_runtime_events(root_id, id);
+                CREATE TABLE IF NOT EXISTS agent_runtime_budget_roots(
+                    key TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_budget_operations(
+                    root_key TEXT NOT NULL,
+                    operation_key TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY(root_key, operation_key)
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_budget_events(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_key TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_budget_event_cursor
+                    ON agent_runtime_budget_events(root_key, id);
+                CREATE TABLE IF NOT EXISTS agent_runtime_mailbox(
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    address TEXT NOT NULL,
+                    input_id TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT,
+                    UNIQUE(address, input_id)
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_mailbox_fifo
+                    ON agent_runtime_mailbox(address, status, sequence);
+                CREATE TABLE IF NOT EXISTS agent_runtime_reconciliations(
+                    key TEXT PRIMARY KEY,
+                    root_id TEXT NOT NULL,
+                    child_id TEXT NOT NULL,
+                    call_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    rejection TEXT
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_jobs(
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL UNIQUE,
+                    thread_key TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    managed_digest TEXT,
+                    managed_payload TEXT,
+                    admission_digest TEXT,
+                    admission_payload TEXT
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_jobs_fifo
+                    ON agent_runtime_jobs(thread_key, sequence);
+                CREATE TABLE IF NOT EXISTS agent_runtime_approvals(
+                    key TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    call_json TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    decision INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_approval_grants(
+                    grant_id TEXT PRIMARY KEY,
+                    anchor TEXT NOT NULL,
+                    policy_id TEXT NOT NULL,
+                    rule_key TEXT NOT NULL,
+                    active INTEGER NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_approval_grants_match
+                    ON agent_runtime_approval_grants(anchor, policy_id, rule_key, active);
+                CREATE TABLE IF NOT EXISTS agent_runtime_commands(
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope TEXT NOT NULL DEFAULT '',
+                    command_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    address TEXT,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    result TEXT,
+                    UNIQUE(scope, command_id)
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_sessions(
+                    id TEXT PRIMARY KEY,
+                    thread_key TEXT NOT NULL UNIQUE,
+                    active_release TEXT NOT NULL,
+                    pin_mode TEXT NOT NULL DEFAULT 'follow_active',
+                    parent_session_id TEXT,
+                    fork_turn_id TEXT,
+                    fork_msg_idx INTEGER,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    lifecycle TEXT NOT NULL DEFAULT 'open',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    display_name TEXT,
+                    title_run_id TEXT,
+                    title_text TEXT,
+                    title_pending INTEGER NOT NULL DEFAULT 0,
+                    labels TEXT NOT NULL DEFAULT '{}',
+                    policy_json TEXT,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_sessions_parent
+                    ON agent_runtime_sessions(parent_session_id, id)
+                    WHERE parent_session_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS agent_runtime_sessions_title_pending
+                    ON agent_runtime_sessions(id)
+                    WHERE title_pending = 1;
+                CREATE TABLE IF NOT EXISTS agent_runtime_session_turns(
+                    run_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL UNIQUE,
+                    submission_digest TEXT NOT NULL,
+                    admitted_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS agent_runtime_session_turns_page
+                    ON agent_runtime_session_turns(session_id, sequence);
+                CREATE TABLE IF NOT EXISTS agent_runtime_session_ops(
+                    command_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_retained_owners(
+                    version INTEGER NOT NULL DEFAULT 1,
+                    kind TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    root_id TEXT NOT NULL,
+                    composition_digest TEXT NOT NULL,
+                    PRIMARY KEY(kind, key)
+                );
+                CREATE TABLE IF NOT EXISTS agent_runtime_work_changes(
+                    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    change_kind TEXT NOT NULL,
+                    native_status TEXT
+                );",
+            )
             .map_err(db_error)?;
             tx.execute_batch(include_str!("supervisor/work/schema.sql"))
                 .map_err(db_error)?;
@@ -229,24 +361,9 @@ impl SqliteStore {
                     "unsupported runtime database schema".into(),
                 ));
             }
-            // Older runtimes recorded execution failures as waiting queue heads.
-            // Confirm the original submission and leave its recovery state intact.
-            tx.execute(
-                "UPDATE agent_runtime_jobs AS j SET status='failed'
-                 WHERE j.status='waiting' AND EXISTS (
-                   SELECT 1 FROM agent_runtime_runs r
-                   WHERE r.id=j.run_id AND r.thread_key=j.thread_key
-                     AND json_extract(r.payload,'$.submission')=j.digest
-                     AND json_extract(r.payload,'$.status')='failed'
-                 )",
-                [],
-            )
-            .map_err(db_error)?;
             crate::admission::marker::check_full(&effective, admission.as_deref())?;
-            if !had_composition_digests
-                || (admission.is_some()
-                    && (!had_admission_marker
-                        || retention::commit::needs_composition_backfill(&tx)?))
+            if admission.is_some()
+                && (!had_admission_marker || retention::commit::needs_composition_backfill(&tx)?)
             {
                 retention::commit::backfill_composition_digests(&tx)?;
             }
@@ -526,17 +643,9 @@ impl SqliteStore {
         .await
         .map_err(db_error)?
     }
-    /// Changes committed through this resident store and its clones.
-    pub fn observe(&self) -> tokio::sync::watch::Receiver<RuntimeChanges> {
-        self.observer.subscribe()
-    }
     /// Workspace invalidations (sessions and runs only), quiet during event streams.
     pub fn observe_workspace(&self) -> tokio::sync::watch::Receiver<WorkspaceChanges> {
         self.observer.subscribe_workspace()
-    }
-    /// Work-state invalidations, quiet during high-frequency event streams.
-    pub fn observe_work(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.observer.subscribe_work()
     }
     /// Event stream invalidations scoped to a single root run.
     pub fn watch_run(&self, run_id: &str) -> tokio::sync::watch::Receiver<u64> {
@@ -585,26 +694,6 @@ impl SqliteStore {
     pub async fn release(&self, lease: &Lease) -> Result<(), Error> {
         let lease = lease.clone();
         self.transaction(move |tx| release_lease(tx, &lease)).await
-    }
-    /// Commit the final update and release its fence in one durable transaction.
-    pub(crate) async fn transaction_and_release<T: Send + 'static>(
-        &self,
-        lease: Lease,
-        finish: impl FnOnce(&Transaction<'_>, &Lease) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let fence = lease.clone();
-        let result = self
-            .transaction(move |tx| {
-                let result = finish(tx, &fence)?;
-                release_lease(tx, &fence)?;
-                Ok(result)
-            })
-            .await;
-        if result.is_err() {
-            // The update rolled back. Free the lease when its fence still owns it.
-            let _ = self.release(&lease).await;
-        }
-        result
     }
     pub fn guarded(&self, lease: &Lease) -> GuardedCheckpointer {
         GuardedCheckpointer {
@@ -890,16 +979,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_migration_creates_indexes_and_query_planner_uses_them() {
+    async fn consolidated_indexes_are_recreated_and_used_by_query_planner() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.sqlite");
+        let path = dir.path().join("indexed.sqlite");
         let store = SqliteStore::open(&path).unwrap();
-        // Simulate a legacy database created before these indexes existed.
         store
             .transaction(|tx| {
                 tx.execute_batch(
                     "DROP INDEX IF EXISTS idx_agent_runtime_children_run_id;
-                     DROP INDEX IF EXISTS idx_agent_runtime_cancel_unack;",
+                     DROP INDEX IF EXISTS idx_agent_runtime_commands_cancel_unack;",
                 )
                 .map_err(db_error)?;
                 Ok(())
@@ -908,18 +996,18 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let migrated = SqliteStore::open(&path).unwrap();
-        migrated
+        let reopened = SqliteStore::open(&path).unwrap();
+        reopened
             .transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO agent_runtime_children(key, root_id, payload)
-                     VALUES('root:child-1', 'root-1', '{\"run_id\":\"child-1\",\"status\":\"running\"}')",
+                    "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
+                     VALUES('root:child-1', 'root-1', 'attached', 'child-1', '{\"run_id\":\"child-1\",\"status\":\"running\"}')",
                     [],
                 )
                 .map_err(db_error)?;
                 tx.execute(
-                    "INSERT INTO agent_runtime_cancel(address, command_id, acknowledged)
-                     VALUES('{\"root_run_id\":\"root-1\",\"run_id\":\"child-1\",\"thread_id\":\"t\",\"agent\":\"a\"}', 'cmd-1', 0)",
+                    "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, address, acknowledged, digest, payload)
+                     VALUES('addr-1', 'cmd-1', 'root-1', 'cancel', '{\"root_run_id\":\"root-1\",\"run_id\":\"child-1\",\"thread_id\":\"t\",\"agent\":\"a\"}', 0, '', '{}')",
                     [],
                 )
                 .map_err(db_error)?;
@@ -928,7 +1016,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (child_plan, cancel_plan) = migrated
+        let (child_plan, cancel_plan) = reopened
             .read_transaction(|tx| {
                 let explain = |sql: &str| -> Result<Vec<String>, Error> {
                     let mut stmt = tx.prepare(sql).map_err(db_error)?;
@@ -941,12 +1029,13 @@ mod tests {
                 };
                 let child = explain(
                     "EXPLAIN QUERY PLAN SELECT root_id FROM agent_runtime_children
-                     WHERE json_extract(payload, '$.run_id') = 'child-1'",
+                     WHERE run_id = 'child-1'",
                 )?;
                 let cancel = explain(
                     "EXPLAIN QUERY PLAN SELECT EXISTS(
-                         SELECT 1 FROM agent_runtime_cancel
-                         WHERE acknowledged = 0
+                         SELECT 1 FROM agent_runtime_commands
+                         WHERE kind = 'cancel'
+                           AND acknowledged = 0
                            AND json_extract(address, '$.run_id') = 'child-1'
                            AND json_extract(address, '$.root_run_id') = 'root-1'
                      )",
@@ -961,8 +1050,8 @@ mod tests {
             "expected child query to use idx_agent_runtime_children_run_id, got:\n{child_plan}"
         );
         assert!(
-            cancel_plan.contains("idx_agent_runtime_cancel_unack"),
-            "expected cancel query to use idx_agent_runtime_cancel_unack, got:\n{cancel_plan}"
+            cancel_plan.contains("idx_agent_runtime_commands_cancel_unack"),
+            "expected cancel query to use idx_agent_runtime_commands_cancel_unack, got:\n{cancel_plan}"
         );
     }
 
@@ -990,13 +1079,9 @@ mod tests {
         store
             .transaction(move |tx| {
                 tx.execute(
-                    "INSERT INTO agent_runtime_managed_runs(run_id, digest, payload) VALUES(?1, ?2, ?3)",
+                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status, managed_digest, managed_payload)
+                     VALUES(?1, ?1, ?2, '{}', 'running', ?2, ?3)",
                     params![root_tx, digest, req_json],
-                )
-                .map_err(db_error)?;
-                tx.execute(
-                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status) VALUES(?1, ?1, ?2, '{}', 'running')",
-                    params![root_tx, digest],
                 )
                 .map_err(db_error)?;
                 Ok(())
@@ -1036,13 +1121,14 @@ mod tests {
                     };
                     let payload = serde_json::to_string(&record).unwrap();
                     let root_for_tx = root.clone();
+                    let run_id_for_tx = record.run_id.clone();
                     store
                         .transaction(move |tx| {
                             tx.execute(
-                                "INSERT INTO agent_runtime_children(key, root_id, payload)
-                                 VALUES(?1, ?2, ?3)
+                                "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
+                                 VALUES(?1, ?2, 'attached', ?3, ?4)
                                  ON CONFLICT(key) DO UPDATE SET payload = excluded.payload",
-                                params![key, root_for_tx, payload],
+                                params![key, root_for_tx, run_id_for_tx, payload],
                             )
                             .map_err(db_error)?;
                             Ok(())

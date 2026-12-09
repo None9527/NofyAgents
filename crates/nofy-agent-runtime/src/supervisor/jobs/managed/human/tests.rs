@@ -134,10 +134,17 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
     assert_eq!(std::fs::read_to_string(&effect).unwrap(), "effect\n");
     // Fault injection at the acknowledgement boundary: runtime/graph receipts
     // remain durable while the last management acknowledgement is absent.
-    reopened.transaction(|tx| {
-        tx.execute("UPDATE agent_runtime_managed_actions SET result=NULL WHERE command_id='human-answer'", []).map_err(db_error)?;
-        Ok(())
-    }).await.unwrap();
+    reopened
+        .transaction(|tx| {
+            tx.execute(
+                "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'human-answer'",
+                [],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     drop(supervisor);
     drop(reopened);
     let supervisor = RunSupervisor::new(SqliteStore::open(&database).unwrap());

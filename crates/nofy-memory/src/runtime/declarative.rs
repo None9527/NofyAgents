@@ -50,6 +50,15 @@ pub trait MemoryProvider: Send + Sync {
         backend: &Value,
         context: &RunContext,
     ) -> Result<Arc<NofyMemoryService>, Error>;
+    async fn open_with_learning(
+        &self,
+        backend: &Value,
+        context: &RunContext,
+        learning: bool,
+    ) -> Result<Arc<NofyMemoryService>, Error> {
+        let service = self.open(backend, context).await?;
+        Ok(Arc::new(service.with_automatic_learning(learning)))
+    }
 }
 
 #[derive(Clone)]
@@ -57,7 +66,6 @@ pub struct MemoryResourceFactory {
     factory: String,
     provider: Arc<dyn MemoryProvider>,
     work: Arc<Work>,
-    capture: bool,
 }
 struct Work {
     slots: Arc<tokio::sync::Semaphore>,
@@ -81,7 +89,6 @@ impl MemoryResourceFactory {
         }
         Ok(Self {
             factory: "resource.memory".into(),
-            capture: false,
             provider,
             work: Arc::new(Work {
                 slots: Arc::new(tokio::sync::Semaphore::new(SLOTS)),
@@ -107,21 +114,9 @@ impl MemoryResourceFactory {
         }
         Ok(Self {
             factory: factory.into(),
-            capture: self.capture,
             provider,
             work: self.work.clone(),
         })
-    }
-    /// Explicit learning resources share admission and shutdown with ordinary
-    /// memory operations, while retaining a separately versioned descriptor.
-    pub fn with_capture_provider(
-        &self,
-        factory: &str,
-        provider: Arc<dyn MemoryProvider>,
-    ) -> Result<Self, Error> {
-        let mut factory = self.with_provider(factory, provider)?;
-        factory.capture = true;
-        Ok(factory)
     }
     pub fn shutdown(&self) {
         self.work.stop.cancel();
@@ -152,6 +147,8 @@ impl MemoryResourceFactory {
 struct ResourceConfig {
     backend: Value,
     grants: MemoryGrants,
+    #[serde(default)]
+    learning: bool,
     #[serde(default = "excluded")]
     excluded_categories: BTreeSet<crate::config::MemorySensitiveCategory>,
 }
@@ -184,7 +181,10 @@ impl Connection {
             .as_ref()
             .is_none_or(|(current, _)| current != &generation)
         {
-            let service = self.provider.open(&self.config.backend, context).await?;
+            let service = self
+                .provider
+                .open_with_learning(&self.config.backend, context, self.config.learning)
+                .await?;
             let resource = InstalledMemory::install_logical(
                 service,
                 &self.identity,
@@ -248,7 +248,8 @@ impl ModuleFactory for MemoryResourceFactory {
                 "backend":self.provider.schema(),
                 "grants":{"type":"object","additionalProperties":false,"properties":{
                     "read":{"$ref":"#/$defs/areas"},"write":{"$ref":"#/$defs/areas"},"child_read":{"$ref":"#/$defs/areas"},"child_write":{"$ref":"#/$defs/areas"},
-                    "capture":if self.capture {json!({"type":"boolean"})} else {json!({"const":false})},"consolidate":{"type":"boolean"}}},
+                    "capture":{"type":"boolean"},"consolidate":{"type":"boolean"}}},
+                "learning":{"type":"boolean"},
                 "excluded_categories":{"type":"array","maxItems":5,"uniqueItems":true,"items":{"enum":["credentials","financial","health","identity","location"]}}
             },"$defs":{"areas":{"type":"array","maxItems":2,"uniqueItems":true,"items":{"enum":["personal","project"]}}}}),
             input_schema: None,
@@ -275,10 +276,10 @@ impl ModuleFactory for MemoryResourceFactory {
         let backend_identity = self.provider.validate(&config.backend)?;
         if backend_identity.trim().is_empty()
             || backend_identity.len() > 4096
-            || config.grants.capture && !self.capture
+            || (config.grants.capture && !config.learning)
         {
             return Err(composition(
-                "invalid memory connection or unmanaged capture",
+                "invalid memory connection or capture grant without learning: true",
             ));
         }
         validate_module(
@@ -296,6 +297,7 @@ impl ModuleFactory for MemoryResourceFactory {
                 PROTOCOL,
                 self.provider.identity(),
                 backend_identity,
+                config.learning,
                 &config.grants,
                 &config.excluded_categories,
             ))

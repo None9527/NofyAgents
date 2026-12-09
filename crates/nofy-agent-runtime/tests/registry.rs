@@ -47,7 +47,9 @@ fn define(registry: &mut ModuleRegistry, id: &str, version: &str, factory: &str,
 
 fn registry(store: Arc<InMemoryCheckpointer>) -> ModuleRegistry {
     let mut registry = ModuleRegistry::default();
-    registry.register_factory(Arc::new(PromptFactory)).unwrap();
+    registry
+        .register_factory(Arc::new(StaticPromptFactory))
+        .unwrap();
     registry
         .register_factory(Arc::new(InstanceFactory::new(
             "native.echo",
@@ -91,16 +93,16 @@ async fn configuration_compiles_and_published_prompt_versions_do_not_mutate_old_
         &mut registry,
         "system",
         "1",
-        "prompt.template",
-        json!({"template":"Hello {{name}}; tools: {{tools}}", "values":{"name":"Alice"}}),
+        "prompt.static",
+        json!({"text":"Hello Alice; tools: "}),
     );
     let first = compile_agent(definition(), &registry).unwrap();
     define(
         &mut registry,
         "system",
         "2",
-        "prompt.template",
-        json!({"template":"Second version"}),
+        "prompt.static",
+        json!({"text":"Second version"}),
     );
     let mut next = definition();
     next.prompt.version = "2".into();
@@ -169,8 +171,8 @@ async fn replaced_middleware_implementation_cannot_resume_an_old_checkpoint() {
             &mut registry,
             "system",
             "1",
-            "prompt.template",
-            json!({"template":"base"}),
+            "prompt.static",
+            json!({"text":"base"}),
         );
         let mut definition = definition();
         definition
@@ -263,8 +265,8 @@ fn dependency_graph_validates_before_building_and_detects_cycles_missing_and_wro
             &mut registry,
             "base",
             "1",
-            "prompt.template",
-            json!({"template":"ok"}),
+            "prompt.static",
+            json!({"text":"ok"}),
         );
         wrapped(&mut registry, "valid", "base");
         match bad {
@@ -278,8 +280,8 @@ fn dependency_graph_validates_before_building_and_detects_cycles_missing_and_wro
                 &mut registry,
                 "system",
                 "1",
-                "prompt.template",
-                json!({"template":9}),
+                "prompt.static",
+                json!({"text":9}),
             ),
             "root-kind" => define(&mut registry, "system", "1", "native.echo", json!({})),
             _ => unreachable!(),
@@ -307,8 +309,8 @@ async fn dependency_factory_uses_only_explicit_bindings_and_memoizes_shared_depe
         &mut registry,
         "base",
         "1",
-        "prompt.template",
-        json!({"template":"from dependency"}),
+        "prompt.static",
+        json!({"text":"from dependency"}),
     );
     wrapped(&mut registry, "system", "base");
     let result = compile_agent(definition(), &registry).unwrap();
@@ -333,7 +335,11 @@ async fn dependency_factory_uses_only_explicit_bindings_and_memoizes_shared_depe
 #[test]
 fn immutable_versions_bad_schemas_and_unknown_options_fail_explicitly() {
     let mut registry = registry(Arc::new(InMemoryCheckpointer::default()));
-    assert!(registry.register_factory(Arc::new(PromptFactory)).is_err());
+    assert!(
+        registry
+            .register_factory(Arc::new(StaticPromptFactory))
+            .is_err()
+    );
     assert!(
         registry
             .define(ModuleDefinition {
@@ -348,8 +354,8 @@ fn immutable_versions_bad_schemas_and_unknown_options_fail_explicitly() {
         &mut registry,
         "system",
         "1",
-        "prompt.template",
-        json!({"template":"ok","ignored":true}),
+        "prompt.static",
+        json!({"text":"ok","ignored":true}),
     );
     let error = compile_agent(definition(), &registry)
         .err()
@@ -382,8 +388,8 @@ fn faulty_factories_cannot_masquerade_as_another_kind() {
         &mut registry,
         "base",
         "1",
-        "prompt.template",
-        json!({"template":"ok"}),
+        "prompt.static",
+        json!({"text":"ok"}),
     );
     wrapped(&mut registry, "system", "base");
     assert!(
@@ -434,7 +440,7 @@ async fn client_document_is_isolated_and_cannot_replace_host_definitions() {
         "schema_version":1,
         "modules":[{
             "reference":{"id":"system","version":"1"},
-            "factory":"prompt.template", "config":{"template":"configured by client"}
+            "factory":"prompt.static", "config":{"text":"configured by client"}
         }],
         "agent":serde_json::to_value(definition()).unwrap()
     });
@@ -489,8 +495,8 @@ fn required_host_adapters_are_checked_before_factory_construction() {
         &mut registry,
         "base",
         "1",
-        "prompt.template",
-        json!({"template":"ok"}),
+        "prompt.static",
+        json!({"text":"ok"}),
     );
     wrapped(&mut registry, "system", "base");
     assert!(
@@ -511,9 +517,6 @@ fn required_host_adapters_are_checked_before_factory_construction() {
 #[tokio::test]
 async fn static_prompt_factory_preserves_literal_template_syntax() {
     let mut registry = registry(Arc::new(InMemoryCheckpointer::default()));
-    registry
-        .register_factory(Arc::new(StaticPromptFactory))
-        .unwrap();
     define(
         &mut registry,
         "system",

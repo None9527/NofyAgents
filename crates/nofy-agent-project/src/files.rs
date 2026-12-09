@@ -64,9 +64,8 @@ fn read_file_with_limit(dir: &Dir, path: &str, max_bytes: u64) -> Result<File> {
             format!("source changed while reading: {path}"),
         ));
     }
-    // What this host reports for the file, not what the source declares: a
-    // collector replaces it with the declaration when the source has one.
-    Ok(File::bytes(&bytes, observed_executable(&metadata)))
+    // Executable flags come strictly from `source-executables.json`, never host modes.
+    Ok(File::bytes(&bytes, false))
 }
 pub(crate) fn read_file(dir: &Dir, path: &str) -> Result<File> {
     read_file_with_limit(dir, path, MAX_FILE_BYTES)

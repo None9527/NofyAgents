@@ -13,17 +13,8 @@ use tokio::sync::watch;
 const SESSIONS: u8 = 1;
 const RUNS: u8 = 2;
 const EVENTS: u8 = 4;
-const WORK: u8 = 8;
 const MAX_TRACKED_EVENT_ROWIDS: usize = 64;
 const PRUNE_RUNS_THRESHOLD: usize = 64;
-
-/// Invalidation counters, independent of the durable journal's replay cursor.
-#[derive(Clone, Copy, Default)]
-pub struct RuntimeChanges {
-    pub sessions: u64,
-    pub runs: u64,
-    pub events: u64,
-}
 
 /// Workspace invalidation counters for sessions and runs (quiet during token streams).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -44,12 +35,13 @@ pub(super) enum CommittedEvents {
     All,
 }
 
+/// Two orthogonal notification channels:
+/// 1. `workspace`: coarse session/run/work state transitions (quiet during token streams)
+/// 2. `runs`: per-run event stream invalidations (`watch_run`)
 pub(super) struct Observer {
     pending: Arc<AtomicU8>,
     pending_events: Arc<Mutex<PendingEvents>>,
-    changes: watch::Sender<RuntimeChanges>,
     workspace: watch::Sender<WorkspaceChanges>,
-    work: watch::Sender<u64>,
     runs: Mutex<HashMap<String, watch::Sender<u64>>>,
 }
 
@@ -58,9 +50,7 @@ impl Observer {
         Self {
             pending: Arc::default(),
             pending_events: Arc::default(),
-            changes: watch::channel(RuntimeChanges::default()).0,
             workspace: watch::channel(WorkspaceChanges::default()).0,
-            work: watch::channel(0u64).0,
             runs: Mutex::new(HashMap::new()),
         }
     }
@@ -70,23 +60,16 @@ impl Observer {
         let pending_events = self.pending_events.clone();
         connection.update_hook(Some(move |action, _: &str, table: &str, rowid: i64| {
             let topics = match table {
-                "agent_runtime_sessions"
-                | "agent_runtime_session_profiles"
-                | "agent_runtime_session_titles" => SESSIONS,
+                "agent_runtime_sessions" => SESSIONS,
                 "agent_runtime_runs"
                 | "agent_runtime_threads"
                 | "agent_runtime_jobs"
-                | "agent_runtime_managed_runs"
-                | "agent_runtime_session_turns" => SESSIONS | RUNS | WORK,
+                | "agent_runtime_session_turns" => SESSIONS | RUNS,
                 "agent_runtime_approvals"
                 | "agent_runtime_children"
-                | "agent_runtime_parks"
-                | "agent_runtime_managed_actions"
-                | "agent_runtime_cancel" => RUNS | WORK,
-                "agent_runtime_mailbox" => RUNS,
-                "agent_runtime_work_changes"
-                | "agent_runtime_work_owners"
-                | "agent_runtime_work_commands" => WORK,
+                | "agent_runtime_commands"
+                | "agent_runtime_mailbox"
+                | "agent_runtime_work_changes" => RUNS,
                 "agent_runtime_events" => {
                     if matches!(action, Action::SQLITE_INSERT | Action::SQLITE_UPDATE)
                         && let Ok(mut events) = pending_events.lock()
@@ -162,17 +145,6 @@ impl Observer {
         if topics == 0 {
             return;
         }
-        self.changes.send_modify(|changes| {
-            if topics & SESSIONS != 0 {
-                changes.sessions = changes.sessions.wrapping_add(1);
-            }
-            if topics & RUNS != 0 {
-                changes.runs = changes.runs.wrapping_add(1);
-            }
-            if topics & EVENTS != 0 {
-                changes.events = changes.events.wrapping_add(1);
-            }
-        });
         if topics & (SESSIONS | RUNS) != 0 {
             self.workspace.send_modify(|workspace| {
                 if topics & SESSIONS != 0 {
@@ -181,11 +153,6 @@ impl Observer {
                 if topics & RUNS != 0 {
                     workspace.runs = workspace.runs.wrapping_add(1);
                 }
-            });
-        }
-        if topics & WORK != 0 {
-            self.work.send_modify(|value| {
-                *value = value.wrapping_add(1);
             });
         }
         if topics & EVENTS != 0 {
@@ -227,16 +194,8 @@ impl Observer {
         }
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<RuntimeChanges> {
-        self.changes.subscribe()
-    }
-
     pub(super) fn subscribe_workspace(&self) -> watch::Receiver<WorkspaceChanges> {
         self.workspace.subscribe()
-    }
-
-    pub(super) fn subscribe_work(&self) -> watch::Receiver<u64> {
-        self.work.subscribe()
     }
 
     pub(super) fn watch_run(&self, run_id: &str) -> watch::Receiver<u64> {
@@ -272,11 +231,11 @@ mod tests {
     async fn publishes_only_committed_changes_and_leaves_reads_quiet() {
         let directory = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
-        let mut changes = store.observe();
+        let mut workspace = store.observe_workspace();
         let result: Result<(), Error> = store
             .transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO agent_runtime_threads VALUES('rollback','run')",
+                    "INSERT INTO agent_runtime_threads(key, active_run) VALUES('rollback','run')",
                     [],
                 )
                 .unwrap();
@@ -284,14 +243,14 @@ mod tests {
             })
             .await;
         assert!(result.is_err());
-        assert!(!changes.has_changed().unwrap());
+        assert!(!workspace.has_changed().unwrap());
         store.transaction(|_| Ok(())).await.unwrap();
-        assert!(!changes.has_changed().unwrap());
+        assert!(!workspace.has_changed().unwrap());
         store
             .clone()
             .transaction(|tx| {
                 tx.execute(
-                    "INSERT INTO agent_runtime_threads VALUES('commit','run')",
+                    "INSERT INTO agent_runtime_threads(key, active_run) VALUES('commit','run')",
                     [],
                 )
                 .unwrap();
@@ -299,21 +258,19 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(changes.has_changed().unwrap());
-        let current = *changes.borrow_and_update();
-        assert_eq!((current.sessions, current.runs, current.events), (1, 1, 0));
+        assert!(workspace.has_changed().unwrap());
+        let current = *workspace.borrow_and_update();
+        assert_eq!((current.sessions, current.runs), (1, 1));
     }
 
     #[tokio::test]
-    async fn per_run_event_commits_do_not_wake_other_runs_work_or_workspace_and_reap_closed() {
+    async fn per_run_event_commits_do_not_wake_other_runs_or_workspace_and_reap_closed() {
         let directory = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
 
         let mut run_a = store.watch_run("run_a");
         let run_b = store.watch_run("run_b");
-        let mut work = store.observe_work();
-        let workspace = store.observe_workspace();
-        let mut global = store.observe();
+        let mut workspace = store.observe_workspace();
 
         // Rolled-back event writes must not notify any watcher.
         let rolled_back: Result<(), Error> = store
@@ -329,11 +286,9 @@ mod tests {
         assert!(rolled_back.is_err());
         assert!(!run_a.has_changed().unwrap());
         assert!(!run_b.has_changed().unwrap());
-        assert!(!work.has_changed().unwrap());
         assert!(!workspace.has_changed().unwrap());
 
-        // High-frequency commits to run_a wake ONLY run_a (and backward-compatible global),
-        // never run_b, work, or workspace.
+        // High-frequency commits to run_a wake ONLY run_a, never run_b or workspace.
         for seq in 0..32 {
             store
                 .transaction(move |tx| {
@@ -354,17 +309,11 @@ mod tests {
             "events on run_a must not wake run_b"
         );
         assert!(
-            !work.has_changed().unwrap(),
-            "pure event writes must not wake wait_work"
-        );
-        assert!(
             !workspace.has_changed().unwrap(),
-            "pure event writes must not wake workspace/changes"
+            "pure event writes must not wake workspace"
         );
-        assert!(global.has_changed().unwrap());
-        assert_eq!(global.borrow_and_update().events, 32);
 
-        // Work/run-table commits wake work and workspace, not per-run event streams.
+        // Work/run-table commits wake workspace, not per-run event streams.
         store
             .transaction(|tx| {
                 tx.execute(
@@ -377,8 +326,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(work.has_changed().unwrap());
-        assert_eq!(*work.borrow_and_update(), 1);
+        assert!(workspace.has_changed().unwrap());
+        assert_eq!(workspace.borrow_and_update().runs, 1);
         assert!(!run_a.has_changed().unwrap());
         assert!(!run_b.has_changed().unwrap());
 

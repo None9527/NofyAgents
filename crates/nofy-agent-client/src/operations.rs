@@ -822,9 +822,7 @@ pub(crate) fn native(op: &str, response: Native) -> Result<Envelope> {
             out.refs.insert((*k).into(), Some(v));
         }
     }
-    // The native transition contract starts at revision zero before the first
-    // live-version record exists. Expose that identity explicitly to clients.
-    if op == "run.inspect" && parsed.get("live").is_some_and(Value::is_null) {
+    if op == "run.inspect" && parsed.get("live").is_none_or(Value::is_null) {
         out.refs.insert("live_revision".into(), Some("0".into()));
     }
     Ok(out)

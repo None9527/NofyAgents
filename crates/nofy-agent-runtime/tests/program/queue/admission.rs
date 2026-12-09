@@ -36,37 +36,6 @@ async fn program_submission_is_pure_has_no_invented_input_and_keeps_legacy_diges
     assert_eq!(setup.effects.load(Ordering::SeqCst), 1);
     assert_eq!(totals(&store, &setup).await.used.model_calls, 0);
     assert_eq!(totals(&store, &setup).await.used.steps, 0);
-
-    let legacy =
-        JobSubmission::for_agent(&agent(&setup), "old-thread", "legacy", message("old input"));
-    #[derive(Serialize)]
-    struct LegacySaved<'a> {
-        submission: &'a JobSubmission,
-        source: Option<Value>,
-    }
-    let bytes = serde_json::to_vec(&LegacySaved {
-        submission: &legacy,
-        source: None,
-    })
-    .unwrap();
-    let saved = supervisor.submit(legacy.clone()).await.unwrap();
-    assert_eq!(saved.digest, format!("{:x}", Sha256::digest(&bytes)));
-    let sql = rusqlite::Connection::open(store.path().unwrap()).unwrap();
-    let payload: String = sql
-        .query_row(
-            "SELECT payload FROM agent_runtime_jobs WHERE run_id='legacy'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(payload.as_bytes(), bytes);
-    let old: JobRecord = store.job("legacy").await.unwrap().unwrap();
-    assert_eq!(old.submission.snapshot.agent.name, "queued-agent");
-    assert_eq!(old.submission.input.text, "old input");
-    assert_eq!(
-        serde_json::to_value(legacy).unwrap(),
-        serde_json::to_value(old.submission).unwrap()
-    );
 }
 
 #[tokio::test]
@@ -136,7 +105,7 @@ async fn model_free_queue_runs_each_admitted_root_once_on_the_same_thread() {
 }
 
 #[tokio::test]
-async fn mixed_agent_queue_and_v2_next_turn_keep_the_original_fifo_and_wire() {
+async fn agent_program_queue_keeps_fifo_across_multiple_turns() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let setup = setup(&store, false, false, false, false);
@@ -144,51 +113,37 @@ async fn mixed_agent_queue_and_v2_next_turn_keep_the_original_fifo_and_wire() {
     let program = CompiledProgram::for_agent(&agent).unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
-            &agent,
-            "thread",
-            "legacy",
-            message("first"),
-        ))
+        .submit_program(
+            ProgramSubmission::for_program(&program, "thread", "first", Some(message("first")))
+                .unwrap(),
+        )
         .await
         .unwrap();
     supervisor
         .submit_program(
-            ProgramSubmission::for_program(&program, "thread", "root", Some(message("second")))
+            ProgramSubmission::for_program(&program, "thread", "second", Some(message("second")))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert!(
         supervisor
-            .execute_submitted(&setup.registry, "root")
+            .execute_submitted(&setup.registry, "second")
             .await
             .unwrap()
             .is_none()
     );
-    complete(&supervisor, &setup, "legacy").await;
-    complete(&supervisor, &setup, "root").await;
-    let address = InputAddress {
-        root_run_id: "root".into(),
-        run_id: "root".into(),
-        thread_id: "thread".into(),
-        agent: "queued-agent".into(),
-    };
-    let delivery = store
-        .submit(MailEnvelope {
-            address: address.clone(),
-            input_id: "third-input".into(),
-            input: MailInput::NextTurn {
-                run_id: "third".into(),
-                snapshot: agent.snapshot.clone(),
-                message: message("third"),
-            },
-        })
+    complete(&supervisor, &setup, "first").await;
+    complete(&supervisor, &setup, "second").await;
+    supervisor
+        .submit_program(
+            ProgramSubmission::for_program(&program, "thread", "third", Some(message("third")))
+                .unwrap(),
+        )
         .await
         .unwrap();
     let queued = store.program_job("third").await.unwrap().unwrap();
     assert_eq!(queued.submission.schema_version, 2);
-    assert!(store.job("third").await.is_err());
     let state = complete(&supervisor, &setup, "third").await;
     let users: Vec<_> = state
         .messages
@@ -203,25 +158,7 @@ async fn mixed_agent_queue_and_v2_next_turn_keep_the_original_fifo_and_wire() {
         .collect();
     assert_eq!(users, vec!["first", "second", "third"]);
     assert_eq!(setup.models.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        store
-            .input_status(&address, "third-input")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Delivered
-    ));
-    assert_eq!(
-        delivery.sequence,
-        store
-            .input_status(&address, "third-input")
-            .await
-            .unwrap()
-            .unwrap()
-            .sequence
-    );
-    complete(&supervisor, &setup, "legacy").await;
+    complete(&supervisor, &setup, "first").await;
     assert_eq!(setup.models.load(Ordering::SeqCst), 3);
 }
 

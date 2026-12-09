@@ -76,7 +76,7 @@ pub(super) fn system(provider: &str, service: &str, allow_lookup: bool, model_ca
         json!({"reference":r("approval"),"factory":"policy.approval","config":{}}),
         json!({"reference":r("floor"),"factory":"policy.tool_scope","config":{"allowed":if allow_lookup {json!(["skill","lookup"])} else {json!(["skill"])}}}),
         json!({"reference":r("ledger"),"factory":"resource.budget","config":{}}),
-        json!({"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":model_calls,"max_tool_calls":8,"max_child_calls":2}},"dependencies":{"budget":r("ledger")}}),
+        json!({"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_model_calls":model_calls,"max_tool_calls":8,"max_child_calls":2}},"dependencies":{"budget":r("ledger")}}),
     ]);
     system["required_policies"] = json!([r("floor")]);
     system["required_governance"] = json!([r("quota")]);

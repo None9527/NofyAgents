@@ -18,7 +18,7 @@ impl Agent {
         let mut task_owner = None;
         let mut task_scope = None;
         let mut result = async {
-            crate::identity::bind(&mut context, self.spec.settings.scope_identity)?;
+            crate::identity::bind(&mut context, self.settings.scope_identity)?;
             let inherited_budget = context
                 .capabilities
                 .get::<crate::governance::BudgetControl>();
@@ -142,7 +142,7 @@ impl Agent {
                 mailbox_cancel = Some(
                     crate::mailbox::watch_cancel(
                         &binding,
-                        crate::mailbox::InputAddress::for_run(&self.spec.name, &context),
+                        crate::mailbox::InputAddress::for_run(&self.name, &context),
                         &context,
                         input.resume,
                         input.resume_cancel_through,
@@ -192,7 +192,7 @@ impl Agent {
                     .insert(crate::hooks::HookBusBinding(hooks.clone()));
                 context
                     .capabilities
-                    .insert(crate::hooks::HookAgentName(self.spec.name.clone()));
+                    .insert(crate::hooks::HookAgentName(self.name.clone()));
             }
             if self.hooks.is_some()
                 && let Some(store) = &self.checkpoint

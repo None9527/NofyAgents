@@ -48,7 +48,7 @@ async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_n
         .iter_mut()
         .find(|module| module["reference"]["id"] == "skills")
         .unwrap();
-    module["factory"] = json!("tool.skills_scoped");
+    module["factory"] = json!("tool.skills");
     module["config"]["skills"][0]["allowed_tools"] = json!(["workspace-read"]);
     module["config"]["execution"]["policies"] = json!([]);
     module["dependencies"]

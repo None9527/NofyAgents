@@ -3,7 +3,10 @@ use nofy_agent_runtime::{
     durable::*,
     governance::*,
     mailbox::*,
-    supervisor::*,
+    supervisor::{
+        jobs::{ManagedAction, RunCommand},
+        *,
+    },
     workflow::{compile::*, modules::*},
 };
 use nofy_tool::runtime::{Tool, ToolCallContext};
@@ -112,7 +115,7 @@ fn flow_setup(
         "budget",
         ModuleInstance::Governance(profile.clone()),
     );
-    let doc = json!({"entry":r("flow"),"host":{"name":"hook-flow"},"agents":[{"reference":r("leaf"),"definition":{"name":"leaf","model":model,"prompt":r("prompt"),"settings":{"scope_identity":"hashed_v1"}}}],"tool_runtimes":[{"reference":r("tools"),"definition":{"name":"effects","tool_packs":[r("effects")]}}],"workflows":[{"reference":r("flow"),"input_schema":{"type":"object"},"output_schema":{"type":"object"},"nodes":[
+    let doc = json!({"entry":r("flow"),"host":{"name":"hook-flow"},"agents":[{"reference":r("leaf"),"definition":{"name":"leaf","model":model,"prompt":r("prompt"),"settings":{"scope_identity":"hashed_v2"}}}],"tool_runtimes":[{"reference":r("tools"),"definition":{"name":"effects","tool_packs":[r("effects")]}}],"workflows":[{"reference":r("flow"),"input_schema":{"type":"object"},"output_schema":{"type":"object"},"nodes":[
         {"id":"effect","input":{"from":"literal","value":{"committed":true}},"action":{"kind":"tool","runtime":r("tools"),"tool":"effect"}},
         {"id":"leaf","needs":["effect"],"input":{"from":"literal","value":"work"},"action":{"kind":"agent","agent":r("leaf")}},
         {"id":"decision","needs":["leaf"],"input":{"from":"literal","value":{"decision":"continue"}},"action":{"kind":"transform"}}
@@ -180,7 +183,6 @@ async fn owned_and_session_sources_route_explicit_model_retry_without_repeating_
         let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
         let (registry, event, profile) = flow_setup(&store, temp.path(), session, None);
         let supervisor = RunSupervisor::new(store.clone());
-        let program = CompiledProgram::for_event(&event).unwrap();
         supervisor
             .submit_program(super::durable::submit(&event, "root"))
             .await
@@ -210,19 +212,30 @@ async fn owned_and_session_sources_route_explicit_model_retry_without_repeating_
                 .unwrap()
                 .unwrap(),
         };
-        let reopened = RunSupervisor::new(SqliteStore::open(&store.path().unwrap()).unwrap());
-        let outcome = reopened
-            .control_program(
-                &program,
-                RunControlCommand::RetryModel(command.clone()),
-                context(),
-            )
+        let reopened_store = SqliteStore::open(&store.path().unwrap()).unwrap();
+        let reopened = RunSupervisor::new(reopened_store.clone());
+        let retry_action = ManagedAction {
+            command_id: command.command_id.clone(),
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::RetryModel(command.clone()),
+            },
+        };
+        reopened_store
+            .enqueue_managed_action(retry_action.clone())
+            .await
+            .unwrap();
+        let receipt = reopened
+            .execute_managed_action(&registry, &command.command_id)
             .await;
         assert!(
-            matches!(&outcome, Ok(RunOutcome::Completed { .. })),
-            "{session}: {outcome:?}"
+            matches!(
+                &receipt,
+                Ok(r) if matches!(r.outcome, Some(RunOutcome::Completed { .. }))
+            ),
+            "{session}: {receipt:?}"
         );
-        let state = complete(outcome.unwrap());
+        let state = complete(receipt.unwrap().outcome.unwrap());
         assert!(state.messages.is_empty());
         if !session {
             assert_eq!(
@@ -233,21 +246,31 @@ async fn owned_and_session_sources_route_explicit_model_retry_without_repeating_
         }
         complete(
             reopened
-                .control_program(
-                    &program,
-                    RunControlCommand::RetryModel(command.clone()),
-                    context(),
-                )
+                .execute_managed_action(&registry, &command.command_id)
                 .await
+                .unwrap()
+                .outcome
                 .unwrap(),
         );
         let mut wrong = command;
         wrong.command_id = "new-after-complete".into();
+        reopened_store
+            .enqueue_managed_action(ManagedAction {
+                command_id: "new-after-complete".into(),
+                run_id: "root".into(),
+                command: RunCommand::Control {
+                    control: RunControlCommand::RetryModel(wrong),
+                },
+            })
+            .await
+            .unwrap();
         assert!(
             reopened
-                .control_program(&program, RunControlCommand::RetryModel(wrong), context())
+                .execute_managed_action(&registry, "new-after-complete")
                 .await
-                .is_err()
+                .unwrap()
+                .error
+                .is_some()
         );
         let requests = std::fs::read_to_string(temp.path().join("requests.log"))
             .unwrap()
@@ -275,14 +298,18 @@ async fn session_event_target_cancel_is_confirmed_on_the_original_controller_pat
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let notify = Arc::new(tokio::sync::Notify::new());
-    let (_, event, _) = flow_setup(&store, temp.path(), true, Some(notify.clone()));
-    let program = CompiledProgram::for_event(&event).unwrap();
+    let (registry, event, _) = flow_setup(&store, temp.path(), true, Some(notify.clone()));
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(super::durable::submit(&event, "root"))
+        .await
+        .unwrap();
     let task = {
-        let supervisor = RunSupervisor::new(store.clone());
-        let program = program.clone();
+        let store = store.clone();
+        let registry = registry.clone();
         tokio::spawn(async move {
-            supervisor
-                .execute_program(&program, RunInput::default(), context())
+            RunSupervisor::new(store)
+                .execute_submitted(&registry, "root")
                 .await
         })
     };
@@ -303,23 +330,31 @@ async fn session_event_target_cancel_is_confirmed_on_the_original_controller_pat
     let cursor = store.cancel(&address, "stop-leaf").await.unwrap();
     assert!(!matches!(
         task.await.unwrap(),
-        Ok(RunOutcome::Completed { .. })
+        Ok(Some(RunOutcome::Completed { .. }))
     ));
-    let supervisor = RunSupervisor::new(store.clone());
-    let outcome = supervisor
-        .control_program(
-            &program,
-            RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
-                command_id: "resume-leaf".into(),
-                address: address.clone(),
-                through: cursor,
-            }),
-            context(),
-        )
+    store
+        .enqueue_managed_action(ManagedAction {
+            command_id: "resume-leaf".into(),
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
+                    command_id: "resume-leaf".into(),
+                    address: address.clone(),
+                    through: cursor,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    let receipt = supervisor
+        .execute_managed_action(&registry, "resume-leaf")
         .await;
     assert!(
-        matches!(&outcome, Ok(RunOutcome::Completed { .. })),
-        "{outcome:?}"
+        matches!(
+            &receipt,
+            Ok(r) if matches!(r.outcome, Some(RunOutcome::Completed { .. }))
+        ),
+        "{receipt:?}"
     );
     assert_eq!(lines(&temp.path().join("requests.log")), 2);
     assert_eq!(lines(&temp.path().join("effects.log")), 1);
@@ -363,7 +398,6 @@ async fn retry_process_worker() {
     let session = std::env::var("NOFY_EVENT_SESSION").unwrap() == "yes";
     let store = SqliteStore::open(&dir.join("runtime.db")).unwrap();
     let (registry, event, _) = flow_setup(&store, &dir, session, None);
-    let program = CompiledProgram::for_event(&event).unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     if phase == "first" {
         supervisor
@@ -393,10 +427,22 @@ async fn retry_process_worker() {
                 .unwrap()
                 .unwrap(),
         };
+        store
+            .enqueue_managed_action(ManagedAction {
+                command_id: "process-retry".into(),
+                run_id: "root".into(),
+                command: RunCommand::Control {
+                    control: RunControlCommand::RetryModel(command),
+                },
+            })
+            .await
+            .unwrap();
         complete(
             supervisor
-                .control_program(&program, RunControlCommand::RetryModel(command), context())
+                .execute_managed_action(&registry, "process-retry")
                 .await
+                .unwrap()
+                .outcome
                 .unwrap(),
         );
     } else {

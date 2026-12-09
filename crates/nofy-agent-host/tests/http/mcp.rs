@@ -15,7 +15,7 @@ fn source(endpoint: &str, approval: bool, max_calls: u64) -> Value {
         {"reference":r("connection"),"factory":"resource.mcp_http","config":{"endpoint":endpoint,"credential_ref":"MCP_TOKEN"}},
         {"reference":r("tools"),"factory":"tool_source.mcp","config":{"namespace":"project","allowed_tools":["files.read"],"aliases":{"files.read":"read"}},"dependencies":{"connection":r("connection")}},
         {"reference":r("ledger"),"factory":"resource.budget","config":{}},
-        {"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_tool_calls":max_calls,"max_model_calls":0}},"dependencies":{"budget":r("ledger")}}
+        {"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_tool_calls":max_calls,"max_model_calls":0}},"dependencies":{"budget":r("ledger")}}
     ],"programs":{"execute":{"kind":"tool","definition":{"name":"mcp-tool","tool_sources":[r("tools")]},"call":{"id":"original-call","name":"project_read","arguments":{"value":7}}}}});
     if approval {
         source["required_policies"] = json!([r("approval")]);

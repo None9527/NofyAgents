@@ -33,7 +33,10 @@ pub(in crate::supervisor) fn ensure_thread_open(
 ) -> Result<(), Error> {
     let sealed: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_abandoned_runs WHERE thread_key=?1)",
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_runtime_threads
+                WHERE key = ?1 AND abandoned_payload IS NOT NULL
+            )",
             [key],
             |r| r.get(0),
         )
@@ -49,7 +52,8 @@ pub(in crate::supervisor) fn ensure_thread_open(
 fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Abandonment>, Error> {
     let payload: Option<String> = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_abandoned_runs WHERE run_id=?1",
+            "SELECT abandoned_payload FROM agent_runtime_threads
+             WHERE abandoned_run_id = ?1 AND abandoned_payload IS NOT NULL",
             [id],
             |r| r.get(0),
         )
@@ -92,39 +96,71 @@ impl RunSupervisor {
         let id = record.action.command_id.clone();
         let check = lease.clone();
         let clock = self.store.clock.clone();
-        let result = self.store.transaction(move |tx| {
-            check_lease(tx, &check, clock.now_ms())?;
-            let current = actions::read(tx, &id)?
-                .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
-            if current.finished { return Ok(current); }
-            let earlier: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_actions WHERE run_id=?1 AND sequence<?2 AND result IS NULL AND json_extract(payload,'$.command.kind')='abandon')",
-                params![current.action.run_id, current.sequence], |r| r.get(0),
-            ).map_err(db_error)?;
-            if earlier { return Err(Error::Checkpoint("earlier administrative command is pending".into())); }
-            // Only this SQLite-only path may roll back its work and record an
-            // administrative rejection. No provider/tool IO is in this scope.
-            tx.execute_batch("SAVEPOINT administrative_action").map_err(db_error)?;
-            let outcome = apply(tx, &check, &current.action, clock.now_ms());
-            let result = match outcome {
-                Ok(result) => {
-                    tx.execute_batch("RELEASE administrative_action").map_err(db_error)?;
-                    result
+        let result = self
+            .store
+            .transaction(move |tx| {
+                check_lease(tx, &check, clock.now_ms())?;
+                let current = actions::read(tx, &id)?
+                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
+                if current.finished {
+                    return Ok(current);
                 }
-                Err(error) => {
-                    tx.execute_batch("ROLLBACK TO administrative_action; RELEASE administrative_action").map_err(db_error)?;
-                    ActionResult { outcome: None, error: Some(error.to_string().chars().take(8192).collect()), abandonment: None }
+                let earlier: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_commands
+                            WHERE scope = '' AND kind = 'abandon'
+                              AND run_id = ?1 AND sequence < ?2 AND result IS NULL
+                        )",
+                        params![current.action.run_id, current.sequence],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if earlier {
+                    return Err(Error::Checkpoint(
+                        "earlier administrative command is pending".into(),
+                    ));
                 }
-            };
-            check_lease(tx, &check, clock.now_ms())?;
-            let hash = actions::action_digest(&current.action)?;
-            let changed = tx.execute(
-                "UPDATE agent_runtime_managed_actions SET result=?1 WHERE command_id=?2 AND digest=?3 AND result IS NULL",
-                params![serde_json::to_string(&result).map_err(db_error)?, id, hash],
-            ).map_err(db_error)?;
-            if changed != 1 { return Err(Error::Checkpoint("management command receipt changed".into())); }
-            actions::read(tx, &id)?.ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
-        }).await;
+                tx.execute_batch("SAVEPOINT administrative_action")
+                    .map_err(db_error)?;
+                let outcome = apply(tx, &check, &current.action, clock.now_ms());
+                let result = match outcome {
+                    Ok(result) => {
+                        tx.execute_batch("RELEASE administrative_action")
+                            .map_err(db_error)?;
+                        result
+                    }
+                    Err(error) => {
+                        tx.execute_batch(
+                            "ROLLBACK TO administrative_action; RELEASE administrative_action",
+                        )
+                        .map_err(db_error)?;
+                        ActionResult {
+                            outcome: None,
+                            error: Some(error.to_string().chars().take(8192).collect()),
+                            abandonment: None,
+                        }
+                    }
+                };
+                check_lease(tx, &check, clock.now_ms())?;
+                let hash = actions::action_digest(&current.action)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE agent_runtime_commands
+                         SET result = ?1
+                         WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL",
+                        params![serde_json::to_string(&result).map_err(db_error)?, id, hash],
+                    )
+                    .map_err(db_error)?;
+                if changed != 1 {
+                    return Err(Error::Checkpoint(
+                        "management command receipt changed".into(),
+                    ));
+                }
+                actions::read(tx, &id)?
+                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
+            })
+            .await;
         let released = self.store.release(&lease).await;
         match result {
             Ok(record) => {
@@ -142,7 +178,7 @@ fn apply(
     action: &ManagedAction,
     now: u64,
 ) -> Result<ActionResult, Error> {
-    let ManagedCommand::Abandon { reason, .. } = &action.command else {
+    let RunCommand::Abandon { reason, .. } = &action.command else {
         return Err(Error::Checkpoint(
             "run was abandoned; this management command cannot continue it".into(),
         ));
@@ -168,7 +204,7 @@ fn apply(
     }
     let payload: String = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2",
+            "SELECT payload FROM agent_runtime_runs WHERE id = ?1 AND thread_key = ?2",
             params![action.run_id, lease.key],
             |r| r.get(0),
         )
@@ -185,7 +221,7 @@ fn apply(
     ensure_thread_open(tx, &lease.key)?;
     let active: String = tx
         .query_row(
-            "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+            "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
             [&lease.key],
             |r| r.get(0),
         )
@@ -204,7 +240,7 @@ fn apply(
     }
     let checkpoint: Option<(u64, String)> = tx
         .query_row(
-            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            "SELECT revision, payload FROM agent_runtime_checkpoints WHERE key = ?1",
             [&lease.key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -222,7 +258,14 @@ fn apply(
             Ok(cp)
         })
         .transpose()?;
-    let mut query = tx.prepare("SELECT run_id FROM agent_runtime_jobs WHERE thread_key=?1 AND run_id!=?2 AND status NOT IN ('closed','cancelled','abandoned') ORDER BY sequence").map_err(db_error)?;
+    let mut query = tx
+        .prepare(
+            "SELECT run_id FROM agent_runtime_jobs
+             WHERE thread_key = ?1 AND run_id != ?2
+               AND status NOT IN ('closed', 'cancelled', 'abandoned')
+             ORDER BY sequence",
+        )
+        .map_err(db_error)?;
     let queued = query
         .query_map(params![lease.key, action.run_id], |r| r.get::<_, String>(0))
         .map_err(db_error)?
@@ -230,38 +273,45 @@ fn apply(
         .map_err(db_error)?;
     let rejection =
         "thread sealed by administrative abandonment; original inputs and effects retained";
-    let mut rejected_inputs =
+    let rejected_inputs =
         super::super::initial::reject_for_root(tx, &action.run_id, rejection, now)?;
     for id in &queued {
-        let (_, _, queued, status) =
+        let (_, _, _, status) =
             load(tx, id)?.ok_or_else(|| Error::Checkpoint("queued job disappeared".into()))?;
         if status != "queued" {
             return Err(Error::Checkpoint(
                 "another started job still owns this thread".into(),
             ));
         }
-        if let Some(source) = &queued.source {
-            let pending: bool = tx.query_row("SELECT status IN ('pending','claimed') FROM agent_runtime_mailbox WHERE sequence=?1", [source.sequence], |r| r.get(0)).map_err(db_error)?;
-            rejected_inputs += u64::from(pending);
-        }
-        settle_source(tx, &queued, Some(rejection), now)?;
         tx.execute(
-            "UPDATE agent_runtime_jobs SET status='cancelled' WHERE run_id=?1",
+            "UPDATE agent_runtime_jobs SET status = 'cancelled' WHERE run_id = ?1",
             [id],
         )
         .map_err(db_error)?;
     }
     let superseded = ActionResult {
-        outcome: None, error: Some("superseded by administrative abandonment; inspect native evidence for effects already performed".into()), abandonment: None,
+        outcome: None,
+        error: Some(
+            "superseded by administrative abandonment; inspect native evidence for effects already performed".into(),
+        ),
+        abandonment: None,
     };
-    let superseded_commands = tx.execute(
-        "UPDATE agent_runtime_managed_actions SET result=?1 WHERE run_id=?2 AND command_id!=?3 AND result IS NULL",
-        params![serde_json::to_string(&superseded).map_err(db_error)?, action.run_id, action.command_id],
-    ).map_err(db_error)? as u64;
-    parking::abandon(tx, &action.run_id)?;
+    let superseded_commands = tx
+        .execute(
+            "UPDATE agent_runtime_commands
+             SET result = ?1
+             WHERE scope = '' AND kind != 'cancel'
+               AND run_id = ?2 AND command_id != ?3 AND result IS NULL",
+            params![
+                serde_json::to_string(&superseded).map_err(db_error)?,
+                action.run_id,
+                action.command_id
+            ],
+        )
+        .map_err(db_error)? as u64;
     let child_count = tx
         .query_row(
-            "SELECT COUNT(*) FROM agent_runtime_children WHERE root_id=?1",
+            "SELECT COUNT(*) FROM agent_runtime_children WHERE root_id = ?1 AND mode = 'attached'",
             [&action.run_id],
             |r| r.get(0),
         )
@@ -287,19 +337,21 @@ fn apply(
         abandoned_at_ms: now,
     };
     tx.execute(
-        "INSERT INTO agent_runtime_abandoned_runs(run_id,thread_key,payload) VALUES(?1,?2,?3)",
+        "INSERT INTO agent_runtime_threads(key, active_run, abandoned_run_id, abandoned_payload)
+         VALUES(?1, ?2, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE
+           SET abandoned_run_id = excluded.abandoned_run_id,
+               abandoned_payload = excluded.abandoned_payload",
         params![
-            action.run_id,
             lease.key,
+            action.run_id,
             serde_json::to_string(&receipt).map_err(db_error)?
         ],
     )
     .map_err(db_error)?;
-    // Preserve outcome as the last business observation; the administrative
-    // receipt is separate and must never be deserialized as RunOutcome.
     root.status = "abandoned".into();
     tx.execute(
-        "UPDATE agent_runtime_runs SET payload=?1 WHERE id=?2",
+        "UPDATE agent_runtime_runs SET payload = ?1 WHERE id = ?2",
         params![
             serde_json::to_string(&root).map_err(db_error)?,
             action.run_id
@@ -307,7 +359,7 @@ fn apply(
     )
     .map_err(db_error)?;
     tx.execute(
-        "UPDATE agent_runtime_jobs SET status='abandoned' WHERE run_id=?1",
+        "UPDATE agent_runtime_jobs SET status = 'abandoned' WHERE run_id = ?1",
         [&action.run_id],
     )
     .map_err(db_error)?;

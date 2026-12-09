@@ -62,7 +62,7 @@ impl AgentHost<'_> {
                     Ok(()) => None,
                     Err(mut errors) => {
                         let mut fixed = false;
-                        if self.agent.spec.settings.tool_argument_coercion
+                        if self.agent.settings.tool_argument_coercion
                             == crate::ToolArgumentCoercion::Safe
                             && let Some(coerced) =
                                 crate::schema::coerce_tool_arguments(schema, &call.arguments)

@@ -200,7 +200,7 @@ pub(crate) fn factory_guide(
                 )
             ]);
         }
-        "governance.budget_connected" => {
+        "governance.budget" => {
             guide["summary"] = json!(
                 "Bind a durable budget resource, execution limits and automatic model retry policy. Each actual attempt uses the original journal and budget; uncertain effects are reconciled instead of retried."
             );
@@ -263,14 +263,14 @@ pub(crate) fn factory_guide(
                 "Find a versioned compaction package and inspect its public parameters/ports."
             )]);
         }
-        "tool.skills" | "tool.skills_scoped" => {
+        "tool.skills" => {
             guide["summary"] = json!(
-                "Without execution bindings, load a skill prompt. With execution bindings, expose a resumable model-callable child Agent with explicit model/tools/policies and inherited host floors."
+                "Without execution bindings, load a skill prompt. With execution bindings, expose a resumable model-callable child Agent with explicit model/tools/policies, optional declared scope resource, and inherited host floors."
             );
             guide["prerequisites"] = json!([{"id":"child_budget","status":"required","rule":"Parent governance must admit child calls and depth; child tools and model are explicit dependencies."}]);
             guide["pitfalls"] = json!([
                 "An execution-bound skill is already a child Agent, not merely text injection.",
-                "tool.skills_scoped additionally requires a declared scope resource; query configured dependencies for every named slot.",
+                "When config.scope is set, declare a matching scope resource dependency; query configured dependencies for every named slot.",
                 "This synchronous child-result interface is different from a general asynchronous task/mailbox API."
             ]);
         }
@@ -291,7 +291,7 @@ pub(crate) fn factory_guide(
         }
         "session_policy.rules" => {
             guide["summary"] = json!(
-                "Declarative session naming, admission, routing and archival suggestions. queue/reject controls session admission; Interject/NextTurn remain separate runtime inputs."
+                "Declarative session naming, admission, routing and archival suggestions. queue/reject controls session admission; Interject/FollowUp remain separate runtime inputs."
             );
         }
         _ => {}

@@ -106,7 +106,7 @@ fn setup(
             dependencies: BTreeMap::from([("handler".into(), r("recorder"))]),
         })
         .unwrap();
-    let definition=serde_json::from_value(json!({"schema_version":1,"host":{"name":"event-root","scope_identity":"hashed_v1","hooks":[r("subscription")]},"producer":r("producer"),"event":event,"operation":"received-1","payload":if session{json!({})}else{json!({"value":7})}})).unwrap();
+    let definition=serde_json::from_value(json!({"schema_version":1,"host":{"name":"event-root","scope_identity":"hashed_v2","hooks":[r("subscription")]},"producer":r("producer"),"event":event,"operation":"received-1","payload":if session{json!({})}else{json!({"value":7})}})).unwrap();
     let program = compile_event(definition, &registry).unwrap();
     (registry, program)
 }

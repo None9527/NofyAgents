@@ -484,11 +484,12 @@ async fn durable_cursors_replay_live_deltas_and_terminal_after_reopening() {
         {"reference":{"id":"prompt","version":"1"},"factory":"prompt.static","config":{"text":"test"}}
     ],"agent":{"name":"events","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}}})).unwrap();
     let compiled = compile_document(document, &host).unwrap();
+    let program = nofy_agent_runtime::program::CompiledProgram::for_agent(&compiled).unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     let task = tokio::spawn(async move {
         supervisor
-            .execute(
-                &compiled,
+            .execute_program(
+                &program,
                 RunInput::new("test"),
                 RunContext::new("thread", "run"),
             )

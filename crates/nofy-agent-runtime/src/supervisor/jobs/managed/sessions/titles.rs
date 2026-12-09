@@ -1,3 +1,4 @@
+//! Advisory session display titles stored directly on `agent_runtime_sessions`.
 use super::*;
 use std::sync::LazyLock;
 
@@ -43,26 +44,30 @@ pub(super) fn register(
     let Some(input) = &saved.submission.input else {
         return Ok(false);
     };
-    if tx
+    let existing: Option<(Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_session_titles WHERE session_id=?1)",
+            "SELECT title_run_id, parent_session_id FROM agent_runtime_sessions WHERE id = ?1",
             [session],
-            |r| r.get::<_, bool>(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(db_error)?
-    {
+        .optional()
+        .map_err(db_error)?;
+    let Some((title_run_id, parent_session_id)) = existing else {
+        return Ok(false);
+    };
+    if title_run_id.is_some() {
         return Ok(true);
     }
     let fallback = normalize(&input.text, 5, FALLBACK_BYTES)?;
     if fallback.is_empty() {
         return Ok(false);
     }
+    let pending = automatic && parent_session_id.is_none();
     tx.execute(
-        "INSERT INTO agent_runtime_session_titles(session_id,run_id,title,pending)
-         SELECT ?1,?2,?3,?4 AND NOT EXISTS(
-           SELECT 1 FROM agent_runtime_session_branches WHERE session_id=?1
-         ) ON CONFLICT(session_id) DO NOTHING",
-        params![session, saved.submission.run_id, fallback, automatic],
+        "UPDATE agent_runtime_sessions
+         SET title_run_id = ?2, title_text = ?3, title_pending = ?4
+         WHERE id = ?1 AND title_run_id IS NULL",
+        params![session, saved.submission.run_id, fallback, pending],
     )
     .map_err(db_error)?;
     Ok(true)
@@ -78,21 +83,21 @@ impl SqliteStore {
             return Ok(rows);
         }
         self.transaction(move |tx| {
-            // Historical, read-only placements can predate the additive table.
-            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_runtime_session_titles')", [], |r| r.get::<_, bool>(0)).map_err(db_error)? {
-                return Ok(rows);
-            }
-            let mut title = tx.prepare(
-                "SELECT title FROM agent_runtime_session_titles WHERE session_id=?1"
-            ).map_err(db_error)?;
+            let mut title = tx
+                .prepare("SELECT title_text FROM agent_runtime_sessions WHERE id = ?1")
+                .map_err(db_error)?;
             for row in &mut rows {
                 if row.display_name.is_none() {
-                    row.display_name = title.query_row([&row.session_id], |r| r.get(0))
-                        .optional().map_err(db_error)?;
+                    row.display_name = title
+                        .query_row([&row.session_id], |r| r.get::<_, Option<String>>(0))
+                        .optional()
+                        .map_err(db_error)?
+                        .flatten();
                 }
             }
             Ok(rows)
-        }).await
+        })
+        .await
     }
 
     /// Restore fallbacks from the earliest eligible durable turn. Existing
@@ -102,21 +107,30 @@ impl SqliteStore {
         after: String,
     ) -> Result<Option<String>, Error> {
         self.transaction(move |tx| {
-            let mut sessions = tx.prepare(
-                "SELECT s.id FROM agent_runtime_sessions s
-                 LEFT JOIN agent_runtime_session_titles t ON t.session_id=s.id
-                 LEFT JOIN agent_runtime_session_profiles p ON p.session_id=s.id
-                 WHERE s.id>?1 AND t.session_id IS NULL
-                   AND json_extract(p.payload,'$.display_name') IS NULL
-                 ORDER BY s.id LIMIT 64"
-            ).map_err(db_error)?;
-            let ids = sessions.query_map([after], |r| r.get::<_, String>(0)).map_err(db_error)?
-                .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
-            let mut turns = tx.prepare(
-                "SELECT run_id FROM agent_runtime_session_turns WHERE session_id=?1 ORDER BY sequence"
-            ).map_err(db_error)?;
+            let mut sessions = tx
+                .prepare(
+                    "SELECT id FROM agent_runtime_sessions
+                     WHERE id > ?1 AND title_run_id IS NULL AND display_name IS NULL
+                     ORDER BY id LIMIT 64",
+                )
+                .map_err(db_error)?;
+            let ids = sessions
+                .query_map([after], |r| r.get::<_, String>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            let mut turns = tx
+                .prepare(
+                    "SELECT run_id FROM agent_runtime_session_turns
+                     WHERE session_id = ?1
+                     ORDER BY sequence",
+                )
+                .map_err(db_error)?;
             for id in &ids {
-                for run in turns.query_map([id], |r| r.get::<_, String>(0)).map_err(db_error)? {
+                for run in turns
+                    .query_map([id], |r| r.get::<_, String>(0))
+                    .map_err(db_error)?
+                {
                     let run = run.map_err(db_error)?;
                     if let Some((_, _, saved, _)) = load(tx, &run)?
                         && register(tx, id, &saved, false)?
@@ -126,7 +140,8 @@ impl SqliteStore {
                 }
             }
             Ok(ids.into_iter().last())
-        }).await
+        })
+        .await
     }
 
     /// The claim commits before the auxiliary call, so a restarted host does
@@ -135,15 +150,22 @@ impl SqliteStore {
         self.transaction(move |tx| {
             let claimed = tx
                 .query_row(
-                    "UPDATE agent_runtime_session_titles SET pending=0 WHERE session_id=(
-                    SELECT t.session_id FROM agent_runtime_session_titles t
-                    LEFT JOIN agent_runtime_session_profiles p ON p.session_id=t.session_id
-                    WHERE t.pending=1 AND json_extract(p.payload,'$.display_name') IS NULL
-                      AND EXISTS(SELECT 1 FROM agent_runtime_events e WHERE e.root_id=t.run_id
-                        AND json_extract(e.payload,'$.scope.run_id')=t.run_id
-                        AND json_extract(e.payload,'$.event.type')='model_completed')
-                    ORDER BY t.session_id LIMIT 1
-                 ) RETURNING session_id,run_id",
+                    "UPDATE agent_runtime_sessions
+                     SET title_pending = 0
+                     WHERE id = (
+                         SELECT s.id FROM agent_runtime_sessions s
+                         WHERE s.title_pending = 1
+                           AND s.display_name IS NULL
+                           AND s.title_run_id IS NOT NULL
+                           AND EXISTS(
+                               SELECT 1 FROM agent_runtime_events e
+                               WHERE e.root_id = s.title_run_id
+                                 AND json_extract(e.payload, '$.scope.run_id') = s.title_run_id
+                                 AND json_extract(e.payload, '$.event.type') = 'model_completed'
+                           )
+                         ORDER BY s.id LIMIT 1
+                     )
+                     RETURNING id, title_run_id",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -152,11 +174,13 @@ impl SqliteStore {
             let waiting_for_model = claimed.is_none()
                 && tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_runtime_session_titles t
-                 JOIN agent_runtime_jobs j ON j.run_id=t.run_id
-                 LEFT JOIN agent_runtime_session_profiles p ON p.session_id=t.session_id
-                 WHERE t.pending=1 AND json_extract(p.payload,'$.display_name') IS NULL
-                   AND j.status IN ('queued','initializing','running'))",
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_sessions s
+                            JOIN agent_runtime_jobs j ON j.run_id = s.title_run_id
+                            WHERE s.title_pending = 1
+                              AND s.display_name IS NULL
+                              AND j.status IN ('queued', 'running')
+                         )",
                         [],
                         |r| r.get::<_, bool>(0),
                     )
@@ -170,9 +194,10 @@ impl SqliteStore {
         let session = session.to_owned();
         self.transaction(move |tx| {
             tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_session_titles t
-                 LEFT JOIN agent_runtime_session_profiles p ON p.session_id=t.session_id
-                 WHERE t.session_id=?1 AND json_extract(p.payload,'$.display_name') IS NULL)",
+                "SELECT EXISTS(
+                    SELECT 1 FROM agent_runtime_sessions
+                    WHERE id = ?1 AND title_run_id IS NOT NULL AND display_name IS NULL
+                 )",
                 [session],
                 |r| r.get(0),
             )
@@ -189,9 +214,12 @@ impl SqliteStore {
     ) -> Result<(), Error> {
         self.transaction(move |tx| {
             tx.execute(
-                "UPDATE agent_runtime_session_titles SET title=?3 WHERE session_id=?1 AND run_id=?2 AND title<>?3
-                 AND NOT EXISTS(SELECT 1 FROM agent_runtime_session_profiles
-                   WHERE session_id=?1 AND json_extract(payload,'$.display_name') IS NOT NULL)",
+                "UPDATE agent_runtime_sessions
+                 SET title_text = ?3
+                 WHERE id = ?1
+                   AND title_run_id = ?2
+                   AND COALESCE(title_text, '') <> ?3
+                   AND display_name IS NULL",
                 params![session, run, title],
             )
             .map_err(db_error)?;
@@ -229,15 +257,20 @@ impl RunSupervisor {
         model.bind_scope(&mut context)?;
         let request = crate::ModelRequest {
             messages: vec![
-                crate::Message::System { content: concat!(
-                    "Create a concise title for an AI coding-assistant session. ",
-                    "Return one line of plain text in the language of the user message. ",
-                    "Aim for five words or ten CJK characters. No quotes, explanation, Markdown, or code."
-                ).into() },
-                crate::Message::User { content: serde_json::json!([{"text":prompt}]).to_string() },
+                crate::Message::System {
+                    content: concat!(
+                        "Create a concise title for an AI coding-assistant session. ",
+                        "Return one line of plain text in the language of the user message. ",
+                        "Aim for five words or ten CJK characters. No quotes, explanation, Markdown, or code."
+                    )
+                    .into(),
+                },
+                crate::Message::User {
+                    content: serde_json::json!([{"text": prompt}]).to_string(),
+                },
             ],
             tools: Vec::new(),
-            settings: serde_json::json!({"stream":true,"max_output_tokens":4096}),
+            settings: serde_json::json!({"stream": true, "max_output_tokens": 4096}),
         };
         let operation = format!("session-title:{run}");
         let response = crate::governance::sample_model(

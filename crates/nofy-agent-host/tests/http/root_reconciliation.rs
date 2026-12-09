@@ -16,7 +16,7 @@ fn source(url: &str, budget: bool) -> Value {
         source["required_governance"] = json!([r("quota")]);
         source["modules"].as_array_mut().unwrap().extend([
             json!({"reference":r("ledger"),"factory":"resource.budget","config":{}}),
-            json!({"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_tool_calls":1,"max_model_calls":0}},"dependencies":{"budget":r("ledger")}})
+            json!({"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_tool_calls":1,"max_model_calls":0}},"dependencies":{"budget":r("ledger")}})
         ]);
     }
     source

@@ -1,12 +1,9 @@
 #![cfg(feature = "sqlite")]
-#[path = "sessions/handoff.rs"]
-mod handoff;
 #[path = "sessions/policy.rs"]
 mod session_policy_tests;
 use nofy_agent_runtime::{
     durable::{Clock, SqliteStore},
     governance::*,
-    mailbox::*,
     registry::*,
     supervisor::{RunSupervisor, jobs::*},
     system::*,
@@ -76,18 +73,19 @@ fn setup(
     let store = SqliteStore::open_with_clock(&path.join("runtime.sqlite"), clock.clone()).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = ModuleRegistry::default();
-    let resource = InstalledBudget::install_named(
-        Arc::new(store.clone()),
-        BudgetLimits::default(),
-        "sessions-test",
-        "1",
-        1,
-    )
-    .unwrap();
     registry
         .register_factory(Arc::new(
-            GovernanceFactory::new([("db".into(), Arc::new(resource))].into()).unwrap(),
+            governance::declarative::BudgetResourceFactory::new(
+                Arc::new(store.clone()),
+                "sessions-test",
+                BudgetLimits::default(),
+                1,
+            )
+            .unwrap(),
         ))
+        .unwrap();
+    registry
+        .register_factory(Arc::new(governance::declarative::ConnectedBudgetFactory))
         .unwrap();
     registry
         .register_factory(Arc::new(InstanceFactory::new(
@@ -110,7 +108,8 @@ fn setup(
         {"reference":r("model"),"factory":"model.count","config":{}},
         {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"preserve conversation"}},
         {"reference":r("reset"),"factory":"binding.reset","config":{}},
-        {"reference":r("budget"),"factory":"governance.budget","config":{"resource":"db","limits":{"max_model_calls":max_calls,"max_duration_ms":60000}}}
+        {"reference":r("ledger"),"factory":"resource.budget","config":{}},
+        {"reference":r("budget"),"factory":"governance.budget","config":{"limits":{"max_model_calls":max_calls,"max_duration_ms":60000}},"dependencies":{"budget":r("ledger")}}
     ],"required_governance":[r("budget")],"programs":{"chat":{"kind":"agent","definition":{"name":"chat","model":r("model"),"prompt":r("prompt"),"bindings":[r("reset")]}}}})).unwrap(), &registry).unwrap();
     let resolved = system
         .registry()
@@ -647,31 +646,27 @@ async fn original_next_turn_mailbox_keeps_source_proof_and_joins_the_same_sessio
         .execute_submitted(&registry, "one")
         .await
         .unwrap();
-    let program::ProgramSnapshot::Agent { snapshot } =
-        system.program("chat").unwrap().snapshot.program.clone()
-    else {
-        panic!("Agent")
-    };
-    let envelope = MailEnvelope {
-        address: InputAddress::for_run("chat", &RunContext::new("thread", "one")),
-        input_id: "next".into(),
-        input: MailInput::NextTurn {
-            run_id: "two".into(),
-            snapshot,
-            message: PendingInterjection {
-                text: "mail input".into(),
-                attachments: vec![],
+    supervisor
+        .submit_session_turn(
+            "conversation",
+            SessionTurnRequest {
+                command_id: "turn-two".into(),
+                source_run_id: Some("one".into()),
+                expected_source_revision: 0,
+                turn: SessionTurnInput::New {
+                    run_id: "two".into(),
+                    input: PendingInterjection {
+                        text: "next turn input".into(),
+                        attachments: vec![],
+                    },
+                },
             },
-        },
-    };
-    store.submit(envelope.clone()).await.unwrap();
-    let before = store.execution_job("two").await.unwrap().unwrap();
-    let source = store
-        .input_status(&envelope.address, "next")
+            Some(0),
+            None,
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(source.status, InputStatus::Pending);
+    let before = store.execution_job("two").await.unwrap().unwrap();
     let mut stricter = registry.clone();
     stricter.require_governance(ModuleRef::new("new-host-floor", "1"));
     assert!(
@@ -697,15 +692,6 @@ async fn original_next_turn_mailbox_keeps_source_proof_and_joins_the_same_sessio
             .unwrap(),
         Some(RunOutcome::Completed { .. })
     ));
-    assert_eq!(
-        store
-            .input_status(&envelope.address, "next")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Delivered
-    );
     assert_eq!(
         store.execution_job("two").await.unwrap().unwrap().digest,
         before.digest

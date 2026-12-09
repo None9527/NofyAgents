@@ -37,12 +37,15 @@ async fn steering_and_follow_up_have_independent_all_and_single_delivery_modes()
                 ModuleInstance::Model(model),
             )))
             .unwrap();
-        let compiled=compile_document(serde_json::from_value(json!({"modules":[{"reference":{"id":"m","version":"1"},"factory":"test.model","config":{}},{"reference":{"id":"p","version":"1"},"factory":"prompt.static","config":{"text":"system"}}],"agent":{"name":"mail","model":{"id":"m","version":"1"},"prompt":{"id":"p","version":"1"},"settings":{"input_delivery":{"steering":mode,"follow_up":mode}}}})).unwrap(),&registry).unwrap();
+        let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+            &compile_document(serde_json::from_value(json!({"modules":[{"reference":{"id":"m","version":"1"},"factory":"test.model","config":{}},{"reference":{"id":"p","version":"1"},"factory":"prompt.static","config":{"text":"system"}}],"agent":{"name":"mail","model":{"id":"m","version":"1"},"prompt":{"id":"p","version":"1"},"settings":{"input_delivery":{"steering":mode,"follow_up":mode}}}})).unwrap(),&registry).unwrap(),
+        )
+        .unwrap();
         let worker = tokio::spawn({
             let store = store.clone();
             async move {
                 RunSupervisor::new(store)
-                    .execute(&compiled, RunInput::new("query"), context())
+                    .execute_program(&compiled, RunInput::new("query"), context())
                     .await
             }
         });
@@ -99,7 +102,7 @@ fn compile(
     model: Arc<dyn Model>,
     tools: Option<ToolCatalog>,
     hook: Option<Arc<HookRegistration>>,
-) -> CompiledAgent {
+) -> nofy_agent_runtime::program::CompiledProgram {
     let mut registry = ModuleRegistry::default();
     registry
         .register_factory(Arc::new(StaticPromptFactory))
@@ -141,9 +144,12 @@ fn compile(
             .push(json!({"reference":{"id":"h","version":"1"},"factory":"test.hook","config":{}}));
         definition["hooks"] = json!([{"id":"h","version":"1"}]);
     }
-    compile_document(
-        serde_json::from_value(json!({"modules":modules,"agent":definition})).unwrap(),
-        &registry,
+    nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &compile_document(
+            serde_json::from_value(json!({"modules":modules,"agent":definition})).unwrap(),
+            &registry,
+        )
+        .unwrap(),
     )
     .unwrap()
 }
@@ -212,13 +218,13 @@ fn scripted(
         started,
     )
 }
-async fn paused(path: &Path) -> (SqliteStore, CompiledAgent) {
+async fn paused(path: &Path) -> (SqliteStore, nofy_agent_runtime::program::CompiledProgram) {
     let store = SqliteStore::open(path).unwrap();
     let (model, _, _) = scripted(None, false, true);
     let compiled = compile(model, None, None);
     assert!(matches!(
         RunSupervisor::new(store.clone())
-            .execute(&compiled, RunInput::new("query"), context())
+            .execute_program(&compiled, RunInput::new("query"), context())
             .await
             .unwrap(),
         RunOutcome::Paused { .. }
@@ -308,77 +314,6 @@ async fn queue_is_durable_idempotent_bounded_and_checks_exact_recorded_recipient
     store.release(&lease).await.unwrap();
 }
 
-#[tokio::test]
-async fn held_next_turn_protects_fifo_and_keeps_its_compilation_snapshot() {
-    let temp = tempfile::tempdir().unwrap();
-    let (store, compiled) = paused(&temp.path().join("runtime.db")).await;
-    let next = MailEnvelope {
-        address: address(),
-        input_id: "next".into(),
-        input: MailInput::NextTurn {
-            run_id: "next-run".into(),
-            snapshot: compiled.snapshot.clone(),
-            message: PendingInterjection {
-                text: "new turn".into(),
-                attachments: vec![],
-            },
-        },
-    };
-    store.submit(next.clone()).await.unwrap();
-    store
-        .submit(envelope("later", "cannot jump ahead"))
-        .await
-        .unwrap();
-    let (lease, guarded) = consumer(&store).await;
-    assert!(
-        guarded
-            .claim(&address(), InputKind::Interject)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        guarded
-            .claim(&address(), InputKind::NextTurn)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    store.release(&lease).await.unwrap();
-    assert!(matches!(
-        RunSupervisor::new(store.clone())
-            .execute(&compiled, RunInput::resume(), context())
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
-    ));
-    let (lease, guarded) = consumer(&store).await;
-    let head = guarded
-        .claim(&address(), InputKind::NextTurn)
-        .await
-        .unwrap()
-        .unwrap();
-    let MailInput::NextTurn {
-        snapshot, run_id, ..
-    } = head.envelope.input
-    else {
-        panic!("wrong input")
-    };
-    assert_eq!(run_id, "next-run");
-    assert_eq!(
-        serde_json::to_value(snapshot).unwrap(),
-        serde_json::to_value(compiled.snapshot).unwrap()
-    );
-    assert!(
-        guarded
-            .claim(&address(), InputKind::Interject)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    store.release(&lease).await.unwrap();
-}
-
 struct Effect {
     count: Arc<AtomicUsize>,
     started: Arc<Notify>,
@@ -455,7 +390,7 @@ async fn interjections_wait_for_all_tool_results_keep_fifo_and_capture_raw_user_
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&compiled, RunInput::new("original"), context())
+                .execute_program(&compiled, RunInput::new("original"), context())
                 .await
         })
     };
@@ -550,7 +485,7 @@ async fn durable_cancel_interrupts_blocked_model_and_requires_observed_resume_cu
         let compiled = compiled.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&compiled, RunInput::new("query"), context())
                 .await
         })
     };
@@ -570,7 +505,7 @@ async fn durable_cancel_interrupts_blocked_model_and_requires_observed_resume_cu
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Cancelled { .. }
@@ -578,7 +513,7 @@ async fn durable_cancel_interrupts_blocked_model_and_requires_observed_resume_cu
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::resume_after_cancel(cursor + 100),
                 context()
@@ -590,14 +525,14 @@ async fn durable_cancel_interrupts_blocked_model_and_requires_observed_resume_cu
     // A newer cancellation is never swallowed by acknowledging an older one.
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume_after_cancel(cursor), context())
+            .execute_program(&compiled, RunInput::resume_after_cancel(cursor), context())
             .await
             .unwrap(),
         RunOutcome::Cancelled { .. }
     ));
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume_after_cancel(second), context())
+            .execute_program(&compiled, RunInput::resume_after_cancel(second), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -687,7 +622,7 @@ async fn explicit_cancel_resume_reopens_only_the_settled_cancelled_compaction_op
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&compiled, RunInput::new("query"), context())
                 .await
         })
     };
@@ -701,7 +636,7 @@ async fn explicit_cancel_resume_reopens_only_the_settled_cancelled_compaction_op
     ));
     assert_eq!(requests.lock().unwrap().len(), 1);
     let result = RunSupervisor::new(store)
-        .execute(&compiled, RunInput::resume_after_cancel(cursor), context())
+        .execute_program(&compiled, RunInput::resume_after_cancel(cursor), context())
         .await
         .unwrap();
     assert!(matches!(result, RunOutcome::Completed { .. }), "{result:?}");
@@ -963,7 +898,7 @@ async fn mailbox_process_worker() {
     if phase == "crash" {
         assert!(matches!(
             RunSupervisor::new(store.clone())
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&compiled, RunInput::new("query"), context())
                 .await
                 .unwrap(),
             RunOutcome::Paused { .. }
@@ -1232,7 +1167,7 @@ async fn user_tool_proof_is_consumed_and_cannot_be_forged_by_model_arguments_or_
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&compiled, RunInput::new("query"), context())
                 .await
         })
     };
@@ -1271,7 +1206,7 @@ async fn user_tool_proof_is_consumed_and_cannot_be_forged_by_model_arguments_or_
     );
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -1301,7 +1236,7 @@ async fn user_command_still_requires_exact_permission_and_survives_approval_paus
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::new("query"), context())
+            .execute_program(&compiled, RunInput::new("query"), context())
             .await
             .unwrap(),
         RunOutcome::Paused { .. }
@@ -1311,7 +1246,7 @@ async fn user_command_still_requires_exact_permission_and_survives_approval_paus
         .await
         .unwrap();
     let RunOutcome::Paused { state, .. } = supervisor
-        .execute(&compiled, RunInput::resume(), context())
+        .execute_program(&compiled, RunInput::resume(), context())
         .await
         .unwrap()
     else {
@@ -1327,7 +1262,7 @@ async fn user_command_still_requires_exact_permission_and_survives_approval_paus
     store.decide(&requests[0], true).await.unwrap();
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }

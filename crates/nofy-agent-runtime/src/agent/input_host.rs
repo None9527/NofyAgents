@@ -97,7 +97,7 @@ impl AgentHost<'_> {
                 "mailbox backend changed during recovery".into(),
             ));
         }
-        let address = InputAddress::for_run(&self.agent.spec.name, &self.context);
+        let address = InputAddress::for_run(&self.agent.name, &self.context);
         if let Some(ack) = self.state.input_progress.unacknowledged.clone() {
             if ack.delivery.envelope.address != address {
                 return Err(Error::Checkpoint("mailbox ack recipient changed".into()));
@@ -158,7 +158,7 @@ impl AgentHost<'_> {
             }
             pending
         } else {
-            let modes = &self.agent.spec.settings.input_delivery;
+            let modes = &self.agent.settings.input_delivery;
             let steering = if modes.steering == crate::settings::DeliveryMode::OneAtATime
                 && self.state.input_progress.steering_sequence == Some(self.state.model_sequence)
             {

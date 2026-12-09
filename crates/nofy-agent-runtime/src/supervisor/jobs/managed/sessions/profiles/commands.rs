@@ -7,11 +7,13 @@ pub struct PolicySelection {
     pub release: String,
     pub module: crate::registry::ModuleRef,
 }
+
 fn present_name<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(d).map(Some)
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionChange {
@@ -31,10 +33,19 @@ pub enum SessionChange {
     Unarchive,
     Reconfigure {
         source_run_id: String,
+        #[serde(default = "zero_revision")]
         expected_source_revision: String,
         policy: PolicySelection,
     },
+    SetPinMode {
+        pin_mode: SessionPinMode,
+    },
 }
+
+fn zero_revision() -> String {
+    "0".into()
+}
+
 impl SessionChange {
     pub fn operation(&self) -> &'static str {
         match self {
@@ -44,9 +55,11 @@ impl SessionChange {
             Self::Archive => "session.archive",
             Self::Unarchive => "session.unarchive",
             Self::Reconfigure { .. } => "session.reconfigure",
+            Self::SetPinMode { .. } => "session.pin_mode",
         }
     }
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCommand {
@@ -55,6 +68,7 @@ pub struct SessionCommand {
     pub expected_session_revision: String,
     pub change: SessionChange,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPlan {
@@ -62,6 +76,7 @@ pub struct SessionPlan {
     pub expected_session_revision: String,
     pub change: SessionChange,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPlanView {
@@ -73,12 +88,14 @@ pub struct SessionPlanView {
     pub proposal: Option<policy::Proposal>,
     pub policy: Option<policy::Identity>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionError {
     pub code: String,
     pub message: String,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionReceipt {
@@ -93,20 +110,26 @@ pub struct SessionReceipt {
     pub run_id: Option<String>,
     pub error: Option<SessionError>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Operation {
+pub(in crate::supervisor::jobs::managed::sessions) struct Operation {
     pub receipt: SessionReceipt,
     pub request: Value,
     pub prepared: Option<super::start::Prepared>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_submission_digest: Option<String>,
 }
-pub(super) fn operation(
+
+pub(in crate::supervisor::jobs::managed::sessions) fn operation(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<Option<Operation>, Error> {
     let row: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT session_id,digest,payload FROM agent_runtime_session_ops WHERE command_id=?1",
+            "SELECT session_id, digest, payload
+             FROM agent_runtime_session_ops
+             WHERE command_id = ?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -114,10 +137,15 @@ pub(super) fn operation(
         .map_err(db_error)?;
     row.map(|(session, hash, payload)| {
         let o: Operation = serde_json::from_str(&payload).map_err(db_error)?;
+        let expected_request_digest = if o.receipt.operation == "session.turn" {
+            content_digest(&("session.turn", &o.receipt.session_id, &o.request))?
+        } else {
+            content_digest(&(&o.receipt.operation, &o.request))?
+        };
         if o.receipt.command_id != id
             || o.receipt.session_id != session
             || content_digest(&o)? != hash
-            || content_digest(&(&o.receipt.operation, &o.request))? != o.receipt.request_digest
+            || expected_request_digest != o.receipt.request_digest
         {
             return Err(Error::Checkpoint("session command identity changed".into()));
         }
@@ -125,12 +153,29 @@ pub(super) fn operation(
     })
     .transpose()
 }
-pub(super) fn save_operation(tx: &rusqlite::Transaction<'_>, o: &Operation) -> Result<(), Error> {
-    tx.execute("INSERT INTO agent_runtime_session_ops(command_id,session_id,digest,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(command_id) DO UPDATE SET digest=excluded.digest,payload=excluded.payload",
-        params![o.receipt.command_id,o.receipt.session_id,content_digest(o)?,serde_json::to_string(o).map_err(db_error)?]).map_err(db_error)?;
+
+pub(in crate::supervisor::jobs::managed::sessions) fn save_operation(
+    tx: &rusqlite::Transaction<'_>,
+    o: &Operation,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO agent_runtime_session_ops(command_id, session_id, digest, payload)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(command_id) DO UPDATE SET
+            digest = excluded.digest,
+            payload = excluded.payload",
+        params![
+            o.receipt.command_id,
+            o.receipt.session_id,
+            content_digest(o)?,
+            serde_json::to_string(o).map_err(db_error)?,
+        ],
+    )
+    .map_err(db_error)?;
     Ok(())
 }
-pub(super) fn previous(
+
+pub(in crate::supervisor::jobs::managed::sessions) fn previous(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     hash: &str,
@@ -143,13 +188,9 @@ pub(super) fn previous(
         }
         return Ok(Some(o.receipt));
     }
-    if handoff::admission(tx, id)?.is_some() {
-        return Err(Error::Checkpoint(
-            "command ID belongs to a session turn".into(),
-        ));
-    }
     Ok(None)
 }
+
 fn source_proof(
     tx: &rusqlite::Transaction<'_>,
     b: &Binding,
@@ -163,7 +204,7 @@ fn source_proof(
     }
     let owner: String = tx
         .query_row(
-            "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+            "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
             [&b.thread_key],
             |r| r.get(0),
         )
@@ -175,7 +216,7 @@ fn source_proof(
     }
     let (revision, payload): (u64, String) = tx
         .query_row(
-            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            "SELECT revision, payload FROM agent_runtime_checkpoints WHERE key = ?1",
             [&b.thread_key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -183,13 +224,12 @@ fn source_proof(
     let cp: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
     let payload: String = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2",
+            "SELECT payload FROM agent_runtime_runs WHERE id = ?1 AND thread_key = ?2",
             params![run, b.thread_key],
             |r| r.get(0),
         )
         .map_err(db_error)?;
     let root: ExecutionRecord = serde_json::from_str(&payload).map_err(db_error)?;
-    let effective = transition::effective(tx, run)?;
     if cp.version != 1
         || cp.revision != revision
         || cp.state.has_pending_work()
@@ -206,7 +246,7 @@ fn source_proof(
             .outcome
             .as_ref()
             .is_none_or(|o| outcome_status(o) != root.status)
-        || effective.as_ref().map_or(0, |v| v.revision) != expected
+        || expected != 0
     {
         return Err(Error::Checkpoint(
             "session source checkpoint/version proof changed".into(),
@@ -214,10 +254,10 @@ fn source_proof(
     }
     Ok(())
 }
+
 fn check_change(
     tx: &rusqlite::Transaction<'_>,
     b: &Binding,
-    p: &Profile,
     change: &SessionChange,
     frozen: Option<&policy::Frozen>,
 ) -> Result<(), Error> {
@@ -240,22 +280,26 @@ fn check_change(
                 labels(v)?;
             }
         }
+        SessionChange::SetPinMode { pin_mode } => {
+            pin_mode.validate()?;
+        }
         SessionChange::Reconfigure {
             source_run_id,
             expected_source_revision,
             policy: selected,
         } => {
-            idle(tx, b, p)?;
+            idle(tx, b)?;
             source_proof(tx, b, source_run_id, revision(expected_source_revision)?)?;
             let f = frozen.ok_or_else(|| policy::invalid("selected policy closure required"))?;
             if f.identity.release != selected.release || f.identity.module != selected.module {
                 return Err(policy::invalid("selected policy identity mismatch"));
             }
         }
-        _ => idle(tx, b, p)?,
+        _ => idle(tx, b)?,
     }
     Ok(())
 }
+
 impl RunSupervisor {
     pub async fn replay_session_command(
         &self,
@@ -269,6 +313,7 @@ impl RunSupervisor {
             .transaction(move |tx| previous(tx, &id, &hash))
             .await
     }
+
     pub async fn plan_session(
         &self,
         request: SessionPlan,
@@ -291,15 +336,14 @@ impl RunSupervisor {
             .transaction(move |tx| {
                 let b = read(tx, &lookup)?
                     .ok_or_else(|| Error::Composition("session not found".into()))?;
-                let p = profile(tx, &b)?;
-                let result = if p.revision != expected {
+                let result = if b.profile.revision != expected {
                     Err(Error::Checkpoint("session revision changed".into()))
                 } else {
-                    check_change(tx, &b, &p, &change, target.as_ref())
+                    check_change(tx, &b, &change, target.as_ref())
                 };
-                let s = state(tx, &b, &p)?;
+                let s = state(tx, &b)?;
                 Ok((
-                    p,
+                    b.profile,
                     s,
                     result
                         .err()
@@ -336,6 +380,7 @@ impl RunSupervisor {
                 .map(|f| f.identity.clone()),
         })
     }
+
     pub async fn session_command(
         &self,
         request: SessionCommand,
@@ -368,52 +413,55 @@ impl RunSupervisor {
                 if let Some(old) = previous(tx, &request.command_id, &hash)? {
                     return Ok(old);
                 }
-                let b = read(tx, &request.session_id)?
+                let mut b = read(tx, &request.session_id)?
                     .ok_or_else(|| Error::Composition("session not found".into()))?;
-                let mut p = profile(tx, &b)?;
-                if p.revision != expected {
+                if b.profile.revision != expected {
                     return Err(Error::Checkpoint("session revision changed".into()));
                 }
-                check_change(tx, &b, &p, &request.change, frozen.as_ref())?;
+                check_change(tx, &b, &request.change, frozen.as_ref())?;
                 match request.change {
                     SessionChange::Metadata {
                         display_name,
                         labels,
                     } => {
                         if let Some(n) = display_name {
-                            p.display_name = n;
+                            b.profile.display_name = n;
                         }
                         if let Some(v) = labels {
-                            p.labels = v;
+                            b.profile.labels = v;
                         }
                     }
-                    SessionChange::Close => p.lifecycle = "closed".into(),
-                    SessionChange::Reopen => p.lifecycle = "open".into(),
-                    SessionChange::Archive => p.archived = true,
-                    SessionChange::Unarchive => p.archived = false,
+                    SessionChange::Close => b.profile.lifecycle = "closed".into(),
+                    SessionChange::Reopen => b.profile.lifecycle = "open".into(),
+                    SessionChange::Archive => b.profile.archived = true,
+                    SessionChange::Unarchive => b.profile.archived = false,
+                    SessionChange::SetPinMode { pin_mode } => {
+                        b.session.pin_mode = pin_mode;
+                    }
                     SessionChange::Reconfigure { .. } => {
-                        p.policy = frozen;
-                        p.last_policy_command = Some(request.command_id.clone());
-                        p.policy_revision = p
-                            .policy_revision
-                            .checked_add(1)
-                            .ok_or_else(|| Error::Checkpoint("policy revision exhausted".into()))?;
+                        b.profile.policy = frozen;
+                        b.profile.last_policy_command = Some(request.command_id.clone());
+                        b.profile.policy_revision =
+                            b.profile.policy_revision.checked_add(1).ok_or_else(|| {
+                                Error::Checkpoint("policy revision exhausted".into())
+                            })?;
                     }
                 }
-                p.revision = p
+                b.profile.revision = b
+                    .profile
                     .revision
                     .checked_add(1)
                     .ok_or_else(|| Error::Checkpoint("session revision exhausted".into()))?;
-                save_profile(tx, &p)?;
+                update_binding(tx, &b)?;
                 let receipt = SessionReceipt {
                     session_id: request.session_id,
                     command_id: request.command_id,
                     operation: op,
                     request_digest: hash,
                     phase: "applied".into(),
-                    session_revision: Some(p.revision.to_string()),
-                    policy_revision: Some(p.policy_revision.to_string()),
-                    session: Some(state(tx, &b, &p)?),
+                    session_revision: Some(b.profile.revision.to_string()),
+                    policy_revision: Some(b.profile.policy_revision.to_string()),
+                    session: Some(state(tx, &b)?),
                     run_id: None,
                     error: None,
                 };
@@ -423,6 +471,7 @@ impl RunSupervisor {
                         receipt: receipt.clone(),
                         request: body,
                         prepared: None,
+                        turn_submission_digest: None,
                     },
                 )?;
                 Ok(receipt)
@@ -430,6 +479,7 @@ impl RunSupervisor {
             .await
     }
 }
+
 impl SqliteStore {
     pub async fn session_command_receipt(
         &self,

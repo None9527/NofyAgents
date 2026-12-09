@@ -56,53 +56,42 @@ fn select(
         ));
     }
     if path.is_empty() {
-        return match snapshot {
-            RunSnapshot::Program(crate::program::ExecutionSnapshot {
-                program: ProgramSnapshot::Workflow { snapshot, .. },
-                ..
-            }) => snapshot.restore(host),
+        return match &snapshot.program {
+            ProgramSnapshot::Workflow { snapshot, .. } => snapshot.restore(host),
             _ => Err(Error::Composition(
                 "human response requires a workflow resource path".into(),
             )),
         };
     }
-    let (mut registry, mut modules) = match snapshot {
-        RunSnapshot::Agent(s) => scope(
+    let (mut registry, mut modules) = match &snapshot.program {
+        ProgramSnapshot::Agent { snapshot: s } => scope(
             host,
             &s.modules,
             &s.required_policies,
             &s.required_governance,
         )?,
-        RunSnapshot::Program(s) => match &s.program {
-            ProgramSnapshot::Agent { snapshot: s } => scope(
+        ProgramSnapshot::Tool { snapshot: s, .. } => scope(
+            host,
+            &s.modules,
+            &s.required_policies,
+            &s.required_governance,
+        )?,
+        ProgramSnapshot::Workflow { snapshot: s, .. } => scope(
+            host,
+            &s.modules,
+            &s.required_policies,
+            &s.required_governance,
+        )?,
+        ProgramSnapshot::Event { snapshot: s } => {
+            let mut modules = s.host.modules.clone();
+            modules.extend(s.modules.clone());
+            scope(
                 host,
-                &s.modules,
-                &s.required_policies,
-                &s.required_governance,
-            )?,
-            ProgramSnapshot::Tool { snapshot: s, .. } => scope(
-                host,
-                &s.modules,
-                &s.required_policies,
-                &s.required_governance,
-            )?,
-            ProgramSnapshot::Workflow { snapshot: s, .. } => scope(
-                host,
-                &s.modules,
-                &s.required_policies,
-                &s.required_governance,
-            )?,
-            ProgramSnapshot::Event { snapshot: s } => {
-                let mut modules = s.host.modules.clone();
-                modules.extend(s.modules.clone());
-                scope(
-                    host,
-                    &modules,
-                    &s.host.required_policies,
-                    &s.host.required_governance,
-                )?
-            }
-        },
+                &modules,
+                &s.host.required_policies,
+                &s.host.required_governance,
+            )?
+        }
     };
     for (index, reference) in path.iter().enumerate() {
         if !modules.iter().any(|m| &m.definition.reference == reference) {

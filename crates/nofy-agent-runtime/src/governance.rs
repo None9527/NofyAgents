@@ -24,7 +24,7 @@ pub use recovery::{
 };
 mod runtime;
 mod tool;
-pub use profile::{GovernanceFactory, GovernanceProfile, InstalledBudget, ModelRetryPolicy};
+pub use profile::{GovernanceProfile, InstalledBudget, ModelRetryPolicy};
 pub(crate) use runtime::{BudgetControl, SupervisedBudgetBackend};
 pub(crate) use runtime::{GroupAdmission, reserve, settle};
 pub(crate) use runtime::{cancellation as cancellation_error, prepare as runtime_prepare};
@@ -88,18 +88,6 @@ pub(crate) mod sqlite;
 pub use memory::InMemoryBudgetStore;
 #[cfg(feature = "sqlite")]
 pub(crate) use sqlite::amend_in_transaction;
-
-/// A fenced configuration transition preserves this ledger while changing
-/// the declarative profile. Historical aliases also constrain descendants.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BudgetLedgerBinding {
-    pub reference: crate::registry::ModuleRef,
-    pub profile_identity: String,
-    pub ledger_identity: String,
-    pub resource_identity: String,
-    pub profile_aliases: std::collections::BTreeSet<String>,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +175,68 @@ pub struct BudgetSummary {
     pub deadline_ms: Option<u64>,
     pub last_seen_ms: u64,
     pub blocked: Option<BudgetDenial>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub amended: bool,
+}
+pub(crate) fn effective_limits(
+    requested: &BudgetLimits,
+    ceilings: &BudgetLimits,
+) -> Result<BudgetLimits, Error> {
+    let requested =
+        serde_json::to_value(requested).map_err(|e| Error::Composition(e.to_string()))?;
+    let mut effective =
+        serde_json::to_value(ceilings).map_err(|e| Error::Composition(e.to_string()))?;
+    for (key, value) in requested.as_object().expect("limits serialize as object") {
+        if value.is_null() {
+            continue;
+        }
+        if effective[key]
+            .as_u64()
+            .zip(value.as_u64())
+            .is_some_and(|(ceiling, value)| value > ceiling)
+        {
+            return Err(Error::Composition(format!(
+                "budget limit {key} exceeds host ceiling"
+            )));
+        }
+        effective[key] = value.clone();
+    }
+    serde_json::from_value(effective).map_err(|e| Error::Composition(e.to_string()))
+}
+#[cfg(feature = "sqlite")]
+pub(crate) fn merge_amended_limits(
+    current: &BudgetLimits,
+    requested: &BudgetLimits,
+    ceilings: &BudgetLimits,
+) -> Result<BudgetLimits, Error> {
+    let mut merged = current.clone();
+    macro_rules! patch {
+        ($field:ident) => {
+            if let Some(value) = requested.$field {
+                if let Some(ceiling) = ceilings.$field
+                    && value > ceiling
+                {
+                    return Err(Error::Composition(format!(
+                        "budget limit {} exceeds host ceiling",
+                        stringify!($field)
+                    )));
+                }
+                merged.$field = Some(value);
+            }
+        };
+    }
+    patch!(max_steps);
+    patch!(max_model_calls);
+    patch!(max_tool_calls);
+    patch!(max_child_calls);
+    patch!(max_input_tokens);
+    patch!(max_output_tokens);
+    patch!(max_total_tokens);
+    patch!(max_concurrent_operations);
+    patch!(max_active_children);
+    patch!(max_depth);
+    patch!(max_duration_ms);
+    Ok(merged)
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BudgetReceipt {

@@ -37,8 +37,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     source TEXT NOT NULL,
     origin TEXT NOT NULL DEFAULT 'agent',
     object_id TEXT NOT NULL DEFAULT '',
-    object_kind TEXT NOT NULL DEFAULT 'legacy',
-    scope_kind TEXT NOT NULL DEFAULT 'legacy',
+    object_kind TEXT NOT NULL DEFAULT 'document',
+    scope_kind TEXT NOT NULL DEFAULT 'file',
     project_id TEXT,
     validity_kind TEXT NOT NULL DEFAULT 'project_wide',
     git_ref TEXT,
@@ -55,7 +55,20 @@ CREATE TABLE IF NOT EXISTS chunks (
 
 CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
 CREATE INDEX IF NOT EXISTS idx_chunks_hash ON chunks(hash);
+CREATE INDEX IF NOT EXISTS idx_chunks_object ON chunks(object_id, object_kind);
+CREATE INDEX IF NOT EXISTS idx_chunks_scope ON chunks(scope_kind, project_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='');
+
+CREATE TABLE IF NOT EXISTS indexed_files (
+    path TEXT PRIMARY KEY,
+    file_kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_secs INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    indexed_at_secs INTEGER NOT NULL,
+    indexed_at_nanos INTEGER NOT NULL
+);
 
 INSERT OR IGNORE INTO meta(key, value) VALUES ('reindex_claim', '');
 "#,

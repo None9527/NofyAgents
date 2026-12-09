@@ -162,10 +162,11 @@ async fn supervisor_tree_and_child_mailbox_survive_cleared_binding_extensions() 
             .unwrap();
     }
     let compiled=compile_agent(serde_json::from_value(json!({"name":"parent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_packs":[{"id":"tools","version":"1"}],"bindings":[{"id":"binding","version":"1"}]})).unwrap(),&registry).unwrap();
+    let program = nofy_agent_runtime::program::CompiledProgram::for_agent(&compiled).unwrap();
     assert!(matches!(
         RunSupervisor::new(store.clone())
-            .execute(
-                &compiled,
+            .execute_program(
+                &program,
                 RunInput::new("task"),
                 RunContext::new("thread", "root")
             )

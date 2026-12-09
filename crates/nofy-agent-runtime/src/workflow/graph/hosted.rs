@@ -78,11 +78,7 @@ impl ToolDispatch for HostedGraphDispatch {
             } else {
                 0
             };
-            let operation = if epoch == 0 {
-                format!("workflow-child:{}", child.run_id)
-            } else {
-                format!("workflow-child:{}:control:{epoch}", child.run_id)
-            };
+            let operation = format!("workflow-child:{}:control:{epoch}", child.run_id);
             let fingerprint = format!(
                 "{:x}",
                 Sha256::digest(
@@ -102,9 +98,9 @@ impl ToolDispatch for HostedGraphDispatch {
             .await?;
             let outcome = match admission {
                 crate::governance::GroupAdmission::Replay(receipt) => {
-                    serde_json::from_value::<Result<RunOutcome, String>>(receipt.value)
+                    serde_json::from_value::<crate::composition::ChildGroupReceipt>(receipt.value)
                         .map_err(|e| Error::Checkpoint(e.to_string()))?
-                        .map_err(crate::composition::replay_child_failure)
+                        .into_result()
                 }
                 crate::governance::GroupAdmission::Ready(held) => {
                     let outcome = program
@@ -120,13 +116,9 @@ impl ToolDispatch for HostedGraphDispatch {
                     if matches!(&outcome, Ok(RunOutcome::Completed { .. }))
                         || (outcome.is_err() && !matches!(&outcome, Err(Error::Checkpoint(_))))
                     {
-                        let value = serde_json::to_value(
-                            outcome
-                                .as_ref()
-                                .map(Clone::clone)
-                                .map_err(ToString::to_string),
-                        )
-                        .map_err(|e| invalid(e.to_string()))?;
+                        let receipt = crate::composition::ChildGroupReceipt::from_result(&outcome)?;
+                        let value =
+                            serde_json::to_value(receipt).map_err(|e| invalid(e.to_string()))?;
                         crate::governance::settle(
                             &held,
                             crate::governance::BudgetReceipt { used: cost, value },

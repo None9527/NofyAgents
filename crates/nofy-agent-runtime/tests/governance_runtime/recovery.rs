@@ -152,32 +152,49 @@ impl context::ContextBinding for ResetBindings {
 }
 #[tokio::test]
 async fn configured_host_floor_survives_omission_restore_and_child_binding_reset() {
+    use governance::declarative::{BudgetResourceFactory, ConnectedBudgetFactory};
     use registry::*;
     use std::collections::BTreeMap;
     let ledger = Arc::new(InMemoryBudgetStore::default());
     let mut registry = ModuleRegistry::default();
-    let resource = Arc::new(
-        InstalledBudget::install(
-            ledger,
-            BudgetLimits {
-                max_model_calls: Some(0),
-                ..Default::default()
-            },
-            "host-1",
-            1,
-        )
-        .unwrap(),
-    );
-    let factory = GovernanceFactory::new(BTreeMap::from([("budget".into(), resource)])).unwrap();
+    let resource_factory = BudgetResourceFactory::new(
+        ledger,
+        "host-1",
+        BudgetLimits {
+            max_model_calls: Some(0),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    registry
+        .register_factory(Arc::new(resource_factory))
+        .unwrap();
+    registry
+        .register_factory(Arc::new(ConnectedBudgetFactory))
+        .unwrap();
+    registry
+        .define(ModuleDefinition {
+            reference: ModuleRef::new("ledger", "1"),
+            factory: "resource.budget".into(),
+            config: json!({}),
+            dependencies: BTreeMap::new(),
+        })
+        .unwrap();
+    let mut check_registry = registry.clone();
+    check_registry
+        .define(ModuleDefinition {
+            reference: ModuleRef::new("over", "1"),
+            factory: "governance.budget".into(),
+            config: json!({"limits":{"max_model_calls":1}}),
+            dependencies: BTreeMap::from([("budget".into(), ModuleRef::new("ledger", "1"))]),
+        })
+        .unwrap();
     assert!(
-        factory
-            .build(
-                &json!({"resource":"budget","limits":{"max_model_calls":1}}),
-                &BTreeMap::new()
-            )
+        check_registry
+            .resolve(&[ModuleRef::new("over", "1")])
             .is_err()
     );
-    registry.register_factory(Arc::new(factory)).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     for (id, instance) in [
         ("model", ModuleInstance::Model(script(calls.clone(), None))),
@@ -202,8 +219,8 @@ async fn configured_host_floor_survives_omission_restore_and_child_binding_reset
         .define(ModuleDefinition {
             reference: ModuleRef::new("floor", "1"),
             factory: "governance.budget".into(),
-            config: json!({"resource":"budget"}),
-            dependencies: BTreeMap::new(),
+            config: json!({}),
+            dependencies: BTreeMap::from([("budget".into(), ModuleRef::new("ledger", "1"))]),
         })
         .unwrap();
     let weaker = registry.clone();
@@ -373,9 +390,12 @@ async fn supervised_governance_uses_the_root_fence_and_rejects_an_unrelated_data
         }
         registry.require_governance(ModuleRef::new("g", "1"));
         let definition = serde_json::from_value(json!({"name":"supervised-budget","model":{"id":"m","version":"1"},"prompt":{"id":"p","version":"1"}})).unwrap();
-        let compiled = compile::compile_agent(definition, &registry).unwrap();
+        let compiled = program::CompiledProgram::for_agent(
+            &compile::compile_agent(definition, &registry).unwrap(),
+        )
+        .unwrap();
         let outcome = supervisor::RunSupervisor::new((*checkpoint).clone())
-            .execute(&compiled, RunInput::new("go"), context())
+            .execute_program(&compiled, RunInput::new("go"), context())
             .await;
         if same_database {
             assert!(matches!(outcome.unwrap(), RunOutcome::Completed { .. }));

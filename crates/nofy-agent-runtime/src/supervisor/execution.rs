@@ -36,17 +36,6 @@ fn is_transient_renew_error(error: &Error) -> bool {
 }
 
 impl RunSupervisor {
-    /// Reconcile only a recorded descendant of this exact active root run.
-    /// This records an operator's evidence; it never retries the external call.
-    pub async fn reconcile_child(
-        &self,
-        compiled: &CompiledAgent,
-        context: &RunContext,
-        receipt: ChildReconciliation,
-    ) -> Result<(), Error> {
-        self.accept_child_reconciliation(&ExecutionPlan::legacy(compiled), context, receipt)
-            .await
-    }
     pub fn new(store: SqliteStore) -> Self {
         Self {
             store,
@@ -66,15 +55,6 @@ impl RunSupervisor {
         }
         self.ttl = ttl;
         Ok(self)
-    }
-    pub async fn execute(
-        &self,
-        compiled: &CompiledAgent,
-        input: RunInput,
-        context: RunContext,
-    ) -> Result<RunOutcome, Error> {
-        self.execute_plan(&ExecutionPlan::legacy(compiled), input, context)
-            .await
     }
     pub async fn execute_program(
         &self,
@@ -282,13 +262,11 @@ impl RunSupervisor {
         let setup = async {
             let check = lease.clone();
             let root = context.run_id.clone();
-            let expected = compiled.live_identity();
             let clock = self.store.clock.clone();
             let approval_mode = self
                 .store
                 .transaction(move |tx| {
                     check_lease(tx, &check, clock.now_ms())?;
-                    jobs::verify_plan(tx, &root, expected.as_ref())?;
                     Ok(jobs::read_managed_request(tx, &root)?
                         .and_then(|request| request.approval_mode))
                 })
@@ -301,9 +279,9 @@ impl RunSupervisor {
             }
             let cancel_request = context
                 .capabilities
-                .remove::<control::PendingChildCancel>()
+                .remove::<child_retry::PendingChildCancel>()
                 .map(|command| command.0.clone());
-            crate::identity::bind(&mut context, compiled.agent.spec().settings.scope_identity)?;
+            crate::identity::bind(&mut context, compiled.agent.settings().scope_identity)?;
             let descendant_retry = input.retry_model.as_ref().is_some_and(|command| {
                 command.ticket.run_id != context.run_id
                     || command.ticket.thread_id != context.thread_id
@@ -359,24 +337,15 @@ impl RunSupervisor {
                 lease: lease.clone(),
             };
             context.capabilities.insert(identity.clone());
-            if compiled.effective_snapshot().is_agent() {
-                context.capabilities.insert(jobs::ParkBinding::new(
-                    self.store.clone(),
-                    lease.clone(),
-                    &context,
-                ));
-            }
             context.capabilities.insert(crate::events::RunLineage {
                 root_run_id: context.run_id.clone(),
                 parent_run_id: None,
                 node_id: None,
             });
-            if matches!(compiled.snapshot, RunSnapshot::Program(_)) {
-                context.capabilities.insert(crate::program::ProgramRoot {
-                    thread_id: context.thread_id.clone(),
-                    run_id: context.run_id.clone(),
-                });
-            }
+            context.capabilities.insert(crate::program::ProgramRoot {
+                thread_id: context.thread_id.clone(),
+                run_id: context.run_id.clone(),
+            });
             context
                 .capabilities
                 .insert(crate::events::EventSinkBinding(Arc::new(
@@ -500,18 +469,19 @@ impl RunSupervisor {
             Ok::<(), Error>(())
         }
         .await;
-        let result = match acknowledgments {
-            Err(error) => Err(error),
-            Ok(()) => {
-                context.capabilities.insert(controllers);
-                compiled
-                    .runtime_agent()
-                    .clone()
-                    .with_checkpointer(guarded)
-                    .invoke(input, context)
-                    .await
-            }
-        };
+        if let Err(error) = acknowledgments {
+            record.status = "failed".into();
+            record.error = Some(error.to_string());
+            self.store.finish_run(lease, record).await?;
+            return Err(error);
+        }
+        context.capabilities.insert(controllers);
+        let result = compiled
+            .runtime_agent()
+            .clone()
+            .with_checkpointer(guarded)
+            .invoke(input, context)
+            .await;
         if lease_lost.load(Ordering::SeqCst) {
             return Err(Error::Checkpoint("lease fence lost or expired".into()));
         }

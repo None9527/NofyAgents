@@ -19,7 +19,6 @@ pub(crate) struct Provider {
     root: PathBuf,
     clients: Arc<Mutex<BTreeMap<String, Arc<Client>>>>,
     control: Arc<control::MemoryControl>,
-    learning: bool,
 }
 impl Provider {
     pub fn new(root: PathBuf, control: Arc<control::MemoryControl>) -> Self {
@@ -27,15 +26,6 @@ impl Provider {
             root,
             clients: Arc::new(Mutex::new(BTreeMap::new())),
             control,
-            learning: false,
-        }
-    }
-    pub(crate) fn with_learning(&self) -> Self {
-        Self {
-            root: self.root.clone(),
-            clients: self.clients.clone(),
-            control: self.control.clone(),
-            learning: true,
         }
     }
     fn format(&self, backend: &Backend) -> Value {
@@ -147,11 +137,7 @@ fn schema() -> Value {
 #[async_trait::async_trait]
 impl MemoryProvider for Provider {
     fn identity(&self) -> &str {
-        if self.learning {
-            "nofy.kernel.memory-learning/v1"
-        } else {
-            "nofy.kernel.memory/v2"
-        }
+        "nofy.kernel.memory/v2"
     }
     fn schema(&self) -> Value {
         schema()
@@ -209,6 +195,24 @@ impl MemoryProvider for Provider {
         backend: &Value,
         context: &RunContext,
     ) -> std::result::Result<Arc<NofyMemoryService>, Error> {
+        self.open_service(backend, context, false).await
+    }
+    async fn open_with_learning(
+        &self,
+        backend: &Value,
+        context: &RunContext,
+        learning: bool,
+    ) -> std::result::Result<Arc<NofyMemoryService>, Error> {
+        self.open_service(backend, context, learning).await
+    }
+}
+impl Provider {
+    async fn open_service(
+        &self,
+        backend: &Value,
+        context: &RunContext,
+        learning: bool,
+    ) -> std::result::Result<Arc<NofyMemoryService>, Error> {
         if context.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -227,9 +231,8 @@ impl MemoryProvider for Provider {
         let format = self.format(&config);
         let base_key = self.key(&config);
         let key = format!(
-            "{base_key}:{}:{}",
+            "{base_key}:{}:{learning}",
             resolved.1.as_deref().unwrap_or("origin"),
-            self.learning
         );
         let cell = {
             let mut clients = self.clients.lock().map_err(|_| invalid())?;
@@ -246,7 +249,6 @@ impl MemoryProvider for Provider {
         };
         let root = resolved.0;
         let search = config.search.clone();
-        let learning = self.learning;
         let service = cell
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || -> std::result::Result<_, Error> {

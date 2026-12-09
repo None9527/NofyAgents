@@ -1,7 +1,7 @@
 #![cfg(feature = "sqlite")]
 use nofy_agent_runtime::{
-    compile::*, context::ContextBinding, durable::*, governance::*, mailbox::*, registry::*,
-    supervisor::*, *,
+    compile::*, context::ContextBinding, durable::*, governance::*, mailbox::*, program::*,
+    registry::*, supervisor::jobs::*, supervisor::*, *,
 };
 use nofy_tool::runtime::{Tool, ToolCallContext};
 use nofy_tool::types::ToolDescription;
@@ -143,13 +143,7 @@ struct Fixture {
     stop: Arc<Notify>,
     dropped: Arc<Notify>,
 }
-fn fixture(
-    store: &SqliteStore,
-    depth: usize,
-    mode: &'static str,
-    scheme: Option<IdentityScheme>,
-    conflict: bool,
-) -> Fixture {
+fn fixture(store: &SqliteStore, depth: usize, mode: &'static str) -> Fixture {
     let effects = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -219,11 +213,15 @@ fn fixture(
             &format!("tools-{level}"),
             ModuleInstance::ToolPack(tools),
         );
-        let mut definition = json!({"name":format!("level-{level}"), "model":if leaf {&leaf_model} else {&parent_model}, "prompt":prompt, "tool_packs":[pack], "bindings":[binding]});
-        // Alternate explicit selections and inherited defaults, including
-        // bindings that clear extensions before the runtime restores them.
-        if let Some(scheme) = scheme.filter(|_| conflict || level % 2 == 0) {
-            definition["settings"] = json!({"scope_identity":if conflict && leaf {IdentityScheme::Legacy} else {scheme}});
+        let mut definition = json!({
+            "name": format!("level-{level}"),
+            "model": if leaf { &leaf_model } else { &parent_model },
+            "prompt": prompt,
+            "tool_packs": [pack],
+            "bindings": [binding]
+        });
+        if level % 2 == 0 {
+            definition["settings"] = json!({"scope_identity": IdentityScheme::HashedV2});
         }
         if level == 0 {
             definition["governance"] = json!([budget]);
@@ -249,6 +247,9 @@ fn fixture(
 fn context() -> RunContext {
     RunContext::new("thread", "root")
 }
+fn program(compiled: &CompiledAgent) -> CompiledProgram {
+    CompiledProgram::for_agent(compiled).unwrap()
+}
 async fn summary(store: &SqliteStore, fixture: &Fixture) -> BudgetSummary {
     store
         .inspect(&BudgetScope {
@@ -259,244 +260,229 @@ async fn summary(store: &SqliteStore, fixture: &Fixture) -> BudgetSummary {
         .unwrap()
         .unwrap()
 }
-async fn assert_tree(store: &SqliteStore, depth: usize, scheme: IdentityScheme) {
+async fn assert_tree(store: &SqliteStore, depth: usize) {
     let children = store.children("root").await.unwrap();
     assert_eq!(children.len(), depth);
     for child in &children {
         assert_eq!(child.run_id, child.thread_id);
-        match scheme {
-            IdentityScheme::HashedV1 => assert!(child.run_id.starts_with("child-hash-v1:")),
-            IdentityScheme::HashedV2 => {
-                assert!(child.run_id.starts_with("child-hash-v2:"));
-                // This fixture deliberately leaves odd levels' declarations
-                // unspecified. Addresses inherit at runtime; a frozen
-                // component's compile format is selected by its declaration.
-                let level: usize = child
-                    .agent_name
-                    .strip_prefix("level-")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if level.is_multiple_of(2) {
-                    assert!(child.composition.starts_with("composition-hash-v2:"));
-                    assert_eq!(child.composition.len(), "composition-hash-v2:".len() + 64);
-                }
-            }
-            IdentityScheme::Legacy => assert!(child.run_id.starts_with("child:[")),
-        }
-        if scheme != IdentityScheme::Legacy {
-            assert_eq!(child.run_id.len(), 78);
-        }
+        assert!(child.run_id.starts_with("child-hash-v2:"));
+        assert_eq!(child.run_id.len(), 78);
+        assert!(child.composition.starts_with("composition-hash-v2:"));
+        assert_eq!(child.composition.len(), "composition-hash-v2:".len() + 64);
         assert_eq!(child.status, "completed");
     }
 }
 
 #[tokio::test]
 async fn sixteen_nested_agents_share_budget_and_bounded_addresses_after_binding_clear() {
-    for scheme in [IdentityScheme::HashedV1, IdentityScheme::HashedV2] {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("runtime.db");
-        let store = SqliteStore::open(&path).unwrap();
-        let fixture = fixture(&store, 16, "done", Some(scheme), false);
-        let supervisor = RunSupervisor::new(store.clone());
-        assert!(matches!(
-            supervisor
-                .execute(&fixture.compiled, RunInput::new("task"), context())
-                .await
-                .unwrap(),
-            RunOutcome::Completed { .. }
-        ));
-        assert_tree(&store, 16, scheme).await;
-        let totals = summary(&store, &fixture).await;
-        assert_eq!(totals.used.model_calls, 34);
-        assert_eq!(totals.used.child_calls, 16);
-        assert_eq!(totals.active_children, 0);
-        assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
-        let restored = fixture
-            .compiled
-            .snapshot
-            .restore(&fixture.registry)
-            .unwrap();
-        let reopened = SqliteStore::open(&path).unwrap();
-        assert!(matches!(
-            RunSupervisor::new(reopened)
-                .execute(&restored, RunInput::resume(), context())
-                .await
-                .unwrap(),
-            RunOutcome::Completed { .. }
-        ));
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 34);
-    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let fixture = fixture(&store, 16, "done");
+    let supervisor = RunSupervisor::new(store.clone());
+    assert!(matches!(
+        supervisor
+            .execute_program(
+                &program(&fixture.compiled),
+                RunInput::new("task"),
+                context()
+            )
+            .await
+            .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    assert_tree(&store, 16).await;
+    let totals = summary(&store, &fixture).await;
+    assert_eq!(totals.used.model_calls, 34);
+    assert_eq!(totals.used.child_calls, 16);
+    assert_eq!(totals.active_children, 0);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    let restored = fixture
+        .compiled
+        .snapshot
+        .restore(&fixture.registry)
+        .unwrap();
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert!(matches!(
+        RunSupervisor::new(reopened)
+            .execute_program(&program(&restored), RunInput::resume(), context())
+            .await
+            .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 34);
 }
 
 #[tokio::test]
 async fn deep_model_retry_uses_same_frozen_addresses_and_request() {
-    for scheme in [IdentityScheme::HashedV1, IdentityScheme::HashedV2] {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("runtime.db");
-        let store = SqliteStore::open(&path).unwrap();
-        let fixture = fixture(&store, 12, "fail", Some(scheme), false);
-        let supervisor = RunSupervisor::new(store.clone());
-        assert!(
-            supervisor
-                .execute(&fixture.compiled, RunInput::new("task"), context())
-                .await
-                .is_err()
-        );
-        let leaf = store
-            .children("root")
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let fixture = fixture(&store, 12, "fail");
+    let supervisor = RunSupervisor::new(store.clone());
+    let prog = program(&fixture.compiled);
+    supervisor
+        .submit_program(
+            ProgramSubmission::for_program(
+                &prog,
+                "thread",
+                "root",
+                Some(interjection::PendingInterjection {
+                    text: "task".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        supervisor
+            .execute_submitted(&fixture.registry, "root")
+            .await
+            .is_err()
+    );
+    let leaf = store
+        .children("root")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.agent_name == "level-12")
+        .unwrap();
+    let command = ModelRetryCommand {
+        command_id: "retry-leaf".into(),
+        ticket: supervisor
+            .child_model_retry_ticket("root", &leaf.run_id)
             .await
             .unwrap()
-            .into_iter()
-            .find(|c| c.agent_name == "level-12")
-            .unwrap();
-        let command = ModelRetryCommand {
+            .unwrap(),
+    };
+    let reopened = SqliteStore::open(&path).unwrap();
+    reopened
+        .enqueue_managed_action(ManagedAction {
             command_id: "retry-leaf".into(),
-            ticket: supervisor
-                .child_model_retry_ticket("root", &leaf.run_id)
-                .await
-                .unwrap()
-                .unwrap(),
-        };
-        let restored = fixture
-            .compiled
-            .snapshot
-            .restore(&fixture.registry)
-            .unwrap();
-        let reopened = SqliteStore::open(&path).unwrap();
-        assert!(matches!(
-            RunSupervisor::new(reopened)
-                .control(&restored, RunControlCommand::RetryModel(command), context())
-                .await
-                .unwrap(),
-            RunOutcome::Completed { .. }
-        ));
-        assert_tree(&store, 12, scheme).await;
-        assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
-        {
-            let requests = fixture.requests.lock().unwrap();
-            assert_eq!(requests.len(), 3);
-            assert_eq!(
-                serde_json::to_value(&requests[1]).unwrap(),
-                serde_json::to_value(&requests[2]).unwrap()
-            );
-        }
-        assert_eq!(summary(&store, &fixture).await.used.model_calls, 27);
-        assert_eq!(summary(&store, &fixture).await.active_children, 0);
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::RetryModel(command),
+            },
+        })
+        .await
+        .unwrap();
+    let receipt = RunSupervisor::new(reopened)
+        .execute_managed_action(&fixture.registry, "retry-leaf")
+        .await
+        .unwrap();
+    assert!(matches!(
+        receipt.outcome,
+        Some(RunOutcome::Completed { .. })
+    ));
+    assert_tree(&store, 12).await;
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    {
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&requests[1]).unwrap(),
+            serde_json::to_value(&requests[2]).unwrap()
+        );
     }
+    assert_eq!(summary(&store, &fixture).await.used.model_calls, 27);
+    assert_eq!(summary(&store, &fixture).await.active_children, 0);
 }
 
 #[tokio::test]
 async fn deep_targeted_cancel_can_be_acknowledged_and_resumed() {
-    for scheme in [IdentityScheme::HashedV1, IdentityScheme::HashedV2] {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
-        let fixture = fixture(&store, 12, "cancel", Some(scheme), false);
-        let compiled = fixture.compiled.clone();
-        let worker_store = store.clone();
-        let worker = tokio::spawn(async move {
-            RunSupervisor::new(worker_store)
-                .execute(&compiled, RunInput::new("task"), context())
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(30), fixture.stop.notified())
+    let temp = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
+    let fixture = fixture(&store, 12, "cancel");
+    let prog = program(&fixture.compiled);
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(
+            ProgramSubmission::for_program(
+                &prog,
+                "thread",
+                "root",
+                Some(interjection::PendingInterjection {
+                    text: "task".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let worker_store = store.clone();
+    let worker_registry = fixture.registry.clone();
+    let worker = tokio::spawn(async move {
+        RunSupervisor::new(worker_store)
+            .execute_submitted(&worker_registry, "root")
             .await
-            .unwrap();
-        let leaf = store
-            .children("root")
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), fixture.stop.notified())
+        .await
+        .unwrap();
+    let leaf = store
+        .children("root")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.agent_name == "level-12")
+        .unwrap();
+    let address = InputAddress {
+        root_run_id: "root".into(),
+        run_id: leaf.run_id,
+        thread_id: leaf.thread_id,
+        agent: leaf.agent_name,
+    };
+    let through = store.cancel(&address, "cancel-leaf").await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(30), worker)
             .await
             .unwrap()
-            .into_iter()
-            .find(|c| c.agent_name == "level-12")
-            .unwrap();
-        let address = InputAddress {
-            root_run_id: "root".into(),
-            run_id: leaf.run_id,
-            thread_id: leaf.thread_id,
-            agent: leaf.agent_name,
-        };
-        let through = store.cancel(&address, "cancel-leaf").await.unwrap();
-        assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(30), worker)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            RunOutcome::Cancelled { .. }
-        ));
-        assert!(matches!(
-            RunSupervisor::new(store.clone())
-                .control(
-                    &fixture.compiled,
-                    RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
-                        command_id: "resume-leaf".into(),
-                        address,
-                        through
-                    }),
-                    context()
-                )
-                .await
-                .unwrap(),
-            RunOutcome::Completed { .. }
-        ));
-        assert_tree(&store, 12, scheme).await;
-        assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
-        let totals = summary(&store, &fixture).await;
-        assert_eq!(totals.used.model_calls, 27);
-        assert_eq!(totals.used.child_calls, 12);
-        assert_eq!(totals.active_children, 0);
-    }
-}
-
-#[tokio::test]
-async fn default_preserves_legacy_addresses_and_explicit_child_conflict_does_no_child_io() {
-    for conflict in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
-        let fixture = fixture(
-            &store,
-            1,
-            "done",
-            conflict.then_some(IdentityScheme::HashedV1),
-            conflict,
-        );
-        let supervisor = RunSupervisor::new(store.clone());
-        let outcome = supervisor
-            .execute(&fixture.compiled, RunInput::new("task"), context())
-            .await;
-        if conflict {
-            assert!(outcome.is_err());
-            assert_eq!(fixture.requests.lock().unwrap().len(), 0);
-            assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
-            assert!(store.children("root").await.unwrap().is_empty());
-        } else {
-            assert!(matches!(outcome.unwrap(), RunOutcome::Completed { .. }));
-            assert_tree(&store, 1, IdentityScheme::Legacy).await;
-            assert_eq!(
-                store.children("root").await.unwrap()[0].run_id,
-                r#"child:["thread","root",1,"call"]"#
-            );
-            assert!(matches!(
-                supervisor
-                    .execute(&fixture.compiled, RunInput::resume(), context())
-                    .await
-                    .unwrap(),
-                RunOutcome::Completed { .. }
-            ));
-            assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
-        }
-    }
+            .unwrap()
+            .unwrap(),
+        Some(RunOutcome::Cancelled { .. })
+    ));
+    store
+        .enqueue_managed_action(ManagedAction {
+            command_id: "resume-leaf".into(),
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
+                    command_id: "resume-leaf".into(),
+                    address,
+                    through,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    let receipt = RunSupervisor::new(store.clone())
+        .execute_managed_action(&fixture.registry, "resume-leaf")
+        .await
+        .unwrap();
+    assert!(matches!(
+        receipt.outcome,
+        Some(RunOutcome::Completed { .. })
+    ));
+    assert_tree(&store, 12).await;
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    let totals = summary(&store, &fixture).await;
+    assert_eq!(totals.used.model_calls, 27);
+    assert_eq!(totals.used.child_calls, 12);
+    assert_eq!(totals.active_children, 0);
 }
 
 #[tokio::test]
 async fn dropping_the_root_future_aborts_owned_descendant_tasks() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
-    let fixture = fixture(&store, 12, "cancel", Some(IdentityScheme::HashedV1), false);
-    let compiled = fixture.compiled.clone();
+    let fixture = fixture(&store, 12, "cancel");
+    let prog = program(&fixture.compiled);
     let worker = tokio::spawn(async move {
         RunSupervisor::new(store)
-            .execute(&compiled, RunInput::new("task"), context())
+            .execute_program(&prog, RunInput::new("task"), context())
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(30), fixture.stop.notified())
@@ -510,8 +496,6 @@ async fn dropping_the_root_future_aborts_owned_descendant_tasks() {
     )
     .await
     .unwrap();
-    // The already committed primitive survives. The incomplete model has no
-    // receipt; dropping it does not manufacture successful cancellation.
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
 }
@@ -532,7 +516,7 @@ impl Model for CaptureScope {
     }
 }
 #[tokio::test]
-async fn model_free_tool_root_can_select_hashed_scope_and_descendants_inherit_it() {
+async fn model_free_tool_root_uses_hashed_v2_scope_and_descendants_inherit_it() {
     use nofy_agent_runtime::tool_program::*;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut components = Components::default();
@@ -551,7 +535,7 @@ async fn model_free_tool_root_can_select_hashed_scope_and_descendants_inherit_it
     tools.insert(child.as_tool("child", "Delegate")).unwrap();
     let mut registry = ModuleRegistry::default();
     let pack = install(&mut registry, "tools", ModuleInstance::ToolPack(tools));
-    let definition = json!({"name":"tool-root","scope_identity":"hashed_v1","tool_packs":[pack]});
+    let definition = json!({"name":"tool-root","scope_identity":"hashed_v2","tool_packs":[pack]});
     let compiled = compile_tools(serde_json::from_value(definition).unwrap(), &registry).unwrap();
     let restored = compiled.snapshot.restore(&registry).unwrap();
     let runtime = restored
@@ -576,12 +560,12 @@ async fn model_free_tool_root_can_select_hashed_scope_and_descendants_inherit_it
     }
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].starts_with("child-hash-v1:"));
+    assert!(seen[0].starts_with("child-hash-v2:"));
     assert_eq!(seen[0].len(), 78);
 }
 
 #[test]
-fn absent_identity_keeps_old_json_and_unknown_schemes_are_rejected() {
+fn absent_identity_keeps_old_json_and_legacy_or_unknown_schemes_are_rejected() {
     let original = json!({"max_steps":32,"model":{}});
     assert_eq!(serde_json::to_value(Settings::default()).unwrap(), original);
     assert_eq!(
@@ -592,5 +576,7 @@ fn absent_identity_keeps_old_json_and_unknown_schemes_are_rejected() {
     let definition: nofy_agent_runtime::tool_program::ToolRuntimeDefinition =
         serde_json::from_value(tool.clone()).unwrap();
     assert_eq!(serde_json::to_value(definition).unwrap(), tool);
+    assert!(Settings::from_value(json!({"scope_identity":"legacy"})).is_err());
+    assert!(Settings::from_value(json!({"scope_identity":"hashed_v1"})).is_err());
     assert!(Settings::from_value(json!({"scope_identity":"guess"})).is_err());
 }

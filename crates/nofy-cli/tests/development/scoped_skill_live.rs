@@ -42,7 +42,7 @@ async fn omni_executes_a_scoped_skill_and_observes_a_cwd_conflict() {
         json!({"reference":r("scope"),"factory":"resource.scope_program","config":{"source":{"kind":"artifact","entries":["scope.rhai"],"parameters_schema":"parameters.json"},
             "cwd":workspace.path(),"parameters":{"grants":{"fixture-read":{"tools":["lookup_note"],"path":{"argument":"path","glob":"src/**"}}}}},
             "dependencies":{"artifact":r("artifact")}}),
-        json!({"reference":r("skills"),"factory":"tool.skills_scoped","config":{"scope":"scope","skills":[{"name":"sealed_review","description":"Read the sealed fixture with scoped authority.",
+        json!({"reference":r("skills"),"factory":"tool.skills","config":{"scope":"scope","skills":[{"name":"sealed_review","description":"Read the sealed fixture with scoped authority.",
             "path":"skills/sealed_review/SKILL.md","body":"Call lookup_note on path src/source.txt. Return only the receipt field from the tool.","allowed_tools":["fixture-read"]}],
             "execution":{"default_model":"child","tool_packs":["work"],"model_settings":{"stream":true,"max_output_tokens":256},"max_steps":5}},
             "dependencies":{"scope":r("scope"),"child":model_ref,"work":r("tool")}}),
@@ -153,7 +153,7 @@ async fn omni_executes_a_scoped_skill_and_observes_a_cwd_conflict() {
         evidence.push(json!({"id":id,"release":release,"result":result,"executed":receipts}));
     }
     if let Ok(path) = std::env::var("NOFY_LIVE_REPORT") {
-        let report = json!({"model":model,"factories":["binding.cwd","resource.scope_program","tool.skills_scoped"],"cases":evidence,"scope_workers_started":kernel.loader().scope_status().started});
+        let report = json!({"model":model,"factories":["binding.cwd","resource.scope_program","tool.skills"],"cases":evidence,"scope_workers_started":kernel.loader().scope_status().started});
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
     stop.cancel();

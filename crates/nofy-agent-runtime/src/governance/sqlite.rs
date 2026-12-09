@@ -162,15 +162,42 @@ fn write(tx: &Transaction<'_>, root: &str, id: &str, transition: &Transition) ->
 }
 pub(crate) fn amend_in_transaction(
     tx: &Transaction<'_>,
-    before: &BudgetSpec,
-    limits: &BudgetLimits,
+    scope: &BudgetScope,
+    ceilings: &BudgetLimits,
+    requested_limits: &BudgetLimits,
     command_id: &str,
     now: u64,
-) -> Result<(), Error> {
-    let key = before.scope.key();
-    let saved = summary(tx, &key)?.ok_or_else(|| invalid("live budget ledger is missing"))?;
-    let transition = engine::amend(saved, before, limits, command_id, now)?;
-    write(tx, &key, command_id, &transition)
+) -> Result<BudgetSummary, Error> {
+    let key = scope.key();
+    let saved = summary(tx, &key)?.ok_or_else(|| invalid("budget ledger is missing"))?;
+    if saved.spec.scope != *scope {
+        return Err(invalid("budget scope identity mismatch"));
+    }
+    let limits = super::merge_amended_limits(&saved.spec.limits, requested_limits, ceilings)?;
+    let already_amended: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_runtime_budget_events
+                WHERE root_key = ?1
+                  AND json_extract(payload, '$.kind') = 'limits_amended'
+                  AND json_extract(payload, '$.operation_id') = ?2
+            )",
+            params![key, command_id],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if already_amended {
+        if saved.spec.limits != limits {
+            return Err(invalid(
+                "budget amendment command ID reused with different limits",
+            ));
+        }
+        return Ok(saved);
+    }
+    let before = saved.spec.clone();
+    let transition = engine::amend(saved, &before, &limits, command_id, now)?;
+    write(tx, &key, command_id, &transition)?;
+    Ok(transition.summary)
 }
 async fn inspect(
     store: &SqliteStore,

@@ -421,7 +421,7 @@ mod sqlite {
         );
     }
     #[tokio::test]
-    async fn reservation_before_dispatch_can_be_claimed_after_restart_and_legacy_intents_remain_unknown()
+    async fn reservation_before_dispatch_can_be_claimed_after_restart_and_dispatched_remains_unknown()
      {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.sqlite");
@@ -440,22 +440,12 @@ mod sqlite {
             store.claim(&reservation).await.unwrap(),
             BudgetClaim::Dispatch
         ));
-        let legacy = self::super::request("legacy", 1, 1);
-        granted(store.reserve(&spec, &legacy).await.unwrap());
-        let key = serde_json::to_string(&spec.scope).unwrap();
-        {
-            let db = rusqlite::Connection::open(store.path().unwrap()).unwrap();
-            let payload: String = db.query_row("SELECT payload FROM agent_runtime_budget_operations WHERE root_key=?1 AND operation_key=?2",rusqlite::params![&key,&legacy.operation_id],|row| row.get(0)).unwrap();
-            let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-            payload.as_object_mut().unwrap().remove("dispatched");
-            db.execute("UPDATE agent_runtime_budget_operations SET payload=?1 WHERE root_key=?2 AND operation_key=?3",rusqlite::params![payload.to_string(),key,legacy.operation_id]).unwrap();
-        }
-        let BudgetDecision::Uncertain(reservation) = store.reserve(&spec, &legacy).await.unwrap()
+        let BudgetDecision::Uncertain(claimed) = store.reserve(&spec, &request).await.unwrap()
         else {
-            panic!("legacy unknown")
+            panic!("dispatched unknown")
         };
         assert!(matches!(
-            store.claim(&reservation).await.unwrap(),
+            store.claim(&claimed).await.unwrap(),
             BudgetClaim::Uncertain
         ));
     }

@@ -54,7 +54,7 @@ impl SqliteStore {
                 FROM agent_runtime_children c LEFT JOIN agent_runtime_checkpoints p ON p.key=COALESCE(
                     json_extract(c.payload,'$.checkpoint_key'),printf('%d:%s%s',
                         length(CAST(json_extract(c.payload,'$.agent_name') AS BLOB)),json_extract(c.payload,'$.agent_name'),json_extract(c.payload,'$.thread_id')))
-                WHERE c.root_id=?1 AND c.key>?2 AND COALESCE(json_extract(c.payload,'$.kind'),'agent') IN ('agent','tool_program')
+                WHERE c.root_id = ?1 AND c.mode = 'attached' AND c.key > ?2 AND COALESCE(json_extract(c.payload, '$.kind'), 'agent') IN ('agent', 'tool_program')
                 ORDER BY c.key LIMIT ?3").map_err(db_error)?;
             let mut rows = statement.query(params![root,after,limit+1]).map_err(db_error)?;
             let mut targets = Vec::new();

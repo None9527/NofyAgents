@@ -102,15 +102,18 @@ pub(crate) async fn prepare(
                 .aliases
                 .insert(alias.clone(), ledger_identity.clone());
         }
-        let spec = BudgetSpec {
-            scope: BudgetScope {
-                root_run_id: ledger_root,
-                identity: ledger_identity,
-            },
-            limits: profile.limits.clone(),
+        let scope = BudgetScope {
+            root_run_id: ledger_root,
+            identity: ledger_identity,
         };
-        // An inherited ledger's current specification is authoritative. A
-        // frozen descendant cannot reopen it with pre-transition limits.
+        let limits = match store.inspect(&scope).await? {
+            Some(existing) if existing.amended => {
+                super::effective_limits(&existing.spec.limits, &profile.resource.ceilings)?
+            }
+            _ => profile.limits.clone(),
+        };
+        let spec = BudgetSpec { scope, limits };
+        // An inherited ledger's current specification is authoritative.
         if control
             .entries
             .iter()

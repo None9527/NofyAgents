@@ -46,70 +46,13 @@ fn is_evergreen_source(source: &str) -> bool {
 }
 
 fn source_weight(config: &MemorySearchConfig, source: &str) -> f64 {
-    let legacy_equivalent = match source {
-        "personal_topic" => "user",
-        "project_topic" => "workspace",
-        "personal_observation" | "project_observation" => "session",
-        _ => source,
-    };
-    config
-        .source_weights
-        .get(source)
-        .or_else(|| config.source_weights.get(legacy_equivalent))
-        .copied()
-        .unwrap_or(1.0) as f64
+    config.source_weights.get(source).copied().unwrap_or(1.0) as f64
 }
 
-/// Returns `true` when a chunk is an empty/boilerplate template (e.g. the
-/// auto-generated `MEMORY.md` stub) and should be filtered out.
-///
-/// True when the chunk is structurally empty, or matches a known scaffold
-/// template. The marker branch is
-/// scoped to evergreen sources, where scaffold templates live, so a session
-/// chunk that merely quotes a marker phrase is kept.
-fn is_content_free(text: &str, source: &str) -> bool {
-    is_structurally_empty(text) || (is_evergreen_source(source) && is_legacy_scaffold(text))
-}
-
-fn is_legacy_scaffold(text: &str) -> bool {
-    let trimmed = text.trim();
-    const MARKERS: &[&str] = &[
-        "Auto-populated by dream consolidation",
-        "Add project-specific knowledge here",
-        "Add any cross-project preferences here",
-        "Preferences change — replace stale entries",
-    ];
-    if trimmed.len() >= 500 || !MARKERS.iter().any(|marker| trimmed.contains(marker)) {
-        return false;
-    }
-
-    let mut rest = trimmed;
-    let mut without_comments = String::with_capacity(trimmed.len());
-    while let Some(start) = rest.find("<!--") {
-        without_comments.push_str(&rest[..start]);
-        match rest[start + "<!--".len()..].find("-->") {
-            Some(end) => {
-                let after = start + "<!--".len() + end + "-->".len();
-                rest = &rest[after..];
-            }
-            None => {
-                without_comments.push_str(rest);
-                rest = "";
-                break;
-            }
-        }
-    }
-    without_comments.push_str(rest);
-    without_comments.lines().all(|line| {
-        let line = line.trim();
-        line.is_empty()
-            || line.starts_with('>')
-            || matches!(
-                line,
-                "# Global Memory" | "## Preferences" | "## Project Context" | "# User Profile"
-            )
-            || line.starts_with("# Project Memory")
-    })
+/// Returns `true` when a chunk has no substantive content after stripping
+/// ATX headings, HTML comments, and whitespace.
+fn is_content_free(text: &str) -> bool {
+    is_structurally_empty(text)
 }
 
 /// Returns `true` when `text` has no substantive content after stripping ATX
@@ -537,7 +480,7 @@ fn hybrid_search_merge_ranked(
 
         // Filter at search time (not index time) so already-indexed stubs are
         // excluded without requiring a reindex.
-        if is_content_free(&chunk.text, &chunk.source) {
+        if is_content_free(&chunk.text) {
             continue;
         }
 
@@ -1274,140 +1217,78 @@ mod tests {
     // Empty-template filter + score clamp tests
     // -----------------------------------------------------------------------
 
-    /// Legacy auto-generated global MEMORY.md stub fixture, including trailing
-    /// newline.
-    const GLOBAL_STUB: &str = "# Global Memory\n\
-         \n\
-         > This file is automatically managed by Nofy's memory system.\n\
-         > You can also edit it manually — changes will be indexed on next session.\n\
+    const EMPTY_TEMPLATE_STUB: &str = "# Global Memory\n\
          \n\
          ## Preferences\n\
          \n\
          <!-- Add any cross-project preferences here -->\n";
 
-    /// The shorter workspace stub variant from `dream.rs`.
-    const WORKSPACE_STUB: &str =
-        "# Project Memory — /test\n\n> Auto-populated by dream consolidation. Edit freely.\n";
-
-    #[test]
-    fn test_is_content_free_global_stub() {
-        // Caught via the marker-based scaffold predicate (it has blockquote
-        // disclaimer lines, so it is NOT structurally empty) — only on
-        // evergreen sources, where the stubs live.
-        assert!(
-            is_content_free(GLOBAL_STUB, "global"),
-            "the unedited global MEMORY.md stub must be content-free"
-        );
-        assert!(
-            is_content_free(WORKSPACE_STUB, "workspace"),
-            "the auto-generated workspace stub must be content-free"
-        );
-    }
-
     #[test]
     fn test_is_content_free_scaffolding_only() {
-        // The structural branch applies to ALL sources — use "session" here.
+        assert!(is_content_free(EMPTY_TEMPLATE_STUB), "headings + comments");
+        assert!(is_content_free("# Heading\n## Subheading"), "headings only");
         assert!(
-            is_content_free("# Heading\n## Subheading", "session"),
-            "headings only"
-        );
-        assert!(
-            is_content_free("<!-- just a comment -->", "session"),
+            is_content_free("<!-- just a comment -->"),
             "comment only (single line)"
         );
         assert!(
-            is_content_free("<!--\nmulti\nline\ncomment\n-->", "session"),
+            is_content_free("<!--\nmulti\nline\ncomment\n-->"),
             "comment only (multi-line)"
         );
-        assert!(is_content_free("", "session"), "empty string");
-        assert!(is_content_free("   \n\t\n  ", "session"), "whitespace only");
+        assert!(is_content_free(""), "empty string");
+        assert!(is_content_free("   \n\t\n  "), "whitespace only");
         assert!(
-            is_content_free("# Heading\n\n<!-- a comment -->\n\n## Another", "session"),
+            is_content_free("# Heading\n\n<!-- a comment -->\n\n## Another"),
             "headings + comments only"
         );
         assert!(
-            is_content_free("   # Indented Heading", "session"),
+            is_content_free("   # Indented Heading"),
             "indented ATX heading is still a heading"
         );
     }
 
     #[test]
     fn test_is_content_free_real_content() {
-        // Use "global" (evergreen) so both filter branches are active; real
-        // content must survive regardless.
         assert!(
-            !is_content_free("## Preferences\n\n- Use tabs", "global"),
+            !is_content_free("## Preferences\n\n- Use tabs"),
             "heading with a following bullet has real content"
         );
         assert!(
-            !is_content_free("Use C# for this", "global"),
+            !is_content_free("Use C# for this"),
             "a `#` mid-line is real content, not a heading"
         );
         assert!(
-            !is_content_free("#hashtag not a heading", "global"),
+            !is_content_free("#hashtag not a heading"),
             "`#` with no following space is not an ATX heading (per header_level)"
         );
         assert!(
-            !is_content_free("# Title\n\nSome actual prose here.", "global"),
+            !is_content_free("# Title\n\nSome actual prose here."),
             "prose after a heading is real content"
         );
         assert!(
-            !is_content_free("<!-- comment -->\nactual content", "global"),
+            !is_content_free("<!-- comment -->\nactual content"),
             "content after a comment counts"
         );
+        assert!(!is_content_free("- a\n- b"), "list-only chunk is content");
         assert!(
-            !is_content_free("- a\n- b", "global"),
-            "list-only chunk is content"
-        );
-        assert!(
-            !is_content_free("Title\n=====", "global"),
+            !is_content_free("Title\n====="),
             "setext heading underline counts as content"
         );
         assert!(
-            !is_content_free("```\nlet x = 1;\n```", "global"),
+            !is_content_free("```\nlet x = 1;\n```"),
             "code-fence chunk is content"
         );
     }
 
-    /// The scaffold-marker branch is scoped to evergreen sources: a short
-    /// non-evergreen chunk that merely quotes a marker phrase must be kept.
-    /// Since W-11, evergreen text quoting a marker inside a real sentence is
-    /// likewise kept — only pure template shapes (headings/comments/
-    /// blockquotes only) are filtered.
-    #[test]
-    fn test_is_content_free_marker_branch_scoped_to_evergreen() {
-        // A short session note that happens to quote a scaffold marker phrase.
-        let quotes_marker =
-            "Reminder: the template says \"Add any cross-project preferences here\".";
-        assert!(
-            !is_content_free(quotes_marker, "session"),
-            "non-evergreen chunk quoting a marker phrase must NOT be filtered"
-        );
-        assert!(
-            !is_content_free(quotes_marker, "global"),
-            "evergreen chunk with a real sentence quoting a marker must NOT be filtered"
-        );
-        // Pure template shape on an evergreen source is still filtered.
-        let pure_template = "# Global Memory\n\n## Preferences\n\n<!-- Add any cross-project preferences here -->\n";
-        assert!(
-            is_content_free(pure_template, "global"),
-            "pure scaffold template on an evergreen source is filtered"
-        );
-    }
-
-    /// Blockquotes are real user content and must NOT be filtered (the user's
-    /// spec listed only headings/comments/whitespace as scaffolding).
+    /// Blockquotes are real user content and must NOT be filtered.
     #[test]
     fn test_is_content_free_preserves_blockquotes() {
         assert!(
-            !is_content_free("> a quote\n> another quote", "global"),
+            !is_content_free("> a quote\n> another quote"),
             "blockquote-only user notes must be preserved"
         );
         assert!(
-            !is_content_free(
-                "## Important\n> Always run migrations before deploy",
-                "global"
-            ),
+            !is_content_free("## Important\n> Always run migrations before deploy"),
             "heading + blockquote with real guidance must be preserved"
         );
     }
@@ -1417,11 +1298,11 @@ mod tests {
     #[test]
     fn test_is_content_free_unterminated_comment_keeps_content() {
         assert!(
-            !is_content_free("real text\n<!-- unterminated", "global"),
+            !is_content_free("real text\n<!-- unterminated"),
             "content before an unterminated comment must be kept"
         );
         assert!(
-            !is_content_free("<!-- unterminated comment, no closer\nmore text", "global"),
+            !is_content_free("<!-- unterminated comment, no closer\nmore text"),
             "content after an unterminated comment must be kept"
         );
     }
@@ -1436,7 +1317,7 @@ mod tests {
         let mut idx = test_index(&tmp);
 
         let stub_path = tmp.path().join("stub.md");
-        std::fs::write(&stub_path, GLOBAL_STUB).unwrap();
+        std::fs::write(&stub_path, EMPTY_TEMPLATE_STUB).unwrap();
         idx.reindex_file(&stub_path, "global", "agent").unwrap();
 
         // A real-content global file that also matches the query.

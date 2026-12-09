@@ -37,7 +37,7 @@ fn registry(store: Arc<dyn BudgetStore>, authority: &str) -> ModuleRegistry {
     registry
         .define(ModuleDefinition {
             reference: r("quota"),
-            factory: "governance.budget_connected".into(),
+            factory: "governance.budget".into(),
             config: json!({"limits":{"max_tool_calls":1}}),
             dependencies: [("budget".into(), r("ledger"))].into(),
         })
@@ -85,7 +85,7 @@ async fn logical_resources_are_pure_and_stable_but_cannot_expand_host_grants_or_
         registry
             .define(ModuleDefinition {
                 reference: r(id),
-                factory: "governance.budget_connected".into(),
+                factory: "governance.budget".into(),
                 config,
                 dependencies: [("budget".into(), r("ledger"))].into(),
             })
@@ -113,7 +113,7 @@ async fn logical_resources_are_pure_and_stable_but_cannot_expand_host_grants_or_
     wrong
         .define(ModuleDefinition {
             reference: r("wrong"),
-            factory: "governance.budget_connected".into(),
+            factory: "governance.budget".into(),
             config: json!({}),
             dependencies: [("budget".into(), r("other"))].into(),
         })

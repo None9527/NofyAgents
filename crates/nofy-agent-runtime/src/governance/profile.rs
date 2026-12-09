@@ -1,8 +1,6 @@
 use super::*;
-use crate::registry::*;
-use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -158,29 +156,19 @@ impl GovernanceProfile {
         &self.identity
     }
     #[cfg(feature = "sqlite")]
-    pub(crate) fn resource_identity(&self) -> &str {
-        &self.resource.identity
-    }
-    #[cfg(feature = "sqlite")]
     pub(crate) fn storage_identity(&self) -> Option<String> {
         self.resource.store.storage_identity()
     }
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn with_ledger_binding(&self, binding: &BudgetLedgerBinding) -> Result<Self, Error> {
-        if binding.profile_identity != self.identity
-            || binding.resource_identity != self.resource.identity
-            || !binding.profile_aliases.contains(&binding.profile_identity)
-            || !binding.profile_aliases.contains(&binding.ledger_identity)
-        {
-            return Err(Error::Composition("live budget binding changed".into()));
-        }
-        let mut profile = self.clone();
-        profile.ledger_identity = binding.ledger_identity.clone();
-        profile.profile_aliases = binding.profile_aliases.clone();
-        Ok(profile)
-    }
     pub fn is_durable(&self) -> bool {
         self.resource.store.is_durable()
+    }
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn ceilings(&self) -> &BudgetLimits {
+        &self.resource.ceilings
+    }
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn ledger_identity(&self) -> &str {
+        &self.ledger_identity
     }
 }
 pub(super) fn digest(value: &Value) -> Result<String, Error> {
@@ -188,94 +176,4 @@ pub(super) fn digest(value: &Value) -> Result<String, Error> {
         "{:x}",
         Sha256::digest(serde_json::to_vec(value).map_err(|e| Error::Composition(e.to_string()))?)
     ))
-}
-pub struct GovernanceFactory {
-    resources: BTreeMap<String, Arc<InstalledBudget>>,
-    revision: String,
-}
-impl GovernanceFactory {
-    pub fn new(resources: BTreeMap<String, Arc<InstalledBudget>>) -> Result<Self, Error> {
-        let manifest = resources
-            .iter()
-            .map(|(id, resource)| (id, &resource.identity))
-            .collect::<Vec<_>>();
-        Ok(Self {
-            revision: format!(
-                "1:{}",
-                digest(
-                    &serde_json::to_value(manifest)
-                        .map_err(|e| Error::Composition(e.to_string()))?
-                )?
-            ),
-            resources,
-        })
-    }
-}
-impl ModuleFactory for GovernanceFactory {
-    fn descriptor(&self) -> ModuleDescriptor {
-        let mut fields = serde_json::Map::new();
-        for name in [
-            "max_steps",
-            "max_model_calls",
-            "max_tool_calls",
-            "max_child_calls",
-            "max_input_tokens",
-            "max_output_tokens",
-            "max_total_tokens",
-            "max_duration_ms",
-        ] {
-            fields.insert(
-                name.into(),
-                json!({"type":["integer","null"],"minimum":0,"maximum":u64::MAX}),
-            );
-        }
-        for name in [
-            "max_concurrent_operations",
-            "max_active_children",
-            "max_depth",
-        ] {
-            fields.insert(
-                name.into(),
-                json!({"type":["integer","null"],"minimum":0,"maximum":u32::MAX}),
-            );
-        }
-        ModuleDescriptor {
-            factory: "governance.budget".into(),
-            revision: self.revision.clone(),
-            kind: ModuleKind::Governance,
-            config_schema: json!({"type":"object","additionalProperties":false,"required":["resource"],"properties":{
-                "resource":{"enum":self.resources.keys().collect::<Vec<_>>()},"limits":{"type":"object","additionalProperties":false,"properties":fields},
-                "retry":{"type":"object","additionalProperties":false,"properties":{"max_attempts":{"type":"integer","minimum":1,"maximum":5},"base_delay_ms":{"type":"integer","minimum":0,"maximum":60000},"max_delay_ms":{"type":"integer","minimum":0,"maximum":60000}}}
-            }}),
-            input_schema: None,
-            output_schema: None,
-            dependencies: BTreeMap::new(),
-            required_capabilities: Default::default(),
-        }
-    }
-    fn build(
-        &self,
-        config: &Value,
-        _: &BTreeMap<String, ModuleInstance>,
-    ) -> Result<ModuleInstance, Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Config {
-            resource: String,
-            #[serde(default)]
-            limits: BudgetLimits,
-            #[serde(default)]
-            retry: ModelRetryPolicy,
-        }
-        crate::settings::validate_json_value(&self.descriptor().config_schema, config)?;
-        let config: Config = serde_json::from_value(config.clone())
-            .map_err(|e| Error::Composition(e.to_string()))?;
-        let resource = self
-            .resources
-            .get(&config.resource)
-            .ok_or_else(|| Error::Composition("budget resource is not installed".into()))?;
-        Ok(ModuleInstance::Governance(Arc::new(
-            GovernanceProfile::new(resource.clone(), config.limits, config.retry)?,
-        )))
-    }
 }

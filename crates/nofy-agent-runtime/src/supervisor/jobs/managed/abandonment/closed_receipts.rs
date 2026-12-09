@@ -52,7 +52,17 @@ async fn accepted_old_model_command_reads_closed_outcome_after_a_later_run_seals
             "{settled:?}"
         );
         // Fault injection: business result committed, final command ACK lost.
-        store.transaction(|tx| {tx.execute("UPDATE agent_runtime_managed_actions SET result=NULL WHERE command_id='old-proof'",[]).map_err(db_error)?;Ok(())}).await.unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'old-proof'",
+                    [],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         supervisor
             .submit_managed(request(&system, "new", "thread", "act"), &system)
             .await

@@ -58,7 +58,8 @@ impl RunSupervisor {
             .transaction(move |tx| {
                 let payload: Option<String> = tx
                     .query_row(
-                        "SELECT payload FROM agent_runtime_children WHERE key=?1 AND root_id=?2",
+                        "SELECT payload FROM agent_runtime_children
+                         WHERE key = ?1 AND root_id = ?2 AND mode = 'attached'",
                         params![super::super::child_key(&root_id, &target_id), root_id],
                         |r| r.get(0),
                     )
@@ -157,7 +158,7 @@ impl RunSupervisor {
                 jobs::ensure_thread_open(tx, &check.key)?;
                 let active: Option<String> = tx
                     .query_row(
-                        "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+                        "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
                         [&check.key],
                         |r| r.get(0),
                     )

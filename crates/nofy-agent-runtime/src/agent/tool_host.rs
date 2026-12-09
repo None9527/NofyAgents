@@ -4,13 +4,7 @@ use super::*;
 
 impl Agent {
     pub(crate) fn set_scope_identity(&mut self, scheme: Option<crate::IdentityScheme>) {
-        if scheme == Some(crate::IdentityScheme::HashedV2)
-            && self.spec.settings.scope_identity != scheme
-        {
-            self.composition =
-                crate::identity::extend(scheme, std::mem::take(&mut self.composition));
-        }
-        self.spec.settings.scope_identity = scheme;
+        self.settings.scope_identity = scheme;
     }
     pub(crate) fn sampled_model(&self) -> Result<&dyn Model, Error> {
         self.model.as_deref().ok_or_else(|| {
@@ -20,16 +14,8 @@ impl Agent {
 
     pub(crate) fn tool_program(name: String, tools: ToolCatalog) -> Self {
         Self {
-            spec: AgentSpec {
-                name,
-                model: String::new(),
-                prompt: String::new(),
-                tools: vec![],
-                policies: vec![],
-                tool_sources: vec![],
-                context_sources: vec![],
-                settings: Settings::default(),
-            },
+            name,
+            settings: Settings::default(),
             model: None,
             direct_tool: None,
             workflow_entry: false,
@@ -39,7 +25,10 @@ impl Agent {
             policies: vec![],
             hooks: None,
             required_policies: Default::default(),
-            composition: "tool-program-v1".into(),
+            composition: crate::identity::composition(
+                Some(crate::IdentityScheme::HashedV2),
+                "tool-program-v1".into(),
+            ),
             tool_sources: vec![],
             checkpoint: None,
             bindings: vec![],
@@ -79,7 +68,7 @@ impl Agent {
     pub(crate) fn bind_tool_program(&self, call: ToolCall) -> Result<Self, Error> {
         let mut program = self.clone();
         program.composition = crate::identity::extend(
-            self.spec.settings.scope_identity,
+            self.settings.scope_identity,
             serde_json::to_string(&(&self.composition, &call))
                 .map_err(|e| Error::Composition(e.to_string()))?,
         );
@@ -91,7 +80,7 @@ impl Agent {
     pub(crate) fn add_program_tool(&mut self, entry: crate::ToolEntry) -> Result<(), Error> {
         let identity = (entry.definition.clone(), entry.dispatch.recovery_identity());
         self.composition = crate::identity::extend(
-            self.spec.settings.scope_identity,
+            self.settings.scope_identity,
             serde_json::to_string(&(&self.composition, "program-tool", identity))
                 .map_err(|e| Error::Composition(e.to_string()))?,
         );

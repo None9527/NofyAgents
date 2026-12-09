@@ -9,7 +9,7 @@ fn source(url: &str) -> SystemDocument {
     value["programs"]["chat"]["definition"]["settings"]["model"]["max_output_tokens"] = json!(32);
     value["modules"].as_array_mut().unwrap().extend([
         json!({"reference":{"id":"ledger","version":"1"},"factory":"resource.budget","config":{}}),
-        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":2,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
+        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":2,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
     ]);
     value["required_governance"] = json!([{"id":"quota","version":"1"}]);
     serde_json::from_value(value).unwrap()
@@ -409,6 +409,178 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
     );
     assert_eq!(post(&server,"/api/v1/actions",json!({"command_id":"proof","run_id":"second","command":{"kind":"reconcile_model","receipt":{"ticket":targets[0]["ticket"],"result":{"kind":"completed","response":response}}}})).await,action);
     assert_eq!(count.load(Ordering::SeqCst), 2);
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
+    use nofy_agent_runtime::supervisor::jobs::{SessionChange, SessionCommand, SessionPinMode};
+
+    let v1_requests = Arc::new(Mutex::new(vec![]));
+    let v2_requests = Arc::new(Mutex::new(vec![]));
+    let provider_v1 = serve(
+        Router::new()
+            .route("/v1/chat/completions", route_post(super::provider))
+            .with_state(v1_requests.clone()),
+    )
+    .await;
+    let provider_v2 = serve(
+        Router::new()
+            .route("/v1/chat/completions", route_post(super::provider))
+            .with_state(v2_requests.clone()),
+    )
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let original = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(original.router()).await;
+
+    let doc1 = document(&provider_v1.url);
+    let system_name = doc1.name.clone();
+    let rel1 = import(&server, &doc1).await;
+    post(
+        &server,
+        "/api/v1/apply",
+        json!({"command_id": "apply-v1", "system": system_name, "release": rel1}),
+    )
+    .await;
+    let start_req = json!({
+        "session_id": "pin-http",
+        "command_id": "start-1",
+        "expected_session_revision": null,
+        "request_json": serde_json::to_string(&turn(&rel1, "r1")).unwrap()
+    });
+    let started = post(&server, "/api/v1/sessions/start", start_req).await;
+    let rev = started["session_revision"].as_str().unwrap().to_string();
+
+    // Run Turn 1 on rel1.
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_host = original.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
+    assert_eq!(
+        outcome(&server, "r1").await["execution"]["status"],
+        "completed"
+    );
+    assert_eq!(v1_requests.lock().unwrap().len(), 1);
+    assert_eq!(v2_requests.lock().unwrap().len(), 0);
+    stop.cancel();
+    worker.await.unwrap();
+    drop(server);
+    drop(original);
+
+    // Reopen host without a worker running, activate rel2, then queue TWO consecutive HTTP turns!
+    let reopened = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(reopened.router()).await;
+    let rel2 = import(&server, &document(&provider_v2.url)).await;
+    assert_ne!(rel1, rel2);
+    post(
+        &server,
+        "/api/v1/apply",
+        json!({
+            "command_id": "apply-v2",
+            "system": system_name,
+            "release": rel2,
+            "expected_generation": 1
+        }),
+    )
+    .await;
+    for (cmd_id, run_id, text) in [("t2", "r2", "second"), ("t3", "r3", "third")] {
+        let req_json = serde_json::to_string(&json!({
+            "command_id": cmd_id,
+            "expected_source_revision": 0,
+            "turn": {
+                "kind": "new",
+                "run_id": run_id,
+                "input": {"text": text, "attachments": []}
+            }
+        }))
+        .unwrap();
+        post(
+            &server,
+            "/api/v1/sessions/pin-http/turns",
+            json!({
+                "session_id": "pin-http",
+                "expected_session_revision": rev,
+                "request_json": req_json
+            }),
+        )
+        .await;
+    }
+
+    // Start worker -> BOTH r2 and r3 must execute on provider_v2!
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_host = reopened.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
+    assert_eq!(
+        outcome(&server, "r2").await["execution"]["status"],
+        "completed"
+    );
+    assert_eq!(
+        outcome(&server, "r3").await["execution"]["status"],
+        "completed"
+    );
+    assert_eq!(v1_requests.lock().unwrap().len(), 1);
+    assert_eq!(v2_requests.lock().unwrap().len(), 2);
+
+    // Pin back to rel1 -> next HTTP turn MUST compile & execute rel1 (provider_v1), not rel2!
+    let pinned = nofy_agent_runtime::supervisor::RunSupervisor::new(reopened.store().clone())
+        .session_command(
+            SessionCommand {
+                session_id: "pin-http".into(),
+                command_id: "pin-back-r1".into(),
+                expected_session_revision: rev,
+                change: SessionChange::SetPinMode {
+                    pin_mode: SessionPinMode::Pinned {
+                        release: rel1.clone(),
+                    },
+                },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let pin_rev = pinned.session_revision.expect("pin rev");
+    let req4 = serde_json::to_string(&json!({
+        "command_id": "t4",
+        "expected_source_revision": 0,
+        "turn": {
+            "kind": "new",
+            "run_id": "r4",
+            "input": {"text": "back-to-v1", "attachments": []}
+        }
+    }))
+    .unwrap();
+    post(
+        &server,
+        "/api/v1/sessions/pin-http/turns",
+        json!({
+            "session_id": "pin-http",
+            "expected_session_revision": pin_rev,
+            "request_json": req4
+        }),
+    )
+    .await;
+    assert_eq!(
+        outcome(&server, "r4").await["execution"]["status"],
+        "completed"
+    );
+    assert_eq!(v1_requests.lock().unwrap().len(), 2);
+    assert_eq!(v2_requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        reopened
+            .store()
+            .session("pin-http")
+            .await
+            .unwrap()
+            .unwrap()
+            .session
+            .release,
+        rel1
+    );
+
     stop.cancel();
     worker.await.unwrap();
 }

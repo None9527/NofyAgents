@@ -59,23 +59,20 @@ impl RunSupervisor {
         if target.thread_id != event.scope.thread_id {
             return Err(Error::Checkpoint("Hook source thread changed".into()));
         }
-        let scheme = match &record.snapshot {
-            crate::program::RunSnapshot::Agent(snapshot) => snapshot.agent.settings.scope_identity,
-            crate::program::RunSnapshot::Program(snapshot) => match &snapshot.program {
-                crate::program::ProgramSnapshot::Agent { snapshot } => {
-                    snapshot.agent.settings.scope_identity
-                }
-                crate::program::ProgramSnapshot::Tool { snapshot, .. } => {
-                    snapshot.definition.scope_identity
-                }
-                crate::program::ProgramSnapshot::Event { snapshot } => {
-                    snapshot.definition.host.scope_identity
-                }
-                #[cfg(feature = "workflow")]
-                crate::program::ProgramSnapshot::Workflow { snapshot, .. } => {
-                    snapshot.document.host.scope_identity
-                }
-            },
+        let scheme = match &record.snapshot.program {
+            crate::program::ProgramSnapshot::Agent { snapshot } => {
+                snapshot.agent.settings.scope_identity
+            }
+            crate::program::ProgramSnapshot::Tool { snapshot, .. } => {
+                snapshot.definition.scope_identity
+            }
+            crate::program::ProgramSnapshot::Event { snapshot } => {
+                snapshot.definition.host.scope_identity
+            }
+            #[cfg(feature = "workflow")]
+            crate::program::ProgramSnapshot::Workflow { snapshot, .. } => {
+                snapshot.document.host.scope_identity
+            }
         };
         let mut context = RunContext::new(&record.thread_id, root);
         crate::identity::bind(&mut context, scheme)?;

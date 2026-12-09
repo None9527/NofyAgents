@@ -350,7 +350,7 @@
       },
       "guardrails": {
         "bindings": {},
-        "digest": "863cf0c0f426e02170793b9279553e328b6f1f2bc1581b366a45d6de9639254d",
+        "digest": "5b1859ebc6a87d4a22474cde1244f6759d1a3f66c9bc87c6ca5c8af5cd5d5a4c",
         "exports": {
           "floor": "floor",
           "quota": "quota"
@@ -358,7 +358,7 @@
         "factories": {
           "floor": "policy.tool_scope",
           "ledger": "resource.budget",
-          "quota": "governance.budget_connected"
+          "quota": "governance.budget"
         },
         "name": "main-agent-guardrails",
         "parameters": {

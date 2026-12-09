@@ -204,7 +204,17 @@ async fn root_evidence_survives_acceptance_and_final_ack_loss_for_agent_and_tool
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "effect\n");
         assert_eq!(calls.load(Ordering::SeqCst), if agent { 2 } else { 0 });
-        store.transaction(|tx| {tx.execute("UPDATE agent_runtime_managed_actions SET result=NULL WHERE command_id='evidence'",[]).map_err(db_error)?;Ok(())}).await.unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'evidence'",
+                    [],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         drop(supervisor);
         drop(store);
         let store = SqliteStore::open(&db).unwrap();

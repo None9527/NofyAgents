@@ -45,9 +45,6 @@ fn session_turn_items(value: &Value) -> Value {
             .collect(),
     )
 }
-fn session_turn_request(command: Value) -> Value {
-    json!({"session_id":"conversation","expected_session_revision":"0","request_json":serde_json::to_string(&command).unwrap()})
-}
 #[path = "http/abandonment.rs"]
 mod abandonment;
 #[path = "http/approval.rs"]
@@ -110,8 +107,6 @@ mod module_publish;
 mod native_capabilities;
 #[path = "http/parameters.rs"]
 mod parameters;
-#[path = "http/parking.rs"]
-mod parking;
 #[path = "http/permissions.rs"]
 mod permissions;
 #[path = "http/process.rs"]
@@ -394,7 +389,7 @@ fn run_diagnostics(value: &Value) -> Value {
     let outcome = &value["execution"]["outcome"];
     let pause = &outcome["Paused"]["reason"];
     let children=value["children"].as_array().into_iter().flatten().map(|child|json!({"id":child["run_id"],"kind":child["kind"],"status":child["status"],"node":child["node_id"],"error":child["error"]})).collect::<Vec<_>>();
-    json!({"queue_status":value["run"]["status"],"execution_status":value["execution"]["status"],"outcome_kind":outcome.as_object().map(|map|map.keys().collect::<Vec<_>>()),"pause_kind":pause["kind"],"event_id":pause["event_id"],"hook_identity_bytes":pause["hook"].as_str().map(str::len),"error":value["execution"]["error"],"children":children,"parking_status":value["parking"]["status"],"live_revision":value["live"]["revision"]})
+    json!({"queue_status":value["run"]["status"],"execution_status":value["execution"]["status"],"outcome_kind":outcome.as_object().map(|map|map.keys().collect::<Vec<_>>()),"pause_kind":pause["kind"],"event_id":pause["event_id"],"hook_identity_bytes":pause["hook"].as_str().map(str::len),"error":value["execution"]["error"],"children":children})
 }
 
 #[tokio::test]

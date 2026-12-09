@@ -1,3 +1,4 @@
+//! Unified `ChildWork` background ownership stored directly in `agent_runtime_children` (`mode = 'background'`).
 use super::*;
 use crate::{
     program::ProgramSnapshot,
@@ -24,18 +25,18 @@ pub(in crate::supervisor) struct WorkOwnership {
     pub command_id: String,
     pub kind: String,
     caller: Option<WorkCaller>,
-    live_revision: u64,
 }
 
 const WORK_OWNER_CAPACITY: u64 = 64;
 const WORK_OWNER_PRUNE_BATCH: i64 = 16;
 
-const PRUNE_TERMINAL_WORK_OWNERS_SQL: &str = "DELETE FROM agent_runtime_work_owners
-WHERE work_id IN (
-    SELECT w.work_id
-    FROM agent_runtime_work_owners w
+const PRUNE_TERMINAL_WORK_OWNERS_SQL: &str = "DELETE FROM agent_runtime_children
+WHERE key IN (
+    SELECT w.key
+    FROM agent_runtime_children w
     JOIN agent_runtime_jobs j ON j.run_id = w.run_id
-    WHERE w.session_id = ?1
+    WHERE w.mode = 'background'
+      AND w.session_id = ?1
       AND w.run_id != ?2
       AND j.status IN ('closed', 'cancelled', 'abandoned')
       AND NOT EXISTS (
@@ -45,12 +46,9 @@ WHERE work_id IN (
             AND json_extract(r.payload, '$.status') IN ('running', 'paused')
       )
       AND NOT EXISTS (
-          SELECT 1 FROM agent_runtime_managed_actions a
-          WHERE a.run_id = w.run_id AND a.result IS NULL
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM agent_runtime_parks p
-          WHERE p.run_id = w.run_id AND p.status IN ('requested', 'parked')
+          SELECT 1 FROM agent_runtime_commands a
+          WHERE a.scope = '' AND a.kind != 'cancel'
+            AND a.run_id = w.run_id AND a.result IS NULL
       )
       AND NOT EXISTS (
           SELECT 1 FROM agent_runtime_approvals ap
@@ -59,21 +57,20 @@ WHERE work_id IN (
                 ap.run_id = w.run_id
                 OR EXISTS (
                     SELECT 1 FROM agent_runtime_children c
-                    WHERE c.root_id = w.run_id
-                      AND json_valid(c.payload)
-                      AND json_extract(c.payload, '$.run_id') = ap.run_id
+                    WHERE c.root_id = w.run_id AND c.mode = 'attached'
+                      AND c.run_id = ap.run_id
                 )
             )
       )
       AND NOT EXISTS (
-          SELECT 1 FROM agent_runtime_cancel k
-          WHERE k.acknowledged = 0
+          SELECT 1 FROM agent_runtime_commands k
+          WHERE k.kind = 'cancel' AND k.acknowledged = 0
             AND json_valid(k.address)
             AND json_extract(k.address, '$.root_run_id') = w.run_id
       )
       AND NOT EXISTS (
           SELECT 1 FROM agent_runtime_children c
-          WHERE c.root_id = w.run_id
+          WHERE c.root_id = w.run_id AND c.mode = 'attached'
             AND json_valid(c.payload)
             AND json_extract(c.payload, '$.status') IN ('running', 'paused')
       )
@@ -82,14 +79,19 @@ WHERE work_id IN (
           WHERE l.key = j.thread_key AND l.expires_ms > ?3
       )
       AND NOT EXISTS (
-          SELECT 1 FROM agent_runtime_work_owners child
+          SELECT 1 FROM agent_runtime_children child
           JOIN agent_runtime_jobs cj ON cj.run_id = child.run_id
-          WHERE child.origin_run_id = w.run_id
+          WHERE child.mode = 'background'
+            AND child.origin_run_id = w.run_id
             AND cj.status NOT IN ('closed', 'cancelled', 'abandoned')
       )
     ORDER BY j.sequence ASC
     LIMIT ?4
 )";
+
+fn background_key(work_id: &str) -> String {
+    format!("bg:{work_id}")
+}
 
 impl WorkOwnership {
     pub(in crate::supervisor) fn admit(
@@ -107,22 +109,10 @@ impl WorkOwnership {
                 "work origin is outside the session".into(),
             ));
         }
-        let revision: u64 = tx
-            .query_row(
-                "SELECT coalesce(max(revision),0) FROM agent_runtime_live_versions WHERE run_id=?1",
-                [&self.origin],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        if revision != self.live_revision {
-            return Err(Error::Checkpoint(
-                "origin settings changed while admitting work".into(),
-            ));
-        }
         let stored: Option<(String, String)> = tx
             .query_row(
-                "SELECT run_id,request_digest FROM agent_runtime_work_owners
-             WHERE session_id=?1 AND command_id=?2",
+                "SELECT run_id, request_digest FROM agent_runtime_children
+                 WHERE mode = 'background' AND session_id = ?1 AND command_id = ?2",
                 params![self.session_id, self.command_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -143,8 +133,10 @@ impl WorkOwnership {
         }
         let (system, release): (String, String) = tx
             .query_row(
-                "SELECT json_extract(payload,'$.system'),json_extract(payload,'$.release')
-             FROM agent_runtime_managed_runs WHERE run_id=?1",
+                "SELECT json_extract(managed_payload, '$.system'),
+                        json_extract(managed_payload, '$.release')
+                 FROM agent_runtime_jobs
+                 WHERE run_id = ?1 AND managed_payload IS NOT NULL",
                 [&self.origin],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -161,7 +153,8 @@ impl WorkOwnership {
         }
         let count: u64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM agent_runtime_work_owners WHERE session_id=?1",
+                "SELECT COUNT(*) FROM agent_runtime_children
+                 WHERE mode = 'background' AND session_id = ?1",
                 [&self.session_id],
                 |row| row.get(0),
             )
@@ -183,22 +176,38 @@ impl WorkOwnership {
                 ));
             }
         }
-        let active: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM agent_runtime_work_owners w JOIN agent_runtime_jobs j ON j.run_id=w.run_id
-             WHERE w.session_id=?1 AND j.status NOT IN ('closed','cancelled','abandoned')",
-            [&self.session_id],
-            |row| row.get(0),
-        ).map_err(db_error)?;
+        let active: u64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agent_runtime_children w
+                 JOIN agent_runtime_jobs j ON j.run_id = w.run_id
+                 WHERE w.mode = 'background'
+                   AND w.session_id = ?1
+                   AND j.status NOT IN ('closed', 'cancelled', 'abandoned')",
+                [&self.session_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
         if active >= 4 {
             return Err(Error::Composition(
                 "session already owns four unsettled background runs".into(),
             ));
         }
         tx.execute(
-            "INSERT INTO agent_runtime_work_owners(work_id,run_id,session_id,origin_run_id,command_id,request_digest,kind)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![self.work_id, request.run_id, self.session_id, self.origin, self.command_id, hash, self.kind],
-        ).map_err(db_error)?;
+            "INSERT INTO agent_runtime_children(
+                 key, root_id, mode, work_id, run_id, session_id, origin_run_id, command_id, request_digest, kind, payload
+             ) VALUES(?1, ?2, 'background', ?3, ?2, ?4, ?5, ?6, ?7, ?8, '{}')",
+            params![
+                background_key(&self.work_id),
+                request.run_id,
+                self.work_id,
+                self.session_id,
+                self.origin,
+                self.command_id,
+                hash,
+                self.kind,
+            ],
+        )
+        .map_err(db_error)?;
         Ok(())
     }
 }
@@ -208,8 +217,9 @@ pub(super) fn session_of(
     run: &str,
 ) -> Result<Option<String>, Error> {
     tx.query_row(
-        "SELECT session_id FROM agent_runtime_session_turns WHERE run_id=?1
-         UNION ALL SELECT session_id FROM agent_runtime_work_owners WHERE run_id=?1",
+        "SELECT session_id FROM agent_runtime_session_turns WHERE run_id = ?1
+         UNION ALL
+         SELECT session_id FROM agent_runtime_children WHERE mode = 'background' AND run_id = ?1",
         [run],
         |row| row.get(0),
     )
@@ -220,7 +230,7 @@ pub(super) fn session_of(
 pub(super) fn logical_id(tx: &rusqlite::Transaction<'_>, run: &str) -> Result<String, Error> {
     let work: Option<String> = tx
         .query_row(
-            "SELECT work_id FROM agent_runtime_work_owners WHERE run_id=?1",
+            "SELECT work_id FROM agent_runtime_children WHERE mode = 'background' AND run_id = ?1",
             [run],
             |row| row.get(0),
         )
@@ -232,7 +242,7 @@ pub(super) fn logical_id(tx: &rusqlite::Transaction<'_>, run: &str) -> Result<St
 pub(super) fn resolve_run(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<String, Error> {
     let run: Option<String> = tx
         .query_row(
-            "SELECT run_id FROM agent_runtime_work_owners WHERE work_id=?1",
+            "SELECT run_id FROM agent_runtime_children WHERE mode = 'background' AND work_id = ?1",
             [id],
             |row| row.get(0),
         )
@@ -263,7 +273,10 @@ impl SqliteStore {
             let root = resolve_run(tx, &id)?;
             let exists: bool = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_runs WHERE run_id=?1)",
+                    "SELECT EXISTS(
+                        SELECT 1 FROM agent_runtime_jobs
+                        WHERE run_id = ?1 AND managed_payload IS NOT NULL
+                    )",
                     [&root],
                     |row| row.get(0),
                 )
@@ -274,7 +287,8 @@ impl SqliteStore {
             let mut stmt = tx
                 .prepare(
                     "SELECT root_id FROM agent_runtime_children
-                 WHERE json_extract(payload,'$.run_id')=?1 LIMIT 2",
+                     WHERE mode = 'attached' AND run_id = ?1
+                     LIMIT 2",
                 )
                 .map_err(db_error)?;
             let matches = stmt
@@ -302,7 +316,6 @@ impl RunSupervisor {
         mut request: jobs::ManagedRunRequest,
         system: &CompiledSystem,
         caller: Option<WorkCaller>,
-        live_revision: u64,
     ) -> Result<WorkAdmission, Error> {
         for field in [session, origin, command_id] {
             bounded_name(field)?;
@@ -337,7 +350,6 @@ impl RunSupervisor {
             command_id: command_id.into(),
             kind: kind.into(),
             caller,
-            live_revision,
         };
         let receipt = self
             .submit_owned_work(request, system, Some(ownership))
@@ -348,7 +360,8 @@ impl RunSupervisor {
             .transaction(move |tx| {
                 let origin: String = tx
                     .query_row(
-                        "SELECT origin_run_id FROM agent_runtime_work_owners WHERE run_id=?1",
+                        "SELECT origin_run_id FROM agent_runtime_children
+                         WHERE mode = 'background' AND run_id = ?1",
                         [lookup],
                         |row| row.get(0),
                     )

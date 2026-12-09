@@ -1194,7 +1194,7 @@
         }
       ],
       "mapping_note": "Native DTO and authorization remain authoritative; Session uses its typed control protocol.",
-      "summary": "Submit a durable Interject, NextTurn or user tool input to the original recipient."
+      "summary": "Submit a durable Interject, FollowUp or user tool input to the original recipient."
     },
     {
       "operation": "run.control",
@@ -1215,7 +1215,7 @@
         }
       ],
       "mapping_note": "Native DTO and authorization remain authoritative; Session uses its typed control protocol.",
-      "summary": "Submit a native control command: park, resume, update, or reconcile an uncertain effect."
+      "summary": "Submit a native control command: resume, approve, amend budget, reconcile an uncertain effect, or abandon."
     },
     {
       "operation": "run.recovery",

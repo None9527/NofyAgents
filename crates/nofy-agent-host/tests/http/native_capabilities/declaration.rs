@@ -15,7 +15,7 @@ fn declared(provider: &str, service: &str, allow: bool, cwd: &str) -> Value {
         .iter_mut()
         .find(|module| module["reference"]["id"] == "skills")
         .unwrap();
-    skills["factory"] = json!("tool.skills_scoped");
+    skills["factory"] = json!("tool.skills");
     skills["config"]["skills"][0]["allowed_tools"] = json!(["workspace-read"]);
     source["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"cwd","version":"1"},"factory":"binding.cwd","config":{"cwd":cwd}}));
     source["programs"]["chat"]["definition"]["bindings"] = json!([{"id":"cwd","version":"1"}]);
@@ -145,11 +145,7 @@ async fn declared_native_rules_are_pure_strict_and_leave_the_exact_factory_uncha
         Value::Null,
     )
     .await;
-    for name in [
-        "tool.skills_scoped",
-        "binding.cwd",
-        "resource.scope_program",
-    ] {
+    for name in ["tool.skills", "binding.cwd", "resource.scope_program"] {
         assert!(
             modules["factories"]
                 .as_array()

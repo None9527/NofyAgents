@@ -235,11 +235,13 @@ async fn composition_digest_index_migrates_legacy_db_idempotently_and_avoids_ful
 
     {
         let raw = Connection::open(&physical).unwrap();
-        raw.execute_batch("DROP TABLE agent_runtime_composition_digests")
-            .unwrap();
+        raw.execute_batch(
+            "DELETE FROM agent_runtime_retained_owners WHERE kind = 'composition_digest'",
+        )
+        .unwrap();
     }
 
-    // Reopen with admission: must idempotently create and backfill the digest index.
+    // Reopen with admission: must idempotently backfill the composition digest entries.
     let policy = Arc::new(Policy::default());
     let store = SqliteStore::open_with_admission(&path, policy.clone()).unwrap();
     let indexed_count: i64 = store
@@ -248,15 +250,22 @@ async fn composition_digest_index_migrates_legacy_db_idempotently_and_avoids_ful
             move |tx| {
                 let present: bool = tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agent_runtime_composition_digests WHERE digest=?1)",
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_retained_owners
+                            WHERE kind = 'composition_digest' AND key = ?1
+                         )",
                         [&digest],
                         |row| row.get(0),
                     )
                     .map_err(db_error)?;
-                assert!(present, "legacy composition digest must be backfilled");
+                assert!(present, "composition digest must be backfilled");
                 let mut stmt = tx
                     .prepare(
-                        "EXPLAIN QUERY PLAN SELECT EXISTS(SELECT 1 FROM agent_runtime_composition_digests WHERE digest=?1)",
+                        "EXPLAIN QUERY PLAN
+                         SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_retained_owners
+                            WHERE kind = 'composition_digest' AND key = ?1
+                         )",
                     )
                     .map_err(db_error)?;
                 let plan = stmt
@@ -266,11 +275,11 @@ async fn composition_digest_index_migrates_legacy_db_idempotently_and_avoids_ful
                     .map_err(db_error)?
                     .join("\n");
                 assert!(
-                    plan.contains("SEARCH agent_runtime_composition_digests"),
+                    plan.contains("SEARCH agent_runtime_retained_owners"),
                     "expected indexed PK search, got: {plan}"
                 );
                 tx.query_row(
-                    "SELECT COUNT(*) FROM agent_runtime_composition_digests",
+                    "SELECT COUNT(*) FROM agent_runtime_retained_owners WHERE kind = 'composition_digest'",
                     [],
                     |row| row.get(0),
                 )
@@ -287,7 +296,7 @@ async fn composition_digest_index_migrates_legacy_db_idempotently_and_avoids_ful
     let count_after_reopen: i64 = store
         .read_transaction(|tx| {
             tx.query_row(
-                "SELECT COUNT(*) FROM agent_runtime_composition_digests",
+                "SELECT COUNT(*) FROM agent_runtime_retained_owners WHERE kind = 'composition_digest'",
                 [],
                 |row| row.get(0),
             )
@@ -299,7 +308,7 @@ async fn composition_digest_index_migrates_legacy_db_idempotently_and_avoids_ful
 
     // Insert > 100_000 rows into a retention source table (`agent_runtime_mailbox`):
     // a write-tx full DB `read_sources` scan (max_rows = 100_000) would fail closed,
-    // whereas O(1) lookup against `agent_runtime_composition_digests` succeeds.
+    // whereas O(1) lookup against `agent_runtime_retained_owners` succeeds.
     {
         let raw = Connection::open(&physical).unwrap();
         raw.busy_timeout(Duration::from_secs(5)).unwrap();

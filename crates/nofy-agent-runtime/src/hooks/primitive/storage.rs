@@ -262,24 +262,62 @@ impl Scope {
         let event = self.event.clone();
         #[cfg(feature = "workflow")]
         let location = self.location.clone();
-        let source=control.guard.store.clone().transaction(move|tx| {
-            check_lease(tx,&control.guard.lease,control.guard.store.clock.now_ms())?;
-            #[cfg(feature="workflow")]
-            let found=location.map(|p|(p.key,p.composition,p.run_id.is_none()));
-            #[cfg(not(feature="workflow"))]
-            let found:Option<(String,String,bool)>=None;
-            let (key,composition,graph)=if let Some(found)=found {found}
-            else if event.scope.run_id==control.root {(control.guard.lease.key.clone(),control.composition.clone(),false)}
-            else {
-                let child_key=serde_json::to_string(&(&control.root,&event.scope.run_id)).map_err(db_error)?;
-                let payload:Option<String>=tx.query_row("SELECT payload FROM agent_runtime_children WHERE root_id=?1 AND key=?2",params![control.root,child_key],|r|r.get(0)).optional().map_err(db_error)?;
-                let child:crate::supervisor::ChildRunRecord=serde_json::from_str(&payload.ok_or_else(||checkpoint("Hook source is not a recorded descendant"))?).map_err(db_error)?;
-                (child.checkpoint_key.unwrap_or_else(||crate::state::checkpoint_key(&child.agent_name,&child.thread_id)),child.composition,false)
-            };
-            let cp=load(tx,&key)?.ok_or_else(||checkpoint("Hook source checkpoint missing"))?;
-            if cp.composition!=composition {return Err(checkpoint("Hook source composition changed"));}
-            Ok(Source {key,composition,graph,fingerprint:parent_fingerprint(&cp.state,&event)?})
-        }).await?;
+        let source = control
+            .guard
+            .store
+            .clone()
+            .transaction(move |tx| {
+                check_lease(tx, &control.guard.lease, control.guard.store.clock.now_ms())?;
+                #[cfg(feature = "workflow")]
+                let found = location.map(|p| (p.key, p.composition, p.run_id.is_none()));
+                #[cfg(not(feature = "workflow"))]
+                let found: Option<(String, String, bool)> = None;
+                let (key, composition, graph) = if let Some(found) = found {
+                    found
+                } else if event.scope.run_id == control.root {
+                    (
+                        control.guard.lease.key.clone(),
+                        control.composition.clone(),
+                        false,
+                    )
+                } else {
+                    let child_key = serde_json::to_string(&(&control.root, &event.scope.run_id))
+                        .map_err(db_error)?;
+                    let payload: Option<String> = tx
+                        .query_row(
+                            "SELECT payload FROM agent_runtime_children
+                         WHERE root_id = ?1 AND key = ?2 AND mode = 'attached'",
+                            params![control.root, child_key],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_error)?;
+                    let child: crate::supervisor::ChildRunRecord =
+                        serde_json::from_str(&payload.ok_or_else(|| {
+                            checkpoint("Hook source is not a recorded descendant")
+                        })?)
+                        .map_err(db_error)?;
+                    (
+                        child.checkpoint_key.unwrap_or_else(|| {
+                            crate::state::checkpoint_key(&child.agent_name, &child.thread_id)
+                        }),
+                        child.composition,
+                        false,
+                    )
+                };
+                let cp =
+                    load(tx, &key)?.ok_or_else(|| checkpoint("Hook source checkpoint missing"))?;
+                if cp.composition != composition {
+                    return Err(checkpoint("Hook source composition changed"));
+                }
+                Ok(Source {
+                    key,
+                    composition,
+                    graph,
+                    fingerprint: parent_fingerprint(&cp.state, &event)?,
+                })
+            })
+            .await?;
         Ok(Intent {
             id: effect_id(&self.event.id, &self.hook, &journal_key),
             root: self.control.root.clone(),

@@ -95,7 +95,6 @@ pub(super) fn router() -> Router<KernelHost> {
         .merge(crate::work::router())
         .route("/api/v1/runs", post(submit).get(list))
         .route("/api/v1/runs/{id}", get(inspect))
-        .route("/api/v1/runs/{id}/versions", get(versions))
         .route("/api/v1/runs/{id}/events", get(events))
         .route(
             "/api/v1/runs/{id}/stream",
@@ -203,39 +202,11 @@ pub(crate) async fn inspect_run(store: &SqliteStore, id: &str, view: RunView) ->
             json!({"operation":"run.inspect","arguments":{"run_id":id,"view":"full"}});
         return Ok(result);
     }
-    Ok(
-        json!({"run":run,"execution":store.execution_record(id).await?,
-        "children":store.children(id).await?,"parking":store.parking(id).await?,
-        "live":store.live_execution(id).await?.map(|live|live.info())}),
-    )
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VersionPage {
-    #[serde(default)]
-    after: u64,
-    #[serde(default = "version_limit")]
-    limit: usize,
-}
-fn version_limit() -> usize {
-    16
-}
-async fn versions(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(page): Query<VersionPage>,
-) -> Result<Json<Vec<LiveVersionInfo>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(
-        host.store
-            .live_versions(&id, page.after, page.limit)
-            .await?
-            .iter()
-            .map(LiveExecution::info)
-            .collect(),
-    ))
+    Ok(json!({
+        "run": run,
+        "execution": store.execution_record(id).await?,
+        "children": store.children(id).await?,
+    }))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -555,26 +526,7 @@ async fn action(
     Json(action): Json<ManagedAction>,
 ) -> Result<(StatusCode, Json<ManagedActionRecord>)> {
     host.auth.require(&headers, Scope::Execute)?;
-    let record = if let ManagedCommand::Transition { release, .. }
-    | ManagedCommand::UpdateModules { release, .. } = &action.command
-    {
-        // Exact replays must not require a release to be reactivated/reloaded.
-        if let Some(old) = host.store.managed_action(&action.command_id).await? {
-            if content_digest(&old.action)? != content_digest(&action)? {
-                return Err(HostError::Invalid("management command ID reused".into()));
-            }
-            old
-        } else {
-            let bundle = host.control.export(release).await?;
-            let registry = host.registry.clone();
-            let system = tokio::task::spawn_blocking(move || bundle.restore(&registry))
-                .await
-                .map_err(|e| HostError::Unavailable(e.to_string()))??;
-            host.supervisor.submit_transition(action, &system).await?
-        }
-    } else {
-        host.store.enqueue_managed_action(action).await?
-    };
+    let record = host.store.enqueue_managed_action(action).await?;
     host.wake.notify_one();
     Ok((StatusCode::ACCEPTED, Json(record)))
 }

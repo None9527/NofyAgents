@@ -179,7 +179,7 @@ fn setup(store: &SqliteStore, approval: bool, wait: bool, fail: bool, no_models:
     }
 }
 fn tool(setup: &Setup) -> CompiledToolRuntime {
-    compile_tools(serde_json::from_value(json!({"name":"tool-root","scope_identity":"hashed_v1","tool_packs":[r("effects")],"governance":[r("budget")],"bindings":[r("clear")]})).unwrap(),&setup.registry).unwrap()
+    compile_tools(serde_json::from_value(json!({"name":"tool-root","scope_identity":"hashed_v2","tool_packs":[r("effects")],"governance":[r("budget")],"bindings":[r("clear")]})).unwrap(),&setup.registry).unwrap()
 }
 fn call() -> ToolCall {
     ToolCall {

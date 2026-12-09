@@ -165,7 +165,8 @@ fn install(registry: &mut ModuleRegistry, id: &str, instance: ModuleInstance) {
         .unwrap();
 }
 struct Fixture {
-    compiled: Arc<CompiledAgent>,
+    compiled: Arc<nofy_agent_runtime::program::CompiledProgram>,
+    registry: ModuleRegistry,
     effects: Arc<AtomicUsize>,
     parents: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<ModelRequest>>>,
@@ -338,9 +339,13 @@ fn fixture(store: &SqliteStore, shape: &str, duration: Option<u64>) -> Fixture {
     if shape == "hook" {
         definition["hooks"] = json!([reference("hook")]);
     }
-    let compiled = compile_agent(serde_json::from_value(definition).unwrap(), &registry).unwrap();
+    let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &compile_agent(serde_json::from_value(definition).unwrap(), &registry).unwrap(),
+    )
+    .unwrap();
     Fixture {
         compiled: Arc::new(compiled),
+        registry,
         effects,
         parents,
         requests,
@@ -352,6 +357,50 @@ fn fixture(store: &SqliteStore, shape: &str, duration: Option<u64>) -> Fixture {
 }
 fn context() -> RunContext {
     RunContext::new("thread", "root")
+}
+async fn submit_root(store: &SqliteStore, fixture: &Fixture) {
+    RunSupervisor::new(store.clone())
+        .submit_program(
+            nofy_agent_runtime::supervisor::jobs::ProgramSubmission::for_program(
+                &fixture.compiled,
+                "thread",
+                "root",
+                Some(PendingInterjection {
+                    text: "start".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+}
+async fn control_root(
+    supervisor: &RunSupervisor,
+    store: &SqliteStore,
+    fixture: &Fixture,
+    control: RunControlCommand,
+) -> Result<RunOutcome, Error> {
+    let command_id = match &control {
+        RunControlCommand::ResumeChildCancel(c) => c.command_id.clone(),
+        RunControlCommand::RetryModel(c) => c.command_id.clone(),
+    };
+    store
+        .enqueue_managed_action(nofy_agent_runtime::supervisor::jobs::ManagedAction {
+            command_id: command_id.clone(),
+            run_id: "root".into(),
+            command: nofy_agent_runtime::supervisor::jobs::RunCommand::Control { control },
+        })
+        .await?;
+    let receipt = supervisor
+        .execute_managed_action(&fixture.registry, &command_id)
+        .await?;
+    if let Some(error) = receipt.error {
+        return Err(Error::Checkpoint(error));
+    }
+    receipt
+        .outcome
+        .ok_or_else(|| Error::Checkpoint("missing action outcome".into()))
 }
 async fn cancel_leaf(store: &SqliteStore, fixture: &Fixture) -> (InputAddress, u64) {
     tokio::time::timeout(
@@ -377,13 +426,12 @@ async fn cancel_leaf(store: &SqliteStore, fixture: &Fixture) -> (InputAddress, u
     (address, cursor)
 }
 async fn cancelled_fixture(store: &SqliteStore, fixture: &Fixture) -> (InputAddress, u64) {
+    submit_root(store, fixture).await;
     let worker_store = store.clone();
-    let compiled = fixture.compiled.clone();
-    let invocation = context();
-    let caller_cancel = invocation.cancel.clone();
+    let registry = fixture.registry.clone();
     let worker = tokio::spawn(async move {
         RunSupervisor::new(worker_store)
-            .execute(&compiled, RunInput::new("start"), invocation)
+            .execute_submitted(&registry, "root")
             .await
     });
     let result = cancel_leaf(store, fixture).await;
@@ -393,9 +441,8 @@ async fn cancelled_fixture(store: &SqliteStore, fixture: &Fixture) -> (InputAddr
             .unwrap()
             .unwrap()
             .unwrap(),
-        RunOutcome::Cancelled { .. }
+        Some(RunOutcome::Cancelled { .. })
     ));
-    assert!(!caller_cancel.is_cancelled());
     assert_eq!(
         store
             .children("root")
@@ -424,7 +471,7 @@ async fn explicit_child_cancel_resume_preserves_effects_hierarchy_and_total_quot
         let supervisor = RunSupervisor::new(store.clone());
         assert!(matches!(
             supervisor
-                .execute(&fixture.compiled, RunInput::resume(), context())
+                .execute_program(&fixture.compiled, RunInput::resume(), context())
                 .await
                 .unwrap(),
             RunOutcome::Cancelled { .. }
@@ -435,13 +482,13 @@ async fn explicit_child_cancel_resume_preserves_effects_hierarchy_and_total_quot
             address: address.clone(),
             through: cursor,
         };
-        let outcome = supervisor
-            .control(
-                &fixture.compiled,
-                RunControlCommand::ResumeChildCancel(command.clone()),
-                context(),
-            )
-            .await;
+        let outcome = control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone()),
+        )
+        .await;
         assert!(
             matches!(&outcome, Ok(RunOutcome::Completed { .. })),
             "{shape}: {outcome:?}"
@@ -481,31 +528,31 @@ async fn explicit_child_cancel_resume_preserves_effects_hierarchy_and_total_quot
             "{shape}"
         );
         assert_eq!(summary.active_children, 0, "{shape}");
-        supervisor
-            .control(
-                &fixture.compiled,
-                RunControlCommand::ResumeChildCancel(command.clone()),
-                context(),
-            )
-            .await
-            .unwrap();
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(fixture.requests.lock().unwrap().len(), 3);
         let mut invalid = command;
         invalid.through += 1;
         assert!(
-            supervisor
-                .control(
-                    &fixture.compiled,
-                    RunControlCommand::ResumeChildCancel(invalid),
-                    context()
-                )
-                .await
-                .is_err()
+            control_root(
+                &supervisor,
+                &store,
+                &fixture,
+                RunControlCommand::ResumeChildCancel(invalid),
+            )
+            .await
+            .is_err()
         );
         let ack: bool = rusqlite::Connection::open(&path)
             .unwrap()
             .query_row(
-                "SELECT acknowledged FROM agent_runtime_cancel WHERE sequence=?1",
+                "SELECT acknowledged FROM agent_runtime_commands WHERE kind = 'cancel' AND sequence = ?1",
                 [cursor],
                 |r| r.get(0),
             )
@@ -537,21 +584,21 @@ async fn an_old_cancel_resume_never_acknowledges_a_newer_cancel() {
         through: first,
     };
     assert!(matches!(
-        supervisor
-            .control(
-                &fixture.compiled,
-                RunControlCommand::ResumeChildCancel(old.clone()),
-                context()
-            )
-            .await
-            .unwrap(),
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(old.clone()),
+        )
+        .await
+        .unwrap(),
         RunOutcome::Cancelled { .. }
     ));
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     let sql = rusqlite::Connection::open(&path).unwrap();
     let ack: bool = sql
         .query_row(
-            "SELECT acknowledged FROM agent_runtime_cancel WHERE sequence=?1",
+            "SELECT acknowledged FROM agent_runtime_commands WHERE kind = 'cancel' AND sequence = ?1",
             [second],
             |r| r.get(0),
         )
@@ -563,24 +610,24 @@ async fn an_old_cancel_resume_never_acknowledges_a_newer_cancel() {
         through: second,
     };
     assert!(matches!(
-        supervisor
-            .control(
-                &fixture.compiled,
-                RunControlCommand::ResumeChildCancel(new),
-                context()
-            )
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
-    ));
-    supervisor
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(old),
-            context(),
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(new),
         )
         .await
-        .unwrap();
+        .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(old),
+    )
+    .await
+    .unwrap();
     assert_eq!(fixture.requests.lock().unwrap().len(), 3);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
 }
@@ -596,14 +643,15 @@ async fn cancel_resume_cannot_replay_an_uncertain_primitive() {
         address,
         through: cursor,
     };
-    let outcome = RunSupervisor::new(store.clone())
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(command),
-            context(),
-        )
-        .await
-        .unwrap();
+    let supervisor = RunSupervisor::new(store.clone());
+    let outcome = control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(command),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, RunOutcome::Paused { .. }), "{outcome:?}");
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -616,14 +664,15 @@ async fn cancelled_child_without_its_first_checkpoint_initializes_once_after_con
     let store = SqliteStore::open(&path).unwrap();
     let fixture = fixture(&store, "direct", None);
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("CREATE TRIGGER cancel_first_child AFTER INSERT ON agent_runtime_children WHEN json_extract(NEW.payload,'$.agent_name')='leaf' BEGIN INSERT INTO agent_runtime_cancel(address,command_id,acknowledged) VALUES(json_object('root_run_id',json_extract(NEW.payload,'$.root_run_id'),'run_id',json_extract(NEW.payload,'$.run_id'),'thread_id',json_extract(NEW.payload,'$.thread_id'),'agent',json_extract(NEW.payload,'$.agent_name')),'cancel-before-checkpoint',0); END;").unwrap();
+    sql.execute_batch("CREATE TRIGGER cancel_first_child AFTER INSERT ON agent_runtime_children WHEN json_extract(NEW.payload,'$.agent_name')='leaf' BEGIN INSERT INTO agent_runtime_commands(scope,command_id,run_id,kind,address,acknowledged,digest,payload) VALUES('cancel','cancel-before-checkpoint',json_extract(NEW.payload,'$.root_run_id'),'cancel',json_object('root_run_id',json_extract(NEW.payload,'$.root_run_id'),'run_id',json_extract(NEW.payload,'$.run_id'),'thread_id',json_extract(NEW.payload,'$.thread_id'),'agent',json_extract(NEW.payload,'$.agent_name')),0,'d','{}'); END;").unwrap();
+    submit_root(&store, &fixture).await;
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&fixture.compiled, RunInput::new("start"), context())
+            .execute_submitted(&fixture.registry, "root")
             .await
             .unwrap(),
-        RunOutcome::Cancelled { .. }
+        Some(RunOutcome::Cancelled { .. })
     ));
     let child = store
         .children("root")
@@ -643,7 +692,7 @@ async fn cancelled_child_without_its_first_checkpoint_initializes_once_after_con
     assert!(fixture.requests.lock().unwrap().is_empty());
     let cursor = sql
         .query_row(
-            "SELECT sequence FROM agent_runtime_cancel WHERE command_id='cancel-before-checkpoint'",
+            "SELECT sequence FROM agent_runtime_commands WHERE kind = 'cancel' AND command_id = 'cancel-before-checkpoint'",
             [],
             |r| r.get(0),
         )
@@ -655,17 +704,17 @@ async fn cancelled_child_without_its_first_checkpoint_initializes_once_after_con
         agent: child.agent_name,
     };
     fixture.release.notify_one();
-    let outcome = supervisor
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
-                command_id: "start-cancelled-child".into(),
-                address,
-                through: cursor,
-            }),
-            context(),
-        )
-        .await;
+    let outcome = control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
+            command_id: "start-cancelled-child".into(),
+            address,
+            through: cursor,
+        }),
+    )
+    .await;
     assert!(
         matches!(&outcome, Ok(RunOutcome::Completed { .. })),
         "{outcome:?}"
@@ -687,14 +736,15 @@ async fn child_cancel_ack_survives_expired_root_deadline_without_model_or_tool_i
         address,
         through: cursor,
     };
-    let outcome = RunSupervisor::new(store.clone())
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(command),
-            context(),
-        )
-        .await
-        .unwrap();
+    let supervisor = RunSupervisor::new(store.clone());
+    let outcome = control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(command),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, RunOutcome::BudgetExceeded { .. }));
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
@@ -702,7 +752,7 @@ async fn child_cancel_ack_survives_expired_root_deadline_without_model_or_tool_i
     let ack: bool = rusqlite::Connection::open(&path)
         .unwrap()
         .query_row(
-            "SELECT acknowledged FROM agent_runtime_cancel WHERE sequence=?1",
+            "SELECT acknowledged FROM agent_runtime_commands WHERE kind = 'cancel' AND sequence = ?1",
             [cursor],
             |r| r.get(0),
         )
@@ -733,7 +783,7 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
         address,
         through: cursor,
     };
-    let before = serde_json::to_value(store.record("root").await.unwrap()).unwrap();
+    let before = serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap();
     for variant in 0..7 {
         let mut invalid = command.clone();
         invalid.command_id = format!("invalid-{variant}");
@@ -747,31 +797,31 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
             _ => invalid.command_id.clear(),
         }
         assert!(
-            supervisor
-                .control(
-                    &fixture.compiled,
-                    RunControlCommand::ResumeChildCancel(invalid),
-                    context()
-                )
-                .await
-                .is_err()
+            control_root(
+                &supervisor,
+                &store,
+                &fixture,
+                RunControlCommand::ResumeChildCancel(invalid),
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
-            serde_json::to_value(store.record("root").await.unwrap()).unwrap(),
+            serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap(),
             before
         );
     }
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
-    supervisor
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(command.clone()),
-            context(),
-        )
-        .await
-        .unwrap();
-    let complete = serde_json::to_value(store.record("root").await.unwrap()).unwrap();
+    control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(command.clone()),
+    )
+    .await
+    .unwrap();
+    let complete = serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap();
     let conflict = ModelRetryCommand {
         command_id: command.command_id,
         ticket: ModelRetryTicket {
@@ -784,17 +834,17 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
         },
     };
     assert!(
-        supervisor
-            .control(
-                &fixture.compiled,
-                RunControlCommand::RetryModel(conflict),
-                context()
-            )
-            .await
-            .is_err()
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::RetryModel(conflict),
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
-        serde_json::to_value(store.record("root").await.unwrap()).unwrap(),
+        serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap(),
         complete
     );
     assert_eq!(fixture.requests.lock().unwrap().len(), 3);
@@ -808,20 +858,21 @@ async fn lost_cancel_ack_resumes_accepted_authority_after_database_reopen() {
     let fixture = fixture(&store, "direct", None);
     let (address, cursor) = cancelled_fixture(&store, &fixture).await;
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("CREATE TRIGGER lose_cancel_ack BEFORE UPDATE ON agent_runtime_cancel WHEN NEW.acknowledged=1 BEGIN SELECT RAISE(ABORT,'lost cancel ack'); END;").unwrap();
+    sql.execute_batch("CREATE TRIGGER lose_cancel_ack BEFORE UPDATE ON agent_runtime_commands WHEN NEW.kind = 'cancel' AND NEW.acknowledged = 1 BEGIN SELECT RAISE(ABORT,'lost cancel ack'); END;").unwrap();
     let command = ChildCancelResumeCommand {
         command_id: "durable-cancel-confirmation".into(),
         address,
         through: cursor,
     };
+    let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
-        RunSupervisor::new(store.clone())
-            .control(
-                &fixture.compiled,
-                RunControlCommand::ResumeChildCancel(command),
-                context()
-            )
-            .await,
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command),
+        )
+        .await,
         Err(Error::Checkpoint(_))
     ));
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
@@ -830,7 +881,7 @@ async fn lost_cancel_ack_resumes_accepted_authority_after_database_reopen() {
     let reopened = RunSupervisor::new(SqliteStore::open(&path).unwrap());
     assert!(matches!(
         reopened
-            .execute(&fixture.compiled, RunInput::resume(), context())
+            .execute_program(&fixture.compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -844,13 +895,14 @@ async fn pending_cancel_of_an_already_paused_child_can_be_confirmed_without_a_sp
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let fixture = fixture(&store, "approval", None);
+    submit_root(&store, &fixture).await;
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&fixture.compiled, RunInput::new("start"), context())
+            .execute_submitted(&fixture.registry, "root")
             .await
             .unwrap(),
-        RunOutcome::Paused { .. }
+        Some(RunOutcome::Paused { .. })
     ));
     let target = store
         .children("root")
@@ -869,18 +921,18 @@ async fn pending_cancel_of_an_already_paused_child_can_be_confirmed_without_a_sp
     let cursor = store.cancel(&address, "cancel-while-paused").await.unwrap();
     fixture.approval.store(true, Ordering::SeqCst);
     fixture.release.notify_one();
-    let outcome = supervisor
-        .control(
-            &fixture.compiled,
-            RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
-                command_id: "continue-paused-child".into(),
-                address,
-                through: cursor,
-            }),
-            context(),
-        )
-        .await
-        .unwrap();
+    let outcome = control_root(
+        &supervisor,
+        &store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(ChildCancelResumeCommand {
+            command_id: "continue-paused-child".into(),
+            address,
+            through: cursor,
+        }),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outcome, RunOutcome::Completed { .. }));
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
@@ -918,18 +970,18 @@ async fn child_cancel_process_worker() {
         }
         "authorize" => {
             let sql = rusqlite::Connection::open(&path).unwrap();
-            sql.execute_batch("CREATE TRIGGER lose_cancel_ack BEFORE UPDATE ON agent_runtime_cancel WHEN NEW.acknowledged=1 BEGIN SELECT RAISE(ABORT,'lost cancel ack'); END;").unwrap();
+            sql.execute_batch("CREATE TRIGGER lose_cancel_ack BEFORE UPDATE ON agent_runtime_commands WHEN NEW.kind = 'cancel' AND NEW.acknowledged = 1 BEGIN SELECT RAISE(ABORT,'lost cancel ack'); END;").unwrap();
             let command =
                 serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                     .unwrap();
             assert!(matches!(
-                supervisor
-                    .control(
-                        &fixture.compiled,
-                        RunControlCommand::ResumeChildCancel(command),
-                        context()
-                    )
-                    .await,
+                control_root(
+                    &supervisor,
+                    &store,
+                    &fixture,
+                    RunControlCommand::ResumeChildCancel(command),
+                )
+                .await,
                 Err(Error::Checkpoint(_))
             ));
             sql.execute_batch("DROP TRIGGER lose_cancel_ack").unwrap();
@@ -938,10 +990,10 @@ async fn child_cancel_process_worker() {
             fixture.release.notify_one();
             assert!(matches!(
                 supervisor
-                    .execute(&fixture.compiled, RunInput::resume(), context())
+                    .execute_submitted(&fixture.registry, "root")
                     .await
                     .unwrap(),
-                RunOutcome::Completed { .. }
+                Some(RunOutcome::Completed { .. })
             ));
             let previous: Value =
                 serde_json::from_slice(&std::fs::read(directory.join("request.json")).unwrap())
@@ -967,14 +1019,14 @@ async fn child_cancel_process_worker() {
                 serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                     .unwrap();
             assert!(matches!(
-                supervisor
-                    .control(
-                        &fixture.compiled,
-                        RunControlCommand::ResumeChildCancel(command),
-                        context()
-                    )
-                    .await
-                    .unwrap(),
+                control_root(
+                    &supervisor,
+                    &store,
+                    &fixture,
+                    RunControlCommand::ResumeChildCancel(command),
+                )
+                .await
+                .unwrap(),
                 RunOutcome::Completed { .. }
             ));
         }

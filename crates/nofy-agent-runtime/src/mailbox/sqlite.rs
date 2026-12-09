@@ -13,7 +13,7 @@ fn recipient(
 ) -> Result<(String, String), Error> {
     let (thread_key, payload): (String, String) = tx
         .query_row(
-            "SELECT thread_key,payload FROM agent_runtime_runs WHERE id=?1",
+            "SELECT thread_key, payload FROM agent_runtime_runs WHERE id = ?1",
             [&address.root_run_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -29,7 +29,7 @@ fn recipient(
         }
         let current: String = tx
             .query_row(
-                "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+                "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
                 [&thread_key],
                 |row| row.get(0),
             )
@@ -55,7 +55,7 @@ fn recipient(
             serde_json::to_string(&(&address.root_run_id, &address.run_id)).map_err(db_error)?;
         let payload: String = tx
             .query_row(
-                "SELECT payload FROM agent_runtime_children WHERE key=?1",
+                "SELECT payload FROM agent_runtime_children WHERE key = ?1 AND mode = 'attached'",
                 [key],
                 |row| row.get(0),
             )
@@ -115,33 +115,70 @@ impl MailboxSender for SqliteStore {
         let digest = envelope.fingerprint()?;
         let address = envelope.address.key()?;
         let payload = serde_json::to_string(&envelope).map_err(db_error)?;
-        let clock = self.clock.clone();
         self.transaction(move |tx| {
             // Existing receipts remain inspectable/idempotent after a newer turn
             // starts, but no new input may target the superseded run.
             recipient(tx, &envelope.address, false, true)?;
-            let old = tx.query_row("SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE address=?1 AND input_id=?2", params![address,envelope.input_id], read_row).optional().map_err(db_error)?;
+            let old = tx
+                .query_row(
+                    "SELECT sequence, digest, payload, status, reason
+                     FROM agent_runtime_mailbox
+                     WHERE address = ?1 AND input_id = ?2",
+                    params![address, envelope.input_id],
+                    read_row,
+                )
+                .optional()
+                .map_err(db_error)?;
             if let Some(old) = old {
                 let old = decode(old)?;
-                if old.digest != digest { return Err(Error::Checkpoint("input ID reused with different payload".into())); }
+                if old.digest != digest {
+                    return Err(Error::Checkpoint(
+                        "input ID reused with different payload".into(),
+                    ));
+                }
                 return Ok(old);
             }
             let (_, status) = recipient(tx, &envelope.address, true, true)?;
-            if terminal(&status) && !matches!(envelope.input, MailInput::NextTurn { .. }) {
-                return Err(Error::Checkpoint("completed run accepts queued next turns only".into()));
+            if terminal(&status) {
+                return Err(Error::Checkpoint(
+                    "completed run does not accept in-turn mailbox inputs; submit a new turn"
+                        .into(),
+                ));
             }
-            let (total, pending, bytes): (u64, u64, u64) = tx.query_row(
-                "SELECT COUNT(*),COALESCE(SUM(status IN ('pending','claimed')),0),COALESCE(SUM(CASE WHEN status IN ('pending','claimed') THEN length(CAST(payload AS BLOB)) ELSE 0 END),0) FROM agent_runtime_mailbox WHERE address=?1",
-                [&address], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).map_err(db_error)?;
-            if total >= 8192 || pending >= 1024 || bytes.saturating_add(payload.len() as u64) > 8 * 1024 * 1024 {
+            let (total, pending, bytes): (u64, u64, u64) = tx
+                .query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(status IN ('pending', 'claimed')), 0),
+                            COALESCE(SUM(CASE WHEN status IN ('pending', 'claimed')
+                                THEN length(CAST(payload AS BLOB)) ELSE 0 END), 0)
+                     FROM agent_runtime_mailbox
+                     WHERE address = ?1",
+                    [&address],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(db_error)?;
+            if total >= 8192
+                || pending >= 1024
+                || bytes.saturating_add(payload.len() as u64) > 8 * 1024 * 1024
+            {
                 return Err(Error::Checkpoint("mailbox capacity exceeded".into()));
             }
-            tx.execute("INSERT INTO agent_runtime_mailbox(address,input_id,digest,payload,status) VALUES(?1,?2,?3,?4,'pending')", params![address,envelope.input_id,digest,payload]).map_err(db_error)?;
-            let sequence=u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
-            crate::supervisor::jobs::enqueue_next_turn(tx,&envelope,sequence,&digest,clock.now_ms())?;
-            Ok(MailDelivery { sequence, digest, envelope, status: InputStatus::Pending, reason: None })
-        }).await
+            tx.execute(
+                "INSERT INTO agent_runtime_mailbox(address, input_id, digest, payload, status)
+                 VALUES(?1, ?2, ?3, ?4, 'pending')",
+                params![address, envelope.input_id, digest, payload],
+            )
+            .map_err(db_error)?;
+            let sequence = u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
+            Ok(MailDelivery {
+                sequence,
+                digest,
+                envelope,
+                status: InputStatus::Pending,
+                reason: None,
+            })
+        })
+        .await
     }
     async fn input_status(
         &self,
@@ -153,9 +190,19 @@ impl MailboxSender for SqliteStore {
         let input_id = input_id.to_string();
         self.transaction(move |tx| {
             recipient(tx, &address, false, true)?;
-            tx.query_row("SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE address=?1 AND input_id=?2", params![key,input_id],read_row)
-                .optional().map_err(db_error)?.map(decode).transpose()
-        }).await
+            tx.query_row(
+                "SELECT sequence, digest, payload, status, reason
+                 FROM agent_runtime_mailbox
+                 WHERE address = ?1 AND input_id = ?2",
+                params![key, input_id],
+                read_row,
+            )
+            .optional()
+            .map_err(db_error)?
+            .map(decode)
+            .transpose()
+        })
+        .await
     }
     async fn cancel(&self, address: &InputAddress, command_id: &str) -> Result<u64, Error> {
         let address = address.clone();
@@ -177,7 +224,8 @@ pub(crate) fn cancel_in_transaction(
     recipient(tx, address, false, false)?;
     let old = tx
         .query_row(
-            "SELECT sequence FROM agent_runtime_cancel WHERE address=?1 AND command_id=?2",
+            "SELECT sequence FROM agent_runtime_commands
+             WHERE scope = ?1 AND command_id = ?2 AND kind = 'cancel'",
             params![key, command_id],
             |row| row.get(0),
         )
@@ -192,7 +240,7 @@ pub(crate) fn cancel_in_transaction(
     }
     let total: u64 = tx
         .query_row(
-            "SELECT COUNT(*) FROM agent_runtime_cancel WHERE address=?1",
+            "SELECT COUNT(*) FROM agent_runtime_commands WHERE scope = ?1 AND kind = 'cancel'",
             [&key],
             |row| row.get(0),
         )
@@ -200,9 +248,14 @@ pub(crate) fn cancel_in_transaction(
     if total >= 8192 {
         return Err(Error::Checkpoint("cancel journal capacity exceeded".into()));
     }
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{key}:{command_id}").as_bytes())
+    );
     tx.execute(
-        "INSERT INTO agent_runtime_cancel(address,command_id) VALUES(?1,?2)",
-        params![key, command_id],
+        "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, address, acknowledged, digest, payload)
+         VALUES(?1, ?2, ?3, 'cancel', ?1, 0, ?4, '{}')",
+        params![key, command_id, address.root_run_id, digest],
     )
     .map_err(db_error)?;
     u64::try_from(tx.last_insert_rowid()).map_err(db_error)
@@ -225,27 +278,49 @@ impl InputInbox for GuardedCheckpointer {
         let key = address.key()?;
         let lease = self.lease.clone();
         let clock = self.store.clock.clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            let (root_key, status) = recipient(tx,&address,true,true)?;
-            if root_key != lease.key { return Err(Error::Checkpoint("mailbox claim belongs to another root lease".into())); }
-            if kind == InputKind::NextTurn && !terminal(&status) { return Ok(None); }
-            let mut statement = tx.prepare("SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE address=?1 AND status IN ('pending','claimed') ORDER BY sequence").map_err(db_error)?;
-            let rows = statement.query_map([&key],read_row).map_err(db_error)?;
-            let mut selected = None;
-            for row in rows {
-                let candidate = decode(row.map_err(db_error)?)?;
-                let candidate_kind = candidate.envelope.input.kind();
-                if candidate_kind == kind { selected = Some(candidate); break; }
-                // Steering and follow-up have separate queues. A next-turn or
-                // explicit Tool command remains an ordering barrier.
-                if candidate_kind == InputKind::NextTurn || candidate_kind == InputKind::Tool || kind == InputKind::NextTurn { break; }
-            }
-            let Some(mut head) = selected else { return Ok(None); };
-            tx.execute("UPDATE agent_runtime_mailbox SET status='claimed' WHERE sequence=?1",[head.sequence]).map_err(db_error)?;
-            head.status = InputStatus::Claimed;
-            Ok(Some(head))
-        }).await
+        self.store
+            .transaction(move |tx| {
+                check_lease(tx, &lease, clock.now_ms())?;
+                let (root_key, _) = recipient(tx, &address, true, true)?;
+                if root_key != lease.key {
+                    return Err(Error::Checkpoint(
+                        "mailbox claim belongs to another root lease".into(),
+                    ));
+                }
+                let mut statement = tx
+                    .prepare(
+                        "SELECT sequence, digest, payload, status, reason
+                         FROM agent_runtime_mailbox
+                         WHERE address = ?1 AND status IN ('pending', 'claimed')
+                         ORDER BY sequence",
+                    )
+                    .map_err(db_error)?;
+                let rows = statement.query_map([&key], read_row).map_err(db_error)?;
+                let mut selected = None;
+                for row in rows {
+                    let candidate = decode(row.map_err(db_error)?)?;
+                    let candidate_kind = candidate.envelope.input.kind();
+                    if candidate_kind == kind {
+                        selected = Some(candidate);
+                        break;
+                    }
+                    // Steering and follow-up have separate queues; explicit Tool commands act as barriers.
+                    if candidate_kind == InputKind::Tool {
+                        break;
+                    }
+                }
+                let Some(mut head) = selected else {
+                    return Ok(None);
+                };
+                tx.execute(
+                    "UPDATE agent_runtime_mailbox SET status = 'claimed' WHERE sequence = ?1",
+                    [head.sequence],
+                )
+                .map_err(db_error)?;
+                head.status = InputStatus::Claimed;
+                Ok(Some(head))
+            })
+            .await
     }
     async fn acknowledge(
         &self,
@@ -259,45 +334,117 @@ impl InputInbox for GuardedCheckpointer {
         let delivery = delivery.clone();
         let lease = self.lease.clone();
         let clock = self.store.clock.clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            let (root_key, _) = recipient(tx,&delivery.envelope.address,true,true)?;
-            if root_key != lease.key { return Err(Error::Checkpoint("mailbox ack belongs to another root lease".into())); }
-            let old = decode(tx.query_row("SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE sequence=?1",[delivery.sequence],read_row).map_err(db_error)?)?;
-            if old.digest != delivery.digest { return Err(Error::Checkpoint("mailbox ack payload mismatch".into())); }
-            let expected = if rejection.is_some() { InputStatus::Rejected } else { InputStatus::Delivered };
-            if old.status == expected && old.reason == rejection { return Ok(()); }
-            if old.status != InputStatus::Claimed { return Err(Error::Checkpoint("input ack requires the original claimed delivery".into())); }
-            let status = if rejection.is_some() { "rejected" } else { "delivered" };
-            tx.execute("UPDATE agent_runtime_mailbox SET status=?1,reason=?2 WHERE sequence=?3",params![status,rejection,delivery.sequence]).map_err(db_error)?;
-            Ok(())
-        }).await
+        self.store
+            .transaction(move |tx| {
+                check_lease(tx, &lease, clock.now_ms())?;
+                let (root_key, _) = recipient(tx, &delivery.envelope.address, true, true)?;
+                if root_key != lease.key {
+                    return Err(Error::Checkpoint(
+                        "mailbox ack belongs to another root lease".into(),
+                    ));
+                }
+                let old = decode(
+                    tx.query_row(
+                        "SELECT sequence, digest, payload, status, reason
+                         FROM agent_runtime_mailbox
+                         WHERE sequence = ?1",
+                        [delivery.sequence],
+                        read_row,
+                    )
+                    .map_err(db_error)?,
+                )?;
+                if old.digest != delivery.digest {
+                    return Err(Error::Checkpoint("mailbox ack payload mismatch".into()));
+                }
+                let expected = if rejection.is_some() {
+                    InputStatus::Rejected
+                } else {
+                    InputStatus::Delivered
+                };
+                if old.status == expected && old.reason == rejection {
+                    return Ok(());
+                }
+                if old.status != InputStatus::Claimed {
+                    return Err(Error::Checkpoint(
+                        "input ack requires the original claimed delivery".into(),
+                    ));
+                }
+                let status = if rejection.is_some() {
+                    "rejected"
+                } else {
+                    "delivered"
+                };
+                tx.execute(
+                    "UPDATE agent_runtime_mailbox SET status = ?1, reason = ?2 WHERE sequence = ?3",
+                    params![status, rejection, delivery.sequence],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
     }
     async fn pending_cancel(&self, address: &InputAddress) -> Result<Option<u64>, Error> {
         let address = address.clone();
         let key = address.key()?;
         let lease = self.lease.clone();
         let clock = self.store.clock.clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            let (root_key, _) = recipient(tx,&address,true,false)?;
-            if root_key != lease.key { return Err(Error::Checkpoint("cancel read belongs to another root lease".into())); }
-            tx.query_row("SELECT MAX(sequence) FROM agent_runtime_cancel WHERE address=?1 AND acknowledged=0",[key],|row|row.get(0)).map_err(db_error)
-        }).await
+        self.store
+            .transaction(move |tx| {
+                check_lease(tx, &lease, clock.now_ms())?;
+                let (root_key, _) = recipient(tx, &address, true, false)?;
+                if root_key != lease.key {
+                    return Err(Error::Checkpoint(
+                        "cancel read belongs to another root lease".into(),
+                    ));
+                }
+                tx.query_row(
+                    "SELECT MAX(sequence) FROM agent_runtime_commands
+                     WHERE kind = 'cancel' AND address = ?1 AND acknowledged = 0",
+                    [key],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+            })
+            .await
     }
     async fn acknowledge_cancel(&self, address: &InputAddress, through: u64) -> Result<(), Error> {
         let address = address.clone();
         let key = address.key()?;
         let lease = self.lease.clone();
         let clock = self.store.clock.clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            let (root_key, _) = recipient(tx,&address,true,false)?;
-            if root_key != lease.key { return Err(Error::Checkpoint("cancel ack belongs to another root lease".into())); }
-            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_cancel WHERE address=?1 AND sequence=?2)",params![key,through],|row|row.get(0)).map_err(db_error)?;
-            if !exists { return Err(Error::Checkpoint("cancel resume cursor does not exist for this recipient".into())); }
-            tx.execute("UPDATE agent_runtime_cancel SET acknowledged=1 WHERE address=?1 AND sequence<=?2",params![key,through]).map_err(db_error)?;
-            Ok(())
-        }).await
+        self.store
+            .transaction(move |tx| {
+                check_lease(tx, &lease, clock.now_ms())?;
+                let (root_key, _) = recipient(tx, &address, true, false)?;
+                if root_key != lease.key {
+                    return Err(Error::Checkpoint(
+                        "cancel ack belongs to another root lease".into(),
+                    ));
+                }
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_commands
+                            WHERE kind = 'cancel' AND address = ?1 AND sequence = ?2
+                        )",
+                        params![key, through],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                if !exists {
+                    return Err(Error::Checkpoint(
+                        "cancel resume cursor does not exist for this recipient".into(),
+                    ));
+                }
+                tx.execute(
+                    "UPDATE agent_runtime_commands
+                     SET acknowledged = 1
+                     WHERE kind = 'cancel' AND address = ?1 AND sequence <= ?2",
+                    params![key, through],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
     }
 }

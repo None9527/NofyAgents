@@ -31,13 +31,10 @@ impl RunSupervisor {
         lease: &Lease,
     ) -> Result<(), Error> {
         use crate::program::ProgramSnapshot;
-        let primitive_host = match &compiled.snapshot {
-            RunSnapshot::Agent(_) => true,
-            RunSnapshot::Program(snapshot) => matches!(
-                &snapshot.program,
-                ProgramSnapshot::Agent { .. } | ProgramSnapshot::Tool { .. }
-            ),
-        };
+        let primitive_host = matches!(
+            &compiled.snapshot.program,
+            ProgramSnapshot::Agent { .. } | ProgramSnapshot::Tool { .. }
+        );
         if !primitive_host {
             return Err(Error::Checkpoint(
                 "reconcile the primitive inside this root controller".into(),
@@ -87,10 +84,23 @@ impl RunSupervisor {
         self.store.transaction(move |tx| {
             check_lease(tx, &lease, clock.now_ms())?;
             jobs::ensure_thread_open(tx, &lease.key)?;
-            let active: Option<String> = tx.query_row("SELECT active_run FROM agent_runtime_threads WHERE key=?1",[&lease.key],|r|r.get(0)).optional().map_err(db_error)?;
+            let active: Option<String> = tx
+                .query_row(
+                    "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
+                    [&lease.key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
             if active.as_deref() != Some(&root_id) { return Err(Error::Checkpoint("root no longer owns this thread".into())); }
             let key = key(&root_id, &root_id, receipt.model_sequence, &receipt.call.id);
-            let candidate = ChildReconciliation {child_run_id:root_id.clone(),model_sequence:Some(receipt.model_sequence),call:receipt.call,result:receipt.result,is_error:receipt.is_error};
+            let candidate = ChildReconciliation {
+                child_run_id: root_id.clone(),
+                model_sequence: receipt.model_sequence,
+                call: receipt.call,
+                result: receipt.result,
+                is_error: receipt.is_error,
+            };
             let old: Option<String> = tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1",[&key],|r|r.get(0)).optional().map_err(db_error)?;
             if let Some(old) = old {
                 let old: Saved = serde_json::from_str(&old).map_err(db_error)?;
@@ -102,7 +112,12 @@ impl RunSupervisor {
             let count:u64 = tx.query_row("SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id=?1",[&root_id],|r|r.get(0)).map_err(db_error)?;
             if count >= 8192 { return Err(Error::Checkpoint("root reconciliation receipt capacity exceeded".into())); }
             let call_id = candidate.call.id.clone();
-            let saved = Saved {model_sequence:candidate.model_sequence.expect("explicit epoch"),receipt:candidate,thread_id:root.thread_id,composition:root.composition};
+            let saved = Saved {
+                model_sequence: candidate.model_sequence,
+                receipt: candidate,
+                thread_id: root.thread_id,
+                composition: root.composition,
+            };
             tx.execute("INSERT INTO agent_runtime_reconciliations(key,root_id,child_id,call_id,payload) VALUES(?1,?2,?2,?3,?4)",params![key,root_id,call_id,serde_json::to_string(&saved).map_err(db_error)?]).map_err(db_error)?;
             Ok(())
         }).await

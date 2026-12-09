@@ -1,5 +1,5 @@
 #![cfg(feature = "sqlite")]
-use nofy_agent_runtime::compile::{AgentDocument, CompiledAgent, compile_document};
+use nofy_agent_runtime::compile::{AgentDocument, compile_document};
 use nofy_agent_runtime::durable::{Clock, SqliteStore};
 use nofy_agent_runtime::registry::*;
 use nofy_agent_runtime::supervisor::{ChildReconciliation, DurableApprovalPolicy, RunSupervisor};
@@ -227,13 +227,16 @@ fn host_with_effect(
         .unwrap();
     registry
 }
-fn compile(host: &ModuleRegistry) -> CompiledAgent {
-    let document:AgentDocument=serde_json::from_value(json!({"modules":[
+fn compile(host: &ModuleRegistry) -> nofy_agent_runtime::program::CompiledProgram {
+    let document: AgentDocument = serde_json::from_value(json!({"modules":[
         {"reference":{"id":"model","version":"1"},"factory":"host.model","config":{}},
         {"reference":{"id":"prompt","version":"1"},"factory":"prompt.static","config":{"text":"root"}},
         {"reference":{"id":"tools","version":"1"},"factory":"host.tools","config":{}}
     ],"agent":{"name":"parent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_packs":[{"id":"tools","version":"1"}]}})).unwrap();
-    compile_document(document, host).unwrap()
+    nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &compile_document(document, host).unwrap(),
+    )
+    .unwrap()
 }
 fn context() -> RunContext {
     RunContext::new("thread", "run")
@@ -258,7 +261,7 @@ fn process_worker() {
                 compile(&registry)
             } else {
                 store
-                    .record("run")
+                    .execution_record("run")
                     .await
                     .unwrap()
                     .unwrap()
@@ -275,7 +278,7 @@ fn process_worker() {
                 .with_lease_ttl(Duration::from_secs(2))
                 .unwrap();
             let result = supervisor
-                .execute(&compiled, input, context())
+                .execute_program(&compiled, input, context())
                 .await
                 .unwrap();
             match mode.as_str() {
@@ -309,7 +312,10 @@ async fn parent_child_approval_and_snapshots_survive_independent_process_restart
     let root = tempfile::tempdir().unwrap();
     assert_worker(root.path(), "pause");
     let store = SqliteStore::open(&root.path().join("runtime.db")).unwrap();
-    assert_eq!(store.record("run").await.unwrap().unwrap().status, "paused");
+    assert_eq!(
+        store.execution_record("run").await.unwrap().unwrap().status,
+        "paused"
+    );
     assert_eq!(store.children("run").await.unwrap()[0].status, "paused");
     let pending = store.pending_approvals("run").await.unwrap();
     assert_eq!(pending.len(), 1);
@@ -319,7 +325,12 @@ async fn parent_child_approval_and_snapshots_survive_independent_process_restart
     store.decide(&pending[0], true).await.unwrap();
     store.decide(&pending[0], true).await.unwrap();
     assert!(store.decide(&pending[0], false).await.is_err());
-    let snapshot = store.record("run").await.unwrap().unwrap().snapshot;
+    let snapshot = store
+        .execution_record("run")
+        .await
+        .unwrap()
+        .unwrap()
+        .snapshot;
     assert!(
         snapshot
             .restore(&host(root.path(), &store, "changed-implementation"))
@@ -346,12 +357,12 @@ async fn parent_child_approval_and_snapshots_survive_independent_process_restart
     let compiled = compile(&host(root.path(), &store, "1"));
     let next = RunContext::new("thread", "next-run");
     RunSupervisor::new(store.clone())
-        .execute(&compiled, RunInput::new("next"), next)
+        .execute_program(&compiled, RunInput::new("next"), next)
         .await
         .unwrap();
     assert!(
         RunSupervisor::new(store)
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .is_err()
     );
@@ -369,7 +380,7 @@ async fn crash_with_durable_intent_pauses_until_explicit_child_reconciliation() 
     assert_worker(root.path(), "uncertain");
     assert!(!root.path().join("effects.txt").exists());
     let compiled = store
-        .record("run")
+        .execution_record("run")
         .await
         .unwrap()
         .unwrap()
@@ -377,9 +388,16 @@ async fn crash_with_durable_intent_pauses_until_explicit_child_reconciliation() 
         .restore(&host(root.path(), &store, "1"))
         .unwrap();
     let child = store.children("run").await.unwrap().pop().unwrap();
+    let child_cp_key = format!(
+        "{}:{}{}",
+        child.agent_name.len(),
+        child.agent_name,
+        child.thread_id
+    );
+    let child_cp = store.load(&child_cp_key).await.unwrap().unwrap();
     let receipt = ChildReconciliation {
         child_run_id: child.run_id,
-        model_sequence: None,
+        model_sequence: child_cp.state.model_sequence,
         call: approval.call,
         result: json!({"error":"operator confirmed crash before external write"}),
         is_error: true,
@@ -389,12 +407,12 @@ async fn crash_with_durable_intent_pauses_until_explicit_child_reconciliation() 
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .reconcile_child(&compiled, &context(), foreign)
+            .reconcile_program_child(&compiled, &context(), foreign)
             .await
             .is_err()
     );
     supervisor
-        .reconcile_child(&compiled, &context(), receipt)
+        .reconcile_program_child(&compiled, &context(), receipt)
         .await
         .unwrap();
     assert_worker(root.path(), "resume");
@@ -477,7 +495,7 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
         .unwrap();
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::new("query"), context())
+            .execute_program(&compiled, RunInput::new("query"), context())
             .await
             .unwrap(),
         RunOutcome::Paused { .. }
@@ -491,7 +509,7 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
             RunSupervisor::new(store)
                 .with_lease_ttl(Duration::from_millis(100))
                 .unwrap()
-                .execute(&compiled, RunInput::resume(), context())
+                .execute_program(&compiled, RunInput::resume(), context())
                 .await
         })
     };
@@ -520,17 +538,17 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
     let before = store.load(&checkpoint_key).await.unwrap().unwrap();
     let receipt = ChildReconciliation {
         child_run_id: child.run_id,
-        model_sequence: Some(before.state.model_sequence),
+        model_sequence: before.state.model_sequence,
         call: approval.call,
         result: json!({"verified":true}),
         is_error: false,
     };
     supervisor
-        .reconcile_child(&compiled, &context(), receipt.clone())
+        .reconcile_program_child(&compiled, &context(), receipt.clone())
         .await
         .unwrap();
     supervisor
-        .reconcile_child(&compiled, &context(), receipt.clone())
+        .reconcile_program_child(&compiled, &context(), receipt.clone())
         .await
         .unwrap();
     let after = store.load(&checkpoint_key).await.unwrap().unwrap();
@@ -551,20 +569,20 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
     conflict.result = json!({"different":true});
     assert!(
         supervisor
-            .reconcile_child(&compiled, &context(), conflict)
+            .reconcile_program_child(&compiled, &context(), conflict)
             .await
             .is_err()
     );
     let mut foreign_epoch = receipt.clone();
-    foreign_epoch.model_sequence = Some(99);
+    foreign_epoch.model_sequence = 99;
     assert!(
         supervisor
-            .reconcile_child(&compiled, &context(), foreign_epoch)
+            .reconcile_program_child(&compiled, &context(), foreign_epoch)
             .await
             .is_err()
     );
     let result = supervisor
-        .execute(&compiled, RunInput::resume(), context())
+        .execute_program(&compiled, RunInput::resume(), context())
         .await
         .unwrap();
     assert!(matches!(result, RunOutcome::Completed { .. }), "{result:?}");
@@ -574,7 +592,7 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
     assert_eq!(summary.used.tool_calls, 2);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     supervisor
-        .reconcile_child(&compiled, &context(), receipt)
+        .reconcile_program_child(&compiled, &context(), receipt)
         .await
         .unwrap();
 }
@@ -582,8 +600,8 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
 #[tokio::test]
 async fn events_single_insert_eliminates_update_double_write_and_preserves_monotonic_cursors() {
     use nofy_agent_runtime::PendingInterjection;
-    use nofy_agent_runtime::mailbox::{InputAddress, MailEnvelope, MailInput, MailboxSender};
-    use nofy_agent_runtime::supervisor::jobs::JobSubmission;
+    use nofy_agent_runtime::program::CompiledProgram;
+    use nofy_agent_runtime::supervisor::jobs::ProgramSubmission;
 
     struct StaticReply;
     #[async_trait::async_trait]
@@ -646,28 +664,34 @@ async fn events_single_insert_eliminates_update_double_write_and_preserves_monot
             dependencies: Default::default(),
         })
         .unwrap();
-    let compiled = nofy_agent_runtime::compile::compile_agent(
-        serde_json::from_value(json!({
-            "name": "single-write-agent",
-            "model": {"id": "model", "version": "1"},
-            "prompt": {"id": "prompt", "version": "1"}
-        }))
+    let compiled = CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(
+            serde_json::from_value(json!({
+                "name": "single-write-agent",
+                "model": {"id": "model", "version": "1"},
+                "prompt": {"id": "prompt", "version": "1"}
+            }))
+            .unwrap(),
+            &registry,
+        )
         .unwrap(),
-        &registry,
     )
     .unwrap();
 
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread-1",
-            "run-1",
-            PendingInterjection {
-                text: "turn-1".into(),
-                attachments: Vec::new(),
-            },
-        ))
+        .submit_program(
+            ProgramSubmission::for_program(
+                &compiled,
+                "thread-1",
+                "run-1",
+                Some(PendingInterjection {
+                    text: "turn-1".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     let outcome = supervisor
@@ -676,27 +700,21 @@ async fn events_single_insert_eliminates_update_double_write_and_preserves_monot
         .unwrap();
     assert!(matches!(outcome, Some(RunOutcome::Completed { .. })));
 
-    // Enqueue and execute a NextTurn so jobs::initial::input_event also runs under the trigger.
-    MailboxSender::submit(
-        &store,
-        MailEnvelope {
-            address: InputAddress::for_run(
-                "single-write-agent",
-                &RunContext::new("thread-1", "run-1"),
-            ),
-            input_id: "next-1".into(),
-            input: MailInput::NextTurn {
-                run_id: "run-2".into(),
-                snapshot: compiled.snapshot.clone(),
-                message: PendingInterjection {
+    supervisor
+        .submit_program(
+            ProgramSubmission::for_program(
+                &compiled,
+                "thread-1",
+                "run-2",
+                Some(PendingInterjection {
                     text: "turn-2".into(),
                     attachments: Vec::new(),
-                },
-            },
-        },
-    )
-    .await
-    .unwrap();
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let outcome2 = supervisor
         .execute_submitted(&registry, "run-2")
         .await
@@ -729,15 +747,18 @@ async fn events_single_insert_eliminates_update_double_write_and_preserves_monot
     }
 
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread-1",
-            "run-3",
-            PendingInterjection {
-                text: "turn-3".into(),
-                attachments: Vec::new(),
-            },
-        ))
+        .submit_program(
+            ProgramSubmission::for_program(
+                &compiled,
+                "thread-1",
+                "run-3",
+                Some(PendingInterjection {
+                    text: "turn-3".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     supervisor

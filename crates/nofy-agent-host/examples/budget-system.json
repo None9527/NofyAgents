@@ -6,7 +6,7 @@
     {"reference": {"id": "ledger", "version": "1"}, "factory": "resource.budget", "config": {}},
     {
       "reference": {"id": "quota", "version": "1"},
-      "factory": "governance.budget_connected",
+      "factory": "governance.budget",
       "config": {"limits": {"max_tool_calls": 2, "max_model_calls": 0}},
       "dependencies": {"budget": {"id": "ledger", "version": "1"}}
     },

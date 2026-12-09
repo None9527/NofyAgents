@@ -108,7 +108,7 @@ impl ModuleFactory for ConnectedBudgetFactory {
             );
         }
         ModuleDescriptor {
-            factory: "governance.budget_connected".into(),
+            factory: "governance.budget".into(),
             revision: "1".into(),
             kind: ModuleKind::Governance,
             config_schema: json!({"type":"object","additionalProperties":false,"properties":{
@@ -135,7 +135,7 @@ impl ModuleFactory for ConnectedBudgetFactory {
             retry: ModelRetryPolicy,
         }
         let config: Config = serde_json::from_value(config.clone())
-            .map_err(|e| Error::Composition(format!("governance.budget_connected: {e}")))?;
+            .map_err(|e| Error::Composition(format!("governance.budget: {e}")))?;
         let Some(ModuleInstance::Resource(resource)) = dependencies.get("budget") else {
             return Err(Error::Composition(
                 "connected budget requires a budget resource".into(),

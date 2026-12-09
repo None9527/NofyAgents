@@ -51,7 +51,7 @@ struct Scan {
     start: std::time::Instant,
     limits: RetentionLimits,
     unbounded: bool,
-    known_compositions: std::collections::BTreeSet<String>,
+    known_compositions: std::collections::BTreeMap<String, Vec<ModuleDefinition>>,
     produced_compositions: std::collections::BTreeSet<String>,
 }
 impl Scan {
@@ -195,6 +195,8 @@ type Source = (
     &'static str,
     &'static str,
     &'static str,
+    &'static str,
+    Option<&'static str>,
     &'static [&'static str],
 );
 const SOURCES: &[Source] = &[
@@ -203,27 +205,26 @@ const SOURCES: &[Source] = &[
         "agent_runtime_approval_grants",
         "grant_id",
         "grant_id",
+        "payload",
+        None,
         &["$"],
     ),
     (
-        "session_branch",
-        "agent_runtime_session_branches",
-        "session_id",
-        "session_id",
-        &["$"],
-    ),
-    (
-        "session_profile",
-        "agent_runtime_session_profiles",
-        "session_id",
-        "session_id",
-        &["$.protocol", "$.policy"],
+        "session",
+        "agent_runtime_sessions",
+        "id",
+        "id",
+        "payload",
+        None,
+        &["$.profile.policy", "$.branch"],
     ),
     (
         "session_admission",
-        "agent_runtime_session_admissions",
+        "agent_runtime_jobs",
         "run_id",
         "run_id",
+        "admission_payload",
+        Some("admission_payload IS NOT NULL"),
         &["$.policy"],
     ),
     (
@@ -231,6 +232,8 @@ const SOURCES: &[Source] = &[
         "agent_runtime_session_ops",
         "command_id",
         "command_id",
+        "payload",
+        None,
         &[
             "$.prepared.policy",
             "$.prepared.submission.snapshot",
@@ -242,6 +245,8 @@ const SOURCES: &[Source] = &[
         "agent_runtime_jobs",
         "run_id",
         "run_id",
+        "payload",
+        None,
         &["$.submission.snapshot", "$.submission.composition_digest"],
     ),
     (
@@ -249,46 +254,17 @@ const SOURCES: &[Source] = &[
         "agent_runtime_runs",
         "id",
         "id",
+        "payload",
+        None,
         &["$.snapshot", "$.composition"],
-    ),
-    (
-        "input",
-        "agent_runtime_mailbox",
-        "CAST(sequence AS TEXT)",
-        "sequence",
-        &["$.input"],
-    ),
-    (
-        "transition",
-        "agent_runtime_transition_proposals",
-        "command_id",
-        "command_id",
-        &["$.snapshot"],
-    ),
-    (
-        "live_version",
-        "agent_runtime_live_versions",
-        "run_id || '@' || revision",
-        "run_id,revision",
-        &[
-            "$.protocol",
-            "$.snapshot",
-            "$.before.composition",
-            "$.after.composition",
-        ],
-    ),
-    (
-        "session_seed",
-        "agent_runtime_session_seeds",
-        "run_id",
-        "run_id",
-        &["$.info", "$.snapshot"],
     ),
     (
         "checkpoint",
         "agent_runtime_checkpoints",
         "key",
         "key",
+        "payload",
+        None,
         &["$.version", "$.composition"],
     ),
     (
@@ -296,6 +272,8 @@ const SOURCES: &[Source] = &[
         "agent_runtime_children",
         "key",
         "key",
+        "payload",
+        Some("mode = 'attached'"),
         &["$.composition"],
     ),
 ];
@@ -310,7 +288,14 @@ fn read_sources(
     } else {
         format!(" LIMIT {}", scan.limits.max_rows + 1)
     };
-    let mut proof = tx.prepare(&format!("SELECT version,kind,key,root_id,composition_digest FROM agent_runtime_retained_owners ORDER BY kind,key{limit}")).map_err(db_error)?;
+    let mut proof = tx
+        .prepare(&format!(
+            "SELECT version, kind, key, root_id, composition_digest
+             FROM agent_runtime_retained_owners
+             WHERE kind != 'composition_digest'
+             ORDER BY kind, key{limit}"
+        ))
+        .map_err(db_error)?;
     let mut rows = proof.query([]).map_err(db_error)?;
     while let Some(row) = rows.next().map_err(db_error)? {
         let version: u32 = row.get(0).map_err(db_error)?;
@@ -343,7 +328,7 @@ fn read_sources(
     }
     drop(rows);
     drop(proof);
-    for &(kind, table, key, order, _) in SOURCES {
+    for &(kind, table, key, order, payload_col, filter, _) in SOURCES {
         let limit = if scan.unbounded {
             String::new()
         } else {
@@ -352,8 +337,11 @@ fn read_sources(
                 scan.limits.max_rows.saturating_sub(scan.coverage.rows) + 1
             )
         };
+        let where_clause = filter.map_or_else(String::new, |cond| format!(" WHERE {cond}"));
         let sql = format!(
-            "SELECT {key},length(CAST(payload AS BLOB)),payload FROM {table} ORDER BY {order}{limit}"
+            "SELECT {key}, length(CAST({payload_col} AS BLOB)), {payload_col}
+             FROM {table}{where_clause}
+             ORDER BY {order}{limit}"
         );
         let mut statement = tx
             .prepare(&sql)
@@ -434,37 +422,19 @@ fn schema(tx: &Transaction<'_>) -> Result<(), Error> {
         "threads",
         "children",
         "events",
-        "event_receipts",
         "budget_roots",
         "budget_operations",
         "budget_events",
         "mailbox",
-        "cancel",
         "reconciliations",
         "jobs",
         "approvals",
         "approval_grants",
-        "managed_runs",
-        "managed_actions",
-        "abandoned_runs",
-        "parks",
-        "transition_proposals",
-        "live_versions",
+        "commands",
         "sessions",
         "session_turns",
-        "session_commands",
-        "session_seeds",
-        "session_profiles",
-        "session_titles", // Display metadata only; not a module reference source.
-        "session_admissions",
         "session_ops",
-        "session_branches",
         "retained_owners",
-        // Persistent O(1) index of admitted composition SHA-256 digests.
-        "composition_digests",
-        // Orchestration metadata. Frozen program snapshots are retained by jobs.
-        "work_owners",
-        "work_commands",
         "work_changes",
     ];
     let mut statement = tx

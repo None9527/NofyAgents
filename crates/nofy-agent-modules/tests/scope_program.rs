@@ -450,7 +450,7 @@ fn scoped_factory_locks_program_resource_without_adding_it_to_execution_modules(
         .unwrap();
     let config = json!({"scope":"matcher","skills":[{"name":"review","description":"review","path":"SKILL.md","body":"review","allowed_tools":["workspace-read"]}],
         "execution":{"default_model":"child","tool_packs":["tools"]}});
-    let factory = DeclaredSkillsFactory::new();
+    let factory = nofy_agent_modules::skills::SkillsFactory::tools();
     let dependencies = BTreeMap::from([
         ("matcher".into(), resource),
         ("child".into(), ModuleInstance::Model(Arc::new(Never))),

@@ -115,7 +115,7 @@ async fn actual_queued_and_executed_programs_are_observed_without_reexecution_or
     let first = inventory(&store).await.unwrap();
     let second = inventory(&store).await.unwrap();
     assert!(first.value.iter().any(|v| v == "execution"));
-    assert!(first.value.iter().any(|v| v == "checkpoint"));
+    assert!(first.coverage.covered_compositions >= 1);
     assert_eq!(first.coverage.opaque_compositions, 0);
     assert_eq!(first.coverage.fingerprint, second.coverage.fingerprint);
     assert_eq!(
@@ -285,11 +285,9 @@ impl crate::Model for Finish {
     }
 }
 #[tokio::test]
-async fn original_v1_agent_and_real_next_turn_pin_their_snapshot_not_message_lookalikes() {
+async fn program_jobs_pin_their_snapshot_not_message_lookalikes() {
     use crate::{
-        compile::compile_agent,
-        mailbox::{InputAddress, MailEnvelope, MailInput, MailboxSender},
-        supervisor::jobs::JobSubmission,
+        compile::compile_agent, program::CompiledProgram, supervisor::jobs::ProgramSubmission,
     };
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("runtime.sqlite")).unwrap();
@@ -313,28 +311,55 @@ async fn original_v1_agent_and_real_next_turn_pin_their_snapshot_not_message_loo
             })
             .unwrap();
     }
-    let compiled=compile_agent(serde_json::from_value(json!({"name":"legacy-agent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_packs":[{"id":"plus","version":"1"}]})).unwrap(),&registry).unwrap();
+    let compiled_agent = compile_agent(
+        serde_json::from_value(json!({
+            "name": "agent-program",
+            "model": {"id": "model", "version": "1"},
+            "prompt": {"id": "prompt", "version": "1"},
+            "tool_packs": [{"id": "plus", "version": "1"}]
+        }))
+        .unwrap(),
+        &registry,
+    )
+    .unwrap();
+    let compiled = CompiledProgram::for_agent(&compiled_agent).unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread",
-            "legacy",
-            crate::interjection::PendingInterjection {
-                text: "first".into(),
-                attachments: Vec::new(),
-            },
-        ))
+        .submit_program(
+            ProgramSubmission::for_program(
+                &compiled,
+                "thread",
+                "first",
+                Some(crate::interjection::PendingInterjection {
+                    text: "first".into(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
     supervisor
-        .execute_submitted(&registry, "legacy")
+        .execute_submitted(&registry, "first")
         .await
         .unwrap();
-    let before = serde_json::to_value(store.execution_record("legacy").await.unwrap()).unwrap();
-    MailboxSender::submit(&store,MailEnvelope{address:InputAddress{root_run_id:"legacy".into(),run_id:"legacy".into(),thread_id:"thread".into(),agent:"legacy-agent".into()},input_id:"next".into(),input:MailInput::NextTurn{run_id:"next-run".into(),snapshot:compiled.snapshot.clone(),message:crate::interjection::PendingInterjection{text:json!({"snapshot":{"version":99,"modules":[{"factory":"payload-only-pack"}]}}).to_string(),attachments:Vec::new()}}}).await.unwrap();
+    let before = serde_json::to_value(store.execution_record("first").await.unwrap()).unwrap();
+    supervisor
+        .submit_program(
+            ProgramSubmission::for_program(
+                &compiled,
+                "thread",
+                "second",
+                Some(crate::interjection::PendingInterjection {
+                    text: json!({"snapshot":{"version":99,"modules":[{"factory":"payload-only-pack"}]}}).to_string(),
+                    attachments: Vec::new(),
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let found = inventory(&store).await.unwrap();
-    assert!(found.value.iter().any(|kind| kind == "input"));
     assert!(
         found
             .value
@@ -345,15 +370,10 @@ async fn original_v1_agent_and_real_next_turn_pin_their_snapshot_not_message_loo
     );
     assert_eq!(
         before,
-        serde_json::to_value(store.execution_record("legacy").await.unwrap()).unwrap()
+        serde_json::to_value(store.execution_record("first").await.unwrap()).unwrap()
     );
     assert!(matches!(
-        store
-            .execution_job("next-run")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        store.execution_job("second").await.unwrap().unwrap().status,
         crate::supervisor::jobs::JobStatus::Queued
     ));
 }
@@ -425,7 +445,7 @@ async fn cancelled_waiters_do_not_scan_and_started_reads_retain_their_admission(
 }
 
 #[tokio::test]
-async fn session_titles_are_metadata_preserved_by_snapshot_copy_and_reopen() {
+async fn unknown_retained_runtime_table_is_rejected_by_retention_inspection() {
     use crate::durable::transport::{copy_snapshot, inspect_snapshot};
 
     let dir = tempfile::tempdir().unwrap();
@@ -439,27 +459,7 @@ async fn session_titles_are_metadata_preserved_by_snapshot_copy_and_reopen() {
         .unwrap();
     let before = inventory(&store).await.unwrap();
     assert_eq!(before.value, vec!["job"]);
-    let snapshot_before = inspect_snapshot(&source).unwrap();
-    store
-        .transaction(|tx| {
-            tx.execute(
-                "INSERT INTO agent_runtime_session_titles(session_id,run_id,title,pending) VALUES(?1,?2,?3,?4)",
-                rusqlite::params!["session", "run", "Summarize project notes", 1],
-            )
-            .map_err(db_error)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    let after = inventory(&store).await.unwrap();
-    assert_eq!(after.value, before.value);
-    assert_eq!(
-        serde_json::to_value(&after.coverage).unwrap(),
-        serde_json::to_value(&before.coverage).unwrap()
-    );
     let snapshot = inspect_snapshot(&source).unwrap();
-    assert_ne!(snapshot.fingerprint, snapshot_before.fingerprint);
     assert_eq!(
         copy_snapshot(&source, &target, &snapshot).unwrap(),
         snapshot
@@ -468,24 +468,12 @@ async fn session_titles_are_metadata_preserved_by_snapshot_copy_and_reopen() {
     assert_eq!(copied.coverage.fingerprint, before.coverage.fingerprint);
 
     let reopened = SqliteStore::open(&target).unwrap();
-    let title: (String, String, i64) = reopened
-        .transaction(|tx| {
-            tx.query_row(
-                "SELECT run_id,title,pending FROM agent_runtime_session_titles WHERE session_id=?1",
-                ["session"],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .map_err(db_error)
-        })
-        .await
-        .unwrap();
-    assert_eq!(title, ("run".into(), "Summarize project notes".into(), 1));
     let retained = inventory(&reopened).await.unwrap();
     assert_eq!(retained.value, before.value);
     assert_eq!(retained.coverage.fingerprint, before.coverage.fingerprint);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // Recognizing display metadata must not allow an unknown configuration table.
+    // Unknown configuration tables must fail closed.
     reopened
         .transaction(|tx| {
             tx.execute_batch("CREATE TABLE agent_runtime_future_config(payload TEXT)")
@@ -502,45 +490,4 @@ async fn session_titles_are_metadata_preserved_by_snapshot_copy_and_reopen() {
         inspect_snapshot_modules(&target, (), |_, _, _| Ok(())),
         Err(Error::Checkpoint(message)) if message == "unrecognized retained runtime table"
     ));
-}
-
-#[tokio::test]
-async fn snapshots_without_session_titles_are_read_without_migration_and_reopen_additively() {
-    use crate::durable::transport::inspect_snapshot;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("historical.sqlite");
-    // Simulate a version-one snapshot made before the additive metadata table.
-    drop(SqliteStore::open(&path).unwrap());
-    {
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE agent_runtime_session_titles")
-            .unwrap();
-    }
-    let before = inspect_snapshot(&path).unwrap();
-    let historical = inspect_snapshot_modules(&path, 0, |count, _, modules| {
-        *count += modules.len();
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(historical.value, 0);
-    assert_eq!(inspect_snapshot(&path).unwrap(), before);
-
-    let reopened = SqliteStore::open(&path).unwrap();
-    let count: i64 = reopened
-        .transaction(|tx| {
-            tx.query_row(
-                "SELECT COUNT(*) FROM agent_runtime_session_titles",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_error)
-        })
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
-    assert_eq!(
-        inventory(&reopened).await.unwrap().coverage.fingerprint,
-        historical.coverage.fingerprint
-    );
 }

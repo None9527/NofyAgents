@@ -177,7 +177,7 @@ impl Agent {
             binding
                 .0
                 .acknowledge_cancel(
-                    &crate::mailbox::InputAddress::for_run(&self.spec.name, &context),
+                    &crate::mailbox::InputAddress::for_run(&self.name, &context),
                     cursor,
                 )
                 .await?;
@@ -308,7 +308,7 @@ impl Agent {
                 state.execution_run_id = Some(context.run_id.clone());
             }
             if crate::model_journal::enabled(&context)
-                || self.spec.settings.input_delivery.duplex
+                || self.settings.input_delivery.duplex
                 || self.recipe.is_some()
                 || context
                     .capabilities
@@ -364,7 +364,7 @@ impl Agent {
                         .push_back(crate::hooks::progress::HookFact {
                             name: "session_start".into(),
                             operation: "session-start".into(),
-                            payload: json!({"source":"new","agent":self.spec.name}),
+                            payload: json!({"source":"new","agent":self.name}),
                         });
                 }
             } else {

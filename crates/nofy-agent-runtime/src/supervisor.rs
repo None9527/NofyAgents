@@ -1,15 +1,13 @@
 //! Single-host durable execution and approval. The supervisor owns leases and
 //! binds them to checkpoint transactions; it does not implement another loop.
-use crate::compile::{CompilationSnapshot, CompiledAgent};
 use crate::program::{CompiledProgram, ExecutionPlan, RunSnapshot};
 mod child_retry;
-mod control;
 mod execution;
 mod permission_mode;
 mod scoped_approvals;
 mod storage;
 mod work;
-pub use control::{ChildCancelResumeCommand, RunControlCommand};
+pub use child_retry::{ChildCancelResumeCommand, RunControlCommand};
 pub use scoped_approvals::{ApprovalGrant, ApprovalScope};
 pub use work::*;
 #[cfg(feature = "workflow")]
@@ -29,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunRecord<S = CompilationSnapshot> {
+pub struct RunRecord<S = RunSnapshot> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<String>,
     pub run_id: String,
@@ -115,7 +113,7 @@ impl crate::composition::ChildObserver for TreeObserver {
             parent_run_id: parent.run_id.clone(),
             run_id: child.run_id.clone(),
             thread_id: child.thread_id.clone(),
-            agent_name: agent.spec().name.clone(),
+            agent_name: agent.name().to_owned(),
             composition: agent.composition_identity().to_string(),
             status: "running".into(),
             error: None,
@@ -131,19 +129,40 @@ impl crate::composition::ChildObserver for TreeObserver {
         let clock = self.store.clock.clone();
         self.store.transaction_owned(lease.clone(), move |tx| {
             check_lease(tx,&lease,clock.now_ms())?;
-            let key=child_key(&record.root_run_id,&record.run_id);
-            let old:Option<String>=tx.query_row("SELECT payload FROM agent_runtime_children WHERE key=?1",[&key],|row|row.get(0)).optional().map_err(db_error)?;
-            if let Some(old)=old {
-                let previous:ChildRunRecord=serde_json::from_str(&old).map_err(db_error)?;
-                if previous.composition!=record.composition || previous.thread_id!=record.thread_id || previous.agent_name!=record.agent_name || previous.parent_run_id!=record.parent_run_id
-                    || (previous.kind.is_some() && previous.kind!=record.kind)
-                    || (previous.checkpoint_key.is_some() && previous.checkpoint_key!=record.checkpoint_key)
-                    || (previous.node_id.is_some() && previous.node_id!=record.node_id) {
-                    return Err(Error::Checkpoint("child identity/composition changed".into()));
+            let key = child_key(&record.root_run_id, &record.run_id);
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_children WHERE key = ?1 AND mode = 'attached'",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(old) = old {
+                let previous: ChildRunRecord = serde_json::from_str(&old).map_err(db_error)?;
+                if previous.composition != record.composition
+                    || previous.thread_id != record.thread_id
+                    || previous.agent_name != record.agent_name
+                    || previous.parent_run_id != record.parent_run_id
+                    || (previous.kind.is_some() && previous.kind != record.kind)
+                    || (previous.checkpoint_key.is_some()
+                        && previous.checkpoint_key != record.checkpoint_key)
+                    || (previous.node_id.is_some() && previous.node_id != record.node_id)
+                {
+                    return Err(Error::Checkpoint(
+                        "child identity/composition changed".into(),
+                    ));
                 }
             }
-            let payload=serde_json::to_string(&record).map_err(db_error)?;
-            tx.execute("INSERT INTO agent_runtime_children(key,root_id,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",params![key,record.root_run_id,payload]).map_err(db_error)?;Ok(())
+            let payload = serde_json::to_string(&record).map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
+                 VALUES(?1, ?2, 'attached', ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET payload = excluded.payload",
+                params![key, record.root_run_id, record.run_id, payload],
+            )
+            .map_err(db_error)?;
+            Ok(())
         }).await
     }
     async fn finished(
@@ -204,9 +223,7 @@ pub struct PendingApproval {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChildReconciliation {
     pub child_run_id: String,
-    /// Exact child model operation. Legacy callers may omit it only when unambiguous.
-    #[serde(default)]
-    pub model_sequence: Option<u64>,
+    pub model_sequence: u64,
     pub call: ToolCall,
     pub result: serde_json::Value,
     pub is_error: bool,

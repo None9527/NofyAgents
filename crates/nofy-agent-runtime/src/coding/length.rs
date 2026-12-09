@@ -1,22 +1,10 @@
-//! Length-salvage policy: budget resolution and the per-turn continue/exhaust
-//! state machine for `stop_reason == Length` text responses.
-
-const DEFAULT_LENGTH_CONTINUE_BUDGET: u32 = 2;
+//! Length-salvage policy: per-turn continue/exhaust state machine for
+//! `stop_reason == Length` text responses.
 
 /// Injected once per turn on the first continue.
 pub const LENGTH_CONTINUE_REMINDER_BODY: &str = "Your previous response exceeded the output token \
      limit and was cut off. Continue from exactly where it stopped — or if a newer user \
      message follows this note, answer that instead.";
-
-/// Kill switch `NOFY_LENGTH_SALVAGE=0` outranks everything. Otherwise default
-/// on with a two-continue budget (changelog: truncated responses continue
-/// instead of failing the turn).
-pub fn resolve_length_salvage_budget(env: Option<bool>) -> Option<u32> {
-    if env == Some(false) {
-        return None;
-    }
-    Some(DEFAULT_LENGTH_CONTINUE_BUDGET)
-}
 
 /// The turn loop's next step for a `Length`-stopped response.
 pub enum SalvageStep {

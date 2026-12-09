@@ -462,9 +462,44 @@ impl SkillsFactory {
             substitution_limits: Some(SubstitutionLimits::default()),
         }
     }
+    fn split_scope(&self, config: &Value) -> Result<(Value, Option<String>), Error> {
+        let mut frozen = config.clone();
+        let scope = frozen
+            .as_object_mut()
+            .and_then(|fields| fields.remove("scope"))
+            .map(|value| {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| {
+                        Error::Composition("skill scope must be a resource slot name".into())
+                    })?
+                    .to_owned();
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    return Err(Error::Composition("invalid scope resource slot".into()));
+                }
+                Ok(name)
+            })
+            .transpose()?;
+        if scope.is_some() && self.kind != ModuleKind::ToolPack {
+            return Err(Error::Composition(
+                "scope resource is only supported on tool.skills".into(),
+            ));
+        }
+        Ok((frozen, scope))
+    }
 }
 impl ModuleFactory for SkillsFactory {
     fn descriptor(&self) -> ModuleDescriptor {
+        let mut properties = json!({
+            "skills":{"type":"array","maxItems":1024,"items":skill_schema()},
+            "cwd":{"type":["string","null"]},
+            "skill_tool_name":{"type":"string"},
+            "max_listing_bytes":{"type":"integer","minimum":256,"maximum":262144},
+            "execution":if self.kind==ModuleKind::ToolPack {execution::schema()} else {json!({"type":"null"})}
+        });
+        if self.kind == ModuleKind::ToolPack {
+            properties["scope"] = json!({"type":"string","minLength":1,"maxLength":128});
+        }
         let mut descriptor = ModuleDescriptor {
             factory: if self.kind == ModuleKind::ToolPack {
                 "tool.skills"
@@ -475,18 +510,14 @@ impl ModuleFactory for SkillsFactory {
             revision: format!(
                 "1:declared-skills:{}:{:x}",
                 if self.kind == ModuleKind::ToolPack {
-                    3
+                    4
                 } else {
                     2
                 },
                 Sha256::digest(self.scope_compiler.identity().as_bytes())
             ),
             kind: self.kind,
-            config_schema: json!({"type":"object","additionalProperties":false,"required":["skills"],"properties":{
-                "skills":{"type":"array","maxItems":1024,"items":skill_schema()},"cwd":{"type":["string","null"]},"skill_tool_name":{"type":"string"},
-                "max_listing_bytes":{"type":"integer","minimum":256,"maximum":262144},
-                "execution":if self.kind==ModuleKind::ToolPack {execution::schema()} else {json!({"type":"null"})}
-            }}),
+            config_schema: json!({"type":"object","additionalProperties":false,"required":["skills"],"properties":properties}),
             input_schema: None,
             output_schema: None,
             dependencies: BTreeMap::new(),
@@ -503,15 +534,26 @@ impl ModuleFactory for SkillsFactory {
         descriptor
     }
     fn config_dependencies(&self, config: &Value) -> Result<BTreeMap<String, ModuleKind>, Error> {
-        let frozen: FrozenSkills = serde_json::from_value(config.clone())
-            .map_err(|e| Error::Composition(e.to_string()))?;
+        let (frozen_value, scope) = self.split_scope(config)?;
+        let frozen: FrozenSkills =
+            serde_json::from_value(frozen_value).map_err(|e| Error::Composition(e.to_string()))?;
         if self.kind == ModuleKind::ToolPack {
-            frozen
+            let mut dependencies = frozen
                 .execution
                 .as_ref()
                 .map(SkillExecutionSpec::dependencies)
-                .transpose()
-                .map(Option::unwrap_or_default)
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(scope) = scope
+                && dependencies
+                    .insert(scope, ModuleKind::Resource)
+                    .is_some_and(|kind| kind != ModuleKind::Resource)
+            {
+                return Err(Error::Composition(
+                    "scope resource conflicts with another skill dependency".into(),
+                ));
+            }
+            Ok(dependencies)
         } else {
             Ok(BTreeMap::new())
         }
@@ -525,15 +567,33 @@ impl ModuleFactory for SkillsFactory {
             &self.descriptor().config_schema,
             config,
         )?;
-        let frozen: FrozenSkills = serde_json::from_value(config.clone())
-            .map_err(|e| Error::Composition(e.to_string()))?;
+        let (frozen_value, scope) = self.split_scope(config)?;
+        let frozen: FrozenSkills =
+            serde_json::from_value(frozen_value).map_err(|e| Error::Composition(e.to_string()))?;
         frozen.validate()?;
         if self.kind == ModuleKind::ToolPack {
+            let mut execution_dependencies = dependencies.clone();
+            let scope_compiler: Arc<dyn SkillScopeCompiler> = if let Some(scope) = scope {
+                let Some(ModuleInstance::Resource(resource)) = dependencies.get(&scope) else {
+                    return Err(Error::Composition(
+                        "skills require their declared scope resource".into(),
+                    ));
+                };
+                let compiler = resource
+                    .get::<crate::scope_program::Compiler>()
+                    .ok_or_else(|| {
+                        Error::Composition("skill scope resource has another type".into())
+                    })?;
+                execution_dependencies.remove(&scope);
+                compiler
+            } else {
+                self.scope_compiler.clone()
+            };
             if frozen.execution.is_some() {
                 Ok(ModuleInstance::ToolPack(execution::ScopedSkills::compile(
                     frozen,
-                    dependencies,
-                    self.scope_compiler.clone(),
+                    &execution_dependencies,
+                    scope_compiler,
                     self.substitution_limits,
                 )?))
             } else {

@@ -8,19 +8,8 @@ fn declaration(url: &str, scheme: IdentityScheme, long_input: bool) -> Value {
         .unwrap()
         .remove("hooks");
     let root = &mut doc["programs"]["execute"]["document"];
-    if scheme == IdentityScheme::Legacy {
-        root["host"]
-            .as_object_mut()
-            .unwrap()
-            .remove("scope_identity");
-        root["agents"][0]["definition"]["settings"]
-            .as_object_mut()
-            .unwrap()
-            .remove("scope_identity");
-    } else {
-        root["host"]["scope_identity"] = json!(scheme);
-        root["agents"][0]["definition"]["settings"]["scope_identity"] = json!(scheme);
-    }
+    root["host"]["scope_identity"] = json!(scheme);
+    root["agents"][0]["definition"]["settings"]["scope_identity"] = json!(scheme);
     root["agents"][0]["definition"]["hooks"] = json!([r("close-hook")]);
     if long_input {
         root["workflows"][0]["nodes"][0]["input"]["value"] = json!("界".repeat(50000));
@@ -77,11 +66,7 @@ async fn resolve(host: &KernelHost, server: &Serving, ticket: Value) -> Value {
 #[tokio::test]
 async fn original_large_governed_agent_hook_and_long_input_recover_without_expanding_ledger_limits()
 {
-    for scheme in [
-        IdentityScheme::Legacy,
-        IdentityScheme::HashedV1,
-        IdentityScheme::HashedV2,
-    ] {
+    for scheme in [IdentityScheme::HashedV2] {
         let (service, counts, gate) = fixture(true, false).await;
         let directory = tempfile::tempdir().unwrap();
         let host = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;

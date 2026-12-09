@@ -8,9 +8,7 @@ pub mod repository;
 mod store;
 pub use codec::*;
 pub use edit::{FactoryKinds, agent_names, edit, import_modules};
-pub use executables::{
-    EXECUTABLE_DECLARATION, ExecutableOrigin, host_records_executable_bit, observed_executable,
-};
+pub use executables::{EXECUTABLE_DECLARATION, ExecutableOrigin, host_records_executable_bit};
 pub use files::{archive_info, complete, load_directory, pack, pack_to, write_directory};
 use nofy_fs::durable::sync_directory;
 pub use render::{build, inspect};

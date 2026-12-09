@@ -1,7 +1,5 @@
 use super::*;
 use nofy_agent_runtime::{PendingInterjection, supervisor::jobs::*};
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 fn message(text: &str) -> PendingInterjection<InputPart> {
@@ -11,7 +9,7 @@ fn message(text: &str) -> PendingInterjection<InputPart> {
     }
 }
 fn agent(setup: &Setup) -> CompiledAgent {
-    compile_agent(serde_json::from_value(json!({"name":"queued-agent","model":r("model"),"prompt":r("prompt"),"governance":[r("budget")],"bindings":[r("clear")],"settings":{"scope_identity":"hashed_v1"}})).unwrap(), &setup.registry).unwrap()
+    compile_agent(serde_json::from_value(json!({"name":"queued-agent","model":r("model"),"prompt":r("prompt"),"governance":[r("budget")],"bindings":[r("clear")],"settings":{"scope_identity":"hashed_v2"}})).unwrap(), &setup.registry).unwrap()
 }
 fn program(setup: &Setup, kind: &str) -> CompiledProgram {
     match kind {

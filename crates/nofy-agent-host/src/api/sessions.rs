@@ -354,18 +354,44 @@ async fn submit_turn(
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Execute)?;
     same_id(&id, &request.session_id)?;
-    let command: SessionTurnCommand = serde_json::from_str(&request.request_json)
+    let command: SessionTurnRequest = serde_json::from_str(&request.request_json)
         .map_err(|e| HostError::Invalid(e.to_string()))?;
     let run = match &command.turn {
-        SessionTurnInput::New { run_id, .. } | SessionTurnInput::Queued { run_id, .. } => {
-            run_id.clone()
-        }
+        SessionTurnInput::New { run_id, .. } => run_id.clone(),
     };
+    let mut target_system = None;
+    let mut _memory_guard = None;
+    if let Some(view) = host.store.session(&id).await? {
+        let desired_release = match &view.session.pin_mode {
+            SessionPinMode::FollowActive => host
+                .control
+                .inspect()
+                .await?
+                .and_then(|catalog| catalog.data.active.get(&view.session.system).cloned())
+                .map(|active| active.release),
+            SessionPinMode::Pinned { release } => Some(release.clone()),
+        };
+        let latest_release = host
+            .store
+            .session_latest_release(&id)
+            .await?
+            .unwrap_or_else(|| view.session.release.clone());
+        if let Some(release) = desired_release
+            && release != latest_release
+        {
+            let compiled = system(&host, &release).await?;
+            if let Ok(program) = compiled.program(&view.session.program) {
+                _memory_guard = Some(host.loader.memory_provider.admit_program(program).await?);
+            }
+            target_system = Some(compiled);
+        }
+    }
     host.supervisor
-        .submit_session_turn_at(
+        .submit_session_turn(
             &id,
             command,
             Some(exact(&request.expected_session_revision)?),
+            target_system.as_ref(),
         )
         .await?;
     host.wake.notify_one();
@@ -373,19 +399,35 @@ async fn submit_turn(
 }
 async fn binding(host: &KernelHost, id: &str, run: &str) -> Result<Value> {
     state(host, id).await?;
-    let native = host.store.session_turn_binding(id, run).await?;
+    let native = host.store.session_turn_receipt(id, run).await?;
     let admission = host.store.session_policy_admission(id, run).await?;
     if native.is_none() && admission.is_none() {
         return Err(HostError::NotFound);
     }
-    let seed = host.store.session_seed(run).await?;
     let text = |v: &Value| serde_json::to_string(v).map_err(|e| HostError::Invalid(e.to_string()));
-    Ok(json!({"session_id":id,"run_id":run,
-        "session_revision":admission.as_ref().and_then(|a|a.get("session_revision")).and_then(Value::as_str).unwrap_or("0"),
-        "policy_revision":admission.as_ref().and_then(|a|a.get("policy_revision")).and_then(Value::as_str).unwrap_or("0"),
-        "native_admission_json":native.map(serde_json::to_value).transpose().map_err(|e|HostError::Invalid(e.to_string()))?.as_ref().map(text).transpose()?,
-        "seed_json":seed.map(serde_json::to_value).transpose().map_err(|e|HostError::Invalid(e.to_string()))?.as_ref().map(text).transpose()?,
-        "policy_admission_json":admission.as_ref().map(text).transpose()?}))
+    Ok(json!({
+        "session_id": id,
+        "run_id": run,
+        "session_revision": admission
+            .as_ref()
+            .and_then(|a| a.get("session_revision"))
+            .and_then(Value::as_str)
+            .unwrap_or("0"),
+        "policy_revision": admission
+            .as_ref()
+            .and_then(|a| a.get("policy_revision"))
+            .and_then(Value::as_str)
+            .unwrap_or("0"),
+        "native_admission_json": native
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| HostError::Invalid(e.to_string()))?
+            .as_ref()
+            .map(text)
+            .transpose()?,
+        "seed_json": Value::Null,
+        "policy_admission_json": admission.as_ref().map(text).transpose()?,
+    }))
 }
 async fn turn_binding(
     State(host): State<KernelHost>,

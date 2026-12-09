@@ -26,23 +26,6 @@ use crate::{
     RunContext, RunState, Settings, ToolCall, ToolCatalog,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentSpec {
-    pub name: String,
-    pub model: String,
-    pub prompt: String,
-    #[serde(default)]
-    pub tools: Vec<String>,
-    #[serde(default)]
-    pub policies: Vec<String>,
-    #[serde(default)]
-    pub tool_sources: Vec<String>,
-    #[serde(default)]
-    pub context_sources: Vec<String>,
-    #[serde(default)]
-    pub settings: Settings,
-}
-
 #[derive(Clone, Default)]
 pub struct Components {
     pub models: BTreeMap<String, Arc<dyn Model>>,
@@ -54,75 +37,76 @@ pub struct Components {
 }
 
 pub struct AgentBuilder {
-    spec: AgentSpec,
+    name: String,
+    model: String,
+    prompt: String,
+    tools: Vec<String>,
+    policies: Vec<String>,
+    tool_sources: Vec<String>,
+    context_sources: Vec<String>,
+    settings: Settings,
 }
 
 impl AgentBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            spec: AgentSpec {
-                name: name.into(),
-                model: String::new(),
-                prompt: String::new(),
-                tools: vec![],
-                policies: vec![],
-                tool_sources: vec![],
-                context_sources: vec![],
-                settings: Settings::default(),
-            },
+            name: name.into(),
+            model: String::new(),
+            prompt: String::new(),
+            tools: vec![],
+            policies: vec![],
+            tool_sources: vec![],
+            context_sources: vec![],
+            settings: Settings::default(),
         }
     }
     pub fn model(mut self, id: impl Into<String>) -> Self {
-        self.spec.model = id.into();
+        self.model = id.into();
         self
     }
     pub fn prompt(mut self, id: impl Into<String>) -> Self {
-        self.spec.prompt = id.into();
+        self.prompt = id.into();
         self
     }
     pub fn tools(mut self, id: impl Into<String>) -> Self {
-        self.spec.tools.push(id.into());
+        self.tools.push(id.into());
         self
     }
     pub fn policy(mut self, id: impl Into<String>) -> Self {
-        self.spec.policies.push(id.into());
+        self.policies.push(id.into());
         self
     }
     pub fn tool_source(mut self, id: impl Into<String>) -> Self {
-        self.spec.tool_sources.push(id.into());
+        self.tool_sources.push(id.into());
         self
     }
     pub fn context_source(mut self, id: impl Into<String>) -> Self {
-        self.spec.context_sources.push(id.into());
+        self.context_sources.push(id.into());
         self
     }
     pub fn settings(mut self, settings: Settings) -> Self {
-        self.spec.settings = settings;
+        self.settings = settings;
         self
     }
-    pub fn from_spec(spec: AgentSpec) -> Self {
-        Self { spec }
-    }
     pub fn compile(self, components: &Components) -> Result<Agent, Error> {
-        let spec = self.spec;
-        if spec.name.is_empty() || spec.settings.max_steps == 0 {
+        if self.name.is_empty() || self.settings.max_steps == 0 {
             return Err(Error::Composition(
                 "name and positive max_steps required".into(),
             ));
         }
         let model = components
             .models
-            .get(&spec.model)
+            .get(&self.model)
             .cloned()
-            .ok_or_else(|| Error::Composition(format!("missing model: {}", spec.model)))?;
+            .ok_or_else(|| Error::Composition(format!("missing model: {}", self.model)))?;
         let prompt = components
             .prompts
-            .get(&spec.prompt)
+            .get(&self.prompt)
             .cloned()
-            .ok_or_else(|| Error::Composition(format!("missing prompt: {}", spec.prompt)))?;
-        validate_model_settings(model.as_ref(), &spec.settings.model)?;
+            .ok_or_else(|| Error::Composition(format!("missing prompt: {}", self.prompt)))?;
+        validate_model_settings(model.as_ref(), &self.settings.model)?;
         let mut tools = ToolCatalog::new();
-        for id in &spec.tools {
+        for id in &self.tools {
             tools.extend(
                 components
                     .tool_packs
@@ -131,7 +115,7 @@ impl AgentBuilder {
                     .ok_or_else(|| Error::Composition(format!("missing tool pack: {id}")))?,
             )?;
         }
-        let policies = spec
+        let policies = self
             .policies
             .iter()
             .map(|id| {
@@ -142,11 +126,22 @@ impl AgentBuilder {
                     .ok_or_else(|| Error::Composition(format!("missing policy: {id}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let composition =
-            serde_json::to_string(&(2u32, &spec, tools.definitions(), tools.recovery_modes()))
-                .map_err(|e| Error::Composition(e.to_string()))?;
-        let composition = crate::identity::composition(spec.settings.scope_identity, composition);
-        let context_sources = spec
+        let composition = serde_json::to_string(&(
+            2u32,
+            &self.name,
+            &self.model,
+            &self.prompt,
+            &self.tools,
+            &self.policies,
+            &self.tool_sources,
+            &self.context_sources,
+            &self.settings,
+            tools.definitions(),
+            tools.recovery_modes(),
+        ))
+        .map_err(|e| Error::Composition(e.to_string()))?;
+        let composition = crate::identity::composition(self.settings.scope_identity, composition);
+        let context_sources = self
             .context_sources
             .iter()
             .map(|id| {
@@ -157,7 +152,7 @@ impl AgentBuilder {
                     .ok_or_else(|| Error::Composition(format!("missing context source: {id}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let tool_sources = spec
+        let tool_sources = self
             .tool_sources
             .iter()
             .map(|id| {
@@ -170,7 +165,8 @@ impl AgentBuilder {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Agent {
-            spec,
+            name: self.name,
+            settings: self.settings,
             model: Some(model),
             direct_tool: None,
             workflow_entry: false,
@@ -195,7 +191,8 @@ impl AgentBuilder {
 
 #[derive(Clone)]
 pub struct Agent {
-    spec: AgentSpec,
+    name: String,
+    settings: Settings,
     model: Option<Arc<dyn Model>>,
     direct_tool: Option<ToolCall>,
     pub(crate) workflow_entry: bool,
@@ -284,7 +281,7 @@ async fn publish_event(
     live: Option<&mpsc::Sender<RunEvent>>,
     event: RunEvent,
 ) -> Result<(), Error> {
-    crate::events::publish_event(&agent.spec.name, &agent.middleware, context, live, event).await
+    crate::events::publish_event(&agent.name, &agent.middleware, context, live, event).await
 }
 
 /// Hooks receive a request/view, never the raw dispatcher. Every rewritten
@@ -305,115 +302,17 @@ pub trait Middleware: Send + Sync {
 }
 
 impl Agent {
-    /// Only the fenced live-version loader may separate effective stateless
-    /// handles from the immutable durable namespace. Not a general rebind API.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn with_live_model_prompt(mut self, target: &Agent) -> Self {
-        self.model = target.model.clone();
-        self.prompt = target.prompt.clone();
-        self.spec.model = target.spec.model.clone();
-        self.spec.prompt = target.spec.prompt.clone();
-        self.spec.settings.model = target.spec.settings.model.clone();
-        self
-    }
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn with_live_modules(
-        mut self,
-        target: &Agent,
-        modules: &crate::supervisor::jobs::LiveModuleState,
-        hook_identities: &BTreeMap<String, String>,
-        context_policy_identities: &BTreeMap<String, String>,
-    ) -> Result<Self, Error> {
-        if modules.tool_catalog {
-            self.tools = target.tools.clone();
-            self.spec.tools = target.spec.tools.clone();
-        }
-        if modules.policy_set {
-            self.policies = target.policies.clone();
-            self.spec.policies = target.spec.policies.clone();
-        }
-        if modules.tool_sources {
-            self.tool_sources = target.tool_sources.clone();
-            self.spec.tool_sources = target.spec.tool_sources.clone();
-        }
-        if modules.context_sources {
-            self.context_sources = target.context_sources.clone();
-            self.spec.context_sources = target.spec.context_sources.clone();
-        }
-        if modules.context_policies {
-            self.context_policies = target
-                .context_policies
-                .iter()
-                .map(|(identity, policy)| {
-                    context_policy_identities
-                        .get(identity)
-                        .cloned()
-                        .map(|identity| (identity, policy.clone()))
-                        .ok_or_else(|| {
-                            Error::Checkpoint("live context policy identity missing".into())
-                        })
-                })
-                .collect::<Result<_, _>>()?;
-        }
-        if let Some(epoch) = modules.hook_epoch.as_deref() {
-            self.hooks = target
-                .hooks
-                .as_ref()
-                .map(|bus| bus.in_execution_namespace(epoch, hook_identities))
-                .transpose()?;
-        }
-        Ok(self)
-    }
     #[cfg(feature = "sqlite")]
     pub(crate) async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.model
             .as_ref()
-            .ok_or_else(|| Error::Composition("live target requires a model".into()))?
+            .ok_or_else(|| Error::Composition("target requires a model".into()))?
             .validate_live_history(messages)
             .await
     }
-    /// Pure preflight over the admitted dynamic view; do not poll sources or
-    /// dispatch resources while accepting a configuration change.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn validate_live_tool_view(&self, revision: &str) -> Result<(), Error> {
-        type View = (
-            String,
-            String,
-            Vec<nofy_tool::types::ToolDefinition>,
-            BTreeMap<String, (bool, Option<String>)>,
-        );
-        let views: Vec<View> = serde_json::from_str(revision)
-            .map_err(|_| Error::Checkpoint("stored dynamic tool view is invalid".into()))?;
-        if views.len() != self.tool_sources.len()
-            || views
-                .iter()
-                .zip(&self.tool_sources)
-                .any(|((id, _, _, _), (expected, _))| id != expected)
-        {
-            return Err(Error::Checkpoint(
-                "stored dynamic tool sources changed".into(),
-            ));
-        }
-        let mut names = self
-            .tools
-            .names()
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        for (_, _, definitions, _) in views {
-            for definition in definitions {
-                if !names.insert(definition.function.name.clone()) {
-                    return Err(Error::Composition(format!(
-                        "updated catalog conflicts with admitted dynamic tool: {}",
-                        definition.function.name
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
     pub fn with_hooks(mut self, hooks: crate::hooks::HookBus) -> Self {
         self.composition = crate::identity::extend(
-            self.spec.settings.scope_identity,
+            self.settings.scope_identity,
             serde_json::to_string(&(&self.composition, "hooks", hooks.identity()))
                 .expect("hook identity serializes"),
         );
@@ -433,7 +332,7 @@ impl Agent {
             ));
         }
         self.composition = crate::identity::extend(
-            self.spec.settings.scope_identity,
+            self.settings.scope_identity,
             serde_json::to_string(&(&self.composition, "required_policy", &identity))
                 .map_err(|e| Error::Composition(e.to_string()))?,
         );
@@ -449,10 +348,13 @@ impl Agent {
         self.checkpoint.clone()
     }
     pub(crate) fn checkpoint_key(&self, thread_id: &str) -> String {
-        crate::state::checkpoint_key(&self.spec.name, thread_id)
+        crate::state::checkpoint_key(&self.name, thread_id)
     }
-    pub fn spec(&self) -> &AgentSpec {
-        &self.spec
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
     pub fn hook_bus(&self) -> Option<&crate::hooks::HookBus> {
         self.hooks.as_ref()
@@ -468,7 +370,7 @@ impl Agent {
         binding: Arc<dyn crate::context::ContextBinding>,
     ) -> Self {
         self.composition = crate::identity::extend(
-            self.spec.settings.scope_identity,
+            self.settings.scope_identity,
             serde_json::to_string(&(self.composition, revision.into()))
                 .expect("binding composition contains only strings"),
         );

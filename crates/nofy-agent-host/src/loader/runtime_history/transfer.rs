@@ -196,7 +196,7 @@ impl Control {
             .map_err(storage::unavailable)?;
         if live {
             return Err(invalid(
-                "runtime history still has a live execution lease; park or settle its owner before transfer",
+                "runtime history still has a live execution lease; settle or abandon its owner before transfer",
             ));
         }
         Ok(())

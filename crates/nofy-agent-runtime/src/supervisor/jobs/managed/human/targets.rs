@@ -21,18 +21,15 @@ pub struct HumanRecoveryPage {
 }
 
 fn root_modules(snapshot: &RunSnapshot) -> Vec<ResolvedModule> {
-    match snapshot {
-        RunSnapshot::Agent(s) => s.modules.clone(),
-        RunSnapshot::Program(s) => match &s.program {
-            ProgramSnapshot::Agent { snapshot: s } => s.modules.clone(),
-            ProgramSnapshot::Tool { snapshot: s, .. } => s.modules.clone(),
-            ProgramSnapshot::Workflow { snapshot: s, .. } => s.modules.clone(),
-            ProgramSnapshot::Event { snapshot: s } => {
-                let mut modules = s.host.modules.clone();
-                modules.extend(s.modules.clone());
-                modules
-            }
-        },
+    match &snapshot.program {
+        ProgramSnapshot::Agent { snapshot: s } => s.modules.clone(),
+        ProgramSnapshot::Tool { snapshot: s, .. } => s.modules.clone(),
+        ProgramSnapshot::Workflow { snapshot: s, .. } => s.modules.clone(),
+        ProgramSnapshot::Event { snapshot: s } => {
+            let mut modules = s.host.modules.clone();
+            modules.extend(s.modules.clone());
+            modules
+        }
     }
 }
 fn locations(
@@ -42,8 +39,7 @@ fn locations(
     let mut queue = std::collections::VecDeque::new();
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    if matches!(&snapshot, RunSnapshot::Program(s) if matches!(s.program, ProgramSnapshot::Workflow { .. }))
-    {
+    if matches!(&snapshot.program, ProgramSnapshot::Workflow { .. }) {
         queue.push_back(Vec::new());
     }
     for module in root_modules(&snapshot) {

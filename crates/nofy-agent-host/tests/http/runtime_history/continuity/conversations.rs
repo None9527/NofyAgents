@@ -6,7 +6,7 @@ fn conversation_document(url: &str) -> SystemDocument {
     value["programs"]["chat"]["definition"]["settings"]["model"]["max_output_tokens"] = json!(32);
     value["modules"].as_array_mut().unwrap().extend([
         json!({"reference":{"id":"ledger","version":"1"},"factory":"resource.budget","config":{}}),
-        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":2,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}})
+        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":2,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}})
     ]);
     value["required_governance"] = json!([{"id":"quota","version":"1"}]);
     serde_json::from_value(value).unwrap()
@@ -155,7 +155,7 @@ fn pending_cancel(host: &KernelHost) -> (u64, bool) {
     )
     .unwrap();
     db.query_row(
-        "SELECT sequence,acknowledged FROM agent_runtime_cancel WHERE command_id='cancel-original'",
+        "SELECT sequence,acknowledged FROM agent_runtime_commands WHERE kind='cancel' AND command_id='cancel-original'",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )

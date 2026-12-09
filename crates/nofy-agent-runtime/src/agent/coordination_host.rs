@@ -3,7 +3,7 @@ use super::*;
 
 impl AgentHost<'_> {
     pub(super) async fn coordinate_children(&mut self) -> Result<Option<Step<RunOutcome>>, Error> {
-        if !self.agent.spec.settings.input_delivery.duplex || self.agent.model.is_none() {
+        if !self.agent.settings.input_delivery.duplex || self.agent.model.is_none() {
             return Ok(None);
         }
         // Called only after tool pairing, input draining and closing hooks.

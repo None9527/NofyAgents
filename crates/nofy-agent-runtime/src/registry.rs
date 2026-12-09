@@ -8,7 +8,7 @@ pub use check::{ConfigIssue, ModuleCheck};
 mod prompt;
 use crate::Error;
 pub use instances::{ModuleInstance, ResourceHandle};
-pub use prompt::{PromptFactory, StaticPromptFactory};
+pub use prompt::StaticPromptFactory;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

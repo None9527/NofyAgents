@@ -165,7 +165,7 @@ pub(crate) fn operation_guide(operation: &Operation) -> Result<Value> {
             ]);
         }
         "run.control" => {
-            guide["native_types"] = json!({"ManagedAction":{"run_id":"original root run ID","command_id":"unique stable command ID","command":{"kind":"resume | park | unpark | transition | human | control"}},"Human":{"kind":"human","target_run_id":"recorded workflow_human child run ID","workflow_path":"ordered native ModuleRef objects of resource.workflow modules from the root snapshot; [] only for a direct workflow program","expected_request":"exact Human node input: waiting.reason.request, not the entire waiting reason or tool arguments wrapper","value":"answer satisfying that Human node's response_schema"}});
+            guide["native_types"] = json!({"ManagedAction":{"run_id":"original root run ID","command_id":"unique stable command ID","command":{"kind":"resume | resume_after_cancel | approve | amend_budget | reconcile_model | reconcile_root_tool | reconcile_hook | reconcile_child | human | control | abandon"}},"Human":{"kind":"human","target_run_id":"recorded workflow_human child run ID","workflow_path":"ordered native ModuleRef objects of resource.workflow modules from the root snapshot; [] only for a direct workflow program","expected_request":"exact Human node input: waiting.reason.request, not the entire waiting reason or tool arguments wrapper","value":"answer satisfying that Human node's response_schema"}});
             let action = json!({"run_id":{"$input":"root_run_id"},"command_id":{"$input":"command_id"},"command":{"kind":"human","target_run_id":{"$input":"workflow_target_run_id"},"workflow_path":[],"expected_request":{"$input":"original_waiting_request"},"value":{"answer":{"$input":"answer"}}}});
             let resume = json!({"run_id":{"$input":"root_run_id"},"command_id":{"$input":"resume_command_id"},"command":{"kind":"resume"}});
             guide["examples"] = json!([{"title":"Resume the original paused run","arguments":{"action_json":serde_json::to_string(&resume)?}},{"title":"Answer an exact Human wait","arguments":{"action_json":serde_json::to_string(&action)?},"note":"Replace placeholders before serializing. kind belongs inside command. For ask-user/execution-escalation mounted as tools, workflow_path contains the package's workflow resource reference; inspect the built declaration for its exact version. expected_request is the Human node input, not {kind:human,request:...}."}]);
@@ -387,7 +387,7 @@ pub(crate) fn operation_guide(operation: &Operation) -> Result<Value> {
                     "turn",
                     "run.inspect",
                     json!({"run_id":{"$input":"source_run_id"},"view":"full"}),
-                    "Require a closed, quiescent source turn. Capture live_revision and its actual live release/program, if changed."
+                    "Require a closed, quiescent source turn."
                 ),
                 json!({"id":"branch","operation":name,"tool":operation.mcp_tool,"arguments":{"session_id":{"$input":"new_session_id"},"command_id":{"$input":"command_id"},"expected_session_revision":null,"source_session_id":{"$input":"source_session_id"},"expected_source_session_revision":{"$result":"source","pointer":"/refs/session_revision"},"source_run_id":{"$input":"source_run_id"},"expected_source_revision":{"$result":"turn","pointer":"/refs/live_revision"}},"native_json_field":"request_json","native_json_body":{"run_id":{"$input":"new_run_id"},"thread_id":{"$input":"new_thread_id"},"system":{"$input":"source_system"},"release":{"$input":"exact_source_release"},"program":{"$input":"exact_source_program"},"input":{"text":{"$input":"next_instruction"},"attachments":[]}},"expected_outcome":"An applied receipt creates a new root and session. For rewind, also supply through_message as the number of messages to retain."}),
                 step(
@@ -434,9 +434,9 @@ pub(crate) fn operation_guide(operation: &Operation) -> Result<Value> {
         }
         "run.input" => {
             guide["summary"] = json!(
-                "Deliver a durable mailbox input: Interject steers at the next safe boundary; FollowUp continues after the current answer; NextTurn freezes a distinct new run snapshot. These are not Session busy-queue settings."
+                "Deliver a durable mailbox input: Interject steers at the next safe boundary; FollowUp continues after the current answer; Tool invokes a user-authorized tool. These are not Session busy-queue settings."
             );
-            guide["native_types"] = json!({"MailEnvelope":{"address":{"root_run_id":"string","run_id":"string","thread_id":"string","agent":"string"},"input_id":"unique string","input":{"kind":"interject | follow_up | next_turn | tool"}},"note":"Operation run_id is the root ID for HTTP routing; address.run_id is the exact recipient, including a child. NextTurn additionally requires its explicit compilation snapshot."});
+            guide["native_types"] = json!({"MailEnvelope":{"address":{"root_run_id":"string","run_id":"string","thread_id":"string","agent":"string"},"input_id":"unique string","input":{"kind":"interject | follow_up | tool"}},"note":"Operation run_id is the root ID for HTTP routing; address.run_id is the exact recipient, including a child."});
         }
         "module.publish" => {
             guide["summary"] = json!(

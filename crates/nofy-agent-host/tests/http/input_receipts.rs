@@ -197,10 +197,11 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
     connection
         .execute(
-            "INSERT INTO agent_runtime_children(key,root_id,payload) VALUES(?1,?2,?3)",
+            "INSERT INTO agent_runtime_children(key,root_id,mode,run_id,payload) VALUES(?1,?2,'attached',?3,?4)",
             rusqlite::params![
                 serde_json::to_string(&("receipt-root", "receipt-child")).unwrap(),
                 "receipt-root",
+                "receipt-child",
                 serde_json::to_string(&child).unwrap()
             ],
         )

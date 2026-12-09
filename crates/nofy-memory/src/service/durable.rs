@@ -267,9 +267,7 @@ impl Store {
             return Ok(None);
         };
         let native_id = id.as_deref().map(operation).transpose()?;
-        if digest != call.request_hash
-            && native_id.is_none_or(|id| digest != call.bound_request_hash(id))
-        {
+        if native_id.is_none_or(|id| digest != call.bound_request_hash(id)) {
             return Err(MemoryServiceError::Rejected(
                 "memory call identity does not match its bound request and native operation".into(),
             ));
@@ -297,8 +295,8 @@ impl Store {
             .query_row(
                 "SELECT native_generation FROM nofy_memory_remember_calls_v1
              WHERE owner=?1 AND call_key=?2 AND native_operation_id=?3
-               AND request_hash IN (?4,?5)",
-                params![call.owner, call.key, id, call.request_hash, binding],
+               AND request_hash=?4",
+                params![call.owner, call.key, id, binding],
                 |row| row.get(0),
             )
             .map_err(internal_error)?;
@@ -328,13 +326,12 @@ impl Store {
         let stored = self
             .0
             .execute(
-                "UPDATE nofy_memory_remember_calls_v1 SET receipt=?7
-             WHERE owner=?1 AND call_key=?2 AND request_hash IN (?3,?4) AND native_operation_id=?5
-               AND native_generation=?6 AND receipt IS NULL",
+                "UPDATE nofy_memory_remember_calls_v1 SET receipt=?6
+             WHERE owner=?1 AND call_key=?2 AND request_hash=?3 AND native_operation_id=?4
+               AND native_generation=?5 AND receipt IS NULL",
                 params![
                     call.owner,
                     call.key,
-                    call.request_hash,
                     call.bound_request_hash(id),
                     id.as_uuid().to_string(),
                     commit.snapshot_generation,
@@ -406,25 +403,6 @@ impl Store {
                 rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
                     .map_err(internal_error)?;
             tx.execute_batch(TABLE).map_err(internal_error)?;
-            for (column, sql) in [
-                (
-                    "native_operation_id",
-                    "ALTER TABLE nofy_memory_remember_calls_v1 ADD COLUMN native_operation_id TEXT",
-                ),
-                (
-                    "native_generation",
-                    "ALTER TABLE nofy_memory_remember_calls_v1 ADD COLUMN native_generation INTEGER",
-                ),
-            ] {
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nofy_memory_remember_calls_v1') WHERE name=?1)",
-                    [column],
-                    |row| row.get(0),
-                ).map_err(internal_error)?;
-                if !exists {
-                    tx.execute(sql, []).map_err(internal_error)?;
-                }
-            }
             tx.execute(
                 "INSERT OR IGNORE INTO metadata(key,value) VALUES ('memory_undo_protocol',?1)",
                 [PROTOCOL],

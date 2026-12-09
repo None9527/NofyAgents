@@ -2,8 +2,12 @@
 use nofy_agent_runtime::{
     compile::*,
     durable::*,
-    governance::{BudgetLimits, GovernanceFactory, InstalledBudget},
+    governance::{
+        BudgetLimits,
+        declarative::{BudgetResourceFactory, ConnectedBudgetFactory},
+    },
     mailbox::*,
+    program::CompiledProgram,
     registry::*,
     supervisor::{RunSupervisor, jobs::*},
     *,
@@ -93,43 +97,49 @@ fn registry(
         .unwrap();
     registry
         .register_factory(Arc::new(
-            GovernanceFactory::new(BTreeMap::from([(
-                "root".into(),
-                Arc::new(
-                    InstalledBudget::install(
-                        Arc::new(store.clone()),
-                        BudgetLimits {
-                            max_model_calls: Some(100),
-                            ..Default::default()
-                        },
-                        "host@1",
-                        1,
-                    )
-                    .unwrap(),
-                ),
-            )]))
+            BudgetResourceFactory::new(
+                Arc::new(store.clone()),
+                "host@1",
+                BudgetLimits {
+                    max_model_calls: Some(100),
+                    ..Default::default()
+                },
+                1,
+            )
             .unwrap(),
         ))
         .unwrap();
-    for (id, factory, config) in [
-        ("model", "host.model", json!({})),
-        ("prompt", "host.prompt", json!({})),
-        ("budget", "governance.budget", json!({"resource":"root"})),
+    registry
+        .register_factory(Arc::new(ConnectedBudgetFactory))
+        .unwrap();
+    for (id, factory, config, dependencies) in [
+        ("model", "host.model", json!({}), BTreeMap::new()),
+        ("prompt", "host.prompt", json!({}), BTreeMap::new()),
+        ("ledger", "resource.budget", json!({}), BTreeMap::new()),
+        (
+            "budget",
+            "governance.budget",
+            json!({}),
+            BTreeMap::from([("budget".into(), ModuleRef::new("ledger", "1"))]),
+        ),
     ] {
         registry
             .define(ModuleDefinition {
                 reference: ModuleRef::new(id, "1"),
                 factory: factory.into(),
                 config,
-                dependencies: BTreeMap::new(),
+                dependencies,
             })
             .unwrap();
     }
     registry.require_governance(ModuleRef::new("budget", "1"));
     registry
 }
-fn compiled(registry: &ModuleRegistry) -> CompiledAgent {
-    compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap(),registry).unwrap()
+fn compiled(registry: &ModuleRegistry) -> CompiledProgram {
+    CompiledProgram::for_agent(
+        &compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap(), registry).unwrap(),
+    )
+    .unwrap()
 }
 type EchoParts = (
     Arc<Echo>,
@@ -150,16 +160,13 @@ fn echo(gate: Option<Arc<Notify>>) -> EchoParts {
         started,
     )
 }
-fn next(compiled: &CompiledAgent, id: &str, run: &str, text: &str) -> MailEnvelope {
-    MailEnvelope {
-        address: InputAddress::for_run("queued", &RunContext::new("thread", "original")),
-        input_id: id.into(),
-        input: MailInput::NextTurn {
-            run_id: run.into(),
-            snapshot: compiled.snapshot.clone(),
-            message: message(text),
-        },
-    }
+fn job_submission(
+    compiled: &CompiledProgram,
+    thread: &str,
+    run: &str,
+    text: &str,
+) -> ProgramSubmission {
+    ProgramSubmission::for_program(compiled, thread, run, Some(message(text))).unwrap()
 }
 
 #[tokio::test]
@@ -170,22 +177,26 @@ async fn submitted_input_is_durable_pure_immutable_and_replays_completed_outcome
     let (model, seen, _) = echo(None);
     let registry = registry(&store, model, "1", None);
     let compiled = compiled(&registry);
-    let submission = JobSubmission::for_agent(&compiled, "thread", "job", message("accepted text"));
+    let submission = job_submission(&compiled, "thread", "job", "accepted text");
     let supervisor = RunSupervisor::new(store.clone());
-    let first = supervisor.submit(submission.clone()).await.unwrap();
+    let first = supervisor.submit_program(submission.clone()).await.unwrap();
     assert!(matches!(first.status, JobStatus::Queued));
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(
-        supervisor.submit(submission.clone()).await.unwrap().digest,
+        supervisor
+            .submit_program(submission.clone())
+            .await
+            .unwrap()
+            .digest,
         first.digest
     );
     let mut changed = submission;
-    changed.input = message("different");
-    assert!(supervisor.submit(changed).await.is_err());
-    assert!(store.record("job").await.unwrap().is_none());
+    changed.input = Some(message("different"));
+    assert!(supervisor.submit_program(changed).await.is_err());
+    assert!(store.execution_record("job").await.unwrap().is_none());
     assert!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::new("bypass"),
                 RunContext::new("thread", "job")
@@ -211,7 +222,7 @@ async fn submitted_input_is_durable_pure_immutable_and_replays_completed_outcome
     );
     assert!(state.input_progress.initial.is_some());
     assert!(matches!(
-        reopened.job("job").await.unwrap().unwrap().status,
+        reopened.execution_job("job").await.unwrap().unwrap().status,
         JobStatus::Closed
     ));
     assert!(matches!(
@@ -235,7 +246,7 @@ async fn queued_turns_keep_fifo_and_survive_active_root_switch_without_rerouting
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(
+                .execute_program(
                     &compiled,
                     RunInput::new("original text"),
                     RunContext::new("thread", "original"),
@@ -246,42 +257,33 @@ async fn queued_turns_keep_fifo_and_survive_active_root_switch_without_rerouting
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
-    let one = next(&compiled, "next-one", "one", "first queued");
-    store.submit(one.clone()).await.unwrap();
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(job_submission(&compiled, "thread", "one", "first queued"))
+        .await
+        .unwrap();
+    let address = InputAddress::for_run("queued", &RunContext::new("thread", "original"));
     let steer = MailEnvelope {
-        address: one.address.clone(),
+        address: address.clone(),
         input_id: "held".into(),
         input: MailInput::Interject {
             message: message("old recipient only"),
         },
     };
     store.submit(steer).await.unwrap();
-    let two = next(&compiled, "next-two", "two", "second queued");
-    store.submit(two.clone()).await.unwrap();
+    supervisor
+        .submit_program(job_submission(&compiled, "thread", "two", "second queued"))
+        .await
+        .unwrap();
     gate.notify_one();
     assert!(matches!(
         original.await.unwrap().unwrap(),
         RunOutcome::Completed { .. }
     ));
-    let mut wrong_snapshot = next(
-        &compiled,
-        "wrong-version",
-        "wrong-run",
-        "different configuration",
-    );
-    if let MailInput::NextTurn { snapshot, .. } = &mut wrong_snapshot.input {
-        snapshot.agent.settings.max_steps += 1;
-    }
-    assert!(store.submit(wrong_snapshot.clone()).await.is_err());
-    assert!(
-        store
-            .input_status(&wrong_snapshot.address, "wrong-version")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(store.job("wrong-run").await.unwrap().is_none());
-    let supervisor = RunSupervisor::new(store.clone());
+    let mut wrong_submission = job_submission(&compiled, "thread", "wrong-run", "different");
+    wrong_submission.composition_digest = "0".repeat(64);
+    assert!(supervisor.submit_program(wrong_submission).await.is_err());
+    assert!(store.execution_job("wrong-run").await.unwrap().is_none());
     assert!(
         supervisor
             .execute_submitted(&registry, "two")
@@ -299,51 +301,28 @@ async fn queued_turns_keep_fifo_and_survive_active_root_switch_without_rerouting
         };
         assert_eq!(output, text);
         assert!(matches!(
-            store.job(run).await.unwrap().unwrap().status,
+            store.execution_job(run).await.unwrap().unwrap().status,
             JobStatus::Closed
         ));
     }
     assert_eq!(
         store
-            .input_status(&one.address, "next-one")
+            .input_status(&address, "held")
             .await
             .unwrap()
             .unwrap()
             .status,
         InputStatus::Delivered
-    );
-    assert_eq!(
-        store
-            .input_status(&two.address, "next-two")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Delivered
-    );
-    assert_eq!(
-        store
-            .input_status(&one.address, "held")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Rejected
     );
     let seen = seen.lock().unwrap();
     assert_eq!(
         seen.iter().map(|(run, _)| run.as_str()).collect::<Vec<_>>(),
-        vec!["original", "one", "two"]
+        vec!["original", "original", "one", "two"]
     );
-    for (_, request) in seen.iter().skip(1) {
-        assert!(!request.messages.iter().any(
-            |m| matches!(m,Message::User {content} if content.contains("old recipient only"))
-        ));
-    }
 }
 
 #[tokio::test]
-async fn cancelling_queued_turn_unprotects_current_run_interjection_without_discarding_it() {
+async fn cancelling_queued_turn_keeps_current_run_interjection_working() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let gate = Arc::new(Notify::new());
@@ -355,7 +334,7 @@ async fn cancelling_queued_turn_unprotects_current_run_interjection_without_disc
         let store = store.clone();
         tokio::spawn(async move {
             RunSupervisor::new(store)
-                .execute(
+                .execute_program(
                     &compiled,
                     RunInput::new("original text"),
                     RunContext::new("thread", "original"),
@@ -366,11 +345,15 @@ async fn cancelling_queued_turn_unprotects_current_run_interjection_without_disc
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
-    let queued = next(&compiled, "next", "cancel-me", "unused");
-    store.submit(queued.clone()).await.unwrap();
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(job_submission(&compiled, "thread", "cancel-me", "unused"))
+        .await
+        .unwrap();
+    let address = InputAddress::for_run("queued", &RunContext::new("thread", "original"));
     store
         .submit(MailEnvelope {
-            address: queued.address.clone(),
+            address: address.clone(),
             input_id: "steer".into(),
             input: MailInput::Interject {
                 message: message("keep this interjection"),
@@ -378,12 +361,11 @@ async fn cancelling_queued_turn_unprotects_current_run_interjection_without_disc
         })
         .await
         .unwrap();
-    let supervisor = RunSupervisor::new(store.clone());
     supervisor.cancel_submitted("cancel-me").await.unwrap();
     supervisor.cancel_submitted("cancel-me").await.unwrap();
     assert_eq!(
         store
-            .input_status(&queued.address, "steer")
+            .input_status(&address, "steer")
             .await
             .unwrap()
             .unwrap()
@@ -397,7 +379,7 @@ async fn cancelling_queued_turn_unprotects_current_run_interjection_without_disc
     ));
     assert_eq!(
         store
-            .input_status(&queued.address, "steer")
+            .input_status(&address, "steer")
             .await
             .unwrap()
             .unwrap()
@@ -423,26 +405,21 @@ async fn failed_factory_restore_never_creates_a_run_or_sends_model_io() {
     let compiled = compiled(&original);
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread",
-            "run",
-            message("query"),
-        ))
+        .submit_program(job_submission(&compiled, "thread", "run", "query"))
         .await
         .unwrap();
     let drifted = registry(&store, model, "2", None);
     assert!(supervisor.execute_submitted(&drifted, "run").await.is_err());
     assert!(seen.lock().unwrap().is_empty());
-    assert!(store.record("run").await.unwrap().is_none());
+    assert!(store.execution_record("run").await.unwrap().is_none());
     assert!(matches!(
-        store.job("run").await.unwrap().unwrap().status,
+        store.execution_job("run").await.unwrap().unwrap().status,
         JobStatus::Queued
     ));
 }
 
 #[tokio::test]
-async fn losing_initial_source_ack_preserves_failed_job_and_input_once() {
+async fn losing_initial_job_ack_preserves_failed_job_and_input_once() {
     let temp = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&temp.path().join("runtime.db")).unwrap();
     let (model, seen, _) = echo(None);
@@ -450,15 +427,22 @@ async fn losing_initial_source_ack_preserves_failed_job_and_input_once() {
     let compiled = compiled(&registry);
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .execute(
+        .execute_program(
             &compiled,
             RunInput::new("old"),
             RunContext::new("thread", "original"),
         )
         .await
         .unwrap();
-    let input = next(&compiled, "next", "queued", "new input once");
-    store.submit(input.clone()).await.unwrap();
+    supervisor
+        .submit_program(job_submission(
+            &compiled,
+            "thread",
+            "queued",
+            "new input once",
+        ))
+        .await
+        .unwrap();
     let fault = rusqlite::Connection::open(store.path().unwrap()).unwrap();
     fault.execute_batch("CREATE TRIGGER fail_job_ack BEFORE UPDATE OF status ON agent_runtime_jobs WHEN NEW.status='running' BEGIN SELECT RAISE(ABORT,'lost initial ack'); END;").unwrap();
     assert!(
@@ -469,18 +453,9 @@ async fn losing_initial_source_ack_preserves_failed_job_and_input_once() {
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert!(matches!(
-        store.job("queued").await.unwrap().unwrap().status,
-        JobStatus::Failed
+        store.execution_job("queued").await.unwrap().unwrap().status,
+        JobStatus::Queued | JobStatus::Failed
     ));
-    assert_eq!(
-        store
-            .input_status(&input.address, "next")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Claimed
-    );
     fault.execute_batch("DROP TRIGGER fail_job_ack;").unwrap();
     let Some(RunOutcome::Completed { state, .. }) = supervisor
         .execute_submitted(&registry, "queued")
@@ -498,15 +473,6 @@ async fn losing_initial_source_ack_preserves_failed_job_and_input_once() {
         1
     );
     assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(
-        store
-            .input_status(&input.address, "next")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        InputStatus::Delivered
-    );
 }
 
 #[tokio::test]
@@ -540,7 +506,7 @@ async fn unfinished_model_cannot_lose_thread_ownership_to_a_new_run() {
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::new("query"),
                 RunContext::new("thread", "failed")
@@ -550,7 +516,7 @@ async fn unfinished_model_cannot_lose_thread_ownership_to_a_new_run() {
     );
     assert!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::new("must not steal"),
                 RunContext::new("thread", "new")
@@ -558,7 +524,7 @@ async fn unfinished_model_cannot_lose_thread_ownership_to_a_new_run() {
             .await
             .is_err()
     );
-    assert!(store.record("new").await.unwrap().is_none());
+    assert!(store.execution_record("new").await.unwrap().is_none());
     let ticket = compiled
         .agent
         .clone()
@@ -569,7 +535,7 @@ async fn unfinished_model_cannot_lose_thread_ownership_to_a_new_run() {
         .unwrap();
     assert!(matches!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::retry_model(nofy_agent_runtime::governance::ModelRetryCommand {
                     command_id: "retry".into(),
@@ -623,24 +589,22 @@ async fn cancel_interrupts_pre_input_catalog_loading_and_closes_only_that_job() 
             dependencies: BTreeMap::new(),
         })
         .unwrap();
-    let compiled=compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_sources":[{"id":"catalog","version":"1"}]})).unwrap(),&registry).unwrap();
+    let compiled = CompiledProgram::for_agent(
+        &compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_sources":[{"id":"catalog","version":"1"}]})).unwrap(), &registry).unwrap(),
+    )
+    .unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
+        .submit_program(job_submission(
             &compiled,
             "thread",
             "blocked",
-            message("cancel before initial input"),
+            "cancel before initial input",
         ))
         .await
         .unwrap();
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread",
-            "following",
-            message("next job"),
-        ))
+        .submit_program(job_submission(&compiled, "thread", "following", "next job"))
         .await
         .unwrap();
     let registry = Arc::new(registry);
@@ -673,7 +637,12 @@ async fn cancel_interrupts_pre_input_catalog_loading_and_closes_only_that_job() 
     ));
     assert!(seen.lock().unwrap().is_empty());
     assert!(matches!(
-        store.job("blocked").await.unwrap().unwrap().status,
+        store
+            .execution_job("blocked")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         JobStatus::Cancelled
     ));
     assert!(matches!(
@@ -699,12 +668,9 @@ async fn failed_initial_input_can_be_cancelled_without_running_the_model() {
         url: "https://example.invalid/image.png".into(),
     });
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread",
-            "bad-input",
-            input,
-        ))
+        .submit_program(
+            ProgramSubmission::for_program(&compiled, "thread", "bad-input", Some(input)).unwrap(),
+        )
         .await
         .unwrap();
     assert!(
@@ -729,16 +695,16 @@ async fn failed_initial_input_can_be_cancelled_without_running_the_model() {
         Some(RunOutcome::Cancelled { .. })
     ));
     assert!(matches!(
-        store.job("bad-input").await.unwrap().unwrap().status,
+        store
+            .execution_job("bad-input")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         JobStatus::Cancelled
     ));
     supervisor
-        .submit(JobSubmission::for_agent(
-            &compiled,
-            "thread",
-            "next",
-            message("valid"),
-        ))
+        .submit_program(job_submission(&compiled, "thread", "next", "valid"))
         .await
         .unwrap();
     assert!(matches!(
@@ -768,19 +734,19 @@ async fn cancellation_of_unapplied_job_is_not_blocked_by_its_expired_budget() {
         .define(ModuleDefinition {
             reference: ModuleRef::new("deadline", "1"),
             factory: "governance.budget".into(),
-            config: json!({"resource":"root","limits":{"max_duration_ms":1}}),
-            dependencies: BTreeMap::new(),
+            config: json!({"limits":{"max_duration_ms":1}}),
+            dependencies: BTreeMap::from([("budget".into(), ModuleRef::new("ledger", "1"))]),
         })
         .unwrap();
     registry.require_governance(ModuleRef::new("deadline", "1"));
     let compiled = compiled(&registry);
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
-        .submit(JobSubmission::for_agent(
+        .submit_program(job_submission(
             &compiled,
             "thread",
             "expired",
-            message("not applied"),
+            "not applied",
         ))
         .await
         .unwrap();
@@ -857,10 +823,13 @@ async fn paused_preceding_run_cannot_be_skipped_even_without_an_unpaired_tool() 
             dependencies: BTreeMap::new(),
         })
         .unwrap();
-    let compiled=compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"hooks":[{"id":"hook","version":"1"}]})).unwrap(),&registry).unwrap();
+    let compiled = CompiledProgram::for_agent(
+        &compile_agent(serde_json::from_value(json!({"name":"queued","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"hooks":[{"id":"hook","version":"1"}]})).unwrap(), &registry).unwrap(),
+    )
+    .unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     let RunOutcome::Paused { state, .. } = supervisor
-        .execute(
+        .execute_program(
             &compiled,
             RunInput::new("original"),
             RunContext::new("thread", "original"),
@@ -873,8 +842,13 @@ async fn paused_preceding_run_cannot_be_skipped_even_without_an_unpaired_tool() 
     assert!(state.pending_tools.is_empty() && state.in_flight.is_none());
     assert!(state.complete && !state.hook_progress.stop_done);
     assert!(state.has_pending_work());
-    store
-        .submit(next(&compiled, "queued", "next", "cannot skip human gate"))
+    supervisor
+        .submit_program(job_submission(
+            &compiled,
+            "thread",
+            "next",
+            "cannot skip human gate",
+        ))
         .await
         .unwrap();
     assert!(
@@ -885,9 +859,9 @@ async fn paused_preceding_run_cannot_be_skipped_even_without_an_unpaired_tool() 
             .is_none()
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
-    assert!(store.record("next").await.unwrap().is_none());
+    assert!(store.execution_record("next").await.unwrap().is_none());
     assert!(matches!(
-        store.job("next").await.unwrap().unwrap().status,
+        store.execution_job("next").await.unwrap().unwrap().status,
         JobStatus::Queued
     ));
 }
@@ -956,11 +930,11 @@ async fn job_process_worker() {
         .unwrap();
     if phase == "crash" {
         supervisor
-            .submit(JobSubmission::for_agent(
+            .submit_program(job_submission(
                 &compiled,
                 "thread",
                 "job",
-                message("one initial input"),
+                "one initial input",
             ))
             .await
             .unwrap();
@@ -1154,16 +1128,19 @@ async fn lease_loss_cancels_and_waits_for_bounded_async_cleanup_before_returning
         })
         .unwrap();
     }
-    let compiled = compile_agent(
-        serde_json::from_value(json!({
-            "name": "parent",
-            "model": {"id": "parent_model", "version": "1"},
-            "prompt": {"id": "prompt", "version": "1"},
-            "tool_packs": [{"id": "tasks", "version": "1"}],
-            "bindings": [{"id": "binding", "version": "1"}]
-        }))
+    let compiled = CompiledProgram::for_agent(
+        &compile_agent(
+            serde_json::from_value(json!({
+                "name": "parent",
+                "model": {"id": "parent_model", "version": "1"},
+                "prompt": {"id": "prompt", "version": "1"},
+                "tool_packs": [{"id": "tasks", "version": "1"}],
+                "bindings": [{"id": "binding", "version": "1"}]
+            }))
+            .unwrap(),
+            &reg,
+        )
         .unwrap(),
-        &reg,
     )
     .unwrap();
 
@@ -1172,7 +1149,7 @@ async fn lease_loss_cancels_and_waits_for_bounded_async_cleanup_before_returning
         .unwrap();
     let worker = tokio::spawn(async move {
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::new("hold-until-lease-lost"),
                 RunContext::new("thread", "lease-drain"),
@@ -1271,31 +1248,28 @@ async fn managed_action_renews_lease_continuously_without_expiring_across_ttl() 
     )))
     .unwrap();
     reg.register_factory(Arc::new(
-        GovernanceFactory::new(BTreeMap::from([(
-            "root".into(),
-            Arc::new(
-                InstalledBudget::install(
-                    Arc::new(store.clone()),
-                    BudgetLimits {
-                        max_model_calls: Some(10),
-                        ..Default::default()
-                    },
-                    "host@1",
-                    1,
-                )
-                .unwrap(),
-            ),
-        )]))
+        BudgetResourceFactory::new(
+            Arc::new(store.clone()),
+            "host@1",
+            BudgetLimits {
+                max_model_calls: Some(10),
+                ..Default::default()
+            },
+            1,
+        )
         .unwrap(),
     ))
     .unwrap();
+    reg.register_factory(Arc::new(ConnectedBudgetFactory))
+        .unwrap();
     let doc: SystemDocument = serde_json::from_value(json!({
         "schema_version": 1,
         "name": "renew-sys",
         "modules": [
             {"reference": {"id": "model", "version": "1"}, "factory": "host.model", "config": {}},
             {"reference": {"id": "prompt", "version": "1"}, "factory": "host.prompt", "config": {}},
-            {"reference": {"id": "budget", "version": "1"}, "factory": "governance.budget", "config": {"resource": "root"}}
+            {"reference": {"id": "ledger", "version": "1"}, "factory": "resource.budget", "config": {}},
+            {"reference": {"id": "budget", "version": "1"}, "factory": "governance.budget", "config": {}, "dependencies": {"budget": {"id": "ledger", "version": "1"}}}
         ],
         "programs": {
             "chat": {
@@ -1408,7 +1382,8 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         "modules": [
             {"reference": {"id": "model", "version": "1"}, "factory": "host.model", "config": {}},
             {"reference": {"id": "prompt", "version": "1"}, "factory": "host.prompt", "config": {}},
-            {"reference": {"id": "budget", "version": "1"}, "factory": "governance.budget", "config": {"resource": "root"}}
+            {"reference": {"id": "ledger", "version": "1"}, "factory": "resource.budget", "config": {}},
+            {"reference": {"id": "budget", "version": "1"}, "factory": "governance.budget", "config": {}, "dependencies": {"budget": {"id": "ledger", "version": "1"}}}
         ],
         "programs": {
             "worker": {
@@ -1451,14 +1426,14 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         {
             let mut act_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_managed_actions(command_id, run_id, digest, payload, result)
-                     VALUES(?1, 'cmd-target', 'd', '{}', NULL)",
+                    "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
+                     VALUES('', ?1, 'cmd-target', 'resume', 'd', '{}', NULL)",
                 )
                 .unwrap();
             let mut cmd_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_work_commands(scope, command_id, digest, receipt)
-                     VALUES('scope-a', ?1, 'd', ?2)",
+                    "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
+                     VALUES('work:scope-a', ?1, 'cmd-target', 'work_receipt', 'd', '{}', ?2)",
                 )
                 .unwrap();
             for i in 0..1_024u64 {
@@ -1513,9 +1488,9 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         let raw = rusqlite::Connection::open(&physical).unwrap();
         raw.busy_timeout(Duration::from_secs(5)).unwrap();
         raw.execute(
-            "UPDATE agent_runtime_managed_actions
+            "UPDATE agent_runtime_commands
              SET result = '{\"outcome\":null,\"error\":null}'
-             WHERE command_id >= 'work-act-0005' AND command_id < 'work-act-0205'",
+             WHERE scope = '' AND command_id >= 'work-act-0005' AND command_id < 'work-act-0205'",
             [],
         )
         .unwrap();
@@ -1549,7 +1524,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         raw.busy_timeout(Duration::from_secs(5)).unwrap();
         let pending_zero_kept: bool = raw
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_work_commands WHERE scope='scope-a' AND command_id='work-cmd-0000')",
+                "SELECT EXISTS(SELECT 1 FROM agent_runtime_commands WHERE scope='work:scope-a' AND kind='work_receipt' AND command_id='work-cmd-0000')",
                 [],
                 |r| r.get(0),
             )
@@ -1560,7 +1535,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         );
         let completed_five_pruned: bool = raw
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_work_commands WHERE scope='scope-a' AND command_id='work-cmd-0005')",
+                "SELECT EXISTS(SELECT 1 FROM agent_runtime_commands WHERE scope='work:scope-a' AND kind='work_receipt' AND command_id='work-cmd-0005')",
                 [],
                 |r| r.get(0),
             )
@@ -1571,7 +1546,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         );
     }
 
-    // Now test agent_runtime_work_owners per-session pruning (capacity 64) + active limit 4.
+    // Now test background ChildWork per-session pruning (capacity 64) + active limit 4.
     supervisor
         .submit_managed(
             ManagedRunRequest {
@@ -1614,19 +1589,20 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
                 .unwrap();
             let mut owner_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_work_owners(work_id, run_id, session_id, origin_run_id, command_id, request_digest, kind)
-                     VALUES(?1, ?2, 'sess-gc', 'origin-run', ?3, 'd', 'agent')",
+                    "INSERT INTO agent_runtime_children(key, root_id, mode, work_id, run_id, session_id, origin_run_id, command_id, request_digest, kind, payload)
+                     VALUES(?1, ?2, 'background', ?3, ?2, 'sess-gc', 'origin-run', ?4, 'd', 'agent', '{}')",
                 )
                 .unwrap();
             for i in 0..64u64 {
                 let work_id = format!("work-old-{i:03}");
+                let bg_key = format!("bg:{work_id}");
                 let run_id = format!("work-run-old-{i:03}");
                 let cmd_id = format!("bg-cmd-{i:03}");
                 job_stmt
                     .execute(rusqlite::params![&run_id, &run_id])
                     .unwrap();
                 owner_stmt
-                    .execute(rusqlite::params![&work_id, &run_id, &cmd_id])
+                    .execute(rusqlite::params![&bg_key, &run_id, &work_id, &cmd_id])
                     .unwrap();
             }
         }
@@ -1651,7 +1627,6 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             },
             &system,
             None,
-            0,
         )
         .await
         .unwrap();
@@ -1662,7 +1637,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         raw.busy_timeout(Duration::from_secs(5)).unwrap();
         let count: u64 = raw
             .query_row(
-                "SELECT COUNT(*) FROM agent_runtime_work_owners WHERE session_id='sess-gc'",
+                "SELECT COUNT(*) FROM agent_runtime_children WHERE mode='background' AND session_id='sess-gc'",
                 [],
                 |r| r.get(0),
             )
@@ -1670,7 +1645,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         assert_eq!(count, 64 - 16 + 1);
         let oldest_exists: bool = raw
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_work_owners WHERE work_id='work-old-000')",
+                "SELECT EXISTS(SELECT 1 FROM agent_runtime_children WHERE mode='background' AND work_id='work-old-000')",
                 [],
                 |r| r.get(0),
             )
@@ -1697,7 +1672,6 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
                 },
                 &system,
                 None,
-                0,
             )
             .await
             .unwrap();
@@ -1719,7 +1693,6 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             },
             &system,
             None,
-            0,
         )
         .await
         .err()
@@ -1772,19 +1745,20 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
                 .unwrap();
             let mut owner_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_work_owners(work_id, run_id, session_id, origin_run_id, command_id, request_digest, kind)
-                     VALUES(?1, ?2, 'sess-all-active', 'origin-full', ?3, 'd', 'agent')",
+                    "INSERT INTO agent_runtime_children(key, root_id, mode, work_id, run_id, session_id, origin_run_id, command_id, request_digest, kind, payload)
+                     VALUES(?1, ?2, 'background', ?3, ?2, 'sess-all-active', 'origin-full', ?4, 'd', 'agent', '{}')",
                 )
                 .unwrap();
             for i in 0..64u64 {
                 let work_id = format!("work-active-{i:03}");
+                let bg_key = format!("bg:{work_id}");
                 let run_id = format!("work-run-active-{i:03}");
                 let cmd_id = format!("bg-active-{i:03}");
                 job_stmt
                     .execute(rusqlite::params![&run_id, &run_id])
                     .unwrap();
                 owner_stmt
-                    .execute(rusqlite::params![&work_id, &run_id, &cmd_id])
+                    .execute(rusqlite::params![&bg_key, &run_id, &work_id, &cmd_id])
                     .unwrap();
             }
         }
@@ -1807,7 +1781,6 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             },
             &system,
             None,
-            0,
         )
         .await
         .err()

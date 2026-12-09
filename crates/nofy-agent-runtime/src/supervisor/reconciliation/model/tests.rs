@@ -92,7 +92,7 @@ fn setup(
         {"reference":r("model"),"factory":"model.wait","config":{}},
         {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"act"}},
         {"reference":r("ledger"),"factory":"resource.budget","config":{}},
-        {"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":1}},"dependencies":{"budget":r("ledger")}}
+        {"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_model_calls":1}},"dependencies":{"budget":r("ledger")}}
     ],"programs":{"chat":{"kind":"agent","definition":{"name":"proof-agent","model":r("model"),"prompt":r("prompt")}}}});
     if unmetered {
         document
@@ -249,7 +249,17 @@ async fn model_evidence_and_management_ack_loss_replay_without_new_provider_effe
             } else {
                 None
             };
-            store.transaction(|tx| {tx.execute("UPDATE agent_runtime_managed_actions SET result=NULL WHERE command_id='model-evidence'",[]).map_err(db_error)?;Ok(())}).await.unwrap();
+            store
+                .transaction(|tx| {
+                    tx.execute(
+                        "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'model-evidence'",
+                        [],
+                    )
+                    .map_err(db_error)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
             drop(supervisor);
             drop(store);
             let store = SqliteStore::open(&database).unwrap();

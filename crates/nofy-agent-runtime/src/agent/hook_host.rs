@@ -19,7 +19,7 @@ impl Agent {
                 control: HookDecision::Continue,
             });
         };
-        crate::identity::bind(&mut context, self.spec.settings.scope_identity)?;
+        crate::identity::bind(&mut context, self.settings.scope_identity)?;
         let inherited_budget = context
             .capabilities
             .get::<crate::governance::BudgetControl>();
@@ -61,7 +61,7 @@ impl Agent {
         .await?;
         context
             .capabilities
-            .insert(crate::hooks::HookAgentName(self.spec.name.clone()));
+            .insert(crate::hooks::HookAgentName(self.name.clone()));
         if let Some(store) = &self.checkpoint {
             context
                 .capabilities
@@ -543,7 +543,7 @@ impl AgentHost<'_> {
                 let mut request = ModelRequest {
                     messages: self.state.messages.clone(),
                     tools: self.tools.definitions(),
-                    settings: self.agent.spec.settings.model.clone(),
+                    settings: self.agent.settings.model.clone(),
                 };
                 let Some(messages) = self.context_source_messages(&revisions).await? else {
                     continue;
@@ -647,7 +647,7 @@ impl AgentHost<'_> {
             .hook(
                 gate,
                 &self.hook_operation(&format!("stop:{}", self.state.steps)),
-                json!({"output":self.state.output,"info":self.state.completion_info,"stop_hook_active":self.state.hook_progress.stop_attempts>0,"id":self.context.run_id,"agent":self.agent.spec.name}),
+                json!({"output":self.state.output,"info":self.state.completion_info,"stop_hook_active":self.state.hook_progress.stop_attempts>0,"id":self.context.run_id,"agent":self.agent.name}),
             )
             .await?;
         match result.control {

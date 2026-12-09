@@ -79,21 +79,44 @@ async fn invoke_child(
         .map_err(|error| Error::Checkpoint(format!("child execution interrupted: {error}")))?
 }
 
-// Legacy group receipts contain the rendered error. Reconstruct its display
-// without adding another composition prefix on every recovery. Checkpoint and
-// nonterminal control outcomes never become settled failure receipts.
-pub(crate) fn replay_child_failure(error: String) -> Error {
-    if let Some(message) = error.strip_prefix("model failed: ") {
-        Error::Model(message.into())
-    } else if let Some(message) = error.strip_prefix("tool failed: ") {
-        Error::Tool(message.into())
-    } else {
-        Error::Composition(
-            error
-                .strip_prefix("invalid agent composition: ")
-                .unwrap_or(&error)
-                .into(),
-        )
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ChildGroupReceipt {
+    Completed { outcome: Box<RunOutcome> },
+    ModelError { message: String },
+    ToolError { message: String },
+    CompositionError { message: String },
+}
+impl ChildGroupReceipt {
+    pub(crate) fn from_result(result: &Result<RunOutcome, Error>) -> Result<Self, Error> {
+        match result {
+            Ok(outcome) => Ok(Self::Completed {
+                outcome: Box::new(outcome.clone()),
+            }),
+            Err(Error::Model(message)) => Ok(Self::ModelError {
+                message: message.clone(),
+            }),
+            Err(Error::ModelFailure(failure)) => Ok(Self::ModelError {
+                message: failure.to_string(),
+            }),
+            Err(Error::Tool(message)) => Ok(Self::ToolError {
+                message: message.clone(),
+            }),
+            Err(Error::Composition(message)) => Ok(Self::CompositionError {
+                message: message.clone(),
+            }),
+            Err(other) => Ok(Self::CompositionError {
+                message: other.to_string(),
+            }),
+        }
+    }
+    pub(crate) fn into_result(self) -> Result<RunOutcome, Error> {
+        match self {
+            Self::Completed { outcome } => Ok(*outcome),
+            Self::ModelError { message } => Err(Error::Model(message)),
+            Self::ToolError { message } => Err(Error::Tool(message)),
+            Self::CompositionError { message } => Err(Error::Composition(message)),
+        }
     }
 }
 
@@ -110,11 +133,7 @@ async fn child_hook(
     let epoch = crate::controllers::epoch(child)
         .await
         .map_err(|e| nofy_tool::runtime::ToolError::custom("child_control", e.to_string()))?;
-    let operation = if epoch == 0 {
-        format!("child:{}:{name}", child.run_id)
-    } else {
-        format!("child:{}:control:{epoch}:{name}", child.run_id)
-    };
+    let operation = format!("child:{}:control:{epoch}:{name}", child.run_id);
     #[cfg(feature = "workflow")]
     let parent_with_replay = {
         let mut source = parent.clone();
@@ -181,7 +200,7 @@ impl ToolDispatch for ChildAgent {
                 )
             })?;
             let mut child_context = (*parent).clone();
-            crate::identity::bind(&mut child_context, self.0.spec().settings.scope_identity)
+            crate::identity::bind(&mut child_context, self.0.settings().scope_identity)
                 .map_err(|error| nofy_tool::runtime::ToolError::custom("child_identity", error.to_string()))?;
             let identity = crate::identity::child_id(&child_context, &parent.thread_id, &parent.run_id,
                 context.get::<crate::context::ToolInvocationState>().map(|view|view.state().model_sequence), context.call_id.as_str());
@@ -219,7 +238,7 @@ impl ToolDispatch for ChildAgent {
             let epoch=if let Some(controller)=&controller {controller.group_epoch(&child_context.run_id).await.map_err(|e|nofy_tool::runtime::ToolError::custom("child_control",e.to_string()))?}else{0};
             let invocation=if let Some(cancelled)=cancelled {
                 let root=child_context.capabilities.get::<crate::events::RunLineage>().map(|lineage|lineage.root_run_id.clone());
-                if cancelled.address.run_id!=child_context.run_id || cancelled.address.thread_id!=child_context.thread_id || cancelled.address.agent!=child.spec().name || root.as_deref()!=Some(&cancelled.address.root_run_id) {
+                if cancelled.address.run_id!=child_context.run_id || cancelled.address.thread_id!=child_context.thread_id || cancelled.address.agent!=child.name() || root.as_deref()!=Some(&cancelled.address.root_run_id) {
                     return Err(nofy_tool::runtime::ToolError::custom("child_control","cancel resume recipient changed"));
                 }
                 if has_state {RunInput::resume_after_cancel(cancelled.through)} else {RunInput::new(input)}
@@ -227,7 +246,7 @@ impl ToolDispatch for ChildAgent {
                 if !has_state {return Err(nofy_tool::runtime::ToolError::custom("child_control","retry target has no checkpoint"));}
                 RunInput::retry_model(command)
             }else if has_state {RunInput::resume()} else {RunInput::new(input)};
-            child_hook(&parent,&child_context,"subagent_start",serde_json::json!({"id":child_context.run_id,"agent":child.spec().name}),&context).await?;
+            child_hook(&parent,&child_context,"subagent_start",serde_json::json!({"id":child_context.run_id,"agent":child.name()}),&context).await?;
             let observer=parent.capabilities.get::<ChildObserverBinding>();
             if let Some(observer)=&observer {
                 observer.0.started(&parent,&child_context,&child).await
@@ -239,18 +258,19 @@ impl ToolDispatch for ChildAgent {
                     }
             }
             let cost = crate::governance::BudgetCost { child_calls: 1, ..Default::default() };
-            let operation = if epoch==0 {serde_json::to_string(&("child", &child_context.run_id))}else{serde_json::to_string(&("child", &child_context.run_id,"control",epoch))}.expect("child identity serializes");
+            let operation = serde_json::to_string(&("child", &child_context.run_id, "control", epoch)).expect("child identity serializes");
             let fingerprint = crate::governance::child_fingerprint(child.composition_identity(), input);
             let admission = crate::governance::reserve(&child_context, &operation, &fingerprint, cost,
                 crate::governance::BudgetActivity::Child, false, resume).await;
             let outcome = match admission {
-                Ok(crate::governance::GroupAdmission::Replay(receipt)) => serde_json::from_value::<Result<RunOutcome,String>>(receipt.value)
+                Ok(crate::governance::GroupAdmission::Replay(receipt)) => serde_json::from_value::<ChildGroupReceipt>(receipt.value)
                     .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))?
-                    .map_err(replay_child_failure),
+                    .into_result(),
                 Ok(crate::governance::GroupAdmission::Ready(held)) => {
                     let outcome = invoke_child(child.clone(), invocation, child_context.clone()).await;
                     if matches!(&outcome, Ok(RunOutcome::Completed {..})) || (outcome.is_err() && !matches!(&outcome, Err(Error::Checkpoint(_)))) {
-                        let receipt = outcome.as_ref().map(Clone::clone).map_err(ToString::to_string);
+                        let receipt = ChildGroupReceipt::from_result(&outcome)
+                            .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))?;
                         let receipt = crate::governance::BudgetReceipt { used: cost,
                             value: serde_json::to_value(receipt).map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))? };
                         match crate::governance::settle(&held, receipt).await { Ok(()) => outcome, Err(error) => Err(error) }
@@ -277,7 +297,7 @@ impl ToolDispatch for ChildAgent {
             }
             if !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
                 let status=match &outcome {Ok(RunOutcome::Completed{..})=>"completed",Ok(RunOutcome::Cancelled{..})=>"cancelled",Ok(RunOutcome::BudgetExceeded{..})=>"budget_exceeded",Err(_)=>"failed",_=>"paused"};
-                child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.spec().name,"status":status}),&context).await?;
+                child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.name(),"status":status}),&context).await?;
             }
             match outcome {
                 Ok(RunOutcome::Completed { output, state }) => Ok(TypedToolOutput::from_value(

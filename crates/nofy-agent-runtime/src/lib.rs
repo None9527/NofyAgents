@@ -29,7 +29,6 @@ pub mod managed;
 pub mod memory;
 pub mod model;
 pub mod model_journal;
-pub mod pipeline;
 pub mod policy;
 pub mod program;
 pub mod prompt;
@@ -52,7 +51,7 @@ pub mod tools;
 #[cfg(feature = "workflow")]
 pub mod workflow;
 
-pub use agent::{Agent, AgentBuilder, AgentSpec, Components, RunInput, RunOutcome};
+pub use agent::{Agent, AgentBuilder, Components, RunInput, RunOutcome};
 pub use context::RunContext;
 pub use interjection::{PendingInterjection, format_interjection};
 pub use model::{

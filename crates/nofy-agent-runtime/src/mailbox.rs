@@ -1,9 +1,5 @@
-//! Typed, durable input boundaries. Sending an input is separate from claiming
-//! it at a safe point; a held next turn protects everything behind it in FIFO.
-use crate::{
-    Error, InputPart, RunContext, ToolCall, compile::CompilationSnapshot,
-    interjection::PendingInterjection,
-};
+//! Typed, durable in-turn asynchronous input boundaries (`Steer` / `FollowUp` / `HostTool`).
+use crate::{Error, InputPart, RunContext, ToolCall, interjection::PendingInterjection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -53,9 +49,6 @@ impl InputAddress {
     }
 }
 
-// Public wire type: boxing the snapshot would change every constructor and
-// match site of this crate's API for a queue item that is not on a hot path.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MailInput {
@@ -63,11 +56,6 @@ pub enum MailInput {
         message: PendingInterjection<InputPart>,
     },
     FollowUp {
-        message: PendingInterjection<InputPart>,
-    },
-    NextTurn {
-        run_id: String,
-        snapshot: CompilationSnapshot,
         message: PendingInterjection<InputPart>,
     },
     Tool {
@@ -79,7 +67,6 @@ pub enum MailInput {
 pub enum InputKind {
     Interject,
     FollowUp,
-    NextTurn,
     Tool,
 }
 impl MailInput {
@@ -87,7 +74,6 @@ impl MailInput {
         match self {
             Self::Interject { .. } => InputKind::Interject,
             Self::FollowUp { .. } => InputKind::FollowUp,
-            Self::NextTurn { .. } => InputKind::NextTurn,
             Self::Tool { .. } => InputKind::Tool,
         }
     }
@@ -110,24 +96,6 @@ impl MailEnvelope {
         match &self.input {
             MailInput::Interject { message } | MailInput::FollowUp { message } => {
                 validate_message(message)?
-            }
-            MailInput::NextTurn {
-                run_id,
-                snapshot,
-                message,
-            } => {
-                validate_message(message)?;
-                if self.address.root_run_id != self.address.run_id
-                    || run_id.trim().is_empty()
-                    || run_id.len() > 4096
-                    || *run_id == self.address.run_id
-                    || snapshot.version != 1
-                    || snapshot.agent.name != self.address.agent
-                {
-                    return Err(Error::Composition(
-                        "invalid next-turn run/snapshot identity".into(),
-                    ));
-                }
             }
             MailInput::Tool { call } => {
                 if !call.id.is_empty() {

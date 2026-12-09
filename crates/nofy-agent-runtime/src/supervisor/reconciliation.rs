@@ -125,41 +125,76 @@ impl RunSupervisor {
                 "child reconciliation composition changed".into(),
             ));
         }
-        let epoch = receipt
-            .model_sequence
-            .unwrap_or(checkpoint.state.model_sequence);
+        let epoch = receipt.model_sequence;
         let pending = checkpoint.state.model_sequence == epoch
             && checkpoint.state.in_flight.as_ref() == Some(&receipt.call)
             && checkpoint.state.pending_tools.front() == Some(&receipt.call);
         let root_id = context.run_id.clone();
         let clock = self.store.clock.clone();
         let lease = (*lease).clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            jobs::ensure_thread_open(tx,&lease.key)?;
-            // A missing epoch in legacy requests cannot select a later
-            // operation that happened to reuse a provider call ID.
-            if receipt.model_sequence.is_none() {
-                let mut query=tx.prepare("SELECT payload FROM agent_runtime_reconciliations WHERE root_id=?1 AND child_id=?2 AND call_id=?3 LIMIT 2").map_err(db_error)?;
-                let old=query.query_map(params![root_id,child.run_id,receipt.call.id],|row|row.get::<_,String>(0)).map_err(db_error)?
-                    .map(|row| serde_json::from_str::<Saved>(&row.map_err(db_error)?).map_err(db_error)).collect::<Result<Vec<_>,_>>()?;
-                if old.len()==1 && same(&receipt,&old[0].receipt) { return Ok(()); }
-                if !old.is_empty() { return Err(Error::Checkpoint("reused child call ID requires an explicit model_sequence".into())); }
-            }
-            let key=key(&root_id,&child.run_id,epoch,&receipt.call.id);
-            let old:Option<String>=tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1",[&key],|row|row.get(0)).optional().map_err(db_error)?;
-            if let Some(old)=old {
-                let old:Saved=serde_json::from_str(&old).map_err(db_error)?;
-                return if same(&receipt,&old.receipt) {Ok(())}else{Err(Error::Checkpoint("child reconciliation receipt cannot be changed".into()))};
-            }
-            if !pending {return Err(Error::Checkpoint("reconciliation does not match child's persisted operation".into()));}
-            let count:u64=tx.query_row("SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id=?1",[&root_id],|row|row.get(0)).map_err(db_error)?;
-            if count>=8192 {return Err(Error::Checkpoint("root reconciliation receipt capacity exceeded".into()));}
-            let call_id=receipt.call.id.clone();let child_id=child.run_id.clone();let mut receipt=receipt;receipt.model_sequence=Some(epoch);
-            let saved=Saved {receipt,model_sequence:epoch,thread_id:child.thread_id,composition:child.composition};
-            tx.execute("INSERT INTO agent_runtime_reconciliations(key,root_id,child_id,call_id,payload) VALUES(?1,?2,?3,?4,?5)",params![key,root_id,child_id,call_id,serde_json::to_string(&saved).map_err(db_error)?]).map_err(db_error)?;
-            Ok(())
-        }).await
+        self.store
+            .transaction(move |tx| {
+                check_lease(tx, &lease, clock.now_ms())?;
+                jobs::ensure_thread_open(tx, &lease.key)?;
+                let key = key(&root_id, &child.run_id, epoch, &receipt.call.id);
+                let old: Option<String> = tx
+                    .query_row(
+                        "SELECT payload FROM agent_runtime_reconciliations WHERE key = ?1",
+                        [&key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                if let Some(old) = old {
+                    let old: Saved = serde_json::from_str(&old).map_err(db_error)?;
+                    return if same(&receipt, &old.receipt) {
+                        Ok(())
+                    } else {
+                        Err(Error::Checkpoint(
+                            "child reconciliation receipt cannot be changed".into(),
+                        ))
+                    };
+                }
+                if !pending {
+                    return Err(Error::Checkpoint(
+                        "reconciliation does not match child's persisted operation".into(),
+                    ));
+                }
+                let count: u64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id = ?1",
+                        [&root_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                if count >= 8192 {
+                    return Err(Error::Checkpoint(
+                        "root reconciliation receipt capacity exceeded".into(),
+                    ));
+                }
+                let call_id = receipt.call.id.clone();
+                let child_id = child.run_id.clone();
+                let saved = Saved {
+                    receipt,
+                    model_sequence: epoch,
+                    thread_id: child.thread_id,
+                    composition: child.composition,
+                };
+                tx.execute(
+                    "INSERT INTO agent_runtime_reconciliations(key, root_id, child_id, call_id, payload)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        key,
+                        root_id,
+                        child_id,
+                        call_id,
+                        serde_json::to_string(&saved).map_err(db_error)?
+                    ],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
     }
 }
 struct ReceiptControl {
@@ -230,7 +265,7 @@ impl TreeObserver {
         if saved.composition != checkpoint.composition
             || saved.thread_id != context.thread_id
             || saved.receipt.child_run_id != context.run_id
-            || saved.receipt.model_sequence != Some(saved.model_sequence)
+            || saved.receipt.model_sequence != saved.model_sequence
             || saved.receipt.call != *call
             || saved.model_sequence != checkpoint.state.model_sequence
         {

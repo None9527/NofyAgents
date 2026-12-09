@@ -265,7 +265,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
 }
 
 #[tokio::test]
-async fn rejected_turn_releases_fifo_and_legacy_wait_is_settled_from_its_receipt() {
+async fn rejected_turn_releases_fifo_from_its_receipt() {
     let calls = Arc::new(Mutex::new(vec![]));
     let provider = serve(
         Router::new()
@@ -302,33 +302,22 @@ async fn rejected_turn_releases_fifo_and_legacy_wait_is_settled_from_its_receipt
         .execute_submitted(&registry, "first")
         .await
         .unwrap();
-    for legacy in [false, true] {
-        if legacy {
-            // Recreate the former status while leaving the verified denial intact.
-            let db = rusqlite::Connection::open(store.path().unwrap()).unwrap();
-            db.execute(
-                "UPDATE agent_runtime_jobs SET status='waiting' WHERE run_id='policy-denied'",
-                [],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            store.managed_queue_heads(0, 10).await.unwrap()[0].1,
-            "policy-denied"
-        );
-        let error = supervisor
-            .execute_queue_head(&registry, "policy-denied")
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("policy_rejected: busy policy"),
-            "{error}"
-        );
-        let receipt = get(&server, "/api/v1/runs/policy-denied").await;
-        assert_eq!(receipt["run"]["status"], "cancelled");
-        assert!(receipt["execution"].is_null());
-        assert!(store.managed_queue_heads(0, 10).await.unwrap().is_empty());
-    }
+    assert_eq!(
+        store.managed_queue_heads(0, 10).await.unwrap()[0].1,
+        "policy-denied"
+    );
+    let error = supervisor
+        .execute_queue_head(&registry, "policy-denied")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("policy_rejected: busy policy"),
+        "{error}"
+    );
+    let receipt = get(&server, "/api/v1/runs/policy-denied").await;
+    assert_eq!(receipt["run"]["status"], "cancelled");
+    assert!(receipt["execution"].is_null());
+    assert!(store.managed_queue_heads(0, 10).await.unwrap().is_empty());
     post(&server, "/api/v1/runs", submit("after-denial")).await;
     supervisor
         .execute_queue_head(&registry, "after-denial")
@@ -360,7 +349,7 @@ async fn session_titles_skip_governed_models_and_require_a_completed_response() 
             doc["required_governance"] = json!([{"id":"quota","version":"1"}]);
             doc["modules"].as_array_mut().unwrap().extend([
                 json!({"reference":{"id":"ledger","version":"1"},"factory":"resource.budget","config":{}}),
-                json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget_connected",
+                json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget",
                     "config":{"limits":{"max_model_calls":limit}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
             ]);
         }

@@ -4,13 +4,8 @@ use super::*;
 pub(super) struct Operation {
     pub request: BudgetRequest,
     pub receipt: Option<BudgetReceipt>,
-    /// Older records predate the explicit claim protocol, so pending old
-    /// reservations must conservatively be treated as already dispatched.
-    #[serde(default = "legacy_dispatched")]
+    #[serde(default)]
     pub dispatched: bool,
-}
-fn legacy_dispatched() -> bool {
-    true
 }
 pub(super) struct Transition {
     pub summary: BudgetSummary,
@@ -150,6 +145,7 @@ pub(super) fn enroll(
                 .transpose()?,
             last_seen_ms: now,
             blocked: None,
+            amended: false,
         },
     };
     summary.last_seen_ms = now.max(summary.last_seen_ms);
@@ -382,7 +378,30 @@ pub(super) fn amend(
     if summary.version != 1 || summary.spec != *before {
         return Err(invalid("live budget specification changed"));
     }
-    summary.deadline_ms = limits
+    if let Some(denied) = exceeds(limits, summary.used.add(summary.reserved)?)? {
+        return Err(invalid(format!(
+            "cannot amend budget {} below current usage/reserved ({})",
+            denied.dimension, denied.reason
+        )));
+    }
+    if limits
+        .max_concurrent_operations
+        .is_some_and(|limit| summary.active_operations > limit)
+    {
+        return Err(invalid(
+            "cannot amend max_concurrent_operations below active operations",
+        ));
+    }
+    if limits
+        .max_active_children
+        .is_some_and(|limit| summary.active_children > limit)
+    {
+        return Err(invalid(
+            "cannot amend max_active_children below active children",
+        ));
+    }
+    let effective_now = now.max(summary.last_seen_ms);
+    let deadline_ms = limits
         .max_duration_ms
         .map(|duration| {
             summary
@@ -391,17 +410,37 @@ pub(super) fn amend(
                 .ok_or_else(|| invalid("budget deadline overflow"))
         })
         .transpose()?;
+    if let Some(deadline) = deadline_ms
+        && effective_now >= deadline
+    {
+        return Err(invalid(
+            "cannot amend max_duration_ms to or below elapsed budget duration",
+        ));
+    }
+    summary.deadline_ms = deadline_ms;
     summary.spec.limits = limits.clone();
+    summary.amended = true;
     // A new cap may resolve a quota denial, while a violated usage bound is
     // an integrity fact that increasing the allowance must never clear.
-    if summary
-        .blocked
-        .as_ref()
-        .is_some_and(|denied| denied.reason == "limit_exceeded")
-    {
+    if summary.blocked.as_ref().is_some_and(|denied| {
+        matches!(
+            denied.reason.as_str(),
+            "limit_exceeded" | "deadline_exceeded"
+        )
+    }) {
         summary.blocked = exceeds(limits, summary.used.add(summary.reserved)?)?;
+        if summary.blocked.is_none()
+            && summary
+                .deadline_ms
+                .is_some_and(|deadline| effective_now >= deadline)
+        {
+            summary.blocked = Some(BudgetDenial {
+                reason: "deadline_exceeded".into(),
+                dimension: "max_duration_ms".into(),
+            });
+        }
     }
-    summary.last_seen_ms = now.max(summary.last_seen_ms);
+    summary.last_seen_ms = effective_now;
     let time_ms = summary.last_seen_ms;
     Ok(Transition {
         summary,

@@ -77,7 +77,8 @@ async fn omni_learns_and_recalls_a_note_through_real_semantic_context() {
     modules.extend([
         json!({"reference":r("live-embedding-connection"),"factory":"resource.model_connection","config":{
             "base_url":format!("{}/v1/",backend.url),"models":["live-semantic-fixture"],"allow_insecure_http":true}}),
-        json!({"reference":r("live-memory-learning"),"factory":"resource.memory_learning","config":{
+        json!({"reference":r("live-memory-learning"),"factory":"resource.memory","config":{
+            "learning":true,
             "backend":{"namespace":"live-learning","project_id":"37a9b2ac-9dca-4aae-9235-aed6ac68d141","search":{"min_score":0,"text_weight":1,"vector_weight":0}},
             "grants":{"read":["project"],"write":["project"],"capture":true,"consolidate":true}}}),
         json!({"reference":r("live-capture-handler"),"factory":"hook.memory_capture_connected","config":{
@@ -146,7 +147,7 @@ async fn omni_learns_and_recalls_a_note_through_real_semantic_context() {
         "{embeddings:?}"
     );
     if let Ok(path) = std::env::var("NOFY_LIVE_REPORT") {
-        let report = json!({"model":model,"factories":["resource.memory_learning","hook.memory_capture_connected","context.memory_semantic_connected"],
+        let report = json!({"model":model,"factories":["resource.memory","hook.memory_capture_connected","context.memory_semantic_connected"],
             "release":release,"learn_run":learn,"recall_run":run,"capture_hook":hook,"model_generated_embeddings":embeddings,"output":output});
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

@@ -1,5 +1,8 @@
 use super::*;
-use nofy_agent_runtime::workflow::{compile::*, graph::*};
+use nofy_agent_runtime::{
+    supervisor::jobs::{ManagedAction, ProgramSubmission, RunCommand},
+    workflow::{compile::*, graph::*},
+};
 pub(super) fn graph(setup: &Setup, human: bool, agent: bool) -> CompiledWorkflow {
     let mut nodes = vec![
         json!({"id":"effect","input":{"from":"literal","value":{}},"action":{"kind":"tool","runtime":r("tools"),"tool":"effect"}}),
@@ -10,7 +13,7 @@ pub(super) fn graph(setup: &Setup, human: bool, agent: bool) -> CompiledWorkflow
     if agent {
         nodes.push(json!({"id":"agent","needs":[if human {"human"}else{"effect"}],"input":{"from":"literal","value":"task"},"action":{"kind":"agent","agent":r("worker")}}));
     }
-    let mut doc = json!({"entry":r("main"),"host":{"name":"workflow-root","scope_identity":"hashed_v1","governance":[r("budget")],"bindings":[r("clear")]},"tool_runtimes":[{"reference":r("tools"),"definition":{"name":"tools","tool_packs":[r("effects")]}}],"workflows":[{"reference":r("main"),"input_schema":true,"output_schema":true,"nodes":nodes,"output":{"from":"node","node":if agent {"agent"}else if human {"human"}else{"effect"}}}]});
+    let mut doc = json!({"entry":r("main"),"host":{"name":"workflow-root","scope_identity":"hashed_v2","governance":[r("budget")],"bindings":[r("clear")]},"tool_runtimes":[{"reference":r("tools"),"definition":{"name":"tools","tool_packs":[r("effects")]}}],"workflows":[{"reference":r("main"),"input_schema":true,"output_schema":true,"nodes":nodes,"output":{"from":"node","node":if agent {"agent"}else if human {"human"}else{"effect"}}}]});
     if agent {
         doc["agents"] = json!([{"reference":r("worker"),"definition":{"name":"worker","model":r("model"),"prompt":r("prompt"),"bindings":[r("clear")]}}]);
     }
@@ -87,9 +90,13 @@ async fn root_workflow_child_model_retry_uses_original_graph_and_budget() {
     let graph = graph(&setup, false, true);
     let program = CompiledProgram::for_workflow(&graph, json!({})).unwrap();
     let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_program(ProgramSubmission::for_program(&program, "thread", "root", None).unwrap())
+        .await
+        .unwrap();
     assert!(
         supervisor
-            .execute_program(&program, RunInput::default(), context())
+            .execute_submitted(&setup.registry, "root")
             .await
             .is_err()
     );
@@ -108,12 +115,23 @@ async fn root_workflow_child_model_retry_uses_original_graph_and_budget() {
             .unwrap()
             .unwrap(),
     };
+    store
+        .enqueue_managed_action(ManagedAction {
+            command_id: "retry-worker".into(),
+            run_id: "root".into(),
+            command: RunCommand::Control {
+                control: RunControlCommand::RetryModel(command),
+            },
+        })
+        .await
+        .unwrap();
+    let receipt = supervisor
+        .execute_managed_action(&setup.registry, "retry-worker")
+        .await
+        .unwrap();
     assert!(matches!(
-        supervisor
-            .control_program(&program, RunControlCommand::RetryModel(command), context())
-            .await
-            .unwrap(),
-        RunOutcome::Completed { .. }
+        receipt.outcome,
+        Some(RunOutcome::Completed { .. })
     ));
     assert_eq!(setup.models.load(Ordering::SeqCst), 2);
     assert_eq!(setup.effects.load(Ordering::SeqCst), 1);

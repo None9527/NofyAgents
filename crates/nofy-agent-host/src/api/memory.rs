@@ -70,10 +70,7 @@ async fn backend(host: &KernelHost, selector: ResourceSelector) -> Result<Value>
         .into_iter()
         .find(|module| module.reference == selector.module)
         .ok_or(HostError::NotFound)?;
-    if !matches!(
-        definition.factory.as_str(),
-        "resource.memory" | "resource.memory_learning"
-    ) {
+    if definition.factory != "resource.memory" {
         return Err(HostError::Invalid(
             "selected module is not a memory resource".into(),
         ));

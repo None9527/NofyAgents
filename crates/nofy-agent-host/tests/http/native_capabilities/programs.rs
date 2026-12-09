@@ -43,7 +43,7 @@ pub(super) fn attach(system: &mut Value, source: &str) {
         .iter_mut()
         .find(|m| m["reference"]["id"] == "skills")
         .unwrap();
-    skills["factory"] = json!("tool.skills_scoped");
+    skills["factory"] = json!("tool.skills");
     skills["config"]["scope"] = json!("scope");
     skills["dependencies"]["scope"] = json!({"id":"scope","version":"1"});
     let modules = system["modules"].as_array_mut().unwrap();

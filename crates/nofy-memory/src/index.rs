@@ -277,40 +277,6 @@ impl MemoryIndex {
         // Create schema
         db.execute_batch(&schema::schema_sql(dimensions, vec_available))?;
 
-        // Existing legacy indexes are upgraded in place. These columns are
-        // derivative metadata only; canonical objects remain in Markdown +
-        // the scope ledger and can always rebuild the database from scratch.
-        for (name, definition) in [
-            ("origin", "TEXT NOT NULL DEFAULT 'agent'"),
-            ("object_id", "TEXT NOT NULL DEFAULT ''"),
-            ("object_kind", "TEXT NOT NULL DEFAULT 'legacy'"),
-            ("scope_kind", "TEXT NOT NULL DEFAULT 'legacy'"),
-            ("project_id", "TEXT"),
-            ("validity_kind", "TEXT NOT NULL DEFAULT 'project_wide'"),
-            ("git_ref", "TEXT"),
-            ("anchor_commit", "TEXT"),
-            ("revision", "INTEGER NOT NULL DEFAULT 0"),
-            ("object_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("observation_kind", "TEXT"),
-            ("observation_status", "TEXT NOT NULL DEFAULT 'active'"),
-        ] {
-            ensure_column(&db, "chunks", name, definition)?;
-        }
-        db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_chunks_object ON chunks(object_id, object_kind);
-             CREATE INDEX IF NOT EXISTS idx_chunks_scope ON chunks(scope_kind, project_id);
-             CREATE TABLE IF NOT EXISTS indexed_files (
-                 path TEXT PRIMARY KEY,
-                 file_kind TEXT NOT NULL,
-                 size INTEGER NOT NULL,
-                 mtime_secs INTEGER NOT NULL,
-                 mtime_nanos INTEGER NOT NULL,
-                 content_hash TEXT NOT NULL,
-                 indexed_at_secs INTEGER NOT NULL,
-                 indexed_at_nanos INTEGER NOT NULL
-             );",
-        )?;
-
         // Store/verify embedding dimensions in meta table
         let stored_dims: Option<String> = db
             .query_row(schema::GET_META_SQL, params!["embedding_dimensions"], |r| {
@@ -954,7 +920,7 @@ impl MemoryIndex {
         let Some(metadata) = self.object_metadata(chunk_id).ok().flatten() else {
             return false;
         };
-        if metadata.object_kind == "legacy" {
+        if metadata.object_kind == "document" {
             return true;
         }
         if metadata.object_kind == "observation" && metadata.observation_status != "active" {
@@ -1991,26 +1957,6 @@ fn file_created_at(path: &Path) -> i64 {
         .unwrap_or_else(|| chrono::Utc::now().timestamp())
 }
 
-fn ensure_column(
-    database: &rusqlite::Connection,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<(), rusqlite::Error> {
-    let mut statement = database.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|name| name == column);
-    drop(statement);
-    if !exists {
-        database.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-        ))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,58 +2575,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(origin, "agent");
-    }
-
-    #[test]
-    fn test_legacy_db_gains_origin_column() {
-        let tmp = TempDir::new().unwrap();
-        let db_path = tmp.path().join("legacy.sqlite");
-
-        // Build a pre-provenance database: the old schema without `origin`.
-        {
-            let db = rusqlite::Connection::open(&db_path).unwrap();
-            db.execute_batch(
-                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n\
-                 CREATE TABLE chunks (\n\
-                     rowid INTEGER PRIMARY KEY AUTOINCREMENT,\n\
-                     id TEXT UNIQUE NOT NULL,\n\
-                     path TEXT NOT NULL,\n\
-                     start_line INTEGER NOT NULL,\n\
-                     end_line INTEGER NOT NULL,\n\
-                     text TEXT NOT NULL,\n\
-                     hash TEXT NOT NULL,\n\
-                     source TEXT NOT NULL,\n\
-                     created_at INTEGER NOT NULL,\n\
-                     updated_at INTEGER NOT NULL,\n\
-                     access_count INTEGER DEFAULT 0,\n\
-                     last_accessed INTEGER\n\
-                 );",
-            )
-            .unwrap();
-        }
-
-        // Opening migrates idempotently.
-        let mut idx =
-            MemoryIndex::open_or_create(&db_path, MemoryIndexConfig::default(), 1536).unwrap();
-
-        let file_path = tmp.path().join("test.md");
-        std::fs::write(&file_path, "# Title\n\nMigrated content.").unwrap();
-        let result = idx.reindex_file(&file_path, "workspace", "agent").unwrap();
-        assert_eq!(result.added, 1);
-
-        let origin: String = idx
-            .db
-            .query_row(
-                "SELECT origin FROM chunks WHERE path = ?1",
-                params![file_path.to_string_lossy().to_string()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(origin, "agent");
-
-        // Re-opening is a no-op migration (idempotent).
-        drop(idx);
-        MemoryIndex::open_or_create(&db_path, MemoryIndexConfig::default(), 1536).unwrap();
     }
 
     #[test]

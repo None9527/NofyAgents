@@ -344,30 +344,6 @@ pub struct HookResult {
     pub control: HookDecision,
 }
 impl HookBus {
-    /// A live subscription generation owns only future events. Its receipts
-    /// must never collide with a previous bus on a stable lifecycle event ID.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn in_execution_namespace(
-        &self,
-        namespace: &str,
-        identities: &BTreeMap<String, String>,
-    ) -> Result<Self, Error> {
-        let registrations = self
-            .registrations
-            .iter()
-            .map(|registration| {
-                let stable = identities.get(registration.identity()).ok_or_else(|| {
-                    Error::Composition("live Hook dependency identity missing".into())
-                })?;
-                registration.versioned(crate::system::content_digest(&(
-                    "live-hook-v2",
-                    namespace,
-                    stable,
-                ))?)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::new(self.catalog.clone(), registrations)
-    }
     pub fn new(
         mut catalog: EventCatalog,
         mut registrations: Vec<Arc<HookRegistration>>,

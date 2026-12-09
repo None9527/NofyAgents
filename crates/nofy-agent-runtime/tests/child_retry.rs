@@ -127,7 +127,7 @@ fn context() -> RunContext {
     RunContext::new("thread", "root")
 }
 type SetupParts = (
-    CompiledAgent,
+    nofy_agent_runtime::program::CompiledProgram,
     Arc<AtomicUsize>,
     Arc<Mutex<Vec<ModelRequest>>>,
     Arc<AtomicUsize>,
@@ -244,7 +244,10 @@ fn setup(
                 .push(json!({"id":name,"version":"1"}));
         }
     }
-    let compiled = compile_agent(serde_json::from_value(definition).unwrap(), &registry).unwrap();
+    let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &compile_agent(serde_json::from_value(definition).unwrap(), &registry).unwrap(),
+    )
+    .unwrap();
     (compiled, effects, requests, parents, profile)
 }
 #[tokio::test]
@@ -256,7 +259,7 @@ async fn explicit_descendant_retry_reopens_failed_groups_preserves_transcript_an
         let supervisor = RunSupervisor::new(store.clone());
         assert!(
             supervisor
-                .execute(&compiled, RunInput::new("start"), context())
+                .execute_program(&compiled, RunInput::new("start"), context())
                 .await
                 .is_err()
         );
@@ -264,7 +267,7 @@ async fn explicit_descendant_retry_reopens_failed_groups_preserves_transcript_an
         let before_parents = parents.load(Ordering::SeqCst);
         assert!(
             supervisor
-                .execute(&compiled, RunInput::resume(), context())
+                .execute_program(&compiled, RunInput::resume(), context())
                 .await
                 .is_err()
         );
@@ -288,7 +291,7 @@ async fn explicit_descendant_retry_reopens_failed_groups_preserves_transcript_an
         };
         assert!(matches!(
             supervisor
-                .execute(&compiled, RunInput::retry_model(command.clone()), context())
+                .execute_program(&compiled, RunInput::retry_model(command.clone()), context())
                 .await
                 .unwrap(),
             RunOutcome::Completed { .. }
@@ -302,7 +305,7 @@ async fn explicit_descendant_retry_reopens_failed_groups_preserves_transcript_an
         );
         let completed_parents = parents.load(Ordering::SeqCst);
         supervisor
-            .execute(&compiled, RunInput::retry_model(command.clone()), context())
+            .execute_program(&compiled, RunInput::retry_model(command.clone()), context())
             .await
             .unwrap();
         assert_eq!(parents.load(Ordering::SeqCst), completed_parents);
@@ -323,13 +326,13 @@ async fn explicit_descendant_retry_reopens_failed_groups_preserves_transcript_an
         changed.ticket.request_fingerprint = "different".into();
         assert!(
             supervisor
-                .execute(&compiled, RunInput::retry_model(changed), context())
+                .execute_program(&compiled, RunInput::retry_model(changed), context())
                 .await
                 .is_err()
         );
         assert!(
             supervisor
-                .execute(
+                .execute_program(
                     &compiled,
                     RunInput::retry_model(ModelRetryCommand {
                         command_id: "stale".into(),
@@ -351,7 +354,7 @@ async fn child_retry_cannot_reset_root_model_quota() {
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .execute(&compiled, RunInput::new("start"), context())
+            .execute_program(&compiled, RunInput::new("start"), context())
             .await
             .is_err()
     );
@@ -369,7 +372,7 @@ async fn child_retry_cannot_reset_root_model_quota() {
         .unwrap();
     assert!(matches!(
         supervisor
-            .execute(
+            .execute_program(
                 &compiled,
                 RunInput::retry_model(ModelRetryCommand {
                     command_id: "quota".into(),
@@ -424,14 +427,14 @@ async fn repeated_failures_have_distinct_control_hooks_and_keep_the_same_pending
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .execute(&compiled, RunInput::new("start"), context())
+            .execute_program(&compiled, RunInput::new("start"), context())
             .await
             .is_err()
     );
     let first = leaf_command(&supervisor, &store, "retry-1").await;
     assert!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(first.clone()), context())
+            .execute_program(&compiled, RunInput::retry_model(first.clone()), context())
             .await
             .is_err()
     );
@@ -440,14 +443,14 @@ async fn repeated_failures_have_distinct_control_hooks_and_keep_the_same_pending
     // An accepted old command is an idempotent replay, never another generation.
     assert!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(first), context())
+            .execute_program(&compiled, RunInput::retry_model(first), context())
             .await
             .is_err()
     );
     assert_eq!(requests.lock().unwrap().len(), 3);
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(second), context())
+            .execute_program(&compiled, RunInput::retry_model(second), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -506,7 +509,7 @@ async fn missing_settled_failure_proof_requires_recovery_before_retry_and_never_
     let supervisor = RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::new("start"), context())
+            .execute_program(&compiled, RunInput::new("start"), context())
             .await,
         Err(Error::Checkpoint(_))
     ));
@@ -514,7 +517,7 @@ async fn missing_settled_failure_proof_requires_recovery_before_retry_and_never_
     let before = store.record("root").await.unwrap().unwrap();
     assert!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(command.clone()), context())
+            .execute_program(&compiled, RunInput::retry_model(command.clone()), context())
             .await
             .is_err()
     );
@@ -529,14 +532,14 @@ async fn missing_settled_failure_proof_requires_recovery_before_retry_and_never_
     // Resume settles the already known result and old admission groups first.
     assert!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .is_err()
     );
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(command), context())
+            .execute_program(&compiled, RunInput::retry_model(command), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -553,7 +556,7 @@ async fn authorized_command_survives_lost_child_model_generation_commit_and_data
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .execute(&compiled, RunInput::new("start"), context())
+            .execute_program(&compiled, RunInput::new("start"), context())
             .await
             .is_err()
     );
@@ -562,7 +565,7 @@ async fn authorized_command_survives_lost_child_model_generation_commit_and_data
     sql.execute_batch("CREATE TRIGGER lose_generation BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key LIKE '[\"model-recovery-v1\",%' AND json_extract(NEW.payload,'$.state.data.sequence')=1 BEGIN SELECT RAISE(ABORT,'lost child model generation'); END;").unwrap();
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(command), context())
+            .execute_program(&compiled, RunInput::retry_model(command), context())
             .await,
         Err(Error::Checkpoint(_))
     ));
@@ -573,7 +576,7 @@ async fn authorized_command_survives_lost_child_model_generation_commit_and_data
     let reopened = RunSupervisor::new(SqliteStore::open(&path).unwrap());
     assert!(matches!(
         reopened
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&compiled, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -590,7 +593,7 @@ async fn forged_or_unrelated_tickets_preserve_run_state_and_do_not_dispatch() {
     let supervisor = RunSupervisor::new(store.clone());
     assert!(
         supervisor
-            .execute(&compiled, RunInput::new("start"), context())
+            .execute_program(&compiled, RunInput::new("start"), context())
             .await
             .is_err()
     );
@@ -607,7 +610,7 @@ async fn forged_or_unrelated_tickets_preserve_run_state_and_do_not_dispatch() {
         }
         assert!(
             supervisor
-                .execute(&compiled, RunInput::retry_model(command), context())
+                .execute_program(&compiled, RunInput::retry_model(command), context())
                 .await
                 .is_err()
         );
@@ -620,7 +623,7 @@ async fn forged_or_unrelated_tickets_preserve_run_state_and_do_not_dispatch() {
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::retry_model(valid), context())
+            .execute_program(&compiled, RunInput::retry_model(valid), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }
@@ -643,7 +646,7 @@ async fn child_retry_process_worker() {
         "fail" => {
             assert!(
                 supervisor
-                    .execute(&compiled, RunInput::new("start"), context())
+                    .execute_program(&compiled, RunInput::new("start"), context())
                     .await
                     .is_err()
             );
@@ -662,7 +665,7 @@ async fn child_retry_process_worker() {
                     .unwrap();
             assert!(matches!(
                 supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await,
                 Err(Error::Checkpoint(_))
             ));
@@ -671,7 +674,7 @@ async fn child_retry_process_worker() {
         "resume" | "cached" => {
             assert!(matches!(
                 supervisor
-                    .execute(&compiled, RunInput::resume(), context())
+                    .execute_program(&compiled, RunInput::resume(), context())
                     .await
                     .unwrap(),
                 RunOutcome::Completed { .. }
@@ -814,7 +817,7 @@ mod workflows {
         json!({"reference":reference(id),"nodes":nodes,"output":output,"parallelism":4,"input_schema":true,"output_schema":true})
     }
     type GraphParts = (
-        CompiledAgent,
+        nofy_agent_runtime::program::CompiledProgram,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
@@ -983,20 +986,23 @@ mod workflows {
             );
             hook_refs.push(reference(name));
         }
-        let root=compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("outer-model"),"prompt":reference("prompt"),"tool_packs":[reference("graph")],"governance":[reference("budget")],"hooks":hook_refs})).unwrap(),&registry).unwrap();
+        let root = nofy_agent_runtime::program::CompiledProgram::for_agent(
+            &compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("outer-model"),"prompt":reference("prompt"),"tool_packs":[reference("graph")],"governance":[reference("budget")],"hooks":hook_refs})).unwrap(),&registry).unwrap(),
+        )
+        .unwrap();
         (root, effects, peers, skipped, requests, profile)
     }
     async fn settle_root_facts(
         supervisor: &RunSupervisor,
-        compiled: &CompiledAgent,
+        compiled: &nofy_agent_runtime::program::CompiledProgram,
         store: &SqliteStore,
     ) {
         for _ in 0..4 {
             let cp = store
                 .load(&format!(
                     "{}:{}thread",
-                    compiled.agent.spec().name.len(),
-                    compiled.agent.spec().name
+                    compiled.agent.name().len(),
+                    compiled.agent.name()
                 ))
                 .await
                 .unwrap()
@@ -1007,7 +1013,7 @@ mod workflows {
             // Bounded error cleanup can leave a committed fact pending. Resume
             // it before asking for a new model generation, without new IO.
             let _ = supervisor
-                .execute(compiled, RunInput::resume(), context())
+                .execute_program(compiled, RunInput::resume(), context())
                 .await;
         }
         panic!("root facts did not settle");
@@ -1023,7 +1029,7 @@ mod workflows {
                     setup_graph(&store, shape, pause, 1, events.clone());
                 let supervisor = RunSupervisor::new(store.clone());
                 let first = supervisor
-                    .execute(&compiled, RunInput::new("start"), context())
+                    .execute_program(&compiled, RunInput::new("start"), context())
                     .await;
                 if pause {
                     assert!(
@@ -1052,7 +1058,7 @@ mod workflows {
                         .unwrap(),
                 };
                 let outcome = supervisor
-                    .execute(&compiled, RunInput::retry_model(command.clone()), context())
+                    .execute_program(&compiled, RunInput::retry_model(command.clone()), context())
                     .await;
                 assert!(
                     matches!(&outcome, Ok(RunOutcome::Completed { .. })),
@@ -1089,7 +1095,7 @@ mod workflows {
                     .unwrap();
                 assert_eq!(summary.active_children, 0, "{shape}/{pause}");
                 supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await
                     .unwrap();
                 assert_eq!(requests.lock().unwrap().len(), 3);
@@ -1111,7 +1117,7 @@ mod workflows {
             );
             let supervisor = RunSupervisor::new(store.clone());
             let _ = supervisor
-                .execute(&compiled, RunInput::new("start"), context())
+                .execute_program(&compiled, RunInput::new("start"), context())
                 .await;
             for attempt in 0..2 {
                 settle_root_facts(&supervisor, &compiled, &store).await;
@@ -1131,7 +1137,7 @@ mod workflows {
                         .unwrap(),
                 };
                 let outcome = supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await;
                 if attempt == 1 {
                     assert!(
@@ -1178,7 +1184,7 @@ mod workflows {
             "fail" => {
                 assert!(
                     supervisor
-                        .execute(&compiled, RunInput::new("start"), context())
+                        .execute_program(&compiled, RunInput::new("start"), context())
                         .await
                         .is_err()
                 );
@@ -1212,7 +1218,7 @@ mod workflows {
                         .unwrap();
                 assert!(matches!(
                     supervisor
-                        .execute(&compiled, RunInput::retry_model(command), context())
+                        .execute_program(&compiled, RunInput::retry_model(command), context())
                         .await,
                     Err(Error::Checkpoint(_))
                 ));
@@ -1221,7 +1227,7 @@ mod workflows {
             "resume" | "cached" => {
                 assert!(matches!(
                     supervisor
-                        .execute(&compiled, RunInput::resume(), context())
+                        .execute_program(&compiled, RunInput::resume(), context())
                         .await
                         .unwrap(),
                     RunOutcome::Completed { .. }
@@ -1334,7 +1340,7 @@ mod workflows {
         }
     }
     type HookParts = (
-        CompiledAgent,
+        nofy_agent_runtime::program::CompiledProgram,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
@@ -1516,7 +1522,10 @@ mod workflows {
             );
             "root-effects"
         };
-        let root=compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("root-model"),"prompt":reference("prompt"),"tool_packs":[reference(root_pack)],"hooks":[reference("prior"),reference("hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap();
+        let root = nofy_agent_runtime::program::CompiledProgram::for_agent(
+            &compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("root-model"),"prompt":reference("prompt"),"tool_packs":[reference(root_pack)],"hooks":[reference("prior"),reference("hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap(),
+        )
+        .unwrap();
         (
             root,
             effects,
@@ -1550,7 +1559,7 @@ mod workflows {
                     setup_hook(&store, event, 1, pause);
                 let supervisor = RunSupervisor::new(store.clone());
                 let first = supervisor
-                    .execute(&compiled, RunInput::new("start"), context())
+                    .execute_program(&compiled, RunInput::new("start"), context())
                     .await;
                 assert!(
                     !matches!(&first, Ok(RunOutcome::Completed { .. })),
@@ -1572,7 +1581,7 @@ mod workflows {
                         .unwrap(),
                 };
                 let outcome = supervisor
-                    .execute(&compiled, RunInput::retry_model(command.clone()), context())
+                    .execute_program(&compiled, RunInput::retry_model(command.clone()), context())
                     .await;
                 assert!(
                     matches!(&outcome, Ok(RunOutcome::Completed { .. })),
@@ -1612,7 +1621,7 @@ mod workflows {
                 assert_eq!(prior.load(Ordering::SeqCst), 1, "{event}");
                 assert_eq!(requests.lock().unwrap().len(), 3, "{event}");
                 supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await
                     .unwrap();
                 assert_eq!(requests.lock().unwrap().len(), 3);
@@ -1637,7 +1646,7 @@ mod workflows {
             let supervisor = RunSupervisor::new(store.clone());
             assert!(
                 supervisor
-                    .execute(&compiled, RunInput::new("start"), context())
+                    .execute_program(&compiled, RunInput::new("start"), context())
                     .await
                     .is_err()
             );
@@ -1670,7 +1679,7 @@ mod workflows {
             }).unwrap();
             assert!(matches!(
                 supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await,
                 Err(Error::Checkpoint(_))
             ));
@@ -1697,7 +1706,7 @@ mod workflows {
             let reopened = RunSupervisor::new(SqliteStore::open(&path).unwrap());
             assert!(matches!(
                 reopened
-                    .execute(&compiled, RunInput::resume(), context())
+                    .execute_program(&compiled, RunInput::resume(), context())
                     .await
                     .unwrap(),
                 RunOutcome::Completed { .. }
@@ -1717,7 +1726,7 @@ mod workflows {
             // A later real turn gets a new event and runs the Hook normally.
             assert!(matches!(
                 reopened
-                    .execute(
+                    .execute_program(
                         &compiled,
                         RunInput::new("next"),
                         RunContext::new("thread", "next-root")
@@ -1746,9 +1755,10 @@ mod workflows {
                 attachments: vec![],
             };
             supervisor
-                .submit(JobSubmission::for_agent(
-                    &compiled, "thread", "root", message,
-                ))
+                .submit_program(
+                    ProgramSubmission::for_program(&compiled, "thread", "root", Some(message))
+                        .unwrap(),
+                )
                 .await
                 .unwrap();
             assert!(
@@ -1759,7 +1769,7 @@ mod workflows {
             );
             assert!(
                 matches!(
-                    store.job("root").await.unwrap().unwrap().status,
+                    store.execution_job("root").await.unwrap().unwrap().status,
                     JobStatus::Failed
                 ),
                 "{event}"
@@ -1781,12 +1791,12 @@ mod workflows {
                         .unwrap(),
                 };
                 let outcome = supervisor
-                    .execute(&compiled, RunInput::retry_model(command), context())
+                    .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await;
                 if attempt == 0 {
                     assert!(outcome.is_err());
                     assert!(matches!(
-                        store.job("root").await.unwrap().unwrap().status,
+                        store.execution_job("root").await.unwrap().unwrap().status,
                         JobStatus::Failed
                     ));
                 } else {
@@ -1797,7 +1807,7 @@ mod workflows {
                 }
             }
             assert!(matches!(
-                store.job("root").await.unwrap().unwrap().status,
+                store.execution_job("root").await.unwrap().unwrap().status,
                 JobStatus::Closed
             ));
             assert_eq!(effects.load(Ordering::SeqCst), 1);
@@ -1823,7 +1833,7 @@ mod workflows {
             "fail" => {
                 assert!(
                     supervisor
-                        .execute(&compiled, RunInput::new("start"), context())
+                        .execute_program(&compiled, RunInput::new("start"), context())
                         .await
                         .is_err()
                 );
@@ -1856,7 +1866,7 @@ mod workflows {
                         .unwrap();
                 assert!(matches!(
                     supervisor
-                        .execute(&compiled, RunInput::retry_model(command), context())
+                        .execute_program(&compiled, RunInput::retry_model(command), context())
                         .await,
                     Err(Error::Checkpoint(_))
                 ));
@@ -1865,7 +1875,7 @@ mod workflows {
             "resume" | "cached" => {
                 assert!(matches!(
                     supervisor
-                        .execute(&compiled, RunInput::resume(), context())
+                        .execute_program(&compiled, RunInput::resume(), context())
                         .await
                         .unwrap(),
                     RunOutcome::Completed { .. }
@@ -1967,11 +1977,14 @@ mod workflows {
                 tool: false,
             })),
         );
-        let compiled=compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("final-model"),"prompt":reference("prompt"),"hooks":[reference("prior"),reference("hook"),reference("outer-hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap();
+        let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+            &compile_agent(serde_json::from_value(json!({"name":"root-agent","model":reference("final-model"),"prompt":reference("prompt"),"hooks":[reference("prior"),reference("hook"),reference("outer-hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap(),
+        )
+        .unwrap();
         let supervisor = RunSupervisor::new(store.clone());
         assert!(
             supervisor
-                .execute(&compiled, RunInput::new("start"), context())
+                .execute_program(&compiled, RunInput::new("start"), context())
                 .await
                 .is_err()
         );
@@ -1991,7 +2004,7 @@ mod workflows {
                 .unwrap(),
         };
         let outcome = supervisor
-            .execute(&compiled, RunInput::retry_model(command), context())
+            .execute_program(&compiled, RunInput::retry_model(command), context())
             .await;
         assert!(
             matches!(&outcome, Ok(RunOutcome::Completed { .. })),
@@ -2051,11 +2064,14 @@ mod workflows {
             "driver-hook",
             ModuleInstance::Hook(Arc::new(noop)),
         );
-        let compiled=compile_agent(serde_json::from_value(json!({"name":"notification-driver","model":reference("notify-model"),"prompt":reference("prompt"),"hooks":[reference("driver-hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap();
+        let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(
+            &compile_agent(serde_json::from_value(json!({"name":"notification-driver","model":reference("notify-model"),"prompt":reference("prompt"),"hooks":[reference("driver-hook")],"governance":[reference("budget")]})).unwrap(),&registry).unwrap(),
+        )
+        .unwrap();
         let supervisor = RunSupervisor::new(store.clone());
         assert!(
             supervisor
-                .execute(&compiled, RunInput::new("start"), context())
+                .execute_program(&compiled, RunInput::new("start"), context())
                 .await
                 .is_err()
         );
@@ -2077,7 +2093,7 @@ mod workflows {
         let before = serde_json::to_value(store.record("root").await.unwrap()).unwrap();
         assert!(matches!(
             supervisor
-                .execute(&compiled, RunInput::retry_model(command), context())
+                .execute_program(&compiled, RunInput::retry_model(command), context())
                 .await,
             Err(Error::Checkpoint(_))
         ));

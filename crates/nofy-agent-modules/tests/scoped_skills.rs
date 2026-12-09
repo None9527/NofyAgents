@@ -1020,7 +1020,7 @@ fn compile_user_skill(
 }
 fn manual_skill_input(compiled: &compile::CompiledAgent, args: Value) -> mailbox::MailEnvelope {
     mailbox::MailEnvelope {
-        address: mailbox::InputAddress::for_run(&compiled.agent.spec().name, &context()),
+        address: mailbox::InputAddress::for_run(compiled.agent.name(), &context()),
         input_id: "manual-skill".into(),
         input: mailbox::MailInput::Tool {
             call: ToolCall {
@@ -1060,10 +1060,11 @@ async fn runtime_user_command_executes_real_user_only_skill_with_its_scope_and_n
         assert_eq!(f.read.load(Ordering::SeqCst), 0);
         let store = durable::SqliteStore::open(&f._root.path().join("manual.db")).unwrap();
         let compiled = compile_user_skill(&f, None, None);
+        let program = program::CompiledProgram::for_agent(&compiled).unwrap();
         let supervisor = RunSupervisor::new(store.clone());
         assert!(matches!(
             supervisor
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&program, RunInput::new("query"), context())
                 .await
                 .unwrap(),
             RunOutcome::Paused { .. }
@@ -1071,7 +1072,7 @@ async fn runtime_user_command_executes_real_user_only_skill_with_its_scope_and_n
         let input = manual_skill_input(&compiled, json!({"skill":"research","args":"work"}));
         store.submit(input.clone()).await.unwrap();
         let RunOutcome::Completed { state, .. } = supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&program, RunInput::resume(), context())
             .await
             .unwrap()
         else {
@@ -1168,13 +1169,14 @@ async fn hook_rewriting_skill_arguments_cannot_reuse_user_only_authority() {
             gate: gate.clone(),
         })),
     ));
+    let program = Arc::new(program::CompiledProgram::for_agent(&compiled).unwrap());
     let store = durable::SqliteStore::open(&f._root.path().join("manual.db")).unwrap();
     let worker = {
-        let compiled = compiled.clone();
+        let program = program.clone();
         let store = store.clone();
         tokio::spawn(async move {
             supervisor::RunSupervisor::new(store)
-                .execute(&compiled, RunInput::new("query"), context())
+                .execute_program(&program, RunInput::new("query"), context())
                 .await
         })
     };
@@ -1213,10 +1215,11 @@ async fn user_only_skill_command_survives_parent_and_child_permission_pauses() {
             Arc::new(supervisor::DurableApprovalPolicy::new(store.clone())),
         )
         .unwrap();
+    let program = program::CompiledProgram::for_agent(&compiled).unwrap();
     let supervisor = supervisor::RunSupervisor::new(store.clone());
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::new("query"), context())
+            .execute_program(&program, RunInput::new("query"), context())
             .await
             .unwrap(),
         RunOutcome::Paused { .. }
@@ -1226,7 +1229,7 @@ async fn user_only_skill_command_survives_parent_and_child_permission_pauses() {
     for expected in ["skill", "read"] {
         assert!(matches!(
             supervisor
-                .execute(&compiled, RunInput::resume(), context())
+                .execute_program(&program, RunInput::resume(), context())
                 .await
                 .unwrap(),
             RunOutcome::Paused { .. }
@@ -1247,7 +1250,7 @@ async fn user_only_skill_command_survives_parent_and_child_permission_pauses() {
     }
     assert!(matches!(
         supervisor
-            .execute(&compiled, RunInput::resume(), context())
+            .execute_program(&program, RunInput::resume(), context())
             .await
             .unwrap(),
         RunOutcome::Completed { .. }

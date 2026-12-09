@@ -54,7 +54,8 @@ impl RunSupervisor {
                 };
                 let active: String = tx
                     .query_row(
-                        "SELECT active_run FROM agent_runtime_threads WHERE key=?1",
+                        "SELECT active_run FROM agent_runtime_threads
+                         WHERE key = ?1 AND active_run != ''",
                         [&lease_check.key],
                         |row| row.get(0),
                     )
@@ -132,7 +133,7 @@ impl RunSupervisor {
                         root_run_id: context.run_id.clone(),
                         run_id: context.run_id.clone(),
                         thread_id: context.thread_id.clone(),
-                        agent: compiled.agent.spec().name.clone(),
+                        agent: compiled.agent.name().to_owned(),
                     },
                     through,
                 )

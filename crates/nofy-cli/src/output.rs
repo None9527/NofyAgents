@@ -321,7 +321,7 @@ pub async fn wait(engine: &Engine, id: &str, timeout: Duration) -> Result<(Envel
             .unwrap_or("");
         let code = match status {
             "completed" => Some(0),
-            "paused" | "parked" => Some(8),
+            "paused" => Some(8),
             "failed" | "cancelled" | "abandoned" | "budget_exceeded" | "refused" | "truncated" => {
                 Some(7)
             }
@@ -408,7 +408,7 @@ pub fn root_help() -> String {
     for (status, meaning) in EXIT_MEANING {
         if *status > 7 && !other_listed {
             text.push_str("  7    any other kernel error, or --wait ended failed, cancelled or out of budget\n");
-            text.push_str("  8    --wait stopped at a state that needs you: approval, human input, budget park or reconciliation\n");
+            text.push_str("  8    --wait stopped at a state that needs you: approval, human input, budget limit or reconciliation\n");
             other_listed = true;
         }
         let codes: Vec<&str> = ERROR_CODES

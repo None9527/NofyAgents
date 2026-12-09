@@ -18,7 +18,7 @@ pub(super) fn source(url: &str, child: bool, unmetered: bool) -> Value {
     source["required_governance"] = json!([r("quota")]);
     source["modules"].as_array_mut().unwrap().extend([
         json!({"reference":r("ledger"),"factory":"resource.budget","config":{}}),
-        json!({"reference":r("quota"),"factory":"governance.budget_connected","config":{"limits":{"max_model_calls":2,"max_tool_calls":3}},"dependencies":{"budget":r("ledger")}}),
+        json!({"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_model_calls":2,"max_tool_calls":3}},"dependencies":{"budget":r("ledger")}}),
         json!({"reference":r("service"),"factory":"resource.http","config":{"base_url":format!("{url}/"),"methods":["POST"]}}),
         json!({"reference":r("effect"),"factory":"tool.http_connected","config":{"contract":{"name":"effect"},"path":"done","method":"POST"},"dependencies":{"connection":r("service")}})
     ]);
@@ -36,9 +36,10 @@ pub(super) fn source(url: &str, child: bool, unmetered: bool) -> Value {
             .as_object_mut()
             .unwrap()
             .remove("required_governance");
-        source["modules"].as_array_mut().unwrap().retain(|m| {
-            m["factory"] != "resource.budget" && m["factory"] != "governance.budget_connected"
-        });
+        source["modules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["factory"] != "resource.budget" && m["factory"] != "governance.budget");
         source["modules"]
             .as_array_mut()
             .unwrap()

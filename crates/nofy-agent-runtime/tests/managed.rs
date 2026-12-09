@@ -162,23 +162,37 @@ async fn system_required_approval_restores_for_jobs_and_actions_without_dropping
 }
 #[tokio::test]
 async fn system_required_governance_restores_and_enforces_quota_before_any_effect() {
-    use nofy_agent_runtime::governance::*;
+    use nofy_agent_runtime::governance::{declarative::*, *};
     let dir = tempfile::tempdir().unwrap();
     let (store, mut registry, original) = setup(dir.path(), false);
-    let installed =
-        InstalledBudget::install(Arc::new(store.clone()), BudgetLimits::default(), "1", 5).unwrap();
     registry
         .register_factory(Arc::new(
-            GovernanceFactory::new([("runtime".into(), Arc::new(installed))].into()).unwrap(),
+            BudgetResourceFactory::new(
+                Arc::new(store.clone()),
+                "runtime",
+                BudgetLimits::default(),
+                5,
+            )
+            .unwrap(),
         ))
         .unwrap();
+    registry
+        .register_factory(Arc::new(ConnectedBudgetFactory))
+        .unwrap();
+    let ledger = ModuleRef::new("ledger", "1");
     let quota = ModuleRef::new("quota", "1");
     let mut document = original.bundle.document;
     document.modules.push(ModuleDefinition {
+        reference: ledger.clone(),
+        factory: "resource.budget".into(),
+        config: json!({}),
+        dependencies: Default::default(),
+    });
+    document.modules.push(ModuleDefinition {
         reference: quota.clone(),
         factory: "governance.budget".into(),
-        config: json!({"resource":"runtime","limits":{"max_tool_calls":0}}),
-        dependencies: Default::default(),
+        config: json!({"limits":{"max_tool_calls":0}}),
+        dependencies: [("budget".into(), ledger)].into(),
     });
     document.required_governance = vec![quota.clone()];
     let system = compile_system(document, &registry).unwrap();
@@ -593,8 +607,8 @@ async fn managed_resume_non_closed_crash_before_action_result_is_atomic_and_repl
     let raw = rusqlite::Connection::open(store.path().unwrap()).unwrap();
     raw.execute_batch(
         "CREATE TRIGGER fail_action_result
-         BEFORE UPDATE OF result ON agent_runtime_managed_actions
-         WHEN NEW.command_id = 'resume-step-1' AND NEW.result IS NOT NULL
+         BEFORE UPDATE OF result ON agent_runtime_commands
+         WHEN NEW.scope = '' AND NEW.command_id = 'resume-step-1' AND NEW.result IS NOT NULL
          BEGIN
              SELECT RAISE(ABORT, 'simulated crash before action result');
          END;",
@@ -661,7 +675,7 @@ async fn managed_resume_non_closed_crash_before_action_result_is_atomic_and_repl
     // Also verify replay when result is manually cleared on a non-Closed (Waiting) run.
     let raw = rusqlite::Connection::open(store.path().unwrap()).unwrap();
     raw.execute(
-        "UPDATE agent_runtime_managed_actions SET result = NULL WHERE command_id = 'resume-step-1'",
+        "UPDATE agent_runtime_commands SET result = NULL WHERE scope = '' AND command_id = 'resume-step-1'",
         [],
     )
     .unwrap();
@@ -837,8 +851,8 @@ async fn managed_human_non_closed_crash_before_action_result_replays_without_dup
     let raw = rusqlite::Connection::open(store.path().unwrap()).unwrap();
     raw.execute_batch(
         "CREATE TRIGGER fail_human_action_result
-         BEFORE UPDATE OF result ON agent_runtime_managed_actions
-         WHEN NEW.command_id = 'answer-one' AND NEW.result IS NOT NULL
+         BEFORE UPDATE OF result ON agent_runtime_commands
+         WHEN NEW.scope = '' AND NEW.command_id = 'answer-one' AND NEW.result IS NOT NULL
          BEGIN
              SELECT RAISE(ABORT, 'simulated crash before human action result');
          END;",
@@ -923,14 +937,8 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
         {
             let mut job_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status)
-                     VALUES(?1, ?2, 'd', '{}', 'queued')",
-                )
-                .unwrap();
-            let mut run_stmt = tx
-                .prepare(
-                    "INSERT INTO agent_runtime_managed_runs(run_id, digest, payload)
-                     VALUES(?1, 'd', '{}')",
+                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status, managed_digest, managed_payload)
+                     VALUES(?1, ?2, 'd', '{}', 'queued', 'd', '{}')",
                 )
                 .unwrap();
             for i in 0..10_000u64 {
@@ -939,7 +947,6 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
                 job_stmt
                     .execute(rusqlite::params![&run_id, &thread_key])
                     .unwrap();
-                run_stmt.execute([&run_id]).unwrap();
             }
         }
         tx.commit().unwrap();
@@ -970,21 +977,14 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
         {
             let mut job_stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status)
-                     VALUES(?1, ?2, 'd', '{}', ?3)",
-                )
-                .unwrap();
-            let mut run_stmt = tx
-                .prepare(
-                    "INSERT INTO agent_runtime_managed_runs(run_id, digest, payload)
-                     VALUES(?1, 'd', '{}')",
+                    "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status, managed_digest, managed_payload)
+                     VALUES(?1, ?2, 'd', '{}', ?3, 'd', '{}')",
                 )
                 .unwrap();
             // 1: active running
             job_stmt
                 .execute(rusqlite::params!["keep-running", "tk-running", "running"])
                 .unwrap();
-            run_stmt.execute(["keep-running"]).unwrap();
             // 2: closed run that still has an unsettled managed action
             job_stmt
                 .execute(rusqlite::params![
@@ -993,10 +993,9 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
                     "closed"
                 ])
                 .unwrap();
-            run_stmt.execute(["keep-pending-action"]).unwrap();
             tx.execute(
-                "INSERT INTO agent_runtime_managed_actions(command_id, run_id, digest, payload, result)
-                 VALUES('unsettled-act', 'keep-pending-action', 'd', '{}', NULL)",
+                "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
+                 VALUES('', 'unsettled-act', 'keep-pending-action', 'resume', 'd', '{}', NULL)",
                 [],
             )
             .unwrap();
@@ -1008,7 +1007,6 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
                     "failed"
                 ])
                 .unwrap();
-            run_stmt.execute(["keep-failed-pending"]).unwrap();
             tx.execute(
                 "INSERT INTO agent_runtime_threads(key, active_run) VALUES('tk-failed-pending', 'keep-failed-pending')",
                 [],
@@ -1035,7 +1033,6 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
             job_stmt
                 .execute(rusqlite::params!["keep-leased", "tk-leased", "closed"])
                 .unwrap();
-            run_stmt.execute(["keep-leased"]).unwrap();
             tx.execute(
                 "INSERT INTO agent_runtime_leases(key, owner, fence, expires_ms) VALUES('tk-leased', 'w', 1, ?1)",
                 [future_lease_ms as i64],
@@ -1051,7 +1048,6 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
                 job_stmt
                     .execute(rusqlite::params![&run_id, &thread_key, status])
                     .unwrap();
-                run_stmt.execute([&run_id]).unwrap();
             }
         }
         tx.commit().unwrap();
@@ -1079,7 +1075,7 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
     ] {
         let exists: bool = raw
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_runs WHERE run_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM agent_runtime_jobs WHERE run_id=?1 AND managed_payload IS NOT NULL)",
                 [protected],
                 |r| r.get(0),
             )
@@ -1088,16 +1084,18 @@ async fn managed_run_capacity_prunes_oldest_settled_terminal_runs_and_protects_a
     }
     let oldest_pruned: bool = raw
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_runs WHERE run_id='terminal-00000')",
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_jobs WHERE run_id='terminal-00000' AND managed_payload IS NOT NULL)",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert!(!oldest_pruned, "oldest settled terminal run must be pruned");
     let total: u64 = raw
-        .query_row("SELECT COUNT(*) FROM agent_runtime_managed_runs", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM agent_runtime_jobs WHERE managed_payload IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(
         total < 10_000,
@@ -1141,8 +1139,8 @@ async fn managed_action_capacity_prunes_settled_and_rejects_when_all_pending() {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO agent_runtime_managed_actions(command_id, run_id, digest, payload, result)
-                     VALUES(?1, 'action-cap-run', 'd', '{}', NULL)",
+                    "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
+                     VALUES('', ?1, 'action-cap-run', 'resume', 'd', '{}', NULL)",
                 )
                 .unwrap();
             for i in 0..32_768u64 {
@@ -1171,9 +1169,9 @@ async fn managed_action_capacity_prunes_settled_and_rejects_when_all_pending() {
         let raw = rusqlite::Connection::open(&physical).unwrap();
         raw.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
         raw.execute(
-            "UPDATE agent_runtime_managed_actions
+            "UPDATE agent_runtime_commands
              SET result = '{\"outcome\":null,\"error\":null}'
-             WHERE sequence > 10 AND sequence <= 1010",
+             WHERE scope = '' AND kind != 'cancel' AND sequence > 10 AND sequence <= 1010",
             [],
         )
         .unwrap();
@@ -1193,7 +1191,7 @@ async fn managed_action_capacity_prunes_settled_and_rejects_when_all_pending() {
     raw.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     let pending_remaining: u64 = raw
         .query_row(
-            "SELECT COUNT(*) FROM agent_runtime_managed_actions WHERE result IS NULL",
+            "SELECT COUNT(*) FROM agent_runtime_commands WHERE scope = '' AND kind != 'cancel' AND result IS NULL",
             [],
             |r| r.get(0),
         )
@@ -1205,7 +1203,7 @@ async fn managed_action_capacity_prunes_settled_and_rejects_when_all_pending() {
     );
     let oldest_pending_kept: bool = raw
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_actions WHERE command_id='act-00000')",
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_commands WHERE scope = '' AND command_id='act-00000')",
             [],
             |r| r.get(0),
         )
@@ -1216,7 +1214,7 @@ async fn managed_action_capacity_prunes_settled_and_rejects_when_all_pending() {
     );
     let oldest_settled_pruned: bool = raw
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_managed_actions WHERE command_id='act-00010')",
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_commands WHERE scope = '' AND command_id='act-00010')",
             [],
             |r| r.get(0),
         )

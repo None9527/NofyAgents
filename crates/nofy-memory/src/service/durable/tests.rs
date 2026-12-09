@@ -115,13 +115,13 @@ async fn remember_receipt_survives_reopen_and_binds_the_original_call_and_reques
 
 #[cfg(feature = "agent-runtime")]
 #[test]
-fn original_sdk_identity_bytes_are_preserved_and_durable_limits_change_identity() {
+fn resource_identity_is_deterministic_and_durable_limits_change_identity() {
     let temp = tempfile::tempdir().unwrap();
     let config = config(temp.path());
-    let legacy = NofyMemoryService::new(config.clone()).unwrap();
+    let base = NofyMemoryService::new(config.clone()).unwrap();
     let expected = blake3::hash(
         format!(
-            "{:?}:{:?}:{}",
+            "nofy.memory/v2:{:?}:{:?}:{}:ephemeral",
             config.root,
             config.workspace,
             config.project_id.as_uuid()
@@ -130,8 +130,8 @@ fn original_sdk_identity_bytes_are_preserved_and_durable_limits_change_identity(
     )
     .to_hex()
     .to_string();
-    assert_eq!(legacy.runtime_resource_identity(), expected);
-    let durable = legacy.with_durable_undo(Default::default()).unwrap();
+    assert_eq!(base.runtime_resource_identity(), expected);
+    let durable = base.with_durable_undo(Default::default()).unwrap();
     assert_ne!(durable.runtime_resource_identity(), expected);
     let bounded = durable
         .with_durable_undo(DurableUndoOptions {
@@ -148,7 +148,7 @@ fn original_sdk_identity_bytes_are_preserved_and_durable_limits_change_identity(
 #[cfg(feature = "agent-runtime")]
 #[tokio::test]
 async fn remember_recovers_a_committed_native_operation_without_an_index_receipt() {
-    for (snapshot_committed, legacy) in [(true, false), (false, false), (true, true)] {
+    for snapshot_committed in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let service = open(temp.path());
         let request = note();
@@ -183,12 +183,6 @@ async fn remember_recovers_a_committed_native_operation_without_an_index_receipt
                 .commit
                 .is_none()
         );
-        if legacy {
-            store.0.execute(
-                "UPDATE nofy_memory_remember_calls_v1 SET request_hash=?3 WHERE owner=?1 AND call_key=?2",
-                params![call.owner, call.key, call.request_hash],
-            ).unwrap();
-        }
         let path = scope
             .topics_directory()
             .join(format!("remembered-{}.md", target.id));
@@ -317,59 +311,6 @@ async fn remember_pending_receipt_rejects_a_different_native_path_or_operation()
             .remember_for_call("pending-original", request, true)
             .await,
         Err(MemoryServiceError::Rejected(_))
-    ));
-}
-
-#[cfg(feature = "agent-runtime")]
-#[tokio::test]
-async fn opening_the_legacy_call_ledger_preserves_cached_receipts_and_unbound_claims() {
-    let temp = tempfile::tempdir().unwrap();
-    let service = open(temp.path());
-    let receipt = service
-        .remember_for_call("legacy-receipt", note(), false)
-        .await
-        .unwrap()
-        .unwrap();
-    let pending = service.remember_call("legacy-pending", &note()).unwrap();
-    let completed = service.remember_call("legacy-receipt", &note()).unwrap();
-    let store = service.durable_store().unwrap();
-    store.0.execute(
-        "UPDATE nofy_memory_remember_calls_v1 SET request_hash=?3 WHERE owner=?1 AND call_key=?2",
-        params![completed.owner, completed.key, completed.request_hash],
-    ).unwrap();
-    store
-        .0
-        .execute_batch(
-            "ALTER TABLE nofy_memory_remember_calls_v1 DROP COLUMN native_operation_id;
-         ALTER TABLE nofy_memory_remember_calls_v1 DROP COLUMN native_generation;",
-        )
-        .unwrap();
-    store.0.execute(
-        "INSERT INTO nofy_memory_remember_calls_v1(owner,call_key,request_hash) VALUES (?1,?2,?3)",
-        params![pending.owner,pending.key,pending.request_hash],
-    ).unwrap();
-    drop(store);
-    drop(service);
-    let reopened = open(temp.path());
-    assert_eq!(
-        reopened
-            .remember_for_call("legacy-receipt", note(), true)
-            .await
-            .unwrap(),
-        Some(receipt)
-    );
-    assert_eq!(
-        reopened
-            .remember_for_call("legacy-pending", note(), true)
-            .await
-            .unwrap(),
-        None
-    );
-    assert!(matches!(
-        reopened
-            .remember_for_call("legacy-pending", note(), false)
-            .await,
-        Err(MemoryServiceError::Unavailable(_))
     ));
 }
 

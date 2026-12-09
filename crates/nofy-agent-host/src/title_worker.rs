@@ -15,7 +15,7 @@ impl KernelHost {
     }
 
     pub async fn run_session_titles(&self, shutdown: CancellationToken) {
-        let mut changes = self.store.observe();
+        let mut changes = self.store.observe_workspace();
         loop {
             if shutdown.is_cancelled() || self.stop.is_cancelled() {
                 return;
@@ -39,7 +39,14 @@ impl KernelHost {
                 result = work => result,
             } {
                 Ok(None) => continue,
-                Ok(Some(waiting)) => (Duration::from_secs(30), waiting),
+                Ok(Some(waiting)) => (
+                    if waiting {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(30)
+                    },
+                    waiting,
+                ),
                 Err(_) => (Duration::from_secs(5), false),
             };
             tokio::select! {
@@ -47,7 +54,7 @@ impl KernelHost {
                 _ = shutdown.cancelled() => return,
                 _ = self.stop.cancelled() => return,
                 _ = changes.wait_for(|next| {
-                    next.sessions != baseline.sessions || (waiting_for_model && next.events != baseline.events)
+                    next.sessions != baseline.sessions || (waiting_for_model && next.runs != baseline.runs)
                 }) => {},
                 _ = tokio::time::sleep(wait) => {},
             }
@@ -58,7 +65,7 @@ impl KernelHost {
         &self,
         session: String,
         run: String,
-        changes: &mut tokio::sync::watch::Receiver<nofy_agent_runtime::durable::RuntimeChanges>,
+        changes: &mut tokio::sync::watch::Receiver<nofy_agent_runtime::durable::WorkspaceChanges>,
     ) -> Result<()> {
         let mut observed = changes.borrow_and_update().sessions;
         if !self.store.session_title_is_current(&session).await? {
