@@ -3,6 +3,7 @@
 use crate::extensions::{
     AuthoringExtension, MemoryExtension, SessionTitleExtension, WorkAndSdkExtension,
 };
+use nofy_agent_eval::EvalGateExtension;
 use nofy_agent_host::{
     HostError, KernelHost, Result, auth::Authorizer, credentials::FileCredentials,
 };
@@ -23,7 +24,8 @@ pub struct ServerOptions {
 }
 
 /// High-level builder that wires `MemoryExtension`, `AuthoringExtension`,
-/// `SessionTitleExtension`, and `WorkAndSdkExtension` into `KernelHost::builder`.
+/// `EvalGateExtension`, `SessionTitleExtension`, and `WorkAndSdkExtension` into
+/// `KernelHost::builder`.
 pub struct ServerBuilder {
     state_dir: PathBuf,
     auth: Authorizer,
@@ -109,12 +111,12 @@ impl ServerBuilder {
         .await
         .map_err(|e| HostError::Unavailable(e.to_string()))??;
 
-        let (memory_ext, authoring_ext, module_store) = {
+        let (memory_ext, authoring_ext, eval_gate_ext, module_store) = {
             let root = canonical_state.clone();
             let preset_dir = self.options.preset_dir.clone();
             let module_dirs = self.options.module_dirs.clone();
             tokio::task::spawn_blocking(
-                move || -> Result<(MemoryExtension, AuthoringExtension, ModuleStore)> {
+                move || -> Result<(MemoryExtension, AuthoringExtension, EvalGateExtension, ModuleStore)> {
                     let memory = MemoryExtension::open(&root)?;
                     let mut authoring = AuthoringExtension::open(&root)?;
                     if let Some(dir) = preset_dir {
@@ -123,8 +125,9 @@ impl ServerBuilder {
                     for (repo, dir) in module_dirs {
                         authoring = authoring.with_module_directory(&repo, &dir)?;
                     }
+                    let eval_gate = EvalGateExtension::open(&root)?;
                     let module_store = authoring.module_store().clone();
-                    Ok((memory, authoring, module_store))
+                    Ok((memory, authoring, eval_gate, module_store))
                 },
             )
             .await
@@ -148,6 +151,7 @@ impl ServerBuilder {
         builder = builder
             .with_extension(memory_ext)
             .with_extension(authoring_ext)
+            .with_extension(eval_gate_ext)
             .with_extension(work_sdk_ext);
         if self.options.enable_session_titles {
             builder = builder.with_extension(SessionTitleExtension::new());

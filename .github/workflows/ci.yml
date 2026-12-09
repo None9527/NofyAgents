@@ -101,8 +101,8 @@ jobs:
           # Integration tests in nofy-agent-host, nofy-server and nofy-cli require the standalone
           # sandbox daemon binary (`nofy-proc-daemon`) and resident server (`nofyd`) built first.
           cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli --all-features || status=1
-          cargo test --locked --workspace --exclude nofy-agent-host --exclude nofy-server --all-features --no-fail-fast -- "${skip[@]}" || status=1
-          cargo test --locked -p nofy-agent-host -p nofy-server --all-features --no-fail-fast -- --test-threads=2 "${skip[@]}" || status=1
+          cargo test --locked --workspace --exclude nofy-agent-host --exclude nofy-agent-eval --exclude nofy-server --all-features --no-fail-fast -- "${skip[@]}" || status=1
+          cargo test --locked -p nofy-agent-host -p nofy-agent-eval -p nofy-server --all-features --no-fail-fast -- --test-threads=2 "${skip[@]}" || status=1
           exit $status
 
   # The kernel is meant to behave the same on every platform: its protocol, the

@@ -1,0 +1,247 @@
+//! Pure `HostExtension` (`EvalGateExtension`) mounting the 5 orthogonal evaluation
+//! and promotion-gate HTTP endpoints, independent background recovery worker,
+//! drain/shutdown hooks, and managed SQLite registration onto `KernelHost`.
+
+use crate::{
+    diagnosis::EvalDiagnosis,
+    engine::{EvalEngine, document_uses_resources},
+    error::EvalError,
+    spec::{EvalRunRequest, GateAbortRequest, GatePromoteRequest, MAX_WAIT_MS, bounded_identifier},
+    store::{EvalSubmitReceipt, GateStatusView},
+};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use nofy_agent_host::{
+    HostError, Result,
+    auth::Scope,
+    extension::{ExtensionLifecycle, ExtensionRoutes, HostExtension, KernelContext},
+};
+use serde::Deserialize;
+use std::{path::Path as FsPath, sync::Arc};
+use tokio_util::sync::CancellationToken;
+
+const MAX_EVAL_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ABORT_BODY_BYTES: usize = 16 * 1024;
+
+/// Pure Layer 4 microkernel extension owning the declarative evaluation and
+/// promotion/rollback gate engine.
+#[derive(Clone)]
+pub struct EvalGateExtension {
+    engine: EvalEngine,
+}
+
+#[derive(Clone)]
+struct RouteState {
+    ctx: KernelContext,
+    engine: EvalEngine,
+}
+
+impl EvalGateExtension {
+    /// Open or initialize `<state_dir>/eval/eval.sqlite` and prepare the extension.
+    pub fn open(state_dir: &FsPath) -> Result<Self> {
+        let engine = EvalEngine::open(state_dir).map_err(EvalError::into_host_error)?;
+        Ok(Self { engine })
+    }
+
+    pub fn engine(&self) -> &EvalEngine {
+        &self.engine
+    }
+
+    pub fn db_path(&self) -> &FsPath {
+        self.engine.store().db_path()
+    }
+}
+
+#[async_trait::async_trait]
+impl HostExtension for EvalGateExtension {
+    fn name(&self) -> &'static str {
+        "eval_gate"
+    }
+
+    fn routes(&self, ctx: KernelContext) -> ExtensionRoutes {
+        let state = RouteState {
+            ctx,
+            engine: self.engine.clone(),
+        };
+        let submit_routes = Router::new()
+            .route("/api/v1/evals", post(submit_eval))
+            .route("/api/v1/gates", post(submit_gate))
+            .layer(DefaultBodyLimit::max(MAX_EVAL_BODY_BYTES));
+        let control_routes = Router::new()
+            .route("/api/v1/evals/{eval_id}", get(inspect_eval))
+            .route("/api/v1/gates/{gate_id}", get(inspect_gate))
+            .route("/api/v1/gates/{gate_id}/abort", post(abort_gate))
+            .layer(DefaultBodyLimit::max(MAX_ABORT_BODY_BYTES));
+
+        let router = Router::new()
+            .merge(submit_routes)
+            .merge(control_routes)
+            .with_state(state);
+
+        ExtensionRoutes {
+            router,
+            heavy_paths: vec!["/api/v1/evals", "/api/v1/gates"],
+        }
+    }
+
+    fn lifecycle(&self, ctx: KernelContext, shutdown: CancellationToken) -> ExtensionLifecycle {
+        let engine_for_bg = self.engine.clone();
+        let engine_for_drain = self.engine.clone();
+        let engine_for_shutdown = self.engine.clone();
+        let db_path = self.engine.store().db_path().to_path_buf();
+
+        let task = Box::pin(async move { engine_for_bg.run_background_loop(ctx, shutdown).await });
+
+        ExtensionLifecycle {
+            background_tasks: vec![task],
+            drain: Some(Arc::new(move || {
+                let engine = engine_for_drain.clone();
+                Box::pin(async move { engine.drain().await.map_err(EvalError::into_host_error) })
+            })),
+            on_shutdown: Some(Arc::new(move || {
+                engine_for_shutdown.shutdown();
+            })),
+            managed_sqlite_files: vec![db_path],
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WaitQuery {
+    wait_ms: u64,
+}
+
+async fn submit_eval(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Json(request): Json<EvalRunRequest>,
+) -> Result<(StatusCode, Json<EvalSubmitReceipt>)> {
+    state.ctx.auth().require(&headers, Scope::Execute)?;
+    if request.has_any_verifier() {
+        state.ctx.auth().require(&headers, Scope::Resources)?;
+    }
+    request.validate().map_err(EvalError::into_host_error)?;
+    let (receipt, created) = state
+        .engine
+        .submit_eval(&state.ctx, request)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    let status = if created {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(receipt)))
+}
+
+async fn inspect_eval(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(eval_id): Path<String>,
+    Query(query): Query<WaitQuery>,
+) -> Result<Json<EvalDiagnosis>> {
+    state.ctx.auth().require(&headers, Scope::Read)?;
+    bounded_identifier(&eval_id, "eval_id").map_err(EvalError::into_host_error)?;
+    if query.wait_ms > MAX_WAIT_MS {
+        return Err(HostError::Invalid(format!(
+            "wait_ms must be <= {MAX_WAIT_MS}"
+        )));
+    }
+    let diagnosis = state
+        .engine
+        .inspect_eval(&eval_id, query.wait_ms)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    Ok(Json(diagnosis))
+}
+
+async fn submit_gate(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Json(request): Json<GatePromoteRequest>,
+) -> Result<(StatusCode, Json<GateStatusView>)> {
+    state.ctx.auth().require(&headers, Scope::Publish)?;
+    state.ctx.auth().require(&headers, Scope::Execute)?;
+    if request.has_any_verifier() {
+        state.ctx.auth().require(&headers, Scope::Resources)?;
+    }
+    request.validate().map_err(EvalError::into_host_error)?;
+    let candidate_bundle = state
+        .ctx
+        .control()
+        .export(&request.candidate_release)
+        .await?;
+    if document_uses_resources(&state.ctx, &candidate_bundle.document) {
+        state.ctx.auth().require(&headers, Scope::Resources)?;
+    }
+    if let Some(baseline_release) = state
+        .engine
+        .resolve_gate_baseline_release(&state.ctx, &request)
+        .await
+        .map_err(EvalError::into_host_error)?
+    {
+        let baseline_bundle = state.ctx.control().export(&baseline_release).await?;
+        if document_uses_resources(&state.ctx, &baseline_bundle.document) {
+            state.ctx.auth().require(&headers, Scope::Resources)?;
+        }
+    }
+    let (view, created) = state
+        .engine
+        .submit_gate(&state.ctx, request)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    let status = if created {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(view)))
+}
+
+async fn inspect_gate(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<String>,
+    Query(query): Query<WaitQuery>,
+) -> Result<Json<GateStatusView>> {
+    state.ctx.auth().require(&headers, Scope::Read)?;
+    bounded_identifier(&gate_id, "gate_id").map_err(EvalError::into_host_error)?;
+    if query.wait_ms > MAX_WAIT_MS {
+        return Err(HostError::Invalid(format!(
+            "wait_ms must be <= {MAX_WAIT_MS}"
+        )));
+    }
+    let view = state
+        .engine
+        .inspect_gate(&gate_id, query.wait_ms)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    Ok(Json(view))
+}
+
+async fn abort_gate(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(gate_id): Path<String>,
+    body: Option<Json<GateAbortRequest>>,
+) -> Result<(StatusCode, Json<GateStatusView>)> {
+    state.ctx.auth().require(&headers, Scope::Publish)?;
+    bounded_identifier(&gate_id, "gate_id").map_err(EvalError::into_host_error)?;
+    let request = body.map(|Json(v)| v).unwrap_or_default();
+    let (view, already_terminal) = state
+        .engine
+        .abort_gate(&gate_id, request)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    let status = if already_terminal {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(view)))
+}

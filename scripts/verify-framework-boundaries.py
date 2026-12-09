@@ -86,9 +86,24 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-sqlite-journal",
         "nofy-tty-utils",
     },
-    # Layer 4: resident server (`nofyd`) & CLI (`nofy`)
+    # Layer 4: evaluation/promotion gate engine, resident server (`nofyd`), & CLI (`nofy`)
+    "nofy-agent-eval": {
+        "nofy-agent-eval",
+        "nofy-agent-host",
+        "nofy-agent-runtime",
+        "nofy-sandbox",
+        "nofy-isolation",
+        "nofy-agent-modules",
+        "nofy-agent-executors",
+        "nofy-protocol",
+        "nofy-tool",
+        "nofy-fs",
+        "nofy-sqlite-journal",
+        "nofy-tty-utils",
+    },
     "nofy-server": {
         "nofy-server",
+        "nofy-agent-eval",
         "nofy-agent-host",
         "nofy-agent-runtime",
         "nofy-sandbox",
@@ -223,6 +238,8 @@ MONOLITH_FORBIDDEN_LITERALS = (
     "/api/v1/source-archives",
     "/api/v1/memory",
     "/api/v1/work",
+    "/api/v1/evals",
+    "/api/v1/gates",
 )
 
 RETIRED_SOURCE_PATHS = (

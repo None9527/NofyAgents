@@ -7,6 +7,7 @@ members = [
     "crates/nofy-protocol",
     "crates/nofy-agent-executors",
     "crates/nofy-agent-host",
+    "crates/nofy-agent-eval",
     "crates/nofy-agent-project",
     "crates/nofy-agent-client",
     "crates/nofy-agent-mcp",

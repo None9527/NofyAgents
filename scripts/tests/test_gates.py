@@ -328,6 +328,22 @@ class FrameworkBoundariesGateTests(unittest.TestCase):
             "nofy-agent-project",
             framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
         )
+        self.assertNotIn(
+            "nofy-agent-eval",
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
+        )
+        for forbidden in (
+            "nofy-agent-client",
+            "nofy-agent-project",
+            "nofy-memory",
+            "nofy-server",
+            "nofy-cli",
+            "nofy-agent-mcp",
+        ):
+            self.assertNotIn(
+                forbidden,
+                framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-eval"],
+            )
 
     def test_anti_monolith_packaging_cross_crate_includes_and_literals(self):
         with tempfile.TemporaryDirectory() as tmp:

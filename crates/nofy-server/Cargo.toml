@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 nofy-protocol = { workspace = true }
 nofy-agent-host = { path = "../nofy-agent-host" }
+nofy-agent-eval = { path = "../nofy-agent-eval" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
 nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
 nofy-agent-project = { path = "../nofy-agent-project" }

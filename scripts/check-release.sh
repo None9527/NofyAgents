@@ -38,6 +38,7 @@ cargo test --locked -p nofy-agent-host --test http real_api_enforces_scopes_and_
 cargo test --locked -p nofy-agent-host --test http accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch -- --exact
 cargo test --locked -p nofy-agent-host --test http session_policy::
 cargo test --locked -p nofy-agent-host --test http credentials::
+cargo test --locked -p nofy-agent-eval
 cargo test --locked -p nofy-server --lib --bins --test dev_proxy --test http_security --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests
 

@@ -4,6 +4,7 @@
 //! upper-layer [`nofy_agent_host::extension::HostExtension`] plugins:
 //! - [`extensions::MemoryExtension`]
 //! - [`extensions::AuthoringExtension`]
+//! - [`nofy_agent_eval::EvalGateExtension`]
 //! - [`extensions::SessionTitleExtension`]
 //! - [`extensions::WorkAndSdkExtension`]
 //!

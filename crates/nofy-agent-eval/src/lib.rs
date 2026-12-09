@@ -1,0 +1,33 @@
+//! Layer 4 declarative evaluation, Baseline A/B comparison, sandbox verification,
+//! and promotion/auto-rollback gate engine.
+//!
+//! Attaches cleanly to `nofy-agent-host` exclusively through [`HostExtension`]
+//! (`EvalGateExtension`) with independent SQLite persistence (`<state_dir>/eval/eval.sqlite`)
+//! managed via `nofy-sqlite-journal` and `ExtensionLifecycle::managed_sqlite_files`.
+
+pub mod diagnosis;
+pub mod engine;
+pub mod error;
+pub mod extension;
+pub mod policy;
+pub mod spec;
+pub mod store;
+pub mod trace;
+pub mod verifier;
+
+pub use diagnosis::{
+    AbSummary, AggregateMetrics, AssertionDiff, CaseClassification, CaseExecutionResult,
+    CostRatios, CursorRange, EvalDiagnosis, EvalStage, EvalSubject, EvalVerdict,
+    FailedCaseDiagnosis, FailureClass, VerifierFailureSummary, VerifierOutcome,
+};
+pub use engine::EvalEngine;
+pub use error::{EvalError, Result};
+pub use extension::EvalGateExtension;
+pub use policy::{PolicyPreflightReport, check_change_policy};
+pub use spec::{
+    CaseAssertions, ChangePolicy, DIAGNOSIS_MAX_BYTES, EVAL_REPORT_PROTOCOL, EVAL_SPEC_PROTOCOL,
+    EvalCaseSpec, EvalRunRequest, EvalThresholds, GateAbortRequest, GatePromoteRequest,
+    HardRedlines, PromotionGateState, RelativeCostBounds, STDERR_TAIL_MAX_BYTES,
+    SandboxVerifierSpec, WorkspaceFixture,
+};
+pub use store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord};
