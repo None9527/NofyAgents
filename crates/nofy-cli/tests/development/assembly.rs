@@ -27,27 +27,23 @@ async fn guides_supply_public_preset_configuration_and_managed_edits_without_fra
         assert_eq!(result.data["guide"]["subject"]["name"], factory["factory"]);
     }
     let preset = e
-        .execute("schema", json!({"preset":"coding","version":"0.1.0"}))
+        .execute("schema", json!({"preset":"omni","version":"0.1.0"}))
         .await;
     assert!(!preset.is_error(), "{preset:?}");
     assert!(check.is_valid(&preset.data["guide"]));
-    assert!(
-        preset.data["settings_schema"]["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("model"))
-    );
+    assert!(preset.data["settings_schema"]["properties"]["model"].is_object());
+    assert!(preset.data["settings_schema"]["properties"]["connection"].is_object());
     assert_eq!(
         preset.data["guide"]["steps"][1]["tool"],
         "nofy_agent_configure"
     );
     let created = cli_ok(
         &server.url,
-        &["agent", "create", "configured", "--preset", "coding"],
+        &["agent", "create", "configured", "--preset", "omni"],
     )
     .await;
     let client = repositories::mcp(&server.url, dir.path()).await;
-    let updated=mcp_call(&client,"nofy_agent_configure",json!({"agent":"configured","include_source":true,"target":{"kind":"project","project_id":"configured","expected_revision":created["refs"]["source_revision"]},"settings":{"terminal_enabled":false,"workspace":dir.path().join("workspace"),"model":"chosen-model"},"set":{"/model_settings/max_output_tokens":512}})).await;
+    let updated=mcp_call(&client,"nofy_agent_configure",json!({"agent":"configured","include_source":true,"target":{"kind":"project","project_id":"configured","expected_revision":created["refs"]["source_revision"]},"settings":{"workspace_enabled":false,"command_enabled":false,"model":"chosen-model"},"set":{"/model_settings/max_output_tokens":512}})).await;
     let current = updated["refs"]["source_revision"].clone();
     assert_ne!(current, created["refs"]["source_revision"]);
     let source: Source = serde_json::from_value(updated["data"]["source"].clone()).unwrap();

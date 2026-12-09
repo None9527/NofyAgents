@@ -1,7 +1,8 @@
-"""Offline distribution assembly tests; fixture executables are intentionally not runnable."""
+"""Offline distribution assembly and module-sync gate tests."""
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
@@ -135,87 +136,120 @@ class ModuleSyncGateTests(unittest.TestCase):
         self.repo = Path(__file__).resolve().parents[2]
 
     def _copy_minimal_repo(self, dest: Path):
-        import shutil
-        for rel in (
-            "modules",
-            "presets/coding",
-            "presets/omni",
-            "docs/manual",
-        ):
-            src = self.repo / rel
-            if src.exists():
-                shutil.copytree(src, dest / rel, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(
+            self.repo / "modules",
+            dest / "modules",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copytree(
+            self.repo / "presets/omni",
+            dest / "presets/omni",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".nofy-module-packages"),
+        )
+        sf_path = dest / "presets/omni/source-files.json"
+        listed = [
+            entry
+            for entry in json.loads(sf_path.read_text(encoding="utf-8"))
+            if not entry.startswith(".nofy-module-packages/")
+        ]
+        sf_path.write_text(json.dumps(sorted(listed), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (dest / "presets/index.json").write_text(
+            json.dumps(
+                {
+                    "format": "nofy.preset-registry/v1",
+                    "default": {"id": "omni", "version": "0.1.0"},
+                    "presets": [
+                        {
+                            "id": "omni",
+                            "version": "0.1.0",
+                            "path": "omni",
+                            "status": "source-template",
+                        }
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     def test_shipped_repository_passes_module_sync_gate(self):
         problems, summary = sync_mod.verify_all(self.repo)
         self.assertEqual(problems, [], problems)
         self.assertEqual(summary["repository_packages"], 16)
-        self.assertEqual(summary["omni_frozen_packages"], 13)
-        self.assertEqual(summary["coding_module_pairs"], 15)
-        self.assertEqual(summary["manual_doc_pairs"], 3)
+        self.assertEqual(summary["omni_module_imports"], 13)
+        self.assertGreaterEqual(summary["omni_source_files"], 9)
 
-    def test_gate_detects_coding_module_and_omni_manual_drift(self):
+    def test_clean_fixture_passes_and_rejects_retired_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
+            problems, summary = sync_mod.verify_all(root)
+            self.assertEqual(problems, [], problems)
+            self.assertEqual(summary["repository_packages"], 16)
+            self.assertEqual(summary["omni_module_imports"], 13)
 
-            # 1. Drift between presets/coding shared source and modules/workspace.
-            target = root / "presets/coding/modules/files/files.py"
-            target.write_text(target.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8")
+            # 1. Retired presets/coding directory re-entering git.
+            (root / "presets/coding").mkdir(parents=True)
             problems, _ = sync_mod.verify_all(root)
-            self.assertTrue(
-                any(
-                    "presets/coding/modules/files/files.py drifted from modules/workspace/files/files.py"
-                    in p
-                    for p in problems
-                ),
-                problems,
-            )
+            self.assertTrue(any("presets/coding" in p for p in problems), problems)
+            shutil.rmtree(root / "presets/coding")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            self._copy_minimal_repo(root)
-
-            # 2. Drift between presets/coding/modules/models/common.rhai and modules/models/*.
-            target = root / "presets/coding/modules/models/common.rhai"
-            target.write_text(target.read_text(encoding="utf-8") + "\n// drift\n", encoding="utf-8")
+            # 2. Frozen JSON blobs re-entering presets/omni/.nofy-module-packages.
+            frozen_dir = root / "presets/omni/.nofy-module-packages"
+            frozen_dir.mkdir(parents=True)
+            (frozen_dir / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
-            model_drifts = [p for p in problems if "common.rhai drifted from modules/models/" in p]
-            self.assertEqual(len(model_drifts), 3, problems)
+            self.assertTrue(any("presets/omni/.nofy-module-packages" in p for p in problems), problems)
+            shutil.rmtree(frozen_dir)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            self._copy_minimal_repo(root)
-
-            # 3. Drift between presets/omni/README.md and docs/manual/omni-agent.md.
-            target = root / "presets/omni/README.md"
-            target.write_text(target.read_text(encoding="utf-8") + "\ndrift\n", encoding="utf-8")
+            # 3. Retired coding entry re-entering presets/index.json.
+            idx_path = root / "presets/index.json"
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            idx["presets"].append({"id": "coding", "version": "0.1.0", "path": "coding"})
+            idx_path.write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
-            self.assertTrue(
-                any(
-                    "presets/omni/README.md differs from docs/manual/omni-agent.md"
-                    in p
-                    for p in problems
-                ),
-                problems,
-            )
+            self.assertTrue(any("presets/index.json" in p and "coding" in p for p in problems), problems)
+            idx["presets"].pop()
+            idx_path.write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
 
-    def test_gate_detects_drift_stray_file_bare_schema_and_unsafe_int(self):
+            # 4. Retired Omni manual mirror copies re-entering docs/manual/.
+            (root / "docs/manual").mkdir(parents=True)
+            for mirror in ("omni-agent.md", "omni-agent-prompt.md", "omni-agent-files.md"):
+                mirror_path = root / "docs/manual" / mirror
+                mirror_path.write_text("mirror copy\n", encoding="utf-8")
+                problems, _ = sync_mod.verify_all(root)
+                self.assertTrue(any(mirror in p for p in problems), problems)
+                mirror_path.unlink()
+
+    def test_gate_detects_import_drift_unknown_package_stray_file_and_schema_issues(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 1. Source drift between modules/ and frozen package in presets/omni.
+            # 1. Source drift between modules/ and presets/omni/preset.json digest.
             target = root / "modules/workspace/files/rules.md"
             target.write_text(target.read_text(encoding="utf-8") + "\ndrift\n", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
-            self.assertTrue(any("drifted" in p for p in problems), problems)
+            self.assertTrue(any("digest drifted" in p for p in problems), problems)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 2. Stray unlisted file in presets/omni.
+            # 2. Unresolvable package reference in presets/omni/preset.json.
+            preset_path = root / "presets/omni/preset.json"
+            preset = json.loads(preset_path.read_text(encoding="utf-8"))
+            preset["system"]["module_imports"]["files"]["name"] = "nonexistent-pkg"
+            preset_path.write_text(json.dumps(preset, indent=2) + "\n", encoding="utf-8")
+            problems, _ = sync_mod.verify_all(root)
+            self.assertTrue(any("not found in modules/" in p for p in problems), problems)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            self._copy_minimal_repo(root)
+
+            # 3. Stray unlisted file in presets/omni.
             (root / "presets/omni/stray.txt").write_text("unlisted", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
             self.assertTrue(any("unlisted in source-files.json" in p for p in problems), problems)
@@ -224,7 +258,7 @@ class ModuleSyncGateTests(unittest.TestCase):
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 3. Bare object schema and > JS_MAX_SAFE_INT budget cap.
+            # 4. Bare object schema and > JS_MAX_SAFE_INT budget cap.
             schema_path = root / "presets/omni/settings.schema.json"
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             schema["properties"]["process_tree"] = {"type": "object"}

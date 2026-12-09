@@ -334,16 +334,13 @@ async fn creating_from_a_missing_preset_names_the_preset_not_the_new_agent() {
     .await;
     let engine = full_engine(KernelClient::new(&server.url, None, Duration::from_secs(2)).unwrap());
     let result = engine
-        .execute(
-            "agent.create",
-            json!({"agent": "fresh", "preset": "coding"}),
-        )
+        .execute("agent.create", json!({"agent": "fresh", "preset": "omni"}))
         .await;
     let message = result.error.as_ref().unwrap()["message"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(message.contains("preset `coding`"), "{message}");
+    assert!(message.contains("preset `omni`"), "{message}");
     assert!(!message.contains("agent=fresh"), "{message}");
 }
 

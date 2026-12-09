@@ -277,16 +277,38 @@ fn source_archive_preserves_invalid_module_json_and_non_utf8_program_bytes() {
     assert_eq!(found["settings.json"], b"{unfinished settings");
 }
 #[test]
-fn coding_template_renders_in_rust_without_executing_project_scripts() {
+fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_frozen_blobs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../presets")
         .canonicalize()
         .unwrap();
+    assert!(
+        !root.join("coding").exists(),
+        "legacy presets/coding directory must not exist"
+    );
+    assert!(
+        !root.join("omni/.nofy-module-packages").exists(),
+        "dev repo presets/omni must not check in frozen .nofy-module-packages blobs"
+    );
     let registry = TemplateRegistry::open(&root).unwrap();
     let mut source = registry
-        .get("coding", Some("0.1.0"), Some("coder"))
+        .get("omni", Some("0.1.0"), Some("assistant"))
         .unwrap();
-    source.settings_json=Some(json!({"workspace":"/project","model":"configured-model","connection":{"base_url":"http://127.0.0.1:9000/v1/","models":["configured-model"],"allow_insecure_http":true},"terminal_enabled":false,"environment":{"program":"/usr/bin/python3"}}).to_string());
+    nofy_agent_project::repository::verify_package_sources(&source).unwrap();
+    source.settings_json = Some(
+        json!({
+            "model": "configured-model",
+            "connection": {
+                "base_url": "http://127.0.0.1:9000/v1/",
+                "models": ["configured-model"],
+                "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}},
+                "allow_insecure_http": true
+            },
+            "workspace_enabled": false,
+            "command_enabled": false
+        })
+        .to_string(),
+    );
     let value: Value = serde_json::from_str(
         build(&source, &FactoryKinds::new()).unwrap()["deployment_json"]
             .as_str()
@@ -294,36 +316,159 @@ fn coding_template_renders_in_rust_without_executing_project_scripts() {
     )
     .unwrap();
     assert_eq!(
-        value["system"]["programs"]["coder"]["definition"]["name"],
-        "coder"
+        value["system"]["programs"]["assistant"]["definition"]["name"],
+        "assistant"
     );
     assert!(
         !value["system"]["modules"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["reference"]["id"] == "command")
+            .any(|m| m["reference"]["id"] == "command.command")
     );
     assert_eq!(
         value["system"]["modules"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["reference"]["id"] == "provider")
+            .find(|m| m["reference"]["id"] == "provider.connection")
             .unwrap()["config"]["header_credentials"]["authorization"]["reference"],
         "MODEL_KEY"
     );
     assert!(pack(&source).is_ok());
 }
 
-fn fresh_coding_preset() -> Source {
+#[test]
+fn template_registry_rejects_drifted_module_digest_when_hydrating_from_modules_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let presets_dir = dir.path().join("presets");
+    let modules_dir = dir.path().join("modules");
+    std::fs::create_dir_all(presets_dir.join("sample")).unwrap();
+    std::fs::create_dir_all(modules_dir.join("pkg")).unwrap();
+
+    let pkg_module = json!({
+        "format": "nofy.module-package/v1",
+        "name": "demo-pkg",
+        "version": "0.1.0",
+        "parameters_schema": {"type": "object", "additionalProperties": false},
+        "inputs": {},
+        "modules": [{
+            "reference": {"$module": "prompt"},
+            "factory": "prompt.static",
+            "config": {"text": "v1"}
+        }],
+        "exports": {"prompt": "prompt"}
+    });
+    std::fs::write(
+        modules_dir.join("module-repository.json"),
+        serde_json::to_vec_pretty(
+            &json!({"format": "nofy.module-repository/v1", "packages": ["pkg"]}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        modules_dir.join("pkg/module.json"),
+        serde_json::to_vec_pretty(&pkg_module).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        modules_dir.join("pkg/source-files.json"),
+        serde_json::to_vec_pretty(&json!(["module.json", "source-files.json"])).unwrap(),
+    )
+    .unwrap();
+    let pkg_source = repository::load_package_directory(&modules_dir.join("pkg")).unwrap();
+    let expected_digest = pkg_source.digest().unwrap();
+
+    std::fs::write(
+        presets_dir.join("index.json"),
+        serde_json::to_vec_pretty(&json!({
+            "format": "nofy.preset-registry/v1",
+            "default": {"id": "sample", "version": "0.1.0"},
+            "presets": [{"id": "sample", "version": "0.1.0", "path": "sample", "status": "source-template"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let preset_files = [
+        "preset.json",
+        "project.json",
+        "settings.json",
+        "source-files.json",
+    ];
+    std::fs::write(
+        presets_dir.join("sample/project.json"),
+        serde_json::to_vec_pretty(&json!({
+            "format": "nofy.project/v1",
+            "declaration": "preset.json",
+            "settings": "settings.json"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(presets_dir.join("sample/settings.json"), "{}\n").unwrap();
+    std::fs::write(
+        presets_dir.join("sample/source-files.json"),
+        serde_json::to_vec_pretty(&json!(preset_files)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        presets_dir.join("sample/preset.json"),
+        serde_json::to_vec_pretty(&json!({
+            "format": "nofy.preset/v1",
+            "system": {
+                "schema_version": 1,
+                "name": "sample",
+                "module_imports": {
+                    "p": {
+                        "repository": "nofy",
+                        "name": "demo-pkg",
+                        "version": "0.1.0",
+                        "digest": expected_digest,
+                        "parameters": {},
+                        "bindings": {},
+                        "exports": {"prompt": "prompt"},
+                        "factories": {"prompt": "prompt.static"}
+                    }
+                },
+                "modules": [],
+                "programs": {}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Matching digest resolves cleanly from sibling modules/.
+    let registry = TemplateRegistry::open(&presets_dir).unwrap();
+    let resolved = registry.get("sample", Some("0.1.0"), None).unwrap();
+    repository::verify_package_sources(&resolved).unwrap();
+
+    // Mutating modules/pkg without updating preset pin fails closed with digest mismatch.
+    let mut drifted = pkg_module;
+    drifted["modules"][0]["config"]["text"] = json!("v2-drifted");
+    std::fs::write(
+        modules_dir.join("pkg/module.json"),
+        serde_json::to_vec_pretty(&drifted).unwrap(),
+    )
+    .unwrap();
+    let err = registry.get("sample", Some("0.1.0"), None).unwrap_err();
+    assert_eq!(err.code, "local_input");
+    assert!(
+        err.message.contains("expected preset pin"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+fn fresh_omni_preset() -> Source {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../presets")
         .canonicalize()
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("coding", Some("0.1.0"), Some("coder"))
+        .get("omni", Some("0.1.0"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {
@@ -337,13 +482,13 @@ fn missing_paths(source: &Source) -> Vec<String> {
 
 #[test]
 fn a_fresh_preset_reports_every_setting_it_needs_at_once_not_the_first() {
-    let source = fresh_coding_preset();
+    let source = fresh_omni_preset();
     let report = inspect(&source, &FactoryKinds::new()).unwrap();
     // The renderer still stops at the first gap, as it always did...
     assert_eq!(report["issue"]["message"], "missing setting /connection");
     // ...and the report carries the whole closure behind it, with what each is.
     let paths = missing_paths(&source);
-    for needed in ["/connection", "/model", "/workspace", "/environment"] {
+    for needed in ["/connection", "/model"] {
         assert!(
             paths.iter().any(|p| p == needed),
             "{needed} not in {paths:?}"
@@ -361,16 +506,15 @@ fn a_fresh_preset_reports_every_setting_it_needs_at_once_not_the_first() {
 
 #[test]
 fn supplying_exactly_what_was_listed_completes_the_declaration() {
-    let mut source = fresh_coding_preset();
-    // Command execution is on by default and then needs a process tree too; the
-    // report lists that, and switching it off is the smaller way to finish.
-    assert!(missing_paths(&source).iter().any(|p| p == "/process_tree"));
+    let mut source = fresh_omni_preset();
     source.settings_json = Some(
         json!({
-            "workspace": "/project", "model": "m", "terminal_enabled": false,
-            "connection": {"base_url": "http://127.0.0.1:9000/v1/", "models": ["m"],
-                "header_credentials": {"authorization": {"prefix": "Bearer ", "reference": "K"}}},
-            "environment": {"executable": "/usr/bin/python3", "env": {}, "paths": []}
+            "model": "m",
+            "connection": {
+                "base_url": "http://127.0.0.1:9000/v1/",
+                "models": ["m"],
+                "header_credentials": {"authorization": {"prefix": "Bearer ", "reference": "K"}}
+            }
         })
         .to_string(),
     );
@@ -381,11 +525,18 @@ fn supplying_exactly_what_was_listed_completes_the_declaration() {
 
 #[test]
 fn a_setting_only_a_switched_off_branch_reads_is_not_asked_for() {
-    let mut source = fresh_coding_preset();
-    source.settings_json = Some(json!({"terminal_enabled": false}).to_string());
+    let mut source = fresh_omni_preset();
+    // With command_enabled=false (default), /process_tree is not requested.
     let paths = missing_paths(&source);
     assert!(!paths.iter().any(|p| p == "/process_tree"), "{paths:?}");
     assert!(paths.iter().any(|p| p == "/connection"), "{paths:?}");
+    // Enabling command_enabled (with default process_tree isolation) asks for /process_tree.
+    source.settings_json = Some(json!({"command_enabled": true}).to_string());
+    let enabled_paths = missing_paths(&source);
+    assert!(
+        enabled_paths.iter().any(|p| p == "/process_tree"),
+        "{enabled_paths:?}"
+    );
 }
 
 #[test]
@@ -427,7 +578,7 @@ fn alternatives_that_are_all_missing_are_reported_as_any_of_not_as_two_demands()
 #[test]
 fn the_report_says_whether_its_list_is_the_whole_closure() {
     // A fresh preset: the walk reaches a render that works, so the list is whole.
-    let report = inspect(&fresh_coding_preset(), &FactoryKinds::new()).unwrap();
+    let report = inspect(&fresh_omni_preset(), &FactoryKinds::new()).unwrap();
     assert_eq!(report["missing_settings_complete"], true, "{report}");
     // A complete source has nothing missing, trivially whole.
     assert_eq!(

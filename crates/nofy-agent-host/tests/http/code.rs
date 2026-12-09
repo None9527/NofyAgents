@@ -28,8 +28,7 @@ async fn source_code_from_one_file_runs_as_tool_and_hook_then_changes_in_the_sam
     let reads = Arc::new(AtomicUsize::new(0));
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
-    let mut source: Value =
-        serde_json::from_str(include_str!("../../examples/code-system.json")).unwrap();
+    let mut source: Value = nofy_test_support::fixture::code_system_document();
     let module = |value: &mut Value, id: &str, field: &str, new: Value| {
         value["modules"]
             .as_array_mut()

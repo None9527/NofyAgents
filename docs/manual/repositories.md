@@ -22,7 +22,7 @@ MCP 调用同样的操作，把结果里的 `data.source` 改好后原样交给 
 
 ```sh
 nofy repository add local
-nofy module publish local --directory ./presets/coding
+nofy module publish local --directory ./modules/workspace/files
 nofy module list --repository local
 nofy module inspect workspace-files --repository local --version 0.1.0
 nofy module export workspace-files --repository local --version 0.1.0 --output workspace-files.tar.gz
@@ -111,7 +111,7 @@ packages 为相对目录，空字符串表示根包；每包包含 module.json �
 
 内部模块用 `$module`，外部输入用 `{"$input":"environment"}`，inputs 声明所需 ModuleKind。支持原有纯声明表达式、包相对 `$file/$json`、条件模块和 `$literal`。包需要固定的内部 ID、factory 和公开导出；常规参数改变 config 或条件，不通过动态工厂名改变接口。parameters_schema 只能使用已包含的 Schema 资源，不会下载外部 `$ref` 文档；default/const 中的普通业务 JSON 保持字面含义。包间版本选择和接线均由声明显式表达，不隐式递归下载依赖包。
 
-实现样例：[workspace-files](../../presets/coding/module.json)。六个工具为 read/write/edit/mkdir/list/search；Python 与外部依赖由用户提供。
+实现样例：[workspace-files](../../modules/workspace/files/module.json)。六个工具为 read/write/edit/mkdir/list/search；Python 与外部依赖由用户提供。
 
 ## MCP 输入与离线导出
 

@@ -32,14 +32,8 @@ async fn omni_executes_a_scoped_skill_and_observes_a_cwd_conflict() {
         serde_json::from_str(built.data["deployment_json"].as_str().unwrap()).unwrap();
     let r = |id: &str| json!({"id":format!("scoped-live-{id}"),"version":"1"});
     let model_ref = deployment["system"]["programs"]["main"]["definition"]["model"].clone();
-    let rules = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../presets/coding/modules/scopes/scope.rhai"
-    ));
-    let parameters = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../presets/coding/modules/scopes/parameters.schema.json"
-    ));
+    let rules = nofy_test_support::fixture::SCOPE_PROGRAM_SOURCE;
+    let parameters = nofy_test_support::fixture::SCOPE_PARAMETERS_SCHEMA;
     deployment["system"]["modules"].as_array_mut().unwrap().extend([
         json!({"reference":r("tool"),"factory":"tool.rhai","config":{"contract":{"name":"lookup_note","description":"Read the sealed fixture note by path.","effect":"read_only",
             "input_schema":{"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string"}}}},

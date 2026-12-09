@@ -3,16 +3,10 @@ use nofy_agent_modules::scope_program::Program;
 use nofy_agent_runtime::artifact::ArtifactBundle;
 
 pub(super) fn text() -> &'static str {
-    include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../presets/coding/modules/scopes/scope.rhai"
-    ))
+    nofy_test_support::fixture::SCOPE_PROGRAM_SOURCE
 }
 fn schema() -> &'static str {
-    include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../presets/coding/modules/scopes/parameters.schema.json"
-    ))
+    nofy_test_support::fixture::SCOPE_PARAMETERS_SCHEMA
 }
 fn parameters() -> Value {
     json!({"grants":{

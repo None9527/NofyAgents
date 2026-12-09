@@ -10,7 +10,7 @@
 - 声明构建、校验、发布、generation 激活、事件观察、审批、取消、恢复与版本转换。
 - SessionPolicy 规则／源码模块、接纳与续轮、元数据与归档、静止轮次间策略切换。
 - 源码归档及普通依赖清单交付，凭据独立注入，业务依赖由使用者安装。
-- 声明式源码预设注册表（`presets/index.json` 默认 `omni@0.1.0`，同时暂留 `coding@0.1.0`）、15 包模块仓库（`modules/module-repository.json`）及可选独立托管 SDK 入口（`nofy_agent_runtime::managed::run`）。
+- 声明式源码预设注册表（`presets/index.json` 唯一默认 `omni@0.1.0`）、16 包模块仓库（`modules/module-repository.json`）及可选独立托管 SDK 入口（`nofy_agent_runtime::managed::run`）。
 
 已完成的真实验收及其边界：
 

@@ -49,10 +49,15 @@ impl Model for Never {
     }
 }
 fn artifact(source: &str) -> ModuleInstance {
-    ArtifactFactory.build(&json!({"bundle":{"schema_version":1,"files":{
-        "scope.rhai":source,
-        "parameters.json":include_str!("../../../presets/coding/modules/scopes/parameters.schema.json")
-    }}}),&BTreeMap::new()).unwrap()
+    ArtifactFactory
+        .build(
+            &json!({"bundle":{"schema_version":1,"files":{
+                "scope.rhai":source,
+                "parameters.json":nofy_test_support::fixture::SCOPE_PARAMETERS_SCHEMA
+            }}}),
+            &BTreeMap::new(),
+        )
+        .unwrap()
 }
 /// The scope's working directory as a host path. `/workspace` is not absolute on
 /// Windows (no drive), so the declaration would be refused there before any test
@@ -86,7 +91,7 @@ fn compiler(source: &str) -> Arc<Compiler> {
     resource.get::<Compiler>().unwrap()
 }
 fn source() -> &'static str {
-    include_str!("../../../presets/coding/modules/scopes/scope.rhai")
+    nofy_test_support::fixture::SCOPE_PROGRAM_SOURCE
 }
 
 #[test]

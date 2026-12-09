@@ -218,8 +218,7 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         let dir = tempfile::tempdir().unwrap();
         let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
         let artifact = protocol_artifact();
-        let manifest: Value =
-            serde_json::from_str(artifact["files"]["manifest.json"].as_str().unwrap()).unwrap();
+        let manifest = protocol_manifest();
         let r = |id: &str| json!({"id":id,"version":"1"});
         let source = json!({"schema_version":1,"name":"isolated-profile","modules":[
             {"reference":r("code"),"factory":"resource.artifact","config":{"bundle":artifact}},
@@ -371,8 +370,7 @@ async fn isolated_helper_reduces_long_sse_stream_incrementally_with_exact_output
     let dir = tempfile::tempdir().unwrap();
     let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let artifact = protocol_artifact();
-    let manifest: Value =
-        serde_json::from_str(artifact["files"]["manifest.json"].as_str().unwrap()).unwrap();
+    let manifest = protocol_manifest();
     let mut protocol_cfg = manifest["profiles"]["chat_completions"]["protocol"].clone();
     protocol_cfg["limits"]["max_operations"] = json!(50_000_000);
     let r = |id: &str| json!({"id":id,"version":"1"});

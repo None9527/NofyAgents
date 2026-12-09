@@ -238,7 +238,7 @@ pub(crate) fn factory_guide(
             guide["discovery"] = json!([step(
                 "preset",
                 "schema",
-                json!({"preset":"coding"}),
+                json!({"preset":"omni"}),
                 "Choose a supplied protocol profile through its public settings interface."
             )]);
         }

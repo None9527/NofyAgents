@@ -70,7 +70,7 @@ flowchart LR
 
 ### 通用输入
 
-完整输入 Schema 见 [contracts.schema.json](contracts.schema.json)。
+完整输入 Schema 见 [contracts.schema.json](../../crates/nofy-agent-client/contracts/contracts.schema.json)。
 
 | 名称 | 定义 |
 |---|---|

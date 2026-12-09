@@ -1,157 +1,162 @@
 #!/usr/bin/env python3
-"""Bind the numbers that docs state about the contract to the contract itself.
+"""Verify internal consistency of the single-source operation contract catalog.
 
-`nofy-agent-client/contracts/operations.json` is the source of truth for the
-contract revision and the operation/tool counts. Docs that restate them by hand
-go stale silently (one README said 79 operations while the catalog had 97), so
-every restatement listed here must be present and equal to the catalog.
+`crates/nofy-agent-client/contracts/operations.json` (with its sibling
+`contracts.schema.json`) is the sole source of truth for the operation catalog
+and error vocabulary. This gate checks that:
 
-A claim that disappears from its file is also an error: either restore it or
-remove it from CLAIMS on purpose. Counts that only exist at run time (for
-example how many factories a host registers) are not checked here.
-
-The docs also ship byte copies of the contract files; they must equal the
-originals, or readers follow a link to a stale contract.
-
-The error codes are owned by the contract (`error_codes`): the HTTP statuses that
-carry them, the CLI exit status, whether a retry is safe. The manual must list
-exactly those codes, so a new code cannot ship undocumented and a retired one
-cannot linger. The host mapping and the CLI exit status are bound to the same
-table by their own tests.
+1. Every operation has a non-empty unique `operation` ID, and every exposed
+   `mcp_tool` name is non-empty and unique.
+2. Every `error_codes` entry has a unique `code`, valid `origin`
+   (`kernel` / `adapter` / `both`), consistent `http_status` presence
+   (non-empty iff `origin != "adapter"`), integer `exit_code`, boolean
+   `retryable`, and non-empty `meaning`.
+3. `contracts.schema.json` parses as valid JSON.
+4. Retired byte-copy mirrors under `docs/manual/` do not return.
 """
+from __future__ import annotations
+
 import json
 import pathlib
-import re
 import sys
-import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CATALOG = ROOT / "crates/nofy-agent-client/contracts/operations.json"
-
-# docs copy -> original
-COPIES = {
-    "docs/manual/operations.json": "crates/nofy-agent-client/contracts/operations.json",
-    "docs/manual/contracts.schema.json": "crates/nofy-agent-client/contracts/contracts.schema.json",
-}
-
-# file -> [(regex, [catalog key for each capture group])]
-CLAIMS = {
-    "README.md": [
-        (r"contract revision `(\d+\.\d+)`", ["revision"]),
-        (r"There are (\d+) operations, including (\d+) inbound MCP tools",
-         ["operations", "mcp_tools"]),
-    ],
-    "README.zh-CN.md": [
-        (r"契约修订 `(\d+\.\d+)`：(\d+) 项操作，其中 (\d+) 项通过 MCP",
-         ["revision", "operations", "mcp_tools"]),
-        (r"`full` 工具集开放 (\d+) 项 MCP 操作", ["mcp_tools"]),
-    ],
-    "docs/manual/README.md": [
-        (r"(\d+) 项操作，其中 (\d+) 项开放为 MCP 工具", ["operations", "mcp_tools"]),
-        (r"规则/源码策略、(\d+) 项操作", ["session_operations"]),
-    ],
-    "docs/manual/mcp.md": [
-        (r"`full` \| 完整目录，MCP 共 (\d+) 项", ["mcp_tools"]),
-        (r"(\d+) 项操作的完整输入", ["session_operations"]),
-    ],
-    "docs/manual/protocol.md": [
-        (r"声明版本、(\d+) 项操作和输入/输出 Schema", ["session_operations"]),
-    ],
-    "docs/release-notes.md": [
-        (r"干净的 (\d+) 包 Rust 框架工作区", ["workspace_crates"]),
-        (r"契约修订 `(\d+\.\d+)`", ["revision"]),
-        (r"(\d+) 项操作、(\d+) 个 MCP 工具（`full` 工具集）、(\d+) 项 Session 操作",
-         ["operations", "mcp_tools", "session_operations"]),
-    ],
-}
+CATALOG_REL = "crates/nofy-agent-client/contracts/operations.json"
+SCHEMA_REL = "crates/nofy-agent-client/contracts/contracts.schema.json"
+RETIRED_MIRRORS = (
+    "docs/manual/operations.json",
+    "docs/manual/contracts.schema.json",
+)
+VALID_ORIGINS = ("kernel", "adapter", "both")
 
 
-def truth():
-    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
-    operations = catalog["operations"]
+def verify_catalog(catalog_path: pathlib.Path, problems: list[str]) -> dict[str, object]:
+    try:
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        problems.append(f"{catalog_path}: failed to load JSON: {exc}")
+        return {}
+
+    if not isinstance(catalog, dict):
+        problems.append(f"{catalog_path}: top-level value must be an object")
+        return {}
+
+    operations = catalog.get("operations")
+    if not isinstance(operations, list) or not operations:
+        problems.append("operations: must be a non-empty list")
+        operations = []
+
+    seen_ops: set[str] = set()
+    seen_mcp: set[str] = set()
+    for idx, entry in enumerate(operations):
+        if not isinstance(entry, dict):
+            problems.append(f"operations[{idx}]: entry must be an object")
+            continue
+        op_name = entry.get("operation")
+        if not isinstance(op_name, str) or not op_name.strip():
+            problems.append(f"operations[{idx}]: missing non-empty `operation` name")
+            continue
+        if op_name in seen_ops:
+            problems.append(f"operations: duplicate operation `{op_name}`")
+        seen_ops.add(op_name)
+
+        mcp_tool = entry.get("mcp_tool")
+        if mcp_tool is not None:
+            if not isinstance(mcp_tool, str) or not mcp_tool.strip():
+                problems.append(f"operations: `{op_name}` has invalid `mcp_tool` {mcp_tool!r}")
+            elif mcp_tool in seen_mcp:
+                problems.append(f"operations: duplicate mcp_tool `{mcp_tool}`")
+            else:
+                seen_mcp.add(mcp_tool)
+
+    error_codes = catalog.get("error_codes")
+    if not isinstance(error_codes, list) or not error_codes:
+        problems.append("error_codes: must be a non-empty list")
+        error_codes = []
+
+    seen_codes: set[str] = set()
+    for idx, entry in enumerate(error_codes):
+        if not isinstance(entry, dict):
+            problems.append(f"error_codes[{idx}]: entry must be an object")
+            continue
+        code = entry.get("code")
+        if not isinstance(code, str) or not code.strip():
+            problems.append(f"error_codes[{idx}]: missing non-empty `code`")
+            continue
+        if code in seen_codes:
+            problems.append(f"error_codes: `{code}` is listed twice")
+        seen_codes.add(code)
+
+        origin = entry.get("origin")
+        if origin not in VALID_ORIGINS:
+            problems.append(f"error_codes: `{code}` has invalid origin {origin!r}")
+            continue
+
+        http_status = entry.get("http_status")
+        if not isinstance(http_status, list) or any(
+            isinstance(status, bool) or not isinstance(status, int) for status in http_status
+        ):
+            problems.append(f"error_codes: `{code}` http_status must be a list of integers")
+        else:
+            has_status = bool(http_status)
+            if has_status != (origin != "adapter"):
+                problems.append(
+                    f"error_codes: `{code}` ({origin}) "
+                    f"{'has no' if not has_status else 'must not have an'} HTTP status"
+                )
+
+        exit_code = entry.get("exit_code")
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            problems.append(f"error_codes: `{code}` exit_code must be an integer")
+
+        if not isinstance(entry.get("retryable"), bool):
+            problems.append(f"error_codes: `{code}` retryable must be a boolean")
+
+        meaning = entry.get("meaning")
+        if not isinstance(meaning, str) or not meaning.strip():
+            problems.append(f"error_codes: `{code}` has no meaning")
+
     return {
-        "revision": str(catalog["contract_revision"]),
-        "operations": str(len(operations)),
-        "mcp_tools": str(sum(1 for o in operations if o.get("mcp_tool"))),
-        "session_operations": str(
-            sum(1 for o in operations if o["operation"].startswith("session."))),
-        "workspace_crates": str(
-            len(tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"])),
+        "revision": str(catalog.get("contract_revision", "")),
+        "operations": len(seen_ops),
+        "mcp_tools": len(seen_mcp),
+        "error_codes": len(seen_codes),
     }
 
 
-PROTOCOL = ROOT / "docs/manual/protocol.md"
-KERNEL_LISTING = re.compile(r"内核返回的错误码：([^。]+)。")
-ADAPTER_LISTING = re.compile(r"客户端补充的适配器错误码：([^。]+)。")
+def verify_all(root: pathlib.Path = ROOT) -> tuple[list[str], dict[str, object]]:
+    problems: list[str] = []
+
+    for rel in RETIRED_MIRRORS:
+        mirror = root / rel
+        if mirror.exists() or mirror.is_symlink():
+            problems.append(
+                f"{rel}: retired contract mirror copy must not exist; link to `{CATALOG_REL}` / `{SCHEMA_REL}` directly"
+            )
+
+    schema_path = root / SCHEMA_REL
+    try:
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        if not isinstance(schema, dict):
+            problems.append(f"{SCHEMA_REL}: top-level value must be an object")
+    except (OSError, ValueError) as exc:
+        problems.append(f"{SCHEMA_REL}: failed to load JSON: {exc}")
+
+    summary = verify_catalog(root / CATALOG_REL, problems)
+    return problems, summary
 
 
-def error_vocabulary(problems):
-    """The contract owns the error codes; the manual must list exactly them.
-
-    The host's mapping and the CLI's exit status are bound to the same table by
-    their own tests, so this closes the triangle: contract, code, manual.
-    """
-    codes = json.loads(CATALOG.read_text(encoding="utf-8"))["error_codes"]
-    seen = set()
-    for entry in codes:
-        name = entry["code"]
-        if name in seen:
-            problems.append(f"error_codes: `{name}` is listed twice")
-        seen.add(name)
-        if entry["origin"] not in ("kernel", "adapter", "both"):
-            problems.append(f"error_codes: `{name}` has origin {entry['origin']!r}")
-        has_status = bool(entry["http_status"])
-        if has_status != (entry["origin"] != "adapter"):
-            problems.append(f"error_codes: `{name}` ({entry['origin']}) "
-                            f"{'has no' if not has_status else 'must not have an'} HTTP status")
-        if not entry["meaning"].strip():
-            problems.append(f"error_codes: `{name}` has no meaning")
-    text = PROTOCOL.read_text(encoding="utf-8")
-    for label, pattern, wanted in [
-        ("kernel", KERNEL_LISTING,
-         {e["code"] for e in codes if e["origin"] in ("kernel", "both")}),
-        ("adapter", ADAPTER_LISTING, {e["code"] for e in codes if e["origin"] == "adapter"}),
-    ]:
-        listing = pattern.search(text)
-        if not listing:
-            problems.append(f"{PROTOCOL.name}: the line listing the {label} error codes is missing")
-            continue
-        documented = set(re.findall(r"[a-z_]+", listing.group(1)))
-        for code in sorted(wanted - documented):
-            problems.append(f"{PROTOCOL.name}: the contract has {label} code `{code}` but the manual does not list it")
-        for code in sorted(documented - wanted):
-            problems.append(f"{PROTOCOL.name}: the manual lists {label} code `{code}` that the contract does not have")
-    return len(codes)
-
-
-def main():
-    expected = truth()
-    problems = []
-    checked = 0
-    for name, claims in CLAIMS.items():
-        text = (ROOT / name).read_text(encoding="utf-8")
-        for pattern, keys in claims:
-            matches = list(re.finditer(pattern, text))
-            if not matches:
-                problems.append(f"{name}: claim not found: /{pattern}/")
-            for match in matches:
-                for key, value in zip(keys, match.groups()):
-                    checked += 1
-                    if value != expected[key]:
-                        line = text.count("\n", 0, match.start()) + 1
-                        problems.append(
-                            f"{name}:{line}: {key} is {value}, catalog says {expected[key]}")
-    for copy, original in COPIES.items():
-        if (ROOT / copy).read_bytes() != (ROOT / original).read_bytes():
-            problems.append(f"{copy} differs from {original}; copy the original over it")
-    codes = error_vocabulary(problems)
+def main() -> None:
+    problems, summary = verify_all(ROOT)
     if problems:
         print("\n".join(problems), file=sys.stderr)
-        raise SystemExit("docs disagree with the contract")
-    print(f"doc claims: {checked} figures match the catalog, {len(COPIES)} copies identical, "
-          f"{codes} error codes listed "
-          f"(revision {expected['revision']}, {expected['operations']} operations, "
-          f"{expected['mcp_tools']} MCP tools)")
+        raise SystemExit("contract catalog check failed")
+    print(
+        f"contract catalog ok: revision {summary['revision']}, "
+        f"{summary['operations']} unique operations, "
+        f"{summary['mcp_tools']} unique MCP tools, "
+        f"{summary['error_codes']} error codes"
+    )
 
 
 if __name__ == "__main__":

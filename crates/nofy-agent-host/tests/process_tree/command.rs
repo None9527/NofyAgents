@@ -120,9 +120,39 @@ pub(super) fn module(system: &Value, id: &str) -> Value {
         .clone()
 }
 
+fn add_module(
+    modules: &mut Vec<Value>,
+    refs: &mut BTreeMap<String, Value>,
+    id: &str,
+    factory: &str,
+    config: Value,
+    deps: &[(&str, &str)],
+) -> Value {
+    let mut dep_map = serde_json::Map::new();
+    for (slot, target_id) in deps {
+        dep_map.insert((*slot).into(), refs[*target_id].clone());
+    }
+    let mut body = json!({
+        "id": id,
+        "factory": factory,
+        "config": config,
+    });
+    if !dep_map.is_empty() {
+        body["dependencies"] = Value::Object(dep_map);
+    }
+    let version = nofy_agent_runtime::system::content_digest(&body).unwrap();
+    let reference = json!({"id": id, "version": version});
+    let mut module = body;
+    module.as_object_mut().unwrap().remove("id");
+    module["reference"] = reference.clone();
+    refs.insert(id.into(), reference.clone());
+    modules.push(module);
+    reference
+}
+
 fn packed(
     repository: &crate::dependencies::Repository,
-    work: &Path,
+    _work: &Path,
     image: &RuntimeImage,
     config: &Config,
     project: &Path,
@@ -130,47 +160,273 @@ fn packed(
     source: Option<&Path>,
     terminal: Option<&RuntimeImage>,
 ) -> Value {
-    let input = tempfile::tempdir_in(work).unwrap();
-    let settings = input.path().join("settings.json");
-    let dependencies = input.path().join("dependencies.lock.json");
-    let target = input.path().join("deployment.json");
-    let mut values = json!({"workspace":project,"terminal_enabled":enabled,"model":"no-model-is-called",
-        "connection":{"base_url":"http://127.0.0.1:9/v1/","allow_insecure_http":true,
-        "models":["no-model-is-called"],"header_credentials":{}}});
-    if enabled {
-        values["process_tree"] = serde_json::to_value(config).unwrap();
-    }
-    fs::write(&settings, serde_json::to_vec(&values).unwrap()).unwrap();
-    let mut runtimes = json!({"files":repository.requirement(image)});
-    if let Some(image) = terminal {
-        runtimes["command"] = repository.requirement(image);
-    }
-    fs::write(
-        &dependencies,
-        serde_json::to_vec(&json!({
-            "format":"nofy.dependencies/v1","runtimes":runtimes
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let default_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets/coding");
-    let mut command = Command::new("/usr/bin/python3");
-    command
-        .args(["-B"])
-        .arg(source.unwrap_or(&default_source).join("build.py"))
-        .arg("--settings")
-        .arg(settings)
-        .arg("--dependency-lock")
-        .arg(dependencies)
-        .arg("--output")
-        .arg(&target);
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let default_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/workspace");
+    let root = source.unwrap_or(&default_source);
+    let files_dir = root.join("files");
+    let command_dir = root.join("command");
+
+    let files_py = fs::read_to_string(files_dir.join("files.py")).unwrap();
+    let workspace_py = fs::read_to_string(files_dir.join("workspace.py")).unwrap();
+    let files_manifest_raw = fs::read_to_string(files_dir.join("manifest.json")).unwrap();
+    let files_manifest: Value = serde_json::from_str(&files_manifest_raw).unwrap();
+
+    let files_req = repository.requirement(image);
+    let mut runtime_sources = vec![files_req["source"].clone()];
+    let terminal_manifest = if let Some(extra) = terminal {
+        let extra_req = repository.requirement(extra);
+        runtime_sources.push(extra_req["source"].clone());
+        extra_req["manifest"].clone()
+    } else {
+        files_req["manifest"].clone()
+    };
+
+    let mut modules = Vec::new();
+    let mut refs = BTreeMap::new();
+
+    add_module(
+        &mut modules,
+        &mut refs,
+        "provider",
+        "resource.model_connection",
+        json!({
+            "base_url": "http://127.0.0.1:9/v1/",
+            "allow_insecure_http": true,
+            "models": ["no-model-is-called"],
+            "header_credentials": {}
+        }),
+        &[],
     );
-    serde_json::from_slice(&fs::read(target).unwrap()).unwrap()
+    add_module(
+        &mut modules,
+        &mut refs,
+        "protocol-code",
+        "resource.artifact",
+        json!({
+            "bundle": {
+                "schema_version": 1,
+                "files": {
+                    "common.rhai": include_str!("../../../../modules/models/chat-completions/common.rhai"),
+                    "chat_completions.rhai": include_str!("../../../../modules/models/chat-completions/chat_completions.rhai"),
+                    "parameters.schema.json": include_str!("../../../../modules/models/chat-completions/parameters.schema.json")
+                }
+            }
+        }),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "protocol",
+        "resource.model_protocol",
+        json!({
+            "source": {
+                "kind": "artifact",
+                "entries": ["common.rhai", "chat_completions.rhai"],
+                "settings_schema": "parameters.schema.json"
+            },
+            "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+            "limits": {"max_requests": 8}
+        }),
+        &[("artifact", "protocol-code")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "model",
+        "model.programmed",
+        json!({"model": "no-model-is-called"}),
+        &[("connection", "provider"), ("protocol", "protocol")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "prompt",
+        "prompt.static",
+        json!({"text": "Workspace command verification agent."}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "project-read",
+        "resource.directory",
+        json!({"path": project, "access": "read_only"}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "project-write",
+        "resource.directory",
+        json!({"path": project, "access": "read_write"}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "runtime",
+        "resource.process_locked",
+        json!({"manifest": files_req["manifest"]}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "files-code",
+        "resource.artifact",
+        json!({
+            "bundle": {
+                "schema_version": 1,
+                "files": {
+                    "files.py": files_py,
+                    "workspace.py": workspace_py,
+                    "manifest.json": files_manifest_raw
+                }
+            }
+        }),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "file-read",
+        "tool.process_artifact",
+        files_manifest["tools"]["read_file"].clone(),
+        &[
+            ("environment", "runtime"),
+            ("artifact", "files-code"),
+            ("workspace", "project-read"),
+        ],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "approval",
+        "policy.approval",
+        json!({}),
+        &[],
+    );
+    let mut write_tools = vec!["write_file", "edit_file", "make_directory"];
+    if enabled {
+        write_tools.push("run_command");
+    }
+    add_module(
+        &mut modules,
+        &mut refs,
+        "write-approval",
+        "policy.on_tools",
+        json!({"tools": write_tools}),
+        &[("policy", "approval")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "floor",
+        "policy.tool_scope",
+        json!({"allowed": ["read_file", "write_file", "edit_file", "make_directory", "list_files", "search_files", "run_command"]}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "ledger",
+        "resource.budget",
+        json!({}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "quota",
+        "governance.budget_connected",
+        json!({"limits": {"max_steps": 64}}),
+        &[("budget", "ledger")],
+    );
+
+    let mut tool_packs = vec![refs["file-read"].clone()];
+    if enabled {
+        let command_py = fs::read_to_string(command_dir.join("command.py")).unwrap();
+        let command_manifest_raw = fs::read_to_string(command_dir.join("manifest.json")).unwrap();
+        let command_manifest: Value = serde_json::from_str(&command_manifest_raw).unwrap();
+        add_module(
+            &mut modules,
+            &mut refs,
+            "terminal-runtime",
+            "resource.process_locked",
+            json!({"manifest": terminal_manifest}),
+            &[],
+        );
+        add_module(
+            &mut modules,
+            &mut refs,
+            "process-tree",
+            "resource.process_tree_limits",
+            serde_json::to_value(config).unwrap(),
+            &[],
+        );
+        add_module(
+            &mut modules,
+            &mut refs,
+            "project-execute",
+            "resource.directory",
+            json!({"path": project, "access": "read_write_execute"}),
+            &[],
+        );
+        add_module(
+            &mut modules,
+            &mut refs,
+            "command-code",
+            "resource.artifact",
+            json!({
+                "bundle": {
+                    "schema_version": 1,
+                    "files": {
+                        "command.py": command_py,
+                        "manifest.json": command_manifest_raw
+                    }
+                }
+            }),
+            &[],
+        );
+        add_module(
+            &mut modules,
+            &mut refs,
+            "command",
+            "tool.process_tree_artifact",
+            command_manifest["tool"].clone(),
+            &[
+                ("environment", "terminal-runtime"),
+                ("artifact", "command-code"),
+                ("tree", "process-tree"),
+                ("workspace", "project-execute"),
+            ],
+        );
+        tool_packs.push(refs["command"].clone());
+    }
+
+    json!({
+        "format": "nofy.deployment/v2",
+        "runtime_sources": runtime_sources,
+        "system": {
+            "schema_version": 1,
+            "name": "omni",
+            "required_policies": [refs["floor"], refs["write-approval"]],
+            "required_governance": [refs["quota"]],
+            "modules": modules,
+            "programs": {
+                "main": {
+                    "kind": "agent",
+                    "definition": {
+                        "schema_version": 1,
+                        "name": "omni",
+                        "model": refs["model"],
+                        "prompt": refs["prompt"],
+                        "tool_packs": tool_packs
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn copy_source(source: &Path, destination: &Path) {
@@ -234,7 +490,7 @@ pub(super) async fn submit(base: &str, release: &Value, id: &str, input: Value) 
     post(
         base,
         "/runs",
-        json!({"run_id":id,"thread_id":id,"system":"coding",
+        json!({"run_id":id,"thread_id":id,"system":"omni",
         "release":release,"program":"command-check","parameters":input}),
     )
     .await;
@@ -379,12 +635,6 @@ pub(super) async fn run(
             .unwrap()
             .contains(&json!("run_command"))
     );
-    assert!(
-        !module(source, "skills")["config"]["execution"]["tool_packs"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("command"))
-    );
     add_entry(source);
     let first_source = source.clone();
     let (status, preview) = request_as(
@@ -403,7 +653,7 @@ pub(super) async fn run(
         "shared dependency must not be acquired twice"
     );
     let release = &imported["bundle"]["digest"];
-    let activate = json!({"command_id":"command-activate","system":"coding","release":release,"expected_generation":null});
+    let activate = json!({"command_id":"command-activate","system":"omni","release":release,"expected_generation":null});
     let applied = post(base, "/apply", activate.clone()).await;
     assert_eq!(post(base, "/apply", activate).await, applied);
     // A real project compiles bytecode and runs its actual unit tests in guest.
@@ -440,7 +690,7 @@ pub(super) async fn run(
         base,
         "/runs",
         json!({"run_id":"selected-runtime-file-read","thread_id":"selected-runtime-file-read",
-        "system":"coding","release":release,"program":"read-check"}),
+        "system":"omni","release":release,"program":"read-check"}),
     )
     .await;
     let read = output(&settled(base, "selected-runtime-file-read").await);
@@ -548,12 +798,12 @@ pub(super) async fn run(
         .await["execution"]["status"],
         "paused"
     );
-    let source_root = work.join("preset-next");
+    let source_root = work.join("workspace-next");
     copy_source(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets/coding"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/workspace"),
         &source_root,
     );
-    let code = source_root.join("modules/command/command.py");
+    let code = source_root.join("command/command.py");
     let before = fs::read_to_string(&code).unwrap();
     let after = before.replacen(
         "'status': reason,",
@@ -563,7 +813,7 @@ pub(super) async fn run(
     assert_ne!(before, after);
     fs::write(code, after).unwrap();
     let mut separate = image.clone();
-    separate.manifest.id = "coding-command-separate".into();
+    separate.manifest.id = "workspace-command-separate".into();
     let mut next = packed(
         &repository,
         work,
@@ -586,8 +836,6 @@ pub(super) async fn run(
         "approval",
         "write-approval",
         "floor",
-        "scope",
-        "skills",
         "process-tree",
     ] {
         assert_eq!(
@@ -614,11 +862,11 @@ pub(super) async fn run(
     let plan = post(
         base,
         "/plan",
-        json!({"system":"coding","release":next_release}),
+        json!({"system":"omni","release":next_release}),
     )
     .await;
     assert!(!plan["changes"].as_array().unwrap().is_empty(), "{plan}");
-    post(base,"/apply",json!({"command_id":"command-next","system":"coding","release":next_release,"expected_generation":1})).await;
+    post(base,"/apply",json!({"command_id":"command-next","system":"omni","release":next_release,"expected_generation":1})).await;
     let pinned = output(&approve(base, "command-pending-v1").await);
     assert_eq!(pinned["ok"], true, "{pinned}");
     assert!(pinned["result"]["edition"].is_null(), "{pinned}");
@@ -639,7 +887,7 @@ pub(super) async fn run(
         serde_json::from_str(changed["result"]["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(native["pipe_nonblocking"], true, "{native}");
     assert_eq!(native["ioctl_denials"], true, "{native}");
-    post(base,"/apply",json!({"command_id":"command-rollback","system":"coding","release":release,"expected_generation":2})).await;
+    post(base,"/apply",json!({"command_id":"command-rollback","system":"omni","release":release,"expected_generation":2})).await;
     assert_eq!(
         submit(
             base,
@@ -653,7 +901,7 @@ pub(super) async fn run(
     let rolled_back = output(&approve(base, "command-old-code").await);
     assert_eq!(rolled_back["ok"], true, "{rolled_back}");
     assert!(rolled_back["result"]["edition"].is_null(), "{rolled_back}");
-    post(base,"/runs",json!({"run_id":"command-project-check","thread_id":"command-project-check","system":"coding","release":release,"program":"command-check","parameters":input})).await;
+    post(base,"/runs",json!({"run_id":"command-project-check","thread_id":"command-project-check","system":"omni","release":release,"program":"command-check","parameters":input})).await;
     assert_eq!(
         request(
             base,

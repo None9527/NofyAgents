@@ -31,7 +31,7 @@ On Windows, supply Windows binaries and a platform such as windows-x86_64; filen
 
 The host handles loader worker entry points itself and passes its own current_exe as the loader helper (crates/nofy-agent-host/src/main.rs). A separate worker executable is not required by that entry point. Runtime-image building/signing utilities are not required for this source distribution.
 
-The bundle carries source declarations. Keep access tokens, provider credentials, private state and runtime databases outside the distribution. Configure the model, workspace resources and SDK connection as needed. [Omni Agent setup](omni-agent.md)
+The bundle carries source declarations. Keep access tokens, provider credentials, private state and runtime databases outside the distribution. Configure the model, workspace resources and SDK connection as needed. [Omni Agent setup](../../presets/omni/README.md)
 
 Only declared source files are copied, never entire trees. Dotfiles, credentials.json, state/runs, ref, node_modules, .git, target, build and dist are rejected in declared paths. The sole dot-directory exception is an explicitly declared .nofy-module-packages/ followed by a 64-lowercase-hex .json filename, used for frozen package artifacts. Path escapes, noncanonical paths and symlink/junction inputs are refused. These checks are not a general secret scanner: maintainers must review all declared source contents before shipping. License notices must also be reviewed for the actual supplied binaries.
 

@@ -82,7 +82,7 @@ nofy agent module set coder session-default --set /admission/when_busy=reject
 
 也可把 source 正文放进 session-policy.rhai，使用 `--source /source=@./session-policy.rhai` 添加。该工厂由新版默认 Host 的 Loader 注册；旧实例未升级时不会发现它。
 
-ABI 固定为 `nofy.session-policy/v1`，输入 `SessionPolicyInput`，输出 `SessionPolicyProposal`。入口变量 args 含 phase、冻结时间、会话摘要、请求摘要/标签、授权候选和 parameters_json。阶段是 create、admit_turn、route、retention；所有字段与约束见[Schema](contracts.schema.json)。
+ABI 固定为 `nofy.session-policy/v1`，输入 `SessionPolicyInput`，输出 `SessionPolicyProposal`。入口变量 args 含 phase、冻结时间、会话摘要、请求摘要/标签、授权候选和 parameters_json。阶段是 create、admit_turn、route、retention；所有字段与约束见[Schema](../../crates/nofy-agent-client/contracts/contracts.schema.json)。
 
 输出始终含 decision、reason、session_id、display_name、archive。模块输出只有建议权：会话 ID 必须与原请求/候选相符；route 不能创建会话，retention 不能删除历史。缺失输出、非法 ID、异常或超时报告策略错误，不自动允许。脚本没有模型、文件、网络、时钟或秘密读取能力。
 
@@ -213,7 +213,7 @@ plan 不预留版本或锁；提交仍检查全部条件。reconfigure 仅在源
 }
 ```
 
-expected_session_revision 使用精确字符串；request_json 中保留原 DTO 字节与数值。示例里的三种版本都须替换为实际查询结果。MCP 工具名、输入与结果 Schema 逐项列在[机器目录](operations.json)；Session 操作共 20 项，传输 JSON-RPC id 不作为业务幂等键。
+expected_session_revision 使用精确字符串；request_json 中保留原 DTO 字节与数值。示例里的三种版本都须替换为实际查询结果。MCP 工具名、输入与结果 Schema 逐项列在[机器目录](../../crates/nofy-agent-client/contracts/operations.json)；Session 操作共 20 项，传输 JSON-RPC id 不作为业务幂等键。
 
 ## 结果、权限与排错
 

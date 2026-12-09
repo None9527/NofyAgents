@@ -102,19 +102,43 @@ impl CredentialProvider for Credentials {
     }
 }
 fn manifest() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../presets/coding/modules/models/manifest.json"
-    ))
-    .unwrap()
+    json!({
+        "schema_version": 1,
+        "profiles": {
+            "chat_completions": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
+            },
+            "responses": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "responses.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
+            },
+            "messages": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "messages.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {"anthropic-version": "2023-06-01"}, "header_credentials": {"x-api-key": {"reference": "MODEL_KEY", "prefix": ""}}}
+            }
+        }
+    })
 }
 fn declarations(profile: &str) -> (Value, Value) {
     let bundle = json!({"schema_version":1,"files":{
-        "common.rhai":include_str!("../../../presets/coding/modules/models/common.rhai"),
-        "chat_completions.rhai":include_str!("../../../presets/coding/modules/models/chat_completions.rhai"),
-        "responses.rhai":include_str!("../../../presets/coding/modules/models/responses.rhai"),
-        "messages.rhai":include_str!("../../../presets/coding/modules/models/messages.rhai"),
-        "parameters.schema.json":include_str!("../../../presets/coding/modules/models/parameters.schema.json"),
-        "manifest.json":include_str!("../../../presets/coding/modules/models/manifest.json")}});
+        "common.rhai":include_str!("../../../modules/models/chat-completions/common.rhai"),
+        "chat_completions.rhai":include_str!("../../../modules/models/chat-completions/chat_completions.rhai"),
+        "responses.rhai":include_str!("../../../modules/models/responses/responses.rhai"),
+        "messages.rhai":include_str!("../../../modules/models/messages/messages.rhai"),
+        "parameters.schema.json":include_str!("../../../modules/models/chat-completions/parameters.schema.json")}});
     (
         json!({"bundle":bundle}),
         manifest()["profiles"][profile]["protocol"].clone(),

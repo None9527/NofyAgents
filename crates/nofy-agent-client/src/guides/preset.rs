@@ -87,17 +87,16 @@ pub(crate) fn preset_guide(id: &str, source: &Source) -> Result<Value> {
             "Verify tool_completed events and actual file/output effects; save the original IDs for recovery."
         )
     ]);
-    if id == "coding" {
+    if id == "omni" {
         guide["summary"] = json!(
-            "Programming baseline with selectable Chat Completions/Responses/Messages protocols, file tools, scoped skills and optional commands. Configure it entirely through public settings."
+            "Composable Omni Agent with selectable Chat Completions/Responses/Messages protocols, optional multi-model supply, collaboration, dynamic assembly, SDK authoring/work tools, context compaction, and optional workspace file and confined command tools."
         );
-        guide["examples"] = json!([{"title":"Local Linux file Agent, commands disabled explicitly","settings":{"workspace":{"$input":"canonical_workspace"},"system_name":{"$input":"agent"},"model":{"$input":"requested_model"},"profile":"chat_completions","terminal_enabled":false,"connection":{"base_url":{"$input":"model_base_url"},"models":[{"$input":"requested_model"}],"header_credentials":{"authorization":{"reference":{"$input":"credential_reference"},"prefix":"Bearer "}},"allow_insecure_http":{"$input":"allow_insecure_http"}},"environment":{"executable":"/usr/bin/python3","prefix_args":["-s","-B"],"env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},"paths":[{"path":"/usr","execute":true},{"path":"/lib","execute":true},{"path":"/lib64","execute":true},{"path":"/etc/ld.so.cache"}]},"model_settings":{"stream":true,"max_output_tokens":1024}},"note":"Example runtime paths are user-provisioned Linux paths, not discovered facts. Query resource.process_local before choosing them. Enable commands only after configuring a supported process_tree resource."}]);
+        guide["examples"] = json!([{"title":"Omni Agent with Chat Completions model connection (workspace tools disabled by default)","settings":{"system_name":{"$input":"agent"},"model":{"$input":"requested_model"},"model_protocol":"chat_completions","connection":{"base_url":{"$input":"model_base_url"},"models":[{"$input":"requested_model"}],"header_credentials":{"authorization":{"reference":{"$input":"credential_reference"},"prefix":"Bearer "}},"allow_insecure_http":{"$input":"allow_insecure_http"}},"model_settings":{"stream":true,"max_output_tokens":1024}},"note":"Set workspace_enabled:true (with workspace and workspace_environment) to mount file tools, or command_enabled:true (with command_environment and process_tree or command_isolation:'namespace') to mount run_command. Query resource.process_local before choosing host runtime paths."}]);
         guide["pitfalls"] = json!([
-            "The declared terminal_enabled default may require command execution supply. Choose it explicitly for the requested task.",
-            "connection, model and workspace are required. An environment must be provided for process tools.",
-            "Adding a ToolPack does not change required_policies. Inspect the preset policy.tool_scope allowed names and explicitly configure new names; a child inherits the root policy floor.",
-            "When paused for approval, read run.approvals, preserve its exact request in run.decide, then resume the original root using run.control. This does not grant additional filesystem or network resources.",
-            "Source preset names identify behavior packages; a baseline coding preset is not proof of complete parity with external coding agents."
+            "connection and model are required before building. Select model_protocol explicitly when using Responses or Messages endpoints.",
+            "workspace_enabled and command_enabled default to false. Enabling them requires explicit workspace and resource.process_local environment configuration (and process_tree unless command_isolation is 'namespace').",
+            "Adding a ToolPack does not widen required_policies. Update allowed_tools explicitly when mounting new tools; descendants inherit the root policy floor and shared budget.",
+            "When paused for approval, read run.approvals, preserve its exact request in run.decide, then resume the original root using run.control. This does not grant additional filesystem or network resources."
         ]);
     }
     Ok(

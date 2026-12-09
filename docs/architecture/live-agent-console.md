@@ -211,7 +211,7 @@ flowchart LR
 
 ## L1a 已实施接口与当前边界
 
-已实现 `system::{SystemFile,SystemDocument,SystemBundle,compile_system}` 与 `control::{ControlPlane,CatalogStore,InMemoryCatalogStore}`；启用 control-file 可使用 FileCatalogStore。现有 Agent/Tool/workflow/Event 可通过同一个系统声明准备、发布、激活、导出和恢复。实际可运行源文件见[仓库外系统配置](../../fixtures/agent-runtime-consumer/configured-system.json)。
+已实现 `system::{SystemFile,SystemDocument,SystemBundle,compile_system}` 与 `control::{ControlPlane,CatalogStore,InMemoryCatalogStore}`；启用 control-file 可使用 FileCatalogStore。现有 Agent/Tool/workflow/Event 可通过同一个系统声明准备、发布、激活、导出和恢复（示例声明见 [presets/omni/preset.json](../../presets/omni/preset.json) 与 `crates/nofy-agent-host/tests/` 原生系统测试）。
 
 当前 factory 与环境资源仍由宿主安装，系统导出包含确切工厂/资源契约及完整可达模块定义，不能伪称已能自动下载缺失执行器或复现任意环境。新激活供同进程后续调用使用，未提供正在执行的组合转换；常驻网络管理宿主已在 L2a 接入；完整资源管理、外部模块协议与 L3 更新仍待实施。文件配置后端也未替换运行调度后端。
 

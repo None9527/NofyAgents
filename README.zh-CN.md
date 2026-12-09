@@ -24,7 +24,7 @@
 
 1. **目标驱动。** 给 Agent 一个目标后，内核通过持久化运行、会话、预算、检查点与统一 `work.*` 编排跨轮跟踪执行；规划模型与工作流编排以可编辑模块接入，运行状态本身持久、可暂停、可恢复。
 2. **声明式改进。** Agent 通过 CLI／MCP 的操作契约把改进落成数据——创建源码工程、组合模块与依赖、构建校验、发布激活、运行验证、导出源码。改进对象是声明、模块与预设制品；常规能力更改不修改内核 Rust，每次调用由内核重新检查授权。
-3. **递归结构。** 被开发的 Agent 与开发它们的 Agent 走同一 Loader 与执行路径；[omni 预设](presets/omni/文件说明.md)（默认）与 [coding 预设](presets/coding/文件说明.md)本身就是框架上的可编辑声明。Agent 可以用同一套操作开发其他 Agent，也可以改进自己这类预设与模块，形成「Agent 开发 Agent、Agent 改进 Agent」的递归。
+3. **递归结构。** 被开发的 Agent 与开发它们的 Agent 走同一 Loader 与执行路径；[omni 预设](presets/omni/文件说明.md)本身就是框架上的可编辑声明。Agent 可以用同一套操作开发其他 Agent，也可以改进自己这类预设与模块，形成「Agent 开发 Agent、Agent 改进 Agent」的递归。
 
 边界：内核授权、审批、预算与取消是改进循环的强制边界。闭环各步骤分别有验证记录（[真实模型修复](docs/verification/coding-real-model-build.md)、[MCP sub-agent 端到端](docs/verification/mcp-sub-agent.md)），完整的自主改进闭环尚未整体验收。
 
@@ -155,7 +155,7 @@ MCP 创建 Agent 与 CLI 一一对应：`nofy_agent_create` → `nofy_agent_modu
 
 ## 预设模板与真实验收
 
-`presets/index.json` 当前默认登记 [omni 预设](presets/omni/文件说明.md)（`omni@0.1.0`，见 [Omni 手册](docs/manual/omni-agent.md)），并保留 [coding 预设](presets/coding/文件说明.md)（`coding@0.1.0`）供显式选择。`coding` 预设提供文件读写、可选命令执行和只读代码审查，已有[真实模型修复项目记录](docs/verification/coding-real-model-build.md)：模型读取代码、执行测试、修复问题，6 项测试从失败变为通过。
+`presets/index.json` 登记唯一的默认预设 [omni 预设](presets/omni/文件说明.md)（`omni@0.1.0`，见 [Omni 手册](presets/omni/README.md)），直接组合 `modules/` 中的可复用模块（含可选工作区文件读写、命令执行、上下文压缩与进程内 SDK 工具）。历史验收包含[真实模型修复项目记录](docs/verification/coding-real-model-build.md)：模型读取代码、执行测试、修复问题，6 项测试从失败变为通过。
 
 另一次[真实 sub 验收](docs/verification/mcp-sub-agent.md)通过标准 MCP 从空声明创建 Agent、组合 9 个模块并运行真实模型。模型实际调用计算工具得到 `42`，运行完成，源码包逐文件往返核验通过。
 

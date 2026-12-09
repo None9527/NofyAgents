@@ -299,7 +299,7 @@ async fn omni_uses_sdk_to_author_validate_publish_and_reuse_a_capability() {
     worker.await.unwrap();
 }
 #[tokio::test]
-async fn default_omni_template_and_explicit_empty_or_legacy_remain_reachable() {
+async fn default_omni_template_and_explicit_empty_remain_reachable() {
     let directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -337,9 +337,16 @@ async fn default_omni_template_and_explicit_empty_or_legacy_remain_reachable() {
     checked(
         &sdk,
         "project.template",
-        json!({"preset":"coding","agent":"legacy"}),
+        json!({"preset":"omni","agent":"assistant"}),
     )
     .await;
+    let removed = sdk
+        .execute(
+            "project.template",
+            json!({"preset":"coding","agent":"legacy"}),
+        )
+        .await;
+    assert_eq!(removed.error.unwrap()["code"], "not_found");
     let settings = input_file(
         directory.path(),
         "settings.json",

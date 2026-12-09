@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Assemble an offline, allowlisted main-agent distribution; never builds binaries."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import sys
 
 BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache__",
@@ -15,6 +17,7 @@ BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache_
 MANIFEST = "SHA256SUMS.json"
 PRESET = "presets/omni"
 OMNI = {"id": "omni", "version": "0.1.0"}
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def safe_path(value):
@@ -66,6 +69,221 @@ def write_json(path, value):
     with path.open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(value, stream, indent=2, ensure_ascii=False)
         stream.write("\n")
+
+
+def compute_source_digest(files, declaration, settings_json=None):
+    """Exact mirror of nofy_agent_project::Source::digest()."""
+    h = hashlib.sha256()
+    for name in sorted(files):
+        raw, executable = files[name]
+        name_bytes = name.encode("utf-8")
+        h.update(struct.pack(">Q", len(name_bytes)))
+        h.update(name_bytes)
+        h.update(struct.pack(">Q", len(raw)))
+        h.update(raw)
+        h.update(b"\x01" if executable else b"\x00")
+    h.update(declaration.encode("utf-8"))
+    h.update(b"\x00")
+    if settings_json is not None:
+        h.update(settings_json.encode("utf-8"))
+    return h.hexdigest()
+
+
+def module_factories(manifest):
+    factories = {}
+    modules = manifest.get("modules")
+    if not isinstance(modules, list) or not modules:
+        raise ValueError("module.json requires non-empty modules array")
+    for item in modules:
+        body = item["$when"]["value"] if isinstance(item, dict) and "$when" in item else item
+        if not isinstance(body, dict):
+            raise ValueError("module definition must be an object")
+        ref = body.get("reference")
+        mod_id = ref.get("$module") if isinstance(ref, dict) else None
+        factory = body.get("factory")
+        if not isinstance(mod_id, str) or not mod_id:
+            raise ValueError("module definition missing reference.$module")
+        if not isinstance(factory, str) or not factory:
+            raise ValueError(f"module {mod_id} missing static factory")
+        if mod_id in factories:
+            raise ValueError(f"duplicate module id {mod_id}")
+        factories[mod_id] = factory
+    return factories
+
+
+def load_module_package_source(package_dir):
+    """Load one module package directory into the exact nofy_agent_project::Source JSON structure."""
+    file_list = read_json(package_dir / "source-files.json")
+    if not isinstance(file_list, list) or not file_list or len(file_list) != len(set(file_list)):
+        raise ValueError(f"unique source file list required: {package_dir}")
+    if not {"source-files.json", "module.json"}.issubset(file_list):
+        raise ValueError(f"missing required declarations in module package: {package_dir}")
+
+    raw_files = {}
+    for relative in file_list:
+        safe_path(relative)
+        target = regular(package_dir / relative)
+        raw = target.read_bytes()
+        executable = os.name != "nt" and bool(target.stat().st_mode & 0o111)
+        raw_files[relative] = (raw, executable)
+
+    if "source-executables.json" in raw_files:
+        declared_exec = json.loads(raw_files["source-executables.json"][0].decode("utf-8"))
+        if not isinstance(declared_exec, list) or len(declared_exec) != len(set(declared_exec)):
+            raise ValueError(f"invalid source-executables.json in {package_dir}")
+        declared_set = set(declared_exec)
+        raw_files = {name: (raw, name in declared_set) for name, (raw, _) in raw_files.items()}
+        refreshed_exec = (json.dumps(sorted(declared_set), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        raw_files["source-executables.json"] = (refreshed_exec, False)
+
+    refreshed_manifest = (json.dumps(sorted(raw_files), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    raw_files["source-files.json"] = (refreshed_manifest, False)
+
+    manifest = json.loads(raw_files["module.json"][0].decode("utf-8"))
+    if manifest.get("format") != "nofy.module-package/v1":
+        raise ValueError(f"unsupported module package: {package_dir}")
+    pkg_digest = compute_source_digest(raw_files, "module.json")
+
+    serialized_files = {}
+    for name in sorted(raw_files):
+        raw, executable = raw_files[name]
+        try:
+            content = raw.decode("utf-8")
+            encoding = "utf8"
+        except UnicodeDecodeError:
+            content = base64.b64encode(raw).decode("ascii")
+            encoding = "base64"
+        serialized_files[name] = {
+            "content": content,
+            "encoding": encoding,
+            "executable": executable,
+        }
+
+    record = {"declaration": "module.json", "files": serialized_files}
+    return {
+        "digest": pkg_digest,
+        "name": manifest["name"],
+        "version": manifest["version"],
+        "exports": manifest.get("exports"),
+        "factories": module_factories(manifest),
+        "bytes": (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+    }
+
+
+def decode_frozen_source(record):
+    if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
+        raise ValueError("frozen package must be an object with files map")
+    declaration = record.get("declaration")
+    if not isinstance(declaration, str) or not declaration:
+        raise ValueError("frozen package missing declaration")
+    settings_json = record.get("settings_json")
+    if settings_json is not None and not isinstance(settings_json, str):
+        raise ValueError("frozen package settings_json must be a string or null")
+    files = {}
+    for name, entry in record["files"].items():
+        safe_path(name)
+        enc = entry.get("encoding")
+        content = entry.get("content")
+        executable = bool(entry.get("executable", False))
+        if enc == "utf8" and isinstance(content, str):
+            raw = content.encode("utf-8")
+        elif enc == "base64" and isinstance(content, str):
+            raw = base64.b64decode(content, validate=True)
+        else:
+            raise ValueError(f"invalid file encoding in frozen package for {name}")
+        files[name] = (raw, executable)
+    return files, declaration, settings_json
+
+
+def materialize_preset_imports(root, packages, existing_inputs, preset=PRESET):
+    """Materialize frozen .nofy-module-packages/*.json blobs for offline distribution only."""
+    preset_doc = read_json(root / preset / "preset.json")
+    imports = preset_doc.get("system", {}).get("module_imports")
+    if not imports:
+        return {}
+    if not isinstance(imports, dict):
+        raise ValueError(f"{preset}/preset.json: system.module_imports must be an object")
+
+    missing = []
+    for alias, imp in imports.items():
+        if not isinstance(imp, dict):
+            raise ValueError(f"{preset}: invalid module_import {alias!r}")
+        pkg_digest = imp.get("digest")
+        if not isinstance(pkg_digest, str) or not HEX64.fullmatch(pkg_digest):
+            raise ValueError(f"{preset}: invalid digest for import {alias!r}")
+        frozen_rel = f"{preset}/.nofy-module-packages/{pkg_digest}.json"
+        safe_path(frozen_rel)
+        if frozen_rel not in existing_inputs:
+            missing.append((alias, imp, frozen_rel))
+    if not missing:
+        return {}
+
+    by_digest = {}
+    by_coord = {}
+    for entry in packages:
+        loaded = load_module_package_source(root / entry["path"])
+        by_digest[loaded["digest"]] = loaded
+        by_coord[(loaded["name"], loaded["version"])] = loaded["digest"]
+
+    generated = {}
+    added_rel_paths = []
+    for alias, imp, frozen_rel in missing:
+        pkg_digest = imp["digest"]
+        loaded = by_digest.get(pkg_digest)
+        if loaded is None:
+            actual = by_coord.get((imp.get("name"), imp.get("version")))
+            if actual is not None:
+                raise ValueError(
+                    f"{preset}: import {alias!r} ({imp.get('name')}@{imp.get('version')}) "
+                    f"digest mismatch (preset={pkg_digest[:12]}, modules={actual[:12]})"
+                )
+            raise ValueError(
+                f"{preset}: import {alias!r} ({imp.get('name')}@{imp.get('version')}) "
+                f"cannot be resolved from modules/"
+            )
+        if (
+            loaded["name"] != imp.get("name")
+            or loaded["version"] != imp.get("version")
+            or loaded["exports"] != imp.get("exports")
+            or loaded["factories"] != imp.get("factories")
+        ):
+            raise ValueError(f"{preset}: import {alias!r} metadata disagrees with modules/ source")
+        generated[frozen_rel] = loaded["bytes"]
+        added_rel_paths.append(f".nofy-module-packages/{pkg_digest}.json")
+
+    current_manifest = read_json(root / preset / "source-files.json")
+    updated_manifest = sorted(set(current_manifest) | set(added_rel_paths))
+    generated[f"{preset}/source-files.json"] = (
+        json.dumps(updated_manifest, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    return generated
+
+
+def verify_frozen_preset_imports(output, preset=PRESET):
+    preset_doc = read_json(output / preset / "preset.json")
+    imports = preset_doc.get("system", {}).get("module_imports")
+    if not imports:
+        return
+    if not isinstance(imports, dict):
+        raise ValueError(f"{preset}/preset.json: system.module_imports must be an object")
+    for alias, imp in imports.items():
+        pkg_digest = imp.get("digest")
+        if not isinstance(pkg_digest, str) or not HEX64.fullmatch(pkg_digest):
+            raise ValueError(f"{preset}: invalid digest for import {alias!r}")
+        frozen_path = output / preset / ".nofy-module-packages" / f"{pkg_digest}.json"
+        record = read_json(frozen_path)
+        files, declaration, settings_json = decode_frozen_source(record)
+        actual_digest = compute_source_digest(files, declaration, settings_json)
+        if actual_digest != pkg_digest:
+            raise ValueError(f"{preset}: frozen package digest mismatch for import {alias!r}")
+        manifest = json.loads(files[declaration][0].decode("utf-8"))
+        if (
+            manifest.get("name") != imp.get("name")
+            or manifest.get("version") != imp.get("version")
+            or manifest.get("exports") != imp.get("exports")
+            or module_factories(manifest) != imp.get("factories")
+        ):
+            raise ValueError(f"{preset}: frozen package metadata mismatch for import {alias!r}")
 
 
 def collect_sources(root, preset=PRESET):
@@ -141,6 +359,7 @@ def verify(output):
         selected, packages = collect_sources(output)
     else:
         raise ValueError("invalid preset registry")
+    verify_frozen_preset_imports(output)
     if not selected.issubset(records) or packages != inventory.get("packages"):
         raise ValueError("source package inventory mismatch")
     if sorted(records.keys() - {"inventory.json"}) != inventory.get("files"):
@@ -167,6 +386,12 @@ def assemble(root, output, cli, host, kernel_version, platform):
         raise ValueError("empty package input")
     if any(output == p or output in p.parents for p in inputs.values()):
         raise ValueError("output contains an input")
+    generated = materialize_preset_imports(root, packages, inputs)
+    for relative in generated:
+        inputs.pop(relative, None)
+    all_entries = sorted({*inputs, *generated, "presets/index.json"})
+    if len({p.casefold() for p in all_entries}) != len(all_entries):
+        raise ValueError("case-colliding bundle paths are not portable")
     # Exclusive creation reserves the destination; failed bundles are deliberately
     # retained for inspection, never recursively deleted by this tool.
     output.mkdir()
@@ -176,18 +401,24 @@ def assemble(root, output, cli, host, kernel_version, platform):
         with source.open("rb") as src, destination.open("xb") as dst:
             shutil.copyfileobj(src, dst)
         destination.chmod(0o755 if relative.startswith("bin/") and not suffix else 0o644)
+    for relative, data in sorted(generated.items()):
+        destination = output / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as dst:
+            dst.write(data)
+        destination.chmod(0o644)
     write_json(output / "presets/index.json", {
         "format": "nofy.preset-registry/v1", "default": OMNI,
         "presets": [{**OMNI, "path": "omni", "status": "source-template"}]})
     inventory = {"format": "nofy.main-agent-distribution/v1", "version": "0.2.0",
                  "kernel_version": kernel_version, "platform": platform,
                  "binary_metadata": "operator-supplied; compatibility not automatically proven",
-                 "packages": packages, "files": sorted([*inputs, "presets/index.json"])}
+                 "packages": packages, "files": all_entries}
     write_json(output / "inventory.json", inventory)
     write_json(output / MANIFEST, {"format": "nofy.sha256-manifest/v1", "files": {
         relative: {"sha256": digest(output / relative), "size": (output / relative).stat().st_size,
                    "executable": bool((output / relative).stat().st_mode & 0o111)}
-        for relative in sorted([*inputs, "presets/index.json", "inventory.json"])}})
+        for relative in sorted([*all_entries, "inventory.json"])}})
     return verify(output)
 
 

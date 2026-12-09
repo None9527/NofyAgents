@@ -1,7 +1,7 @@
-//! Render the self-contained Omni preset from immutable module packages.
+//! Render the Omni preset from single-source module packages without committing frozen blobs.
 use nofy_agent_project::{
-    Error, File, Result, Source,
-    repository::{PackageManifest, load_package_directory, package_file},
+    Error, File, Result, Source, complete,
+    repository::{PackageManifest, load_package_directory},
     write_directory,
 };
 use serde_json::{Value, json};
@@ -362,7 +362,6 @@ fn prepare_document() -> Value {
 }
 
 fn import_package(
-    source: &mut Source,
     module_imports: &mut Value,
     modules_dir: &Path,
     relative_path: &str,
@@ -374,7 +373,6 @@ fn import_package(
     let digest = package.digest()?;
     let manifest = PackageManifest::from_source(&package)?;
     let factories = manifest.factories()?;
-    source.put_json(&package_file(&digest)?, &serde_json::to_value(&package)?)?;
     module_imports[alias] = json!({
         "repository": "nofy",
         "name": manifest.name,
@@ -893,7 +891,6 @@ fn main() -> Result<()> {
     let system = &mut preset["system"];
 
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "main-agent/guardrails",
@@ -902,7 +899,6 @@ fn main() -> Result<()> {
         json!({}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "models/chat-completions",
@@ -915,7 +911,6 @@ fn main() -> Result<()> {
         json!({}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "main-agent/delegate",
@@ -928,7 +923,6 @@ fn main() -> Result<()> {
         json!({"model": subagent_model_ref.clone(), "tools": reference("child-tools")}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "main-agent/dynamic-assembly",
@@ -937,7 +931,6 @@ fn main() -> Result<()> {
         json!({"model": subagent_model_ref, "tools": reference("child-tools")}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "agent-foundation/agent-collaboration",
@@ -946,7 +939,6 @@ fn main() -> Result<()> {
         json!({"children": reference("children")}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "agent-foundation/ask-user",
@@ -955,7 +947,6 @@ fn main() -> Result<()> {
         json!({}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "agent-foundation/context-compaction",
@@ -968,7 +959,6 @@ fn main() -> Result<()> {
         json!({"model": compaction_model_ref}),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "models/supply",
@@ -1005,7 +995,6 @@ fn main() -> Result<()> {
         }),
     )?;
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "agent-foundation/resilience",
@@ -1034,7 +1023,6 @@ fn main() -> Result<()> {
         ),
     ] {
         import_package(
-            &mut source,
             &mut system["module_imports"],
             &modules_dir,
             path,
@@ -1049,7 +1037,6 @@ fn main() -> Result<()> {
     }
 
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "workspace/files",
@@ -1063,7 +1050,6 @@ fn main() -> Result<()> {
     )?;
 
     import_package(
-        &mut source,
         &mut system["module_imports"],
         &modules_dir,
         "workspace/command",
@@ -1318,17 +1304,17 @@ fn main() -> Result<()> {
     source.put_json("settings.schema.json", &schema)?;
     source.files.insert(
         "prompt.md".into(),
-        File::text(include_str!("../../../docs/manual/omni-agent-prompt.md")),
+        File::text(include_str!("../../../presets/omni/prompt.md")),
     );
     source.files.insert(
         "README.md".into(),
-        File::text(include_str!("../../../docs/manual/omni-agent.md")),
+        File::text(include_str!("../../../presets/omni/README.md")),
     );
     source.files.insert(
         "文件说明.md".into(),
-        File::text(include_str!("../../../docs/manual/omni-agent-files.md")),
+        File::text(include_str!("../../../presets/omni/文件说明.md")),
     );
-    nofy_agent_project::repository::verify_package_sources(&source)?;
     source.refresh_manifest()?;
+    complete(&source)?;
     write_directory(&std::env::current_dir()?.join(output), &source, None)
 }

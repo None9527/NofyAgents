@@ -320,10 +320,7 @@ async fn cli_and_official_stdio_client_share_source_publish_run_and_session_stat
     let dir = tempfile::tempdir().unwrap();
     let kernel = host(dir.path()).await;
     let server = serve(kernel.router()).await;
-    let mut system: Value = serde_json::from_str(include_str!(
-        "../../nofy-agent-host/examples/code-system.json"
-    ))
-    .unwrap();
+    let mut system: Value = nofy_test_support::fixture::code_system_document();
     system["name"] = json!("coder");
     for m in system["modules"].as_array_mut().unwrap() {
         match m["reference"]["id"].as_str().unwrap() {

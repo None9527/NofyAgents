@@ -13,7 +13,7 @@
 ```
 
 ```json
-{"preset":"coding","version":"0.1.0"}
+{"preset":"omni","version":"0.1.0"}
 ```
 
 ```json
@@ -22,7 +22,7 @@
 
 均作为 nofy_schema 的参数。工厂配置确定后，再用 `{factory,config_json}` 取得该配置派生的完整依赖端口；config_json 为序列化 JSON 文本。预设查询返回公开 settings_schema、初始 settings 和步骤，不要求阅读预设脚本。包查询返回固定摘要、公开参数/端口/导出与使用步骤。
 
-引导里每个提到 MCP 工具的调用同时带 `cli` 字段，给出对应的 CLI 命令；调用的 `arguments` 也是该命令 `--input` 的完整 JSON 输入，所以同一份引导对两种入口都适用。CLI 对应 `nofy schema --operation agent.create`、`nofy schema --factory tool.process_artifact`、`nofy schema --preset coding --version 0.1.0`，复杂输入可使用 --input。
+引导里每个提到 MCP 工具的调用同时带 `cli` 字段，给出对应的 CLI 命令；调用的 `arguments` 也是该命令 `--input` 的完整 JSON 输入，所以同一份引导对两种入口都适用。CLI 对应 `nofy schema --operation agent.create`、`nofy schema --factory tool.process_artifact`、`nofy schema --preset omni --version 0.1.0`，复杂输入可使用 --input。
 
 ## 按指南执行
 
@@ -68,8 +68,8 @@ describe 默认返回精简目录，按 schema(factory/operation) 获取选中�
 
 run.inspect 默认 view=status，返回 nofy.run-status/v1：原任务身份、实际执行状态、精确 live revision、子状态计数与输出预览。预览提供 bytes/truncated，不冒充完整输出；不重复传输实现快照和历史。需要完整检查点、children 或原始 outcome 时显式用 view=full。CLI 的 nofy run inspect --view full 与 MCP 使用同一选择。
 
-新增工具不会自动修改 required_policies。coding 预设的 policy.tool_scope 明确列出可调用名称；加入 ask_user、agent_tasks 等工具时，同步配置其允许名单，子 Agent 继续继承根策略。遇到审批暂停，按 run.approvals → run.decide → run.control resume 处理原请求；这不增加目录或网络资源。Human 问题使用 run.recovery(kind=human) 返回的 command 模板和 response_schema，详见[问询与升级](human-and-escalation.md)。
+新增工具不会自动修改 required_policies。`omni` 预设通过策略模块与 `policy.tool_scope` 等显式收敛可调用名称；加入 ask_user、agent_tasks 等工具时，同步配置其允许名单，子 Agent 继续继承根策略。遇到审批暂停，按 run.approvals → run.decide → run.control resume 处理原请求；这不增加目录或网络资源。Human 问题使用 run.recovery(kind=human) 返回的 command 模板和 response_schema，详见[问询与升级](human-and-escalation.md)。
 
 ## Omni 源码预设与动态装配
 
-`omni@0.1.0` 位于 `presets/omni`，为默认声明式主 Agent 预设，基于 `modules/module-repository.json` 中的版本化组件和 `.nofy-module-packages/` 嵌入的源码摘要锁装配。它内置受限的 `assemble`（模型提交真实 Agent/Workflow 声明，由原内核编译执行，只能引用预先绑定的模型与工具）、`tool.sdk_authoring`、`tool.sdk_work`、上下文压缩、持久 Human 工作流及可选工作区/命令隔离能力；子任务继续继承根策略与共享预算。源码注册、原生工厂注册、执行权限三者分离。详见 [Omni Agent 手册](omni-agent.md) 和 [独立交付包](main-agent-distribution.md)。
+`omni@0.1.0` 位于 `presets/omni`，为唯一默认声明式主 Agent 预设，开发态直接从 `modules/module-repository.json` 解析 `module_imports`（离线分发时再由打包脚本按摘要物化）。它内置受限的 `assemble`（模型提交真实 Agent/Workflow 声明，由原内核编译执行，只能引用预先绑定的模型与工具）、`tool.sdk_authoring`、`tool.sdk_work`、上下文压缩、持久 Human 工作流及可选工作区/命令隔离能力；子任务继续继承根策略与共享预算。源码注册、原生工厂注册、执行权限三者分离。详见 [Omni Agent 手册](../../presets/omni/README.md) 和 [独立交付包](main-agent-distribution.md)。

@@ -6,8 +6,8 @@
 
 | 入口 | 内容 |
 |---|---|
-| [Omni Agent](omni-agent.md) | 默认 `omni@0.1.0` 预设配置、进程内 SDK、`work.*` 编排、上下文压缩与预授权提示词演进 |
-| [Omni 预设说明与提示词](omni-agent-files.md) | `presets/omni/` 目录清单与 `omni_preset` 同源提示词（[omni-agent-prompt.md](omni-agent-prompt.md)） |
+| [Omni Agent](../../presets/omni/README.md) | 唯一默认 `omni@0.1.0` 预设配置、进程内 SDK、`work.*` 编排、上下文压缩与预授权提示词演进（单一事实源） |
+| [Omni 预设说明与提示词](../../presets/omni/文件说明.md) | `presets/omni/` 目录清单与主提示词（[presets/omni/prompt.md](../../presets/omni/prompt.md)） |
 | [Omni 源码分发](main-agent-distribution.md) | `scripts/package-main-agent.py` 离线白名单打包、清单与完整性校验 |
 | [MCP 装配指南](assembly.md) | 无须框架源码的创建、公开参数、接线、运行与排错 |
 | [交互进程与网络](process-sessions.md) | PTY、终端回执、stdio MCP 和受控代理 |
@@ -25,8 +25,8 @@
 | [MCP](mcp.md) | stdio、Streamable HTTP、Codex 配置、工具与归档资源 |
 | [Web 客户端协议](client-protocol.md) | HTTP/SSE、字符串游标、断线续读、命令回执与传输适配边界 |
 | [协议](protocol.md) | 结果信封、精确版本、并发更新、权限、幂等和部分完成 |
-| [操作目录](operations.json) | 104 项操作，其中 102 项开放为 MCP 工具（`full` 工具集） |
-| [契约 Schema](contracts.schema.json) | CLI/MCP 共用输入输出；原生 DTO 仍由内核校验 |
+| [操作目录](../../crates/nofy-agent-client/contracts/operations.json) | 单一事实源操作目录与 MCP 工具映射（`crates/nofy-agent-client/contracts/operations.json`） |
+| [契约 Schema](../../crates/nofy-agent-client/contracts/contracts.schema.json) | CLI/MCP 共用输入输出 Schema（单一事实源）；原生 DTO 仍由内核校验 |
 | [HTTP 索引](http-api-index.json) | 从当前源码提取的方法、路径和行号；不代表运行实例已经升级 |
 | [文件说明](文件说明.md) | 文件职责及证据范围 |
 
@@ -57,7 +57,7 @@ cargo build --locked -p nofy-cli -p nofy-agent-host
   --listen 127.0.0.1:7331
 ```
 
-状态路径和访问配置须使用实际绝对路径；内核访问令牌至少 32 个非空白字节。连接已有实例时不重复占用其地址或状态目录。源码模板由显式 `--preset-dir` 登记；`presets/index.json` 当前默认登记 `omni@0.1.0`，同时暂留 `coding@0.1.0` 供显式选择与复现。如需接入统一 15 包模块仓库，也可通过 `--module-dir "nofy=$PWD/modules"` 登记。pi 的参考提交和复现验收仍独立进行，不能把现有预设改名后宣称 pi 已完成。
+状态路径和访问配置须使用实际绝对路径；内核访问令牌至少 32 个非空白字节。连接已有实例时不重复占用其地址或状态目录。源码模板由显式 `--preset-dir` 登记；`presets/index.json` 登记唯一默认预设 `omni@0.1.0`。如需接入统一模块仓库，可通过 `--module-dir "nofy=$PWD/modules"` 登记。pi 的参考提交和复现验收仍独立进行，不能把现有预设改名后宣称 pi 已完成。
 
 ## 开发路径
 

@@ -262,6 +262,7 @@ impl ProjectStore {
 #[derive(Clone)]
 pub struct TemplateRegistry {
     root: Arc<PathBuf>,
+    modules_root: Option<Arc<PathBuf>>,
 }
 impl TemplateRegistry {
     pub fn open(root: &Path) -> Result<Self> {
@@ -276,7 +277,125 @@ impl TemplateRegistry {
         }
         Ok(Self {
             root: Arc::new(root.to_path_buf()),
+            modules_root: None,
         })
+    }
+    pub fn with_modules_dir(mut self, root: &Path) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(Error::new(
+                "local_input",
+                "module repository path must be absolute",
+            ));
+        }
+        if !root.is_dir() {
+            return Err(Error::new(
+                "not_found",
+                "module repository directory not found",
+            ));
+        }
+        self.modules_root = Some(Arc::new(root.to_path_buf()));
+        Ok(self)
+    }
+    fn resolve_modules_dir(&self) -> Result<Option<PathBuf>> {
+        if let Some(dir) = &self.modules_root {
+            if dir.symlink_metadata()?.file_type().is_symlink() {
+                return Err(Error::new(
+                    "local_input",
+                    "module repository path crosses a symlink",
+                ));
+            }
+            return Ok(Some(dir.as_ref().clone()));
+        }
+        let Some(sibling) = self.root.parent().map(|parent| parent.join("modules")) else {
+            return Ok(None);
+        };
+        match sibling.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::new(
+                    "local_input",
+                    "sibling module repository path crosses a symlink",
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        match sibling.join("module-repository.json").symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => Err(Error::new(
+                "local_input",
+                "module repository index crosses a symlink",
+            )),
+            Ok(meta) if meta.is_file() => Ok(Some(sibling)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn hydrate_from_modules_dir(&self, source: &mut Source) -> Result<()> {
+        let all_imports = crate::repository::imports(source)?;
+        let mut missing = Vec::new();
+        for (alias, imported) in &all_imports {
+            let path = crate::repository::package_file(&imported.digest)?;
+            if !source.files.contains_key(&path) {
+                missing.push((alias.as_str(), imported, path));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let Some(modules_dir) = self.resolve_modules_dir()? else {
+            return Ok(());
+        };
+        let (packages, _) = crate::repository::load_repository_directory(&modules_dir)?;
+        let mut by_digest = std::collections::BTreeMap::new();
+        let mut by_coord = std::collections::BTreeMap::new();
+        for package in packages {
+            let digest = package.digest()?;
+            let manifest = crate::repository::PackageManifest::from_source(&package)?;
+            by_coord.insert(
+                (manifest.name.clone(), manifest.version.clone()),
+                digest.clone(),
+            );
+            by_digest.insert(digest, (package, manifest));
+        }
+        let mut changed = false;
+        for (alias, imported, path) in missing {
+            if let Some((package, manifest)) = by_digest.get(&imported.digest) {
+                if manifest.name != imported.name
+                    || manifest.version != imported.version
+                    || manifest.exports != imported.exports
+                    || manifest.factories()? != imported.factories
+                {
+                    return Err(Error::new(
+                        "local_input",
+                        format!(
+                            "module import `{alias}` metadata does not match repository package {}@{}",
+                            manifest.name, manifest.version
+                        ),
+                    ));
+                }
+                source.put_json(&path, &serde_json::to_value(package)?)?;
+                changed = true;
+            } else if let Some(actual_digest) =
+                by_coord.get(&(imported.name.clone(), imported.version.clone()))
+            {
+                return Err(Error::new(
+                    "local_input",
+                    format!(
+                        "module package {}@{} in {} has digest {actual_digest}, expected preset pin {} for import `{alias}`",
+                        imported.name,
+                        imported.version,
+                        modules_dir.display(),
+                        imported.digest
+                    ),
+                ));
+            }
+        }
+        if changed {
+            source.refresh_manifest()?;
+        }
+        Ok(())
     }
     pub fn list(&self) -> Result<Value> {
         let dir =
@@ -327,6 +446,7 @@ impl TemplateRegistry {
             }
         }
         let mut source = load_directory(&self.root.join(relative))?;
+        self.hydrate_from_modules_dir(&mut source)?;
         if let Some(agent) = agent {
             let mut doc = source.json(&source.declaration)?;
             let s = if doc.get("system").is_some() {

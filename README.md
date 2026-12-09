@@ -24,7 +24,7 @@ Recursive self-improvement in this framework does not rewrite the kernel at runt
 
 1. **Goal-driven.** Once an agent is given a goal, the kernel tracks execution across turns through durable runs, sessions, budgets, checkpoints, and unified `work.*` orchestration. Planning models and workflow orchestration are declared as editable modules on top of the persistent, pausable, and recoverable runtime state.
 2. **Declarative improvement.** Agents turn improvements into data through the CLI/MCP operation contract (104 operations) — creating source projects, composing modules and dependencies, building and validating, publishing and activating, running and verifying, and exporting source. What gets improved are declarations, modules, and preset artifacts; ordinary capability changes do not modify the kernel Rust, and every call is re-authorized by the kernel.
-3. **Recursive structure.** Agents under development and the agents developing them run on the same Loader and execution path. The [omni preset](presets/omni/README.md) (default) and [coding preset](presets/coding/文件说明.md) are themselves editable declarations on this framework. Agents can use the same operations to build other agents — or to improve the very presets and modules they themselves run on — forming a loop of agents building agents and agents improving agents.
+3. **Recursive structure.** Agents under development and the agents developing them run on the same Loader and execution path. The [omni preset](presets/omni/README.md) is itself an editable declaration on this framework. Agents can use the same operations to build other agents — or to improve the very presets and modules they themselves run on — forming a loop of agents building agents and agents improving agents.
 
 Boundaries: kernel authorization, approvals, budgets, and cancellation are enforced boundaries of this loop. Each step has its own verification records ([real-model repair](docs/verification/coding-real-model-build.md), [MCP sub-agent end-to-end](docs/verification/mcp-sub-agent.md)); the complete autonomous improvement loop has not yet been accepted end-to-end.
 
@@ -155,7 +155,7 @@ MCP agent creation mirrors the CLI: `nofy_agent_create` → `nofy_agent_module_a
 
 ## Presets and real acceptance runs
 
-`presets/index.json` currently defaults to the [omni preset](presets/omni/README.md) (`omni@0.1.0`), while retaining the [coding preset](presets/coding/文件说明.md) (`coding@0.1.0`) for explicit selection. The `coding` preset provides file operations, optional command execution, and read-only code review. A [real-model project repair](docs/verification/coding-real-model-build.md) read code, ran tests, fixed the problem, and changed all six tests from failing to passing.
+`presets/index.json` registers the single default [omni preset](presets/omni/README.md) (`omni@0.1.0`), which composes reusable modules from `modules/` (including optional workspace file operations, command execution, context compaction, and in-process SDK tools). Historical acceptance records include a [real-model project repair](docs/verification/coding-real-model-build.md) (reading code, running tests, fixing the problem, and changing all six tests from failing to passing).
 
 A separate [real sub-agent run](docs/verification/mcp-sub-agent.md) used standard MCP to create an agent from an empty declaration, compose nine modules, and run a real model. The model invoked a calculation tool, obtained `42`, and completed. The source archive passed byte-for-byte verification.
 
@@ -167,7 +167,7 @@ These records establish their stated scope. Kernel-level session branches (`fork
 bash scripts/check-release.sh
 ```
 
-This runs formatting, workspace compilation, CLI/MCP development tests, coding source tests, and dependency-boundary checks. See [contributing](CONTRIBUTING.md) and [verification records](docs/verification) for full runtime tests and real process-tree/model acceptance.
+This runs formatting, workspace compilation, CLI/MCP development tests, Python gate unit tests, and dependency-boundary checks. See [contributing](CONTRIBUTING.md) and [verification records](docs/verification) for full runtime tests and real process-tree/model acceptance.
 
 - [Module integration](docs/manual/modules.md): factories, slots, dependencies, and external implementations.
 - [Sessions](docs/manual/sessions.md): policies and lifecycle.

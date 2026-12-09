@@ -33,7 +33,7 @@ The executable SDK example uses the public helper without the product host:
 cargo run --offline -p nofy-agent-runtime --example managed_entry
 ```
 
-The managed-consumer CI harness also calls this API, while keeping the existing external consumer's complete business body and 14 scenarios unchanged. Its three native jobs test the public entry contract and example before running the external consumer; a parity job checks all three evidence sets. The unmodified caller-owned consumer remains unchanged; managed success does not establish that it fits a small stack.
+The native Rust contract test suite (`crates/nofy-agent-runtime/tests/managed_entry.rs`) verifies thread naming, current-thread Tokio runtime entry, non-`Send` future/output handling, runtime shutdown ordering before `Termination::report`, exit-code preservation, and panic payload propagation. The unmodified caller-owned async APIs remain unchanged; managed success does not establish that caller-owned runtimes fit a small stack.
 
 This SDK-only entry does not alter the Nofy resident host or unrelated threads.
 
@@ -41,34 +41,13 @@ This SDK-only entry does not alter the Nofy resident host or unrelated threads.
 
 One process-lifetime thread and a requested 16 MiB virtual stack are added. The OS main stack remains. Thread metadata, allocator arenas and committed stack pages have additional costs; 16 MiB is neither per-invocation heap traffic nor immediate RSS. The OS controls reservation/commit behavior. Tokio blocking threads, if needed, are separate and are not covered by this entry-stack budget.
 
-The stack budget is a bounded, opt-in hosting choice, not an unlimited-recursion guarantee. The exact revision must pass the native Linux, macOS and Windows managed-consumer jobs before claiming cross-platform coverage. Existing caller-owned async APIs retain their original stack requirements.
+The stack budget is a bounded, opt-in hosting choice, not an unlimited-recursion guarantee. Existing caller-owned async APIs retain their original stack requirements.
 
 ## Verification
 
-Run the entry contract and example with the pinned toolchain:
+Run the entry contract tests and example with the pinned toolchain:
 
 ```sh
 cargo test --locked -p nofy-agent-runtime --test managed_entry
 cargo run --locked -p nofy-agent-runtime --example managed_entry
-python3 -m unittest discover -s scripts/tests -p test_verify_agent_managed_consumer.py
 ```
-
-The standalone verifier uses only the existing fixture and Python standard library.
-It relocates crate paths without importing the independent-consumer verifier,
-preserves the complete business source, and records the generated harness,
-resolved features, dependency boundary, compiler identity, binary fingerprint, and execution logs.
-
-```sh
-python3 scripts/verify-agent-managed-consumer.py collect \
-  --runner ubuntu-24.04 --output /tmp/nofy-managed-evidence --fetch
-python3 scripts/verify-agent-managed-consumer.py compare /tmp/nofy-managed-platforms
-```
-
-Use `macos-latest` or `windows-latest` only on that native OS. Collection requires
-a new output directory. Comparison requires exactly one artifact from each
-native platform and rejects missing scenarios, changed source, feature drift,
-unexpected stderr, skipped or failed stages, and mismatched compiler versions.
-Source fingerprints cover workspace manifests and local crate files, including
-uncommitted source changes; comparison checks them against the current checkout.
-Synthetic unit-test artifacts test that validator only; they are not native
-execution evidence.

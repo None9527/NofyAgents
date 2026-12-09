@@ -34,18 +34,49 @@ if args.phase == "finish" { return #{response: args.state}; }
 throw "unknown phase";
 "#;
 
+fn protocol_manifest() -> Value {
+    json!({
+        "schema_version": 1,
+        "profiles": {
+            "chat_completions": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
+            },
+            "responses": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "responses.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
+            },
+            "messages": {
+                "protocol": {
+                    "source": {"kind": "artifact", "entries": ["common.rhai", "messages.rhai"], "settings_schema": "parameters.schema.json"},
+                    "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+                    "limits": {"max_requests": 8}
+                },
+                "connection": {"headers": {"anthropic-version": "2023-06-01"}, "header_credentials": {"x-api-key": {"reference": "MODEL_KEY", "prefix": ""}}}
+            }
+        }
+    })
+}
+
 fn protocol_artifact() -> Value {
     json!({"schema_version":1,"files":{
-        "common.rhai":include_str!("../../../../presets/coding/modules/models/common.rhai"),
-        "chat_completions.rhai":include_str!("../../../../presets/coding/modules/models/chat_completions.rhai"),
-        "responses.rhai":include_str!("../../../../presets/coding/modules/models/responses.rhai"),
-        "messages.rhai":include_str!("../../../../presets/coding/modules/models/messages.rhai"),
-        "parameters.schema.json":include_str!("../../../../presets/coding/modules/models/parameters.schema.json"),
-        "manifest.json":include_str!("../../../../presets/coding/modules/models/manifest.json")
+        "common.rhai":include_str!("../../../../modules/models/chat-completions/common.rhai"),
+        "chat_completions.rhai":include_str!("../../../../modules/models/chat-completions/chat_completions.rhai"),
+        "responses.rhai":include_str!("../../../../modules/models/responses/responses.rhai"),
+        "messages.rhai":include_str!("../../../../modules/models/messages/messages.rhai"),
+        "parameters.schema.json":include_str!("../../../../modules/models/chat-completions/parameters.schema.json")
     }})
 }
 
-fn model_examples() -> [(&'static str, &'static str); 6] {
+fn model_examples() -> [(&'static str, &'static str); 5] {
     [
         ("system", include_str!("../../examples/system.json")),
         ("http", include_str!("../../examples/http-system.json")),
@@ -53,7 +84,6 @@ fn model_examples() -> [(&'static str, &'static str); 6] {
             "workflow",
             include_str!("../../examples/workflow-system.json"),
         ),
-        ("code", include_str!("../../examples/code-system.json")),
         (
             "journal",
             include_str!("../../examples/model-journal-system.json"),
@@ -84,8 +114,7 @@ fn packaged_model_examples_use_exact_external_artifacts_and_no_legacy_factories(
     // like prompts and scopes. Bare native engines do not select trust for it.
     assert!(!factories.iter().any(|f| f == "resource.model_protocol"));
     let artifact = protocol_artifact();
-    let manifest: Value =
-        serde_json::from_str(artifact["files"]["manifest.json"].as_str().unwrap()).unwrap();
+    let manifest = protocol_manifest();
     for (name, text) in model_examples() {
         let source: Value = serde_json::from_str(text).unwrap();
         let modules = source["modules"].as_array().unwrap();
@@ -188,10 +217,7 @@ async fn external_three_protocol_modules_run_through_one_resident_host_without_s
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 4).await.unwrap() });
-    let manifest: Value = serde_json::from_str(include_str!(
-        "../../../../presets/coding/modules/models/manifest.json"
-    ))
-    .unwrap();
+    let manifest = protocol_manifest();
     for (index, (profile, expected)) in [
         ("chat_completions", "external-chat"),
         ("responses", "external-responses"),

@@ -87,7 +87,7 @@ pub(crate) fn bootstrap() -> Value {
     json!({"format":"nofy.assembly-bootstrap/v1",
         "goal":"Create, compose and run agents using only MCP contracts and returned guides; framework source is not needed.",
         "entry_points":[
-            step("preset","schema",json!({"preset":"coding"}),"Obtain the public settings contract, required user inputs and an ordered construction recipe."),
+            step("preset","schema",json!({"preset":"omni"}),"Obtain the public settings contract, required user inputs and an ordered construction recipe."),
             step("empty","schema",json!({"operation":"agent.create"}),"Create an empty declaration and add explicit factories or pinned packages."),
             step("package","schema",json!({"operation":"agent.module.use"}),"Select a repository/name/version, inspect ports, provide parameters and attach exports."),
             step("publish","schema",json!({"operation":"module.template"}),"Start a reusable module package from a minimal one that already publishes, publish it to a repository on this kernel, then pin it into any Agent.")],
@@ -228,7 +228,7 @@ pub(crate) fn operation_guide(operation: &Operation) -> Result<Value> {
             guide["summary"] = json!(
                 "Create an empty declaration, instantiate an installed source preset, or upload an explicit Source. Adding an Agent to an existing target is a separate create mode."
             );
-            guide["examples"] = json!([{"title":"empty managed Agent","arguments":{"agent":"coder","empty":true}},{"title":"installed preset","arguments":{"agent":"coder","preset":"coding","preset_version":{"$input":"preset_version"}}}]);
+            guide["examples"] = json!([{"title":"empty managed Agent","arguments":{"agent":"main","empty":true}},{"title":"installed preset","arguments":{"agent":"main","preset":"omni","preset_version":{"$input":"preset_version"}}}]);
             guide["steps"] = json!([
                 step(
                     "contract",

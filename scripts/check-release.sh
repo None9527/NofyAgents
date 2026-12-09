@@ -41,7 +41,6 @@ cargo test --locked -p nofy-agent-host --test http real_api_enforces_scopes_and_
 cargo test --locked -p nofy-agent-host --test http accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch -- --exact
 cargo test --locked -p nofy-agent-host --test http session_policy::
 cargo test --locked -p nofy-agent-host --test http credentials::
-python3 -m unittest discover -s presets/coding/tests -p 'test_*.py'
 python3 -m unittest discover -s scripts/tests
 
 # Sandbox acceptance: real namespaces, cgroups and seccomp under a delegated

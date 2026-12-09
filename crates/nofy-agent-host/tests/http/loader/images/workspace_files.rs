@@ -1,5 +1,35 @@
-//! Actual external preset packaging, Loader composition and isolated file effects.
+//! Actual external workspace-files package, Loader composition and isolated file effects.
 use super::*;
+
+fn add_module(
+    modules: &mut Vec<Value>,
+    refs: &mut BTreeMap<String, Value>,
+    id: &str,
+    factory: &str,
+    config: Value,
+    deps: &[(&str, &str)],
+) -> Value {
+    let mut dep_map = serde_json::Map::new();
+    for (slot, target_id) in deps {
+        dep_map.insert((*slot).into(), refs[*target_id].clone());
+    }
+    let mut body = json!({
+        "id": id,
+        "factory": factory,
+        "config": config,
+    });
+    if !dep_map.is_empty() {
+        body["dependencies"] = Value::Object(dep_map);
+    }
+    let version = nofy_agent_runtime::system::content_digest(&body).unwrap();
+    let reference = json!({"id": id, "version": version});
+    let mut module = body;
+    module.as_object_mut().unwrap().remove("id");
+    module["reference"] = reference.clone();
+    refs.insert(id.into(), reference.clone());
+    modules.push(module);
+    reference
+}
 
 async fn packed(
     repository: &crate::dependencies::Repository,
@@ -10,7 +40,10 @@ async fn packed(
         repository,
         image,
         project,
-        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../presets/coding")),
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../modules/workspace/files"
+        )),
     )
     .await
 }
@@ -19,48 +52,218 @@ async fn packed_from(
     repository: &crate::dependencies::Repository,
     image: &RuntimeImage,
     project: &Path,
-    root: &Path,
+    files_root: &Path,
 ) -> Value {
-    let lock = json!({"format":"nofy.dependencies/v1",
-        "runtimes":{"files":repository.requirement(image)}});
-    let project = project.to_owned();
-    let root = root.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let inputs = tempfile::tempdir().unwrap();
-        let settings = inputs.path().join("settings.json");
-        let dependencies = inputs.path().join("dependencies.lock.json");
-        let target = inputs.path().join("deployment.json");
-        std::fs::write(&settings, serde_json::to_vec(&json!({
-            "workspace":project,"model":"isolated-file-check",
-            "terminal_enabled":false,
-            "connection":{"base_url":"http://127.0.0.1:9/v1/",
-                "allow_insecure_http":true,"models":["isolated-file-check"],"header_credentials":{}}
-        })).unwrap()).unwrap();
-        std::fs::write(&dependencies, serde_json::to_vec(&lock).unwrap()).unwrap();
-        let result = std::process::Command::new("/usr/bin/python3")
-            .arg("-B")
-            .arg(root.join("build.py"))
-            .arg("--settings")
-            .arg(settings)
-            .arg("--dependency-lock")
-            .arg(dependencies)
-            .arg("--output")
-            .arg(&target)
-            .output()
+    let requirement = repository.requirement(image);
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(files_root.join("manifest.json")).unwrap())
             .unwrap();
-        assert!(
-            result.status.success(),
-            "packaging: {}",
-            String::from_utf8_lossy(&result.stderr)
+    let files_py = std::fs::read_to_string(files_root.join("files.py")).unwrap();
+    let workspace_py = std::fs::read_to_string(files_root.join("workspace.py")).unwrap();
+    let manifest_raw = std::fs::read_to_string(files_root.join("manifest.json")).unwrap();
+
+    let mut modules = Vec::new();
+    let mut refs = BTreeMap::new();
+
+    add_module(
+        &mut modules,
+        &mut refs,
+        "provider",
+        "resource.model_connection",
+        json!({
+            "base_url": "http://127.0.0.1:9/v1/",
+            "allow_insecure_http": true,
+            "models": ["isolated-file-check"],
+            "header_credentials": {}
+        }),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "protocol-code",
+        "resource.artifact",
+        json!({
+            "bundle": {
+                "schema_version": 1,
+                "files": {
+                    "common.rhai": include_str!("../../../../../../modules/models/chat-completions/common.rhai"),
+                    "chat_completions.rhai": include_str!("../../../../../../modules/models/chat-completions/chat_completions.rhai"),
+                    "parameters.schema.json": include_str!("../../../../../../modules/models/chat-completions/parameters.schema.json")
+                }
+            }
+        }),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "protocol",
+        "resource.model_protocol",
+        json!({
+            "source": {
+                "kind": "artifact",
+                "entries": ["common.rhai", "chat_completions.rhai"],
+                "settings_schema": "parameters.schema.json"
+            },
+            "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
+            "limits": {"max_requests": 8}
+        }),
+        &[("artifact", "protocol-code")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "model",
+        "model.programmed",
+        json!({"model": "isolated-file-check"}),
+        &[("connection", "provider"), ("protocol", "protocol")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "prompt",
+        "prompt.static",
+        json!({"text": "Workspace file verification agent."}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "project-read",
+        "resource.directory",
+        json!({"path": project, "access": "read_only"}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "project-write",
+        "resource.directory",
+        json!({"path": project, "access": "read_write"}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "runtime",
+        "resource.process_locked",
+        json!({"manifest": requirement["manifest"]}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "files-code",
+        "resource.artifact",
+        json!({
+            "bundle": {
+                "schema_version": 1,
+                "files": {
+                    "files.py": files_py,
+                    "workspace.py": workspace_py,
+                    "manifest.json": manifest_raw
+                }
+            }
+        }),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "approval",
+        "policy.approval",
+        json!({}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "write-approval",
+        "policy.on_tools",
+        json!({"tools": ["write_file", "edit_file", "make_directory"]}),
+        &[("policy", "approval")],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "floor",
+        "policy.tool_scope",
+        json!({"allowed": ["read_file", "write_file", "edit_file", "make_directory", "list_files", "search_files"]}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "ledger",
+        "resource.budget",
+        json!({}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "quota",
+        "governance.budget_connected",
+        json!({"limits": {"max_steps": 64}}),
+        &[("budget", "ledger")],
+    );
+    for (id, tool_name, workspace_id) in [
+        ("file-read", "read_file", "project-read"),
+        ("file-write", "write_file", "project-write"),
+        ("file-edit", "edit_file", "project-write"),
+        ("directory-create", "make_directory", "project-write"),
+        ("file-list", "list_files", "project-read"),
+        ("file-search", "search_files", "project-read"),
+    ] {
+        add_module(
+            &mut modules,
+            &mut refs,
+            id,
+            "tool.process_artifact",
+            manifest["tools"][tool_name].clone(),
+            &[
+                ("environment", "runtime"),
+                ("artifact", "files-code"),
+                ("workspace", workspace_id),
+            ],
         );
-        serde_json::from_slice(&std::fs::read(target).unwrap()).unwrap()
+    }
+
+    json!({
+        "format": "nofy.deployment/v2",
+        "runtime_sources": [requirement["source"]],
+        "system": {
+            "schema_version": 1,
+            "name": "workspace-files",
+            "required_policies": [refs["floor"], refs["write-approval"]],
+            "required_governance": [refs["quota"]],
+            "modules": modules,
+            "programs": {
+                "chat": {
+                    "kind": "agent",
+                    "definition": {
+                        "schema_version": 1,
+                        "name": "workspace-files",
+                        "model": refs["model"],
+                        "prompt": refs["prompt"],
+                        "tool_packs": [
+                            refs["file-read"],
+                            refs["file-write"],
+                            refs["file-edit"],
+                            refs["directory-create"],
+                            refs["file-list"],
+                            refs["file-search"]
+                        ]
+                    }
+                }
+            }
+        }
     })
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
-async fn external_preset_source_update_keeps_resource_versions_and_applies_and_rolls_back_without_kernel_restart()
+async fn external_workspace_source_update_keeps_resource_versions_and_applies_and_rolls_back_without_kernel_restart()
  {
     let _serial = IMAGE_RUNS.lock().await;
     let image = image().await;
@@ -69,33 +272,16 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
     let (kernel, server) = hosted(private.path()).await;
     let repository = crate::dependencies::Repository::new(kernel.loader()).await;
     let edited_source = tempfile::tempdir().unwrap();
-    let original = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../presets/coding"));
-    for name in [
-        "build.py",
-        "preset.json",
-        "settings.schema.json",
-        "prompt.md",
-        "rules.md",
-        "skills/review.json",
-        "modules/files/files.py",
-        "modules/files/workspace.py",
-        "modules/files/manifest.json",
-        "modules/models/manifest.json",
-        "modules/models/common.rhai",
-        "modules/models/chat_completions.rhai",
-        "modules/models/responses.rhai",
-        "modules/models/messages.rhai",
-        "modules/models/parameters.schema.json",
-        "modules/scopes/scope.rhai",
-        "modules/scopes/parameters.schema.json",
-    ] {
-        let destination = edited_source.path().join(name);
-        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        std::fs::copy(original.join(name), destination).unwrap();
+    let original = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../modules/workspace/files"
+    ));
+    for name in ["files.py", "workspace.py", "manifest.json"] {
+        std::fs::copy(original.join(name), edited_source.path().join(name)).unwrap();
     }
     std::fs::write(project.path().join("read.txt"), "unchanged project state").unwrap();
     let mut first = packed(&repository, &image, project.path()).await;
-    let code = edited_source.path().join("modules/files/files.py");
+    let code = edited_source.path().join("files.py");
     let old = std::fs::read_to_string(&code).unwrap();
     let changed = old.replacen(
         "return {'path': args['path'], 'sha256':",
@@ -114,7 +300,6 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
         "write-approval",
         "provider",
         "model",
-        "scope",
     ] {
         assert_eq!(
             module(&first["system"], id),
@@ -122,7 +307,7 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
             "unexpected version churn: {id}"
         );
     }
-    for id in ["files-code", "file-read", "file-write", "skills"] {
+    for id in ["files-code", "file-read", "file-write"] {
         assert_ne!(
             module(&first["system"], id)["reference"],
             module(&next["system"], id)["reference"],
@@ -140,7 +325,7 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
         .unwrap()
         .to_owned();
     assert_ne!(one, two);
-    let activate = json!({"command_id":"coding-first","system":"coding","release":one,"expected_generation":null});
+    let activate = json!({"command_id":"files-first","system":"workspace-files","release":one,"expected_generation":null});
     let receipt = post(&server, "/api/v1/apply", activate.clone()).await;
     assert_eq!(post(&server, "/api/v1/apply", activate).await, receipt);
     let stop = CancellationToken::new();
@@ -152,7 +337,7 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
             &file_run(
                 &server,
                 &one,
-                "coding-release-one",
+                "files-release-one",
                 "read_file",
                 json!({"path":"read.txt"})
             )
@@ -163,14 +348,14 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
     let diff = post(
         &server,
         "/api/v1/plan",
-        json!({"system":"coding","release":two}),
+        json!({"system":"workspace-files","release":two}),
     )
     .await;
     assert!(!diff["changes"].as_array().unwrap().is_empty(), "{diff}");
     post(
         &server,
         "/api/v1/apply",
-        json!({"command_id":"coding-next","system":"coding","release":two,"expected_generation":1}),
+        json!({"command_id":"files-next","system":"workspace-files","release":two,"expected_generation":1}),
     )
     .await;
     assert_eq!(
@@ -178,7 +363,7 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
             &file_run(
                 &server,
                 &two,
-                "coding-release-two",
+                "files-release-two",
                 "read_file",
                 json!({"path":"read.txt"})
             )
@@ -186,11 +371,11 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
         )["edition"],
         "two"
     );
-    post(&server, "/api/v1/apply", json!({"command_id":"coding-rollback","system":"coding","release":one,"expected_generation":2})).await;
+    post(&server, "/api/v1/apply", json!({"command_id":"files-rollback","system":"workspace-files","release":one,"expected_generation":2})).await;
     let active = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/systems/coding/active",
+        "/api/v1/systems/workspace-files/active",
         VIEW,
         Value::Null,
     )
@@ -203,7 +388,7 @@ async fn external_preset_source_update_keeps_resource_versions_and_applies_and_r
             &file_run(
                 &server,
                 &one,
-                "coding-rolled-back",
+                "files-rolled-back",
                 "read_file",
                 json!({"path":"read.txt"})
             )
@@ -250,7 +435,7 @@ async fn file_run(server: &Serving, release: &str, id: &str, tool: &str, input: 
         server,
         "/api/v1/runs",
         json!({"run_id":id,"thread_id":id,
-        "system":"coding","release":release,"program":tool,"parameters":input}),
+        "system":"workspace-files","release":release,"program":tool,"parameters":input}),
     )
     .await;
     settled(server, id).await
@@ -320,8 +505,8 @@ fn successful(record: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_durable_exact_approval()
-{
+async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_durable_exact_approval()
+ {
     let _serial = IMAGE_RUNS.lock().await;
     let image = image().await;
     let project = tempfile::tempdir().unwrap();
@@ -397,7 +582,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let original = file_run(
         &server,
         &release,
-        "coding-read",
+        "files-read",
         "read_file",
         json!({"path":"original.txt"}),
     )
@@ -407,7 +592,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/coding-read/approvals",
+            "/api/v1/runs/files-read/approvals",
             VIEW,
             Value::Null
         )
@@ -418,7 +603,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let paused = file_run(
         &server,
         &release,
-        "coding-create",
+        "files-create",
         "write_file",
         json!({"path":"created.txt","content":"first\r\n","expected_sha256":null}),
     )
@@ -438,7 +623,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let restored = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/coding-create",
+        "/api/v1/runs/files-create",
         VIEW,
         Value::Null,
     )
@@ -449,7 +634,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let signal = stop.clone();
     let worker_kernel = kernel.clone();
     let worker = tokio::spawn(async move { worker_kernel.run_worker(signal, 2).await.unwrap() });
-    let created = successful(&approve(&server, "coding-create").await);
+    let created = successful(&approve(&server, "files-create").await);
     assert_eq!(
         std::fs::read(project.path().join("created.txt")).unwrap(),
         b"first\r\n"
@@ -457,7 +642,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let edited = file_run(
         &server,
         &release,
-        "coding-edit",
+        "files-edit",
         "edit_file",
         json!({
         "path":"created.txt","expected_sha256":created["sha256"],
@@ -465,7 +650,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     )
     .await;
     assert_eq!(edited["execution"]["status"], "paused");
-    successful(&approve(&server, "coding-edit").await);
+    successful(&approve(&server, "files-edit").await);
     assert_eq!(
         std::fs::read(project.path().join("created.txt")).unwrap(),
         b"second\r\n"
@@ -473,13 +658,13 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     file_run(
         &server,
         &release,
-        "coding-stale",
+        "files-stale",
         "write_file",
         json!({
         "path":"created.txt","expected_sha256":created["sha256"],"content":"must not overwrite"}),
     )
     .await;
-    let conflict = output(&approve(&server, "coding-stale").await);
+    let conflict = output(&approve(&server, "files-stale").await);
     assert_eq!(conflict["ok"], false);
     assert_eq!(conflict["error"]["code"], "conflict");
     assert_eq!(conflict["error"]["effect"], "none");
@@ -490,18 +675,18 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let directory = file_run(
         &server,
         &release,
-        "coding-mkdir",
+        "files-mkdir",
         "make_directory",
         json!({"path":"nested/deeper"}),
     )
     .await;
     assert_eq!(directory["execution"]["status"], "paused");
-    successful(&approve(&server, "coding-mkdir").await);
+    successful(&approve(&server, "files-mkdir").await);
     assert!(project.path().join("nested/deeper").is_dir());
     let listed = file_run(
         &server,
         &release,
-        "coding-list",
+        "files-list",
         "list_files",
         json!({"path":"."}),
     )
@@ -516,7 +701,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let searched = file_run(
         &server,
         &release,
-        "coding-search",
+        "files-search",
         "search_files",
         json!({"path":".","query":"second","file_glob":"*.txt"}),
     )
@@ -530,7 +715,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
     let linked = file_run(
         &server,
         &release,
-        "coding-no-link",
+        "files-no-link",
         "read_file",
         json!({"path":"alias"}),
     )
@@ -551,7 +736,7 @@ async fn external_coding_preset_packages_loads_and_runs_all_file_tools_with_dura
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/coding-create",
+            "/api/v1/runs/files-create",
             VIEW,
             Value::Null
         )

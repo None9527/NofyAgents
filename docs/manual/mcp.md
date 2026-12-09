@@ -6,7 +6,7 @@
 
 Codex 等外部 Agent 通过标准 MCP 操作内核中的源码工程、模块、发布和运行。工具调用复用 CLI 的操作契约及内核 API，不创建另一个 Agent 主循环、执行队列或预算系统。
 
-完整工具及参数入口见 [operations.json](operations.json) 和 [contracts.schema.json](contracts.schema.json)。普通开发操作在 CLI 与 MCP 中一一对应；密钥正文注入保留为独立的私有本地入口，不向模型提供读取密钥值的工具。
+完整工具及参数入口见 [operations.json](../../crates/nofy-agent-client/contracts/operations.json) 和 [contracts.schema.json](../../crates/nofy-agent-client/contracts/contracts.schema.json)。普通开发操作在 CLI 与 MCP 中一一对应；密钥正文注入保留为独立的私有本地入口，不向模型提供读取密钥值的工具。
 
 MCP、CLI 和 SDK `Engine` 默认使用 `run` 工具集，共 21 项会话和运行操作，含 `work.*` 的发现、启动、查询、等待和控制。`tools/list`、`tools/call`、`nofy_describe` 和操作 Schema 查询使用同一份可见目录。每次操作的权限由 Host 检查。
 
@@ -114,7 +114,7 @@ MCP 直接提供结构化参数，通常不需要先手写 JSON 文件。若实�
 | nofy_session_close / reopen / archive / unarchive | 静止边界的接纳状态与展示变更 |
 | nofy_session_reconfigure / command | 轮次间策略切换及原命令回执查询 |
 
-20 项操作的完整输入、规则/源码模块示例和结果字段见[Session 手册](sessions.md)，每项专用 inputSchema/outputSchema 见[操作目录](operations.json)。源码 revision、会话 revision、policy revision、源运行 live revision、轮次 binding revision 互相独立。MCP 返回精确字符串；原 DTO 放入 NativeJson，不改写业务数据。
+20 项操作的完整输入、规则/源码模块示例和结果字段见[Session 手册](sessions.md)，每项专用 inputSchema/outputSchema 见[操作目录](../../crates/nofy-agent-client/contracts/operations.json)。源码 revision、会话 revision、policy revision、源运行 live revision、轮次 binding revision 互相独立。MCP 返回精确字符串；原 DTO 放入 NativeJson，不改写业务数据。
 
 Session 调用先核对 /sessions/capabilities，再使用专用会话输入和结果；连接旧内核或缺少能力时报告错误，不降级为旧会话线格式。
 

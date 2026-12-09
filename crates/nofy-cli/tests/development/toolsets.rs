@@ -182,10 +182,7 @@ async fn default_mcp_starts_session_approves_and_completes_one_effect() {
     let directory = tempfile::tempdir().unwrap();
     let kernel = host(directory.path()).await;
     let server = serve(kernel.router()).await;
-    let mut document: Value = serde_json::from_str(include_str!(
-        "../../../nofy-agent-host/examples/code-system.json"
-    ))
-    .unwrap();
+    let mut document: Value = nofy_test_support::fixture::code_system_document();
     document["name"] = json!("approval-system");
     let reference = |id: &str| json!({"id":id,"version":"1"});
     let modules = document["modules"].as_array_mut().unwrap();

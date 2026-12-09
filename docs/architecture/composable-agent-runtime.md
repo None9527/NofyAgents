@@ -1,6 +1,6 @@
 # Agent SDK 早期演进记录
 
-> 2026-11-03：本文保留早期SDK抽取与适配记录，不是当前完整API或旧产品兼容承诺。原Shell/Sampler/CLI及其对照脚本已在CLEAN5b移出，下文涉及它们的验收只代表历史阶段，不再执行或作为施工门槛。现行入口见[框架总览](../../README.md)、[Host说明](../../crates/nofy-agent-host/文件说明.md)及[独立SDK消费者](../../fixtures/agent-runtime-consumer/README.md)。配置编译、SDK示例或冻结快照不等于完整常驻平台或执行中更新。
+> 2026-11-03：本文保留早期SDK抽取与适配记录，不是当前完整API或旧产品兼容承诺。原Shell/Sampler/CLI及其对照脚本已在CLEAN5b移出，下文涉及它们的验收只代表历史阶段，不再执行或作为施工门槛。现行入口见[框架总览](../../README.md)、[Host说明](../../crates/nofy-agent-host/文件说明.md)及[托管运行时说明](../runtime-hosting.md)。配置编译、SDK示例或冻结快照不等于完整常驻平台或执行中更新。
 - Owner：Agent 框架维护者。
 - Read When：研究SDK演进与早期设计依据；现行实现以源码、Rustdoc和当前验收记录为准。
 - Update Trigger：历史归档或替代入口变化。
@@ -360,7 +360,7 @@ SQLite supervisor 的 `supervisor::jobs::JobSubmission::for_agent` 固定已编�
 
 ### 配置化 WorkflowSpec
 
-启用 `workflow` feature 后，`workflow::compile::compile_workflow(WorkflowDocument, registry)` 编译纯配置程序。Document 包含 modules、带 ModuleRef 的 agents/tool_runtimes/workflows、entry，以及无模型 host。WorkflowCompilationSnapshot 固定完整定义、工厂版本与宿主 floor；restore 检查全部依赖。仓库外 [configured-workflow.json](../../fixtures/agent-runtime-consumer/configured-workflow.json) 是可运行配置，消费脚本断言 workflow=true。
+启用 `workflow` feature 后，`workflow::compile::compile_workflow(WorkflowDocument, registry)` 编译纯配置程序。Document 包含 modules、带 ModuleRef 的 agents/tool_runtimes/workflows、entry，以及无模型 host。WorkflowCompilationSnapshot 固定完整定义、工厂版本与宿主 floor；restore 检查全部依赖。早期消费验收曾使用历史夹具 `configured-workflow.json` 验证 `workflow=true`（已收束至原生 Rust 测试套件）。
 
 图用既有 nofy-orchestra DAG 做校验和依赖批次。节点 input/output schema 在实际边界执行；ValueBinding 支持 literal/input/node/object/array，node 引用必须声明祖先依赖，JSON pointer 无隐式字符串插值。明显端口错误在编译时拒绝，动态 schema 继续在运行时校验。
 

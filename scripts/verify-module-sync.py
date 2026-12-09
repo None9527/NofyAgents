@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Verify module repository integrity, frozen preset package digests, AI-friendly schemas, and Omni source-files sync."""
-import base64
+"""Verify module repository integrity, Omni preset import resolution, schemas, and single-source bans."""
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -19,45 +20,24 @@ REQUIRED_TYPED_OBJECTS = (
     "process_tree",
     "process_namespace",
 )
-OMNI_MANUAL_COPIES = {
-    "presets/omni/prompt.md": "docs/manual/omni-agent-prompt.md",
-    "presets/omni/README.md": "docs/manual/omni-agent.md",
-    "presets/omni/文件说明.md": "docs/manual/omni-agent-files.md",
-}
-CODING_MODULE_COPIES = (
-    ("presets/coding/modules/models/common.rhai", "modules/models/chat-completions/common.rhai"),
-    ("presets/coding/modules/models/common.rhai", "modules/models/messages/common.rhai"),
-    ("presets/coding/modules/models/common.rhai", "modules/models/responses/common.rhai"),
+FORBIDDEN_PATHS = (
+    ("presets/coding", "retired `coding` preset must not re-enter the repository"),
     (
-        "presets/coding/modules/models/parameters.schema.json",
-        "modules/models/chat-completions/parameters.schema.json",
+        "presets/omni/.nofy-module-packages",
+        "in-repo frozen module package blobs are forbidden; resolve from `modules/` directly and materialize only in dist bundles",
     ),
     (
-        "presets/coding/modules/models/parameters.schema.json",
-        "modules/models/messages/parameters.schema.json",
+        "docs/manual/omni-agent.md",
+        "retired Omni manual mirror copy must not exist; link to `presets/omni/README.md` directly",
     ),
     (
-        "presets/coding/modules/models/parameters.schema.json",
-        "modules/models/responses/parameters.schema.json",
+        "docs/manual/omni-agent-prompt.md",
+        "retired Omni prompt mirror copy must not exist; link to `presets/omni/prompt.md` directly",
     ),
     (
-        "presets/coding/modules/models/chat_completions.rhai",
-        "modules/models/chat-completions/chat_completions.rhai",
+        "docs/manual/omni-agent-files.md",
+        "retired Omni file-guide mirror copy must not exist; link to `presets/omni/文件说明.md` directly",
     ),
-    (
-        "presets/coding/modules/models/messages.rhai",
-        "modules/models/messages/messages.rhai",
-    ),
-    (
-        "presets/coding/modules/models/responses.rhai",
-        "modules/models/responses/responses.rhai",
-    ),
-    ("presets/coding/modules/command/command.py", "modules/workspace/command/command.py"),
-    ("presets/coding/modules/command/manifest.json", "modules/workspace/command/manifest.json"),
-    ("presets/coding/modules/files/files.py", "modules/workspace/files/files.py"),
-    ("presets/coding/modules/files/workspace.py", "modules/workspace/files/workspace.py"),
-    ("presets/coding/modules/files/manifest.json", "modules/workspace/files/manifest.json"),
-    ("presets/coding/rules.md", "modules/workspace/files/rules.md"),
 )
 
 
@@ -107,31 +87,6 @@ def compute_source_digest(
     return h.hexdigest()
 
 
-def decode_frozen_source(record: dict) -> tuple[dict[str, tuple[bytes, bool]], str, str | None]:
-    if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
-        raise ValueError("frozen package must be an object with files map")
-    declaration = record.get("declaration")
-    if not isinstance(declaration, str) or not declaration:
-        raise ValueError("frozen package missing declaration")
-    settings_json = record.get("settings_json")
-    if settings_json is not None and not isinstance(settings_json, str):
-        raise ValueError("frozen package settings_json must be a string or null")
-    files: dict[str, tuple[bytes, bool]] = {}
-    for name, entry in record["files"].items():
-        safe_rel(name)
-        enc = entry.get("encoding")
-        content = entry.get("content")
-        executable = bool(entry.get("executable", False))
-        if enc == "utf8" and isinstance(content, str):
-            raw = content.encode("utf-8")
-        elif enc == "base64" and isinstance(content, str):
-            raw = base64.b64decode(content, validate=True)
-        else:
-            raise ValueError(f"invalid file encoding in frozen package for {name}")
-        files[name] = (raw, executable)
-    return files, declaration, settings_json
-
-
 def module_factories(manifest: dict) -> dict[str, str]:
     factories: dict[str, str] = {}
     modules = manifest.get("modules")
@@ -154,25 +109,26 @@ def module_factories(manifest: dict) -> dict[str, str]:
     return factories
 
 
-def load_module_repository(root: Path, problems: list[str]) -> tuple[dict[tuple[str, str], dict], dict[str, set[str]]]:
+def load_module_repository(
+    root: Path, problems: list[str]
+) -> dict[tuple[str, str], dict]:
     repo_index_path = root / "modules/module-repository.json"
     try:
         ensure_regular_no_symlink(repo_index_path, root)
         index = json.loads(repo_index_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         problems.append(f"modules/module-repository.json: {exc}")
-        return {}, {}
+        return {}
 
     if index.get("format") != "nofy.module-repository/v1":
         problems.append("modules/module-repository.json: unsupported format")
-        return {}, {}
+        return {}
     packages = index.get("packages")
     if not isinstance(packages, list) or not packages or len(packages) != len(set(packages)):
         problems.append("modules/module-repository.json: packages must be a non-empty unique list")
-        return {}, {}
+        return {}
 
     catalog: dict[tuple[str, str], dict] = {}
-    by_name: dict[str, set[str]] = {}
 
     for rel in packages:
         try:
@@ -216,7 +172,6 @@ def load_module_repository(root: Path, problems: list[str]) -> tuple[dict[tuple[
         if not ok:
             continue
 
-        # Validate module.json structure.
         try:
             manifest = json.loads(files["module.json"][0].decode("utf-8"))
             if manifest.get("format") != "nofy.module-package/v1":
@@ -254,20 +209,18 @@ def load_module_repository(root: Path, problems: list[str]) -> tuple[dict[tuple[
             "exports": exports,
             "factories": factories,
         }
-        by_name.setdefault(name, set()).add(version)
 
-    return catalog, by_name
+    return catalog
 
 
-def verify_preset_frozen_packages(
+def verify_preset_module_imports(
     root: Path,
     preset_rel: str,
     catalog: dict[tuple[str, str], dict],
-    by_name: dict[str, set[str]],
     problems: list[str],
 ) -> int:
-    preset_dir = root / preset_rel
-    preset_path = preset_dir / "preset.json"
+    """Verify every `module_imports` entry in `preset_rel` resolves cleanly against `modules/`."""
+    preset_path = root / preset_rel / "preset.json"
     try:
         ensure_regular_no_symlink(preset_path, root)
         preset = json.loads(preset_path.read_text(encoding="utf-8"))
@@ -276,75 +229,52 @@ def verify_preset_frozen_packages(
         return 0
 
     imports = preset.get("system", {}).get("module_imports", {})
-    if not isinstance(imports, dict):
-        problems.append(f"{preset_rel}/preset.json: system.module_imports must be an object")
+    if not isinstance(imports, dict) or not imports:
+        problems.append(f"{preset_rel}/preset.json: system.module_imports must be a non-empty object")
         return 0
 
-    frozen_dir = preset_dir / ".nofy-module-packages"
-    if not frozen_dir.is_dir() or frozen_dir.is_symlink():
-        problems.append(f"{preset_rel}/.nofy-module-packages: directory missing or symlink")
-        return 0
-
-    on_disk = {p.name for p in frozen_dir.iterdir() if p.is_file()}
-    expected_files: set[str] = set()
     checked = 0
-
-    for alias, imp in imports.items():
-        digest = imp.get("digest")
+    for alias, imp in sorted(imports.items()):
+        if not isinstance(imp, dict):
+            problems.append(f"{preset_rel}: import {alias!r} must be an object")
+            continue
         name = imp.get("name")
         version = imp.get("version")
         repo = imp.get("repository")
+        digest = imp.get("digest")
+
+        if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
+            problems.append(f"{preset_rel}: import {alias!r} missing valid name/version")
+            continue
+        if repo != "nofy":
+            problems.append(f"{preset_rel}: import {alias!r} must resolve from repository 'nofy' (got {repo!r})")
+            continue
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             problems.append(f"{preset_rel}: import {alias!r} has invalid digest {digest!r}")
             continue
-        filename = f"{digest}.json"
-        expected_files.add(filename)
-        frozen_path = frozen_dir / filename
-        try:
-            ensure_regular_no_symlink(frozen_path, root)
-            frozen_record = json.loads(frozen_path.read_text(encoding="utf-8"))
-            files, declaration, settings_json = decode_frozen_source(frozen_record)
-            actual_digest = compute_source_digest(files, declaration, settings_json)
-            if actual_digest != digest:
-                problems.append(
-                    f"{preset_rel}/.nofy-module-packages/{filename}: self-digest mismatch ({actual_digest})"
-                )
-                continue
-            manifest = json.loads(files[declaration][0].decode("utf-8"))
-            if manifest.get("name") != name or manifest.get("version") != version:
-                problems.append(
-                    f"{preset_rel}: import {alias!r} metadata ({name}@{version}) disagrees with frozen manifest "
-                    f"({manifest.get('name')}@{manifest.get('version')})"
-                )
-            if manifest.get("exports") != imp.get("exports"):
-                problems.append(f"{preset_rel}: import {alias!r} exports disagree with frozen manifest")
-            if module_factories(manifest) != imp.get("factories"):
-                problems.append(f"{preset_rel}: import {alias!r} factories disagree with frozen manifest")
-        except (OSError, ValueError) as exc:
-            problems.append(f"{preset_rel}/.nofy-module-packages/{filename}: {exc}")
-            continue
 
-        checked += 1
-        if repo != "nofy":
-            continue
         coord = (name, version)
-        if coord in catalog:
-            repo_digest = catalog[coord]["digest"]
-            if repo_digest != digest:
-                problems.append(
-                    f"{preset_rel}: frozen import {alias!r} ({name}@{version}) drifted from {catalog[coord]['path']} "
-                    f"(frozen={digest[:12]} repo={repo_digest[:12]})"
-                )
-        elif name in by_name:
-            # Historical immutable version pinned in a preset while repository carries a newer version:
-            # self-digest integrity was already verified above.
-            pass
-        else:
-            problems.append(f"{preset_rel}: import {alias!r} references unknown nofy package {name}@{version}")
+        if coord not in catalog:
+            problems.append(
+                f"{preset_rel}: import {alias!r} references package {name}@{version} not found in modules/"
+            )
+            continue
 
-    orphans = sorted(on_disk - expected_files)
-    for orphan in orphans:
-        problems.append(f"{preset_rel}/.nofy-module-packages/{orphan}: unreferenced frozen package blob")
+        pkg = catalog[coord]
+        if pkg["digest"] != digest:
+            problems.append(
+                f"{preset_rel}: import {alias!r} ({name}@{version}) digest drifted from {pkg['path']} "
+                f"(preset={digest[:12]} repo={pkg['digest'][:12]})"
+            )
+        if pkg["exports"] != imp.get("exports"):
+            problems.append(
+                f"{preset_rel}: import {alias!r} exports disagree with {pkg['path']}/module.json"
+            )
+        if pkg["factories"] != imp.get("factories"):
+            problems.append(
+                f"{preset_rel}: import {alias!r} factories disagree with {pkg['path']}/module.json"
+            )
+        checked += 1
 
     return checked
 
@@ -364,6 +294,14 @@ def verify_source_files_sync(root: Path, preset_rel: str, problems: list[str]) -
         return 0
     if listed != sorted(listed):
         problems.append(f"{preset_rel}/source-files.json: entries must be sorted")
+
+    for entry in listed:
+        if isinstance(entry, str) and (
+            entry == ".nofy-module-packages" or entry.startswith(".nofy-module-packages/")
+        ):
+            problems.append(
+                f"{preset_rel}/source-files.json: frozen package blob entry forbidden: {entry}"
+            )
 
     disk_files: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(preset_dir, followlinks=False):
@@ -439,43 +377,40 @@ def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
     except (OSError, ValueError) as exc:
         problems.append(f"presets/omni/preset.json: {exc}")
 
-    # Check manual docs embedded into presets remain byte-identical.
-    for dst_rel, src_rel in OMNI_MANUAL_COPIES.items():
-        try:
-            dst = ensure_regular_no_symlink(root / dst_rel, root)
-            src = ensure_regular_no_symlink(root / src_rel, root)
-        except (OSError, ValueError) as exc:
-            problems.append(f"manual sync file error ({dst_rel} <-> {src_rel}): {exc}")
-            continue
-        if dst.read_bytes() != src.read_bytes():
-            problems.append(f"{dst_rel} differs from {src_rel}; regenerate presets/omni via omni_preset")
 
-    # Check presets/coding shared sources remain byte-identical with modules/{models,workspace}.
-    for coding_rel, module_rel in CODING_MODULE_COPIES:
+def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
+    for rel, reason in FORBIDDEN_PATHS:
+        target = root / rel
+        if target.exists() or target.is_symlink():
+            problems.append(f"{rel}: {reason}")
+
+    index_path = root / "presets/index.json"
+    if index_path.exists() or index_path.is_symlink():
         try:
-            coding_path = ensure_regular_no_symlink(root / coding_rel, root)
-            module_path = ensure_regular_no_symlink(root / module_rel, root)
+            ensure_regular_no_symlink(index_path, root)
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            presets = index.get("presets", [])
+            if isinstance(presets, list):
+                for entry in presets:
+                    if isinstance(entry, dict) and entry.get("id") == "coding":
+                        problems.append(
+                            "presets/index.json: retired `coding` preset entry must not remain"
+                        )
         except (OSError, ValueError) as exc:
-            problems.append(f"coding module sync file error ({coding_rel} <-> {module_rel}): {exc}")
-            continue
-        if coding_path.read_bytes() != module_path.read_bytes():
-            problems.append(
-                f"{coding_rel} drifted from {module_rel}; keep presets/coding and modules/ sources byte-identical"
-            )
+            problems.append(f"presets/index.json: {exc}")
 
 
 def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     problems: list[str] = []
-    catalog, by_name = load_module_repository(root, problems)
-    omni_frozen = verify_preset_frozen_packages(root, "presets/omni", catalog, by_name, problems)
+    verify_forbidden_artifacts(root, problems)
+    catalog = load_module_repository(root, problems)
+    omni_imports = verify_preset_module_imports(root, "presets/omni", catalog, problems)
     omni_files = verify_source_files_sync(root, "presets/omni", problems)
     verify_schemas_and_wiring(root, problems)
     summary = {
         "repository_packages": len(catalog),
-        "omni_frozen_packages": omni_frozen,
+        "omni_module_imports": omni_imports,
         "omni_source_files": omni_files,
-        "coding_module_pairs": len(CODING_MODULE_COPIES),
-        "manual_doc_pairs": len(OMNI_MANUAL_COPIES),
     }
     return problems, summary
 
@@ -488,10 +423,8 @@ def main() -> int:
         return 1
     print(
         f"module sync: {summary['repository_packages']} repository packages, "
-        f"{summary['omni_frozen_packages']} omni frozen packages, "
-        f"{summary['omni_source_files']} omni source files, "
-        f"{summary['coding_module_pairs']} coding/module source pairs, "
-        f"{summary['manual_doc_pairs']} manual doc pairs verified"
+        f"{summary['omni_module_imports']} omni module imports resolved, "
+        f"{summary['omni_source_files']} omni source files verified"
     )
     return 0
 

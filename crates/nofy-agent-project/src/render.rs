@@ -759,16 +759,65 @@ fn schema_node<'s>(schema: &'s Value, pointer: &str) -> Option<&'s Value> {
 /// can go on and reach the next gap. A flag stands in as off: the smallest
 /// configuration is the one reported.
 fn stand_in_for(node: Option<&Value>) -> Value {
-    match node.and_then(|n| n.get("type")).and_then(Value::as_str) {
-        Some("object") => json!({}),
-        Some("array") => json!([]),
-        Some("string") => json!("x"),
-        Some("boolean") => json!(false),
-        Some("integer" | "number") => json!(1),
-        // Never null: `$coalesce` passes over a null, and would send the probe on
-        // to the next alternative as though this one were still absent.
-        _ => json!({}),
+    fn build(node: Option<&Value>, depth: usize) -> Value {
+        let Some(node) = node else {
+            return json!({});
+        };
+        if let Some(value) = node.get("const").filter(|v| !v.is_null()) {
+            return value.clone();
+        }
+        if let Some(value) = node
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find(|v| !v.is_null()))
+        {
+            return value.clone();
+        }
+        let kind = node.get("type").and_then(|t| {
+            t.as_str().or_else(|| {
+                t.as_array()
+                    .and_then(|arr| arr.iter().filter_map(Value::as_str).find(|s| *s != "null"))
+            })
+        });
+        match kind {
+            Some("object") => {
+                let mut map = Map::new();
+                if depth < 8
+                    && let Some(required) = node.get("required").and_then(Value::as_array)
+                {
+                    let props = node.get("properties").and_then(Value::as_object);
+                    for key in required.iter().filter_map(Value::as_str) {
+                        map.insert(
+                            key.to_owned(),
+                            build(props.and_then(|p| p.get(key)), depth + 1),
+                        );
+                    }
+                }
+                Value::Object(map)
+            }
+            Some("array") => {
+                let count = node
+                    .get("minItems")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(8) as usize;
+                let item = node.get("items");
+                let items = if depth < 8 {
+                    (0..count).map(|_| build(item, depth + 1)).collect()
+                } else {
+                    vec![]
+                };
+                Value::Array(items)
+            }
+            Some("string") => json!("x"),
+            Some("boolean") => json!(false),
+            Some("integer" | "number") => node.get("minimum").cloned().unwrap_or_else(|| json!(1)),
+            // Never null: `$coalesce` passes over a null, and would send the probe on
+            // to the next alternative as though this one were still absent.
+            _ => json!({}),
+        }
     }
+    build(node, 0)
 }
 fn set_at(root: &mut Value, pointer: &str, value: Value) -> bool {
     let mut node = root;

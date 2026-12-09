@@ -650,8 +650,8 @@ async fn long_sse_stream_keeps_exact_fidelity_with_stateful_worker() {
 
     let source = format!(
         "{}\n{}",
-        include_str!("../../../presets/coding/modules/models/common.rhai"),
-        include_str!("../../../presets/coding/modules/models/chat_completions.rhai")
+        include_str!("../../../modules/models/chat-completions/common.rhai"),
+        include_str!("../../../modules/models/chat-completions/chat_completions.rhai")
     );
     let proto_cfg = json!({
         "source": {"kind": "inline", "text": source},

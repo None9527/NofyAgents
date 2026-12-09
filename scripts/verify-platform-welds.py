@@ -45,6 +45,12 @@ import pathlib
 import re
 import sys
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _rust_scan
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "platform-welds.baseline.json"
 
@@ -94,148 +100,6 @@ ADVICE = {
     "linux_only_factories": "register the factory everywhere and refuse at activation with the reason",
 }
 ALL_CLASSES = list(CLASSES) + ["linux_only_tests", "linux_only_factories"]
-
-
-def mask(source):
-    """Two same-length copies of `source`: comments blanked, and comments plus
-    string and character literals blanked. Newlines are kept so lines line up."""
-    n = len(source)
-    keep_strings = list(source)
-    blank_all = list(source)
-
-    def blank(arrays, start, end):
-        for array in arrays:
-            for k in range(start, end):
-                if array[k] != "\n":
-                    array[k] = " "
-
-    i = 0
-    while i < n:
-        c = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        if c == "/" and nxt == "/":
-            j = source.find("\n", i)
-            j = n if j < 0 else j
-            blank((keep_strings, blank_all), i, j)
-            i = j
-        elif c == "/" and nxt == "*":
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if source.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif source.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            blank((keep_strings, blank_all), i, j)
-            i = j
-        elif c == "r" and re.match(r'r#*"', source[i : i + 12]) and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
-            hashes = len(re.match(r"r(#*)", source[i : i + 12]).group(1))
-            close = '"' + "#" * hashes
-            j = source.find(close, i + 2 + hashes)
-            j = n if j < 0 else j + len(close)
-            blank((blank_all,), i, j)
-            i = j
-        elif c == '"':
-            j = i + 1
-            while j < n and source[j] != '"':
-                j += 2 if source[j] == "\\" else 1
-            j = min(j + 1, n)
-            blank((blank_all,), i, j)
-            i = j
-        elif c == "'":
-            m = re.match(r"'(?:\\u\{[0-9a-fA-F_]+\}|\\.|[^'\\\n])'", source[i : i + 14])
-            if m:
-                blank((blank_all,), i, i + m.end())
-                i += m.end()
-            else:
-                i += 1
-        else:
-            i += 1
-    return "".join(keep_strings), "".join(blank_all)
-
-
-def matching_brace(text, open_index):
-    depth = 0
-    for k in range(open_index, len(text)):
-        if text[k] == "{":
-            depth += 1
-        elif text[k] == "}":
-            depth -= 1
-            if depth == 0:
-                return k
-    return -1
-
-
-def is_test_cfg(expr):
-    """True when a #[cfg(...)] predicate compiles only under cfg(test)."""
-    s = expr.strip()
-    if s == "test":
-        return True
-    m = re.fullmatch(r"all\s*\((.*)\)", s, re.S)
-    if not m:
-        return False
-    body = m.group(1)
-    depth, parts, cur = 0, [], []
-    for ch in body:
-        if ch == "(":
-            depth += 1
-            cur.append(ch)
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                return False
-            cur.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(ch)
-    if depth != 0:
-        return False
-    if cur:
-        parts.append("".join(cur).strip())
-    return any(is_test_cfg(part) for part in parts)
-
-
-def strip_test_modules(code, structure):
-    """Blank every `#[cfg(test)]` and `#[cfg(all(test, ...))]` inline `mod name { ... }`."""
-    code, structure = list(code), list(structure)
-    text = "".join(structure)
-    pos = 0
-    for m in re.finditer(r"#\[\s*cfg\s*\(", text):
-        if m.start() < pos:
-            continue
-        depth, k = 1, m.end()
-        while k < len(text) and depth:
-            if text[k] == "(":
-                depth += 1
-            elif text[k] == ")":
-                depth -= 1
-            k += 1
-        if depth != 0:
-            continue
-        close_bracket = re.match(r"\s*\]", text[k:])
-        if not close_bracket:
-            continue
-        attr_end = k + close_bracket.end()
-        inner = text[m.end() : k - 1]
-        if not is_test_cfg(inner):
-            continue
-        rest = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*([{;])").match(
-            text, attr_end
-        )
-        if not rest or rest.group(1) != "{":
-            continue
-        end = matching_brace(text, rest.end() - 1)
-        if end < 0:
-            continue
-        for j in range(m.start(), end + 1):
-            if code[j] != "\n":
-                code[j] = " "
-                structure[j] = " "
-        pos = end + 1
-    return "".join(code), "".join(structure)
 
 
 def is_non_os_slash_check(code, match):
@@ -328,13 +192,6 @@ def is_test_file(path):
     )
 
 
-def sources():
-    for path in sorted((ROOT / "crates").rglob("*.rs")):
-        if "/target/" in path.as_posix():
-            continue
-        yield path
-
-
 def scan():
     counts = {name: collections.Counter() for name in ALL_CLASSES}
     where = {name: collections.defaultdict(list) for name in ALL_CLASSES}
@@ -345,7 +202,7 @@ def scan():
         r'|#\[cfg\(\s*all\(\s*test\s*,[^\]]*target_os\s*=\s*"linux"'
         r'|#\[cfg\(\s*all\([^\]]*target_os\s*=\s*"linux"[^\]]*,\s*test\s*\)'
     )
-    for path in sources():
+    for path in _rust_scan.iter_crate_rs_files(ROOT):
         try:
             source = path.read_text(errors="replace")
         except OSError:
@@ -353,7 +210,7 @@ def scan():
         crate = crate_of(path)
         rel = path.relative_to(ROOT).as_posix()
         counted = not in_platform_layer(path)
-        code, structure = mask(source)
+        code, structure = _rust_scan.mask_rust(source)
 
         # Tests that only exist on Linux: look at every file, tests included.
         found = len(gate_attributes.findall(code))
@@ -366,7 +223,7 @@ def scan():
 
         if is_test_file(path):
             continue
-        code, structure = strip_test_modules(code, structure)
+        code, structure = _rust_scan.strip_test_modules(code, structure)
 
         for name, pattern in CLASSES.items():
             n = 0
@@ -377,7 +234,7 @@ def scan():
                     continue
                 n += 1
                 if counted:
-                    line = code.count("\n", 0, m.start()) + 1
+                    line = _rust_scan.line_number(code, m.start())
                     where[name][crate].append(f"{rel}:{line}")
             if n:
                 if counted:

@@ -10,47 +10,59 @@ fn environment(dependency: &Path) -> Value {
             {"path":"/lib64","execute":true},{"path":"/etc/ld.so.cache"},{"path":dependency}]})
 }
 
-fn packed(work: &Path, project: &Path, dependency: &Path, venv: &Path, config: &Config) -> Value {
-    let settings = work.join("local-settings.json");
-    let target = work.join("local-deployment.json");
-    fs::write(
-        &settings,
-        serde_json::to_vec(&json!({"workspace":project,
-        "environment":environment(dependency),"process_tree":config,"model":"not-called",
-        "connection":{"base_url":"http://127.0.0.1:9/v1/","allow_insecure_http":true,
-            "models":["not-called"],"header_credentials":{}}}))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = Command::new("/usr/bin/python3")
-        .arg("-B")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets/coding/build.py"))
-        .arg("--settings")
-        .arg(&settings)
-        .arg("--output")
-        .arg(&target)
-        .output()
+fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: &Config) -> Value {
+    let presets = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../presets")
+        .canonicalize()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let mut source = nofy_agent_project::TemplateRegistry::open(&presets)
+        .unwrap()
+        .get("omni", Some("0.1.0"), None)
+        .unwrap();
+    let mut allowed_tools =
+        source.json("settings.schema.json").unwrap()["properties"]["allowed_tools"]["default"]
+            .as_array()
+            .unwrap()
+            .clone();
+    allowed_tools.push(json!("local_probe"));
+    let env_cfg = environment(dependency);
+    source.settings_json = Some(
+        json!({
+            "workspace_enabled": true,
+            "command_enabled": true,
+            "workspace": project,
+            "workspace_environment": env_cfg,
+            "command_environment": env_cfg,
+            "process_tree": config,
+            "allowed_tools": allowed_tools,
+            "model": "not-called",
+            "connection": {
+                "base_url": "http://127.0.0.1:9/v1/",
+                "allow_insecure_http": true,
+                "models": ["not-called"],
+                "header_credentials": {}
+            }
+        })
+        .to_string(),
     );
-    let mut package: Value = serde_json::from_slice(&fs::read(target).unwrap()).unwrap();
+    let built =
+        nofy_agent_project::build(&source, &nofy_agent_project::FactoryKinds::new()).unwrap();
+    let mut package: Value =
+        serde_json::from_str(built["deployment_json"].as_str().unwrap()).unwrap();
     assert_eq!(package["runtime_sources"], json!([]));
     assert!(package.get("runtime_images").is_none());
     let system = &mut package["system"];
     assert_eq!(system["programs"].as_object().unwrap().len(), 1);
-    let command = module(system, "command")["reference"].clone();
+    let command = module(system, "command.command")["reference"].clone();
     system["programs"]["command-check"] = json!({"kind":"tool",
         "definition":{"name":"command-check","tool_packs":[command]},
         "call":{"id":"command","name":"run_command","arguments":{"argv":["/usr/bin/python3","-B","-c","print(42)"]}}});
-    let read = module(system, "file-read")["reference"].clone();
+    let read = module(system, "files.file-read")["reference"].clone();
     system["programs"]["read-check"] = json!({"kind":"tool",
         "definition":{"name":"read-check","tool_packs":[read]},
         "call":{"id":"read","name":"read_file","arguments":{"path":"source/calc.py"}}});
     let reference = |id: &str| json!({"id":id,"version":"1"});
-    let runtime = module(system, "runtime")["reference"].clone();
+    let runtime = module(system, "files.runtime")["reference"].clone();
     let code = "import os,sys,json,user_math\nassert json.load(sys.stdin)=={}\ntry:\n child=os.fork()\n if child==0: os._exit(0)\n os.waitpid(child,0)\n denied=False\nexcept PermissionError: denied=True\nprint(json.dumps({'total':user_math.total([12,20]),'fork_denied':denied}))\n";
     system["modules"].as_array_mut().unwrap().extend([
         json!({"reference":reference("local-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":code}}}}),
@@ -70,7 +82,7 @@ fn packed(work: &Path, project: &Path, dependency: &Path, venv: &Path, config: &
         .unwrap()
         .last_mut()
         .unwrap()["execute"] = json!(true);
-    let tree = module(system, "process-tree")["reference"].clone();
+    let tree = module(system, "command.process-tree")["reference"].clone();
     system["modules"].as_array_mut().unwrap().extend([
         json!({"reference":reference("venv-environment"),"factory":"resource.process_local","config":local_venv}),
         json!({"reference":reference("venv-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,
@@ -84,29 +96,6 @@ fn packed(work: &Path, project: &Path, dependency: &Path, venv: &Path, config: &
         system["programs"][id] = json!({"kind":"tool","definition":{"name":id,"tool_packs":[reference(id)]},
             "call":{"id":"probe","name":"local_probe","arguments":{}}});
     }
-    // An added tool needs explicit authority, even at a diagnostic Tool root.
-    // Update this known policy node and its sole upstream reference exactly.
-    let floor = system["modules"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|m| m["reference"]["id"] == "floor")
-        .unwrap();
-    floor["config"]["allowed"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("local_probe"));
-    let mut body = floor.as_object().unwrap().clone();
-    body.remove("reference");
-    body.insert("id".into(), json!("floor"));
-    floor["reference"]["version"] =
-        json!(nofy_agent_runtime::system::content_digest(&body).unwrap());
-    let floor_reference = floor["reference"].clone();
-    for reference in system["required_policies"].as_array_mut().unwrap() {
-        if reference["id"] == "floor" {
-            *reference = floor_reference.clone();
-        }
-    }
     package
 }
 
@@ -114,7 +103,7 @@ async fn tool_run(base: &str, release: &Value, id: &str, program: &str) -> Value
     post(
         base,
         "/runs",
-        json!({"run_id":id,"thread_id":id,"system":"coding","release":release,"program":program}),
+        json!({"run_id":id,"thread_id":id,"system":"omni","release":release,"program":program}),
     )
     .await;
     settled(base, id).await
@@ -215,7 +204,7 @@ async fn run(work: &Path, config: Config) {
     fs::copy("/usr/bin/true", dependency.join("noexec")).unwrap();
     let imported = post(&base, "/import", package).await;
     let release = imported["bundle"]["digest"].clone();
-    let apply = json!({"command_id":"local-activate","system":"coding","release":release,"expected_generation":null});
+    let apply = json!({"command_id":"local-activate","system":"omni","release":release,"expected_generation":null});
     let activated = post(&base, "/apply", apply.clone()).await;
     assert_eq!(post(&base, "/apply", apply).await, activated);
     let mut records = BTreeMap::new();
@@ -344,7 +333,7 @@ print(json.dumps(checks))
         reqwest::Method::POST,
         "/runs",
         json!({"run_id":"local-missing-env","thread_id":"local-missing-env",
-        "system":"coding","release":release,"program":"single-check"}),
+        "system":"omni","release":release,"program":"single-check"}),
     )
     .await;
     assert!(status >= 400, "{unavailable}");
@@ -400,7 +389,7 @@ print(json.dumps(checks))
     post(
         cli_base,
         "/runs",
-        json!({"run_id":"local-effect-once","thread_id":"local-effect-once","system":"coding",
+        json!({"run_id":"local-effect-once","thread_id":"local-effect-once","system":"omni",
         "release":release,"program":"command-check","parameters":once_args}),
     )
     .await;

@@ -6,10 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 static IMAGE_RUNS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-#[path = "images/coding.rs"]
-mod coding;
 #[path = "images/directories.rs"]
 mod directories;
+#[path = "images/workspace_files.rs"]
+mod workspace_files;
 
 fn capture_definition() -> Value {
     let python=std::process::Command::new("/usr/bin/python3").args(["-I","-c","import sys,sysconfig,json; print(json.dumps({'stdlib':sysconfig.get_path('stdlib'),'version':str(sys.version_info.major)+'.'+str(sys.version_info.minor)}))"]).output().unwrap();

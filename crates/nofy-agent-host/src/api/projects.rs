@@ -260,8 +260,19 @@ async fn template(
 ) -> Result<Json<Source>> {
     host.auth.require(&headers, Scope::Read)?;
     let registry = host.templates.clone().ok_or(HostError::NotFound)?;
+    let library = host.module_library.clone();
     Ok(Json(
-        blocking(move || Ok(registry.get(&id, q.version.as_deref(), q.agent.as_deref())?)).await?,
+        blocking(move || {
+            let source = registry.get(&id, q.version.as_deref(), q.agent.as_deref())?;
+            if nofy_agent_project::repository::verify_package_sources(&source).is_ok() {
+                return Ok(source);
+            }
+            match library.hydrate(&source) {
+                Ok(hydrated) => Ok(hydrated),
+                Err(_) => Ok(source),
+            }
+        })
+        .await?,
     ))
 }
 #[derive(Deserialize)]

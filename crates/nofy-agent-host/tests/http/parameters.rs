@@ -1,7 +1,6 @@
 use super::*;
 fn source() -> Value {
-    let mut source: Value =
-        serde_json::from_str(include_str!("../../examples/code-system.json")).unwrap();
+    let mut source: Value = nofy_test_support::fixture::code_system_document();
     source["programs"]["flow"] = json!({"kind":"workflow","input":7,"document":{
         "host":{"name":"parameter-flow"},"entry":{"id":"main","version":"1"},"workflows":[{
             "reference":{"id":"main","version":"1"},"input_schema":{"type":["integer","null"]},"output_schema":{"type":["integer","null"]},
