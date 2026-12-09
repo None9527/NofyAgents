@@ -30,6 +30,13 @@ fn is_manual(input, prefix) {
     }
     false
 }
+fn is_compacted(message) {
+    type_of(message) == "map"
+        && message.role == "assistant"
+        && type_of(message.content) == "string"
+        && message.content.starts_with("[Compacted history]\n")
+        && (message.tool_calls ?? []).len() == 0
+}
 if args.phase == "plan" {
     let messages = args.state.messages;
     let turn = args.retained_turn_start;
@@ -56,7 +63,7 @@ if args.phase == "plan" {
                 i -= 1;
             }
         }
-        if keep <= 1 { () }
+        if keep <= 1 || (keep == 2 && is_compacted(messages[1])) { () }
         else { #{keep:keep, turn:turn, length:messages.len(), before_bytes:before.bytes, before_tokens:before.tokens, before_quarters:before.quarters, manual:manual} }
     }
 } else if args.phase == "prepare" {
@@ -81,7 +88,11 @@ if args.phase == "plan" {
     let messages = [args.state.messages[0], #{role:"assistant",content:"[Compacted history]\n"+summary,tool_calls:[]}];
     for i in args.plan.keep..args.state.messages.len() { messages.push(args.state.messages[i]); }
     let after = estimate_tokens(messages);
-    if after.quarters >= args.plan.before_quarters { throw "compaction did not reduce context; original history is retained"; }
-    #{messages:messages,retained_from:args.plan.keep,retained_at:2,
-      metadata:#{mode:if args.plan.manual { "manual_full_replace" } else { args.parameters.mode },manual:args.plan.manual,counter:"rhai-utf8-cjk-tiered-v2",before_bytes:args.plan.before_bytes,after_bytes:after.bytes,before_tokens:args.plan.before_tokens,after_tokens:after.tokens}}
+    if after.quarters >= args.plan.before_quarters {
+        #{messages:args.state.messages,retained_from:0,retained_at:0,
+          metadata:#{mode:if args.plan.manual { "manual_full_replace" } else { args.parameters.mode },manual:args.plan.manual,retained_original:true,counter:"rhai-utf8-cjk-tiered-v2",before_bytes:args.plan.before_bytes,after_bytes:args.plan.before_bytes,before_tokens:args.plan.before_tokens,after_tokens:args.plan.before_tokens}}
+    } else {
+        #{messages:messages,retained_from:args.plan.keep,retained_at:2,
+          metadata:#{mode:if args.plan.manual { "manual_full_replace" } else { args.parameters.mode },manual:args.plan.manual,counter:"rhai-utf8-cjk-tiered-v2",before_bytes:args.plan.before_bytes,after_bytes:after.bytes,before_tokens:args.plan.before_tokens,after_tokens:after.tokens}}
+    }
 } else { throw "unsupported compaction phase" }

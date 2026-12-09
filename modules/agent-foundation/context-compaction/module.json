@@ -40,7 +40,7 @@
       "model_settings": {
         "type": "object",
         "default": {
-          "max_output_tokens": 1024,
+          "max_output_tokens": 4096,
           "stream": true
         }
       },

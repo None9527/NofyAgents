@@ -295,6 +295,11 @@
       "minimum": 0,
       "type": "integer"
     },
+    "compaction_model_settings": {
+      "default": {},
+      "description": "Optional model settings overrides for context compaction sampling (merged on top of compatible main model_settings and context-compaction defaults).",
+      "type": "object"
+    },
     "compaction_threshold_percent": {
       "default": 75,
       "maximum": 100,

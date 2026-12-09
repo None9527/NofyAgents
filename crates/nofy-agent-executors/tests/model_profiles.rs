@@ -1950,3 +1950,163 @@ async fn protocol_admit_handles_max_request_budget_combinations_cleanly() {
         "invalid_settings"
     );
 }
+
+#[tokio::test]
+async fn reasoning_only_length_truncation_reports_completion_length_not_empty_response() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        let (length_body, normal_empty_body) = match profile {
+            "chat_completions" => (
+                json!({
+                    "id": "chat_len",
+                    "model": "model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "deep reasoning that exhausted max_completion_tokens"
+                        },
+                        "finish_reason": "length"
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 1024}
+                }),
+                json!({
+                    "id": "chat_empty",
+                    "model": "model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "thought without emitting output"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 20}
+                }),
+            ),
+            "responses" => (
+                json!({
+                    "id": "resp_len",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [{
+                        "type": "reasoning",
+                        "id": "reason_1",
+                        "summary": [{"type": "summary_text", "text": "deep reasoning"}]
+                    }],
+                    "usage": {"input_tokens": 12, "output_tokens": 1024}
+                }),
+                json!({
+                    "id": "resp_empty",
+                    "status": "completed",
+                    "output": [{
+                        "type": "reasoning",
+                        "id": "reason_2",
+                        "summary": [{"type": "summary_text", "text": "thought without message"}]
+                    }],
+                    "usage": {"input_tokens": 12, "output_tokens": 20}
+                }),
+            ),
+            "messages" => (
+                json!({
+                    "id": "msg_len",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "model",
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "deep thinking that exhausted max_tokens",
+                        "signature": "sig_1"
+                    }],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 12, "output_tokens": 1024}
+                }),
+                json!({
+                    "id": "msg_empty",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "model",
+                    "content": [{
+                        "type": "thinking",
+                        "thinking": "thought without text",
+                        "signature": "sig_2"
+                    }],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 12, "output_tokens": 20}
+                }),
+            ),
+            _ => unreachable!(),
+        };
+
+        // Test both JSON and SSE streaming modes across every protocol.
+        let sse_length = if profile == "responses" {
+            Wire::Sse(vec![
+                (
+                    "response.created".into(),
+                    json!({"type":"response.created","response":{"id":"resp_len","output":[]}})
+                        .to_string(),
+                ),
+                (
+                    "response.output_item.added".into(),
+                    json!({"type":"response.output_item.added","output_index":0,"item":length_body["output"][0]})
+                        .to_string(),
+                ),
+                (
+                    "response.reasoning_summary_text.delta".into(),
+                    json!({"type":"response.reasoning_summary_text.delta","delta":"deep reasoning"})
+                        .to_string(),
+                ),
+                (
+                    "response.output_item.done".into(),
+                    json!({"type":"response.output_item.done","output_index":0,"item":length_body["output"][0]})
+                        .to_string(),
+                ),
+                (
+                    "response.incomplete".into(),
+                    json!({"type":"response.incomplete","response":length_body}).to_string(),
+                ),
+            ])
+        } else {
+            frames(profile, length_body.clone())
+        };
+
+        let srv = server(vec![
+            Wire::Json(length_body),
+            sse_length,
+            Wire::Json(normal_empty_body),
+        ])
+        .await;
+        let m = model(&srv.url, profile);
+
+        let err_json = m
+            .complete(request(json!({"stream": false})), &RunContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(err_json),
+            "completion_length",
+            "{profile} json reasoning-only length truncation"
+        );
+
+        let err_sse = m
+            .complete(request(json!({"stream": true})), &RunContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(err_sse),
+            "completion_length",
+            "{profile} sse reasoning-only length truncation"
+        );
+
+        let err_empty = m
+            .complete(request(json!({"stream": false})), &RunContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(err_empty),
+            "empty_response",
+            "{profile} non-length empty response must still report empty_response"
+        );
+    }
+}

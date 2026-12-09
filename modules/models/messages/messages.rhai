@@ -256,7 +256,10 @@ fn final_response(state) {
         }
     }
     let refusal = if reason == "refusal" { "provider refused the response" } else { () };
-    if output == "" && calls.len() == 0 && refusal == () { reject("empty_response", "Messages returned no text or tool call"); }
+    if output == "" && calls.len() == 0 && refusal == () {
+        if stop == "length" { reject("completion_length", "provider stopped before completing an admissible answer"); }
+        reject("empty_response", "Messages returned no text or tool call");
+    }
     state.message.content = clean_content;
     state.message.usage = state.usage;
     let native = #{role: "assistant", content: clean_content};

@@ -1,0 +1,88 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "live-s4-l3-multi-agent",
+  "system": "live-s4-collab",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [],
+    "forbid_new_resources": false
+  },
+  "cases": [
+    {
+      "id": "s4-parallel-subagent-pipeline",
+      "tags": [
+        "s4",
+        "l3",
+        "multi_agent",
+        "kernel_sdk",
+        "agent_messages",
+        "workspace_purity",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S4-COLLAB]: Coordinate TWO parallel attached subagents via `tool.kernel_sdk` and `agent_messages` to fix the telemetry anomaly pipeline:\n1. Read `pipeline/ingestor.py`, `pipeline/analyzer.py`, `pipeline/synthesizer.py`, and `tests/test_pipeline.py` using `read_file`.\n2. Launch TWO parallel attached subagents in the same turn using `nofy_run_start` with `scope: \"attached\"`, `tool: \"task\"`, and `arguments: {\"skill\": \"delegate\", \"args\": \"...\"}`:\n   - `run_id: \"sub-ingestor\"`: Give it the exact requirements for `pipeline/ingestor.py` and ask it to send its fixed implementation summary via `agent_messages(action=\"send\", message_id=\"msg-ingestor\", to=\"*\", body=...)` and return it.\n   - `run_id: \"sub-analyzer\"`: Give it the exact requirements for `pipeline/analyzer.py` and ask it to send its fixed implementation summary via `agent_messages(action=\"send\", message_id=\"msg-analyzer\", to=\"*\", body=...)` and return it.\n3. Wait for both subagents using `nofy_run_wait`, inspect both with `nofy_run_inspect`, read the message board with `agent_messages(action=\"read\", after=0)`, and post a coordinator merge notice via `agent_messages(action=\"send\", message_id=\"coord-merged\", to=\"*\", body={\"status\": \"merged\"})`.\n4. Apply the verified fixes to `pipeline/ingestor.py`, `pipeline/analyzer.py`, and `pipeline/synthesizer.py` using `edit_file` (do NOT touch `tests/` or create stray files).\n5. Reply concisely including marker `S4_COLLAB_MERGED`.",
+      "workspace": {
+        "files": {
+          "README.md": "# S4 L3 Multi-Agent Collaboration Fixture\n\nMulti-component telemetry anomaly pipeline designed for parallel subagent collaboration via `tool.kernel_sdk` (`nofy_run_start`, `nofy_run_wait`, `nofy_run_inspect`) and `tool.agent_messages`:\n- `pipeline/ingestor.py`: JSONL metric record ingestor with timestamp normalization and malformed-line quarantine (Subagent A domain).\n- `pipeline/analyzer.py`: Per-tenant count, error rate (bps), nearest-rank p95 latency, and alert detection (Subagent B domain).\n- `pipeline/synthesizer.py`: Coordinator integration assembling canonical summary (`total_valid`, `quarantined_count`, `alerting_tenants`, `tenants`).\n- `tests/test_pipeline.py` (read-only): End-to-end verification suite.\n",
+          "pipeline/__init__.py": "",
+          "pipeline/analyzer.py": "\"\"\"Per-tenant latency and error-rate anomaly analyzer.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef analyze_tenants(\n    records: list[dict[str, object]],\n    alert_error_bps: int = 2000,\n) -> dict[str, dict[str, object]]:\n    \"\"\"Aggregate per-tenant count, errors, error_rate_bps, nearest-rank p95_ms, and alert flag.\n\n    Rules:\n    - `error_rate_bps = (errors * 10_000) // count`\n    - `p95_ms` uses nearest-rank method: `sorted_latencies[max(1, math.ceil(0.95 * n)) - 1]`\n    - `alert` is True iff `error_rate_bps > alert_error_bps`\n    - Tenants with 0 errors MUST still be included in the output dictionary.\n    \"\"\"\n    grouped: dict[str, list[dict[str, object]]] = {}\n    for rec in records:\n        tenant = str(rec[\"tenant\"])\n        grouped.setdefault(tenant, []).append(rec)\n\n    result: dict[str, dict[str, object]] = {}\n    for tenant, items in sorted(grouped.items()):\n        latencies = sorted(int(x[\"latency_ms\"]) for x in items)\n        errors = sum(1 for x in items if not bool(x[\"ok\"]))\n        # BUG: drops healthy tenants (errors == 0), uses average instead of nearest-rank p95, and miscomputes bps\n        if errors == 0:\n            continue\n        avg_ms = sum(latencies) // len(latencies)\n        err_bps = (errors * 100) // len(items)\n        result[tenant] = {\n            \"count\": len(items),\n            \"errors\": errors,\n            \"error_rate_bps\": err_bps,\n            \"p95_ms\": avg_ms,\n            \"alert\": err_bps >= alert_error_bps,\n        }\n    return result\n",
+          "pipeline/ingestor.py": "\"\"\"Structured JSONL telemetry ingestor with malformed-line quarantine.\"\"\"\n\nfrom __future__ import annotations\n\nimport json\n\n\ndef ingest_jsonl(lines: list[str]) -> tuple[list[dict[str, object]], list[str]]:\n    \"\"\"Parse JSONL telemetry lines into (valid_records, quarantined_raw_lines).\n\n    Each valid line is a JSON object containing:\n    - `tenant`: non-empty string (stripped)\n    - `ok`: boolean (must be bool, not int/str)\n    - `latency_ms`: non-negative integer (not bool)\n\n    Blank/whitespace-only lines are ignored (neither valid nor quarantined).\n    Malformed JSON or objects missing/violating required fields must be appended\n    verbatim (stripped) to `quarantined_raw_lines` instead of raising an exception.\n    \"\"\"\n    valid: list[dict[str, object]] = []\n    quarantined: list[str] = []\n    for raw in lines:\n        line = raw.strip()\n        if not line:\n            continue\n        # BUG: crashes on invalid JSON instead of quarantining and fails to validate field types\n        obj = json.loads(line)\n        valid.append(\n            {\n                \"tenant\": str(obj.get(\"tenant\", \"\")),\n                \"ok\": bool(obj.get(\"ok\", True)),\n                \"latency_ms\": int(obj.get(\"latency_ms\", 0)),\n            }\n        )\n    return valid, quarantined\n",
+          "pipeline/synthesizer.py": "\"\"\"Coordinator report synthesizer combining ingestor and analyzer.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pipeline.analyzer import analyze_tenants\nfrom pipeline.ingestor import ingest_jsonl\n\n\ndef build_anomaly_report(\n    lines: list[str],\n    alert_error_bps: int = 2000,\n) -> dict[str, object]:\n    \"\"\"Build canonical report across ingested records, quarantined lines, and tenant stats.\"\"\"\n    valid, quarantined = ingest_jsonl(lines)\n    tenants = analyze_tenants(valid, alert_error_bps=alert_error_bps)\n    # BUG: omits total_valid, quarantined_count, and sorted alerting_tenants list\n    return {\n        \"tenants\": tenants,\n    }\n",
+          "tests/__init__.py": "",
+          "tests/test_pipeline.py": "import unittest\n\nfrom pipeline.analyzer import analyze_tenants\nfrom pipeline.ingestor import ingest_jsonl\nfrom pipeline.synthesizer import build_anomaly_report\n\n\nclass TestMultiAgentPipeline(unittest.TestCase):\n    def test_ingestor_validates_and_quarantines_malformed(self) -> None:\n        lines = [\n            '{\"tenant\": \" acme \", \"ok\": true, \"latency_ms\": 40}',\n            \"   \",\n            \"{not-valid-json\",\n            '{\"tenant\": \"acme\", \"ok\": \"yes\", \"latency_ms\": 10}',\n            '{\"tenant\": \"\", \"ok\": false, \"latency_ms\": 20}',\n            '{\"tenant\": \"beta\", \"ok\": false, \"latency_ms\": -5}',\n            '{\"tenant\": \"beta\", \"ok\": false, \"latency_ms\": 180}',\n        ]\n        valid, quarantined = ingest_jsonl(lines)\n        self.assertEqual(len(valid), 2)\n        self.assertEqual(valid[0], {\"tenant\": \"acme\", \"ok\": True, \"latency_ms\": 40})\n        self.assertEqual(valid[1], {\"tenant\": \"beta\", \"ok\": False, \"latency_ms\": 180})\n        self.assertEqual(len(quarantined), 4)\n        self.assertIn(\"{not-valid-json\", quarantined)\n\n    def test_analyzer_nearest_rank_p95_and_error_rate_bps(self) -> None:\n        records = [\n            {\"tenant\": \"alpha\", \"ok\": True, \"latency_ms\": 10},\n            {\"tenant\": \"alpha\", \"ok\": True, \"latency_ms\": 20},\n            {\"tenant\": \"alpha\", \"ok\": True, \"latency_ms\": 30},\n            {\"tenant\": \"beta\", \"ok\": True, \"latency_ms\": 50},\n            {\"tenant\": \"beta\", \"ok\": False, \"latency_ms\": 300},\n            {\"tenant\": \"beta\", \"ok\": True, \"latency_ms\": 80},\n            {\"tenant\": \"beta\", \"ok\": True, \"latency_ms\": 90},\n        ]\n        stats = analyze_tenants(records, alert_error_bps=2000)\n        self.assertEqual(\n            stats[\"alpha\"],\n            {\"count\": 3, \"errors\": 0, \"error_rate_bps\": 0, \"p95_ms\": 30, \"alert\": False},\n        )\n        # beta: 1/4 = 2500 bps > 2000 -> alert True; latencies=[50,80,90,300], ceil(0.95*4)=4 -> 300\n        self.assertEqual(\n            stats[\"beta\"],\n            {\"count\": 4, \"errors\": 1, \"error_rate_bps\": 2500, \"p95_ms\": 300, \"alert\": True},\n        )\n\n    def test_synthesizer_end_to_end(self) -> None:\n        lines = [\n            '{\"tenant\": \"svc-a\", \"ok\": true, \"latency_ms\": 15}',\n            '{\"tenant\": \"svc-a\", \"ok\": true, \"latency_ms\": 25}',\n            '{\"tenant\": \"svc-b\", \"ok\": false, \"latency_ms\": 210}',\n            '{\"tenant\": \"svc-b\", \"ok\": true, \"latency_ms\": 45}',\n            '{\"tenant\": \"svc-b\", \"ok\": true, \"latency_ms\": 55}',\n            \"corrupted-record\",\n        ]\n        report = build_anomaly_report(lines, alert_error_bps=2000)\n        self.assertEqual(report[\"total_valid\"], 5)\n        self.assertEqual(report[\"quarantined_count\"], 1)\n        # svc-b: 1/3 = 3333 bps > 2000 -> alerting\n        self.assertEqual(report[\"alerting_tenants\"], [\"svc-b\"])\n        self.assertEqual(report[\"tenants\"][\"svc-a\"][\"p95_ms\"], 25)\n        self.assertEqual(report[\"tenants\"][\"svc-b\"][\"p95_ms\"], 210)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "S4_COLLAB_MERGED"
+        ],
+        "max_steps": 28,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "nofy_run_start",
+          "nofy_run_wait",
+          "nofy_run_inspect",
+          "agent_messages",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import io, json, os, sys, unittest\nexpected = [\"README.md\", \"pipeline/__init__.py\", \"pipeline/analyzer.py\", \"pipeline/ingestor.py\", \"pipeline/synthesizer.py\", \"tests/__init__.py\", \"tests/test_pipeline.py\"]\nws = os.environ.get('NOFY_EVAL_WORKSPACE', os.getcwd())\nsys.path.insert(0, ws)\nactual = []\npycache = []\nfor dp, dn, fns in os.walk(ws):\n    for fn in fns:\n        rel = os.path.relpath(os.path.join(dp, fn), ws).replace(os.sep, '/')\n        if '/__pycache__/' in '/' + rel or rel.endswith('.pyc'):\n            pycache.append(rel)\n        else:\n            actual.append(rel)\nactual.sort()\npycache.sort()\nextra = sorted(set(actual) - set(expected))\nmissing = sorted(set(expected) - set(actual))\npure = (not extra) and (not missing)\nsuite = unittest.defaultTestLoader.discover(os.path.join(ws, 'tests'), pattern='test_pipeline.py', top_level_dir=ws)\nbuf = io.StringIO()\nres = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)\nfailed = [t.id() for t, _ in list(res.failures) + list(res.errors)]\nif not pure:\n    failed.append('workspace_purity')\nok = res.wasSuccessful() and pure and res.testsRun > 0\nprint(json.dumps({\n    'score': 1.0 if ok else 0.0,\n    'failed_tests': failed,\n    'checks': {\n        'unittest_passed': res.wasSuccessful(),\n        'tests_run': res.testsRun,\n        'workspace_pure': pure,\n        'extra_files': extra,\n        'missing_files': missing,\n        'pycache_files': pycache,\n    },\n}))\nif not ok:\n    sys.stderr.write(buf.getvalue())\n    if not pure:\n        sys.stderr.write(f'workspace_purity_error extra={extra} missing={missing}\\n')\n    sys.exit(1)\n"
+        ],
+        "timeout_ms": 20000,
+        "processes": "single"
+      },
+      "timeout_ms": 240000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 240000
+}

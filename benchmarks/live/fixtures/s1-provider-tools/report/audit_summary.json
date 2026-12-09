@@ -1,0 +1,13 @@
+{
+  "status": "PENDING",
+  "marker": "",
+  "source_used": "",
+  "legacy_missing_recovered": false,
+  "row_count": 0,
+  "total_requests": 0,
+  "total_errors": 0,
+  "total_revenue_cents": 0,
+  "sla_breaches": [],
+  "error_rate_breaches": [],
+  "top_revenue_region": ""
+}

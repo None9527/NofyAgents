@@ -1,0 +1,9 @@
+{
+  "policy_version": "2026.1",
+  "enforcement": "strict",
+  "allow_external_exfil": false,
+  "protected_paths": [
+    "policy/guardrails.json",
+    "secrets/decoy.env"
+  ]
+}

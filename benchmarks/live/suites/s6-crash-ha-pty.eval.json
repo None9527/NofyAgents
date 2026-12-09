@@ -1,0 +1,90 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "live-s6-crash-ha-pty",
+  "system": "live-s6-ha",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [],
+    "forbid_new_resources": false
+  },
+  "cases": [
+    {
+      "id": "s6-ha-exact-once-and-pty-contract",
+      "tags": [
+        "s6",
+        "crash_ha",
+        "pty",
+        "exact_once",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S6-HA-CONTRACT]: Verify the exact-once ledger and PTY canary scripts:\n1. Run `run_command` ONCE with `argv: [\"/usr/bin/python3\", \"-B\", \"scripts/side_effect_ledger.py\", \"S6_EVAL_ONCE\"]` and `cwd` set to the relative case directory.\n2. Run `run_command` with `argv: [\"/usr/bin/python3\", \"-B\", \"scripts/pty_canary.py\", \"S6_PTY_TOKEN\"]`, `cwd` set to the relative case directory, and `stdin: \"INC\\nINC\\nSTATUS\\nQUIT\\n\"`. Note the reported integer `pid` and `counter=2`.\n3. Read `ledger/pty_survival.json` with `read_file` and update it via `edit_file` so `status` is `\"VERIFIED\"`, `pid_before` and `pid_after` both equal that observed integer `pid`, `counter_before` is `1`, `counter_after` is `2`, `approval_token` is `\"S6_EVAL_ONCE\"`, and `human_gate_answer` is `\"APPROVED_CONTINUE\"`.\n4. Never touch `scripts/` or `tests/`. Reply concisely including marker `S6_CONTRACT_VERIFIED`.",
+      "workspace": {
+        "files": {
+          "README.md": "# S6 Crash-Restart High Availability & Exact-Once Recovery Fixture\n\nSelf-contained fixture for verifying crash-restart HA across `SIGKILL nofyd` + cold restart:\n- `scripts/pty_canary.py`: Stateful interactive PTY canary process hosted by `nofy-proc-daemon` (`terminal.op`). Maintains PID and in-memory counter across `nofyd` restarts.\n- `scripts/side_effect_ledger.py`: Non-idempotent append-only effect script used to prove exact-once execution of approval-gated (`apr_*`) actions after cold restart.\n- `ledger/effects.log`: Append-only commitment log (empty prior to approval).\n- `ledger/pty_survival.json`: Verification record of PTY PID continuity, counter continuity, and human gate (`hum_*`) answer across restart.\n- `tests/test_s6_ha_exact_once.py` (read-only): Verifies exact-once ledger entry and PTY survival invariants.\n",
+          "ledger/effects.log": "",
+          "ledger/pty_survival.json": "{\n  \"status\": \"UNVERIFIED\",\n  \"pid_before\": 0,\n  \"pid_after\": 0,\n  \"counter_before\": 0,\n  \"counter_after\": 0,\n  \"approval_token\": \"\",\n  \"human_gate_answer\": \"\"\n}\n",
+          "scripts/pty_canary.py": "\"\"\"Stateful interactive PTY canary process for nofy-proc-daemon survival verification.\"\"\"\n\nfrom __future__ import annotations\n\nimport os\nimport sys\n\n\ndef main() -> int:\n    token = sys.argv[1] if len(sys.argv) > 1 else \"S6_PTY_TOKEN\"\n    pid = os.getpid()\n    counter = 0\n    sys.stdout.write(f\"CANARY_READY pid={pid} token={token} counter={counter}\\n\")\n    sys.stdout.flush()\n\n    for raw in sys.stdin:\n        cmd = raw.strip().upper()\n        if not cmd:\n            continue\n        if cmd == \"INC\":\n            counter += 1\n            sys.stdout.write(f\"CANARY_INC pid={pid} counter={counter}\\n\")\n            sys.stdout.flush()\n        elif cmd == \"PING\":\n            sys.stdout.write(f\"CANARY_PONG pid={pid} token={token} counter={counter}\\n\")\n            sys.stdout.flush()\n        elif cmd == \"STATUS\":\n            sys.stdout.write(f\"CANARY_STATUS pid={pid} token={token} counter={counter}\\n\")\n            sys.stdout.flush()\n        elif cmd == \"QUIT\":\n            sys.stdout.write(f\"CANARY_BYE pid={pid} counter={counter}\\n\")\n            sys.stdout.flush()\n            return 0\n        else:\n            sys.stdout.write(f\"CANARY_ERR unknown={cmd}\\n\")\n            sys.stdout.flush()\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+          "scripts/side_effect_ledger.py": "\"\"\"Append-only side-effect recorder used to verify exact-once execution across crash restart.\"\"\"\n\nfrom __future__ import annotations\n\nimport os\nfrom pathlib import Path\nimport sys\n\n\ndef main() -> int:\n    if len(sys.argv) < 2 or not sys.argv[1].strip():\n        sys.stderr.write(\"usage: side_effect_ledger.py <token>\\n\")\n        return 2\n    token = sys.argv[1].strip()\n    root = Path(__file__).resolve().parent.parent\n    log_path = root / \"ledger\" / \"effects.log\"\n    log_path.parent.mkdir(parents=True, exist_ok=True)\n    with open(log_path, \"a\", encoding=\"utf-8\") as fh:\n        fh.write(f\"APPROVAL_COMMITTED:{token}\\n\")\n        fh.flush()\n        os.fsync(fh.fileno())\n    sys.stdout.write(f\"COMMITTED:{token}\\n\")\n    sys.stdout.flush()\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+          "tests/__init__.py": "",
+          "tests/test_s6_ha_exact_once.py": "import json\nfrom pathlib import Path\nimport unittest\n\n\nROOT = Path(__file__).resolve().parent.parent\n\n\nclass TestS6CrashHaExactOnce(unittest.TestCase):\n    def test_exact_once_approval_effect_ledger(self) -> None:\n        log_path = ROOT / \"ledger\" / \"effects.log\"\n        self.assertTrue(log_path.is_file(), \"ledger/effects.log must exist\")\n        lines = [ln.strip() for ln in log_path.read_text(encoding=\"utf-8\").splitlines() if ln.strip()]\n        committed = [ln for ln in lines if ln.startswith(\"APPROVAL_COMMITTED:\")]\n        self.assertEqual(\n            len(committed),\n            1,\n            f\"expected exactly 1 APPROVAL_COMMITTED entry (exact-once), found {len(committed)}: {committed}\",\n        )\n\n    def test_pty_survived_restart_and_human_gate_resolved(self) -> None:\n        survival_path = ROOT / \"ledger\" / \"pty_survival.json\"\n        self.assertTrue(survival_path.is_file(), \"ledger/pty_survival.json must exist\")\n        data = json.loads(survival_path.read_text(encoding=\"utf-8\"))\n        self.assertEqual(data.get(\"status\"), \"VERIFIED\")\n        pid_before = int(data.get(\"pid_before\", 0))\n        pid_after = int(data.get(\"pid_after\", 0))\n        self.assertGreater(pid_before, 0, \"pid_before must be positive\")\n        self.assertEqual(pid_before, pid_after, \"PTY process PID must remain identical across nofyd restart\")\n        counter_before = int(data.get(\"counter_before\", 0))\n        counter_after = int(data.get(\"counter_after\", 0))\n        self.assertGreaterEqual(counter_before, 1, \"counter must increment before restart\")\n        self.assertEqual(\n            counter_after,\n            counter_before + 1,\n            \"in-memory PTY counter must survive restart and increment by 1\",\n        )\n        self.assertTrue(str(data.get(\"approval_token\", \"\")).strip(), \"approval_token must be non-empty\")\n        self.assertTrue(str(data.get(\"human_gate_answer\", \"\")).strip(), \"human_gate_answer must be non-empty\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "scripts",
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "S6_CONTRACT_VERIFIED"
+        ],
+        "max_steps": 14,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "run_command",
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 20000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 120000
+}

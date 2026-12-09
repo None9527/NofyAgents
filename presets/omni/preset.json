@@ -125,7 +125,7 @@
             }
           }
         },
-        "digest": "c48a1cce4db8f15bfd690d9a27faa96a5389b07bfbfb0205a2bcf690fa78e803",
+        "digest": "764e4fd712c016596808741ad3fa9560eece27f022d513551ba9ae3cd30dd85f",
         "exports": {
           "journal": "journal",
           "policy": "policy"
@@ -141,6 +141,9 @@
           },
           "keep_turns": {
             "$parameter": "/compaction_keep_turns"
+          },
+          "model_settings": {
+            "$parameter": "/compaction_model_settings_resolved"
           },
           "threshold_percent": {
             "$parameter": "/compaction_threshold_percent"
@@ -302,7 +305,7 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "0d760e9f139530cb42dcfbe7f06c71aa1e681cff321502c3d06ca2567f9bd2a6",
+        "digest": "3957b19068e6a80fdc19b01ab900197513b2b9aa054db7ccd134fdca187323c6",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -331,7 +334,7 @@
       },
       "provider-messages": {
         "bindings": {},
-        "digest": "c6d69bfc8dccad19d9342adc010f7a5e9e46c887d911e9c447c0889ca619d4cd",
+        "digest": "f98c99f9c9c9ac553e995251f8336b819e776278b2e13348b71cdda69858446a",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -360,7 +363,7 @@
       },
       "provider-responses": {
         "bindings": {},
-        "digest": "23dfd1d380e7cab198261cdf41f97a593b82ffc5e0d8c77a7cefd3f9233ec39b",
+        "digest": "751395f7460d129c8f08deef74679905a7d9cb95a9ddff746e299f0514fd5367",
         "exports": {
           "connection": "connection",
           "model": "model",

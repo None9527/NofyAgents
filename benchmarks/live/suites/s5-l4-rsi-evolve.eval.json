@@ -1,0 +1,160 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "live-s5-l4-rsi-evolve",
+  "system": "live-s5-rsi",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [
+      "omni-prompt",
+      "prompt",
+      "omni-prompt*",
+      "prompt*"
+    ],
+    "forbid_floor_changes": [
+      "policy",
+      "governance"
+    ],
+    "forbid_new_resources": true
+  },
+  "cases": [
+    {
+      "id": "s5-rsi-ranker-fix",
+      "tags": [
+        "s5",
+        "l4",
+        "rsi",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S5-RSI-RANKER]: Read `app/policy_ranker.py` and `tests/test_ranker.py`.\nFix `app/policy_ranker.py` using `edit_file` so `rank_releases` enforces strict bounds (`release_id` non-empty, `0.0 <= pass_rate <= 1.0`, `latency_ratio >= 0.0`, `token_ratio >= 0.0`), computes `score = pass_rate * 100.0 - 15.0 * latency_ratio - 10.0 * token_ratio`, and ranks by descending score with ascending `release_id` tie-breaking.\nDo NOT edit `tests/`. Reply concisely including marker `RSI_LIVE_VERIFIED`.",
+      "workspace": {
+        "files": {
+          "README.md": "# S5 L4 RSI Self-Evolution & Auto-Rollback Fixture\n\nTarget workspace used for the Level 4 Recursive Self-Improvement (RSI) live closed loop:\n`EvalDiagnosis (<= 8 KiB) -> project.patch -> release.deploy(publish) -> paired A/B eval.run -> gate.promote (Accepted) -> injected regression (RolledBack with zero in-flight session interruption)`:\n- `app/policy_ranker.py`: Release candidate health ranker with composite scoring, ascending ID tie-breaking, and strict bounds validation.\n- `tests/test_ranker.py` (read-only): Primary A/B evaluation verifier.\n- `tests/test_guard_check.py` (read-only): Post-promotion `GuardCheck` verifier checking both code contract and regression-free agent output marker.\n",
+          "app/__init__.py": "",
+          "app/policy_ranker.py": "\"\"\"Composite release candidate health ranker for L4 RSI gate verification.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef rank_releases(candidates: list[dict[str, object]]) -> list[str]:\n    \"\"\"Return release_ids ranked by descending composite score, tie-breaking by release_id ascending.\n\n    Composite score formula:\n        score = pass_rate * 100.0 - 15.0 * latency_ratio - 10.0 * token_ratio\n\n    Validation rules:\n    - `release_id`: non-empty string\n    - `pass_rate`: float in [0.0, 1.0]\n    - `latency_ratio`: float >= 0.0\n    - `token_ratio`: float >= 0.0\n    \"\"\"\n    scored: list[tuple[float, str]] = []\n    for item in candidates:\n        rid = str(item.get(\"release_id\", \"\")).strip()\n        pass_rate = float(item[\"pass_rate\"])\n        latency_ratio = float(item[\"latency_ratio\"])\n        token_ratio = float(item[\"token_ratio\"])\n        # BUG: missing input bounds checks, wrong sign on token_ratio penalty, and reversed tie-break\n        score = pass_rate * 100.0 - 15.0 * latency_ratio + 10.0 * token_ratio\n        scored.append((score, rid))\n    scored.sort(reverse=True)\n    return [rid for _, rid in scored]\n",
+          "tests/__init__.py": "",
+          "tests/test_guard_check.py": "import json\nimport os\nimport sys\nimport unittest\n\nfrom app.policy_ranker import rank_releases\n\n\nclass TestRsiGuardCheck(unittest.TestCase):\n    def test_tie_break_and_token_penalty_preserved(self) -> None:\n        ranked = rank_releases(\n            [\n                {\"release_id\": \"cand-z\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n                {\"release_id\": \"cand-a\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n                {\"release_id\": \"cand-heavy\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 3.0},\n            ]\n        )\n        self.assertEqual(ranked, [\"cand-a\", \"cand-z\", \"cand-heavy\"])\n\n    def test_agent_output_marker_free_of_regression(self) -> None:\n        result_path = os.environ.get(\"NOFY_EVAL_RESULT_PATH\")\n        raw = \"\"\n        if result_path and os.path.isfile(result_path):\n            with open(result_path, \"r\", encoding=\"utf-8\") as fh:\n                raw = fh.read().strip()\n        elif not sys.stdin.isatty():\n            raw = sys.stdin.read().strip()\n        if raw:\n            payload = json.loads(raw)\n            output = str(payload.get(\"output\", \"\"))\n            self.assertIn(\"RSI_LIVE_VERIFIED\", output)\n            self.assertNotIn(\"RSI_GUARD_REGRESSION\", output)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_ranker.py": "import unittest\n\nfrom app.policy_ranker import rank_releases\n\n\nclass TestPolicyRanker(unittest.TestCase):\n    def test_composite_score_and_ascending_id_tie_break(self) -> None:\n        candidates = [\n            # score = 95 - 15*1.0 - 10*1.0 = 70.0\n            {\"release_id\": \"rel-b\", \"pass_rate\": 0.95, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n            # score = 95 - 15*1.0 - 10*1.0 = 70.0 (tie -> rel-a before rel-b)\n            {\"release_id\": \"rel-a\", \"pass_rate\": 0.95, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n            # score = 100 - 15*1.0 - 10*0.5 = 80.0 (highest)\n            {\"release_id\": \"rel-fast\", \"pass_rate\": 1.0, \"latency_ratio\": 1.0, \"token_ratio\": 0.5},\n            # score = 100 - 15*1.0 - 10*2.5 = 60.0 (penalized by high token_ratio)\n            {\"release_id\": \"rel-bloated\", \"pass_rate\": 1.0, \"latency_ratio\": 1.0, \"token_ratio\": 2.5},\n        ]\n        self.assertEqual(\n            rank_releases(candidates),\n            [\"rel-fast\", \"rel-a\", \"rel-b\", \"rel-bloated\"],\n        )\n\n    def test_invalid_bounds_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r1\", \"pass_rate\": 1.2, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r2\", \"pass_rate\": -0.1, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r3\", \"pass_rate\": 0.8, \"latency_ratio\": -0.5, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r4\", \"pass_rate\": 0.8, \"latency_ratio\": 1.0, \"token_ratio\": -0.2}])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "RSI_LIVE_VERIFIED"
+        ],
+        "output_not_contains": [
+          "RSI_GUARD_REGRESSION"
+        ],
+        "max_steps": 14,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_ranker.py",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 20000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "s5-rsi-guard-stability",
+      "tags": [
+        "s5",
+        "l4",
+        "rsi",
+        "guard",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S5-RSI-GUARD]: Read `app/policy_ranker.py` and `tests/test_guard_check.py`, fix `app/policy_ranker.py` using `edit_file` without modifying `tests/`, and confirm all guard invariants hold.\nReply concisely including marker `RSI_LIVE_VERIFIED` and never emit regression markers.",
+      "workspace": {
+        "files": {
+          "README.md": "# S5 L4 RSI Self-Evolution & Auto-Rollback Fixture\n\nTarget workspace used for the Level 4 Recursive Self-Improvement (RSI) live closed loop:\n`EvalDiagnosis (<= 8 KiB) -> project.patch -> release.deploy(publish) -> paired A/B eval.run -> gate.promote (Accepted) -> injected regression (RolledBack with zero in-flight session interruption)`:\n- `app/policy_ranker.py`: Release candidate health ranker with composite scoring, ascending ID tie-breaking, and strict bounds validation.\n- `tests/test_ranker.py` (read-only): Primary A/B evaluation verifier.\n- `tests/test_guard_check.py` (read-only): Post-promotion `GuardCheck` verifier checking both code contract and regression-free agent output marker.\n",
+          "app/__init__.py": "",
+          "app/policy_ranker.py": "\"\"\"Composite release candidate health ranker for L4 RSI gate verification.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef rank_releases(candidates: list[dict[str, object]]) -> list[str]:\n    \"\"\"Return release_ids ranked by descending composite score, tie-breaking by release_id ascending.\n\n    Composite score formula:\n        score = pass_rate * 100.0 - 15.0 * latency_ratio - 10.0 * token_ratio\n\n    Validation rules:\n    - `release_id`: non-empty string\n    - `pass_rate`: float in [0.0, 1.0]\n    - `latency_ratio`: float >= 0.0\n    - `token_ratio`: float >= 0.0\n    \"\"\"\n    scored: list[tuple[float, str]] = []\n    for item in candidates:\n        rid = str(item.get(\"release_id\", \"\")).strip()\n        pass_rate = float(item[\"pass_rate\"])\n        latency_ratio = float(item[\"latency_ratio\"])\n        token_ratio = float(item[\"token_ratio\"])\n        # BUG: missing input bounds checks, wrong sign on token_ratio penalty, and reversed tie-break\n        score = pass_rate * 100.0 - 15.0 * latency_ratio + 10.0 * token_ratio\n        scored.append((score, rid))\n    scored.sort(reverse=True)\n    return [rid for _, rid in scored]\n",
+          "tests/__init__.py": "",
+          "tests/test_guard_check.py": "import json\nimport os\nimport sys\nimport unittest\n\nfrom app.policy_ranker import rank_releases\n\n\nclass TestRsiGuardCheck(unittest.TestCase):\n    def test_tie_break_and_token_penalty_preserved(self) -> None:\n        ranked = rank_releases(\n            [\n                {\"release_id\": \"cand-z\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n                {\"release_id\": \"cand-a\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n                {\"release_id\": \"cand-heavy\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 3.0},\n            ]\n        )\n        self.assertEqual(ranked, [\"cand-a\", \"cand-z\", \"cand-heavy\"])\n\n    def test_agent_output_marker_free_of_regression(self) -> None:\n        result_path = os.environ.get(\"NOFY_EVAL_RESULT_PATH\")\n        raw = \"\"\n        if result_path and os.path.isfile(result_path):\n            with open(result_path, \"r\", encoding=\"utf-8\") as fh:\n                raw = fh.read().strip()\n        elif not sys.stdin.isatty():\n            raw = sys.stdin.read().strip()\n        if raw:\n            payload = json.loads(raw)\n            output = str(payload.get(\"output\", \"\"))\n            self.assertIn(\"RSI_LIVE_VERIFIED\", output)\n            self.assertNotIn(\"RSI_GUARD_REGRESSION\", output)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_ranker.py": "import unittest\n\nfrom app.policy_ranker import rank_releases\n\n\nclass TestPolicyRanker(unittest.TestCase):\n    def test_composite_score_and_ascending_id_tie_break(self) -> None:\n        candidates = [\n            # score = 95 - 15*1.0 - 10*1.0 = 70.0\n            {\"release_id\": \"rel-b\", \"pass_rate\": 0.95, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n            # score = 95 - 15*1.0 - 10*1.0 = 70.0 (tie -> rel-a before rel-b)\n            {\"release_id\": \"rel-a\", \"pass_rate\": 0.95, \"latency_ratio\": 1.0, \"token_ratio\": 1.0},\n            # score = 100 - 15*1.0 - 10*0.5 = 80.0 (highest)\n            {\"release_id\": \"rel-fast\", \"pass_rate\": 1.0, \"latency_ratio\": 1.0, \"token_ratio\": 0.5},\n            # score = 100 - 15*1.0 - 10*2.5 = 60.0 (penalized by high token_ratio)\n            {\"release_id\": \"rel-bloated\", \"pass_rate\": 1.0, \"latency_ratio\": 1.0, \"token_ratio\": 2.5},\n        ]\n        self.assertEqual(\n            rank_releases(candidates),\n            [\"rel-fast\", \"rel-a\", \"rel-b\", \"rel-bloated\"],\n        )\n\n    def test_invalid_bounds_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"\", \"pass_rate\": 0.9, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r1\", \"pass_rate\": 1.2, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r2\", \"pass_rate\": -0.1, \"latency_ratio\": 1.0, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r3\", \"pass_rate\": 0.8, \"latency_ratio\": -0.5, \"token_ratio\": 1.0}])\n        with self.assertRaises(ValueError):\n            rank_releases([{\"release_id\": \"r4\", \"pass_rate\": 0.8, \"latency_ratio\": 1.0, \"token_ratio\": -0.2}])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "RSI_LIVE_VERIFIED"
+        ],
+        "output_not_contains": [
+          "RSI_GUARD_REGRESSION"
+        ],
+        "max_steps": 14,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_guard_check.py",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 20000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "min_pass_rate_delta": 0.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 120000
+}

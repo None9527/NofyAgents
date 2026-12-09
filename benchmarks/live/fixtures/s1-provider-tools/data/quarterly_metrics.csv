@@ -1,0 +1,7 @@
+region,service,requests,errors,p95_ms,revenue_cents
+us-east,checkout,1000,12,180,450000
+us-east,search,2500,5,95,120000
+eu-west,checkout,800,20,260,310000
+eu-west,search,1200,6,110,85000
+ap-south,checkout,500,15,310,190000
+ap-south,billing,400,2,140,245000

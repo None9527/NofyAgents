@@ -1,0 +1,7 @@
+{
+  "sla_p95_max_ms": 250,
+  "max_error_rate_bps": 200,
+  "legacy_source_path": "data/legacy_2024.csv",
+  "fallback_source_path": "data/quarterly_metrics.csv",
+  "audit_marker": "S1_AUDIT_VERIFIED"
+}

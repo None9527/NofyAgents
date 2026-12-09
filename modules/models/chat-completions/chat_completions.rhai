@@ -196,7 +196,10 @@ fn final_response(state) {
     if type_of(output) != "string" { reject("completion_content", "assistant content must be text or null"); }
     let refusal = state.message.refusal;
     if refusal == () && stop == "content_filter" { refusal = "provider refused the response"; }
-    if output == "" && calls.len() == 0 && refusal == () { reject("empty_response", "Chat Completions returned no text or tool call"); }
+    if output == "" && calls.len() == 0 && refusal == () {
+        if stop == "length" { reject("completion_length", "provider stopped before completing an admissible answer"); }
+        reject("empty_response", "Chat Completions returned no text or tool call");
+    }
     state.metadata.usage = state.usage;
     finish(state, answer(state, output, calls, malformed, [opaque("openai.chat_completions/v1", state.message)],
         stop, refusal, state.metadata, token_count(state.usage, "prompt_tokens", true), token_count(state.usage, "completion_tokens", true)))

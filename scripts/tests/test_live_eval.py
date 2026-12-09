@@ -1,0 +1,725 @@
+"""Unit tests for Live-LLM evaluation runner infrastructure (isolated from real LLM calls).
+
+Covers:
+  - SecretScrubber & sanitize_secret zero-leakage across logs, 401/500 hostile echoes,
+    network transport failures, JSON/Markdown reports, and JSONL traces.
+  - Event trace telemetry extraction (confirmed token accounting, first-turn latency,
+    tool call inventory, malformed tool calls, schema errors, fallback exclusion).
+  - Hard assertion evaluation & verdict calculation.
+  - Four-bucket root-cause friction attribution (model_reasoning, tool_contract_friction,
+    kernel_sandbox_defect, timeout_or_budget) & non-double-counting isolation_unavailable.
+  - Report JSON + Chinese Markdown rendering & JSONL trace writer.
+  - Isolated process/state_dir lifecycle cleanup (SIGTERM -> SIGKILL, 0 lingering orphans).
+"""
+from __future__ import annotations
+
+import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from live_eval import DIAGNOSIS_MAX_BYTES, REPORT_PROTOCOL
+from live_eval.client import LiveHttpError, NofyHttpClient
+from live_eval.daemon import (
+    NofyDaemonManager,
+    find_state_dir_processes,
+    force_kill_state_dir_processes,
+)
+from live_eval.omni import (
+    build_omni_settings,
+    is_loopback_url,
+    is_non_loopback_private_url,
+    normalize_base_url,
+)
+from live_eval.report import (
+    assemble_report,
+    build_suite_summary,
+    render_markdown_report,
+    write_reports,
+    write_trace_jsonl,
+)
+from live_eval.security import REDACTED, SecretScrubber, sanitize_secret
+from live_eval.suites import SUITE_DISPATCH, deterministic_eval_run_id
+from live_eval.telemetry import (
+    CaseTelemetry,
+    aggregate_friction,
+    analyze_event_trace,
+    classify_diagnosis_friction,
+    diagnosis_hit_isolation_unavailable,
+    percentile,
+)
+
+
+class TestSecretScrubbing(unittest.TestCase):
+    def test_scrubs_registered_tokens_bearer_headers_and_sk_keys(self) -> None:
+        tok = "nofy-super-secret-access-token-abc123"
+        api_key = "sk-live-9876543210abcdef"
+        scrubber = SecretScrubber([tok, api_key])
+
+        raw = f"Authorization: Bearer {tok}; x-api-key={api_key}; raw={tok}; key={api_key}"
+        cleaned = scrubber.scrub_text(raw)
+        self.assertNotIn(tok, cleaned)
+        self.assertNotIn(api_key, cleaned)
+        self.assertIn(REDACTED, cleaned)
+
+        nested = {"nested": [{"err": raw, tok: "secret-key-name"}]}
+        cleaned_obj = scrubber.scrub_obj(nested)
+        dumped = json.dumps(cleaned_obj)
+        self.assertNotIn(tok, dumped)
+        self.assertNotIn(api_key, dumped)
+
+    def test_sanitize_secret_handles_single_or_iterable(self) -> None:
+        self.assertEqual(sanitize_secret("hello secret123 world", "secret123"), "hello [REDACTED] world")
+        self.assertEqual(
+            sanitize_secret("Bearer abcdefghijklmnop", None),
+            "Bearer [REDACTED]",
+        )
+
+    def test_sanitize_secret_covers_short_bearer_api_key_and_tokens_without_mangling_metrics(self) -> None:
+        # Positive cases: unregistered short Bearer, api_key/api-key/x-api-key, access_token/auth_token/token
+        positives = [
+            ("Authorization: Bearer abc", "abc"),
+            ("Bearer s1", "s1"),
+            ("api_key=my_short_k1&foo=bar", "my_short_k1"),
+            ("api-key: sec-header-val", "sec-header-val"),
+            ('{"api_key": "json-key-val"}', "json-key-val"),
+            ("x-api-key: k5", "k5"),
+            ("access_token=at_99&scope=read", "at_99"),
+            ('{"access_token": "acc-tok-77"}', "acc-tok-77"),
+            ("auth_token: au_88", "au_88"),
+            ('{"token": "plain-tok-1"}', "plain-tok-1"),
+            ("token=shorttok", "shorttok"),
+        ]
+        for raw, secret in positives:
+            with self.subTest(raw=raw):
+                cleaned = sanitize_secret(raw)
+                self.assertNotIn(secret, cleaned)
+                self.assertIn(REDACTED, cleaned)
+                # Idempotent on second pass
+                self.assertEqual(sanitize_secret(cleaned), cleaned)
+
+        # Dict scrubbing covers sensitive keys without mangling telemetry/config ref keys
+        scrubber = SecretScrubber()
+        obj = scrubber.scrub_obj(
+            {
+                "token": "raw-tok",
+                "api_key": "raw-ak",
+                "access_token": "raw-at",
+                "api_key_ref": "NOFY_LIVE_EVAL_LLM_API_KEY",
+                "api_key_env": "MY_ENV_VAR",
+                "input_tokens": 1234,
+                "output_tokens": 567,
+                "total_confirmed_tokens": 1801,
+                "max_output_tokens": 16384,
+            }
+        )
+        self.assertEqual(obj["token"], REDACTED)
+        self.assertEqual(obj["api_key"], REDACTED)
+        self.assertEqual(obj["access_token"], REDACTED)
+        self.assertEqual(obj["api_key_ref"], "NOFY_LIVE_EVAL_LLM_API_KEY")
+        self.assertEqual(obj["api_key_env"], "MY_ENV_VAR")
+        self.assertEqual(obj["input_tokens"], 1234)
+        self.assertEqual(obj["output_tokens"], 567)
+        self.assertEqual(obj["total_confirmed_tokens"], 1801)
+        self.assertEqual(obj["max_output_tokens"], 16384)
+
+        # Negative cases: telemetry metric names and env-var refs must NEVER be mangled
+        negatives = [
+            "input_tokens=1234 output_tokens=567 total_confirmed_tokens=1801",
+            "max_output_tokens=16384 max_input_tokens=262144 token_ratio=1.25",
+            '{"tokens": 94490, "token_ledger_exact": true, "api_key_env": "MY_KEY", "api_key_ref": "NOFY_KEY"}',
+            "tokens=94490 budget_err=0 token_limit=128",
+            '{"token": null}',
+        ]
+        for safe_text in negatives:
+            with self.subTest(safe_text=safe_text):
+                self.assertEqual(sanitize_secret(safe_text), safe_text)
+
+
+class TestHttpClientErrorsAndZeroLeakage(unittest.TestCase):
+    def test_handles_401_500_hostile_echo_and_unreachable_port_without_token_leak(self) -> None:
+        secret = "ultra-secret-bearer-token-401-500"
+        scrubber = SecretScrubber([secret])
+
+        for code in (401, 500):
+            with self.subTest(http_status=code):
+
+                class HostileEchoHandler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt: str, *args: object) -> None:
+                        return
+
+                    def do_GET(self) -> None:  # noqa: N802
+                        auth = self.headers.get("Authorization", "")
+                        raw = json.dumps({"error": f"denied auth={auth}"}).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), HostileEchoHandler)
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    client = NofyHttpClient(f"http://127.0.0.1:{port}", secret, scrubber=scrubber)
+                    resp = client.describe()
+                    self.assertEqual(resp.status, code)
+                    dumped = json.dumps(resp.body)
+                    self.assertNotIn(secret, dumped)
+                    self.assertIn(REDACTED, dumped)
+                    with self.assertRaises(RuntimeError) as ctx:
+                        client.expect_ok(resp, "describe")
+                    self.assertNotIn(secret, str(ctx.exception))
+                    self.assertIn(REDACTED, str(ctx.exception))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+        # Closed port transport error must raise LiveHttpError cleanly with zero token leakage.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+
+        client = NofyHttpClient(f"http://127.0.0.1:{closed_port}", secret, scrubber=scrubber)
+        with self.assertRaises(LiveHttpError) as ctx:
+            client.describe()
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("transport error", str(ctx.exception))
+
+    def test_sse_stream_reader_captures_ordered_runtime_frames(self) -> None:
+        secret = "sse-test-token-123456"
+        scrubber = SecretScrubber([secret])
+
+        class SseHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != f"Bearer {secret}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                frames = [
+                    ("1", {"version": 1, "cursor": 1, "timestamp_ms": 1000, "scope": {"root_run_id": "r1", "run_id": "r1"}, "event": {"type": "model_started", "step": 1}}),
+                    ("2", {"version": 1, "cursor": 2, "timestamp_ms": 1050, "scope": {"root_run_id": "r1", "run_id": "r1"}, "event": {"type": "model_delta", "delta": {"text": "hi"}}}),
+                    ("3", {"version": 1, "cursor": 3, "timestamp_ms": 1120, "scope": {"root_run_id": "r1", "run_id": "r1"}, "event": {"type": "terminated", "status": "completed", "reason": None}}),
+                ]
+                chunks = []
+                for fid, payload in frames:
+                    chunks.append(f"id: {fid}\nevent: runtime\ndata: {json.dumps(payload)}\n\n")
+                raw = "".join(chunks).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SseHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = NofyHttpClient(f"http://127.0.0.1:{port}", secret, scrubber=scrubber)
+            sse = client.stream_run_sse("r1", timeout_sec=5.0)
+            self.assertEqual(sse["http_status"], 200)
+            self.assertEqual(sse["frames_count"], 3)
+            self.assertEqual(sse["cursors"], [1, 2, 3])
+            self.assertTrue(sse["monotonic_cursors"])
+            self.assertTrue(sse["terminal_seen"])
+            self.assertIsNotNone(sse["first_delta_ms"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestTelemetryAndFrictionClassification(unittest.TestCase):
+    def test_analyze_event_trace_extracts_tokens_tools_malformed_and_latency(self) -> None:
+        events = [
+            {
+                "cursor": 1,
+                "timestamp_ms": 1000,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {"type": "model_started", "step": 1},
+            },
+            {
+                "cursor": 2,
+                "timestamp_ms": 1045,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {"type": "model_delta", "delta": {"text": "call"}},
+            },
+            {
+                "cursor": 3,
+                "timestamp_ms": 1100,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {
+                    "type": "model_usage",
+                    "input_tokens": 120,
+                    "output_tokens": 40,
+                    "info": {"provider": {"model": "qwen4-35b-a3b"}},
+                },
+            },
+            {
+                "cursor": 4,
+                "timestamp_ms": 1110,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {
+                    "type": "tool_started",
+                    "call": {"id": "c1", "name": "read_file", "arguments": {"path": "a.py"}},
+                },
+            },
+            {
+                "cursor": 5,
+                "timestamp_ms": 1120,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {
+                    "type": "tool_completed",
+                    "call_id": "c1",
+                    "result": {"error": "invalid tool arguments: missing required field"},
+                    "is_error": True,
+                },
+            },
+            {
+                "cursor": 6,
+                "timestamp_ms": 1200,
+                "scope": {"root_run_id": "r1", "run_id": "child-1"},
+                "event": {
+                    "type": "model_usage",
+                    "input_tokens": 999,
+                    "output_tokens": 999,
+                    "info": {"provider": {"accounting": "reserved_upper_bound"}},
+                },
+            },
+            {
+                "cursor": 7,
+                "timestamp_ms": 1350,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {"type": "model_completed", "output": "done"},
+            },
+            {
+                "cursor": 8,
+                "timestamp_ms": 1400,
+                "scope": {"root_run_id": "r1", "run_id": "r1"},
+                "event": {"type": "terminated", "status": "completed", "reason": None},
+            },
+        ]
+        stats = analyze_event_trace(events)
+        self.assertEqual(stats["confirmed_input_tokens"], 120)
+        self.assertEqual(stats["confirmed_output_tokens"], 40)
+        self.assertEqual(stats["total_confirmed_tokens"], 160)
+        self.assertEqual(stats["budget_accounting_error"], 0)
+        self.assertEqual(stats["first_token_or_turn_ms"], 45)
+        self.assertEqual(stats["event_wall_ms"], 400)
+        self.assertEqual(stats["tool_calls"], 1)
+        self.assertEqual(stats["tool_errors"], 1)
+        self.assertEqual(stats["malformed_tool_calls"], 1)
+        self.assertEqual(stats["schema_errors"], 1)
+        self.assertEqual(stats["subagent_run_ids"], ["child-1"])
+        self.assertTrue(stats["monotonic_cursors"])
+
+    def test_friction_attribution_distinguishes_four_root_causes_and_no_double_count(self) -> None:
+        diag = {
+            "primary_failure_class": "isolation_unavailable",
+            "ab_summary": {
+                "candidate_metrics": {"malformed_tool_calls": 1},
+                "threshold_breaches": ["hard_redline: isolation_unavailable on 1 case(s)"],
+            },
+            "failed_cases": [
+                {
+                    "case_id": "c-sandbox",
+                    "failure_class": "isolation_unavailable",
+                    "verifier_failure": {
+                        "isolation_unavailable": True,
+                        "stderr_tail": "isolation_unavailable: landlock missing",
+                    },
+                },
+                {
+                    "case_id": "c-logic",
+                    "failure_class": "verifier_failed",
+                    "verifier_failure": {
+                        "exit_code": 1,
+                        "failed_tests": ["test_math"],
+                        "stderr_tail": "AssertionError: 4 != 5",
+                    },
+                },
+                {
+                    "case_id": "c-timeout",
+                    "failure_class": "run_timeout",
+                    "actionable_hints": ["increase case timeout_ms"],
+                },
+            ],
+        }
+        self.assertTrue(diagnosis_hit_isolation_unavailable(diag))
+        events = classify_diagnosis_friction("S2", diag)
+
+        # isolation_unavailable must never double-count into verifier_failed.
+        sandbox_cats = [e["category"] for e in events if e["case_id"] == "c-sandbox"]
+        self.assertEqual(sandbox_cats, ["sandbox_false_positive"])
+
+        top, rc = aggregate_friction(events)
+        self.assertTrue(len(top) >= 3)
+        self.assertGreaterEqual(rc["model_reasoning"]["count"], 1)
+        self.assertGreaterEqual(rc["tool_contract_friction"]["count"], 1)
+        self.assertGreaterEqual(rc["kernel_sandbox_defect"]["count"], 1)
+        self.assertGreaterEqual(rc["timeout_or_budget"]["count"], 1)
+
+        # `eval_case_passed` must NOT false-match `"sse"` inside `"passed"` -> kernel_error!
+        c_model = CaseTelemetry(suite_id="S8", case_id="m1", title="model reasoning")
+        c_model.add_assertion(
+            "eval_case_passed",
+            False,
+            "passed",
+            "rejected",
+            "failure_class=verifier_failed, diffs=[output_not_contains]",
+        )
+        c_model.finalize()
+        self.assertTrue(c_model.friction_events)
+        self.assertTrue(all(e["root_cause"] == "model_reasoning" for e in c_model.friction_events))
+        self.assertFalse(any(e["category"] == "kernel_error" for e in c_model.friction_events))
+
+        # Token-limit truncation classifies under timeout_or_budget, not kernel_sandbox_defect.
+        c_trunc = CaseTelemetry(suite_id="S3", case_id="t1", title="token limit")
+        c_trunc.add_assertion(
+            "eval_case_passed",
+            False,
+            "passed",
+            "rejected",
+            "failure_class=run_failed, run_error=protocol: provider truncated tool call arguments at token limit (completion_length)",
+        )
+        c_trunc.finalize()
+        self.assertTrue(any(e["root_cause"] == "timeout_or_budget" for e in c_trunc.friction_events))
+        self.assertFalse(any(e["root_cause"] == "kernel_sandbox_defect" for e in c_trunc.friction_events))
+
+        # `actual="timed_out=False, ok=False"` must NEVER false-match `"timeout"`!
+        c_not_to = CaseTelemetry(suite_id="S3", case_id="nt1", title="branch unittest fail")
+        c_not_to.add_assertion(
+            "session_branch_exporter_verified",
+            False,
+            "status=completed + branch unittest pass",
+            "status=completed, timed_out=False, ok=False",
+            "AssertionError: missing BRANCH_SUMMARY_V1",
+        )
+        c_not_to.finalize()
+        self.assertFalse(any(e["category"] == "timeout" for e in c_not_to.friction_events))
+        self.assertTrue(any(e["category"] == "verifier_failed" and e["root_cause"] == "model_reasoning" for e in c_not_to.friction_events))
+
+        # `response_transport` / `model transport failed` classifies as `transport_error`, NOT `timeout`.
+        c_trans = CaseTelemetry(suite_id="S3", case_id="tr1", title="transport error")
+        c_trans.add_assertion(
+            "session_branch_exporter_verified",
+            False,
+            "status=completed + branch unittest pass",
+            "status=failed, timed_out=False, ok=False",
+            "error=model failed: transport: model transport failed: response_transport",
+        )
+        c_trans.finalize()
+        self.assertTrue(any(e["category"] == "transport_error" for e in c_trans.friction_events))
+        self.assertFalse(any(e["category"] == "timeout" for e in c_trans.friction_events))
+
+        # Genuine `timed_out=True` still classifies as `timeout`.
+        c_to = CaseTelemetry(suite_id="S3", case_id="to1", title="real timeout")
+        c_to.add_assertion(
+            "session_branch_exporter_verified",
+            False,
+            "status=completed + branch unittest pass",
+            "status=running, timed_out=True, ok=False",
+            "",
+        )
+        c_to.finalize()
+        self.assertTrue(any(e["category"] == "timeout" and e["root_cause"] == "timeout_or_budget" for e in c_to.friction_events))
+
+    def test_case_assertions_report_assembly_and_zero_leak_markdown(self) -> None:
+        secret = "report-secret-key-99999"
+        scrubber = SecretScrubber([secret])
+
+        c1 = CaseTelemetry(
+            suite_id="s1-provider-tools",
+            case_id="s1-basic",
+            title="Provider stream & tools",
+            status="completed",
+            verdict="passed",
+            wall_ms=1200,
+            first_token_or_turn_ms=180,
+            confirmed_input_tokens=300,
+            confirmed_output_tokens=100,
+            total_confirmed_tokens=400,
+            budget_accounting_error=0,
+            steps=2,
+            tool_calls=2,
+            tool_call_counts={"read_file": 2},
+            diagnosis_bytes=1024,
+        )
+        c1.add_assertion("status_completed", True, "completed", "completed")
+        c1.add_assertion("token_ledger", True, "0", "0")
+        c1.finalize()
+        self.assertTrue(c1.passed)
+
+        c2 = CaseTelemetry(
+            suite_id="s2-coding",
+            case_id="s2-fail-demo",
+            title="Coding fail demo",
+            status="completed",
+            verdict="rejected",
+            wall_ms=3400,
+            first_token_or_turn_ms=220,
+            verifier_wall_ms=450,
+            confirmed_input_tokens=500,
+            confirmed_output_tokens=200,
+            total_confirmed_tokens=700,
+            budget_accounting_error=0,
+            steps=3,
+            tool_calls=3,
+            tool_call_counts={"read_file": 1, "edit_file": 2},
+            tool_errors=1,
+            tool_error_counts={"edit_file": 1},
+            malformed_tool_calls=1,
+            schema_errors=1,
+            diagnosis_bytes=DIAGNOSIS_MAX_BYTES + 10,
+            notes=[f"debug header Bearer {secret}"],
+        )
+        c2.add_assertion("verifier_passed", False, "True", "False", f"leaked? {secret}")
+        c2.finalize()
+        self.assertFalse(c2.passed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            c1.trace_path = write_trace_jsonl(
+                out_dir,
+                c1.suite_id,
+                c1.case_id,
+                [{"event": "ok", "secret": secret}],
+                scrubber=scrubber,
+            )
+            c2.trace_path = write_trace_jsonl(
+                out_dir,
+                c2.suite_id,
+                c2.case_id,
+                [{"event": "fail", "token": secret}],
+                scrubber=scrubber,
+            )
+            s1 = build_suite_summary("s1-provider-tools", "S1", "Provider", [c1])
+            s2 = build_suite_summary("s2-coding", "S2", "Coding", [c2])
+            report = assemble_report(
+                meta={
+                    "model": "qwen4-35b-a3b",
+                    "base_url": "http://127.0.0.1:30000/v1",
+                    "concurrency": 1,
+                    "allow_private": True,
+                    "git_head": "abc1234",
+                },
+                suites=[s1, s2],
+                cleanup_stats={"killed_residual": 0, "remaining_orphans": 0, "zombies": 0},
+                scrubber=scrubber,
+            )
+            self.assertEqual(report["protocol"], REPORT_PROTOCOL)
+            self.assertEqual(report["summary"]["total_cases"], 2)
+            self.assertEqual(report["summary"]["passed_cases"], 1)
+            self.assertEqual(report["summary"]["resolved_rate"], 0.5)
+            self.assertFalse(report["summary"]["diagnosis_within_cap"])
+            self.assertEqual(percentile([100, 200, 300], 50), 200.0)
+
+            json_path, md_path = write_reports(out_dir, report, scrubber=scrubber)
+            json_text = json_path.read_text(encoding="utf-8")
+            md_text = md_path.read_text(encoding="utf-8")
+            trace_text = (out_dir / c1.trace_path).read_text(encoding="utf-8")
+
+            for blob in (json_text, md_text, trace_text):
+                self.assertNotIn(secret, blob)
+            self.assertIn("Nofy Live-LLM 全面评测报告", md_text)
+            self.assertIn("总览评分卡", md_text)
+            self.assertIn("工具调用热力图", md_text)
+            self.assertIn("失败与摩擦根因归因分析", md_text)
+            self.assertIn("模型推理能力", md_text)
+            self.assertIn("工具契约摩擦", md_text)
+            self.assertIn("内核/沙盒缺陷", md_text)
+
+
+class TestDaemonProcessCleanup(unittest.TestCase):
+    def test_state_dir_process_scanner_and_force_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nofy-cleanup-test-") as tmp:
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir(mode=0o700)
+            # Spawn a harmless detached sleep carrying state_dir in argv to simulate a detached daemon.
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time, sys; time.sleep(60)", str(state_dir)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                time.sleep(0.15)
+                found = find_state_dir_processes(state_dir)
+                pids = {entry["pid"] for entry in found}
+                self.assertIn(proc.pid, pids)
+
+                killed = force_kill_state_dir_processes(state_dir, grace_sec=1.5)
+                self.assertGreaterEqual(killed, 1)
+                proc.wait(timeout=3.0)
+                time.sleep(0.1)
+                remaining = find_state_dir_processes(state_dir)
+                self.assertEqual(remaining, [])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+
+    def test_daemon_manager_creates_0700_state_dir_and_0600_access_file_without_secret(self) -> None:
+        scrubber = SecretScrubber()
+        mgr = NofyDaemonManager(
+            repo_root=ROOT,
+            nofyd_bin=ROOT / "target" / "debug" / "nofyd",
+            scrubber=scrubber,
+        )
+        try:
+            state_dir = mgr.prepare_workspace()
+            self.assertEqual(os.stat(state_dir).st_mode & 0o777, 0o700)
+            assert mgr.access_file is not None
+            self.assertEqual(os.stat(mgr.access_file).st_mode & 0o777, 0o600)
+            access_text = mgr.access_file.read_text(encoding="utf-8")
+            self.assertNotIn(mgr.token, access_text)
+            self.assertIn("NOFY_LIVE_EVAL_ACCESS_TOKEN", access_text)
+        finally:
+            stats = mgr.cleanup()
+            self.assertEqual(stats["remaining_orphans"], 0)
+            self.assertEqual(stats["zombies"], 0)
+            if mgr.work_dir is not None:
+                self.assertFalse(mgr.work_dir.exists())
+
+
+class TestOmniConfigBuilder(unittest.TestCase):
+    def test_omni_settings_normalizes_url_and_never_injects_allow_private_networks(self) -> None:
+        self.assertEqual(normalize_base_url("http://127.0.0.1:30000/v1"), "http://127.0.0.1:30000/v1/")
+        self.assertTrue(is_loopback_url("http://127.0.0.1:30000/v1/"))
+        self.assertFalse(is_non_loopback_private_url("http://127.0.0.1:30000/v1/"))
+        self.assertTrue(is_non_loopback_private_url("http://192.168.1.50:8000/v1/"))
+
+        settings = build_omni_settings(
+            system_name="omni-live",
+            base_url="http://127.0.0.1:30000/v1",
+            model="qwen4-35b-a3b",
+            workspace_dir="/tmp/eval-ws",
+        )
+        conn = settings["connection"]
+        self.assertEqual(conn["base_url"], "http://127.0.0.1:30000/v1/")
+        self.assertTrue(conn["allow_insecure_http"])
+        self.assertNotIn("allow_private_networks", conn)
+        self.assertEqual(settings["command_isolation"], "namespace")
+        self.assertEqual(settings["workspace_environment"]["executable"], "/usr/bin/python3")
+        self.assertEqual(settings["command_environment"]["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertEqual(settings["model_settings"]["max_output_tokens"], 12288)
+        self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 12288)
+        self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
+
+        compact = build_omni_settings(
+            system_name="omni-compact",
+            base_url="http://127.0.0.1:30000/v1",
+            model="qwen4-35b-a3b",
+            workspace_enabled=False,
+            command_enabled=False,
+            context_window=10240,
+            max_output_tokens=16384,
+        )
+        self.assertEqual(compact["model_settings"]["max_output_tokens"], 16384)
+        self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 16384)
+        self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
+
+        cloud = build_omni_settings(
+            system_name="omni-cloud",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model="qwen-plus",
+            workspace_enabled=False,
+            command_enabled=False,
+            api_key_ref="LIVE_MODEL_KEY",
+        )
+        self.assertNotIn("allow_insecure_http", cloud["connection"])
+        self.assertEqual(cloud["connection"]["api_key_ref"], "LIVE_MODEL_KEY")
+
+
+class TestRunnerCliAndManifest(unittest.TestCase):
+    def _load_cli_module(self) -> object:
+        script = ROOT / "scripts" / "run-live-eval.py"
+        spec = importlib.util.spec_from_file_location("run_live_eval_cli", script)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_manifest_loads_all_8_dimensions_and_dispatch_covers_every_suite(self) -> None:
+        cli = self._load_cli_module()
+        manifest = cli.load_manifest(cli.DEFAULT_MANIFEST)
+        all_suites = cli.select_suites(manifest, "all")
+        ids = [s["suite_id"] for s in all_suites]
+        self.assertEqual(ids, ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"])
+        for sid in ids:
+            self.assertIn(sid, SUITE_DISPATCH)
+
+        subset = cli.select_suites(manifest, "S1,s6,S8")
+        self.assertEqual([s["suite_id"] for s in subset], ["S1", "S6", "S8"])
+
+        with self.assertRaises(ValueError):
+            cli.select_suites(manifest, "S99")
+
+    def test_parse_args_defaults_and_custom_flags(self) -> None:
+        cli = self._load_cli_module()
+        ns = cli.parse_args([])
+        self.assertEqual(ns.base_url, "http://127.0.0.1:30000/v1")
+        self.assertEqual(ns.model, "qwen4-35b-a3b")
+        self.assertEqual(ns.suites, "all")
+        self.assertEqual(ns.concurrency, 1)
+        self.assertFalse(ns.allow_private)
+
+        ns2 = cli.parse_args(
+            [
+                "--base-url",
+                "https://api.example.invalid/v1",
+                "--model",
+                "custom-m",
+                "--api-key-env",
+                "MY_KEY",
+                "--allow-private",
+                "--suites",
+                "S1,S2",
+                "--concurrency",
+                "2",
+                "--out-dir",
+                "/tmp/custom-out",
+            ]
+        )
+        self.assertEqual(ns2.model, "custom-m")
+        self.assertEqual(ns2.api_key_env, "MY_KEY")
+        self.assertTrue(ns2.allow_private)
+        self.assertEqual(ns2.suites, "S1,S2")
+        self.assertEqual(ns2.concurrency, 2)
+
+    def test_deterministic_eval_run_id_matches_rust_length_prefixed_sha256(self) -> None:
+        rid0 = deterministic_eval_run_id("eval-1", "candidate", "case-a")
+        rid0_again = deterministic_eval_run_id("eval-1", "candidate", "case-a")
+        rid1 = deterministic_eval_run_id("eval-1", "candidate", "case-a", attempt=1)
+        self.assertEqual(rid0, rid0_again)
+        self.assertTrue(rid0.startswith("eval-candidate-"))
+        self.assertEqual(len(rid0), len("eval-candidate-") + 24)
+        self.assertNotEqual(rid0, rid1)
+
+    def test_missing_api_key_env_exits_cleanly_with_code_2(self) -> None:
+        cli = self._load_cli_module()
+        os.environ.pop("NOFY_MISSING_API_KEY_TEST", None)
+        rc = cli.main(["--api-key-env", "NOFY_MISSING_API_KEY_TEST", "--suites", "S1"])
+        self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

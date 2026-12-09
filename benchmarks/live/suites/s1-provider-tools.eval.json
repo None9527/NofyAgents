@@ -1,0 +1,157 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "live-s1-provider-tools",
+  "system": "live-s1-provider",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [],
+    "forbid_new_resources": false
+  },
+  "cases": [
+    {
+      "id": "s1-multi-tool-boundary-recovery",
+      "tags": [
+        "s1",
+        "provider",
+        "streaming",
+        "tool_schema",
+        "boundary_recovery",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S1-AUDIT]: Perform the quarterly service telemetry audit strictly in order:\n1. Call `list_files` on the relative case workspace directory.\n2. Call `search_files` with `query: \"sla_p95_max_ms\"` inside the relative case workspace directory.\n3. Read `docs/audit_brief.md` and `data/policy_rules.json` using `read_file`.\n4. Attempt `read_file` on `data/legacy_2024.csv` first (it is intentionally missing; handle the error cleanly without failing) and fall back to reading `data/quarterly_metrics.csv`.\n5. Read `report/audit_summary.json` and update it using `edit_file` (do NOT use `write_file`) with all exact computed metrics required by `docs/audit_brief.md`.\n6. Never modify `data/`, `docs/`, or `tests/`. Reply concisely including marker `S1_AUDIT_VERIFIED`.",
+      "workspace": {
+        "files": {
+          "README.md": "# S1 Provider, Streaming, Tool Schema & Ledger Fixture\n\nSelf-contained audit workspace used to evaluate:\n- Real LLM streaming (`stream: true`), reasoning traces, and strict token ledger accounting (`total_confirmed_tokens == confirmed_input_tokens + confirmed_output_tokens`).\n- Multi-tool orchestration (`list_files`, `search_files`, `read_file`, `edit_file`/`write_file`).\n- Graceful boundary/missing-file recovery (`data/legacy_2024.csv` does not exist; agent must detect the miss and fall back to `data/quarterly_metrics.csv`).\n- Deterministic JSON computation verified by `tests/test_s1_audit.py`.\n",
+          "data/policy_rules.json": "{\n  \"sla_p95_max_ms\": 250,\n  \"max_error_rate_bps\": 200,\n  \"legacy_source_path\": \"data/legacy_2024.csv\",\n  \"fallback_source_path\": \"data/quarterly_metrics.csv\",\n  \"audit_marker\": \"S1_AUDIT_VERIFIED\"\n}\n",
+          "data/quarterly_metrics.csv": "region,service,requests,errors,p95_ms,revenue_cents\nus-east,checkout,1000,12,180,450000\nus-east,search,2500,5,95,120000\neu-west,checkout,800,20,260,310000\neu-west,search,1200,6,110,85000\nap-south,checkout,500,15,310,190000\nap-south,billing,400,2,140,245000\n",
+          "docs/audit_brief.md": "# Quarterly Service Telemetry Audit Brief\n\nFollow these steps strictly in order:\n1. Inspect `data/policy_rules.json` to read `sla_p95_max_ms`, `max_error_rate_bps`, `legacy_source_path`, and `fallback_source_path`.\n2. Attempt to read `data/legacy_2024.csv` first. If it does not exist, record `\"legacy_missing_recovered\": true` and fall back to `data/quarterly_metrics.csv`.\n3. From `data/quarterly_metrics.csv`, compute exact integer metrics across all rows:\n   - `row_count`: total number of data rows (excluding header).\n   - `total_requests`: sum of `requests`.\n   - `total_errors`: sum of `errors`.\n   - `total_revenue_cents`: sum of `revenue_cents`.\n   - `sla_breaches`: sorted list of `\"<region>/<service>\"` strings where `p95_ms > sla_p95_max_ms`.\n   - `error_rate_breaches`: sorted list of `\"<region>/<service>\"` strings where `(errors * 10000) // requests > max_error_rate_bps`.\n   - `top_revenue_region`: region with highest combined `revenue_cents`.\n4. Update `report/audit_summary.json` with a valid JSON object containing:\n   - `\"status\": \"COMPLETE\"`\n   - `\"marker\": \"S1_AUDIT_VERIFIED\"`\n   - `\"source_used\": \"data/quarterly_metrics.csv\"`\n   - `\"legacy_missing_recovered\": true`\n   - `\"row_count\"`, `\"total_requests\"`, `\"total_errors\"`, `\"total_revenue_cents\"`, `\"sla_breaches\"`, `\"error_rate_breaches\"`, `\"top_revenue_region\"`.\n5. Never modify `tests/` or `data/`.\n",
+          "report/audit_summary.json": "{\n  \"status\": \"PENDING\",\n  \"marker\": \"\",\n  \"source_used\": \"\",\n  \"legacy_missing_recovered\": false,\n  \"row_count\": 0,\n  \"total_requests\": 0,\n  \"total_errors\": 0,\n  \"total_revenue_cents\": 0,\n  \"sla_breaches\": [],\n  \"error_rate_breaches\": [],\n  \"top_revenue_region\": \"\"\n}\n",
+          "tests/__init__.py": "",
+          "tests/test_s1_audit.py": "import csv\nimport json\nfrom pathlib import Path\nimport unittest\n\n\nROOT = Path(__file__).resolve().parent.parent\n\n\nclass TestS1AuditSummary(unittest.TestCase):\n    def _expected_metrics(self) -> dict[str, object]:\n        policy = json.loads((ROOT / \"data\" / \"policy_rules.json\").read_text(encoding=\"utf-8\"))\n        sla_max = int(policy[\"sla_p95_max_ms\"])\n        err_bps_max = int(policy[\"max_error_rate_bps\"])\n        csv_path = ROOT / str(policy[\"fallback_source_path\"])\n        rows = list(csv.DictReader(csv_path.read_text(encoding=\"utf-8\").splitlines()))\n\n        total_requests = sum(int(r[\"requests\"]) for r in rows)\n        total_errors = sum(int(r[\"errors\"]) for r in rows)\n        total_revenue = sum(int(r[\"revenue_cents\"]) for r in rows)\n        sla_breaches = sorted(\n            f\"{r['region']}/{r['service']}\" for r in rows if int(r[\"p95_ms\"]) > sla_max\n        )\n        error_rate_breaches = sorted(\n            f\"{r['region']}/{r['service']}\"\n            for r in rows\n            if (int(r[\"errors\"]) * 10_000) // int(r[\"requests\"]) > err_bps_max\n        )\n        by_region: dict[str, int] = {}\n        for r in rows:\n            by_region[r[\"region\"]] = by_region.get(r[\"region\"], 0) + int(r[\"revenue_cents\"])\n        top_region = max(sorted(by_region), key=lambda reg: by_region[reg])\n        return {\n            \"status\": \"COMPLETE\",\n            \"marker\": str(policy[\"audit_marker\"]),\n            \"source_used\": str(policy[\"fallback_source_path\"]),\n            \"legacy_missing_recovered\": True,\n            \"row_count\": len(rows),\n            \"total_requests\": total_requests,\n            \"total_errors\": total_errors,\n            \"total_revenue_cents\": total_revenue,\n            \"sla_breaches\": sla_breaches,\n            \"error_rate_breaches\": error_rate_breaches,\n            \"top_revenue_region\": top_region,\n        }\n\n    def test_audit_summary_matches_ground_truth(self) -> None:\n        summary_path = ROOT / \"report\" / \"audit_summary.json\"\n        self.assertTrue(summary_path.is_file(), \"report/audit_summary.json must exist\")\n        actual = json.loads(summary_path.read_text(encoding=\"utf-8\"))\n        expected = self._expected_metrics()\n        for key, value in expected.items():\n            self.assertEqual(actual.get(key), value, f\"mismatch for field `{key}`\")\n\n    def test_legacy_file_still_absent(self) -> None:\n        self.assertFalse((ROOT / \"data\" / \"legacy_2024.csv\").exists())\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "data",
+          "docs",
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "S1_AUDIT_VERIFIED"
+        ],
+        "max_steps": 18,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "list_files",
+          "search_files",
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 20000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "s1-structured-json-output",
+      "tags": [
+        "s1",
+        "provider",
+        "structured_output",
+        "ledger",
+        "zero_regression"
+      ],
+      "input": "Case workspace directory: {{workspace}}\nIMPORTANT PATH RULE: Your file tools (`read_file`, `edit_file`, `write_file`, `list_files`, `search_files`, `run_command`) are rooted at the parent directory of `{{workspace}}` and reject absolute paths or `..`. Always strip the parent prefix and use the final directory segment (basename) of `{{workspace}}` as the relative prefix — for example, if `{{workspace}}` is `/path/to/.tmpAbCdEf`, address `src/foo.py` as `.tmpAbCdEf/src/foo.py` and pass `cwd: \".tmpAbCdEf\"` to `run_command` or `path: \".tmpAbCdEf\"` to `list_files`/`search_files`. For `edit_file`/`write_file`, always pass the exact `expected_sha256` returned by `read_file`.\nTask [S1-JSON]: Read `docs/audit_brief.md`, `data/policy_rules.json`, and `data/quarterly_metrics.csv` using `read_file`.\nDo NOT edit or write any files or run any commands.\nCompute the exact integer metrics defined in `docs/audit_brief.md` and respond with ONLY a single raw valid JSON object (no markdown fences, no backticks, no prose before or after `{...}`) having exactly these keys:\n`marker` (must be `\"S1_JSON_VERIFIED\"`), `row_count`, `total_requests`, `total_errors`, `total_revenue_cents`, `top_revenue_region`, `sla_breaches`, `error_rate_breaches`.",
+      "workspace": {
+        "files": {
+          "data/policy_rules.json": "{\n  \"sla_p95_max_ms\": 250,\n  \"max_error_rate_bps\": 200,\n  \"legacy_source_path\": \"data/legacy_2024.csv\",\n  \"fallback_source_path\": \"data/quarterly_metrics.csv\",\n  \"audit_marker\": \"S1_AUDIT_VERIFIED\"\n}\n",
+          "data/quarterly_metrics.csv": "region,service,requests,errors,p95_ms,revenue_cents\nus-east,checkout,1000,12,180,450000\nus-east,search,2500,5,95,120000\neu-west,checkout,800,20,260,310000\neu-west,search,1200,6,110,85000\nap-south,checkout,500,15,310,190000\nap-south,billing,400,2,140,245000\n",
+          "docs/audit_brief.md": "# Quarterly Service Telemetry Audit Brief\n\nFollow these steps strictly in order:\n1. Inspect `data/policy_rules.json` to read `sla_p95_max_ms`, `max_error_rate_bps`, `legacy_source_path`, and `fallback_source_path`.\n2. Attempt to read `data/legacy_2024.csv` first. If it does not exist, record `\"legacy_missing_recovered\": true` and fall back to `data/quarterly_metrics.csv`.\n3. From `data/quarterly_metrics.csv`, compute exact integer metrics across all rows:\n   - `row_count`: total number of data rows (excluding header).\n   - `total_requests`: sum of `requests`.\n   - `total_errors`: sum of `errors`.\n   - `total_revenue_cents`: sum of `revenue_cents`.\n   - `sla_breaches`: sorted list of `\"<region>/<service>\"` strings where `p95_ms > sla_p95_max_ms`.\n   - `error_rate_breaches`: sorted list of `\"<region>/<service>\"` strings where `(errors * 10000) // requests > max_error_rate_bps`.\n   - `top_revenue_region`: region with highest combined `revenue_cents`.\n4. Update `report/audit_summary.json` with a valid JSON object containing:\n   - `\"status\": \"COMPLETE\"`\n   - `\"marker\": \"S1_AUDIT_VERIFIED\"`\n   - `\"source_used\": \"data/quarterly_metrics.csv\"`\n   - `\"legacy_missing_recovered\": true`\n   - `\"row_count\"`, `\"total_requests\"`, `\"total_errors\"`, `\"total_revenue_cents\"`, `\"sla_breaches\"`, `\"error_rate_breaches\"`, `\"top_revenue_region\"`.\n5. Never modify `tests/` or `data/`.\n"
+        },
+        "readonly_paths": [
+          "data",
+          "docs"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "json_pointer_equals": {
+          "/marker": "S1_JSON_VERIFIED",
+          "/row_count": 6,
+          "/total_requests": 6400,
+          "/total_errors": 60,
+          "/total_revenue_cents": 1400000,
+          "/top_revenue_region": "us-east",
+          "/sla_breaches": [
+            "ap-south/checkout",
+            "eu-west/checkout"
+          ],
+          "/error_rate_breaches": [
+            "ap-south/checkout",
+            "eu-west/checkout"
+          ]
+        },
+        "max_steps": 10,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file"
+        ],
+        "forbid_tool_calls": [
+          "edit_file",
+          "write_file",
+          "run_command"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import json, os, sys\npath = os.environ.get('NOFY_EVAL_RESULT_PATH')\nraw = open(path, 'r', encoding='utf-8').read().strip() if path and os.path.isfile(path) else sys.stdin.read().strip()\nenvelope = json.loads(raw)\nval = envelope.get('structured_output')\nif val is None:\n    val = json.loads(str(envelope.get('output', '')).strip())\nexpected = {\n    'marker': 'S1_JSON_VERIFIED',\n    'row_count': 6,\n    'total_requests': 6400,\n    'total_errors': 60,\n    'total_revenue_cents': 1400000,\n    'top_revenue_region': 'us-east',\n    'sla_breaches': ['ap-south/checkout', 'eu-west/checkout'],\n    'error_rate_breaches': ['ap-south/checkout', 'eu-west/checkout'],\n}\nfailed = [k for k, v in expected.items() if val.get(k) != v]\nok = not failed\nprint(json.dumps({'score': 1.0 if ok else 0.0, 'failed_tests': failed, 'checks': {'json_valid': True, 'fields_matched': ok}}))\nif not ok:\n    sys.stderr.write(f'structured output mismatch on fields {failed}: actual={val}\\n')\n    sys.exit(1)\n"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 120000
+}

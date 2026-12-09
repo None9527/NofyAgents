@@ -206,6 +206,19 @@ fn prepare_document() -> Value {
                 "then": {"$coalesce": [{"$setting": "/process_namespace"}, {}]},
                 "else": null
             }
+        },
+        "compaction_model_settings_resolved": {
+            "$merge": [
+                {"$coalesce": [{"stream": {"$coalesce": [{"$setting": "/model_settings/stream"}]}}, {}]},
+                {"$coalesce": [{"max_output_tokens": {"$coalesce": [{"$setting": "/model_settings/max_output_tokens"}]}}, {}]},
+                {"$coalesce": [{"temperature": {"$coalesce": [{"$setting": "/model_settings/temperature"}]}}, {}]},
+                {"$coalesce": [{"top_p": {"$coalesce": [{"$setting": "/model_settings/top_p"}]}}, {}]},
+                {"$coalesce": [{"reasoning_effort": {"$coalesce": [{"$setting": "/model_settings/reasoning_effort"}]}}, {}]},
+                {"$coalesce": [{"reasoning_summary": {"$coalesce": [{"$setting": "/model_settings/reasoning_summary"}]}}, {}]},
+                {"$coalesce": [{"prompt_cache_key": {"$coalesce": [{"$setting": "/model_settings/prompt_cache_key"}]}}, {}]},
+                {"$coalesce": [{"cache_prompt": {"$coalesce": [{"$setting": "/model_settings/cache_prompt"}]}}, {}]},
+                {"$coalesce": [{"$setting": "/compaction_model_settings"}, {}]}
+            ]
         }
     });
     let supply = json!({
@@ -985,7 +998,8 @@ fn main() -> Result<()> {
         json!({
             "context_window": {"$parameter": "/context_window"},
             "threshold_percent": {"$parameter": "/compaction_threshold_percent"},
-            "keep_turns": {"$parameter": "/compaction_keep_turns"}
+            "keep_turns": {"$parameter": "/compaction_keep_turns"},
+            "model_settings": {"$parameter": "/compaction_model_settings_resolved"}
         }),
         json!({"model": compaction_model_ref}),
     )?;
@@ -1253,6 +1267,14 @@ fn main() -> Result<()> {
     properties.insert(
         "compaction_keep_turns".into(),
         json!({"type": "integer", "minimum": 0, "maximum": 64, "default": 2}),
+    );
+    properties.insert(
+        "compaction_model_settings".into(),
+        json!({
+            "type": "object",
+            "default": {},
+            "description": "Optional model settings overrides for context compaction sampling (merged on top of compatible main model_settings and context-compaction defaults)."
+        }),
     );
     properties.insert(
         "tool_argument_coercion".into(),

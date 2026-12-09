@@ -1,0 +1,478 @@
+"""Isolated nofyd + nofy-proc-daemon lifecycle manager and orphan process detector."""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from typing import Any
+
+from .security import SecretScrubber
+
+ACCESS_TOKEN_ENV = "NOFY_LIVE_EVAL_ACCESS_TOKEN"
+DEFAULT_API_KEY_REF = "LIVE_MODEL_KEY"
+LISTEN_URL_RE = re.compile(r"http://[0-9.\[\]:]+")
+
+
+def pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def scan_proc_entries() -> list[dict[str, Any]]:
+    """Read Linux /proc process entries (pid, ppid, state, comm, cmdline)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for child in proc_root.iterdir():
+        if not child.name.isdigit():
+            continue
+        pid = int(child.name)
+        try:
+            raw_cmd = (child / "cmdline").read_bytes()
+            cmdline = [
+                part.decode("utf-8", errors="replace")
+                for part in raw_cmd.split(b"\x00")
+                if part
+            ]
+            comm = (child / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            status_text = (child / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        state = ""
+        ppid = 0
+        for line in status_text.splitlines():
+            if line.startswith("State:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if parts:
+                    state = parts[0]
+            elif line.startswith("PPid:"):
+                try:
+                    ppid = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    ppid = 0
+        entries.append(
+            {
+                "pid": pid,
+                "ppid": ppid,
+                "state": state,
+                "comm": comm,
+                "cmdline": cmdline,
+                "cmdline_joined": " ".join(cmdline),
+            }
+        )
+    return entries
+
+
+def find_state_dir_processes(
+    state_dir: Path | str,
+    *,
+    exclude_pids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Return running/zombie processes whose cmdline references state_dir (nofyd / nofy-proc-daemon / helpers)."""
+    target = str(Path(state_dir).resolve())
+    raw_target = str(state_dir)
+    skip = set(exclude_pids or ())
+    skip.add(os.getpid())
+    matched: list[dict[str, Any]] = []
+    for entry in scan_proc_entries():
+        pid = entry["pid"]
+        if pid in skip:
+            continue
+        joined = entry["cmdline_joined"]
+        if target in joined or raw_target in joined:
+            matched.append(entry)
+    return matched
+
+
+def find_zombie_children(parent_pid: int | None = None) -> list[dict[str, Any]]:
+    ppid = parent_pid if parent_pid is not None else os.getpid()
+    return [
+        entry
+        for entry in scan_proc_entries()
+        if entry["ppid"] == ppid and entry["state"] == "Z"
+    ]
+
+
+def terminate_pid(pid: int, *, sig: int = signal.SIGTERM, timeout_sec: float = 5.0) -> bool:
+    """Send signal to a PID and wait until it exits; returns True if exited cleanly."""
+    if pid <= 1 or pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        # Reap if it happens to be our direct child.
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return True
+        except ChildProcessError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def force_kill_state_dir_processes(
+    state_dir: Path | str,
+    *,
+    exclude_pids: set[int] | None = None,
+    grace_sec: float = 3.0,
+) -> int:
+    """Terminate all remaining processes tied to state_dir (SIGTERM -> SIGKILL). Returns count killed."""
+    killed = 0
+    procs = find_state_dir_processes(state_dir, exclude_pids=exclude_pids)
+    for proc in procs:
+        if proc["state"] == "Z":
+            continue
+        pid = proc["pid"]
+        if not terminate_pid(pid, sig=signal.SIGTERM, timeout_sec=grace_sec):
+            terminate_pid(pid, sig=signal.SIGKILL, timeout_sec=2.0)
+        killed += 1
+    return killed
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+
+
+class NofyDaemonManager:
+    """Manages an isolated private 0700 state_dir and real nofyd (+ sibling nofy-proc-daemon)."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        nofyd_bin: Path,
+        nofy_bin: Path | None = None,
+        scrubber: SecretScrubber | None = None,
+        api_key_env: str | None = None,
+        api_key_ref: str = DEFAULT_API_KEY_REF,
+        concurrency: int = 4,
+        keep_state: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ) -> None:
+        self.repo_root = repo_root.resolve()
+        self.nofyd_bin = nofyd_bin.resolve()
+        self.nofy_bin = (
+            nofy_bin.resolve()
+            if nofy_bin is not None
+            else (self.nofyd_bin.parent / "nofy").resolve()
+        )
+        self.proc_daemon_bin = (self.nofyd_bin.parent / "nofy-proc-daemon").resolve()
+        self.scrubber = scrubber or SecretScrubber()
+        self.api_key_env = api_key_env
+        self.api_key_ref = api_key_ref
+        self.concurrency = max(1, int(concurrency))
+        self.keep_state = keep_state
+        self.extra_env = dict(extra_env or {})
+
+        self.token = f"nofy-live-eval-{secrets.token_hex(24)}"
+        self.scrubber.register(self.token)
+
+        self.api_key_value: str | None = None
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env, "").strip()
+            if not val:
+                raise RuntimeError(
+                    f"LLM API key environment variable `{self.api_key_env}` is unset or empty"
+                )
+            self.api_key_value = val
+            self.scrubber.register(val)
+
+        self.work_dir: Path | None = None
+        self.state_dir: Path | None = None
+        self.eval_ws_dir: Path | None = None
+        self.xdg_config_home: Path | None = None
+        self.access_file: Path | None = None
+        self.empty_cli_config: Path | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.url: str | None = None
+        self.start_count: int = 0
+        self._log_files: list[Path] = []
+        self._active_log_fh: Any = None
+        self._cleaned_up: bool = False
+        self._atexit_registered: bool = False
+
+    def verify_binaries(self) -> None:
+        if not self.nofyd_bin.is_file():
+            raise FileNotFoundError(f"missing nofyd binary: {self.nofyd_bin}")
+        if not self.proc_daemon_bin.is_file():
+            raise FileNotFoundError(
+                f"missing sibling nofy-proc-daemon binary: {self.proc_daemon_bin}"
+            )
+        if not self.nofy_bin.is_file():
+            raise FileNotFoundError(f"missing nofy CLI binary: {self.nofy_bin}")
+
+    def prepare_workspace(self) -> Path:
+        if self.work_dir is not None and self.state_dir is not None:
+            return self.state_dir
+        raw_tmp = tempfile.mkdtemp(prefix="nofy-live-eval-")
+        self.work_dir = Path(raw_tmp).resolve()
+        os.chmod(self.work_dir, 0o700)
+
+        self.state_dir = self.work_dir / "state"
+        self.state_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+
+        self.eval_ws_dir = self.work_dir / "ws"
+        self.eval_ws_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.eval_ws_dir, 0o700)
+
+        self.xdg_config_home = self.work_dir / "xdg"
+        self.xdg_config_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.xdg_config_home, 0o700)
+
+        self.access_file = self.work_dir / "access.json"
+        access_payload = json.dumps(
+            [
+                {
+                    "token_env": ACCESS_TOKEN_ENV,
+                    "scopes": ["read", "edit", "publish", "resources", "execute"],
+                }
+            ],
+            indent=2,
+        )
+        _write_private_file(self.access_file, access_payload + "\n")
+
+        self.empty_cli_config = self.work_dir / "empty-cli.toml"
+        _write_private_file(self.empty_cli_config, "")
+
+        if not self._atexit_registered:
+            atexit.register(self.cleanup)
+            self._atexit_registered = True
+        return self.state_dir
+
+    def _build_daemon_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env[ACCESS_TOKEN_ENV] = self.token
+        env["NOFY_REQUIRE_SANDBOX"] = "1"
+        if self.eval_ws_dir is not None:
+            env["TMPDIR"] = str(self.eval_ws_dir)
+        if self.api_key_value is not None:
+            env[f"NOFY_SECRET_{self.api_key_ref}"] = self.api_key_value
+        for k, v in self.extra_env.items():
+            env[k] = v
+        return env
+
+    def start(self, *, startup_timeout_sec: float = 30.0) -> str:
+        """Start nofyd bound to 127.0.0.1:0 on the isolated 0700 state_dir and wait until ready."""
+        self.verify_binaries()
+        self.prepare_workspace()
+        assert self.work_dir is not None
+        assert self.state_dir is not None
+        assert self.access_file is not None
+
+        if self.proc is not None and self.proc.poll() is None:
+            if self.url:
+                return self.url
+            self.stop(hard=True)
+
+        self.start_count += 1
+        log_path = self.work_dir / f"nofyd-start-{self.start_count}.log"
+        self._log_files.append(log_path)
+        self._active_log_fh = open(log_path, "wb")
+
+        preset_dir = self.repo_root / "presets"
+        modules_dir = self.repo_root / "modules"
+
+        cmd = [
+            str(self.nofyd_bin),
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            str(self.state_dir),
+            "--access-file",
+            str(self.access_file),
+            "--concurrency",
+            str(self.concurrency),
+        ]
+        if preset_dir.is_dir():
+            cmd.extend(["--preset-dir", str(preset_dir)])
+        if modules_dir.is_dir():
+            cmd.extend(["--module-dir", f"nofy={modules_dir}"])
+
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.repo_root),
+            env=self._build_daemon_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=self._active_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+        deadline = time.monotonic() + startup_timeout_sec
+        bound_url: str | None = None
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                log_tail = self.read_recent_logs(max_chars=2000)
+                raise RuntimeError(
+                    self.scrubber.scrub_text(
+                        f"nofyd exited prematurely (code={self.proc.returncode}): {log_tail}"
+                    )
+                )
+            if log_path.is_file():
+                try:
+                    text = log_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                match = LISTEN_URL_RE.search(text)
+                if match:
+                    bound_url = match.group(0).rstrip("/")
+                    break
+            time.sleep(0.05)
+
+        if not bound_url:
+            log_tail = self.read_recent_logs(max_chars=2000)
+            self.stop(hard=True)
+            raise RuntimeError(
+                self.scrubber.scrub_text(
+                    f"timed out waiting for nofyd to bind loopback port: {log_tail}"
+                )
+            )
+
+        self.url = bound_url
+        return bound_url
+
+    def read_recent_logs(self, *, max_chars: int = 4000) -> str:
+        if not self._log_files:
+            return ""
+        latest = self._log_files[-1]
+        if not latest.is_file():
+            return ""
+        text = latest.read_text(encoding="utf-8", errors="replace")
+        if len(text) > max_chars:
+            text = text[-max_chars:]
+        return self.scrubber.scrub_text(text)
+
+    def stop(self, *, hard: bool = False, timeout_sec: float = 10.0) -> None:
+        """Stop the current nofyd process (SIGTERM then SIGKILL, or immediate SIGKILL when hard=True).
+
+        Note: does NOT kill detached `nofy-proc-daemon` so crash-recovery tests (S6)
+        can verify persistent PTY survival across `nofyd` restart.
+        """
+        proc = self.proc
+        self.proc = None
+        self.url = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if hard:
+                        proc.kill()
+                    else:
+                        proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=timeout_sec if not hard else 5.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        if self._active_log_fh is not None:
+            try:
+                self._active_log_fh.close()
+            except OSError:
+                pass
+            self._active_log_fh = None
+
+    def kill_hard(self) -> int | None:
+        """Forcefully SIGKILL nofyd (simulating hard host crash). Returns killed PID."""
+        pid = self.proc.pid if self.proc is not None else None
+        self.stop(hard=True)
+        return pid
+
+    def restart(self, *, hard_kill: bool = False, startup_timeout_sec: float = 30.0) -> str:
+        """Stop (or hard-kill) and restart nofyd on the exact same isolated state_dir."""
+        self.stop(hard=hard_kill)
+        return self.start(startup_timeout_sec=startup_timeout_sec)
+
+    def list_related_processes(self) -> list[dict[str, Any]]:
+        if self.state_dir is None:
+            return []
+        return find_state_dir_processes(self.state_dir)
+
+    def count_orphan_processes(self, *, allow_active_nofyd: bool = True) -> tuple[int, list[dict[str, Any]]]:
+        """Count lingering/orphan processes tied to state_dir (plus zombies under our PID)."""
+        if self.state_dir is None:
+            return 0, []
+        exclude: set[int] = set()
+        if allow_active_nofyd and self.proc is not None and self.proc.poll() is None:
+            exclude.add(self.proc.pid)
+        related = find_state_dir_processes(self.state_dir, exclude_pids=exclude)
+        zombies = find_zombie_children()
+        # Exclude healthy resident nofy-proc-daemon only if caller explicitly checks mid-run;
+        # after teardown allow_active_nofyd=False counts everything!
+        combined = related + [z for z in zombies if z["pid"] not in {r["pid"] for r in related}]
+        return len(combined), combined
+
+    def cleanup(self) -> dict[str, Any]:
+        """Full idempotent teardown: stop nofyd, terminate any residual nofy-proc-daemon, remove tempdir."""
+        if self._cleaned_up:
+            return {"killed_residual": 0, "remaining_orphans": 0, "zombies": 0}
+        self._cleaned_up = True
+
+        self.stop(hard=False, timeout_sec=8.0)
+
+        killed_residual = 0
+        remaining_orphans = 0
+        if self.state_dir is not None:
+            killed_residual = force_kill_state_dir_processes(self.state_dir, grace_sec=3.0)
+            # Re-check after a short settle to confirm 0 remaining.
+            time.sleep(0.1)
+            rem = find_state_dir_processes(self.state_dir)
+            if rem:
+                force_kill_state_dir_processes(self.state_dir, grace_sec=1.0)
+                time.sleep(0.1)
+                rem = find_state_dir_processes(self.state_dir)
+            remaining_orphans = len(rem)
+
+        zombies = len(find_zombie_children())
+
+        if self.work_dir is not None and not self.keep_state:
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+        return {
+            "killed_residual": killed_residual,
+            "remaining_orphans": remaining_orphans,
+            "zombies": zombies,
+        }
+
+    def __enter__(self) -> NofyDaemonManager:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.cleanup()

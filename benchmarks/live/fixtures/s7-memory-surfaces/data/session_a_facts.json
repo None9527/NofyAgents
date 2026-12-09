@@ -1,0 +1,7 @@
+{
+  "codename": "ORION-742",
+  "primary_region": "eu-central-2",
+  "canary_threshold": "0.97",
+  "owner": "sre-aurora",
+  "freeze_window": "Friday 18:00 UTC"
+}

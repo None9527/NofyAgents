@@ -177,11 +177,14 @@ fn final_response(state) {
             messages.push(opaque("openai.responses/v1", item));
         }
     }
-    if !assistant && calls.len() == 0 { reject("empty_response", "Responses has neither an assistant message nor a local tool call"); }
-    if output == "" && calls.len() == 0 && refusal == () { reject("empty_response", "Responses returned no text or tool call"); }
     let stop = if response.incomplete_details?.reason == "max_output_tokens" { "length" }
         else if refusal != () || response.incomplete_details?.reason == "content_filter" { "content_filter" }
         else if calls.len() > 0 { "tool_calls" } else { "stop" };
+    if stop == "length" && output == "" && calls.len() == 0 && refusal == () {
+        reject("completion_length", "provider stopped before completing an admissible answer");
+    }
+    if !assistant && calls.len() == 0 { reject("empty_response", "Responses has neither an assistant message nor a local tool call"); }
+    if output == "" && calls.len() == 0 && refusal == () { reject("empty_response", "Responses returned no text or tool call"); }
     let usage = response.usage ?? #{};
     finish(state, answer(state, output, calls, malformed, messages, stop, refusal, response,
         token_count(usage, "input_tokens", true), token_count(usage, "output_tokens", true)))

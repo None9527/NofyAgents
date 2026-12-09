@@ -637,3 +637,94 @@ fn the_report_says_whether_its_list_is_the_whole_closure() {
         true
     );
 }
+
+#[test]
+fn omni_compaction_model_settings_defaults_inherits_compatible_fields_and_respects_overrides() {
+    let render_compaction_settings = |extra: Value| -> Value {
+        let mut source = fresh_omni_preset();
+        let mut settings = json!({
+            "model": "qwen4-35b-a3b",
+            "connection": {
+                "base_url": "http://127.0.0.1:30000/v1/",
+                "models": ["qwen4-35b-a3b"],
+                "header_credentials": {},
+                "allow_insecure_http": true
+            }
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            settings[k] = v.clone();
+        }
+        source.settings_json = Some(settings.to_string());
+        let doc = build(&source, &FactoryKinds::new()).unwrap()["document"].clone();
+        doc["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["reference"]["id"] == "compaction.policy")
+            .expect("compaction.policy module")["config"]["parameters"]["model_settings"]
+            .clone()
+    };
+
+    // 1. Out-of-the-box default uses context-compaction's 4096 cap (never 1024).
+    let default_ms = render_compaction_settings(json!({}));
+    assert_eq!(
+        default_ms,
+        json!({"max_output_tokens": 4096, "stream": true})
+    );
+
+    // 2. Inherits compatible main model_settings while filtering out tool/schema-only fields.
+    let inherited_ms = render_compaction_settings(json!({
+        "model_settings": {
+            "max_output_tokens": 16384,
+            "reasoning_effort": "low",
+            "temperature": 0,
+            "top_p": 0.9,
+            "stream": false,
+            "json_schema": {"type": "object"},
+            "tool_choice": "required",
+            "hosted_tools": [{"type": "web_search"}],
+            "structured_output_retries": 2
+        }
+    }));
+    assert_eq!(
+        inherited_ms,
+        json!({
+            "max_output_tokens": 16384,
+            "reasoning_effort": "low",
+            "temperature": 0,
+            "top_p": 0.9,
+            "stream": false
+        })
+    );
+
+    // 3. Explicit null in main model_settings preserves default 4096 instead of erasing it.
+    let null_main_cap = render_compaction_settings(json!({
+        "model_settings": {"max_output_tokens": null}
+    }));
+    assert_eq!(
+        null_main_cap,
+        json!({"max_output_tokens": 4096, "stream": true})
+    );
+
+    // 4. Explicit compaction_model_settings overrides inherited main model_settings.
+    let overridden_ms = render_compaction_settings(json!({
+        "model_settings": {
+            "max_output_tokens": 16384,
+            "reasoning_effort": "high",
+            "temperature": 0.2
+        },
+        "compaction_model_settings": {
+            "max_output_tokens": 6144,
+            "reasoning_effort": null
+        }
+    }));
+    assert_eq!(
+        overridden_ms,
+        json!({
+            "max_output_tokens": 6144,
+            "reasoning_effort": null,
+            "temperature": 0.2,
+            "stream": true
+        })
+    );
+}
