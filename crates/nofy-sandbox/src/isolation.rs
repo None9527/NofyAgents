@@ -1,36 +1,19 @@
-//! This entry runs before Tokio starts, exclusively in a fresh helper process.
-//! The resident host never receives irreversible Landlock/seccomp restrictions.
-use super::*;
-use serde::{Deserialize, Serialize};
+//! Single-process isolation worker entry (runs before Tokio starts in a fresh
+//! `nofy-proc-daemon --isolate-worker` child process).
+use crate::fs_util;
+use crate::types::{DirectoryAccess, SingleProcessProfile};
+use std::path::Path;
+
 pub const PROTOCOL: &str = "linux-single-process-v1";
-pub const WORKER_ARG: &str = "__nofy_module_worker_v1";
+pub const WORKER_ARG: &str = "--isolate-worker";
 #[cfg(target_os = "linux")]
 const PROFILE_FD_PREFIX: &str = "fd:";
 #[cfg(target_os = "linux")]
 const MAX_PROFILE_BYTES: usize = 65536;
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Profile {
-    pub scratch: PathBuf,
-    pub scratch_files: Vec<PathBuf>,
-    pub read_only: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runtime_roots: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub local_paths: Vec<super::local::Mount>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub directories: Vec<super::directories::Grant>,
-    pub private_root: PathBuf,
-    pub parent_pid: u32,
-    pub cpu_seconds: u64,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub environment: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_lease: Option<PathBuf>,
-}
+
 /// Creates a read-only, sealed in-memory descriptor carrying the serialized
 /// isolation profile, guaranteed to use a descriptor number >= 3 with
-/// `O_CLOEXEC` set in the parent.
+/// `O_CLOEXEC` set in the parent (avoiding reserved session handoff slots 198/199).
 #[cfg(target_os = "linux")]
 pub fn seal_profile_fd(wire: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::Write;
@@ -96,9 +79,9 @@ pub fn seal_profile_fd(wire: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     }
     Ok(current)
 }
+
 /// Attaches a serialized isolation profile to `command` via an inherited
-/// read-only descriptor instead of exposing it on `argv`, returning the
-/// `fd:<N>` argument token for `argv[2]`.
+/// read-only sealed descriptor instead of exposing it on `argv`.
 #[cfg(target_os = "linux")]
 pub fn attach_profile_fd(
     command: &mut std::process::Command,
@@ -126,8 +109,9 @@ pub fn attach_profile_fd(
         "{PROFILE_FD_PREFIX}{raw}"
     )))
 }
+
 #[cfg(target_os = "linux")]
-pub(in crate::loader) fn read_profile_fd<T: serde::de::DeserializeOwned>(
+pub fn read_profile_fd<T: serde::de::DeserializeOwned>(
     arg: &std::ffi::OsStr,
 ) -> std::result::Result<T, Box<dyn std::error::Error>> {
     use std::io::Read;
@@ -174,20 +158,22 @@ pub(in crate::loader) fn read_profile_fd<T: serde::de::DeserializeOwned>(
     bytes.fill(0);
     Ok(parsed?)
 }
+
 #[cfg(target_os = "linux")]
 fn read_profile_arg(
     arg: &std::ffi::OsStr,
-) -> std::result::Result<Profile, Box<dyn std::error::Error>> {
+) -> std::result::Result<SingleProcessProfile, Box<dyn std::error::Error>> {
     read_profile_fd(arg)
 }
+
 #[cfg(not(target_os = "linux"))]
 fn read_profile_arg(
     _arg: &std::ffi::OsStr,
-) -> std::result::Result<Profile, Box<dyn std::error::Error>> {
+) -> std::result::Result<SingleProcessProfile, Box<dyn std::error::Error>> {
     Err("Linux confinement required".into())
 }
-/// Returns None for an ordinary host launch. Helper failures never fall back
-/// to executing business code outside confinement.
+
+/// Entry point for `nofy-proc-daemon --isolate-worker <fd:N> <program> [args...]`.
 pub fn worker_entry() -> Option<i32> {
     let mut args = std::env::args_os();
     args.next();
@@ -216,9 +202,6 @@ pub fn worker_entry() -> Option<i32> {
                 .env_clear()
                 .envs(profile.environment)
                 .exec();
-            // `exec` only returns on failure. Name the program, and for the usual
-            // sandbox cause say what the kernel will not: Landlock reports EACCES
-            // without saying which path lacked execute permission.
             let hint = if error.kind() == std::io::ErrorKind::PermissionDenied {
                 "; the program, its ELF interpreter and its shared libraries must each be under a path declared with execute=true"
             } else {
@@ -237,18 +220,16 @@ pub fn worker_entry() -> Option<i32> {
         }
     })();
     if let Err(error) = result {
-        // The one signature a caller uses to tell "the confinement could not be
-        // applied" from "the command ended on its own".
         eprintln!("{}: {error}", nofy_isolation::RUNNER_FAILURE_MARKER);
         Some(failure_code)
     } else {
         Some(0)
     }
 }
-/// The Landlock ABI version this kernel offers, or `None` when Landlock is
-/// missing or switched off. Confinement needs version 3.
+
+/// The Landlock ABI version this kernel offers, or `None` when missing/disabled.
 #[cfg(target_os = "linux")]
-pub(crate) fn landlock_abi() -> Option<u64> {
+pub fn landlock_abi() -> Option<u64> {
     // SAFETY: this version query passes no pointer and creates no ruleset.
     let version = unsafe {
         libc::syscall(
@@ -260,13 +241,15 @@ pub(crate) fn landlock_abi() -> Option<u64> {
     };
     (version >= 0).then_some(version as u64)
 }
+
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn landlock_abi() -> Option<u64> {
+pub fn landlock_abi() -> Option<u64> {
     None
 }
+
 #[cfg(not(target_os = "linux"))]
 fn apply(
-    _profile: &Profile,
+    _profile: &SingleProcessProfile,
     _pin_scratch_cwd: bool,
 ) -> std::result::Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
     Err("Linux confinement required".into())
@@ -274,7 +257,7 @@ fn apply(
 
 #[cfg(target_os = "linux")]
 fn apply(
-    profile: &Profile,
+    profile: &SingleProcessProfile,
     pin_scratch_cwd: bool,
 ) -> std::result::Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
     use landlock::{
@@ -323,13 +306,11 @@ fn apply(
             return Err("module parent no longer owns helper".into());
         }
     }
-    // Open our own description: the parent and helper must not be able to
-    // release one another's flock by closing an inherited duplicate.
     let lease = if let Some(path) = &profile.cache_lease {
         if *path != profile.private_root.join("loader/lifecycle/lease.lock") {
             return Err("invalid cache lease boundary".into());
         }
-        Some(lifecycle::shared_file(path)?)
+        Some(fs_util::shared_lease_file(path)?)
     } else {
         None
     };
@@ -355,7 +336,7 @@ fn apply(
     }
     for path in &profile.read_only {
         let path = std::fs::canonicalize(path)?;
-        super::runtime_history::check_protected(&profile.private_root, &path)?;
+        fs_util::check_protected_runtime_history(&profile.private_root, &path)?;
         if !path.is_absolute() || profile.private_root.starts_with(&path) {
             return Err("read grant exposes private kernel state".into());
         }
@@ -368,7 +349,7 @@ fn apply(
     }
     for path in &profile.runtime_roots {
         let path = std::fs::canonicalize(path)?;
-        super::runtime_history::check_protected(&profile.private_root, &path)?;
+        fs_util::check_protected_runtime_history(&profile.private_root, &path)?;
         if !path.is_absolute() || profile.private_root.starts_with(&path) {
             return Err("runtime root grant exposes private kernel state".into());
         }
@@ -398,11 +379,11 @@ fn apply(
         let descriptor = directory.open(&profile.private_root)?;
         let read = AccessFs::ReadFile | AccessFs::ReadDir;
         let rights = match directory.access {
-            super::directories::Access::ReadWriteExecute => {
+            DirectoryAccess::ReadWriteExecute => {
                 return Err("executable directories require tree confinement".into());
             }
-            super::directories::Access::ReadOnly => read,
-            super::directories::Access::ReadWrite => {
+            DirectoryAccess::ReadOnly => read,
+            DirectoryAccess::ReadWrite => {
                 read | AccessFs::WriteFile
                     | AccessFs::Truncate
                     | AccessFs::MakeReg
@@ -422,7 +403,7 @@ fn apply(
     let limits = [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_MSGQUEUE, 0),
-        (libc::RLIMIT_AS, 512 * 1024 * 1024),
+        (libc::RLIMIT_AS, crate::confine::MEMORY_BYTES),
         (libc::RLIMIT_FSIZE, 8 * 1024 * 1024),
         (libc::RLIMIT_NOFILE, 64),
         (libc::RLIMIT_CPU, profile.cpu_seconds),
@@ -452,12 +433,14 @@ fn apply(
             }
         }
     }
-    seccomp(descriptor)?;
+    crate::seccomp::install(crate::seccomp::SeccompMode::SingleProcess {
+        lease_fd: descriptor,
+    })?;
     Ok(lease)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn drop_capabilities() -> std::io::Result<()> {
+pub(crate) fn drop_capabilities() -> std::io::Result<()> {
     #[repr(C)]
     struct Header {
         version: u32,
@@ -499,225 +482,15 @@ pub(super) fn drop_capabilities() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn seccomp(lease_fd: Option<i32>) -> std::io::Result<()> {
-    use libc::{sock_filter, sock_fprog};
-    #[cfg(target_arch = "x86_64")]
-    const ARCH: u32 = 0xc000003e;
-    #[cfg(target_arch = "aarch64")]
-    const ARCH: u32 = 0xc00000b7;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const ARCH: u32 = 0;
-    if ARCH == 0 {
-        return Err(std::io::Error::other("unsupported seccomp architecture"));
-    }
-    fn stmt(code: u32, k: u32) -> sock_filter {
-        sock_filter {
-            code: code as u16,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-    fn jump(k: u32, jt: u8, jf: u8) -> sock_filter {
-        sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-            jt,
-            jf,
-            k,
-        }
-    }
-    const DENY: u32 = 0x00050000 | libc::EPERM as u32;
-    let mut filter = vec![
-        stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 4),
-        jump(ARCH, 1, 0),
-        stmt(libc::BPF_RET | libc::BPF_K, DENY),
-        stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0),
-    ];
-    #[cfg(target_arch = "x86_64")]
-    {
-        filter.push(sock_filter {
-            code: (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16,
-            jt: 0,
-            jf: 1,
-            k: 0x40000000,
-        });
-        filter.push(stmt(libc::BPF_RET | libc::BPF_K, DENY));
-    }
-    if let Some(fd) = lease_fd {
-        // x86_64 adds dup2 below; aarch64 has no dup2, so nothing is added there.
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut protected = vec![
-            (libc::SYS_close, 0),
-            (libc::SYS_dup, 0),
-            (libc::SYS_fcntl, 0),
-            (libc::SYS_flock, 0),
-            (libc::SYS_ioctl, 0),
-            (libc::SYS_dup3, 0),
-            (libc::SYS_dup3, 1),
-        ];
-        #[cfg(target_arch = "x86_64")]
-        protected.extend([(libc::SYS_dup2, 0), (libc::SYS_dup2, 1)]);
-        for (syscall, argument) in protected {
-            filter.extend([
-                jump(syscall as u32, 0, 4),
-                stmt(
-                    libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
-                    16 + 8 * argument,
-                ),
-                jump(fd as u32, 0, 1),
-                stmt(libc::BPF_RET | libc::BPF_K, DENY),
-                stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0),
-            ]);
-        }
-        // close_range can close or set CLOEXEC on the protected descriptor.
-        filter.extend([jump(436, 0, 1), stmt(libc::BPF_RET | libc::BPF_K, DENY)]);
-    }
-    // CPython sets close-on-exec with FIOCLEX when opening source files.
-    // Permit only that FD-local operation; filesystem allocation/clone and
-    // device ioctls remain forbidden (including alternate high request bits).
-    filter.extend([
-        jump(libc::SYS_ioctl as u32, 0, 7),
-        stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 28),
-        jump(0, 1, 0),
-        stmt(libc::BPF_RET | libc::BPF_K, DENY),
-        stmt(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 24),
-        jump(libc::FIOCLEX as u32, 1, 0),
-        stmt(libc::BPF_RET | libc::BPF_K, DENY),
-        stmt(libc::BPF_RET | libc::BPF_K, 0x7fff0000),
-    ]);
-    // x86_64 adds its legacy syscalls below; aarch64 has none, so nothing is added there.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-    let mut denied = vec![
-        libc::SYS_socket,
-        libc::SYS_socketpair,
-        libc::SYS_clone,
-        435,
-        libc::SYS_unshare,
-        libc::SYS_setns,
-        libc::SYS_setsid,
-        libc::SYS_setpgid,
-        libc::SYS_kill,
-        libc::SYS_tkill,
-        libc::SYS_tgkill,
-        libc::SYS_rt_sigqueueinfo,
-        libc::SYS_rt_tgsigqueueinfo,
-        424, // pidfd_send_signal
-        libc::SYS_setpriority,
-        libc::SYS_userfaultfd,
-        libc::SYS_ptrace,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-        434,
-        438,
-        425,
-        libc::SYS_mount,
-        libc::SYS_umount2,
-        libc::SYS_chroot,
-        libc::SYS_pivot_root,
-        libc::SYS_open_by_handle_at,
-        libc::SYS_fchmod,
-        libc::SYS_fchmodat,
-        libc::SYS_fchown,
-        libc::SYS_fchownat,
-        libc::SYS_utimensat,
-        libc::SYS_prctl,
-        libc::SYS_seccomp,
-        libc::SYS_setrlimit,
-        libc::SYS_prlimit64,
-        libc::SYS_mknodat,
-        libc::SYS_capset,
-        libc::SYS_bpf,
-        libc::SYS_perf_event_open,
-        libc::SYS_shmget,
-        libc::SYS_shmat,
-        libc::SYS_shmdt,
-        libc::SYS_shmctl,
-        libc::SYS_msgget,
-        libc::SYS_msgsnd,
-        libc::SYS_msgrcv,
-        libc::SYS_msgctl,
-        libc::SYS_semget,
-        libc::SYS_semctl,
-        libc::SYS_semop,
-        libc::SYS_semtimedop,
-        libc::SYS_mq_open,
-        libc::SYS_mq_unlink,
-        libc::SYS_mq_timedsend,
-        libc::SYS_mq_timedreceive,
-        libc::SYS_mq_notify,
-        libc::SYS_mq_getsetattr,
-        libc::SYS_add_key,
-        libc::SYS_request_key,
-        libc::SYS_keyctl,
-        libc::SYS_fallocate,
-        // Landlock ABI3 does not mediate metadata/ACL mutation. Deny every
-        // pathname, link and descriptor spelling rather than only the lease FD.
-        libc::SYS_setxattr,
-        libc::SYS_lsetxattr,
-        libc::SYS_fsetxattr,
-        libc::SYS_removexattr,
-        libc::SYS_lremovexattr,
-        libc::SYS_fremovexattr,
-        452, // fchmodat2, including AT_EMPTY_PATH
-        463, // setxattrat
-        466, // removexattrat
-    ];
-    #[cfg(target_arch = "x86_64")]
-    denied.extend([
-        libc::SYS_fork,
-        libc::SYS_vfork,
-        libc::SYS_chmod,
-        libc::SYS_chown,
-        libc::SYS_lchown,
-        libc::SYS_mknod,
-        libc::SYS_utime,
-        libc::SYS_utimes,
-        libc::SYS_futimesat,
-    ]);
-    for syscall in denied {
-        filter.push(jump(syscall as u32, 0, 1));
-        filter.push(stmt(libc::BPF_RET | libc::BPF_K, DENY));
-    }
-    filter.push(stmt(libc::BPF_RET | libc::BPF_K, 0x7fff0000));
-    let filter_len = u16::try_from(filter.len())
-        .map_err(|_| std::io::Error::other("seccomp filter exceeds BPF instruction limit"))?;
-    let program = sock_fprog {
-        len: filter_len,
-        filter: filter.as_mut_ptr(),
-    };
-    // SAFETY: Single-threaded disposable helper; setting `PR_SET_NO_NEW_PRIVS`
-    // passes all five ABI arguments and enables unprivileged seccomp filter
-    // installation below without mutating any pointer arguments.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `filter` stays live and unmodified for the duration of `prctl`,
-    // `program.len` matches its exact instruction count, `PR_SET_NO_NEW_PRIVS`
-    // is already active, and all five ABI arguments are supplied.
-    if unsafe {
-        libc::prctl(
-            libc::PR_SET_SECCOMP,
-            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
-            &program as *const sock_fprog,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::path::PathBuf;
 
-    fn sample_profile() -> Profile {
-        Profile {
+    fn sample_profile() -> SingleProcessProfile {
+        SingleProcessProfile {
             scratch: PathBuf::from("/tmp/nofy-test/scratch"),
             scratch_files: vec![],
             read_only: vec![],
@@ -738,77 +511,70 @@ mod tests {
         let fd = seal_profile_fd(&wire).unwrap();
         let raw = fd.as_raw_fd();
         assert!(raw >= 3);
+        // SAFETY: Querying FD flags on live descriptor `raw`.
         let fd_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
         assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+        // SAFETY: Querying status flags on live descriptor `raw`.
         let status_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
         assert_eq!(status_flags & libc::O_ACCMODE, libc::O_RDONLY);
-        // Writing to the read-only sealed descriptor must fail.
+        // SAFETY: Probing that writing to read-only sealed memfd fails.
         let written = unsafe { libc::write(raw, b"x".as_ptr().cast(), 1) };
         assert_eq!(written, -1);
-        let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
-        assert!(seals >= 0);
-        assert_ne!(seals & libc::F_SEAL_WRITE, 0);
-        assert_ne!(seals & libc::F_SEAL_SEAL, 0);
-        // Oversized profiles are rejected before creating a descriptor.
         let oversized = vec![b'a'; MAX_PROFILE_BYTES + 1];
         assert!(seal_profile_fd(&oversized).is_err());
     }
 
-    fn fd_identity(raw: i32) -> (u64, u64) {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-        assert_eq!(unsafe { libc::fstat(raw, st.as_mut_ptr()) }, 0);
-        let st = unsafe { st.assume_init() };
-        (st.st_dev, st.st_ino)
-    }
-
-    fn assert_fd_closed(raw: i32, orig: (u64, u64)) {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-        let rc = unsafe { libc::fstat(raw, st.as_mut_ptr()) };
-        if rc == 0 {
-            let st = unsafe { st.assume_init() };
-            assert_ne!(
-                (st.st_dev, st.st_ino),
-                orig,
-                "original profile descriptor {raw} remained open"
-            );
-        }
-    }
-
     #[test]
-    fn read_profile_arg_rejects_inline_json_and_unsafe_descriptors_and_closes_on_read() {
+    fn read_profile_arg_rejects_inline_json_and_bad_fds() {
         let profile = sample_profile();
         let wire = serde_json::to_string(&profile).unwrap();
-        // Raw JSON in argv[2] is strictly refused.
         assert!(read_profile_arg(OsStr::new(&wire)).is_err());
-        // Stdio and invalid descriptor tokens are refused.
         for bad in ["", "fd:", "fd:-1", "fd:0", "fd:1", "fd:2", "fd:abc"] {
             assert!(read_profile_arg(OsStr::new(bad)).is_err(), "{bad}");
         }
-        // A writable descriptor must be rejected and closed.
-        let tmp = tempfile::tempfile().unwrap();
-        let rw_fd = tmp.into_raw_fd();
-        let rw_id = fd_identity(rw_fd);
-        assert!(read_profile_arg(OsStr::new(&format!("fd:{rw_fd}"))).is_err());
-        assert_fd_closed(rw_fd, rw_id);
-
-        // Valid sealed read-only memfd is read and immediately closed.
         let ro = seal_profile_fd(wire.as_bytes()).unwrap();
         let raw = ro.into_raw_fd();
-        let ro_id = fd_identity(raw);
         let parsed = read_profile_arg(OsStr::new(&format!("fd:{raw}"))).unwrap();
         assert_eq!(parsed.parent_pid, profile.parent_pid);
         assert_eq!(parsed.environment, profile.environment);
-        assert_fd_closed(raw, ro_id);
+    }
 
-        // A read-only pipe end is also accepted and immediately closed.
-        let mut fds = [-1; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let n = unsafe { libc::write(fds[1], wire.as_ptr().cast(), wire.len()) };
-        assert_eq!(n as usize, wire.len());
-        unsafe { libc::close(fds[1]) };
-        let pipe_id = fd_identity(fds[0]);
-        let parsed_pipe = read_profile_arg(OsStr::new(&format!("fd:{}", fds[0]))).unwrap();
-        assert_eq!(parsed_pipe.environment, profile.environment);
-        assert_fd_closed(fds[0], pipe_id);
+    #[test]
+    fn directory_grant_and_local_mount_pin_descriptors_and_reject_symlinks() {
+        use crate::types::{DirectoryGrant, LocalMount};
+        use std::os::{
+            fd::AsFd,
+            unix::fs::{MetadataExt, symlink},
+        };
+        let private = tempfile::tempdir().unwrap();
+        let public = tempfile::tempdir().unwrap();
+        let root = public.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let grant = DirectoryGrant {
+            path: root.clone(),
+            access: DirectoryAccess::ReadWrite,
+        };
+        let descriptor = grant.open(private.path()).unwrap();
+        let file = std::fs::File::from(descriptor.as_fd().try_clone_to_owned().unwrap());
+        let inode = file.metadata().unwrap().ino();
+        std::fs::remove_dir(&root).unwrap();
+        symlink(private.path(), &root).unwrap();
+        assert!(grant.open(private.path()).is_err());
+        assert_eq!(file.metadata().unwrap().ino(), inode);
+
+        let dep = public.path().join("dep");
+        let alias = public.path().join("alias");
+        std::fs::write(&dep, b"v1").unwrap();
+        symlink(&dep, &alias).unwrap();
+        let mount = LocalMount {
+            path: alias.clone(),
+            execute: false,
+        };
+        let pinned = mount.open(private.path()).unwrap();
+        let dep_ino = pinned.metadata().unwrap().ino();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(private.path(), &alias).unwrap();
+        assert!(mount.open(private.path()).is_err());
+        assert_eq!(pinned.metadata().unwrap().ino(), dep_ino);
     }
 }

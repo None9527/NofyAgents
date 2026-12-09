@@ -61,13 +61,6 @@ struct Args {
     dev_web_scopes: Option<Vec<String>>,
 }
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    #[cfg(target_os = "linux")]
-    if let Some(code) = nofy_agent_host::loader::process_tree::worker_entry() {
-        std::process::exit(code);
-    }
-    if let Some(code) = nofy_agent_host::loader::isolation::worker_entry() {
-        std::process::exit(code);
-    }
     // Windows defaults the OS main thread to a 1 MiB stack, while
     // `tokio::runtime::Builder::thread_stack_size` only sizes worker threads.
     // Run the resident host runtime on a dedicated `WORKER_STACK_BYTES` thread
@@ -109,8 +102,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let registry = native::registry(credentials.clone())?;
     let host = KernelHost::open(&args.state_dir, registry, auth)
         .await?
-        .with_credentials(credentials)
-        .with_loader_helper(&std::env::current_exe()?)?;
+        .with_credentials(credentials);
+    let host = match nofy_sandbox::locate_daemon_binary() {
+        Ok(daemon_bin) => host.with_loader_helper(&daemon_bin)?,
+        Err(_) => host,
+    };
     let host = match args.preset_dir {
         Some(directory) => host.with_templates(&directory)?,
         None => host,

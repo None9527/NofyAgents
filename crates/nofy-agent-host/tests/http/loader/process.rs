@@ -269,7 +269,7 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
         );
         source["modules"].as_array_mut().unwrap().extend([
             json!({"reference":r("hook-source"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":script}}}}),
-            json!({"reference":r("hook-code"),"factory":"tool.process_artifact","config":{"entrypoint":"main.py","contract":{"name":"hook_method"}},"dependencies":{"environment":r("environment"),"artifact":r("hook-source")}}),
+            json!({"reference":r("hook-code"),"factory":"tool.process","config":{"entrypoint":"main.py","contract":{"name":"hook_method"}},"dependencies":{"environment":r("environment"),"artifact":r("hook-source"),"sandbox":r("sandbox")}}),
             json!({"reference":r("hook-handler"),"factory":"hook.executor","config":{"tool":"hook_method"},"dependencies":{"executor":r("hook-code")}}),
             json!({"reference":r("before-model"),"factory":"hook.subscription","config":{"event":"before_model"},"dependencies":{"handler":r("hook-handler")}})
         ]);

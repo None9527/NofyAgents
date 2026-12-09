@@ -1,91 +1,20 @@
 //! User-provisioned dependencies: path authority, never an installation lock.
 use super::*;
+pub(super) use nofy_sandbox::LocalMount as Mount;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(super) const FACTORY: &str = "resource.process_local";
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Mount {
-    pub path: PathBuf,
-    #[serde(default)]
-    pub execute: bool,
-}
-
-fn absolute(path: &Path) -> Result<()> {
-    nofy_fs::path::check_normalized_absolute(path, 4096).map_err(|_| {
-        HostError::Invalid("local environment requires normalized absolute paths".into())
-    })
-}
-
-fn public(path: &Path, private_root: &Path) -> Result<()> {
-    absolute(path)?;
-    if nofy_fs::path::starts_with(path, private_root)
-        || nofy_fs::path::starts_with(private_root, path)
-        || path == Path::new("/tmp")
-        || ["/nofy", "/proc", "/sys", "/dev", "/run"]
-            .iter()
-            .any(|p| nofy_fs::path::starts_with(path, Path::new(p)))
-    {
-        return Err(HostError::Invalid(
-            "local dependency exposes a reserved or private root".into(),
-        ));
-    }
-    Ok(())
-}
-
-impl Mount {
-    pub fn validate(&self, private_root: &Path) -> Result<()> {
-        public(&self.path, private_root)
-    }
-    pub fn resolved(&self, private_root: &Path) -> Result<PathBuf> {
-        self.validate(private_root)?;
-        let path = std::fs::canonicalize(&self.path)
-            .map_err(|_| HostError::Invalid("declared local dependency is unavailable".into()))?;
-        public(&path, private_root)?;
-        runtime_history::check_protected(private_root, &path)?;
-        Ok(path)
-    }
-    #[cfg(target_os = "linux")]
-    pub fn open(&self, private_root: &Path) -> Result<std::fs::File> {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        let path = self.resolved(private_root)?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(storage::unavailable)?;
-        let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .map_err(storage::unavailable)?;
-        let meta = file.metadata().map_err(storage::unavailable)?;
-        if actual != path || !(meta.is_dir() || meta.is_file()) {
-            return Err(HostError::Invalid(
-                "local dependency changed or is not a regular file/directory".into(),
-            ));
+fn map_sandbox_err(error: nofy_sandbox::SandboxError) -> HostError {
+    match error {
+        nofy_sandbox::SandboxError::Invalid(m) => HostError::Invalid(m),
+        nofy_sandbox::SandboxError::Conflict(_) => {
+            HostError::Control(nofy_agent_runtime::control::ControlError::CommandConflict)
         }
-        Ok(file)
+        nofy_sandbox::SandboxError::NotFound(_) => HostError::NotFound,
+        nofy_sandbox::SandboxError::Unavailable(m) => HostError::Unavailable(m),
     }
-}
-
-pub(super) fn validate_paths(paths: &[Mount], private_root: &Path) -> Result<()> {
-    if paths.is_empty() || paths.len() > 32 {
-        return Err(HostError::Invalid(
-            "local environment requires 1..32 explicit dependency paths".into(),
-        ));
-    }
-    for (index, mount) in paths.iter().enumerate() {
-        mount.validate(private_root)?;
-        if paths[..index].iter().any(|p| {
-            nofy_fs::path::starts_with(&mount.path, &p.path)
-                || nofy_fs::path::starts_with(&p.path, &mount.path)
-        }) {
-            return Err(HostError::Invalid(
-                "local dependency paths must not overlap".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,9 +27,11 @@ pub(super) struct Config {
     pub env: BTreeMap<String, String>,
     pub paths: Vec<Mount>,
 }
+
 impl Config {
     pub fn validate(&self, private_root: &Path) -> Result<()> {
-        public(&self.executable, private_root)?;
+        nofy_sandbox::validate_public_local_path(&self.executable, private_root)
+            .map_err(map_sandbox_err)?;
         if self.paths.is_empty()
             || self.paths.len() > 32
             || self.prefix_args.len() > 32
@@ -128,7 +59,7 @@ impl Config {
                 "invalid local environment arguments, paths or variables".into(),
             ));
         }
-        validate_paths(&self.paths, private_root)?;
+        nofy_sandbox::validate_local_mounts(&self.paths, private_root).map_err(map_sandbox_err)?;
         if !self
             .paths
             .iter()
@@ -140,20 +71,21 @@ impl Config {
         }
         Ok(())
     }
+
     pub fn preflight(&self, private_root: &Path) -> Result<()> {
         self.validate(private_root)?;
         let mut executable = Vec::new();
         for mount in &self.paths {
-            #[cfg(target_os = "linux")]
-            let _file = mount.open(private_root)?;
-            let path = mount.resolved(private_root)?;
+            let path = mount.preflight(private_root).map_err(map_sandbox_err)?;
+            runtime_history::check_protected(private_root, &path)?;
             if mount.execute {
                 executable.push(path);
             }
         }
         let program = std::fs::canonicalize(&self.executable)
             .map_err(|_| HostError::Invalid("declared local executable is unavailable".into()))?;
-        public(&program, private_root)?;
+        nofy_sandbox::validate_public_local_path(&program, private_root)
+            .map_err(map_sandbox_err)?;
         runtime_history::check_protected(private_root, &program)?;
         if !program.is_file()
             || !executable
@@ -194,7 +126,7 @@ pub(super) fn preflight(document: &SystemDocument, private_root: &Path) -> Resul
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

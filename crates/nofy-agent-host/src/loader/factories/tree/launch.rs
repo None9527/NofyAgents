@@ -1,13 +1,37 @@
-//! Pure guest command construction and a complete bootstrap size bound.
-use super::*;
+//! Pure guest command construction and complete bootstrap size bound.
+use super::super::*;
 use crate::loader::{
     directories::{Directory, ENV_PREFIX},
     images::ImageManifest,
-    process_tree::sandbox::{Runtime as GuestRuntime, image_layout},
+    launch::RuntimeSource,
+    process_tree::{Bootstrap, RuntimeSpec, SandboxSpec, map_sandbox_err},
 };
 
 const SCRATCH_PREFIX: &str = ".tree-";
 const SCRATCH_RANDOM: usize = 16;
+
+pub(in crate::loader) fn image_layout(manifest: &ImageManifest) -> Result<()> {
+    manifest.validate()?;
+    if manifest.library_dirs.iter().any(|p| p.contains(':')) {
+        return Err(HostError::Invalid(
+            "guest library directories cannot contain colon".into(),
+        ));
+    }
+    if manifest.files.values().filter(|f| f.executable).count() > 256 {
+        return Err(HostError::Invalid(
+            "too many tree image executable files".into(),
+        ));
+    }
+    for path in manifest.files.keys() {
+        let top = path.split('/').next().unwrap_or_default();
+        if matches!(top, "nofy" | "tmp" | "proc" | "sys" | "dev" | "run") {
+            return Err(HostError::Invalid(
+                "runtime image occupies a reserved guest root".into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(in crate::loader) struct GuestLaunch {
@@ -15,6 +39,7 @@ pub(in crate::loader) struct GuestLaunch {
     pub arguments: Vec<String>,
     pub environment: BTreeMap<String, String>,
 }
+
 impl GuestLaunch {
     pub(in crate::loader::factories) fn from_runtime(
         runtime: &RuntimeSource,
@@ -27,6 +52,7 @@ impl GuestLaunch {
             &config.directories,
         )
     }
+
     pub(in crate::loader) fn from_entry(
         runtime: &RuntimeSource,
         entrypoint: &str,
@@ -56,6 +82,7 @@ impl GuestLaunch {
             }
         }
     }
+
     #[cfg(test)]
     pub(in crate::loader::factories) fn build(
         manifest: &ImageManifest,
@@ -68,6 +95,7 @@ impl GuestLaunch {
             &config.directories,
         )
     }
+
     fn build_entry(
         manifest: &ImageManifest,
         entrypoint: &str,
@@ -114,24 +142,22 @@ impl GuestLaunch {
             environment,
         })
     }
+
     pub fn preflight(
         &self,
         private_root: &Path,
         runtime: &RuntimeSource,
         artifact: &ArtifactBundle,
         directories: &BTreeMap<String, Arc<Directory>>,
-    ) -> Result<Sandbox> {
-        // This is a representation-size bound, not a fictitious process or
-        // directory to execute. Only PID digits and the ASCII random basename
-        // vary at invocation; actual preparation enforces this exact shape.
+    ) -> Result<SandboxSpec> {
         let root = private_root
             .join("loader/scratch")
             .join(format!("{SCRATCH_PREFIX}{}", "0".repeat(SCRATCH_RANDOM)))
             .join("root");
-        let sandbox = Sandbox {
+        let sandbox = SandboxSpec {
             root,
             runtime: match runtime {
-                RuntimeSource::Locked(manifest) => GuestRuntime::Image {
+                RuntimeSource::Locked(manifest) => RuntimeSpec::Image {
                     path: private_root
                         .join("loader/images/trees")
                         .join(manifest.digest()?),
@@ -142,7 +168,7 @@ impl GuestLaunch {
                         .map(|(p, _)| p.clone())
                         .collect(),
                 },
-                RuntimeSource::Local(local) => GuestRuntime::Local {
+                RuntimeSource::Local(local) => RuntimeSpec::Local {
                     paths: local.paths.clone(),
                 },
             },
@@ -155,7 +181,7 @@ impl GuestLaunch {
                 .map(|(alias, directory)| (alias.clone(), directory.declaration().clone()))
                 .collect(),
         };
-        process_tree::Bootstrap {
+        Bootstrap {
             parent_pid: u32::MAX,
             program: self.program.clone(),
             arguments: self.arguments.clone(),
@@ -164,10 +190,12 @@ impl GuestLaunch {
             sandbox: Some(sandbox.clone()),
             session: None,
         }
-        .encode()?;
+        .encode()
+        .map_err(map_sandbox_err)?;
         Ok(sandbox)
     }
 }
+
 pub(in crate::loader) fn scratch(parent: &Path) -> Result<tempfile::TempDir> {
     let directory = tempfile::Builder::new()
         .prefix(SCRATCH_PREFIX)

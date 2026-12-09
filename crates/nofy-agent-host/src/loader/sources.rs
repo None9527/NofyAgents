@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 mod fetch;
 mod store;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests;
 pub use store::{
     Acquisition, AcquisitionPage, AcquisitionState, BootstrapSource, SourceEntry, SourcePage,

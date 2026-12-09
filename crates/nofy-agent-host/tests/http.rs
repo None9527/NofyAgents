@@ -212,7 +212,7 @@ fn auth() -> Authorizer {
 async fn host(path: &std::path::Path, reads: Arc<AtomicUsize>) -> KernelHost {
     unbound_host(path, reads)
         .await
-        .with_loader_helper(std::path::Path::new(env!("CARGO_BIN_EXE_nofy-agent-host")))
+        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap()
 }
 /// What the kernel's own workers can be confined to on this machine: the probe

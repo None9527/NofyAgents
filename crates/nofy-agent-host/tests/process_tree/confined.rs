@@ -99,9 +99,9 @@ fn document(image: &RuntimeImage, root: &Path, project: &Path, access: &str, cod
     json!({"schema_version":1,"name":"tree-system","modules":[
         {"reference":r("code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":code}}}},
         {"reference":r("env"),"factory":"resource.process_locked","config":{"manifest":image.manifest}},
-        {"reference":r("limits"),"factory":"resource.process_tree_limits","config":{"cgroup_root":root}},
+        {"reference":r("limits"),"factory":"resource.process_sandbox","config":{"cgroup_root":root}},
         {"reference":r("project"),"factory":"resource.directory","config":{"path":project,"access":access}},
-        {"reference":r("tool"),"factory":"tool.process_tree_artifact","config":{"contract":{"name":"probe","timeout_ms":30000},"entrypoint":"main.py","directories":{"PROJECT":"project"}},"dependencies":{"environment":r("env"),"artifact":r("code"),"tree":r("limits"),"project":r("project")}}
+        {"reference":r("tool"),"factory":"tool.process","config":{"contract":{"name":"probe","timeout_ms":30000},"entrypoint":"main.py","directories":{"PROJECT":"project"}},"dependencies":{"environment":r("env"),"artifact":r("code"),"sandbox":r("limits"),"project":r("project")}}
     ],"programs":{"probe":{"kind":"tool","definition":{"name":"probe","tool_packs":[r("tool")]},"call":{"id":"probe","name":"probe","arguments":{}}}}})
 }
 async fn request(base: &str, method: reqwest::Method, path: &str, value: Value) -> (u16, Value) {
@@ -199,7 +199,7 @@ async fn run(work: &Path, config: Config) {
     let host = KernelHost::open(&work.join("state"), Default::default(), auth)
         .await
         .unwrap()
-        .with_loader_helper(Path::new(HELPER))
+        .with_loader_helper(&crate::daemon_bin())
         .unwrap();
     host.loader().images.put(captured.clone()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,21 +236,17 @@ async fn run(work: &Path, config: Config) {
                 invalid["modules"][4]["dependencies"]
                     .as_object_mut()
                     .unwrap()
-                    .remove("tree");
+                    .remove("sandbox");
             }
-            1 => invalid["modules"][4]["config"]["scratch_files"] = json!([]),
-            2 => invalid["modules"][4]["config"]["directories"] = json!({"PROJECT":"tree"}),
+            1 => invalid["modules"][4]["config"]["scratch_files"] = json!(["slot.txt"]),
+            2 => invalid["modules"][4]["config"]["directories"] = json!({"PROJECT":"sandbox"}),
             3 => invalid["modules"][4]["config"]["contract"]["max_output_bytes"] = json!(8388609),
             4 => {
-                invalid["modules"][4]["dependencies"]["tree"] =
+                invalid["modules"][4]["dependencies"]["sandbox"] =
                     json!({"id":"project","version":"1"})
             }
             _ => {
-                invalid["modules"][4]["factory"] = json!("tool.process_artifact");
-                invalid["modules"][4]["dependencies"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("tree");
+                invalid["modules"][2]["config"] = json!({"processes":"single"});
                 invalid["modules"][3]["config"]["access"] = json!("read_write_execute");
             }
         }
@@ -553,10 +549,12 @@ print(json.dumps(report))
     );
     // The real helper is exec'd through a trusted test launcher that asks
     // seccomp to deny mounts. Confinement failure must never run the artifact.
+    let daemon = crate::daemon_bin();
+    let daemon_str = daemon.to_str().unwrap();
     let wrapper = work.join("mount-denying-helper");
     let compiled = Command::new("/usr/bin/cc")
         .args(["-Wall", "-Wextra", "-Werror", "-O2"])
-        .arg(format!("-DREAL_HELPER={HELPER:?}"))
+        .arg(format!("-DREAL_HELPER={daemon_str:?}"))
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/process_tree/probe.c"))
         .arg("-o")
         .arg(&wrapper)

@@ -39,7 +39,7 @@ fn assert_completed(record: &Value) {
     );
 }
 fn directory_config(source: &mut Value) -> &mut Value {
-    &mut source["modules"][3]["config"]
+    &mut source["modules"][4]["config"]
 }
 
 #[tokio::test]
@@ -120,7 +120,7 @@ async fn directory_preview_is_pure_and_schema_bindings_and_persistent_preflight_
         reqwest::Method::POST,
         "/api/v1/modules/dependencies",
         VIEW,
-        json!({"factory":"tool.process_artifact","config":source["modules"][2]["config"]}),
+        json!({"factory":"tool.process","config":source["modules"][2]["config"]}),
     )
     .await;
     assert_eq!(status, 200);

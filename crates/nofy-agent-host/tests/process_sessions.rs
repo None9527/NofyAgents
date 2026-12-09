@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 const TOKEN: &str = "process-session-test-administrator-000000000001";
-const HELPER: &str = env!("CARGO_BIN_EXE_nofy-agent-host");
+fn daemon_bin() -> std::path::PathBuf {
+    nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon")
+}
 #[path = "process_sessions/network.rs"]
 mod network;
 #[path = "process_sessions/permissions.rs"]
@@ -44,15 +46,15 @@ async fn host(path: &Path) -> KernelHost {
     )
     .await
     .unwrap()
-    .with_loader_helper(Path::new(HELPER))
+    .with_loader_helper(&daemon_bin())
     .unwrap()
 }
 fn source(code: &str, terminal: bool) -> Value {
     json!({"schema_version":1,"name":"process-sessions","modules":[
         {"reference":r("environment"),"factory":"resource.process_local","config":{"executable":"/usr/bin/python3","prefix_args":["-s","-B","-u"],"env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},"paths":[{"path":"/usr","execute":true},{"path":"/lib","execute":true},{"path":"/lib64","execute":true}]}},
         {"reference":r("artifact"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"entry.py":code}}}},
-        {"reference":r("limits"),"factory":"resource.process_namespace_limits","config":{"cpu_seconds":10}},
-        {"reference":r("session"),"factory":"resource.process_session","config":{"entrypoint":"entry.py","terminal":terminal,"timeout_ms":30000},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"limits":r("limits")}},
+        {"reference":r("limits"),"factory":"resource.process_sandbox","config":{"cpu_seconds":10}},
+        {"reference":r("session"),"factory":"resource.process_session","config":{"entrypoint":"entry.py","terminal":terminal,"timeout_ms":30000},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits")}},
         {"reference":r("terminal"),"factory":"tool.terminal","config":{},"dependencies":{"session":r("session")}}
     ],"programs":{"terminal":{"kind":"tool","definition":{"name":"terminal","tool_packs":[r("terminal")]},"call":{"id":"start","name":"terminal","arguments":{"op":"start","start_id":"model-start"}}}}})
 }
@@ -201,7 +203,7 @@ for line in sys.stdin:
         json!({"reference":r("connection"),"factory":"resource.mcp_stdio","config":{},"dependencies":{"session":r("session")}}),
         json!({"reference":r("tools"),"factory":"tool_source.mcp","config":{"namespace":"local","allowed_tools":["echo"]},"dependencies":{"connection":r("connection")}}),
         json!({"reference":r("command-source"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"entry.py":"import sys,json,os\nargs=json.load(sys.stdin)\npid=os.fork()\nif pid==0: os._exit(0)\nos.waitpid(pid,0)\nprint(json.dumps({'value':args['value'],'fork':True}))\n"}}}}),
-        json!({"reference":r("command"),"factory":"tool.process_tree_artifact","config":{"contract":{"name":"command"},"entrypoint":"entry.py"},"dependencies":{"environment":r("environment"),"artifact":r("command-source"),"tree":r("limits")}})
+        json!({"reference":r("command"),"factory":"tool.process","config":{"contract":{"name":"command"},"entrypoint":"entry.py"},"dependencies":{"environment":r("environment"),"artifact":r("command-source"),"sandbox":r("limits")}})
     ]);
     document["programs"]["mcp"] = json!({"kind":"tool","definition":{"name":"stdio-mcp","tool_sources":[r("tools")]},"call":{"id":"original-call","name":"local_echo","arguments":{"value":37}}});
     document["programs"]["command"] = json!({"kind":"tool","definition":{"name":"namespace-command","tool_packs":[r("command")]},"call":{"id":"original-command","name":"command","arguments":{"value":41}}});
@@ -238,4 +240,149 @@ for line in sys.stdin:
     stop.cancel();
     worker.await.unwrap();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn surviving_pty_outlives_host_restart_and_reattaches_without_abandonment() {
+    let state = tempfile::tempdir().unwrap();
+    let kernel = host(state.path()).await;
+    let (url, server) = serve(&kernel).await;
+    let code = r#"import os,sys,time,threading
+print('BOOT-READY', flush=True)
+def ticker():
+    for i in range(1, 5):
+        time.sleep(0.12)
+        print(f'TICK-{i}', flush=True)
+for line in sys.stdin:
+    text = line.strip()
+    if text == 'START_TICK':
+        threading.Thread(target=ticker, daemon=True).start()
+    print(f'ECHO:{text}', flush=True)
+    if text == 'QUIT':
+        break
+"#;
+    let mut doc = source(code, true);
+    doc["modules"][3]["config"]["survive_host_restart"] = json!(true);
+    let published = post(&url, "/import", doc).await;
+    let release = published["bundle"]["digest"].clone();
+
+    // Start a surviving PTY (`survive_host_restart: true`) AND an ephemeral PTY
+    // (`survive_host_restart: false`) on the same Host before simulating a crash.
+    let started = terminal(
+        &url,
+        &release,
+        json!({"op":"start","start_id":"survive-restart"}),
+    )
+    .await;
+    let id = started["session_id"].clone();
+    until(&url, &release, &id, "BOOT-READY").await;
+
+    let ephemeral = terminal(
+        &url,
+        &release,
+        json!({"op":"start","start_id":"ephemeral-crash","survive_host_restart":false}),
+    )
+    .await;
+    let ephemeral_id = ephemeral["session_id"].clone();
+    until(&url, &release, &ephemeral_id, "BOOT-READY").await;
+
+    let write_res = terminal(
+        &url,
+        &release,
+        json!({"op":"write","session_id":id,"command_id":"cmd-before","text":"START_TICK\n"}),
+    )
+    .await;
+    assert_eq!(write_res["receipt"]["state"], "committed");
+    let before = until(&url, &release, &id, "ECHO:START_TICK").await;
+    let cursor = before["stdout"]["next_cursor"].as_u64().unwrap();
+
+    // Simulate an ungraceful Host crash/restart by dropping KernelHost and HTTP
+    // server WITHOUT calling shutdown() or drain().
+    server.abort();
+    drop(kernel);
+
+    // Let the detached surviving PTY keep emitting output into nofy-proc-daemon
+    // while the Host is completely absent.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+
+    // Recreate a brand-new KernelHost on the exact same state directory.
+    let reopened = host(state.path()).await;
+    let (url2, server2) = serve(&reopened).await;
+
+    // Ephemeral session must be marked abandoned AND cleaned up in nofy-proc-daemon
+    // immediately on reopen so no orphan process or daemon slot leaks.
+    let ephemeral_after = terminal(
+        &url2,
+        &release,
+        json!({"op":"poll","session_id":ephemeral_id}),
+    )
+    .await;
+    assert_eq!(ephemeral_after["state"], "abandoned", "{ephemeral_after}");
+    assert_eq!(ephemeral_after["eof"], true, "{ephemeral_after}");
+    let daemon_check = nofy_sandbox::DaemonClient::open_for_state_dir(state.path()).unwrap();
+    let live_sessions = daemon_check
+        .session_list_if_running_sync()
+        .unwrap()
+        .expect("daemon should still be alive for surviving PTY");
+    assert!(
+        !live_sessions.iter().any(|s| !s.survive_host_restart),
+        "ephemeral session leaked in daemon after Host crash restart: {live_sessions:?}"
+    );
+    assert!(
+        live_sessions
+            .iter()
+            .any(|s| s.session_id == id.as_str().unwrap() && s.survive_host_restart),
+        "surviving PTY missing from daemon after restart: {live_sessions:?}"
+    );
+
+    // Reattach from the saved cursor: must still be "running" (never "abandoned")
+    // and deliver output emitted during Host downtime.
+    let mut gathered = String::new();
+    let mut next_cursor = cursor;
+    let mut final_view = Value::Null;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = terminal(
+                &url2,
+                &release,
+                json!({"op":"poll","session_id":id,"stdout_cursor":next_cursor,"wait_ms":300}),
+            )
+            .await;
+            assert_eq!(
+                view["state"], "running",
+                "surviving PTY was unexpectedly marked non-running after Host restart: {view}"
+            );
+            assert_eq!(view["eof"], false, "{view}");
+            gathered.push_str(view["stdout"]["text"].as_str().unwrap_or(""));
+            next_cursor = view["stdout"]["next_cursor"].as_u64().unwrap();
+            final_view = view;
+            if gathered.contains("TICK-4") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missed downtime ticks; gathered={gathered:?}, last={final_view}"));
+    assert!(gathered.contains("TICK-1"), "gathered={gathered:?}");
+    assert!(gathered.contains("TICK-4"), "gathered={gathered:?}");
+    assert_eq!(final_view["inputs"]["cmd-before"]["state"], "committed");
+
+    // Continue writing interactive commands to the reattached PTY after restart.
+    let after_write = terminal(
+        &url2,
+        &release,
+        json!({"op":"write","session_id":id,"command_id":"cmd-after","text":"ALIVE_AFTER_RESTART\n"}),
+    )
+    .await;
+    assert_eq!(after_write["receipt"]["state"], "committed");
+    until(&url2, &release, &id, "ECHO:ALIVE_AFTER_RESTART").await;
+
+    // Cleanly close and verify terminal state.
+    let closed = terminal(&url2, &release, json!({"op":"close","session_id":id})).await;
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(closed["eof"], true);
+
+    reopened.shutdown();
+    reopened.loader().process_sessions.drain().await.unwrap();
+    server2.abort();
 }

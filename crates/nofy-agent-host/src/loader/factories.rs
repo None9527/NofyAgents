@@ -1,47 +1,53 @@
+//! Unified process, sandbox, environment, and interactive session factories.
+//! All OS process execution routes strictly through `nofy-proc-daemon` (`DaemonClient`).
 use super::*;
-use nofy_agent_executors::{
-    config::{JsonBinding, ToolContract},
-    process::{ProcessToolConfig, ProcessToolFactory},
-    resources::{EnvironmentGuard, ProcessEnvironment},
+use crate::loader::{
+    launch::RuntimeSource,
+    process_tree::{
+        Config as CgroupConfig, Invocation, NamespaceLimits, ProcessSandboxConfig, ResolvedBackend,
+        RuntimeSpec, SandboxSpec, map_sandbox_err,
+    },
 };
+use nofy_agent_executors::config::{EffectSemantics, JsonBinding, ToolContract};
 use nofy_agent_runtime::artifact::ArtifactBundle;
 use nofy_agent_runtime::{Error, registry::*, system::content_digest};
 use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, process::Stdio, time::Duration};
-#[cfg(target_os = "linux")]
+use std::{collections::BTreeMap, time::Duration};
+
 pub(crate) mod sessions;
-#[cfg(target_os = "linux")]
 pub(in crate::loader) mod tree;
-#[cfg(target_os = "linux")]
 pub(super) use sessions::{SessionFactory, StdioFactory, TerminalFactory};
-#[cfg(target_os = "linux")]
-pub(super) use tree::TreeArtifactFactory;
+use tree::launch::GuestLaunch;
+
+const MAX_STDERR_BYTES: usize = 8 * 1024;
 
 pub(super) struct LockedEnvironmentFactory(pub Loader);
 pub(super) struct LocalEnvironmentFactory(pub Loader);
-pub(super) struct ProcessArtifactFactory;
+pub(super) struct ProcessToolFactory;
+
 #[derive(Clone)]
 struct Environment {
     runtime: launch::RuntimeSource,
     loader: Loader,
-    identity: String,
 }
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolConfig {
-    contract: ToolContract,
-    entrypoint: String,
+pub(super) struct ToolConfig {
+    pub(super) contract: ToolContract,
+    pub(super) entrypoint: String,
     #[serde(default)]
-    args: Vec<String>,
+    pub(super) args: Vec<String>,
     #[serde(default)]
-    scratch_files: Vec<String>,
+    pub(super) scratch_files: Vec<String>,
     #[serde(default)]
-    input: JsonBinding,
+    pub(super) input: JsonBinding,
     #[serde(default)]
-    directories: BTreeMap<String, String>,
+    pub(super) directories: BTreeMap<String, String>,
 }
+
 impl ToolConfig {
     fn directory_dependencies(&self) -> std::result::Result<BTreeMap<String, ModuleKind>, Error> {
         let mut slots = BTreeMap::new();
@@ -58,7 +64,7 @@ impl ToolConfig {
                 || slot.is_empty()
                 || slot.len() > 128
                 || slot.chars().any(char::is_control)
-                || matches!(slot.as_str(), "environment" | "artifact")
+                || matches!(slot.as_str(), "environment" | "artifact" | "sandbox")
                 || slots.insert(slot.clone(), ModuleKind::Resource).is_some()
             {
                 return Err(error("invalid, duplicate or reserved directory binding"));
@@ -67,12 +73,15 @@ impl ToolConfig {
         Ok(slots)
     }
 }
+
 fn error(e: impl std::fmt::Display) -> Error {
     Error::Composition(e.to_string())
 }
+
 fn tool_error(e: impl std::fmt::Display) -> ToolError {
     ToolError::custom("process_loader", e.to_string())
 }
+
 fn descriptor(
     factory: &str,
     kind: ModuleKind,
@@ -81,7 +90,7 @@ fn descriptor(
 ) -> ModuleDescriptor {
     ModuleDescriptor {
         factory: factory.into(),
-        revision: "artifact-process-v1".into(),
+        revision: "process-v2".into(),
         kind,
         config_schema: schema,
         input_schema: None,
@@ -90,6 +99,7 @@ fn descriptor(
         dependencies: deps,
     }
 }
+
 impl ModuleFactory for LockedEnvironmentFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         let mut descriptor = descriptor(
@@ -101,6 +111,7 @@ impl ModuleFactory for LockedEnvironmentFactory {
         descriptor.revision = "locked-image-v1".into();
         descriptor
     }
+
     fn build(
         &self,
         value: &Value,
@@ -115,15 +126,15 @@ impl ModuleFactory for LockedEnvironmentFactory {
             manifest.digest().map_err(error)?
         );
         Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
-            identity.clone(),
+            identity,
             Arc::new(Environment {
                 runtime: launch::RuntimeSource::Locked(Arc::new(manifest)),
                 loader: self.0.clone(),
-                identity,
             }),
         )?)))
     }
 }
+
 impl ModuleFactory for LocalEnvironmentFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         let mut descriptor = descriptor(
@@ -135,6 +146,7 @@ impl ModuleFactory for LocalEnvironmentFactory {
         descriptor.revision = "local-environment-v1".into();
         descriptor
     }
+
     fn build(
         &self,
         value: &Value,
@@ -146,97 +158,201 @@ impl ModuleFactory for LocalEnvironmentFactory {
         }
         let identity = format!("process-local-environment-v1:{}", content_digest(&config)?);
         Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
-            identity.clone(),
+            identity,
             Arc::new(Environment {
                 runtime: launch::RuntimeSource::Local(Arc::new(config)),
                 loader: self.0.clone(),
-                identity,
             }),
         )?)))
     }
 }
-impl ModuleFactory for ProcessArtifactFactory {
+
+fn process_tool_schema() -> Value {
+    let mut contract = nofy_agent_executors::config::contract_schema();
+    if let Some(props) = contract
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        for bound in ["max_input_bytes", "max_output_bytes"] {
+            if let Some(obj) = props.get_mut(bound).and_then(Value::as_object_mut) {
+                obj.insert("maximum".into(), json!(8388608));
+            }
+        }
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contract", "entrypoint"],
+        "properties": {
+            "contract": contract,
+            "entrypoint": {"type": "string", "minLength": 1, "maxLength": 256},
+            "args": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 4096}},
+            "scratch_files": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {"type": "string", "minLength": 1, "maxLength": 256}
+            },
+            "input": {"$ref": "#/$defs/binding"},
+            "directories": {
+                "type": "object",
+                "maxProperties": 8,
+                "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]{0,31}$"},
+                "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 128}
+            }
+        },
+        "$defs": {"binding": nofy_agent_executors::config::binding_schema()}
+    })
+}
+
+impl ModuleFactory for ProcessToolFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         descriptor(
-            "tool.process_artifact",
+            "tool.process",
             ModuleKind::ToolPack,
-            json!({"type":"object","additionalProperties":false,"required":["contract","entrypoint"],"properties":{"contract":nofy_agent_executors::config::contract_schema(),"entrypoint":{"type":"string","minLength":1,"maxLength":256},"args":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":4096}},"scratch_files":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},"input":{"$ref":"#/$defs/binding"},"directories":{"type":"object","maxProperties":8,"propertyNames":{"pattern":"^[A-Z][A-Z0-9_]{0,31}$"},"additionalProperties":{"type":"string","minLength":1,"maxLength":128}}},"$defs":{"binding":nofy_agent_executors::config::binding_schema()}}),
+            process_tool_schema(),
             [
                 ("environment".into(), ModuleKind::Resource),
                 ("artifact".into(), ModuleKind::Resource),
+                ("sandbox".into(), ModuleKind::Resource),
             ]
             .into(),
         )
     }
+
     fn config_dependencies(
         &self,
         value: &Value,
     ) -> std::result::Result<BTreeMap<String, ModuleKind>, Error> {
+        nofy_agent_runtime::settings::validate_json_value(&self.descriptor().config_schema, value)?;
         let config: ToolConfig = serde_json::from_value(value.clone()).map_err(error)?;
         config.directory_dependencies()
     }
+
     fn build(
         &self,
         value: &Value,
         deps: &BTreeMap<String, ModuleInstance>,
     ) -> std::result::Result<ModuleInstance, Error> {
+        self.config_dependencies(value)?;
         let config: ToolConfig = serde_json::from_value(value.clone()).map_err(error)?;
-        config.directory_dependencies()?;
         config.contract.validate()?;
         config.input.validate()?;
         nofy_agent_runtime::artifact::entry_path(&config.entrypoint)?;
-        if config.scratch_files.len() > 16 {
-            return Err(error("too many scratch files"));
-        }
-        for (index, slot) in config.scratch_files.iter().enumerate() {
-            nofy_agent_runtime::artifact::entry_path(slot)?;
-            if config.scratch_files[..index].iter().any(|other| {
-                slot == other
-                    || slot.starts_with(&format!("{other}/"))
-                    || other.starts_with(&format!("{slot}/"))
-            }) {
-                return Err(error("conflicting scratch file paths"));
-            }
-        }
-        if config.args.len() > 128
-            || config
-                .args
-                .iter()
-                .any(|s| s.len() > 4096 || s.contains('\0'))
-            || config.args.iter().map(String::len).sum::<usize>() > 65536
-        {
-            return Err(error("process artifact arguments exceed limits"));
-        }
-        let Some(ModuleInstance::Resource(env)) = deps.get("environment") else {
-            return Err(error("process environment missing"));
+
+        let resource = |slot: &str| -> std::result::Result<&Arc<ResourceHandle>, Error> {
+            let Some(ModuleInstance::Resource(resource)) = deps.get(slot) else {
+                return Err(error(format!("missing resource {slot}")));
+            };
+            Ok(resource)
         };
-        let env = env
+        let env = resource("environment")?
             .get::<Environment>()
             .ok_or_else(|| error("incompatible process environment"))?;
-        let Some(ModuleInstance::Resource(artifact)) = deps.get("artifact") else {
-            return Err(error("artifact resource missing"));
-        };
-        let artifact = artifact
+        let artifact = resource("artifact")?
             .get::<ArtifactBundle>()
             .ok_or_else(|| error("incompatible artifact resource"))?;
         if !artifact.files.contains_key(&config.entrypoint) {
             return Err(error("artifact entrypoint missing"));
         }
+        let sandbox_cfg = resource("sandbox")?
+            .get::<ProcessSandboxConfig>()
+            .ok_or_else(|| error("process sandbox resource required"))?;
+        sandbox_cfg.validate().map_err(error)?;
+
         let mut directories = BTreeMap::new();
         for (alias, slot) in &config.directories {
-            let Some(ModuleInstance::Resource(resource)) = deps.get(slot) else {
-                return Err(error("declared directory dependency missing"));
-            };
-            let directory = resource
+            let directory = resource(slot)?
                 .get::<super::directories::Directory>()
                 .ok_or_else(|| error("directory binding requires a directory resource"))?;
-            if directory.requires_tree() {
-                return Err(error(
-                    "executable directory requires tool.process_tree_artifact",
-                ));
-            }
             directories.insert(alias.clone(), directory);
         }
+
+        let mode = match sandbox_cfg.resolved_backend() {
+            ResolvedBackend::SingleProcess => {
+                if config.args.len() > 128
+                    || config
+                        .args
+                        .iter()
+                        .any(|s| s.len() > 4096 || s.contains('\0'))
+                    || config.args.iter().map(String::len).sum::<usize>() > 65536
+                {
+                    return Err(error("process arguments exceed limits"));
+                }
+                if config.scratch_files.len() > 16 {
+                    return Err(error("too many scratch files"));
+                }
+                for (index, slot) in config.scratch_files.iter().enumerate() {
+                    nofy_agent_runtime::artifact::entry_path(slot)?;
+                    if config.scratch_files[..index].iter().any(|other| {
+                        slot == other
+                            || slot.starts_with(&format!("{other}/"))
+                            || other.starts_with(&format!("{slot}/"))
+                    }) {
+                        return Err(error("conflicting scratch file paths"));
+                    }
+                }
+                for directory in directories.values() {
+                    if directory.requires_tree() {
+                        return Err(error(
+                            "executable directory requires tree mode in resource.process_sandbox",
+                        ));
+                    }
+                }
+                ExecutionMode::SingleProcess(sandbox_cfg)
+            }
+            ResolvedBackend::Cgroup => {
+                if !config.scratch_files.is_empty() {
+                    return Err(error(
+                        "scratch_files is only supported when resource.process_sandbox processes=single",
+                    ));
+                }
+                let cgroup = sandbox_cfg
+                    .cgroup_config()
+                    .ok_or_else(|| error("cgroup backend requires explicit cgroup_root"))?;
+                let launch = GuestLaunch::from_runtime(&env.runtime, &config).map_err(error)?;
+                let mut sandbox = launch
+                    .preflight(
+                        &env.loader.private_root,
+                        &env.runtime,
+                        &artifact,
+                        &directories,
+                    )
+                    .map_err(error)?;
+                sandbox.apply_filesystem_mode(
+                    sandbox_cfg.filesystem_mode,
+                    &sandbox_cfg.writable_directories,
+                );
+                ExecutionMode::Cgroup {
+                    config: cgroup,
+                    launch,
+                    sandbox,
+                }
+            }
+            ResolvedBackend::Namespace => {
+                if !config.scratch_files.is_empty() {
+                    return Err(error(
+                        "scratch_files is only supported when resource.process_sandbox processes=single",
+                    ));
+                }
+                let limits = sandbox_cfg.namespace_limits();
+                let launch = GuestLaunch::from_runtime(&env.runtime, &config).map_err(error)?;
+                let sandbox = launch
+                    .preflight(
+                        &env.loader.private_root,
+                        &env.runtime,
+                        &artifact,
+                        &directories,
+                    )
+                    .map_err(error)?;
+                ExecutionMode::Namespace {
+                    limits,
+                    launch,
+                    sandbox,
+                }
+            }
+        };
+
         let mut tools = nofy_agent_runtime::ToolCatalog::new();
         tools.insert(nofy_agent_runtime::ToolEntry {
             definition: nofy_tool::types::ToolDefinition::function(
@@ -244,86 +360,44 @@ impl ModuleFactory for ProcessArtifactFactory {
                 Some(&config.contract.description),
                 config.contract.input_schema.clone(),
             ),
-            dispatch: Arc::new(Dispatch {
+            dispatch: Arc::new(ProcessDispatch {
                 config,
                 env,
                 artifact,
                 directories,
+                mode,
             }),
         })?;
         Ok(ModuleInstance::ToolPack(tools))
     }
 }
-struct Dispatch {
+
+enum ExecutionMode {
+    SingleProcess(Arc<ProcessSandboxConfig>),
+    Cgroup {
+        config: CgroupConfig,
+        launch: GuestLaunch,
+        sandbox: SandboxSpec,
+    },
+    Namespace {
+        limits: NamespaceLimits,
+        launch: GuestLaunch,
+        sandbox: SandboxSpec,
+    },
+}
+
+struct ProcessDispatch {
     config: ToolConfig,
     env: Arc<Environment>,
     artifact: Arc<ArtifactBundle>,
     directories: BTreeMap<String, Arc<super::directories::Directory>>,
+    mode: ExecutionMode,
 }
-struct Guard {
-    helper: PathBuf,
-    profile: isolation::Profile,
-}
-impl EnvironmentGuard for Guard {
-    fn revision(&self) -> &str {
-        isolation::PROTOCOL
-    }
-    fn prepare(&self, command: &mut tokio::process::Command) -> std::result::Result<(), ToolError> {
-        let old = command.as_std();
-        let program = old.get_program().to_owned();
-        let args = old
-            .get_args()
-            .map(std::ffi::OsStr::to_owned)
-            .collect::<Vec<_>>();
-        let env = old
-            .get_envs()
-            .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
-            .collect::<Vec<_>>();
-        let cwd = old
-            .get_current_dir()
-            .map(Path::to_owned)
-            .ok_or_else(|| tool_error("missing process cwd"))?;
-        let mut profile = self.profile.clone();
-        profile.environment = env
-            .into_iter()
-            .map(|(k, v)| {
-                Ok((
-                    k.into_string()
-                        .map_err(|_| tool_error("non-UTF8 environment key"))?,
-                    v.into_string()
-                        .map_err(|_| tool_error("non-UTF8 environment value"))?,
-                ))
-            })
-            .collect::<std::result::Result<_, ToolError>>()?;
-        if serde_json::to_string(&profile).map_err(tool_error)?.len() > 65536 {
-            return Err(tool_error("isolation profile exceeds 64 KiB"));
-        }
-        let confined = confine::worker_command(
-            self.helper.clone(),
-            &profile,
-            program,
-            args,
-            Default::default(),
-            Some(cwd),
-        )
-        .map_err(tool_error)?;
-        let mut wrapped = confine::tokio_command(confined);
-        wrapped
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        nofy_tty_utils::detach_command(&mut wrapped);
-        *command = wrapped;
-        Ok(())
-    }
-}
-#[async_trait::async_trait]
-impl ToolDispatch for Dispatch {
-    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
-        use nofy_agent_executors::config::EffectSemantics;
-        use nofy_tool::runtime::dispatch::ApprovalEffect;
 
+#[async_trait::async_trait]
+impl ToolDispatch for ProcessDispatch {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
+        use nofy_tool::runtime::dispatch::ApprovalEffect;
         match self.config.contract.effect {
             EffectSemantics::ReadOnly => ApprovalEffect::ReadOnly,
             _ => ApprovalEffect::Unknown,
@@ -340,174 +414,460 @@ impl ToolDispatch for Dispatch {
             .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
-        let operation =
-            async {
-                let loader = self.env.loader.clone();
-                // Acquire before spawning blocking IO. Cancellation drops a
-                // waiting future instead of leaving unbounded blocked tasks.
-                let preparation = loader
-                    .preparation_work
-                    .clone()
-                    .acquire_owned()
+        let result = match &self.mode {
+            ExecutionMode::SingleProcess(sandbox_cfg) => {
+                self.call_single_process(id, args, cancel, sandbox_cfg)
                     .await
-                    .map_err(tool_error)?;
-                let artifact = self.artifact.clone();
-                let runtime = self.env.runtime.clone();
-                let slots = self.config.scratch_files.clone();
-                let directories = self.directories.clone();
-                let seconds = self.config.contract.timeout_ms.div_ceil(1000).clamp(1, 600) + 1;
-                let (scratch, profile, helper, entry, launch) =
-                    tokio::task::spawn_blocking(move || -> Result<_> {
-                        let _preparation = preparation;
-                        let cache_lease = loader.cache.shared()?;
-                        let helper = loader.helper()?;
-                        let mut launch = runtime.prepare(&loader)?;
-                        if launch
-                            .env
-                            .keys()
-                            .any(|key| key.starts_with(super::directories::ENV_PREFIX))
-                        {
-                            return Err(HostError::Invalid(
-                                "runtime environment uses reserved directory prefix".into(),
-                            ));
-                        }
-                        let mut grants = Vec::new();
-                        for (alias, directory) in directories {
-                            let grant = directory.prepare()?;
-                            launch.env.insert(
-                                format!("{}{alias}", super::directories::ENV_PREFIX),
-                                grant
-                                    .path
-                                    .to_str()
-                                    .ok_or_else(|| {
-                                        HostError::Invalid("non-UTF8 directory root".into())
-                                    })?
-                                    .into(),
-                            );
-                            grants.push(grant);
-                        }
-                        if launch.env.len() > 32 {
-                            return Err(HostError::Invalid(
-                                "process environment exceeds binding limit".into(),
-                            ));
-                        }
-                        let tree = loader.artifacts.materialize(&artifact)?;
-                        let scratch =
-                            tempfile::tempdir_in(&loader.scratch).map_err(storage::unavailable)?;
-                        let mut scratch_files = Vec::new();
-                        for slot in slots {
-                            let path = scratch.path().join(slot);
-                            storage::directory(path.parent().ok_or_else(|| {
-                                HostError::Invalid("invalid scratch parent".into())
-                            })?)?;
-                            storage::atomic(&path, b"", 0o600, false)?;
-                            scratch_files.push(path);
-                        }
-                        let profile = isolation::Profile {
-                            scratch: scratch.path().into(),
-                            scratch_files,
-                            read_only: vec![tree.clone()],
-                            runtime_roots: launch.runtime_roots.clone(),
-                            local_paths: launch.local_paths.clone(),
-                            directories: grants,
-                            private_root: loader.private_root,
-                            parent_pid: std::process::id(),
-                            cpu_seconds: seconds,
-                            environment: Default::default(),
-                            cache_lease: Some(loader.cache.lease_path()),
-                        };
-                        Ok((
-                            lifecycle::CacheUse {
-                                scratch,
-                                _lease: cache_lease,
-                            },
-                            profile,
-                            helper,
-                            tree,
-                            launch,
-                        ))
-                    })
-                    .await
-                    .map_err(tool_error)?
-                    .map_err(tool_error)?;
-                let environment = ProcessEnvironment::bind(
-                    scratch.scratch.path().into(),
-                    [("runtime".into(), launch.program)].into(),
-                    launch.env,
-                    Arc::new(Guard { helper, profile }),
-                    &self.env.identity,
+            }
+            ExecutionMode::Cgroup {
+                config,
+                launch,
+                sandbox,
+            } => {
+                self.call_tree(
+                    id,
+                    args,
+                    cancel,
+                    TreeBackend::Cgroup(config.clone()),
+                    launch.clone(),
+                    sandbox.clone(),
                 )
-                .map_err(tool_error)?;
-                let mut command_args = launch.args;
-                command_args.push(
-                    entry
-                        .join(&self.config.entrypoint)
-                        .to_str()
-                        .ok_or_else(|| tool_error("non-UTF8 entrypoint"))?
-                        .into(),
-                );
-                command_args.extend(self.config.args.clone());
-                let config = ProcessToolConfig {
-                    contract: self.config.contract.clone(),
-                    program: "runtime".into(),
-                    args: command_args,
-                    script: None,
-                    cwd: Default::default(),
-                    input: self.config.input.clone(),
-                };
-                let factory = ProcessToolFactory::new("artifact-process-v1", environment)
-                    .map_err(tool_error)?;
-                let ModuleInstance::ToolPack(tools) = factory
-                    .build(
-                        &serde_json::to_value(config).map_err(tool_error)?,
-                        &Default::default(),
-                    )
-                    .map_err(tool_error)?
-                else {
-                    return Err(tool_error("invalid process factory result"));
-                };
-                let entry = tools
-                    .get(&self.config.contract.name)
-                    .ok_or_else(|| tool_error("process tool missing"))?;
-                Ok(entry.dispatch.call(id, args, ctx).await)
-            };
-        let result = tokio::select! {biased;
-            _=cancel.cancelled()=>Err(ToolError::custom("cancelled","artifact process cancelled")),
-            result=tokio::time::timeout(Duration::from_millis(self.config.contract.timeout_ms),operation)=>result.unwrap_or_else(|_|Err(ToolError::custom("timeout","artifact process timed out"))),
+                .await
+            }
+            ExecutionMode::Namespace {
+                limits,
+                launch,
+                sandbox,
+            } => {
+                self.call_tree(
+                    id,
+                    args,
+                    cancel,
+                    TreeBackend::Namespace(limits.clone()),
+                    launch.clone(),
+                    sandbox.clone(),
+                )
+                .await
+            }
         };
-        match result {
-            Ok(stream) => stream,
-            Err(e) => nofy_tool::runtime::terminal_only(Err(e)),
-        }
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+enum TreeBackend {
+    Cgroup(CgroupConfig),
+    Namespace(NamespaceLimits),
+}
+
+impl ProcessDispatch {
+    fn validate_and_render_input(&self, args: &Value) -> std::result::Result<Vec<u8>, ToolError> {
+        nofy_agent_runtime::settings::validate_json_value(&self.config.contract.input_schema, args)
+            .map_err(|e| ToolError::custom("invalid_arguments", e.to_string()))?;
+        let raw_len = serde_json::to_vec(args)
+            .map_err(|_| ToolError::custom("invalid_arguments", "input is not JSON"))?
+            .len();
+        if raw_len > self.config.contract.max_input_bytes {
+            return Err(ToolError::custom(
+                "input_limit",
+                "tool input exceeds configured byte limit",
+            ));
+        }
+        let bytes = serde_json::to_vec(&self.config.input.render(args)?)
+            .map_err(|_| ToolError::custom("invalid_arguments", "mapped input is not JSON"))?;
+        if bytes.len() > self.config.contract.max_input_bytes {
+            return Err(ToolError::custom(
+                "input_limit",
+                "mapped tool input exceeds configured byte limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate_output(&self, stdout: &[u8]) -> std::result::Result<Value, ToolError> {
+        let value: Value =
+            serde_json::from_slice(stdout).map_err(|_| tool_error("process stdout is not JSON"))?;
+        let value = if let Some(pointer) = &self.config.contract.output_pointer {
+            value
+                .pointer(pointer)
+                .cloned()
+                .ok_or_else(|| ToolError::custom("output_mapping", "output pointer missing"))?
+        } else {
+            value
+        };
+        nofy_agent_runtime::settings::validate_json_value(
+            &self.config.contract.output_schema,
+            &value,
+        )
+        .map_err(|e| ToolError::custom("invalid_output", e.to_string()))?;
+        Ok(value)
+    }
+
+    async fn call_single_process(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        args: Value,
+        cancel: tokio_util::sync::CancellationToken,
+        sandbox_cfg: &ProcessSandboxConfig,
+    ) -> std::result::Result<TypedToolOutput, ToolError> {
+        let input_bytes = self.validate_and_render_input(&args)?;
+        nofy_sandbox::admit_sandbox(sandbox_cfg).map_err(|err| {
+            tool_error(format!("required process isolation is unavailable: {err}"))
+        })?;
+
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.contract.timeout_ms);
+        let loader = self.env.loader.clone();
+        let artifact = self.artifact.clone();
+        let runtime = self.env.runtime.clone();
+        let slots = self.config.scratch_files.clone();
+        let directories = self.directories.clone();
+        let fs_mode = sandbox_cfg.filesystem_mode;
+        let writable_dirs = sandbox_cfg.writable_directories.clone();
+        let cpu_seconds = sandbox_cfg
+            .cpu_seconds
+            .min(self.config.contract.timeout_ms.div_ceil(1000).clamp(1, 600) + 1);
+
+        let prepare = async {
+            let preparation = loader
+                .preparation_work
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(tool_error)?;
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let _preparation = preparation;
+                let cache_lease = loader.cache.shared()?;
+                let mut launch = runtime.prepare(&loader)?;
+                if launch
+                    .env
+                    .keys()
+                    .any(|key| key.starts_with(super::directories::ENV_PREFIX))
+                {
+                    return Err(HostError::Invalid(
+                        "runtime environment uses reserved directory prefix".into(),
+                    ));
+                }
+                let mut grants = Vec::new();
+                for (alias, directory) in directories {
+                    let mut grant = directory.prepare()?;
+                    let readonly = fs_mode == nofy_sandbox::FilesystemMode::ReadOnly
+                        || (fs_mode == nofy_sandbox::FilesystemMode::WorkspaceWrite
+                            && !writable_dirs.contains(&alias));
+                    if readonly {
+                        grant.access = super::directories::Access::ReadOnly;
+                    }
+                    launch.env.insert(
+                        format!("{}{alias}", super::directories::ENV_PREFIX),
+                        grant
+                            .path
+                            .to_str()
+                            .ok_or_else(|| HostError::Invalid("non-UTF8 directory root".into()))?
+                            .into(),
+                    );
+                    grants.push(grant);
+                }
+                if launch.env.len() > 32 {
+                    return Err(HostError::Invalid(
+                        "process environment exceeds binding limit".into(),
+                    ));
+                }
+                let tree = loader.artifacts.materialize(&artifact)?;
+                let scratch =
+                    tempfile::tempdir_in(&loader.scratch).map_err(storage::unavailable)?;
+                let mut scratch_files = Vec::new();
+                for slot in slots {
+                    let path = scratch.path().join(slot);
+                    storage::directory(
+                        path.parent()
+                            .ok_or_else(|| HostError::Invalid("invalid scratch parent".into()))?,
+                    )?;
+                    storage::atomic(&path, b"", 0o600, false)?;
+                    scratch_files.push(path);
+                }
+                let profile = nofy_sandbox::SingleProcessProfile {
+                    scratch: scratch.path().into(),
+                    scratch_files,
+                    read_only: vec![tree.clone()],
+                    runtime_roots: launch.runtime_roots.clone(),
+                    local_paths: launch.local_paths.clone(),
+                    directories: grants,
+                    private_root: loader.private_root,
+                    parent_pid: 1, // bound strictly to `nofy-proc-daemon` PID by daemon
+                    cpu_seconds,
+                    environment: launch.env.clone(),
+                    cache_lease: Some(loader.cache.lease_path()),
+                };
+                if serde_json::to_string(&profile)
+                    .map_err(storage::unavailable)?
+                    .len()
+                    > nofy_sandbox::types::MAX_BOOTSTRAP_WIRE_BYTES
+                {
+                    return Err(HostError::Invalid(
+                        "isolation profile exceeds 64 KiB".into(),
+                    ));
+                }
+                Ok((
+                    lifecycle::CacheUse {
+                        scratch,
+                        _lease: cache_lease,
+                    },
+                    profile,
+                    tree,
+                    launch,
+                ))
+            })
+            .await
+            .map_err(tool_error)?
+            .map_err(tool_error)
+        };
+
+        let (hold, profile, entry, launch) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ToolError::custom("cancelled", "process cancelled")),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(ToolError::custom("timeout", "process timed out"))
+            }
+            res = prepare => res?,
+        };
+
+        launch.program.verify().await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ToolError::custom("timeout", "process timed out"));
+        }
+
+        let mut command_args = launch.args;
+        command_args.push(
+            entry
+                .join(&self.config.entrypoint)
+                .to_str()
+                .ok_or_else(|| tool_error("non-UTF8 entrypoint"))?
+                .into(),
+        );
+        command_args.extend(self.config.args.clone());
+
+        let cwd = hold.scratch.path().to_path_buf();
+        let exec = self
+            .env
+            .loader
+            .daemon
+            .run_single_process(
+                profile,
+                launch.program.path().to_path_buf(),
+                command_args,
+                cwd,
+                input_bytes,
+                remaining,
+                self.config.contract.max_output_bytes,
+                MAX_STDERR_BYTES,
+                cancel,
+            )
+            .await
+            .map_err(|err| {
+                let text = err.to_string();
+                if text.contains("timed out") {
+                    ToolError::custom("timeout", text)
+                } else if text.contains("cancelled") {
+                    ToolError::custom("cancelled", text)
+                } else {
+                    tool_error(text)
+                }
+            })?;
+        drop(hold);
+
+        if !exec.success() {
+            let redacted =
+                nofy_sandbox::redact_secrets(&exec.stderr, exec.stderr_truncated, &launch.env);
+            let message = if redacted.trim().is_empty() {
+                "process exited unsuccessfully".to_string()
+            } else {
+                format!("process exited unsuccessfully: {}", redacted.trim())
+            };
+            return Err(
+                ToolError::custom("process_exit", message).with_details(json!({
+                    "code": "process_exit",
+                    "exit_code": exec.exit_code,
+                    "signal": exec.signal,
+                    "stderr": redacted,
+                    "stderr_truncated": exec.stderr_truncated,
+                })),
+            );
+        }
+
+        let value = self.validate_output(&exec.stdout)?;
+        Ok(TypedToolOutput::from_value(id, value))
+    }
+
+    async fn call_tree(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        args: Value,
+        cancel: tokio_util::sync::CancellationToken,
+        backend: TreeBackend,
+        launch: GuestLaunch,
+        mut sandbox: SandboxSpec,
+    ) -> std::result::Result<TypedToolOutput, ToolError> {
+        let bytes = self.validate_and_render_input(&args)?;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.config.contract.timeout_ms);
+        let loader = self.env.loader.clone();
+        let artifact = self.artifact.clone();
+        let runtime = self.env.runtime.clone();
+        let dirs = self.directories.clone();
+        let prepare = async {
+            let slot = loader
+                .preparation_work
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(tool_error)?;
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let _slot = slot;
+                let lease = loader.cache.shared()?;
+                let helper = loader.helper()?;
+                match (&runtime, &sandbox.runtime) {
+                    (RuntimeSource::Locked(manifest), RuntimeSpec::Image { path, .. }) => {
+                        let image = loader.images.materialize(
+                            manifest,
+                            loader
+                                .cache
+                                .quarantined_bytes(lifecycle::CacheKind::Image)?,
+                        )?;
+                        if image != *path {
+                            return Err(HostError::Invalid(
+                                "tree image cache layout changed".into(),
+                            ));
+                        }
+                    }
+                    (RuntimeSource::Local(config), RuntimeSpec::Local { .. }) => {
+                        config.preflight(&loader.private_root)?
+                    }
+                    _ => {
+                        return Err(HostError::Invalid("tree environment kind changed".into()));
+                    }
+                }
+                let artifact = loader.artifacts.materialize(&artifact)?;
+                if artifact != sandbox.artifact {
+                    return Err(HostError::Invalid("tree cache layout changed".into()));
+                }
+                let scratch = tree::launch::scratch(&loader.scratch)?;
+                let root = scratch.path().join("root");
+                std::fs::create_dir(&root).map_err(storage::unavailable)?;
+                for directory in dirs.values() {
+                    directory.prepare()?;
+                }
+                sandbox.root = root;
+                sandbox.validate().map_err(map_sandbox_err)?;
+                Ok((
+                    helper,
+                    sandbox,
+                    lifecycle::CacheUse {
+                        scratch,
+                        _lease: lease,
+                    },
+                ))
+            })
+            .await
+            .map_err(tool_error)?
+            .map_err(tool_error)
+        };
+
+        let (helper, sandbox, hold) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(tool_error("tree preparation cancelled")),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(tool_error("tree preparation timed out"))
+            }
+            result = prepare => result?,
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(tool_error("tree preparation timed out"));
+        }
+
+        let invocation = Invocation {
+            program: launch.program,
+            arguments: launch.arguments,
+            environment: launch.environment,
+            cwd: "/nofy/scratch".into(),
+            input: bytes,
+            timeout: remaining,
+            output_limit: self.config.contract.max_output_bytes,
+        };
+        let output = match backend {
+            TreeBackend::Cgroup(cgroup) => {
+                self.env
+                    .loader
+                    .process_trees
+                    .supervise_confined(cgroup, helper, invocation, cancel, hold, sandbox)
+                    .await
+            }
+            TreeBackend::Namespace(limits) => {
+                self.env
+                    .loader
+                    .process_trees
+                    .supervise_namespace(invocation, sandbox, limits, cancel, hold)
+                    .await
+            }
+        }
+        .map_err(tool_error)?;
+
+        if !output.success() {
+            return Err(tool_error(format!(
+                "tree process failed (code {:?}): {}",
+                output.exit_code,
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(1024)
+                    .collect::<String>()
+            )));
+        }
+        let value = self.validate_output(&output.stdout)?;
+        Ok(TypedToolOutput::from_value(id, value))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn cancellation_while_waiting_for_preparation_does_not_start_blocking_work() {
+        if !nofy_sandbox::supports_runtime_image_host() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let loader = Loader::open(dir.path()).unwrap();
-        // Real ELF for a fast integrity check, never launched. If preparation
-        // starts early, the deliberately absent image fails before cancellation.
+        // Real ELF for a fast integrity check, never launched.
         loader.set_helper(Path::new("/usr/bin/true")).unwrap();
-        let image=images::RuntimeImage::capture(serde_json::from_value(json!({"id":"queue","executable":"bin/loader","files":{"bin/loader":"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"}})).unwrap()).unwrap();
+        let image = images::RuntimeImage::capture(
+            serde_json::from_value(json!({
+                "id": "queue",
+                "executable": "bin/loader",
+                "files": {"bin/loader": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let environment = LockedEnvironmentFactory(loader.clone())
-            .build(&json!({"manifest":image.manifest}), &Default::default())
+            .build(&json!({"manifest": image.manifest}), &Default::default())
             .unwrap();
         let artifact = nofy_agent_runtime::artifact::ArtifactFactory
             .build(
-                &json!({"bundle":{"schema_version":1,"files":{"main.py":"print('{}')"}}}),
+                &json!({"bundle": {"schema_version": 1, "files": {"main.py": "print('{}')"}}}),
                 &Default::default(),
             )
             .unwrap();
-        let ModuleInstance::ToolPack(tools) = ProcessArtifactFactory
+        let sandbox = process_tree::Factory
+            .build(&json!({"processes": "single"}), &Default::default())
+            .unwrap();
+        let ModuleInstance::ToolPack(tools) = ProcessToolFactory
             .build(
-                &json!({"contract":{"name":"compute","timeout_ms":5000},"entrypoint":"main.py"}),
+                &json!({"contract": {"name": "compute", "timeout_ms": 5000}, "entrypoint": "main.py"}),
                 &[
                     ("environment".into(), environment),
                     ("artifact".into(), artifact),
+                    ("sandbox".into(), sandbox),
                 ]
                 .into(),
             )

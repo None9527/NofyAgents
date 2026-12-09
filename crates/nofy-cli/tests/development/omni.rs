@@ -520,19 +520,21 @@ async fn omni_supports_model_protocol_selection_and_command_isolation_backends()
     assert!(
         ns_modules
             .iter()
-            .any(|m| m["factory"] == "resource.process_namespace_limits")
+            .any(|m| m["reference"]["id"] == "command.process-namespace"
+                && m["factory"] == "resource.process_sandbox")
     );
     assert!(
         !ns_modules
             .iter()
-            .any(|m| m["factory"] == "resource.process_tree_limits")
+            .any(|m| m["reference"]["id"] == "command.process-tree")
     );
     let ns_cmd = ns_modules
         .iter()
         .find(|m| m["reference"]["id"] == "command.command")
         .unwrap();
+    assert_eq!(ns_cmd["factory"], "tool.process");
     assert_eq!(
-        ns_cmd["dependencies"]["tree"]["id"],
+        ns_cmd["dependencies"]["sandbox"]["id"],
         "command.process-namespace"
     );
 
@@ -577,19 +579,21 @@ async fn omni_supports_model_protocol_selection_and_command_isolation_backends()
     assert!(
         tree_modules
             .iter()
-            .any(|m| m["factory"] == "resource.process_tree_limits")
+            .any(|m| m["reference"]["id"] == "command.process-tree"
+                && m["factory"] == "resource.process_sandbox")
     );
     assert!(
         !tree_modules
             .iter()
-            .any(|m| m["factory"] == "resource.process_namespace_limits")
+            .any(|m| m["reference"]["id"] == "command.process-namespace")
     );
     let tree_cmd = tree_modules
         .iter()
         .find(|m| m["reference"]["id"] == "command.command")
         .unwrap();
+    assert_eq!(tree_cmd["factory"], "tool.process");
     assert_eq!(
-        tree_cmd["dependencies"]["tree"]["id"],
+        tree_cmd["dependencies"]["sandbox"]["id"],
         "command.process-tree"
     );
 }
@@ -972,7 +976,7 @@ async fn omni_model_supply_handles_failover_role_routing_and_api_key_ref() {
         .unwrap()
         .parent()
         .unwrap()
-        .join(format!("nofy-agent-host{}", std::env::consts::EXE_SUFFIX));
+        .join(format!("nofy-proc-daemon{}", std::env::consts::EXE_SUFFIX));
     let kernel = KernelHost::open(
         directory.path(),
         native::registry(credentials).unwrap(),

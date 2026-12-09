@@ -2,7 +2,7 @@
   "format": "nofy.module-package/v1",
   "name": "workspace-command",
   "version": "0.1.0",
-  "description": "Confined workspace run_command tool supporting either delegated cgroup v2 (resource.process_tree_limits) or per-process namespace isolation (resource.process_namespace_limits).",
+  "description": "Confined workspace run_command tool backed by unified resource.process_sandbox (cgroup v2 or namespace) and tool.process.",
   "parameters_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -15,12 +15,12 @@
       "process_tree_enabled": {
         "type": "boolean",
         "default": true,
-        "description": "Select the delegated cgroup v2 process-tree isolation backend (resource.process_tree_limits)."
+        "description": "Select the delegated cgroup v2 backend in resource.process_sandbox."
       },
       "namespace_enabled": {
         "type": "boolean",
         "default": false,
-        "description": "Select the per-process namespace isolation backend (resource.process_namespace_limits)."
+        "description": "Select the per-process namespace backend in resource.process_sandbox."
       },
       "workspace": {
         "anyOf": [
@@ -139,7 +139,7 @@
           }
         ],
         "default": null,
-        "description": "Delegated cgroup v2 process-tree limits for resource.process_tree_limits."
+        "description": "Delegated cgroup v2 process-tree limits for resource.process_sandbox."
       },
       "process_namespace": {
         "anyOf": [
@@ -248,7 +248,7 @@
           }
         ],
         "default": null,
-        "description": "Per-process namespace isolation limits for resource.process_namespace_limits."
+        "description": "Per-process namespace isolation limits for resource.process_sandbox."
       }
     },
     "allOf": [
@@ -345,7 +345,7 @@
           "reference": {
             "$module": "process-tree"
           },
-          "factory": "resource.process_tree_limits",
+          "factory": "resource.process_sandbox",
           "config": {
             "$parameter": "/process_tree"
           }
@@ -359,7 +359,7 @@
           "reference": {
             "$module": "process-namespace"
           },
-          "factory": "resource.process_namespace_limits",
+          "factory": "resource.process_sandbox",
           "config": {
             "$parameter": "/process_namespace"
           }
@@ -414,7 +414,7 @@
           "reference": {
             "$module": "command"
           },
-          "factory": "tool.process_tree_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -428,7 +428,7 @@
             "artifact": {
               "$module": "command-code"
             },
-            "tree": {
+            "sandbox": {
               "$if": {
                 "condition": {
                   "$parameter": "/namespace_enabled"

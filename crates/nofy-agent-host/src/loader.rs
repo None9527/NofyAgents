@@ -1,15 +1,12 @@
 //! Loader IO precedes pure compilation. Frozen bundles embed source packages;
-//! runtime paths and confinement bootstrap are private host bindings.
+//! runtime paths and `nofy-proc-daemon` bindings stay strictly behind `nofy-sandbox`.
 pub mod admission;
 pub mod artifacts;
 pub mod code;
-pub(crate) mod confine;
 pub mod deployment;
 mod directories;
 pub(crate) mod factories;
-mod helper;
 pub mod images;
-pub mod isolation;
 mod launch;
 pub mod lifecycle;
 mod local;
@@ -18,7 +15,6 @@ pub mod models;
 mod module_walk;
 #[cfg(test)]
 mod platform_skips;
-#[cfg(target_os = "linux")]
 pub mod process_sessions;
 pub mod process_tree;
 pub mod prompts;
@@ -48,16 +44,14 @@ pub struct Loader {
     pub cache: lifecycle::CacheLifecycle,
     pub commits: admission::CommitFence,
     pub unload: unload::ObjectStore,
-    #[cfg(target_os = "linux")]
+    pub daemon: nofy_sandbox::DaemonClient,
     pub process_trees: process_tree::Manager,
-    #[cfg(target_os = "linux")]
     pub process_sessions: process_sessions::Manager,
     pub(crate) private_root: PathBuf,
     pub(crate) memory: nofy_memory::runtime::declarative::MemoryResourceFactory,
     pub(crate) memory_provider: Arc<memory::Provider>,
     pub memory_control: Arc<memory::control::MemoryControl>,
     scratch: PathBuf,
-    helper: helper::Helper,
     pub(crate) management_work: Arc<tokio::sync::Semaphore>,
     preparation_work: Arc<tokio::sync::Semaphore>,
     reference_work: Arc<tokio::sync::Semaphore>,
@@ -73,6 +67,7 @@ pub struct Loader {
     >,
     acquisition_stop: tokio_util::sync::CancellationToken,
 }
+
 impl Loader {
     pub fn open(state_dir: &Path) -> Result<Self> {
         let private_root = std::fs::canonicalize(state_dir).map_err(storage::unavailable)?;
@@ -86,6 +81,14 @@ impl Loader {
         ));
         let memory =
             nofy_memory::runtime::declarative::MemoryResourceFactory::new(memory_provider.clone())?;
+        let daemon = nofy_sandbox::DaemonClient::open_for_state_dir(&private_root)
+            .map_err(process_tree::map_sandbox_err)?;
+        let process_trees =
+            process_tree::Manager::from_daemon(daemon.clone(), Some(root.join("process-jobs")));
+        let process_sessions = process_sessions::Manager::open_with_daemon(
+            &root.join("process-sessions"),
+            daemon.clone(),
+        )?;
         let acquisition_stop = tokio_util::sync::CancellationToken::new();
         let loader = Self {
             artifacts: artifacts::ArtifactStore::open(&root.join("artifacts"))?,
@@ -94,16 +97,14 @@ impl Loader {
             cache,
             commits,
             unload: unload::ObjectStore::open(&root)?,
-            #[cfg(target_os = "linux")]
-            process_trees: process_tree::Manager::open(&root.join("process-jobs"))?,
-            #[cfg(target_os = "linux")]
-            process_sessions: process_sessions::Manager::open(&root.join("process-sessions"))?,
+            daemon,
+            process_trees,
+            process_sessions,
             scratch: storage::directory(&root.join("scratch"))?,
             memory,
             memory_provider,
             memory_control,
             private_root,
-            helper: Default::default(),
             management_work: Arc::new(tokio::sync::Semaphore::new(2)),
             preparation_work: Arc::new(tokio::sync::Semaphore::new(2)),
             reference_work: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -120,29 +121,41 @@ impl Loader {
         loader.recover_objects()?;
         Ok(loader)
     }
+
     pub fn set_source_credentials(
         &self,
         provider: Arc<dyn nofy_agent_runtime::credentials::CredentialProvider>,
     ) {
         self.source_credentials.send_replace(Some(provider));
     }
+
     pub(crate) fn stop_acquisitions(&self) {
         self.acquisition_stop.cancel();
         self.memory.shutdown();
-        #[cfg(target_os = "linux")]
         self.process_trees.shutdown();
-        #[cfg(target_os = "linux")]
         self.process_sessions.shutdown();
     }
+
     pub fn set_helper(&self, path: &Path) -> Result<()> {
-        self.helper.install(path)
+        self.daemon
+            .install_helper(path)
+            .map_err(process_tree::map_sandbox_err)
     }
+
     fn helper(&self) -> Result<PathBuf> {
-        self.helper.path()
+        if !self.daemon.helper_ready() {
+            return Err(HostError::Invalid(
+                "isolated process helper is not installed".into(),
+            ));
+        }
+        // Returns the configured daemon socket path's sibling binary or pinned binding.
+        Ok(self.daemon.socket_path().to_path_buf())
     }
+
     pub(super) fn helper_ready(&self) -> bool {
-        self.helper.bound()
+        self.daemon.helper_ready()
     }
+
     pub fn resolve(&self, mut file: SystemFile) -> Result<SystemFile> {
         match &mut file {
             SystemFile::Source(document) => self.resolve_document(document)?,
@@ -152,11 +165,13 @@ impl Loader {
         }
         Ok(file)
     }
+
     fn resolve_document(&self, document: &mut SystemDocument) -> Result<()> {
         module_walk::visit(document, &mut |module| {
             self.resolve_modules(std::slice::from_mut(module))
         })
     }
+
     fn resolve_modules(&self, modules: &mut [ModuleDefinition]) -> Result<()> {
         for module in modules {
             if module.factory == "resource.artifact" && module.config.get("digest").is_some() {
@@ -168,11 +183,12 @@ impl Loader {
                 let reference: Reference = serde_json::from_value(module.config.clone())
                     .map_err(|e| HostError::Invalid(e.to_string()))?;
                 module.config =
-                    serde_json::json!({"bundle":self.artifacts.get(&reference.digest)?});
+                    serde_json::json!({"bundle": self.artifacts.get(&reference.digest)?});
             }
         }
         Ok(())
     }
+
     pub(super) fn register(
         &self,
         registry: &mut nofy_agent_runtime::registry::ModuleRegistry,
@@ -221,58 +237,31 @@ impl Loader {
         registry.register_factory(Arc::new(process_tree::Factory))?;
         registry.register_factory(Arc::new(factories::LockedEnvironmentFactory(self.clone())))?;
         registry.register_factory(Arc::new(factories::LocalEnvironmentFactory(self.clone())))?;
-        registry.register_factory(Arc::new(factories::ProcessArtifactFactory))?;
-        #[cfg(target_os = "linux")]
-        registry.register_factory(Arc::new(factories::TreeArtifactFactory))?;
-        #[cfg(target_os = "linux")]
-        {
-            registry.register_factory(Arc::new(process_sessions::LimitsFactory))?;
-            registry.register_factory(Arc::new(factories::SessionFactory))?;
-            registry.register_factory(Arc::new(factories::TerminalFactory))?;
-            registry.register_factory(Arc::new(factories::StdioFactory))?;
-        }
+        registry.register_factory(Arc::new(factories::ProcessToolFactory))?;
+        registry.register_factory(Arc::new(factories::SessionFactory))?;
+        registry.register_factory(Arc::new(factories::TerminalFactory))?;
+        registry.register_factory(Arc::new(factories::StdioFactory))?;
         Ok(())
     }
+
     pub async fn resolve_file(&self, file: SystemFile) -> Result<SystemFile> {
         self.prepare_deployment(deployment::DeploymentFile::Legacy(file), false)
             .await
     }
+
     pub fn probe(&self) -> Result<serde_json::Value> {
         let _lease = self.cache.shared()?;
-        let helper = self.helper()?;
-        let scratch = tempfile::tempdir_in(&self.scratch).map_err(storage::unavailable)?;
-        let profile = isolation::Profile {
-            scratch: scratch.path().into(),
-            scratch_files: vec![],
-            read_only: vec![],
-            runtime_roots: vec![],
-            local_paths: vec![],
-            directories: vec![],
-            private_root: self.private_root.clone(),
-            parent_pid: std::process::id(),
-            cpu_seconds: 2,
-            environment: Default::default(),
-            cache_lease: Some(self.cache.lease_path()),
-        };
-        let confined = confine::worker_command(
-            helper,
-            &profile,
-            "--probe",
-            vec![],
-            Default::default(),
-            None,
-        )
-        .map_err(|error| {
-            confine::unavailable("required process isolation is unavailable", error)
-        })?;
-        let output = confine::std_command(confined)
-            .output()
-            .map_err(storage::unavailable)?;
-        if !output.status.success() {
-            return Err(HostError::Unavailable(
-                "required process isolation is unavailable; no business code was started".into(),
+        if !self.daemon.helper_ready() {
+            return Err(HostError::Invalid(
+                "isolated process helper is not installed".into(),
             ));
         }
-        serde_json::from_slice(&output.stdout).map_err(storage::unavailable)
+        self.daemon
+            .probe_sync(
+                &self.scratch,
+                &self.private_root,
+                Some(self.cache.lease_path()),
+            )
+            .map_err(process_tree::map_sandbox_err)
     }
 }

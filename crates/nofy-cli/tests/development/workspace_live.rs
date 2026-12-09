@@ -185,7 +185,7 @@ async fn omni_executes_isolated_workspace_with_a_scoped_approval() {
     );
     assert_eq!(output.trim(), expected);
     let report = json!({"model":model,"run":run,"release":release,"output":output,"evidence":receipts,
-        "factories":["context.rules","policy.on_tools","resource.directory","resource.process_local","tool.process_artifact"]});
+        "factories":["context.rules","policy.on_tools","resource.directory","resource.process_local","resource.process_sandbox","tool.process"]});
     if let Ok(path) = std::env::var("NOFY_LIVE_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

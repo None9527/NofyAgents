@@ -1,3 +1,6 @@
+//! Linux PTY allocation and high-descriptor handoff helpers for `nofy-proc-daemon`.
+#![cfg(target_os = "linux")]
+
 use std::{
     fs::File,
     io,
@@ -7,17 +10,21 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, unix::AsyncFd};
-pub(super) const GATE_FD: i32 = 198;
+
+pub const GATE_FD: i32 = 198;
 const HIGH_FD_FLOOR: i32 = 200;
 
-pub(super) type Reader = Box<dyn AsyncRead + Unpin + Send>;
-pub(super) type Writer = Box<dyn AsyncWrite + Unpin + Send>;
-pub(super) struct Pty(AsyncFd<File>);
+pub type Reader = Box<dyn AsyncRead + Unpin + Send>;
+pub type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+pub struct Pty(AsyncFd<File>);
+
 impl Pty {
     fn new(file: File) -> io::Result<Self> {
         Ok(Self(AsyncFd::new(file)?))
     }
 }
+
 impl AsyncRead for Pty {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -30,9 +37,8 @@ impl AsyncRead for Pty {
                 let unfilled = buf.initialize_unfilled();
                 // SAFETY: `fd` is a live non-blocking PTY master `File` owned
                 // by `self.0`, and `unfilled` is an initialized writable byte
-                // slice of length `unfilled.len()`. `read(2)` writes at most
-                // `unfilled.len()` bytes; Linux reports `EIO` when all slaves
-                // close, which maps to EOF (`Ok(0)`).
+                // slice of length `unfilled.len()`. Linux reports `EIO` when
+                // all slaves close, which maps to EOF (`Ok(0)`).
                 let n = unsafe {
                     libc::read(fd.as_raw_fd(), unfilled.as_mut_ptr().cast(), unfilled.len())
                 };
@@ -56,6 +62,7 @@ impl AsyncRead for Pty {
         }
     }
 }
+
 impl AsyncWrite for Pty {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -80,17 +87,21 @@ impl AsyncWrite for Pty {
             }
         }
     }
+
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
-pub(super) struct Terminal {
+
+pub struct Terminal {
     pub master: File,
     slave: File,
 }
+
 impl Terminal {
     pub fn open(rows: u16, columns: u16) -> io::Result<Self> {
         // SAFETY: `posix_openpt` takes only flag bits and allocates a fresh
@@ -112,7 +123,6 @@ impl Terminal {
         if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // `c_char` is `i8` on x86_64 but `u8` on aarch64 Linux.
         let mut name = [0 as libc::c_char; 4096];
         // SAFETY: `master` is an unlocked PTY master FD and `name` is a valid
         // writable 4096-byte buffer; `ptsname_r` writes a NUL-terminated slave
@@ -130,7 +140,7 @@ impl Terminal {
         }
         // SAFETY: `name` was populated by `ptsname_r` and verified to contain a
         // NUL terminator above; `O_NOCTTY | O_CLOEXEC` avoids acquiring a
-        // controlling terminal in the host or leaking the slave FD across exec.
+        // controlling terminal in the daemon or leaking the slave FD across exec.
         let slave = unsafe {
             libc::open(
                 name.as_ptr(),
@@ -149,6 +159,7 @@ impl Terminal {
         terminal.resize(rows, columns)?;
         Ok(terminal)
     }
+
     pub fn configure(&self, command: &mut tokio::process::Command) -> io::Result<()> {
         command
             .stdin(Stdio::from(self.slave.try_clone()?))
@@ -156,12 +167,14 @@ impl Terminal {
             .stderr(Stdio::from(self.slave.try_clone()?));
         Ok(())
     }
+
     pub fn streams(&self) -> io::Result<(Reader, Writer)> {
         Ok((
             Box::new(Pty::new(self.master.try_clone()?)?),
             Box::new(Pty::new(self.master.try_clone()?)?),
         ))
     }
+
     pub fn resize(&self, rows: u16, columns: u16) -> io::Result<()> {
         let size = libc::winsize {
             ws_row: rows,
@@ -176,12 +189,14 @@ impl Terminal {
         }
         Ok(())
     }
+
     pub fn release_slave(&mut self) -> io::Result<()> {
-        // Do not retain a slave in the host: it would suppress master EOF.
+        // Do not retain a slave in the daemon: it would suppress master EOF.
         self.slave = File::open("/dev/null")?;
         Ok(())
     }
 }
+
 fn current_nofile_limit() -> Option<(u64, u64)> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -201,6 +216,7 @@ fn current_nofile_limit() -> Option<(u64, u64)> {
     };
     Some((map(limit.rlim_cur), map(limit.rlim_max)))
 }
+
 fn validate_nofile_limit(soft: u64, hard: u64, target: i32, floor: i32) -> io::Result<()> {
     let required = u64::try_from(floor)
         .ok()
@@ -215,6 +231,7 @@ fn validate_nofile_limit(soft: u64, hard: u64, target: i32, floor: i32) -> io::R
     }
     Ok(())
 }
+
 fn stage_high_fd(fd: &OwnedFd, target: i32) -> io::Result<OwnedFd> {
     if !(3..HIGH_FD_FLOOR).contains(&target) {
         return Err(io::Error::new(
@@ -247,7 +264,8 @@ fn stage_high_fd(fd: &OwnedFd, target: i32) -> io::Result<OwnedFd> {
     // and is uniquely owned here.
     Ok(unsafe { OwnedFd::from_raw_fd(high) })
 }
-pub(super) fn gate(command: &mut tokio::process::Command) -> io::Result<OwnedFd> {
+
+pub fn gate(command: &mut tokio::process::Command) -> io::Result<OwnedFd> {
     let mut pipe = [-1; 2];
     // SAFETY: `pipe` is a valid writable `[c_int; 2]` buffer as required by
     // `pipe2(2)`; `O_CLOEXEC` ensures neither end leaks across `exec`.
@@ -262,7 +280,8 @@ pub(super) fn gate(command: &mut tokio::process::Command) -> io::Result<OwnedFd>
     inherit(command, read, GATE_FD)?;
     Ok(write)
 }
-pub(super) fn commit(fd: &OwnedFd) -> io::Result<()> {
+
+pub fn commit(fd: &OwnedFd) -> io::Result<()> {
     const COMMIT_SIGNAL: [u8; 1] = [1];
     loop {
         // SAFETY: `fd` is the live owned write end of the handoff pipe and
@@ -280,11 +299,8 @@ pub(super) fn commit(fd: &OwnedFd) -> io::Result<()> {
         }
     }
 }
-pub(super) fn inherit(
-    command: &mut tokio::process::Command,
-    fd: OwnedFd,
-    target: i32,
-) -> io::Result<()> {
+
+pub fn inherit(command: &mut tokio::process::Command, fd: OwnedFd, target: i32) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     let staged = stage_high_fd(&fd, target)?;
     // SAFETY: Runs between `fork` and `exec` in the child process and calls

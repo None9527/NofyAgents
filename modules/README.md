@@ -7,7 +7,7 @@ The repository contains 16 independently versioned packages:
 - Foundation (7): context compaction (`context-compaction@0.2.2`), bounded skill task, plan, collaboration, Human question, execution escalation and resilience.
 - Main-agent (3): inherited root guardrails/shared budget, bounded delegate, declaration-driven assembly.
 - Model (4): frozen Chat Completions (`model-chat-completions@0.1.0`), OpenAI Responses (`model-responses@0.1.0`), Anthropic Messages (`model-messages@0.1.0`) protocols with explicitly configured connection/model, and declarative multi-model supply (`model-supply@0.1.0`) providing ordered failover, role/predicate routing, and optional image/context overflow fallbacks.
-- Workspace (2): bounded workspace file tools/rules/cwd (`workspace-files@0.2.0`) and confined command execution (`workspace-command@0.1.0`, supporting both `resource.process_tree_limits` and `resource.process_namespace_limits`).
+- Workspace (2): bounded workspace file tools/rules/cwd (`workspace-files@0.2.0`) and confined command execution (`workspace-command@0.1.0`, backed by unified `resource.process_sandbox` and `tool.process`).
 
 Register the source with `nofy repository add nofy --host-directory /absolute/path/to/modules`, retain the returned revision, then explicitly synchronize with `nofy repository sync nofy --expected-revision <returned-revision>`. These are host management operations requiring the existing resource/edit scopes. They are not performed merely by building a source project. Query `nofy schema --input` using a package coordinate to obtain its parameters, ports and exports, then use `agent.module.use` to pin it.
 

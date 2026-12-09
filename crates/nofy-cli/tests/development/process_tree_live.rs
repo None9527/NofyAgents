@@ -135,7 +135,7 @@ async fn confined_command() {
             .all(|entry| !entry.path().is_dir())
     );
     if let Ok(path) = std::env::var("NOFY_LIVE_REPORT") {
-        let report = json!({"model":model,"factories":["resource.process_tree_limits","tool.process_tree_artifact"],"release":release,"run":run,
+        let report = json!({"model":model,"factories":["resource.process_sandbox","tool.process"],"release":release,"run":run,
             "output":output,"approval":approval,"physical_limits":limits,"tool_execution":execution});
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

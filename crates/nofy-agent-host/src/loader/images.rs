@@ -96,8 +96,7 @@ impl ImageManifest {
                 .id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-            || self.platform != format!("linux-{}", std::env::consts::ARCH)
-            || !cfg!(target_os = "linux")
+            || !nofy_sandbox::supports_runtime_image_platform(&self.platform)
             || self.files.is_empty()
             || self.files.len() > 4096
             || self.library_dirs.len() > 16

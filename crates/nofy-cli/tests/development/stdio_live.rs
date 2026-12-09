@@ -62,9 +62,9 @@ async fn live_process_session(terminal: bool) {
     modules.extend([
         json!({"reference":r("environment"),"factory":"resource.process_local","config":{"executable":"/usr/bin/python3","prefix_args":["-s","-B","-u"],"env":{"LANG":"C.UTF-8"},"paths":[{"path":"/usr","execute":true},{"path":"/lib","execute":true},{"path":"/lib64","execute":true}]}}),
         json!({"reference":r("artifact"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"entry.py":if terminal {CONSOLE} else {SERVER}}}}}),
-        json!({"reference":r("limits"),"factory":"resource.process_namespace_limits","config":{"cpu_seconds":10}}),
+        json!({"reference":r("limits"),"factory":"resource.process_sandbox","config":{"cpu_seconds":10}}),
         json!({"reference":r("session"),"factory":"resource.process_session","config":{"entrypoint":"entry.py","terminal":terminal,"timeout_ms":if terminal {180000} else {30000}},
-            "dependencies":{"environment":r("environment"),"artifact":r("artifact"),"limits":r("limits")}}),
+            "dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits")}}),
     ]);
     if terminal {
         modules.push(json!({"reference":r("terminal"),"factory":"tool.terminal","config":{},"dependencies":{"session":r("session")}}));
@@ -198,7 +198,7 @@ async fn live_process_session(terminal: bool) {
         })
         .expect("MCP subprocess returned its enforced limit and receipt");
     if let Ok(path) = std::env::var("NOFY_LIVE_REPORT") {
-        let report = json!({"model":model,"run":run,"release":release,"factories":["resource.mcp_stdio","resource.process_namespace_limits","resource.process_session"],
+        let report = json!({"model":model,"run":run,"release":release,"factories":["resource.mcp_stdio","resource.process_sandbox","resource.process_session"],
             "started_cursor":start,"call":call,"completed_cursor":finish,"result":result,"output":output});
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

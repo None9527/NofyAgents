@@ -145,8 +145,9 @@ async fn omni_executes_tools_in_local_and_signed_locked_runtimes() {
         deployment["system"]["modules"].as_array_mut().unwrap().extend([
             json!({"reference":r("environment"),"factory":factory,"config":config}),
             json!({"reference":r("entry"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"fixture.py":code}}}}),
-            json!({"reference":r("tool"),"factory":"tool.process_artifact","config":{"contract":{"name":"sandbox_receipt","description":"Read the sealed runtime receipt.","effect":"read_only","input_schema":{"type":"object","additionalProperties":false}},"entrypoint":"fixture.py"},
-                "dependencies":{"artifact":r("entry"),"environment":r("environment")}}),
+            json!({"reference":r("sandbox"),"factory":"resource.process_sandbox","config":{"processes":"single"}}),
+            json!({"reference":r("tool"),"factory":"tool.process","config":{"contract":{"name":"sandbox_receipt","description":"Read the sealed runtime receipt.","effect":"read_only","input_schema":{"type":"object","additionalProperties":false}},"entrypoint":"fixture.py"},
+                "dependencies":{"artifact":r("entry"),"environment":r("environment"),"sandbox":r("sandbox")}}),
         ]);
         deployment["system"]["programs"]["main"]["definition"]["tool_packs"]
             .as_array_mut()

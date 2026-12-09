@@ -1,3 +1,4 @@
+use super::launch::GuestLaunch;
 use super::*;
 use crate::loader::images::{EnvironmentValue, ImageManifest, RuntimeImage};
 
@@ -49,8 +50,8 @@ impl Fixture {
             &json!({"bundle":{"schema_version":1,"files":{"main.py":"print('{}')"}}}),
             &Default::default(),
         )?;
-        let tree = process_tree::Factory.build(
-            &json!({"cgroup_root":"/sys/fs/cgroup/absent-pure-tree/jobs"}),
+        let sandbox = process_tree::Factory.build(
+            &json!({"backend":"cgroup","cgroup_root":"/sys/fs/cgroup/absent-pure-tree/jobs"}),
             &Default::default(),
         )?;
         let project = super::super::super::directories::Factory::new(self.private.path().into())
@@ -58,12 +59,12 @@ impl Fixture {
                 &json!({"path":self.public.path().join("missing"),"access":"read_only"}),
                 &Default::default(),
             )?;
-        TreeArtifactFactory.build(
+        ProcessToolFactory.build(
             config,
             &[
                 ("environment".into(), environment),
                 ("artifact".into(), artifact),
-                ("tree".into(), tree),
+                ("sandbox".into(), sandbox),
                 ("project".into(), project),
             ]
             .into(),
@@ -88,6 +89,9 @@ fn literal(value: String) -> EnvironmentValue {
 }
 #[test]
 fn combined_launch_limits_are_rejected_during_pure_factory_build() {
+    if !nofy_sandbox::supports_runtime_image_host() {
+        return;
+    }
     let f = Fixture::new();
     let mut accepted = Vec::new();
     for case in 0..6 {
@@ -126,6 +130,9 @@ fn combined_launch_limits_are_rejected_during_pure_factory_build() {
 }
 #[test]
 fn encoded_bootstrap_limit_counts_json_escaping_and_sandbox_metadata() {
+    if !nofy_sandbox::supports_runtime_image_host() {
+        return;
+    }
     let f = Fixture::new();
     let mut manifest = f.manifest.clone();
     manifest.env = (0..8)
@@ -140,6 +147,9 @@ fn encoded_bootstrap_limit_counts_json_escaping_and_sandbox_metadata() {
 }
 #[test]
 fn boundary_valid_counts_are_accepted_without_dependency_io() {
+    if !nofy_sandbox::supports_runtime_image_host() {
+        return;
+    }
     let f = Fixture::new();
     let mut manifest = f.manifest.clone();
     manifest.env = (0..31)
@@ -177,6 +187,9 @@ fn exact_wire_boundary_uses_encoded_bytes_not_raw_argument_lengths() {
 
 #[test]
 fn pure_wire_bound_covers_actual_random_names_pid_width_and_escaped_paths() {
+    if !nofy_sandbox::supports_runtime_image_host() {
+        return;
+    }
     let f = Fixture::new();
     let mut config = f.config();
     config["directories"] = json!({});

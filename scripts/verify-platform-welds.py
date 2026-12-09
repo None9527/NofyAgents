@@ -34,8 +34,7 @@ is visible in review. The counts are a heuristic over source text (comments and
 measure direction, not truth.
 
 The platform layer is where platform code belongs, so it is not counted here:
-the crates and files in PLATFORM_LAYER. The sandbox files listed there move out
-of it only when the isolation work (docs/architecture/sandbox-module.md) is done.
+the crates in PLATFORM_LAYER_CRATES.
 
 Usage: verify-platform-welds.py [--update] [--detail CLASS]
 """
@@ -55,17 +54,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "platform-welds.baseline.json"
 
 # Platform code is allowed to be platform code. Crates are matched by prefix of
-# the crate directory name; files by a substring of their path.
+# the crate directory name.
 PLATFORM_LAYER_CRATES = (
-    "nofy-tty-utils",
     "nofy-fs",
+    "nofy-tty-utils",
     "nofy-isolation",
-)
-PLATFORM_LAYER_FILES = (
-    "nofy-agent-host/src/loader/process_tree",
-    "nofy-agent-host/src/loader/process_sessions",
-    "nofy-agent-host/src/loader/isolation.rs",
-    "nofy-agent-host/src/loader/confine.rs",
+    "nofy-sandbox",
 )
 
 CLASSES = collections.OrderedDict(
@@ -173,8 +167,7 @@ def crate_of(path):
 
 def in_platform_layer(path):
     crate = crate_of(path)
-    rel = path.relative_to(ROOT).as_posix()
-    return crate.startswith(PLATFORM_LAYER_CRATES) or any(part in rel for part in PLATFORM_LAYER_FILES)
+    return crate.startswith(PLATFORM_LAYER_CRATES)
 
 
 def is_test_file(path):

@@ -8,7 +8,7 @@ async fn tree_resource_preview_is_pure_but_publication_rechecks_delegation_witho
     let mut source: Value =
         serde_json::from_str(include_str!("../../../examples/native-system.json")).unwrap();
     source["modules"].as_array_mut().unwrap().push(json!({
-        "reference":{"id":"bounded-tree","version":"1"},"factory":"resource.process_tree_limits",
+        "reference":{"id":"bounded-tree","version":"1"},"factory":"resource.process_sandbox",
         "config":{"cgroup_root":"/sys/fs/cgroup/absent-nofy-delegation/jobs"}
     }));
     let (status, preview) = request(
@@ -60,7 +60,7 @@ async fn tree_resource_preview_is_pure_but_publication_rechecks_delegation_witho
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["factory"] == "resource.process_tree_limits")
+            .any(|m| m["factory"] == "resource.process_sandbox")
     );
     let original: Value =
         serde_json::from_str(include_str!("../../../examples/native-system.json")).unwrap();

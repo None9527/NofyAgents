@@ -1665,7 +1665,6 @@ dependencies = [
  "nofy-agent-runtime",
  "nofy-test-support",
  "nofy-tool",
- "nofy-tty-utils",
  "reqwest 0.12.24",
  "rhai",
  "serde",
@@ -1689,7 +1688,6 @@ dependencies = [
  "flate2",
  "fs2",
  "futures",
- "landlock",
  "libc",
  "nofy-agent-client",
  "nofy-agent-executors",
@@ -1699,6 +1697,7 @@ dependencies = [
  "nofy-fs",
  "nofy-isolation",
  "nofy-memory",
+ "nofy-sandbox",
  "nofy-sqlite-journal",
  "nofy-test-support",
  "nofy-tool",
@@ -1871,6 +1870,28 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "nofy-sandbox"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fs2",
+ "landlock",
+ "libc",
+ "nofy-fs",
+ "nofy-isolation",
+ "nofy-tty-utils",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
  "uuid",
 ]
 

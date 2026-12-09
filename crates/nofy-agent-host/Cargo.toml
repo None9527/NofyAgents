@@ -19,6 +19,7 @@ nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
 nofy-fs = { workspace = true }
 nofy-isolation = { path = "../nofy-isolation" }
+nofy-sandbox = { path = "../nofy-sandbox" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = "=2.2.0"
@@ -41,10 +42,6 @@ url = { workspace = true }
 zeroize = "=1.8.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 nofy-sqlite-journal = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "=0.4.4"
-libc = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The fork-based ownership tests run wherever fork exists, not only on Linux.

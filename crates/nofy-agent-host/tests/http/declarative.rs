@@ -83,7 +83,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
     .await
     .unwrap()
     .with_credentials(credentials)
-    .with_loader_helper(std::path::Path::new(env!("CARGO_BIN_EXE_nofy-agent-host")))
+    .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
     .unwrap();
     let server = serve(host.router()).await;
     let source = source(&service.url, &provider.url);

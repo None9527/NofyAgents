@@ -289,12 +289,21 @@ fn packed(
     add_module(
         &mut modules,
         &mut refs,
+        "file-sandbox",
+        "resource.process_sandbox",
+        json!({"processes": "single"}),
+        &[],
+    );
+    add_module(
+        &mut modules,
+        &mut refs,
         "file-read",
-        "tool.process_artifact",
+        "tool.process",
         files_manifest["tools"]["read_file"].clone(),
         &[
             ("environment", "runtime"),
             ("artifact", "files-code"),
+            ("sandbox", "file-sandbox"),
             ("workspace", "project-read"),
         ],
     );
@@ -360,7 +369,7 @@ fn packed(
             &mut modules,
             &mut refs,
             "process-tree",
-            "resource.process_tree_limits",
+            "resource.process_sandbox",
             serde_json::to_value(config).unwrap(),
             &[],
         );
@@ -392,12 +401,12 @@ fn packed(
             &mut modules,
             &mut refs,
             "command",
-            "tool.process_tree_artifact",
+            "tool.process",
             command_manifest["tool"].clone(),
             &[
                 ("environment", "terminal-runtime"),
                 ("artifact", "command-code"),
-                ("tree", "process-tree"),
+                ("sandbox", "process-tree"),
                 ("workspace", "project-execute"),
             ],
         );
@@ -954,7 +963,7 @@ fn delegated_commands() {
                 (VIEW.into(),[Scope::Read].into()),
             ]).unwrap();
             let host = KernelHost::open(&work.join("state"), registry, auth).await.unwrap()
-                .with_loader_helper(Path::new(HELPER)).unwrap();
+                .with_loader_helper(&crate::daemon_bin()).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}",listener.local_addr().unwrap());
             let server = tokio::spawn(axum::serve(listener,host.router()).into_future());

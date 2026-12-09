@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File};
 pub(in crate::loader) mod inventory;
 mod journal;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests;
 pub use journal::{CacheCommand, CacheReceipt, CacheState};
 
@@ -169,7 +169,7 @@ impl CacheLifecycle {
         Ok(file)
     }
     pub(in crate::loader) fn maintenance_lease(&self) -> Result<File> {
-        if !cfg!(target_os = "linux") {
+        if !nofy_sandbox::supports_cache_maintenance() {
             return Err(invalid("cache maintenance requires Linux"));
         }
         lease(&self.lease_path(), true)

@@ -8,7 +8,6 @@ use axum::{
 use nofy_agent_executors::{
     declarative::{ConnectedHttpToolFactory, HttpResourceFactory},
     http::{HttpConnection, Method},
-    process::ProcessToolFactory,
     resources::*,
 };
 use nofy_agent_runtime::{registry::*, *};
@@ -16,7 +15,6 @@ use nofy_tool::runtime::{ToolCallContext, ToolError};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -125,20 +123,6 @@ fn build_http(resource: &ModuleInstance, config: Value) -> ToolEntry {
             &BTreeMap::from([("connection".into(), resource.clone())]),
         )
         .unwrap()
-    else {
-        panic!("tool pack required")
-    };
-    catalog.get(&catalog.names()[0]).unwrap().clone()
-}
-fn build(factory: &dyn ModuleFactory, config: Value) -> ToolEntry {
-    // Exercise the same descriptor validation as a JSON configuration client.
-    // Factory lifetime cannot be borrowed into registry; direct build is pure
-    // and schema validation here uses its exact public descriptor.
-    nofy_agent_runtime::settings::validate_json_schema(&factory.descriptor().config_schema)
-        .unwrap();
-    nofy_agent_runtime::settings::validate_json_value(&factory.descriptor().config_schema, &config)
-        .unwrap();
-    let ModuleInstance::ToolPack(catalog) = factory.build(&config, &BTreeMap::new()).unwrap()
     else {
         panic!("tool pack required")
     };
@@ -296,278 +280,6 @@ async fn http_timeout_and_cancellation_are_bounded_without_retry() {
     assert!(server.calls.load(Ordering::SeqCst) <= 2);
 }
 
-struct TestGuard(Arc<AtomicUsize>);
-impl EnvironmentGuard for TestGuard {
-    fn revision(&self) -> &str {
-        "test-host-authorized-v1"
-    }
-    fn prepare(&self, _: &mut tokio::process::Command) -> Result<(), ToolError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-/// An interpreter for the script fixtures. A Unix machine keeps one at
-/// `/usr/bin/python3`; a Windows machine has it on `PATH` under another name.
-fn python() -> Option<std::path::PathBuf> {
-    let usual = Path::new("/usr/bin/python3");
-    if usual.is_file() {
-        return Some(usual.into());
-    }
-    let names: &[&str] = if cfg!(windows) {
-        &["python3.exe", "python.exe"]
-    } else {
-        &["python3", "python"]
-    };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
-        .find(|candidate| candidate.is_file())
-}
-/// The process fixtures drive real, installed programs. `None` after a visible
-/// skip when this machine has no interpreter. `cat` is registered when the
-/// machine has it; the tests that need it say so with `require_program!`.
-fn process_factory(root: &Path, guard: Arc<AtomicUsize>) -> Option<ProcessToolFactory> {
-    let Some(python) = python() else {
-        nofy_test_support::skip(
-            "python3 or python on PATH",
-            "no Python interpreter is installed on this machine",
-        );
-        return None;
-    };
-    let mut programs = BTreeMap::from([(
-        "python".into(),
-        InstalledProgram::load(&python, Some("-c".into())).unwrap(),
-    )]);
-    if let Ok(cat) = InstalledProgram::load(Path::new("/bin/cat"), None) {
-        programs.insert("cat".into(), cat);
-    }
-    let environment = ProcessEnvironment::install(
-        root,
-        programs,
-        BTreeMap::from([("VISIBLE".into(), "host-value".into())]),
-        Arc::new(TestGuard(guard)),
-    )
-    .unwrap();
-    Some(ProcessToolFactory::new("v1", environment).unwrap())
-}
-fn process_config(script: &str) -> Value {
-    json!({"contract":{"name":"script"},"program":"python","script":script})
-}
-
-#[tokio::test]
-async fn process_and_script_are_configured_with_literal_stdin_and_explicit_environment() {
-    nofy_test_support::require_program!("/bin/cat");
-    let root = tempfile::tempdir().unwrap();
-    let guard = Arc::new(AtomicUsize::new(0));
-    let Some(factory) = process_factory(root.path(), guard.clone()) else {
-        return;
-    };
-    let config = process_config(
-        "import json,sys,os;print(json.dumps({'input':json.load(sys.stdin),'cwd':os.getcwd(),'home':os.environ.get('HOME'),'visible':os.environ.get('VISIBLE')}))",
-    );
-    let entry = build(&factory, config);
-    assert_eq!(guard.load(Ordering::SeqCst), 0);
-    let args = json!({"value":"$(touch SHOULD_NOT_EXIST); <xml>"});
-    let result = call(&entry, args.clone(), Default::default())
-        .await
-        .unwrap();
-    assert_eq!(result["input"], args);
-    assert!(result["home"].is_null());
-    assert_eq!(result["visible"], "host-value");
-    // Python reports the working directory without Windows' `\\?\` verbatim prefix.
-    let canonical = std::fs::canonicalize(root.path()).unwrap();
-    assert_eq!(
-        result["cwd"],
-        canonical.to_string_lossy().trim_start_matches(r"\\?\")
-    );
-    assert!(!root.path().join("SHOULD_NOT_EXIST").exists());
-    assert_eq!(guard.load(Ordering::SeqCst), 1);
-    let cat = build(&factory, json!({"contract":{"name":"cat"},"program":"cat"}));
-    assert_eq!(
-        call(&cat, args.clone(), Default::default()).await.unwrap(),
-        args
-    );
-}
-
-#[tokio::test]
-async fn process_rejects_uninstalled_interpreters_paths_bad_outputs_and_limits() {
-    nofy_test_support::require_program!("/bin/cat");
-    let root = tempfile::tempdir().unwrap();
-    let Some(factory) = process_factory(root.path(), Arc::new(AtomicUsize::new(0))) else {
-        return;
-    };
-    for config in [
-        json!({"contract":{"name":"x"},"program":"missing"}),
-        json!({"contract":{"name":"x"},"program":"cat","script":"code"}),
-        json!({"contract":{"name":"x"},"program":"python","cwd":"../escape"}),
-        json!({"contract":{"name":"x"},"program":"python","cwd":"/"}),
-    ] {
-        assert!(factory.build(&config, &BTreeMap::new()).is_err());
-    }
-    for (script, expected) in [
-        ("print('not-json')", "not JSON"),
-        ("import sys;sys.exit(9)", "unsuccessfully"),
-    ] {
-        assert!(
-            call(
-                &build(&factory, process_config(script)),
-                json!({}),
-                Default::default()
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains(expected)
-        );
-    }
-    let mut config = process_config("print('X'*10000)");
-    config["contract"]["max_output_bytes"] = json!(100);
-    assert!(
-        call(&build(&factory, config), json!({}), Default::default())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("byte limit")
-    );
-    let mut config = process_config("print('1')");
-    config["contract"]["output_schema"] = json!({"type":"object"});
-    assert!(
-        call(&build(&factory, config), json!({}), Default::default())
-            .await
-            .is_err()
-    );
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/", root.path().join("escape")).unwrap();
-        let mut config = process_config("print('{}')");
-        config["cwd"] = json!("escape");
-        assert!(
-            call(&build(&factory, config), json!({}), Default::default())
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("escapes")
-        );
-    }
-}
-
-#[tokio::test]
-async fn replaced_installed_executable_is_rejected_before_launch() {
-    nofy_test_support::require_program!("/bin/cat");
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("installed-cat");
-    std::fs::copy("/bin/cat", &path).unwrap();
-    let program = InstalledProgram::load(&path, None).unwrap();
-    let guard = Arc::new(AtomicUsize::new(0));
-    let environment = ProcessEnvironment::install(
-        root.path(),
-        BTreeMap::from([("cat".into(), program)]),
-        BTreeMap::new(),
-        Arc::new(TestGuard(guard.clone())),
-    )
-    .unwrap();
-    let factory = ProcessToolFactory::new("v1", environment).unwrap();
-    let entry = build(&factory, json!({"contract":{"name":"cat"},"program":"cat"}));
-    std::fs::write(path, b"changed executable").unwrap();
-    assert!(
-        call(&entry, json!({}), Default::default())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("executable changed")
-    );
-    assert_eq!(guard.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn process_timeout_cancel_and_dropped_future_kill_descendants() {
-    // A grandchild would create a marker after its parent returns/cancels. The
-    // ownership guard must kill the entire group even if the caller drops it.
-    let root = tempfile::tempdir().unwrap();
-    let Some(factory) = process_factory(root.path(), Arc::new(AtomicUsize::new(0))) else {
-        return;
-    };
-    for mode in ["timeout", "cancel", "drop"] {
-        let marker = format!("{mode}-leaked");
-        let child = format!(
-            "import time,pathlib;time.sleep(3);pathlib.Path({marker:?}).write_text('leaked')"
-        );
-        let script = format!(
-            "import subprocess,sys,time,pathlib;subprocess.Popen([sys.executable,'-c',{child:?}]);pathlib.Path('started-{mode}').write_text('1');time.sleep(10)"
-        );
-        let mut config = process_config(&script);
-        if mode == "timeout" {
-            config["contract"]["timeout_ms"] = json!(1500);
-        }
-        let entry = build(&factory, config);
-        let token = tokio_util::sync::CancellationToken::new();
-        let mut ctx = ToolCallContext::default();
-        ctx.insert(nofy_tool::runtime::Cancellation(token.clone()));
-        let task = tokio::spawn(async move { call(&entry, json!({}), ctx).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !root.path().join(format!("started-{mode}")).exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        match mode {
-            "cancel" => token.cancel(),
-            "drop" => task.abort(),
-            _ => {}
-        }
-        let result = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap();
-        if mode != "drop" {
-            assert!(result.unwrap().is_err());
-        }
-        tokio::time::sleep(Duration::from_millis(3200)).await;
-        assert!(!root.path().join(marker).exists(), "{mode} leaked a child");
-    }
-}
-
-#[tokio::test]
-async fn a_host_guard_refusal_never_launches_the_installed_process() {
-    nofy_test_support::require_program!("/usr/bin/touch");
-    struct UnavailableGuard(Arc<AtomicUsize>);
-    impl EnvironmentGuard for UnavailableGuard {
-        fn revision(&self) -> &str {
-            "fixture-unavailable-guard-v1"
-        }
-        fn prepare(&self, _: &mut tokio::process::Command) -> Result<(), ToolError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(ToolError::custom(
-                "sandbox_unavailable",
-                "host confinement is unavailable",
-            ))
-        }
-    }
-    let root = tempfile::tempdir().unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let program = InstalledProgram::load(Path::new("/usr/bin/touch"), None).unwrap();
-    let environment = ProcessEnvironment::install(
-        root.path(),
-        BTreeMap::from([("touch".into(), program)]),
-        BTreeMap::new(),
-        Arc::new(UnavailableGuard(calls.clone())),
-    )
-    .unwrap();
-    let factory = ProcessToolFactory::new("sandbox-v1", environment).unwrap();
-    let entry = build(
-        &factory,
-        json!({"contract":{"name":"touch"},"program":"touch", "args":["must-not-exist"]}),
-    );
-    let error = call(&entry, json!({}), Default::default())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.details.as_ref().unwrap()["code"],
-        "sandbox_unavailable"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(!root.path().join("must-not-exist").exists());
-}
-
 struct ToolModel;
 #[async_trait::async_trait]
 impl Model for ToolModel {
@@ -632,7 +344,7 @@ async fn json_document_builds_an_agent_that_executes_http_without_kernel_changes
 }
 
 #[tokio::test]
-async fn configured_http_and_process_executors_are_real_typed_hook_handlers() {
+async fn configured_http_executors_are_real_typed_hook_handlers() {
     use nofy_agent_executors::hooks::ExecutorHookFactory;
     use nofy_agent_runtime::hooks::*;
     let server = server().await;
@@ -640,65 +352,45 @@ async fn configured_http_and_process_executors_are_real_typed_hook_handlers() {
     let mut config = http_config();
     config["contract"]["input_schema"] = json!({"type":"object"});
     let http_entry = build_http(&resource, config);
-    let root = tempfile::tempdir().unwrap();
-    let Some(process) = process_factory(root.path(), Arc::new(AtomicUsize::new(0))) else {
-        return;
+    let name = http_entry.definition.function.name.clone();
+    let mut catalog = ToolCatalog::new();
+    catalog.insert(http_entry).unwrap();
+    let ModuleInstance::HookHandler(handler) = ExecutorHookFactory
+        .build(
+            &json!({"tool":name}),
+            &BTreeMap::from([("executor".into(), ModuleInstance::ToolPack(catalog))]),
+        )
+        .unwrap()
+    else {
+        panic!("handler")
     };
-    let process_entry = build(
-        &process,
-        process_config(
-            "import sys,json;event=json.load(sys.stdin);payload=event['payload'];payload['verified']=True;print(json.dumps({'decision':'patch','payload':payload}))",
-        ),
+    let subscription = Arc::new(
+        HookRegistration::new(
+            "executor-hook-v1".into(),
+            EventCatalog::runtime().get("before_tool").unwrap().clone(),
+            HookRule {
+                event: "before_tool".into(),
+                priority: 0,
+                timeout_ms: 30_000,
+                failure: FailurePolicy::Closed,
+                matches: None,
+            },
+            handler,
+        )
+        .unwrap(),
     );
-    for (entry, deny) in [(http_entry, true), (process_entry, false)] {
-        let name = entry.definition.function.name.clone();
-        let mut catalog = ToolCatalog::new();
-        catalog.insert(entry).unwrap();
-        let ModuleInstance::HookHandler(handler) = ExecutorHookFactory
-            .build(
-                &json!({"tool":name}),
-                &BTreeMap::from([("executor".into(), ModuleInstance::ToolPack(catalog))]),
-            )
-            .unwrap()
-        else {
-            panic!("handler")
-        };
-        let subscription = Arc::new(
-            HookRegistration::new(
-                "executor-hook-v1".into(),
-                EventCatalog::runtime().get("before_tool").unwrap().clone(),
-                HookRule {
-                    event: "before_tool".into(),
-                    priority: 0,
-                    // The process handler starts a real interpreter. On the macOS runner the
-                    // first start of /usr/bin/python3 took about three seconds (the same run's
-                    // process tests waited that long), which a 3 s hook limit cannot absorb.
-                    // This test is about the typed hook handlers, not about the hook deadline.
-                    timeout_ms: 30_000,
-                    failure: FailurePolicy::Closed,
-                    matches: None,
-                },
-                handler,
-            )
-            .unwrap(),
-        );
-        let bus = HookBus::new(EventCatalog::runtime(), vec![subscription]).unwrap();
-        let result = bus
-            .emit(
-                &runtime_owner(),
-                "before_tool",
-                "call",
-                json!({"args":1}),
-                &RunContext::new("thread", "run"),
-            )
-            .await
-            .unwrap();
-        if deny {
-            assert!(matches!(result.control, HookDecision::Deny { .. }));
-        } else {
-            assert_eq!(result.payload["verified"], true);
-        }
-    }
+    let bus = HookBus::new(EventCatalog::runtime(), vec![subscription]).unwrap();
+    let result = bus
+        .emit(
+            &runtime_owner(),
+            "before_tool",
+            "call",
+            json!({"args":1}),
+            &RunContext::new("thread", "run"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.control, HookDecision::Deny { .. }));
 }
 
 #[tokio::test]
@@ -919,52 +611,6 @@ async fn executor_hook_without_durable_budget_receipts_never_replays_an_unknown_
         assert_eq!(reason["kind"], "uncertain_hook");
         assert_eq!(server.calls.load(Ordering::SeqCst), 1);
     }
-}
-
-#[tokio::test]
-async fn failed_process_keeps_bounded_stderr_exit_status_and_redacts_environment_secrets() {
-    let Some(python) = python() else {
-        nofy_test_support::skip(
-            "python3 or python on PATH",
-            "no Python interpreter is installed on this machine",
-        );
-        return;
-    };
-    let root = tempfile::tempdir().unwrap();
-    let secret = format!(
-        "diagnostic-secret-{}",
-        root.path().file_name().unwrap().to_string_lossy()
-    );
-    let environment = ProcessEnvironment::install(
-        root.path(),
-        BTreeMap::from([(
-            "python".into(),
-            InstalledProgram::load(&python, Some("-c".into())).unwrap(),
-        )]),
-        BTreeMap::from([("API_TOKEN".into(), secret.clone())]),
-        Arc::new(TestGuard(Arc::new(AtomicUsize::new(0)))),
-    )
-    .unwrap();
-    let factory = ProcessToolFactory::new("diagnostics", environment).unwrap();
-    let script = "import os,sys;sys.stderr.buffer.write(('launch failure '+os.environ['API_TOKEN']+'\\n').encode()+b'X'*90000+b'\\xff');sys.stderr.flush();sys.exit(125)";
-    let mut config = process_config(script);
-    config["contract"]["max_input_bytes"] = json!(1048576);
-    let error = call(
-        &build(&factory, config),
-        json!({"large":"input".repeat(50000)}),
-        Default::default(),
-    )
-    .await
-    .unwrap_err();
-    let details = error.details.unwrap();
-    assert_eq!(details["code"], "process_exit");
-    assert_eq!(details["exit_code"], 125);
-    let stderr = details["stderr"].as_str().unwrap();
-    assert!(stderr.contains("launch failure"));
-    assert!(stderr.contains("[redacted]"));
-    assert!(!stderr.contains(&secret));
-    assert!(stderr.len() < 9000);
-    assert_eq!(details["stderr_truncated"], true);
 }
 
 #[test]

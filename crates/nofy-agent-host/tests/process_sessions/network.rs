@@ -83,7 +83,7 @@ print(json.dumps(dict(allowed=allowed,denied=denied,bypass=bypass,unix_denied=un
         .iter_mut()
         .find(|m| m["reference"]["id"] == "limits")
         .unwrap()["config"]["network_proxy"] = json!({"allowed":[{"host":"127.0.0.1","ports":[port],"allow_private":true}],"idle_timeout_ms":10000});
-    document["modules"].as_array_mut().unwrap().push(json!({"reference":r("probe"),"factory":"tool.process_tree_artifact","config":{"contract":{"name":"probe","timeout_ms":20000},"entrypoint":"entry.py"},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"tree":r("limits")}}));
+    document["modules"].as_array_mut().unwrap().push(json!({"reference":r("probe"),"factory":"tool.process","config":{"contract":{"name":"probe","timeout_ms":20000},"entrypoint":"entry.py"},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits")}}));
     document["programs"]["probe"] = json!({"kind":"tool","definition":{"name":"proxy-check","tool_packs":[r("probe")]},"call":{"id":"proxy-check","name":"probe","arguments":{}}});
     let imported = post(&url, "/import", document).await;
     let release = &imported["bundle"]["digest"];

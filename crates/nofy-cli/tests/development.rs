@@ -74,12 +74,12 @@ async fn host(path: &Path) -> KernelHost {
         .unwrap()
         .parent()
         .unwrap()
-        .join(format!("nofy-agent-host{}", std::env::consts::EXE_SUFFIX));
-    // The helper belongs to another package, so `cargo test -p nofy-cli` does not
+        .join(format!("nofy-proc-daemon{}", std::env::consts::EXE_SUFFIX));
+    // The daemon binary belongs to another package, so `cargo test -p nofy-cli` does not
     // build it. Say so, rather than failing later with a bare "No such file".
     assert!(
         binary.is_file(),
-        "these tests run the real kernel helper at {}; build it first with `cargo build -p nofy-agent-host`",
+        "these tests run the real sandbox daemon at {}; build it first with `cargo build -p nofy-sandbox`",
         binary.display()
     );
     #[cfg(unix)]

@@ -82,15 +82,15 @@
       },
       "command": {
         "bindings": {},
-        "digest": "5365f7ae6a261deb658b8a22106bb1ebf1c97beeb3cba6a8c87fd16138216a42",
+        "digest": "b0110cca37dd4b87b6789a28b7f0afa7c194915bfa55fd2e303b782bb3ec9d20",
         "exports": {
           "command": "command"
         },
         "factories": {
-          "command": "tool.process_tree_artifact",
+          "command": "tool.process",
           "command-code": "resource.artifact",
-          "process-namespace": "resource.process_namespace_limits",
-          "process-tree": "resource.process_tree_limits",
+          "process-namespace": "resource.process_sandbox",
+          "process-tree": "resource.process_sandbox",
           "project-execute": "resource.directory",
           "terminal-runtime": "resource.process_local"
         },
@@ -307,7 +307,7 @@
       },
       "files": {
         "bindings": {},
-        "digest": "4ae061824cd89e83cf13edf2c1de999b1901c920e28d0b9c4f324d198b7c93b8",
+        "digest": "216bca8cbe4f7bcfb34b65d96658e50e3b53a8d26952c648b2fe8bc9970052dc",
         "exports": {
           "cwd": "cwd",
           "edit": "file-edit",
@@ -320,12 +320,13 @@
         },
         "factories": {
           "cwd": "binding.cwd",
-          "directory-create": "tool.process_artifact",
-          "file-edit": "tool.process_artifact",
-          "file-list": "tool.process_artifact",
-          "file-read": "tool.process_artifact",
-          "file-search": "tool.process_artifact",
-          "file-write": "tool.process_artifact",
+          "directory-create": "tool.process",
+          "file-edit": "tool.process",
+          "file-list": "tool.process",
+          "file-read": "tool.process",
+          "file-sandbox": "resource.process_sandbox",
+          "file-search": "tool.process",
+          "file-write": "tool.process",
           "files-code": "resource.artifact",
           "project-read": "resource.directory",
           "project-write": "resource.directory",

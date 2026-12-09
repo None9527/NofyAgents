@@ -1021,7 +1021,7 @@
     "process_namespace": {
       "additionalProperties": false,
       "default": {},
-      "description": "Per-process namespace isolation limits matching resource.process_namespace_limits (used when command_isolation is 'namespace').",
+      "description": "Per-process namespace isolation limits for resource.process_sandbox (used when command_isolation is 'namespace').",
       "properties": {
         "address_space_bytes": {
           "maximum": 17179869184,
@@ -1125,7 +1125,7 @@
     },
     "process_tree": {
       "additionalProperties": false,
-      "description": "Delegated Linux cgroup v2 process-tree limits matching resource.process_tree_limits.",
+      "description": "Delegated Linux cgroup v2 process-tree limits for resource.process_sandbox.",
       "properties": {
         "cgroup_root": {
           "description": "Explicit canonical cgroup v2 delegation root path under /sys/fs/cgroup/.",

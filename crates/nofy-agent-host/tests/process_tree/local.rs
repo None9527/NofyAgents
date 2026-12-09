@@ -64,10 +64,11 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
     let reference = |id: &str| json!({"id":id,"version":"1"});
     let runtime = module(system, "files.runtime")["reference"].clone();
     let code = "import os,sys,json,user_math\nassert json.load(sys.stdin)=={}\ntry:\n child=os.fork()\n if child==0: os._exit(0)\n os.waitpid(child,0)\n denied=False\nexcept PermissionError: denied=True\nprint(json.dumps({'total':user_math.total([12,20]),'fork_denied':denied}))\n";
+    let single_sandbox = module(system, "files.file-sandbox")["reference"].clone();
     system["modules"].as_array_mut().unwrap().extend([
         json!({"reference":reference("local-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":code}}}}),
-        json!({"reference":reference("local-probe"),"factory":"tool.process_artifact","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
-            "dependencies":{"environment":runtime,"artifact":reference("local-code")}}),
+        json!({"reference":reference("local-probe"),"factory":"tool.process","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
+            "dependencies":{"environment":runtime,"artifact":reference("local-code"),"sandbox":single_sandbox.clone()}}),
     ]);
     system["programs"]["single-check"] = json!({"kind":"tool","definition":{"name":"single-check","tool_packs":[reference("local-probe")]},
         "call":{"id":"probe","name":"local_probe","arguments":{}}});
@@ -87,10 +88,10 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
         json!({"reference":reference("venv-environment"),"factory":"resource.process_local","config":local_venv}),
         json!({"reference":reference("venv-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,
             "files":{"main.py":"import sys,json,venv_math\nassert json.load(sys.stdin)=={}\nprint(json.dumps({'total':venv_math.total([12,20]),'prefix':sys.prefix}))\n"}}}}),
-        json!({"reference":reference("venv-single"),"factory":"tool.process_artifact","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
-            "dependencies":{"environment":reference("venv-environment"),"artifact":reference("venv-code")}}),
-        json!({"reference":reference("venv-tree"),"factory":"tool.process_tree_artifact","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
-            "dependencies":{"environment":reference("venv-environment"),"artifact":reference("venv-code"),"tree":tree}}),
+        json!({"reference":reference("venv-single"),"factory":"tool.process","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
+            "dependencies":{"environment":reference("venv-environment"),"artifact":reference("venv-code"),"sandbox":single_sandbox}}),
+        json!({"reference":reference("venv-tree"),"factory":"tool.process","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
+            "dependencies":{"environment":reference("venv-environment"),"artifact":reference("venv-code"),"sandbox":tree}}),
     ]);
     for id in ["venv-single", "venv-tree"] {
         system["programs"][id] = json!({"kind":"tool","definition":{"name":id,"tool_packs":[reference(id)]},
@@ -144,7 +145,7 @@ async fn run(work: &Path, config: Config) {
     let host = KernelHost::open(&state, registry, auth)
         .await
         .unwrap()
-        .with_loader_helper(Path::new(HELPER))
+        .with_loader_helper(&crate::daemon_bin())
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

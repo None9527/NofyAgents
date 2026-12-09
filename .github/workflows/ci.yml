@@ -98,10 +98,9 @@ jobs:
           # them 3x slower than on a 16-core machine (the http binary: 37 min against 12)
           # and seven of them timed out, so the host suites run two at a time.
           status=0
-          # nofy-cli's integration tests run the real kernel helper, a binary of the
-          # host package that is tested last. Build it first: a cached target used to
-          # hide that, and a new lock file (a new cache key) exposed it.
-          cargo build --locked -p nofy-agent-host --all-features || status=1
+          # Integration tests in nofy-agent-host and nofy-cli require the standalone
+          # sandbox daemon binary (`nofy-proc-daemon`) and host binary built first.
+          cargo build --locked -p nofy-sandbox -p nofy-agent-host --all-features || status=1
           cargo test --locked --workspace --exclude nofy-agent-host --all-features --no-fail-fast -- "${skip[@]}" || status=1
           cargo test --locked -p nofy-agent-host --all-features --no-fail-fast -- --test-threads=2 "${skip[@]}" || status=1
           exit $status
@@ -238,7 +237,7 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Build the kernel and the command line
-        run: cargo build --locked -p nofy-agent-host -p nofy-cli
+      - name: Build the sandbox daemon, kernel, and command line
+        run: cargo build --locked -p nofy-sandbox -p nofy-agent-host -p nofy-cli
       - name: Start a kernel and drive it
         run: bash scripts/smoke-kernel.sh

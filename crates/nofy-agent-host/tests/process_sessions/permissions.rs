@@ -55,7 +55,7 @@ async fn filesystem_modes_restrict_real_grants_without_mutating_declared_directo
         document["modules"].as_array_mut().unwrap().extend([
             json!({"reference":r("workspace"),"factory":"resource.directory","config":{"path":workspace.path(),"access":"read_write"}}),
             json!({"reference":r("other"),"factory":"resource.directory","config":{"path":other.path(),"access":"read_write"}}),
-            json!({"reference":r("probe"),"factory":"tool.process_tree_artifact","config":{"contract":{"name":"probe"},"entrypoint":"entry.py","directories":{"WORKSPACE":"workspace","OTHER":"other"}},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"tree":r("limits"),"workspace":r("workspace"),"other":r("other")}})
+            json!({"reference":r("probe"),"factory":"tool.process","config":{"contract":{"name":"probe"},"entrypoint":"entry.py","directories":{"WORKSPACE":"workspace","OTHER":"other"}},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits"),"workspace":r("workspace"),"other":r("other")}})
         ]);
         document["programs"]["probe"] = json!({"kind":"tool","definition":{"name":"mode-check","tool_packs":[r("probe")]},"call":{"id":"probe","name":"probe","arguments":{}}});
         let imported = post(&url, "/import", document).await;

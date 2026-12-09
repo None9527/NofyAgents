@@ -10,9 +10,18 @@ FORBIDDEN_MEMORY = {
     "nofy-agent", "nofy-auth", "nofy-config", "nofy-config-types", "nofy-env",
     "nofy-http", "nofy-mcp", "nofy-pager", "nofy-shell", "nofy-telemetry",
     "nofy-tools", "nofy-version", "nofy-workspace",
-    "nofy-tools-api", "nofy-proto-build", "nofy-acp-lib", "nofy-sandbox",
+    "nofy-tools-api", "nofy-proto-build", "nofy-acp-lib",
     "nofy-workflow", "nofy-orchestra",
     "nofy-compaction", "nofy-token-estimation", "nofy-interjection-core", "nofy-packcore",
+}
+SANDBOX_INTERNALS = {
+    "nofy-sandbox", "nofy-isolation", "nofy-fs", "nofy-tty-utils",
+}
+SANDBOX_FORBIDDEN_EXTERNALS = {
+    "rusqlite", "libsqlite3-sys", "reqwest", "axum",
+}
+HOST_FORBIDDEN_DIRECT_DEPS = {
+    "libc", "landlock", "minijinja",
 }
 MODULE_INTERNALS = {
     "nofy-agent-modules", "nofy-agent-runtime", "nofy-tool",
@@ -32,7 +41,7 @@ def memory_closure(features):
         raise SystemExit(result.returncode)
     names = {line.split()[0] for line in result.stdout.splitlines() if line.strip()}
     internal = sorted(name for name in names if name.startswith("nofy-"))
-    unexpected = sorted(names & FORBIDDEN_MEMORY)
+    unexpected = sorted(names & (FORBIDDEN_MEMORY | {"nofy-sandbox"}))
     label = features or "default"
     print(f"memory/{label}: {', '.join(internal)}")
     if unexpected:
@@ -47,11 +56,12 @@ def main():
     for features in ["", "agent-runtime"]:
         memory_closure(features)
     for package, forbidden in [
-        ("nofy-test-support", FORBIDDEN_MEMORY),
-        ("nofy-tool", FORBIDDEN_MEMORY),
-        ("nofy-fs", FORBIDDEN_MEMORY),
-        ("nofy-agent-executors", FORBIDDEN_MEMORY | {"nofy-sampler", "nofy-sampling-types"}),
-        ("nofy-agent-modules", FORBIDDEN_MEMORY),
+        ("nofy-test-support", FORBIDDEN_MEMORY | {"nofy-sandbox"}),
+        ("nofy-tool", FORBIDDEN_MEMORY | {"nofy-sandbox"}),
+        ("nofy-fs", FORBIDDEN_MEMORY | {"nofy-sandbox"}),
+        ("nofy-sandbox", FORBIDDEN_MEMORY | SANDBOX_FORBIDDEN_EXTERNALS),
+        ("nofy-agent-executors", FORBIDDEN_MEMORY | {"nofy-sandbox", "nofy-sampler", "nofy-sampling-types"}),
+        ("nofy-agent-modules", FORBIDDEN_MEMORY | {"nofy-sandbox"}),
         ("nofy-agent-host", FORBIDDEN_MEMORY | {"nofy-sampler", "nofy-sampling-types", "nofy-circuitbreaker", "nofy-compaction"}),
     ]:
         result = subprocess.run(
@@ -63,6 +73,11 @@ def main():
         unexpected = sorted(names & forbidden)
         if package == "nofy-agent-modules":
             unexpected += sorted(names & {"tree-sitter-bash"})
+        if package == "nofy-sandbox":
+            unexpected += sorted(
+                name for name in names
+                if name.startswith("nofy-") and name not in SANDBOX_INTERNALS
+            )
         if package in {"nofy-test-support", "nofy-tool", "nofy-fs"}:
             # nofy-isolation is a platform-neutral leaf (serde and thiserror only): the
             # vocabulary a test uses to skip itself, out loud, when the machine's
@@ -73,9 +88,19 @@ def main():
                                  if name.startswith("nofy-") and name not in allowed)
         if package in {"nofy-agent-modules", "nofy-agent-executors"}:
             allowed = (MODULE_INTERNALS if package == "nofy-agent-modules"
-                       else (MODULE_INTERNALS - {"nofy-agent-modules"}) | {"nofy-agent-executors", "nofy-tty-utils"})
+                       else (MODULE_INTERNALS - {"nofy-agent-modules"}) | {"nofy-agent-executors"})
             unexpected += sorted(name for name in names
                                  if name.startswith("nofy-") and name not in allowed)
+        if package == "nofy-agent-host":
+            direct = subprocess.run(
+                ["cargo", "tree", "--locked", "--offline", "-p", package,
+                 "-e", "normal", "--depth", "1", "--prefix", "none", "--format", "{p}"],
+                cwd=ROOT, text=True, capture_output=True, check=True,
+            )
+            direct_names = {
+                line.split()[0] for line in direct.stdout.splitlines() if line.strip()
+            }
+            unexpected += sorted(direct_names & HOST_FORBIDDEN_DIRECT_DEPS)
         if unexpected:
             raise SystemExit(f"{package} forbidden dependency: {', '.join(unexpected)}")
         # Build scripts must not reintroduce the retired workspace wire API.
@@ -88,6 +113,11 @@ def main():
         if package in {"nofy-test-support", "nofy-tool", "nofy-fs"}:
             unexpected_build = sorted(name for name in built_names
                                       if name.startswith("nofy-") and name not in allowed)
+            if unexpected_build:
+                raise SystemExit(f"{package} unexpected build dependency: {', '.join(unexpected_build)}")
+        if package == "nofy-sandbox":
+            unexpected_build = sorted(name for name in built_names
+                                      if name.startswith("nofy-") and name not in SANDBOX_INTERNALS)
             if unexpected_build:
                 raise SystemExit(f"{package} unexpected build dependency: {', '.join(unexpected_build)}")
         retired_wire = sorted(built_names & {"nofy-tools-api", "nofy-proto-build"})

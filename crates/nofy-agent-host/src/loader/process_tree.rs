@@ -1,145 +1,162 @@
-//! Explicit hard resource boundaries; command execution is a separate layer.
+//! Unified `resource.process_sandbox` factory and single-track process-tree facade
+//! backed exclusively by `nofy_sandbox::DaemonClient` (`nofy-proc-daemon`).
 use super::*;
 use nofy_agent_runtime::{Error, registry::*, system::content_digest};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-#[cfg(target_os = "linux")]
-pub(in crate::loader) mod bootstrap;
-#[cfg(target_os = "linux")]
-mod cgroup;
-#[cfg(target_os = "linux")]
-mod filter;
-#[cfg(target_os = "linux")]
-pub(in crate::loader) mod sandbox;
-#[cfg(target_os = "linux")]
-mod supervisor;
-#[cfg(target_os = "linux")]
-pub(in crate::loader) use bootstrap::Bootstrap;
-#[cfg(target_os = "linux")]
-pub use bootstrap::worker_entry;
-#[cfg(target_os = "linux")]
-use cgroup::Job;
-#[cfg(target_os = "linux")]
-pub use cgroup::Manager;
-#[cfg(target_os = "linux")]
-pub use supervisor::{Invocation, Output, QuiesceGuard};
-#[cfg(all(test, target_os = "linux"))]
+pub use nofy_sandbox::{
+    Bootstrap, CgroupConfig as Config, CgroupLimits as Limits, ExecOutput as Output,
+    FilesystemMode, Invocation, NamespaceLimits, PROCESS_SANDBOX_FACTORY as FACTORY,
+    ProcessSandboxConfig, QuiesceGuard, ResolvedBackend, RuntimeSpec, SandboxBackend,
+    SandboxProcesses, SandboxSpec,
+};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
 mod tests;
 
-pub const FACTORY: &str = "resource.process_tree_limits";
+pub(crate) fn map_sandbox_err(error: nofy_sandbox::SandboxError) -> HostError {
+    match error {
+        nofy_sandbox::SandboxError::Invalid(m) => HostError::Invalid(m),
+        nofy_sandbox::SandboxError::Conflict(_) => {
+            HostError::Control(nofy_agent_runtime::control::ControlError::CommandConflict)
+        }
+        nofy_sandbox::SandboxError::NotFound(_) => HostError::NotFound,
+        nofy_sandbox::SandboxError::Unavailable(m) => HostError::Unavailable(m),
+    }
+}
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Limits {
-    pub max_processes: u32,
-    pub max_memory_bytes: u64,
-    pub cpu_percent: u32,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_processes: 32,
-            max_memory_bytes: 512 * 1024 * 1024,
-            cpu_percent: 100,
-        }
-    }
-}
-impl Limits {
-    pub fn validate(&self) -> Result<()> {
-        if !(4..=512).contains(&self.max_processes)
-            || !(64 * 1024 * 1024..=8 * 1024 * 1024 * 1024).contains(&self.max_memory_bytes)
-            || !(1..=800).contains(&self.cpu_percent)
-        {
-            return Err(HostError::Invalid("invalid process-tree limits".into()));
-        }
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub cgroup_root: PathBuf,
-    #[serde(default)]
-    pub limits: Limits,
-}
-impl Config {
-    pub fn validate(&self) -> Result<()> {
-        self.limits.validate()?;
-        let path = self
-            .cgroup_root
-            .to_str()
-            .ok_or_else(|| HostError::Invalid("cgroup root must be UTF-8".into()))?;
-        if !cfg!(target_os = "linux")
-            || path.len() > 4096
-            || !path.starts_with("/sys/fs/cgroup/")
-            || path
-                .split('/')
-                .skip(1)
-                .any(|p| p.is_empty() || matches!(p, "." | "..") || p.chars().any(char::is_control))
-        {
-            return Err(HostError::Invalid(
-                "an explicit canonical cgroup v2 delegation root is required".into(),
-            ));
-        }
-        Ok(())
-    }
-    pub fn preflight(&self) -> Result<()> {
-        self.validate()?;
-        #[cfg(target_os = "linux")]
-        {
-            cgroup::preflight(self).map(|_| ())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(HostError::Unavailable(
-                "process-tree control requires Linux cgroup v2".into(),
-            ))
-        }
-    }
-}
-pub(super) fn config(value: &Value) -> Result<Config> {
-    let config: Config = serde_json::from_value(value.clone())
-        .map_err(|_| HostError::Invalid("invalid process-tree resource".into()))?;
-    config.validate()?;
+pub(super) fn sandbox_config(value: &Value) -> Result<ProcessSandboxConfig> {
+    let config: ProcessSandboxConfig = serde_json::from_value(value.clone())
+        .map_err(|_| HostError::Invalid("invalid process sandbox resource".into()))?;
+    config.validate().map_err(map_sandbox_err)?;
     Ok(config)
 }
+
 pub(super) fn preflight(document: &SystemDocument) -> Result<()> {
     for module in module_walk::collect(document)? {
         if module.factory == FACTORY {
-            config(&module.config)?.preflight()?;
+            sandbox_config(&module.config)?
+                .preflight()
+                .map_err(map_sandbox_err)?;
         }
     }
     Ok(())
 }
+
+/// Thin Host wrapper around `nofy_sandbox::ProcessTreeManager`, mapping
+/// `SandboxError` into `HostError`.
+#[derive(Clone)]
+pub struct Manager(nofy_sandbox::ProcessTreeManager);
+
+impl Manager {
+    pub(super) fn from_daemon(
+        daemon: nofy_sandbox::DaemonClient,
+        journal_dir: Option<PathBuf>,
+    ) -> Self {
+        Self(nofy_sandbox::ProcessTreeManager::from_daemon(
+            daemon,
+            journal_dir,
+        ))
+    }
+
+    pub fn open(private_directory: &Path) -> Result<Self> {
+        nofy_sandbox::ProcessTreeManager::open(private_directory)
+            .map(Self)
+            .map_err(map_sandbox_err)
+    }
+
+    pub fn pending(&self) -> Result<usize> {
+        self.0.pending().map_err(map_sandbox_err)
+    }
+
+    pub fn recover(&self) -> Result<()> {
+        self.0.recover().map_err(map_sandbox_err)
+    }
+
+    pub fn shutdown(&self) {
+        self.0.shutdown();
+    }
+
+    pub fn active(&self) -> usize {
+        self.0.active()
+    }
+
+    pub async fn quiesce(&self) -> Result<QuiesceGuard> {
+        self.0.quiesce().await.map_err(map_sandbox_err)
+    }
+
+    pub async fn drain(&self) -> Result<()> {
+        self.0.drain().await.map_err(map_sandbox_err)
+    }
+
+    pub async fn supervise<H: Send + 'static>(
+        &self,
+        config: Config,
+        helper: PathBuf,
+        invocation: Invocation,
+        cancel: CancellationToken,
+        hold: H,
+    ) -> Result<Output> {
+        self.0
+            .supervise(config, helper, invocation, cancel, hold)
+            .await
+            .map_err(map_sandbox_err)
+    }
+
+    pub(in crate::loader) async fn supervise_confined<H: Send + 'static>(
+        &self,
+        config: Config,
+        helper: PathBuf,
+        invocation: Invocation,
+        cancel: CancellationToken,
+        hold: H,
+        sandbox: SandboxSpec,
+    ) -> Result<Output> {
+        self.0
+            .supervise_confined(config, helper, invocation, cancel, hold, sandbox)
+            .await
+            .map_err(map_sandbox_err)
+    }
+
+    pub(in crate::loader) async fn supervise_namespace<H: Send + 'static>(
+        &self,
+        invocation: Invocation,
+        sandbox: SandboxSpec,
+        limits: NamespaceLimits,
+        cancel: CancellationToken,
+        hold: H,
+    ) -> Result<Output> {
+        self.0
+            .supervise_namespace(invocation, sandbox, limits, cancel, hold)
+            .await
+            .map_err(map_sandbox_err)
+    }
+}
+
 pub(super) struct Factory;
+
 impl ModuleFactory for Factory {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
             factory: FACTORY.into(),
             revision: "1".into(),
             kind: ModuleKind::Resource,
-            config_schema: json!({"type":"object","additionalProperties":false,"required":["cgroup_root"],"properties":{
-                "cgroup_root":{"type":"string","minLength":1,"maxLength":4096},
-                "limits":{"type":"object","additionalProperties":false,"properties":{
-                    "max_processes":{"type":"integer","minimum":4,"maximum":512},
-                    "max_memory_bytes":{"type":"integer","minimum":67108864,"maximum":8589934592u64},
-                    "cpu_percent":{"type":"integer","minimum":1,"maximum":800}
-                }}
-            }}),
+            config_schema: ProcessSandboxConfig::schema(),
             input_schema: None,
             output_schema: None,
             dependencies: Default::default(),
             required_capabilities: Default::default(),
         }
     }
+
     fn build(
         &self,
         value: &Value,
         _: &std::collections::BTreeMap<String, ModuleInstance>,
     ) -> std::result::Result<ModuleInstance, Error> {
         nofy_agent_runtime::settings::validate_json_value(&self.descriptor().config_schema, value)?;
-        let config = config(value).map_err(|e| Error::Composition(e.to_string()))?;
-        let identity = format!("process-tree-limits-v1:{}", content_digest(&config)?);
+        let config = sandbox_config(value).map_err(|e| Error::Composition(e.to_string()))?;
+        let identity = format!("process-sandbox-v1:{}", content_digest(&config)?);
         Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
             identity,
             Arc::new(config),

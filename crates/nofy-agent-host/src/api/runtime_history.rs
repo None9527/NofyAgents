@@ -91,13 +91,13 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
         .map_err(|_| {
             HostError::Unavailable("runtime history execution boundary failed".into())
         })??;
-    #[cfg(target_os = "linux")]
     let (trees, sessions) = (
         async {
             host.loader
                 .process_trees
                 .quiesce()
                 .await
+                .map_err(|e| HostError::Unavailable(e.to_string()))
                 .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
         },
         async {
@@ -107,11 +107,6 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
                 .await
                 .map(|g| Box::new(g) as Box<dyn std::any::Any + Send>)
         },
-    );
-    #[cfg(not(target_os = "linux"))]
-    let (trees, sessions) = (
-        std::future::ready(Ok::<Box<dyn std::any::Any + Send>, HostError>(Box::new(()))),
-        std::future::ready(Ok::<Box<dyn std::any::Any + Send>, HostError>(Box::new(()))),
     );
     let (trees, sessions, prompts, scopes, models, code, memory) = tokio::join!(
         trees,

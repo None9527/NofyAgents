@@ -46,7 +46,8 @@ fn document(runtime: &Value, artifact: Value) -> Value {
     json!({"schema_version":1,"name":"artifact-system","modules":[
         {"reference":r("code"),"factory":"resource.artifact","config":artifact},
         {"reference":r("environment"),"factory":"resource.process_local","config":runtime},
-        {"reference":r("tool"),"factory":"tool.process_artifact","config":{"contract":{"name":"compute","input_schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false},"timeout_ms":20000},"entrypoint":"main.py"},"dependencies":{"environment":r("environment"),"artifact":r("code")}}
+        {"reference":r("tool"),"factory":"tool.process","config":{"contract":{"name":"compute","input_schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false},"timeout_ms":20000},"entrypoint":"main.py"},"dependencies":{"environment":r("environment"),"artifact":r("code"),"sandbox":r("sandbox")}},
+        {"reference":r("sandbox"),"factory":"resource.process_sandbox","config":{"processes":"single"}}
     ],"programs":{"compute":{"kind":"tool","definition":{"name":"compute","tool_packs":[r("tool")]},"call":{"id":"compute","name":"compute","arguments":{"n":1}}}}})
 }
 fn package(multiplier: i32) -> Value {

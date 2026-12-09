@@ -228,7 +228,7 @@ async fn unbound_host_runs_model_admission_and_history_in_process_with_identical
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
     let kernel = kernel
-        .with_loader_helper(std::path::Path::new(env!("CARGO_BIN_EXE_nofy-agent-host")))
+        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap();
     let rebound = kernel
         .control()

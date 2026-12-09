@@ -269,7 +269,7 @@ async fn open_host(state: &std::path::Path, registry: ModuleRegistry) -> KernelH
     KernelHost::open(state, registry, auth())
         .await
         .unwrap()
-        .with_loader_helper(std::path::Path::new(env!("CARGO_BIN_EXE_nofy-agent-host")))
+        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap()
 }
 async fn serve(host: &KernelHost) -> Server {

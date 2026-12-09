@@ -1,7 +1,6 @@
 use super::*;
 use nofy_agent_executors::code::{Executor, Request};
 use nofy_tool::runtime::ToolError;
-use std::path::Path;
 
 fn request_for(source: &str) -> Request {
     Request {
@@ -73,7 +72,7 @@ async fn in_process_code_execution_needs_no_helper_and_enforces_deterministic_li
     assert_eq!(host.loader().code_status().started, 1);
 
     let host = host
-        .with_loader_helper(Path::new(env!("CARGO_BIN_EXE_nofy-agent-host")))
+        .with_loader_helper(&nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"))
         .unwrap();
     let after = host
         .control()

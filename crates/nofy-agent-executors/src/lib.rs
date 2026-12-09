@@ -9,7 +9,6 @@ pub mod hooks;
 pub mod http;
 pub mod mcp;
 pub mod models;
-pub mod process;
 pub mod resources;
 pub(crate) mod transport;
 

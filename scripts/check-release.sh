@@ -10,9 +10,10 @@ python3 scripts/verify-doc-claims.py
 python3 scripts/verify-sqlite-journal.py
 python3 scripts/verify-module-sync.py
 cargo check --workspace --all-features --all-targets --locked
-# The nofy-cli integration tests start the real kernel helper, a binary of another
-# package that `cargo test -p nofy-cli` does not build. A clean checkout has none.
-cargo build --locked -p nofy-agent-host -p nofy-cli
+# Build the standalone sandbox daemon (`nofy-proc-daemon`), kernel host, and CLI
+# before integration tests run (`cargo test -p nofy-agent-host` / `-p nofy-cli`
+# do not automatically build binaries from sibling crates).
+cargo build --locked -p nofy-sandbox -p nofy-agent-host -p nofy-cli
 cargo test --locked \
   -p nofy-tool \
   -p nofy-fs \
@@ -23,6 +24,7 @@ cargo test --locked \
   -p nofy-agent-modules \
   -p nofy-agent-executors \
   -p nofy-isolation \
+  -p nofy-sandbox \
   -p nofy-tty-utils \
   -p nofy-sqlite-journal \
   -p nofy-cli

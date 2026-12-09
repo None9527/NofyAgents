@@ -364,14 +364,15 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
     let before = plan(&server).await;
     // No parent-side shared lease exists here. Only the actual confined helper
     // holds it, so an early unlock would make maintenance incorrectly succeed.
-    let mut std_command = std::process::Command::new(env!("CARGO_BIN_EXE_nofy-agent-host"));
-    let profile_arg = nofy_agent_host::loader::isolation::attach_profile_fd(
+    let mut std_command =
+        std::process::Command::new(nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon"));
+    let profile_arg = nofy_sandbox::isolation::attach_profile_fd(
         &mut std_command,
         profile.to_string().as_bytes(),
     )
     .unwrap();
     std_command
-        .arg(nofy_agent_host::loader::isolation::WORKER_ARG)
+        .arg(nofy_sandbox::isolation::WORKER_ARG)
         .arg(profile_arg)
         .arg(&python)
         .args(["-I", "-S", "-c", script])

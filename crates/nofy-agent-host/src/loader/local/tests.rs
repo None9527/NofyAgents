@@ -25,28 +25,34 @@ fn local_environment_build_is_pure_for_both_execution_factories() {
             &Default::default(),
         )
         .unwrap();
-    let deps: std::collections::BTreeMap<_, _> = [
-        ("environment".into(), environment),
-        ("artifact".into(), artifact),
+    let single_sandbox = process_tree::Factory
+        .build(&json!({"processes":"single"}), &Default::default())
+        .unwrap();
+    let single_deps: std::collections::BTreeMap<_, _> = [
+        ("environment".into(), environment.clone()),
+        ("artifact".into(), artifact.clone()),
+        ("sandbox".into(), single_sandbox),
     ]
     .into();
     let tool = json!({"contract":{"name":"compute"},"entrypoint":"main.py"});
     assert!(matches!(
-        ProcessArtifactFactory.build(&tool, &deps).unwrap(),
+        ProcessToolFactory.build(&tool, &single_deps).unwrap(),
         ModuleInstance::ToolPack(_)
     ));
-    let mut tree_deps = deps.clone();
-    tree_deps.insert(
-        "tree".into(),
-        process_tree::Factory
-            .build(
-                &json!({"cgroup_root":"/sys/fs/cgroup/not-installed/jobs"}),
-                &Default::default(),
-            )
-            .unwrap(),
-    );
+    let tree_sandbox = process_tree::Factory
+        .build(
+            &json!({"backend":"cgroup","cgroup_root":"/sys/fs/cgroup/not-installed/jobs"}),
+            &Default::default(),
+        )
+        .unwrap();
+    let tree_deps: std::collections::BTreeMap<_, _> = [
+        ("environment".into(), environment),
+        ("artifact".into(), artifact),
+        ("sandbox".into(), tree_sandbox),
+    ]
+    .into();
     assert!(matches!(
-        TreeArtifactFactory.build(&tool, &tree_deps).unwrap(),
+        ProcessToolFactory.build(&tool, &tree_deps).unwrap(),
         ModuleInstance::ToolPack(_)
     ));
     for path in ["scratch", "images/trees", "artifacts/trees"] {

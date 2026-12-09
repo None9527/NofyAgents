@@ -1,8 +1,8 @@
 {
   "panic": {
-    "nofy-agent-client": 6,
-    "nofy-agent-executors": 5,
-    "nofy-agent-host": 24,
+    "nofy-agent-client": 5,
+    "nofy-agent-executors": 1,
+    "nofy-agent-host": 23,
     "nofy-agent-modules": 12,
     "nofy-agent-runtime": 101,
     "nofy-memory": 12

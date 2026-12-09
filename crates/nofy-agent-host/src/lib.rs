@@ -261,14 +261,8 @@ impl KernelHost {
     pub async fn run_worker(&self, shutdown: CancellationToken, concurrency: usize) -> Result<()> {
         let result = worker::run(self.clone(), shutdown, concurrency).await;
         self.shutdown();
-        #[cfg(target_os = "linux")]
         let trees = self.loader.process_trees.drain();
-        #[cfg(target_os = "linux")]
         let sessions = self.loader.process_sessions.drain();
-        #[cfg(not(target_os = "linux"))]
-        let sessions = std::future::ready(Ok::<(), HostError>(()));
-        #[cfg(not(target_os = "linux"))]
-        let trees = std::future::ready(Ok::<(), HostError>(()));
         // Complete every independent drain even when one owner is unknown;
         // an early `?` must not skip waiting for the other resource classes.
         let (trees, sessions, prompts, scopes, models, code, memory) = tokio::join!(

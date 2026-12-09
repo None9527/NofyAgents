@@ -137,7 +137,7 @@ impl CommitAdmission for LoaderAdmission {
                 }
                 if module.factory == super::process_tree::FACTORY {
                     directories.insert(format!(
-                        "process-tree:{}",
+                        "process-sandbox:{}",
                         nofy_agent_runtime::system::content_digest(&module.config)?
                     ));
                 }
@@ -178,7 +178,9 @@ impl CommitPermit for Permit {
                 if matches!(kind, "publication" | "job")
                     && module.factory == super::process_tree::FACTORY
                 {
-                    super::process_tree::config(&module.config)?.preflight()?;
+                    super::process_tree::sandbox_config(&module.config)?
+                        .preflight()
+                        .map_err(super::process_tree::map_sandbox_err)?;
                 }
                 if module.factory == "resource.workflow"
                     && module

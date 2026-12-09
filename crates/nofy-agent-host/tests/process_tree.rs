@@ -21,6 +21,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_nofy-agent-host");
+pub(crate) fn daemon_bin() -> PathBuf {
+    nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon")
+}
 /// How long a freshly started kernel may take to print its listening line. A
 /// kernel that dies still fails at once (its stderr closes); this only bounds a
 /// slow start. 10 s was enough on a 16-core machine and failed on a loaded
@@ -183,7 +186,7 @@ fn start(
     let child_cancel = cancel.clone();
     let task = tokio::spawn(async move {
         manager
-            .supervise(config, HELPER.into(), command, child_cancel, hold)
+            .supervise(config, daemon_bin(), command, child_cancel, hold)
             .await
     });
     (task, cancel, path, dropped)
@@ -220,7 +223,7 @@ async fn lifecycle(work: &Path, config: Config) {
             "normal" => {
                 fs::write(w.join("finish"), b"exit root").unwrap();
                 let output = task.await.unwrap().unwrap();
-                assert!(output.status.success(), "{:?}", output);
+                assert!(output.success(), "{:?}", output);
                 assert_eq!(output.stdout, b"main-finished\n");
             }
             "cancel" => {
@@ -311,7 +314,7 @@ async fn lifecycle(work: &Path, config: Config) {
         manager
             .supervise(
                 config.clone(),
-                HELPER.into(),
+                daemon_bin(),
                 third,
                 CancellationToken::new(),
                 ()
@@ -368,7 +371,7 @@ async fn lifecycle(work: &Path, config: Config) {
         let result = manager
             .supervise(
                 config.clone(),
-                HELPER.into(),
+                daemon_bin(),
                 invocation(work, src),
                 CancellationToken::new(),
                 (),
@@ -383,28 +386,28 @@ async fn lifecycle(work: &Path, config: Config) {
     let output = manager
         .supervise(
             config.clone(),
-            HELPER.into(),
+            daemon_bin(),
             env,
             CancellationToken::new(),
             (),
         )
         .await
         .unwrap();
-    assert!(output.status.success());
+    assert!(output.success());
     assert_eq!(output.stdout, b"ONLY_DECLARED=yes\n");
     idle(&manager).await;
     let orphan_burst = "import os,time\nfor i in range(80):\n child=os.fork()\n if child==0:\n  if os.fork(): os._exit(0)\n  os._exit(0)\n os.waitpid(child,0)\n time.sleep(.002)\nprint('orphans-reaped')\n";
     let output = manager
         .supervise(
             config.clone(),
-            HELPER.into(),
+            daemon_bin(),
             invocation(work, orphan_burst.into()),
             CancellationToken::new(),
             (),
         )
         .await
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.success(), "{output:?}");
     assert_eq!(output.stdout, b"orphans-reaped\n");
     idle(&manager).await;
     let mut short = invocation(work, "import os;os._exit(0)".into());
@@ -413,14 +416,13 @@ async fn lifecycle(work: &Path, config: Config) {
         manager
             .supervise(
                 config.clone(),
-                HELPER.into(),
+                daemon_bin(),
                 short,
                 CancellationToken::new(),
                 ()
             )
             .await
             .unwrap()
-            .status
             .success()
     );
     idle(&manager).await;
@@ -429,14 +431,14 @@ async fn lifecycle(work: &Path, config: Config) {
     let output = manager
         .supervise(
             config.clone(),
-            HELPER.into(),
+            daemon_bin(),
             missing,
             CancellationToken::new(),
             (),
         )
         .await
         .unwrap();
-    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(output.exit_code, Some(127));
     assert!(String::from_utf8_lossy(&output.stderr).contains("exec failed"));
     idle(&manager).await;
 
@@ -446,7 +448,7 @@ async fn lifecycle(work: &Path, config: Config) {
     let error = manager
         .supervise(
             config.clone(),
-            HELPER.into(),
+            daemon_bin(),
             invocation(&w, source(&w)),
             cancel,
             (),
@@ -526,7 +528,7 @@ async fn lifecycle(work: &Path, config: Config) {
             .process_trees
             .supervise(
                 config.clone(),
-                HELPER.into(),
+                daemon_bin(),
                 invocation(&w, source(&w)),
                 CancellationToken::new(),
                 ()
@@ -642,8 +644,8 @@ fn bootstrap_failure_never_executes_the_program() {
     let marker = directory.path().join("must-not-exist");
     let wire = json!({"parent_pid":std::process::id(),"program":"/usr/bin/python3","arguments":["-I","-c",format!("open({:?},'w').write('unconfined')",marker.to_str().unwrap())],"environment":{},"cwd":directory.path()}).to_string();
     // Raw inline JSON on argv[2] is strictly refused fail-closed.
-    let raw_argv = Command::new(HELPER)
-        .args(["__nofy_process_tree_v1", &wire])
+    let raw_argv = Command::new(daemon_bin())
+        .args(["--process-tree-bootstrap", &wire])
         .output()
         .unwrap();
     assert_eq!(
@@ -657,11 +659,10 @@ fn bootstrap_failure_never_executes_the_program() {
     );
     assert!(!marker.exists());
 
-    let mut command = Command::new(HELPER);
+    let mut command = Command::new(daemon_bin());
     let bootstrap_arg =
-        nofy_agent_host::loader::isolation::attach_profile_fd(&mut command, wire.as_bytes())
-            .unwrap();
-    command.arg("__nofy_process_tree_v1").arg(&bootstrap_arg);
+        nofy_sandbox::isolation::attach_profile_fd(&mut command, wire.as_bytes()).unwrap();
+    command.arg("--process-tree-bootstrap").arg(&bootstrap_arg);
     unsafe {
         command.pre_exec(|| {
             let mut filter = [
@@ -719,10 +720,13 @@ fn bootstrap_failure_never_executes_the_program() {
         json!({"parent_pid":0,"program":"/usr/bin/true","arguments":[],"environment":{},"cwd":"/"})
             .to_string(),
     ] {
-        let mut bad = Command::new(HELPER);
-        let arg = nofy_agent_host::loader::isolation::attach_profile_fd(&mut bad, wire.as_bytes())
+        let mut bad = Command::new(daemon_bin());
+        let arg = nofy_sandbox::isolation::attach_profile_fd(&mut bad, wire.as_bytes()).unwrap();
+        let output = bad
+            .arg("--process-tree-bootstrap")
+            .arg(arg)
+            .output()
             .unwrap();
-        let output = bad.arg("__nofy_process_tree_v1").arg(arg).output().unwrap();
         assert_eq!(
             output.status.code(),
             Some(nofy_isolation::RUNNER_FAILURE_EXIT_CODE)
@@ -747,7 +751,7 @@ async fn invalid_commands_and_unknown_journals_cannot_report_a_successful_drain(
         manager
             .supervise(
                 config.clone(),
-                HELPER.into(),
+                daemon_bin(),
                 command,
                 CancellationToken::new(),
                 ()
@@ -761,7 +765,7 @@ async fn invalid_commands_and_unknown_journals_cannot_report_a_successful_drain(
     command.input.resize(8 * 1024 * 1024 + 1, 0);
     assert!(
         manager
-            .supervise(config, HELPER.into(), command, CancellationToken::new(), ())
+            .supervise(config, daemon_bin(), command, CancellationToken::new(), ())
             .await
             .is_err()
     );
@@ -814,8 +818,8 @@ fn single_process_isolation_blocks_signal_escapes_and_hides_profile_from_cmdline
     let wire = profile.to_string();
 
     // 1. Passing raw Profile JSON on argv[2] must be refused fail-closed.
-    let raw_argv = Command::new(HELPER)
-        .arg(nofy_agent_host::loader::isolation::WORKER_ARG)
+    let raw_argv = Command::new(daemon_bin())
+        .arg(nofy_sandbox::isolation::WORKER_ARG)
         .arg(&wire)
         .arg("--probe")
         .env_clear()
@@ -876,10 +880,9 @@ print(json.dumps({{"ok": True}}))
         extra_x86_64 = extra_x86_64,
     );
 
-    let mut command = Command::new(HELPER);
+    let mut command = Command::new(daemon_bin());
     let profile_arg =
-        nofy_agent_host::loader::isolation::attach_profile_fd(&mut command, wire.as_bytes())
-            .unwrap();
+        nofy_sandbox::isolation::attach_profile_fd(&mut command, wire.as_bytes()).unwrap();
     let profile_fd: i32 = profile_arg
         .to_str()
         .unwrap()
@@ -888,7 +891,7 @@ print(json.dumps({{"ok": True}}))
         .parse()
         .unwrap();
     command
-        .arg(nofy_agent_host::loader::isolation::WORKER_ARG)
+        .arg(nofy_sandbox::isolation::WORKER_ARG)
         .arg(&profile_arg)
         .arg("/usr/bin/python3")
         .args(["-I", "-S", "-c", &script])
@@ -923,12 +926,11 @@ print(json.dumps({{"ok": True}}))
     ] {
         fs::write(&dropped, "#!/bin/sh\necho pwned\n").unwrap();
         fs::set_permissions(&dropped, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut wx_cmd = Command::new(HELPER);
+        let mut wx_cmd = Command::new(daemon_bin());
         let wx_profile_arg =
-            nofy_agent_host::loader::isolation::attach_profile_fd(&mut wx_cmd, wire.as_bytes())
-                .unwrap();
+            nofy_sandbox::isolation::attach_profile_fd(&mut wx_cmd, wire.as_bytes()).unwrap();
         let wx_out = wx_cmd
-            .arg(nofy_agent_host::loader::isolation::WORKER_ARG)
+            .arg(nofy_sandbox::isolation::WORKER_ARG)
             .arg(&wx_profile_arg)
             .arg(&dropped)
             .env_clear()
@@ -988,11 +990,10 @@ fn pivot_root_failure_is_fail_closed_and_never_falls_back_to_chroot() {
         }
     })
     .to_string();
-    let mut command = Command::new(HELPER);
+    let mut command = Command::new(daemon_bin());
     let bootstrap_arg =
-        nofy_agent_host::loader::isolation::attach_profile_fd(&mut command, wire.as_bytes())
-            .unwrap();
-    command.arg("__nofy_process_tree_v1").arg(&bootstrap_arg);
+        nofy_sandbox::isolation::attach_profile_fd(&mut command, wire.as_bytes()).unwrap();
+    command.arg("--process-tree-bootstrap").arg(&bootstrap_arg);
     unsafe {
         command.pre_exec(|| {
             let mut filter = [
@@ -1096,7 +1097,7 @@ fn delegated_hardening() {
         let host = KernelHost::open(&work.join("state"), Default::default(), auth)
             .await
             .unwrap()
-            .with_loader_helper(Path::new(HELPER))
+            .with_loader_helper(&daemon_bin())
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1136,9 +1137,9 @@ fn delegated_hardening() {
                 "modules": [
                     {"reference": r("code"), "factory": "resource.artifact", "config": {"bundle": {"schema_version": 1, "files": {"main.py": code}}}},
                     {"reference": r("env"), "factory": "resource.process_local", "config": {"executable": "/usr/bin/python3", "prefix_args": ["-S", "-s", "-B"], "env": {"PATH": "/usr/bin:/bin"}, "paths": local_paths}},
-                    {"reference": r("limits"), "factory": "resource.process_tree_limits", "config": {"cgroup_root": config.cgroup_root}},
+                    {"reference": r("limits"), "factory": "resource.process_sandbox", "config": {"cgroup_root": config.cgroup_root}},
                     {"reference": r("project"), "factory": "resource.directory", "config": {"path": dir, "access": "read_write"}},
-                    {"reference": r("tool"), "factory": "tool.process_tree_artifact", "config": {"contract": {"name": "probe", "timeout_ms": 30000}, "entrypoint": "main.py", "directories": {"PROJECT": "project"}}, "dependencies": {"environment": r("env"), "artifact": r("code"), "tree": r("limits"), "project": r("project")}}
+                    {"reference": r("tool"), "factory": "tool.process", "config": {"contract": {"name": "probe", "timeout_ms": 30000}, "entrypoint": "main.py", "directories": {"PROJECT": "project"}}, "dependencies": {"environment": r("env"), "artifact": r("code"), "sandbox": r("limits"), "project": r("project")}}
                 ],
                 "programs": {
                     "probe": {

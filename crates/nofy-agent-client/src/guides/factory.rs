@@ -134,33 +134,36 @@ pub(crate) fn factory_guide(
             guide["examples"] = json!([{"title":"Linux Python example; validate actual paths before activation","config":{"executable":"/usr/bin/python3","prefix_args":["-s","-B"],"env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},"paths":[{"path":"/usr","execute":true},{"path":"/lib","execute":true},{"path":"/lib64","execute":true},{"path":"/etc/ld.so.cache"}]},"slot":null}]);
             guide["prerequisites"] = json!([{"id":"confinement","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("process_isolation"))},{"id":"installed_runtime","status":"user_provisioned","rule":"Use an existing interpreter and explicit non-overlapping normalized paths, outside private Host state."}]);
         }
-        "tool.process_artifact" | "tool.process_tree_artifact" => {
+        "tool.process" => {
             guide["summary"] = json!(
-                "Run a source artifact under a declared interpreter. JSON input goes to stdin; only the selected entrypoint is executed. Named directory grants are exposed to that tool."
+                "Run a source artifact under a declared interpreter via nofy-proc-daemon and resource.process_sandbox (single-process, cgroup, or namespace). JSON input goes to stdin; only the selected entrypoint is executed. Named directory grants are exposed to that tool."
             );
-            guide["examples"] = json!([{"config":{"contract":{"name":"read_value","input_schema":{"type":"object"}},"entrypoint":"tool.py","args":[],"directories":{"WORKSPACE":"workspace"}},"dependencies":{"environment":{"$input":"runtime_module"},"artifact":{"$input":"source_artifact"},"workspace":{"$input":"workspace_directory"}},"slot":"tool_packs"}]);
-            guide["prerequisites"] = json!([{"id":"confinement","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("process_isolation"))},{"id":"source","status":"required","rule":"artifact must contain entrypoint and any explicitly needed companion files."}]);
-            if name == "tool.process_tree_artifact" {
-                guide["prerequisites"].as_array_mut().unwrap().push(json!({"id":"process_tree","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("command_execution")),"rule":"Provide the tree resource and an actually supported execution backend; the original cgroup backend requires a delegated child root."}));
-                guide["examples"][0]["dependencies"]["tree"] =
-                    json!({"$input":"process_tree_resource"});
-            }
+            guide["examples"] = json!([{"config":{"contract":{"name":"read_value","input_schema":{"type":"object"}},"entrypoint":"tool.py","args":[],"directories":{"WORKSPACE":"workspace"}},"dependencies":{"environment":{"$input":"runtime_module"},"artifact":{"$input":"source_artifact"},"sandbox":{"$input":"process_sandbox_resource"},"workspace":{"$input":"workspace_directory"}},"slot":"tool_packs"}]);
+            guide["prerequisites"] = json!([
+                {"id":"confinement","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("process_isolation"))},
+                {"id":"process_sandbox","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("command_execution")),"rule":"Provide a resource.process_sandbox dependency (processes=single or backend=auto|cgroup|namespace); cgroup backend requires a delegated child root."},
+                {"id":"source","status":"required","rule":"artifact must contain entrypoint and any explicitly needed companion files."}
+            ]);
             guide["recovery"] = json!([{"code":"process_exit","action":"Read result.details.exit_code, signal, stderr and stderr_truncated in the original tool_completed event. Exit 125 identifies helper isolation/launch failure, not a Python syntax diagnosis."}]);
         }
-        "resource.process_namespace_limits" => {
+        "resource.process_sandbox" => {
             guide["summary"] = json!(
-                "Execute a PID namespace tree without cgroup delegation. Limits are per-process CPU seconds and address space; no aggregate process/memory quota is claimed."
+                "Unified process sandbox configuration supporting single-process confinement (processes='single') and process-tree isolation (backend='auto'|'cgroup'|'namespace') routed through nofy-proc-daemon."
             );
-            guide["examples"] = json!([{"config":{"cpu_seconds":120,"address_space_bytes":2147483648u64},"slot":null}]);
-            guide["network"] = json!({"default":"denied","optional_config":{"network_proxy":{"allowed":[{"host":"api.example.com","ports":[443],"allow_private":false}]}},"enforcement":"loopback-only network namespace with a host broker that checks host, port and pinned resolved addresses; ignoring HTTP_PROXY does not create an exit","private_addresses":"require an explicit per-rule allow_private grant"});
-            guide["prerequisites"] = json!([{"id":"namespaces","status":"requires_configuration","rule":"Linux must permit user, PID, mount and network namespaces. Helper failures retain stderr; never silently fall back to host execution."}]);
+            guide["examples"] = json!([
+                {"title":"Single-process confinement","config":{"processes":"single"},"slot":null},
+                {"title":"Namespace process-tree isolation","config":{"backend":"namespace","cpu_seconds":120,"address_space_bytes":2147483648u64},"slot":null},
+                {"title":"Delegated cgroup v2 process-tree isolation","config":{"backend":"cgroup","cgroup_root":{"$input":"delegated_cgroup_root"}},"slot":null}
+            ]);
+            guide["network"] = json!({"default":"denied","optional_config":{"network_proxy":{"allowed":[{"host":"api.example.com","ports":[443],"allow_private":false}]}},"enforcement":"loopback-only network namespace with a daemon broker that checks host, port and pinned resolved addresses; ignoring HTTP_PROXY does not create an exit","private_addresses":"require an explicit per-rule allow_private grant"});
+            guide["prerequisites"] = json!([{"id":"process_sandbox","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("command_execution")),"rule":"Linux must permit Landlock ABI3 + user/PID/mount/network namespaces (and a delegated cgroup v2 child root when backend='cgroup'). Helper failures retain stderr; never silently fall back to host execution."}]);
         }
         "resource.process_session" => {
             guide["summary"] = json!(
-                "Own a declared artifact process with pipes or a real PTY, durable input receipts and retained output cursors."
+                "Own a declared artifact process with pipes or a real PTY inside nofy-proc-daemon, with durable input receipts, retained output cursors, and optional survive_host_restart."
             );
-            guide["examples"] = json!([{"config":{"entrypoint":"terminal.py","terminal":true,"timeout_ms":600000,"directories":{"WORKSPACE":"workspace"}},"dependencies":{"environment":{"$input":"environment"},"artifact":{"$input":"artifact"},"limits":{"$input":"namespace_limits"},"workspace":{"$input":"workspace_directory"}},"slot":null}]);
-            guide["protocol"] = json!({"owner":"thread for model tools; distinct operator namespace for development control","start":"stable start_id; do not restart after an uncertain result","input":"stable command_id, prepared before IO, committed after IO; uncertain never auto-replayed","output":"stdout/stderr byte cursors, data_base64, dropped_before and actual EOF","restart":"abandoned OS process; receipts/output remain readable"});
+            guide["examples"] = json!([{"config":{"entrypoint":"terminal.py","terminal":true,"survive_host_restart":false,"timeout_ms":600000,"directories":{"WORKSPACE":"workspace"}},"dependencies":{"environment":{"$input":"environment"},"artifact":{"$input":"artifact"},"sandbox":{"$input":"process_sandbox_namespace"},"workspace":{"$input":"workspace_directory"}},"slot":null}]);
+            guide["protocol"] = json!({"owner":"thread for model tools; distinct operator namespace for development control","start":"stable start_id; do not restart after an uncertain result","input":"stable command_id, prepared before IO, committed after IO; uncertain never auto-replayed","output":"stdout/stderr byte cursors, data_base64, dropped_before and actual EOF","restart":"survives Host restart when survive_host_restart=true; otherwise abandoned while receipts/output remain readable"});
         }
         "tool.terminal" => {
             guide["summary"] = json!(
@@ -175,12 +178,6 @@ pub(crate) fn factory_guide(
             );
             guide["examples"] = json!([{"config":{},"dependencies":{"session":{"$input":"pipe_process_session"}},"slot":null}]);
             guide["protocol"] = json!({"frames":"newline-delimited UTF-8 JSON-RPC","protocol":"2025-11-25","next":"Connect this resource to tool_source.mcp.connection; configure namespace, allowed_tools and aliases there."});
-        }
-        "resource.process_tree_limits" => {
-            guide["summary"] = json!(
-                "Explicit process-tree execution backend and limits. A cgroup root must be a delegated child path; /sys/fs/cgroup itself is not a delegation."
-            );
-            guide["prerequisites"] = json!([{"id":"process_tree","status":"requires_configuration","observed":capabilities.and_then(|v|v.get("command_execution"))}]);
         }
         "policy.tool_rules" => {
             guide["summary"] = json!(

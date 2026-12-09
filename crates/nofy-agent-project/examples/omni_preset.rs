@@ -571,7 +571,7 @@ fn process_tree_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "Delegated Linux cgroup v2 process-tree limits matching resource.process_tree_limits.",
+        "description": "Delegated Linux cgroup v2 process-tree limits for resource.process_sandbox.",
         "required": ["cgroup_root"],
         "properties": {
             "cgroup_root": {
@@ -599,7 +599,7 @@ fn process_namespace_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "default": {},
-        "description": "Per-process namespace isolation limits matching resource.process_namespace_limits (used when command_isolation is 'namespace').",
+        "description": "Per-process namespace isolation limits for resource.process_sandbox (used when command_isolation is 'namespace').",
         "properties": {
             "filesystem_mode": {
                 "enum": ["read_only", "workspace_write", "full_access"],

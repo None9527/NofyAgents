@@ -1,9 +1,12 @@
 //! A private descriptor channel, never inherited by business code.
+#![cfg(target_os = "linux")]
+
 use std::{
     io, mem,
     os::fd::{FromRawFd, OwnedFd, RawFd},
 };
-pub(super) fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
+
+pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     // SAFETY: `fds` is a valid writable `[c_int; 2]` buffer as required by
     // `socketpair(2)`; `SOCK_CLOEXEC | SOCK_NONBLOCK` prevents descriptor leaks
@@ -23,7 +26,8 @@ pub(super) fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
     // distinct valid open descriptors (>= 0) with no other owners.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
-pub(super) fn send(socket: RawFd, fd: RawFd) -> io::Result<()> {
+
+pub fn send(socket: RawFd, fd: RawFd) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -79,7 +83,8 @@ pub(super) fn send(socket: RawFd, fd: RawFd) -> io::Result<()> {
         }
     }
 }
-pub(super) fn receive(socket: RawFd) -> io::Result<OwnedFd> {
+
+pub fn receive(socket: RawFd) -> io::Result<OwnedFd> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),

@@ -15,6 +15,7 @@ members = [
     "crates/nofy-fs",
     "crates/nofy-isolation",
     "crates/nofy-memory",
+    "crates/nofy-sandbox",
     "crates/nofy-sqlite-journal",
     "crates/nofy-test-support",
     "crates/nofy-tool",

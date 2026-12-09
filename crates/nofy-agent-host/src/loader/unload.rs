@@ -10,7 +10,7 @@ use std::{
 };
 mod inventory;
 mod journal;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

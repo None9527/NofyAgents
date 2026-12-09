@@ -1,7 +1,22 @@
-//! Namespace-owned execution, durable receipts and interactive byte streams.
-//! Cgroup aggregate quotas remain a separate, explicitly delegated backend.
+//! Host-side durable session receipt ledger backed exclusively by
+//! `nofy_sandbox::DaemonClient` (`nofy-proc-daemon`).
+//!
+//! Responsibilities:
+//! - Host owns the ONLY persistent session & input receipt files on disk
+//!   (`<state_dir>/loader/process-sessions/<session_id>.json`).
+//! - `nofy-proc-daemon` owns the OS processes, PTYs, bounded ring buffers, and
+//!   monotonic `input_seq` dedup in pure memory.
+//! - On Host restart, `open_with_daemon()` reconciles persisted non-terminal
+//!   records against the running `nofy-proc-daemon`: sessions with
+//!   `survive_host_restart: true` that are still live in the daemon remain
+//!   `"running"` and resumable without ever being marked `"abandoned"`.
+
 use super::*;
-use nofy_agent_runtime::{Error, registry::*, system::content_digest};
+use crate::loader::process_tree::map_sandbox_err;
+pub use nofy_sandbox::{
+    FilesystemMode, NamespaceLimits as Limits, RingBuffer as Bytes, SessionSnapshot,
+    SessionSummary, network,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -13,16 +28,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-mod io;
-pub mod network;
-mod owner;
-pub(in crate::loader) use owner::Launch;
 
-const ONE_SHOT_RESOURCE: &str = "namespace-one-shot";
 const DEFAULT_MAX_TERMINAL_RECORDS: usize = 128;
 const DEFAULT_TERMINAL_TTL: Duration = Duration::from_secs(3600);
-const ONE_SHOT_ORPHAN_TTL: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OWNERS: u32 = 8;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -32,216 +42,30 @@ fn now_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Limits {
-    pub cpu_seconds: u64,
-    pub address_space_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network_proxy: Option<network::Config>,
-    pub filesystem_mode: FilesystemMode,
-    pub writable_directories: std::collections::BTreeSet<String>,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilesystemMode {
-    ReadOnly,
-    WorkspaceWrite,
-    #[default]
-    FullAccess,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            cpu_seconds: 120,
-            address_space_bytes: 2 * 1024 * 1024 * 1024,
-            network_proxy: None,
-            filesystem_mode: FilesystemMode::FullAccess,
-            writable_directories: std::collections::BTreeSet::from(["WORKSPACE".into()]),
-        }
-    }
-}
-impl Limits {
-    pub fn validate(&self) -> Result<()> {
-        if self.writable_directories.len() > 8
-            || self.writable_directories.iter().any(|alias| {
-                alias.is_empty()
-                    || alias.len() > 32
-                    || !alias.as_bytes()[0].is_ascii_uppercase()
-                    || !alias
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            })
-        {
-            return Err(HostError::Invalid(
-                "invalid writable directory aliases".into(),
-            ));
-        }
-        if let Some(network) = &self.network_proxy {
-            network.validate()?;
-        }
-        if !(1..=600).contains(&self.cpu_seconds)
-            || !(64 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&self.address_space_bytes)
-        {
-            return Err(HostError::Invalid(
-                "invalid per-process namespace limits".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::loader) struct Setup {
-    pub gate_fd: i32,
+pub(in crate::loader) struct Launch {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub environment: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub sandbox: Option<nofy_sandbox::SandboxSpec>,
+    pub timeout: Duration,
+    pub output_limit: usize,
     pub terminal: bool,
-    pub limits: Limits,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_fd: Option<i32>,
+    pub rows: u16,
+    pub columns: u16,
+    pub survive_host_restart: bool,
+    /// Optional scratch directory kept on disk for `survive_host_restart: true`
+    /// sessions and cleaned up once the session reaches a terminal state.
+    pub kept_scratch: Option<PathBuf>,
 }
-impl Setup {
-    pub fn validate(&self) -> Result<()> {
-        if self.gate_fd != 198
-            || self.network_fd != self.limits.network_proxy.as_ref().map(|_| network::FD)
-        {
-            return Err(HostError::Invalid("invalid handoff descriptor".into()));
-        }
-        self.limits.validate()
-    }
-    /// Only a fresh, single-threaded helper reads the inherited handoff pipe.
-    pub fn handoff(&self) -> std::io::Result<()> {
-        let mut byte = 0u8;
-        let result = loop {
-            // SAFETY: `self.gate_fd` is validated to be the inherited handoff
-            // pipe descriptor (198) installed by `io::gate()`, and `&mut byte`
-            // is a valid 1-byte writable stack pointer for the 1-byte read.
-            let n = unsafe { libc::read(self.gate_fd, (&mut byte as *mut u8).cast(), 1) };
-            if n == 1 && byte == 1 {
-                break Ok(());
-            }
-            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break Err(std::io::Error::other(
-                "supervisor did not commit process handoff",
-            ));
-        };
-        // SAFETY: `self.gate_fd` is owned solely by this post-exec helper (no
-        // Rust wrapper holds it) and is closed once on every exit path so it
-        // cannot leak into the child process.
-        unsafe {
-            libc::close(self.gate_fd);
-        }
-        result
-    }
-    pub fn apply(&self) -> std::io::Result<()> {
-        if self.network_fd.is_some() {
-            // SAFETY: Defensively ensures the broker descriptor (`network::FD`,
-            // 199) cannot survive into untrusted business code; no Rust owner
-            // wraps raw FD 199 in this freshly forked child (EBADF if already
-            // closed by PID 1 in `spawn_proxy` is harmless).
-            unsafe {
-                libc::close(network::FD);
-            }
-        }
-        if self.terminal {
-            // SAFETY: This freshly forked child is not a process group leader;
-            // `setsid` takes no pointers and detaches it into a new session.
-            if unsafe { libc::setsid() } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: FD 0 was connected to the PTY slave by `Terminal::configure`;
-            // `TIOCSCTTY` takes an integer flag (`0` = do not steal) and sets
-            // the controlling terminal for this new session leader.
-            if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        for (resource, value) in [
-            (libc::RLIMIT_CPU, self.limits.cpu_seconds),
-            (libc::RLIMIT_AS, self.limits.address_space_bytes),
-        ] {
-            let limit = libc::rlimit {
-                rlim_cur: value,
-                rlim_max: value,
-            };
-            // SAFETY: `&limit` is a valid initialized `libc::rlimit` struct for
-            // the duration of `setrlimit`, restricting only this disposable
-            // single-threaded guest child prior to `exec`.
-            if unsafe { libc::setrlimit(resource, &limit) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
-pub(super) struct LimitsFactory;
-impl ModuleFactory for LimitsFactory {
-    fn descriptor(&self) -> ModuleDescriptor {
-        ModuleDescriptor {
-            factory: "resource.process_namespace_limits".into(),
-            revision: "1".into(),
-            kind: ModuleKind::Resource,
-            config_schema: json!({"type":"object","additionalProperties":false,"properties":{
-                "filesystem_mode":{"enum":["read_only","workspace_write","full_access"],"default":"full_access"},
-                "writable_directories":{"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[A-Z][A-Z0-9_]*$"}},
-                "network_proxy":{"anyOf":[network::schema(),{"type":"null"}]},
-                "cpu_seconds":{"type":"integer","minimum":1,"maximum":600},
-                "address_space_bytes":{"type":"integer","minimum":67108864,"maximum":17179869184u64}}}),
-            input_schema: None,
-            output_schema: None,
-            dependencies: Default::default(),
-            required_capabilities: Default::default(),
-        }
-    }
-    fn build(
-        &self,
-        value: &Value,
-        _: &BTreeMap<String, ModuleInstance>,
-    ) -> std::result::Result<ModuleInstance, Error> {
-        nofy_agent_runtime::settings::validate_json_value(&self.descriptor().config_schema, value)?;
-        let limits: Limits =
-            serde_json::from_value(value.clone()).map_err(|e| Error::Composition(e.to_string()))?;
-        limits
-            .validate()
-            .map_err(|e| Error::Composition(e.to_string()))?;
-        Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
-            format!("namespace-limits:{}", content_digest(&limits)?),
-            Arc::new(limits),
-        )?)))
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Bytes {
-    pub offset: u64,
-    pub data: Vec<u8>,
-}
-impl Bytes {
-    fn append(&mut self, bytes: &[u8], limit: usize) {
-        self.data.extend_from_slice(bytes);
-        if self.data.len() > limit {
-            let dropped = self.data.len() - limit;
-            self.data.drain(..dropped);
-            self.offset += dropped as u64;
-        }
-    }
-    fn view(&self, cursor: u64, limit: usize) -> Value {
-        let start = cursor
-            .max(self.offset)
-            .min(self.offset + self.data.len() as u64);
-        let offset = (start - self.offset) as usize;
-        let bytes = &self.data[offset..(offset + limit).min(self.data.len())];
-        use base64::Engine;
-        json!({"cursor":start,"next_cursor":start+bytes.len() as u64,"dropped_before":self.offset,
-            "data_base64":base64::engine::general_purpose::STANDARD.encode(bytes),"text":String::from_utf8_lossy(bytes)})
-    }
-}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub digest: String,
     pub state: String,
     pub bytes: usize,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub session_id: String,
@@ -251,43 +75,137 @@ pub struct Record {
     pub revision: u64,
     pub state: String,
     pub terminal: bool,
+    #[serde(default)]
+    pub survive_host_restart: bool,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
     pub stdout: Bytes,
     pub stderr: Bytes,
     pub inputs: BTreeMap<String, Receipt>,
+    #[serde(default)]
+    pub command_seqs: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub next_input_seq: u64,
+    #[serde(default = "default_output_limit")]
+    pub output_limit: usize,
     pub launch_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_scratch: Option<PathBuf>,
 }
+
+fn default_output_limit() -> usize {
+    1048576
+}
+
 impl Record {
-    fn terminal(&self) -> bool {
+    fn is_terminal(&self) -> bool {
         matches!(
             self.state.as_str(),
             "exited" | "closed" | "timed_out" | "failed" | "abandoned"
         )
     }
+
     pub fn view(&self, stdout: u64, stderr: u64, limit: usize) -> Value {
-        json!({"session_id":self.session_id,"owner":self.owner,"resource":self.resource,"start_id":self.start_id,
-            "revision":self.revision,"state":self.state,"terminal":self.terminal,"exit_code":self.exit_code,
-            "error":self.error,"eof":self.terminal(),"inputs":self.inputs,
-            "stdout":self.stdout.view(stdout,limit),"stderr":self.stderr.view(stderr,limit)})
+        let out = self.stdout.slice(stdout, limit);
+        let err = self.stderr.slice(stderr, limit);
+        json!({
+            "session_id": self.session_id,
+            "owner": self.owner,
+            "resource": self.resource,
+            "start_id": self.start_id,
+            "revision": self.revision,
+            "state": self.state,
+            "terminal": self.terminal,
+            "survive_host_restart": self.survive_host_restart,
+            "exit_code": self.exit_code,
+            "error": self.error,
+            "eof": self.is_terminal(),
+            "inputs": self.inputs,
+            "stdout": out.to_json(),
+            "stderr": err.to_json(),
+        })
+    }
+
+    fn merge_stream(buf: &mut Bytes, view: &nofy_sandbox::StreamView, limit: usize) {
+        let cur_end = buf.end_cursor();
+        if view.cursor > cur_end {
+            buf.offset = view.cursor;
+            buf.data = view.data.clone();
+            if buf.data.len() > limit {
+                let dropped = buf.data.len() - limit;
+                buf.data.drain(..dropped);
+                buf.offset = buf.offset.saturating_add(dropped as u64);
+            }
+        } else if view.cursor == cur_end {
+            if !view.data.is_empty() {
+                buf.append(&view.data, limit);
+            }
+        } else {
+            let skip = (cur_end - view.cursor) as usize;
+            if skip < view.data.len() {
+                buf.append(&view.data[skip..], limit);
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: &SessionSnapshot) -> bool {
+        let before_rev = self.revision;
+        let before_state = self.state.clone();
+        let before_out = self.stdout.end_cursor();
+        let before_err = self.stderr.end_cursor();
+
+        Self::merge_stream(&mut self.stdout, &snap.stdout, self.output_limit);
+        Self::merge_stream(&mut self.stderr, &snap.stderr, self.output_limit);
+        self.state = snap.state.clone();
+        self.exit_code = snap.exit_code;
+        self.error = snap.error.clone();
+        self.next_input_seq = self.next_input_seq.max(snap.last_input_seq);
+        if self.is_terminal() && self.finished_at_ms.is_none() {
+            self.finished_at_ms = Some(now_ms());
+            for receipt in self.inputs.values_mut().filter(|r| r.state == "prepared") {
+                receipt.state = "uncertain".into();
+            }
+            if let Some(scratch) = self.kept_scratch.take() {
+                let _ = std::fs::remove_dir_all(scratch);
+            }
+        }
+        let changed = self.state != before_state
+            || self.stdout.end_cursor() != before_out
+            || self.stderr.end_cursor() != before_err
+            || snap.revision > before_rev;
+        if changed {
+            self.revision = self.revision.max(snap.revision) + 1;
+        }
+        changed
     }
 }
+
 struct Live {
     record: Mutex<Record>,
-    commands: tokio::sync::mpsc::Sender<owner::Command>,
-    changed: tokio::sync::Notify,
-    stop: CancellationToken,
+    hold: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    slot_permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     persist_lock: tokio::sync::Mutex<()>,
     persisted_revision: AtomicU64,
     persist_scheduled: AtomicBool,
     removed: AtomicBool,
 }
-const MAX_OWNERS: u32 = 8;
+
+impl Live {
+    fn release_active_resources(&self) {
+        if let Ok(mut guard) = self.hold.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.slot_permit.lock() {
+            guard.take();
+        }
+    }
+}
 
 struct State {
     root: PathBuf,
+    daemon: Option<nofy_sandbox::DaemonClient>,
     entries: Mutex<BTreeMap<String, Arc<Live>>>,
     gate: Mutex<()>,
     stop: CancellationToken,
@@ -299,14 +217,11 @@ struct State {
 }
 
 /// Exclusive maintenance hold over the process-session manager.
-///
-/// While alive, no active session owners exist and new session starts are
-/// paused; dropping the guard restores normal admission without shutting down
-/// the manager.
 pub struct QuiesceGuard {
     _permits: tokio::sync::OwnedSemaphorePermit,
     state: Arc<State>,
 }
+
 impl Drop for QuiesceGuard {
     fn drop(&mut self) {
         self.state.quiescing.store(false, Ordering::Release);
@@ -319,14 +234,18 @@ impl Drop for QuiesceFlagReset {
         self.0.quiescing.store(false, Ordering::Release);
     }
 }
+
 #[derive(Clone)]
 pub struct Manager(Arc<State>);
+
 fn unavailable(e: impl std::fmt::Display) -> HostError {
     HostError::Unavailable(format!("process session: {e}"))
 }
+
 fn conflict() -> HostError {
     HostError::Control(nofy_agent_runtime::control::ControlError::CommandConflict)
 }
+
 fn is_expired(finished_at_ms: Option<u64>, now: u64, ttl: Duration) -> bool {
     let ttl_ms = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
     if ttl_ms == 0 {
@@ -334,6 +253,7 @@ fn is_expired(finished_at_ms: Option<u64>, now: u64, ttl: Duration) -> bool {
     }
     finished_at_ms.is_some_and(|finished| now.saturating_sub(finished) >= ttl_ms)
 }
+
 fn remove_record_file(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -344,19 +264,73 @@ fn remove_record_file(path: &Path) {
         ),
     }
 }
+
 impl Manager {
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_with_retention(root, DEFAULT_MAX_TERMINAL_RECORDS, DEFAULT_TERMINAL_TTL)
+        Self::open_inner(
+            root,
+            None,
+            DEFAULT_MAX_TERMINAL_RECORDS,
+            DEFAULT_TERMINAL_TTL,
+        )
     }
+
+    pub(super) fn open_with_daemon(
+        root: &Path,
+        daemon: nofy_sandbox::DaemonClient,
+    ) -> Result<Self> {
+        Self::open_inner(
+            root,
+            Some(daemon),
+            DEFAULT_MAX_TERMINAL_RECORDS,
+            DEFAULT_TERMINAL_TTL,
+        )
+    }
+
     pub fn open_with_retention(
         root: &Path,
         max_terminal_records: usize,
         terminal_ttl: Duration,
     ) -> Result<Self> {
+        Self::open_inner(root, None, max_terminal_records, terminal_ttl)
+    }
+
+    fn open_inner(
+        root: &Path,
+        daemon: Option<nofy_sandbox::DaemonClient>,
+        max_terminal_records: usize,
+        terminal_ttl: Duration,
+    ) -> Result<Self> {
         let root = storage::directory(root)?;
         let now = now_ms();
+
+        // Query an already-running daemon (without spawning one) so any
+        // `survive_host_restart: true` PTYs stay alive across Host restarts,
+        // and immediately reap any residual `survive_host_restart: false`
+        // sessions left behind by an ungraceful Host crash.
+        let live_in_daemon: BTreeMap<String, SessionSummary> = match &daemon {
+            Some(client) => {
+                let sessions = client
+                    .session_list_if_running_sync()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if sessions.iter().any(|s| !s.survive_host_restart) {
+                    let _ = client.cleanup_ephemeral_if_running_sync();
+                }
+                sessions
+                    .into_iter()
+                    .filter(|s| s.survive_host_restart)
+                    .map(|s| (s.session_id.clone(), s))
+                    .collect()
+            }
+            None => BTreeMap::new(),
+        };
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_OWNERS as usize));
         let mut entries = BTreeMap::new();
         let mut terminal_ids: Vec<(u64, String)> = Vec::new();
+
         for entry in std::fs::read_dir(&root).map_err(unavailable)? {
             let path = entry.map_err(unavailable)?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -368,31 +342,69 @@ impl Manager {
             if path.file_stem().and_then(|s| s.to_str()) != Some(&record.session_id) {
                 return Err(unavailable("record identity changed"));
             }
-            if !record.terminal() {
-                record.state = "abandoned".into();
-                record.revision += 1;
-                record.finished_at_ms = Some(now);
-                record.error = Some(
-                    "Host restarted; OS process is not resumable; pending input delivery is uncertain"
-                        .into(),
-                );
-                for receipt in record.inputs.values_mut().filter(|r| r.state == "prepared") {
-                    receipt.state = "uncertain".into();
-                }
-                if record.resource == ONE_SHOT_RESOURCE {
-                    remove_record_file(&path);
-                    continue;
-                }
-                storage::atomic(
-                    &path,
-                    &serde_json::to_vec(&record).map_err(unavailable)?,
-                    0o600,
-                    true,
-                )?;
-            } else {
-                if record.resource == ONE_SHOT_RESOURCE
-                    || is_expired(record.finished_at_ms, now, terminal_ttl)
+
+            let mut slot_permit = None;
+            if !record.is_terminal() {
+                if record.survive_host_restart
+                    && let Some(summary) = live_in_daemon.get(&record.session_id)
                 {
+                    // Surviving session is STILL owned by `nofy-proc-daemon`!
+                    // Reconcile state and keep it resumable instead of abandoning.
+                    record.state = summary.state.clone();
+                    record.exit_code = summary.exit_code;
+                    record.error = summary.error.clone();
+                    record.next_input_seq = record.next_input_seq.max(summary.last_input_seq);
+                    for (cmd_id, receipt) in &mut record.inputs {
+                        if receipt.state == "prepared" {
+                            let committed = record
+                                .command_seqs
+                                .get(cmd_id)
+                                .is_some_and(|seq| *seq <= summary.last_input_seq);
+                            receipt.state =
+                                if committed { "committed" } else { "uncertain" }.into();
+                        }
+                    }
+                    record.revision = record.revision.max(summary.revision) + 1;
+                    if record.is_terminal() {
+                        record.finished_at_ms = Some(now);
+                        if let Some(scratch) = record.kept_scratch.take() {
+                            let _ = std::fs::remove_dir_all(scratch);
+                        }
+                    } else {
+                        slot_permit = slots.clone().try_acquire_owned().ok();
+                    }
+                    storage::atomic(
+                        &path,
+                        &serde_json::to_vec(&record).map_err(unavailable)?,
+                        0o600,
+                        true,
+                    )?;
+                } else {
+                    record.state = "abandoned".into();
+                    record.revision += 1;
+                    record.finished_at_ms = Some(now);
+                    record.error = Some(
+                        "Host restarted; OS process is not resumable; pending input delivery is uncertain"
+                            .into(),
+                    );
+                    for receipt in record.inputs.values_mut().filter(|r| r.state == "prepared") {
+                        receipt.state = "uncertain".into();
+                    }
+                    if let Some(scratch) = record.kept_scratch.take() {
+                        let _ = std::fs::remove_dir_all(scratch);
+                    }
+                    storage::atomic(
+                        &path,
+                        &serde_json::to_vec(&record).map_err(unavailable)?,
+                        0o600,
+                        true,
+                    )?;
+                }
+            } else {
+                if is_expired(record.finished_at_ms, now, terminal_ttl) {
+                    if let Some(scratch) = record.kept_scratch.take() {
+                        let _ = std::fs::remove_dir_all(scratch);
+                    }
                     remove_record_file(&path);
                     continue;
                 }
@@ -400,25 +412,28 @@ impl Manager {
                     record.finished_at_ms = Some(now);
                 }
             }
+
+            let is_term = record.is_terminal();
             let finished = record.finished_at_ms.unwrap_or(now);
             let persisted_revision = record.revision;
             let session_id = record.session_id.clone();
-            let (commands, _) = tokio::sync::mpsc::channel(1);
             entries.insert(
                 session_id.clone(),
                 Arc::new(Live {
                     record: Mutex::new(record),
-                    commands,
-                    changed: Default::default(),
-                    stop: CancellationToken::new(),
+                    hold: Mutex::new(None),
+                    slot_permit: Mutex::new(slot_permit),
                     persist_lock: tokio::sync::Mutex::new(()),
                     persisted_revision: AtomicU64::new(persisted_revision),
                     persist_scheduled: AtomicBool::new(false),
                     removed: AtomicBool::new(false),
                 }),
             );
-            terminal_ids.push((finished, session_id));
+            if is_term {
+                terminal_ids.push((finished, session_id));
+            }
         }
+
         if terminal_ids.len() > max_terminal_records {
             terminal_ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let excess = terminal_ids.len() - max_terminal_records;
@@ -427,22 +442,33 @@ impl Manager {
                 remove_record_file(&root.join(format!("{session_id}.json")));
             }
         }
+
         Ok(Self(Arc::new(State {
             root,
+            daemon,
             entries: Mutex::new(entries),
             gate: Mutex::new(()),
             stop: CancellationToken::new(),
             quiescing: AtomicBool::new(false),
             tasks: TaskTracker::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(MAX_OWNERS as usize)),
+            slots,
             max_terminal_records,
             terminal_ttl,
         })))
     }
+
+    fn daemon(&self) -> Result<&nofy_sandbox::DaemonClient> {
+        self.0
+            .daemon
+            .as_ref()
+            .ok_or_else(|| unavailable("nofy-proc-daemon client is not attached"))
+    }
+
     #[cfg(test)]
     fn record_count(&self) -> usize {
         self.0.entries.lock().map(|e| e.len()).unwrap_or(0)
     }
+
     async fn persist_async(&self, live: &Arc<Live>) -> Result<()> {
         let _guard = live.persist_lock.lock().await;
         if live.removed.load(Ordering::Acquire) {
@@ -461,6 +487,7 @@ impl Manager {
             .fetch_max(revision, Ordering::Release);
         Ok(())
     }
+
     fn schedule_persist(&self, live: &Arc<Live>) {
         if live.removed.load(Ordering::Acquire) {
             return;
@@ -488,9 +515,11 @@ impl Manager {
             live.persist_scheduled.store(false, Ordering::Release);
         });
     }
+
     async fn remove_terminal_record(&self, session_id: &str, live: &Arc<Live>) {
         let _guard = live.persist_lock.lock().await;
         live.removed.store(true, Ordering::Release);
+        live.release_active_resources();
         if let Ok(mut entries) = self.0.entries.lock()
             && entries
                 .get(session_id)
@@ -501,9 +530,9 @@ impl Manager {
         let path = self.0.root.join(format!("{session_id}.json"));
         let _ = tokio::task::spawn_blocking(move || remove_record_file(&path)).await;
     }
+
     async fn prune_terminal_async(&self) {
         let now = now_ms();
-        let one_shot_grace_ms = ONE_SHOT_ORPHAN_TTL.as_millis() as u64;
         let mut to_remove: Vec<(String, Arc<Live>)> = Vec::new();
         let mut retained_terminal: Vec<(u64, String, Arc<Live>)> = Vec::new();
         {
@@ -517,16 +546,10 @@ impl Manager {
                 let Ok(record) = live.record.lock() else {
                     continue;
                 };
-                if !record.terminal() {
+                if !record.is_terminal() {
                     continue;
                 }
                 let finished = record.finished_at_ms.unwrap_or(0);
-                if record.resource == ONE_SHOT_RESOURCE {
-                    if now.saturating_sub(finished) >= one_shot_grace_ms {
-                        to_remove.push((id.clone(), live.clone()));
-                    }
-                    continue;
-                }
                 if is_expired(record.finished_at_ms, now, self.0.terminal_ttl) {
                     to_remove.push((id.clone(), live.clone()));
                 } else {
@@ -545,6 +568,7 @@ impl Manager {
             self.remove_terminal_record(&id, &live).await;
         }
     }
+
     fn entry(&self, id: &str, owner: &str, resource: &str) -> Result<Arc<Live>> {
         let live = self
             .0
@@ -562,7 +586,276 @@ impl Manager {
         }
         Ok(live)
     }
-    pub fn poll(
+
+    pub(in crate::loader) async fn start<H: Send + 'static>(
+        &self,
+        owner: &str,
+        resource: &str,
+        start_id: &str,
+        launch: Launch,
+        limits: Limits,
+        hold: H,
+    ) -> Result<Value> {
+        limits.validate().map_err(map_sandbox_err)?;
+        if owner.is_empty()
+            || owner.len() > 512
+            || resource.is_empty()
+            || resource.len() > 1024
+            || start_id.is_empty()
+            || start_id.len() > 128
+            || start_id.chars().any(char::is_control)
+            || !(Duration::from_millis(1)..=Duration::from_secs(86400)).contains(&launch.timeout)
+            || !(1..=8 * 1024 * 1024).contains(&launch.output_limit)
+            || launch.rows == 0
+            || launch.columns == 0
+            || launch.rows > 1000
+            || launch.columns > 1000
+        {
+            return Err(HostError::Invalid("invalid process session start".into()));
+        }
+
+        // Fail-closed platform admission via `nofy_isolation::admit`.
+        let sandbox_policy = nofy_sandbox::ProcessSandboxConfig {
+            backend: nofy_sandbox::SandboxBackend::Namespace,
+            processes: nofy_sandbox::SandboxProcesses::Tree,
+            cgroup_root: None,
+            limits: None,
+            cpu_seconds: limits.cpu_seconds,
+            address_space_bytes: limits.address_space_bytes,
+            network_proxy: limits.network_proxy.clone(),
+            filesystem_mode: limits.filesystem_mode,
+            writable_directories: limits.writable_directories.clone(),
+        };
+        nofy_sandbox::admit_sandbox(&sandbox_policy).map_err(|err| {
+            HostError::Unavailable(format!("required process isolation is unavailable: {err}"))
+        })?;
+
+        let digest = storage::hash(
+            &serde_json::to_vec(&(
+                resource,
+                &launch.program,
+                &launch.arguments,
+                &launch.environment,
+                &launch.cwd,
+                &limits,
+                launch.timeout.as_millis(),
+                launch.output_limit,
+                launch.terminal,
+                launch.rows,
+                launch.columns,
+                launch.survive_host_restart,
+            ))
+            .map_err(unavailable)?,
+        );
+        let session_id =
+            storage::hash(&serde_json::to_vec(&(owner, resource, start_id)).map_err(unavailable)?);
+
+        self.prune_terminal_async().await;
+
+        let existing_hit = {
+            let _gate = self.0.gate.lock().map_err(unavailable)?;
+            if self.0.stop.is_cancelled() {
+                return Err(unavailable("manager is stopping"));
+            }
+            if self.0.quiescing.load(Ordering::Acquire) {
+                return Err(unavailable("manager is quiescing for maintenance"));
+            }
+            let existing = self
+                .0
+                .entries
+                .lock()
+                .map_err(unavailable)?
+                .get(&session_id)
+                .cloned();
+            if let Some(existing) = existing {
+                let record = existing.record.lock().map_err(unavailable)?;
+                if record.launch_digest != digest {
+                    return Err(conflict());
+                }
+                None
+            } else {
+                let permit = self
+                    .0
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| unavailable("eight execution owners are active"))?;
+                let live = Arc::new(Live {
+                    record: Mutex::new(Record {
+                        session_id: session_id.clone(),
+                        owner: owner.into(),
+                        resource: resource.into(),
+                        start_id: start_id.into(),
+                        revision: 0,
+                        state: "starting".into(),
+                        terminal: launch.terminal,
+                        survive_host_restart: launch.survive_host_restart,
+                        exit_code: None,
+                        error: None,
+                        stdout: Bytes::default(),
+                        stderr: Bytes::default(),
+                        inputs: BTreeMap::new(),
+                        command_seqs: BTreeMap::new(),
+                        next_input_seq: 0,
+                        output_limit: launch.output_limit,
+                        launch_digest: digest,
+                        finished_at_ms: None,
+                        kept_scratch: launch.kept_scratch.clone(),
+                    }),
+                    hold: Mutex::new(Some(Box::new(hold))),
+                    slot_permit: Mutex::new(Some(permit)),
+                    persist_lock: tokio::sync::Mutex::new(()),
+                    persisted_revision: AtomicU64::new(0),
+                    persist_scheduled: AtomicBool::new(false),
+                    removed: AtomicBool::new(false),
+                });
+                self.0
+                    .entries
+                    .lock()
+                    .map_err(unavailable)?
+                    .insert(session_id.clone(), live.clone());
+                Some(live)
+            }
+        };
+        let Some(live) = existing_hit else {
+            return self
+                .poll(&session_id, owner, resource, 0, 0, 65536, 0)
+                .await;
+        };
+
+        // Persist "starting" receipt before handing off to `nofy-proc-daemon`.
+        if let Err(err) = self.persist_async(&live).await {
+            self.mark_failed(&live, &err.to_string()).await;
+            return Err(err);
+        }
+
+        let daemon = match self.daemon() {
+            Ok(d) => d.clone(),
+            Err(err) => {
+                self.mark_failed(&live, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        let snapshot = match daemon
+            .session_start(
+                session_id.clone(),
+                launch.program,
+                launch.arguments,
+                launch.environment,
+                launch.cwd,
+                launch.sandbox,
+                limits,
+                launch.timeout,
+                launch.output_limit,
+                launch.terminal,
+                launch.rows,
+                launch.columns,
+                launch.survive_host_restart,
+            )
+            .await
+            .map_err(map_sandbox_err)
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.mark_failed(&live, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        let view = {
+            let mut rec = live.record.lock().map_err(unavailable)?;
+            rec.apply_snapshot(&snapshot);
+            if rec.is_terminal() {
+                live.release_active_resources();
+            }
+            rec.view(0, 0, 65536)
+        };
+        self.persist_async(&live).await?;
+        Ok(view)
+    }
+
+    async fn mark_failed(&self, live: &Arc<Live>, message: &str) {
+        {
+            let mut rec = live.record.lock().unwrap_or_else(|e| e.into_inner());
+            rec.state = "failed".into();
+            rec.finished_at_ms = Some(now_ms());
+            rec.error = Some(message.to_string());
+            rec.revision += 1;
+            if let Some(scratch) = rec.kept_scratch.take() {
+                let _ = std::fs::remove_dir_all(scratch);
+            }
+        }
+        live.release_active_resources();
+        let _ = self.persist_async(live).await;
+    }
+
+    async fn sync_live(&self, live: &Arc<Live>, wait_ms: u64) -> Result<()> {
+        let (session_id, is_term, stdout_end, stderr_end, limit) = {
+            let rec = live.record.lock().map_err(unavailable)?;
+            (
+                rec.session_id.clone(),
+                rec.is_terminal(),
+                rec.stdout.end_cursor(),
+                rec.stderr.end_cursor(),
+                rec.output_limit,
+            )
+        };
+        if is_term {
+            return Ok(());
+        }
+        let daemon = self.daemon()?;
+        match daemon
+            .session_attach(
+                &session_id,
+                stdout_end,
+                stderr_end,
+                limit.max(65536),
+                wait_ms,
+            )
+            .await
+        {
+            Ok(snap) => {
+                let (changed, now_terminal) = {
+                    let mut rec = live.record.lock().map_err(unavailable)?;
+                    let changed = rec.apply_snapshot(&snap);
+                    (changed, rec.is_terminal())
+                };
+                if now_terminal {
+                    live.release_active_resources();
+                    let _ = self.persist_async(live).await;
+                    let _ = daemon.session_remove(&session_id).await;
+                    self.prune_terminal_async().await;
+                } else if changed {
+                    self.schedule_persist(live);
+                }
+                Ok(())
+            }
+            Err(nofy_sandbox::SandboxError::NotFound(_)) => {
+                {
+                    let mut rec = live.record.lock().map_err(unavailable)?;
+                    if !rec.is_terminal() {
+                        rec.state = "abandoned".into();
+                        rec.finished_at_ms = Some(now_ms());
+                        rec.error = Some(
+                            "process daemon no longer owns session; pending input delivery is uncertain"
+                                .into(),
+                        );
+                        rec.revision += 1;
+                        if let Some(scratch) = rec.kept_scratch.take() {
+                            let _ = std::fs::remove_dir_all(scratch);
+                        }
+                    }
+                }
+                live.release_active_resources();
+                let _ = self.persist_async(live).await;
+                Ok(())
+            }
+            Err(err) => Err(map_sandbox_err(err)),
+        }
+    }
+
+    pub async fn poll(
         &self,
         id: &str,
         owner: &str,
@@ -570,6 +863,7 @@ impl Manager {
         stdout: u64,
         stderr: u64,
         limit: usize,
+        wait_ms: u64,
     ) -> Result<Value> {
         if !(1..=1024 * 1024).contains(&limit) {
             return Err(HostError::Invalid(
@@ -577,11 +871,10 @@ impl Manager {
             ));
         }
         let live = self.entry(id, owner, resource)?;
+        self.sync_live(&live, wait_ms.min(30_000)).await?;
         let (view, dirty) = {
             let record = live.record.lock().map_err(unavailable)?;
-            if stdout > record.stdout.offset + record.stdout.data.len() as u64
-                || stderr > record.stderr.offset + record.stderr.data.len() as u64
-            {
+            if stdout > record.stdout.end_cursor() || stderr > record.stderr.end_cursor() {
                 return Err(HostError::Invalid(
                     "output cursor is ahead of stream".into(),
                 ));
@@ -594,32 +887,7 @@ impl Manager {
         }
         Ok(view)
     }
-    pub async fn wait(
-        &self,
-        id: &str,
-        owner: &str,
-        resource: &str,
-        revision: u64,
-        millis: u64,
-    ) -> Result<()> {
-        let live = self.entry(id, owner, resource)?;
-        let notification = live.changed.notified();
-        tokio::pin!(notification);
-        notification.as_mut().enable();
-        let changed = {
-            let record = live.record.lock().map_err(unavailable)?;
-            record.revision != revision
-        };
-        if changed {
-            return Ok(());
-        }
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(millis.min(30000)),
-            notification,
-        )
-        .await;
-        Ok(())
-    }
+
     pub async fn write(
         &self,
         id: &str,
@@ -629,8 +897,87 @@ impl Manager {
         bytes: Vec<u8>,
         eof: bool,
     ) -> Result<Value> {
-        owner::write(self, id, owner, resource, command_id, bytes, eof).await
+        if command_id.is_empty()
+            || command_id.len() > 128
+            || command_id.chars().any(char::is_control)
+            || bytes.len() > 1024 * 1024
+        {
+            return Err(HostError::Invalid("invalid process input command".into()));
+        }
+        let live = self.entry(id, owner, resource)?;
+        self.sync_live(&live, 0).await?;
+
+        let digest = storage::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(unavailable)?);
+        let input_seq = {
+            let mut record = live.record.lock().map_err(unavailable)?;
+            if let Some(existing) = record.inputs.get(command_id) {
+                if existing.digest != digest {
+                    return Err(conflict());
+                }
+                return Ok(json!({
+                    "session_id": id,
+                    "command_id": command_id,
+                    "receipt": existing,
+                    "revision": record.revision,
+                }));
+            }
+            if record.is_terminal() {
+                return Err(unavailable("process has ended; input was not sent"));
+            }
+            if record.inputs.len() >= 4096 {
+                return Err(unavailable(
+                    "input receipt capacity reached; start a new session",
+                ));
+            }
+            record.next_input_seq = record.next_input_seq.saturating_add(1);
+            let seq = record.next_input_seq;
+            record.command_seqs.insert(command_id.into(), seq);
+            record.inputs.insert(
+                command_id.into(),
+                Receipt {
+                    digest,
+                    state: "prepared".into(),
+                    bytes: bytes.len(),
+                },
+            );
+            record.revision += 1;
+            seq
+        };
+
+        // Durable before delivery; ambiguous outcomes never cause a second write.
+        self.persist_async(&live).await?;
+
+        let daemon = self.daemon()?;
+        let write_result = daemon
+            .session_write(id, input_seq, bytes, eof)
+            .await
+            .map_err(map_sandbox_err);
+
+        {
+            let mut record = live.record.lock().map_err(unavailable)?;
+            if let Some(receipt) = record.inputs.get_mut(command_id) {
+                receipt.state = if write_result.is_ok() {
+                    "committed"
+                } else {
+                    "uncertain"
+                }
+                .into();
+            }
+            record.revision += 1;
+        }
+        let persistence = self.persist_async(&live).await;
+        write_result?;
+        persistence?;
+
+        let record = live.record.lock().map_err(unavailable)?;
+        Ok(json!({
+            "session_id": id,
+            "command_id": command_id,
+            "receipt": record.inputs.get(command_id),
+            "revision": record.revision,
+        }))
     }
+
     pub async fn resize(
         &self,
         id: &str,
@@ -643,41 +990,64 @@ impl Manager {
             return Err(HostError::Invalid("invalid terminal size".into()));
         }
         let live = self.entry(id, owner, resource)?;
-        let (reply, result) = tokio::sync::oneshot::channel();
-        live.commands
-            .send(owner::Command::Resize {
-                rows,
-                columns,
-                reply,
-            })
+        self.daemon()?
+            .session_resize(id, rows, columns)
             .await
-            .map_err(unavailable)?;
-        result.await.map_err(unavailable)??;
-        self.poll(id, owner, resource, 0, 0, 65536)
+            .map_err(map_sandbox_err)?;
+        self.sync_live(&live, 0).await?;
+        self.poll(id, owner, resource, 0, 0, 65536, 0).await
     }
+
     pub async fn close(&self, id: &str, owner: &str, resource: &str) -> Result<Value> {
         let live = self.entry(id, owner, resource)?;
-        live.stop.cancel();
-        loop {
-            let notified = live.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let done = {
-                let record = live.record.lock().map_err(unavailable)?;
-                record.terminal()
-            };
-            if done {
-                break;
+        let already_terminal = {
+            let rec = live.record.lock().map_err(unavailable)?;
+            rec.is_terminal()
+        };
+        if !already_terminal {
+            let daemon = self.daemon()?;
+            match daemon.session_close(id).await {
+                Ok(snap) => {
+                    let mut rec = live.record.lock().map_err(unavailable)?;
+                    rec.apply_snapshot(&snap);
+                    if !rec.is_terminal() {
+                        rec.state = "closed".into();
+                        rec.finished_at_ms = Some(now_ms());
+                        rec.revision += 1;
+                    }
+                    if let Some(scratch) = rec.kept_scratch.take() {
+                        let _ = std::fs::remove_dir_all(scratch);
+                    }
+                }
+                Err(nofy_sandbox::SandboxError::NotFound(_)) => {
+                    let mut rec = live.record.lock().map_err(unavailable)?;
+                    rec.state = "closed".into();
+                    rec.finished_at_ms = Some(now_ms());
+                    rec.revision += 1;
+                    if let Some(scratch) = rec.kept_scratch.take() {
+                        let _ = std::fs::remove_dir_all(scratch);
+                    }
+                }
+                Err(err) => return Err(map_sandbox_err(err)),
             }
-            notified.await;
+            live.release_active_resources();
+            self.persist_async(&live).await?;
+            let _ = daemon.session_remove(id).await;
+            self.prune_terminal_async().await;
         }
-        self.persist_async(&live).await?;
-        self.poll(id, owner, resource, 0, 0, 65536)
+        let record = live.record.lock().map_err(unavailable)?;
+        Ok(record.view(0, 0, 65536))
     }
-    /// Temporarily pause new process-session launches and wait for in-flight
-    /// owners to finish without cancelling the manager's shutdown token.
-    /// Dropping the returned [`QuiesceGuard`] restores normal service.
+
     pub async fn quiesce(&self) -> Result<QuiesceGuard> {
+        // Refresh any active sessions so recently exited ones release their slots.
+        let active: Vec<Arc<Live>> = {
+            let entries = self.0.entries.lock().map_err(unavailable)?;
+            entries.values().cloned().collect()
+        };
+        for live in active {
+            let _ = self.sync_live(&live, 0).await;
+        }
         {
             let _gate = self.0.gate.lock().map_err(unavailable)?;
             if self.0.stop.is_cancelled() {
@@ -704,13 +1074,41 @@ impl Manager {
             state: self.0.clone(),
         })
     }
+
     pub fn shutdown(&self) {
         let _gate = self.0.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.0.stop.cancel();
         self.0.tasks.close();
     }
+
     pub async fn drain(&self) -> Result<()> {
         self.shutdown();
+        // Close non-surviving sessions inside `nofy-proc-daemon` while leaving
+        // `survive_host_restart: true` PTYs completely untouched!
+        if let Some(daemon) = &self.0.daemon {
+            let _ = daemon.cleanup_ephemeral().await;
+        }
+        let entries: Vec<Arc<Live>> = {
+            let guard = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        for live in entries {
+            let is_ephemeral_active = {
+                let mut rec = live.record.lock().unwrap_or_else(|e| e.into_inner());
+                if !rec.is_terminal() && !rec.survive_host_restart {
+                    rec.state = "closed".into();
+                    rec.finished_at_ms = Some(now_ms());
+                    rec.revision += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_ephemeral_active {
+                live.release_active_resources();
+                let _ = self.persist_async(&live).await;
+            }
+        }
         tokio::time::timeout(DRAIN_TIMEOUT, self.0.tasks.wait())
             .await
             .map_err(|_| unavailable("process sessions have not drained within timeout"))
@@ -735,19 +1133,18 @@ mod tests {
             revision: 1,
             state: state.into(),
             terminal: false,
+            survive_host_restart: false,
             exit_code: Some(0),
             error: None,
-            stdout: Bytes {
-                offset: 0,
-                data: vec![],
-            },
-            stderr: Bytes {
-                offset: 0,
-                data: vec![],
-            },
+            stdout: Bytes::default(),
+            stderr: Bytes::default(),
             inputs: BTreeMap::new(),
+            command_seqs: BTreeMap::new(),
+            next_input_seq: 0,
+            output_limit: default_output_limit(),
             launch_digest: "digest".into(),
             finished_at_ms,
+            kept_scratch: None,
         }
     }
 
@@ -760,17 +1157,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_retention_evicts_expired_and_excess_terminal_records_and_prunes_one_shots() {
+    async fn bounded_retention_evicts_expired_and_excess_terminal_records() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("sessions");
         let manager = Manager::open_with_retention(&root, 3, Duration::from_secs(60)).unwrap();
         let now = now_ms();
 
-        // Insert 5 finished interactive records (2 oldest should be evicted to keep 3),
-        // 1 expired interactive record, and 1 orphaned finished one-shot record.
         let records = [
             synthetic_record("expired", "terminal-res", "closed", Some(now - 120_000)),
-            synthetic_record("oneshot", ONE_SHOT_RESOURCE, "exited", Some(now - 60_000)),
             synthetic_record("t1", "terminal-res", "closed", Some(now - 5_000)),
             synthetic_record("t2", "terminal-res", "closed", Some(now - 4_000)),
             synthetic_record("t3", "terminal-res", "closed", Some(now - 3_000)),
@@ -779,12 +1173,10 @@ mod tests {
         ];
         for record in records {
             let id = record.session_id.clone();
-            let (commands, _) = tokio::sync::mpsc::channel(1);
             let live = Arc::new(Live {
                 record: Mutex::new(record),
-                commands,
-                changed: Default::default(),
-                stop: CancellationToken::new(),
+                hold: Mutex::new(None),
+                slot_permit: Mutex::new(None),
                 persist_lock: tokio::sync::Mutex::new(()),
                 persisted_revision: AtomicU64::new(0),
                 persist_scheduled: AtomicBool::new(false),
@@ -793,8 +1185,8 @@ mod tests {
             manager.persist_async(&live).await.unwrap();
             manager.0.entries.lock().unwrap().insert(id, live);
         }
-        assert_eq!(manager.record_count(), 7);
-        assert_eq!(json_count(&root), 7);
+        assert_eq!(manager.record_count(), 6);
+        assert_eq!(json_count(&root), 6);
 
         manager.prune_terminal_async().await;
         assert_eq!(manager.record_count(), 3);
@@ -802,38 +1194,33 @@ mod tests {
         for kept in ["t3", "t4", "t5"] {
             assert!(
                 manager
-                    .poll(kept, "test-owner", "terminal-res", 0, 0, 64)
+                    .poll(kept, "test-owner", "terminal-res", 0, 0, 64, 0)
+                    .await
                     .is_ok()
             );
         }
         for evicted in ["expired", "t1", "t2"] {
             assert!(matches!(
-                manager.poll(evicted, "test-owner", "terminal-res", 0, 0, 64),
+                manager
+                    .poll(evicted, "test-owner", "terminal-res", 0, 0, 64, 0)
+                    .await,
                 Err(HostError::NotFound)
             ));
         }
 
-        // Write a crashed one-shot record on disk and verify open() cleans it on restart.
-        let crashed = synthetic_record("crashed-oneshot", ONE_SHOT_RESOURCE, "running", None);
-        storage::atomic(
-            &root.join("crashed-oneshot.json"),
-            &serde_json::to_vec(&crashed).unwrap(),
-            0o600,
-            true,
-        )
-        .unwrap();
         let reopened = Manager::open_with_retention(&root, 2, Duration::from_secs(60)).unwrap();
         assert_eq!(reopened.record_count(), 2);
         assert_eq!(json_count(&root), 2);
-        assert!(!root.join("crashed-oneshot.json").exists());
         assert!(
             reopened
-                .poll("t4", "test-owner", "terminal-res", 0, 0, 64)
+                .poll("t4", "test-owner", "terminal-res", 0, 0, 64, 0)
+                .await
                 .is_ok()
         );
         assert!(
             reopened
-                .poll("t5", "test-owner", "terminal-res", 0, 0, 64)
+                .poll("t5", "test-owner", "terminal-res", 0, 0, 64, 0)
+                .await
                 .is_ok()
         );
     }
@@ -845,11 +1232,9 @@ mod tests {
 
         let first = manager.quiesce().await.unwrap();
         assert!(!manager.0.stop.is_cancelled());
-        // A second concurrent quiesce must be rejected while the first lease is held.
         assert!(manager.quiesce().await.is_err());
         drop(first);
 
-        // Once released, the manager remains live and can be quiesced again cleanly.
         let second = manager.quiesce().await.unwrap();
         assert!(!manager.0.stop.is_cancelled());
         drop(second);

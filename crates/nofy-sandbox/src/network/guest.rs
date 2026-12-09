@@ -1,11 +1,18 @@
 //! Only the disposable trusted init calls these before business confinement.
-use super::*;
+#![cfg(target_os = "linux")]
+
+use super::{Config, FD, PORT, descriptors};
 use std::{
     io,
-    os::fd::{AsRawFd, FromRawFd},
-    sync::atomic::{AtomicUsize, Ordering},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
-pub(in crate::loader) fn loopback() -> io::Result<()> {
+
+pub fn loopback() -> io::Result<()> {
     // SAFETY: Creates a fresh `AF_INET` datagram socket with `SOCK_CLOEXEC`
     // for ioctl configuration inside the helper's private `CLONE_NEWNET`
     // namespace; negative errors are immediately checked.
@@ -18,7 +25,6 @@ pub(in crate::loader) fn loopback() -> io::Result<()> {
     // SAFETY: `libc::ifreq` is a C ABI struct/union of POD fields for which
     // all-zero bytes are valid and guarantee NUL-termination of `ifr_name`.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    // `ifr_name` is `[c_char; 16]`: `i8` on x86_64 but `u8` on aarch64 Linux.
     request.ifr_name[0] = b'l' as libc::c_char;
     request.ifr_name[1] = b'o' as libc::c_char;
     // SAFETY: `fd` is a live `AF_INET` socket and `&mut request` is a valid
@@ -41,7 +47,8 @@ pub(in crate::loader) fn loopback() -> io::Result<()> {
     }
     Ok(())
 }
-pub(in crate::loader) fn spawn_proxy(config: &Config, lifeline: i32) -> io::Result<()> {
+
+pub fn spawn_proxy(config: &Config, lifeline: i32) -> io::Result<()> {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))?;
     // SAFETY: Invoked exclusively by single-threaded PID 1 (`init_main`) before
     // spawning any threads, so `fork()` cannot inherit foreign locked mutexes.
@@ -74,6 +81,7 @@ pub(in crate::loader) fn spawn_proxy(config: &Config, lifeline: i32) -> io::Resu
     }
     Ok(())
 }
+
 fn serve(listener: std::net::TcpListener, config: &Config) -> io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
     for socket in listener.incoming() {

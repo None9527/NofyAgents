@@ -12,7 +12,6 @@ rhai = []
 [dependencies]
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["rhai-guard"] }
 nofy-tool = { workspace = true }
-nofy-tty-utils = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 httpdate = "=1.0.3"

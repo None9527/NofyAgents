@@ -1,130 +1,65 @@
 //! Directory authority is explicit, immutable and independent of tool semantics.
 use super::*;
 use nofy_agent_runtime::{Error, registry::*, system::content_digest};
-use serde::{Deserialize, Serialize};
+pub(super) use nofy_sandbox::{
+    DIRECTORY_ENV_PREFIX as ENV_PREFIX, DirectoryAccess as Access, DirectoryGrant as Grant,
+};
 use serde_json::{Value, json};
 #[cfg(all(test, unix))]
 mod tests;
 
-pub(super) const ENV_PREFIX: &str = "NOFY_DIRECTORY_";
-// The variant names are the wire vocabulary (`read_only`, `read_write`,
-// `read_write_execute`), so they are not renamed to satisfy the prefix lint.
-#[allow(clippy::enum_variant_names)]
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Access {
-    ReadOnly,
-    ReadWrite,
-    ReadWriteExecute,
-}
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Grant {
-    pub path: PathBuf,
-    pub access: Access,
-}
-fn same_host_path(a: &Path, b: &Path) -> bool {
-    nofy_fs::path::starts_with(a, b) && nofy_fs::path::starts_with(b, a)
+fn map_sandbox_err(error: nofy_sandbox::SandboxError) -> HostError {
+    match error {
+        nofy_sandbox::SandboxError::Invalid(m) => HostError::Invalid(m),
+        nofy_sandbox::SandboxError::Conflict(_) => {
+            HostError::Control(nofy_agent_runtime::control::ControlError::CommandConflict)
+        }
+        nofy_sandbox::SandboxError::NotFound(_) => HostError::NotFound,
+        nofy_sandbox::SandboxError::Unavailable(m) => HostError::Unavailable(m),
+    }
 }
 
-impl Grant {
-    fn validate(&self, private_root: &Path) -> Result<()> {
-        use std::path::Component;
-        if !self.path.is_absolute()
-            || self.path.parent().is_none()
-            || self
-                .path
-                .to_str()
-                .is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control))
-            || self.path.components().any(|part| match part {
-                Component::RootDir | Component::Normal(_) => false,
-                Component::Prefix(_) => self.path.to_str().is_none_or(|path| {
-                    nofy_fs::path::Syntax::Windows
-                        .check_normalized_absolute(path, 4096)
-                        .is_err()
-                }),
-                _ => true,
-            })
-            || nofy_fs::path::starts_with(&self.path, private_root)
-            || nofy_fs::path::starts_with(private_root, &self.path)
-            || ["/proc", "/sys", "/dev", "/run"]
-                .iter()
-                .any(|root| nofy_fs::path::starts_with(&self.path, Path::new(root)))
-        {
-            return Err(HostError::Invalid(
-                "directory grant has an unsafe root".into(),
-            ));
-        }
-        Ok(())
-    }
-    fn preflight(&self, private_root: &Path) -> Result<()> {
-        self.validate(private_root)?;
-        runtime_history::check_protected(private_root, &self.path)?;
-        let canonical = std::fs::canonicalize(&self.path)
-            .map_err(|_| HostError::Invalid("declared directory is unavailable".into()))?;
-        if !same_host_path(&canonical, &self.path) || !canonical.is_dir() {
-            return Err(HostError::Invalid(
-                "directory must be an existing canonical directory".into(),
-            ));
-        }
-        Ok(())
-    }
-    /// Validate the opened object, then give that same descriptor to Landlock.
-    #[cfg(target_os = "linux")]
-    pub(super) fn open(&self, private_root: &Path) -> Result<landlock::PathFd> {
-        use std::os::fd::{AsFd, AsRawFd};
-        self.validate(private_root)?;
-        runtime_history::check_protected(private_root, &self.path)?;
-        let descriptor = landlock::PathFd::new(&self.path).map_err(storage::unavailable)?;
-        let actual =
-            std::fs::read_link(format!("/proc/self/fd/{}", descriptor.as_fd().as_raw_fd()))
-                .map_err(storage::unavailable)?;
-        let file = std::fs::File::from(
-            descriptor
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(storage::unavailable)?,
-        );
-        if actual != self.path || !file.metadata().map_err(storage::unavailable)?.is_dir() {
-            return Err(HostError::Invalid(
-                "directory grant changed or is not canonical".into(),
-            ));
-        }
-        runtime_history::check_protected(private_root, &actual)?;
-        Ok(descriptor)
-    }
-}
 pub(super) struct Directory {
     grant: Grant,
     private_root: PathBuf,
 }
+
 impl Directory {
     /// Immutable declaration only: no filesystem probe or new authority.
     pub fn declaration(&self) -> &Grant {
         &self.grant
     }
+
     pub fn requires_tree(&self) -> bool {
         matches!(self.grant.access, Access::ReadWriteExecute)
     }
+
     pub fn prepare(&self) -> Result<Grant> {
-        self.grant.preflight(&self.private_root)?;
+        self.grant
+            .preflight(&self.private_root)
+            .map_err(map_sandbox_err)?;
+        runtime_history::check_protected(&self.private_root, &self.grant.path)?;
         Ok(self.grant.clone())
     }
 }
+
 pub(super) struct Factory {
     private_root: PathBuf,
 }
+
 impl Factory {
     pub fn new(private_root: PathBuf) -> Self {
         Self { private_root }
     }
 }
+
 fn config(value: &Value, private_root: &Path) -> Result<Grant> {
     let grant: Grant = serde_json::from_value(value.clone())
         .map_err(|_| HostError::Invalid("invalid directory resource".into()))?;
-    grant.validate(private_root)?;
+    grant.validate(private_root).map_err(map_sandbox_err)?;
     Ok(grant)
 }
+
 impl ModuleFactory for Factory {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
@@ -138,6 +73,7 @@ impl ModuleFactory for Factory {
             required_capabilities: Default::default(),
         }
     }
+
     fn build(
         &self,
         value: &Value,
@@ -156,6 +92,7 @@ impl ModuleFactory for Factory {
         )?)))
     }
 }
+
 /// Called only at persistent resource admission, never a read-only preview.
 pub(super) fn preflight(document: &SystemDocument, private_root: &Path) -> Result<()> {
     for module in module_walk::collect(document)? {
@@ -165,8 +102,12 @@ pub(super) fn preflight(document: &SystemDocument, private_root: &Path) -> Resul
     }
     Ok(())
 }
+
 pub(super) fn preflight_config(value: &Value, private_root: &Path) -> Result<()> {
-    config(value, private_root)?.preflight(private_root)
+    let grant = config(value, private_root)?;
+    grant.preflight(private_root).map_err(map_sandbox_err)?;
+    runtime_history::check_protected(private_root, &grant.path)?;
+    Ok(())
 }
 
 #[cfg(test)]

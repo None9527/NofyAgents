@@ -13,8 +13,12 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-const HELPER: &str = env!("CARGO_BIN_EXE_nofy-agent-host");
+const HOST_BIN: &str = env!("CARGO_BIN_EXE_nofy-agent-host");
 const TOKEN: &str = "ops-lifecycle-test-administrator-000000000001";
+
+fn daemon_bin() -> std::path::PathBuf {
+    nofy_sandbox::locate_daemon_binary().expect("nofy-proc-daemon")
+}
 
 async fn open_host(state_dir: &Path, helper: &Path) -> KernelHost {
     std::fs::create_dir_all(state_dir).unwrap();
@@ -51,8 +55,8 @@ async fn open_host(state_dir: &Path, helper: &Path) -> KernelHost {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn helper_pinned_fd_survives_in_place_binary_hot_upgrade() {
     let dir = tempfile::tempdir().unwrap();
-    let live_bin = dir.path().join("nofy-agent-host-live");
-    std::fs::copy(HELPER, &live_bin).unwrap();
+    let live_bin = dir.path().join("nofy-proc-daemon-live");
+    std::fs::copy(daemon_bin(), &live_bin).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -99,7 +103,7 @@ async fn helper_pinned_fd_survives_in_place_binary_hot_upgrade() {
 async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("state");
-    let host = open_host(&state_dir, Path::new(HELPER)).await;
+    let host = open_host(&state_dir, &daemon_bin()).await;
     if let Err(error) = host.loader().probe() {
         if error.to_string().contains("isolation_unavailable") {
             return;
@@ -144,7 +148,7 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
             },
             {
                 "reference": r("limits"),
-                "factory": "resource.process_namespace_limits",
+                "factory": "resource.process_sandbox",
                 "config": {"cpu_seconds": 10}
             },
             {
@@ -161,12 +165,12 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
             },
             {
                 "reference": r("command"),
-                "factory": "tool.process_tree_artifact",
+                "factory": "tool.process",
                 "config": {"contract": {"name": "command"}, "entrypoint": "entry.py"},
                 "dependencies": {
                     "environment": r("environment"),
                     "artifact": r("artifact"),
-                    "tree": r("limits")
+                    "sandbox": r("limits")
                 }
             }
         ],
@@ -275,7 +279,7 @@ async fn sigterm_triggers_graceful_shutdown_without_orphans() {
         )
         .unwrap();
 
-        let mut child = tokio::process::Command::new(HELPER)
+        let mut child = tokio::process::Command::new(HOST_BIN)
             .arg("--state-dir")
             .arg(&state_dir)
             .arg("--access-file")
@@ -338,7 +342,7 @@ async fn sigterm_triggers_graceful_shutdown_without_orphans() {
                 .await
                 .is_err()
         );
-        let reopened = open_host(&state_dir, Path::new(HELPER)).await;
+        let reopened = open_host(&state_dir, &daemon_bin()).await;
         reopened.shutdown();
     }
 }

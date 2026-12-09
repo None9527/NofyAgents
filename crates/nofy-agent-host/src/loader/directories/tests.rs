@@ -78,16 +78,9 @@ fn unavailable_directory_blocks_new_authority_but_not_owned_receipts_or_pure_inh
     assert!(!public.path().join("missing").exists());
 }
 
-/// `Grant::open` hands the opened directory to Landlock and exists on Linux only;
-/// `unit_directory_and_local_mount_descriptors` (platform_skips.rs) stands in for
-/// this test elsewhere.
-#[cfg(target_os = "linux")]
 #[test]
-fn opened_descriptor_pins_the_authorized_directory_and_retargeted_aliases_fail_closed() {
-    use std::os::{
-        fd::AsFd,
-        unix::fs::{MetadataExt, symlink},
-    };
+fn retargeted_directory_symlink_fails_closed_at_preflight() {
+    use std::os::unix::fs::symlink;
     let private = tempfile::tempdir().unwrap();
     let public = tempfile::tempdir().unwrap();
     let root = public.path().join("project");
@@ -96,13 +89,8 @@ fn opened_descriptor_pins_the_authorized_directory_and_retargeted_aliases_fail_c
         path: root.clone(),
         access: Access::ReadWrite,
     };
-    let descriptor = grant.open(private.path()).unwrap();
-    let file = std::fs::File::from(descriptor.as_fd().try_clone_to_owned().unwrap());
-    let original = file.metadata().unwrap().ino();
+    grant.preflight(private.path()).unwrap();
     std::fs::rename(&root, public.path().join("moved")).unwrap();
     symlink(private.path(), &root).unwrap();
     assert!(grant.preflight(private.path()).is_err());
-    assert!(grant.open(private.path()).is_err());
-    assert_eq!(file.metadata().unwrap().ino(), original);
-    assert_ne!(original, std::fs::metadata(private.path()).unwrap().ino());
 }

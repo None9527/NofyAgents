@@ -235,9 +235,23 @@
         "parameter": "/enabled",
         "value": {
           "reference": {
+            "$module": "file-sandbox"
+          },
+          "factory": "resource.process_sandbox",
+          "config": {
+            "processes": "single"
+          }
+        }
+      }
+    },
+    {
+      "$when": {
+        "parameter": "/enabled",
+        "value": {
+          "reference": {
             "$module": "file-read"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -250,6 +264,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-read"
@@ -265,7 +282,7 @@
           "reference": {
             "$module": "file-write"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -278,6 +295,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-write"
@@ -293,7 +313,7 @@
           "reference": {
             "$module": "file-edit"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -306,6 +326,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-write"
@@ -321,7 +344,7 @@
           "reference": {
             "$module": "directory-create"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -334,6 +357,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-write"
@@ -349,7 +375,7 @@
           "reference": {
             "$module": "file-list"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -362,6 +388,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-read"
@@ -377,7 +406,7 @@
           "reference": {
             "$module": "file-search"
           },
-          "factory": "tool.process_artifact",
+          "factory": "tool.process",
           "config": {
             "$json": {
               "path": "manifest.json",
@@ -390,6 +419,9 @@
             },
             "artifact": {
               "$module": "files-code"
+            },
+            "sandbox": {
+              "$module": "file-sandbox"
             },
             "workspace": {
               "$module": "project-read"

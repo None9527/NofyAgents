@@ -208,6 +208,14 @@ async fn packed_from(
         json!({"limits": {"max_steps": 64}}),
         &[("budget", "ledger")],
     );
+    add_module(
+        &mut modules,
+        &mut refs,
+        "file-sandbox",
+        "resource.process_sandbox",
+        json!({"processes": "single"}),
+        &[],
+    );
     for (id, tool_name, workspace_id) in [
         ("file-read", "read_file", "project-read"),
         ("file-write", "write_file", "project-write"),
@@ -220,11 +228,12 @@ async fn packed_from(
             &mut modules,
             &mut refs,
             id,
-            "tool.process_artifact",
+            "tool.process",
             manifest["tools"][tool_name].clone(),
             &[
                 ("environment", "runtime"),
                 ("artifact", "files-code"),
+                ("sandbox", "file-sandbox"),
                 ("workspace", workspace_id),
             ],
         );
