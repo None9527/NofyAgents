@@ -6,15 +6,16 @@ Give a coding agent a goal, let it create and test an agent through CLI or MCP, 
 
 [Get started](docs/getting-started.en.md) · [CLI/MCP handbook](docs/manual/README.md) · [Release scope](docs/release-notes.md) · [简体中文](README.zh-CN.md)
 
-> Usable developer preview. The 18-crate Rust workspace ships the microkernel (`nofy-agent-host`), resident server (`nofyd`), declarative evaluation/gate engine (`nofy-agent-eval`), unified CLI + inbound MCP server (`nofy`), source projects, and modular sessions.
+> Usable developer preview. The **18-crate five-layer unidirectional DAG** ships exactly **3 binaries** — resident server (`nofyd`), Linux sandbox daemon (`nofy-proc-daemon`), and unified CLI + inbound MCP bridge (`nofy`) — alongside the pure microkernel library (`nofy-agent-host`), declarative evaluation/gate engine (`nofy-agent-eval`), and frozen L1–L4 benchmark suite (`benchmarks/`).
 
 ## Available today
 
-- **Single Code-First contract (`nofy.kernel/v2`, revision `2.0`).** All **43 SDK operations** (**41 MCP tools** + 2 CLI-only secret writes: `credential.put`, `credential.delete`), **2 SSE streams**, and **21 error codes** are defined once in `crates/nofy-protocol` and exported offline via `nofy contract export`.
+- **Single Code-First contract (`nofy.kernel/v2`, revision `2.0`).** All **43 SDK operations** (**41 MCP tools** + 2 CLI-only secret writes: `credential.put`, `credential.delete`), **2 SSE streams**, **45 mounted routes**, and **21 error codes** are defined once in `crates/nofy-protocol` and exported offline via `nofy contract export`.
 - **Three-step authoring and deployment.** `project.create` → `project.patch` (7 orthogonal patch ops) → `release.deploy` (`mode: "activate"`), followed by `session.send` and bounded `run.inspect` / `run.wait` / `run.control`.
 - **Unified in-process SDK (`tool.kernel_sdk`).** The default [omni preset](presets/omni/README.md) mounts a single contract-driven `tool.kernel_sdk` module sharing the exact `nofy.kernel/v2` schemas used by CLI and MCP.
-- **Declarative evaluation and promotion gates (`eval` toolset).** Paired baseline/candidate suites (`eval.run`, `eval.inspect`) and guarded promotion/rollback gates (`gate.promote`, `gate.status`, `gate.abort`).
-- **Low-tax MCP (`nofy mcp`).** Orthogonal bitmask `--toolset run|build|eval|ops|full` (comma-combinable, defaults to `run` with `<= 15` tools / `<= 16 KB`), shared envelope resource (`nofy://schemas/envelope`), flat native JSON parameters, and zero `*_json` string carriers.
+- **Declarative evaluation, promotion gates, and frozen L1–L4 benchmarks.** `nofy-agent-eval` (`eval.run`, `eval.inspect`, `gate.promote`, `gate.status`, `gate.abort`) backs the versioned [L1–L4 benchmark suites](benchmarks/文件说明.md) with real `nofy-proc-daemon` `SandboxVerifier` execution, PR deterministic replay gate (`scripts/run-benchmarks.py --mode replay`), Top-N friction root-cause clustering, and objective baselines ([`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)).
+- **Low-tax MCP (`nofy mcp`).** Orthogonal bitmask `--toolset run|build|eval|ops|full` (comma-combinable, defaults to `run` at `13` tools / `9,139 B`; `build` `18` tools / `8,380 B`; `full` `41` tools / `22,996 B`, cutting MCP tool tax by **91.5%–98.3%** vs v1), shared envelope resource (`nofy://schemas/envelope`), flat native JSON parameters, and zero `*_json` string carriers.
+- **Zero-panic production baseline.** Workspace-wide `panic = "abort"` enforced by `0/0/0/0/0` lint ratchets (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal checks.
 
 ## Core concept: goals and recursive self-improvement (RSI)
 
@@ -113,10 +114,12 @@ nofy mcp serve --transport http --listen 127.0.0.1:7332 \
 
 ```sh
 bash scripts/check-release.sh
+NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay
 ```
 
-This runs formatting, contract bijection & MCP budget verification (`scripts/verify-contract.py`), module sync (`scripts/verify-module-sync.py`), 18-crate dependency boundaries (`scripts/verify-framework-boundaries.py`), zero-panic/zero-indexing lint ratchets (`scripts/verify-lint-ratchets.py`), platform weld checks, smoke testing (`scripts/smoke-kernel.sh`), and unit/integration suites.
+`check-release.sh` runs formatting, contract bijection & MCP budget verification (`scripts/verify-contract.py`), module sync (`scripts/verify-module-sync.py`), 18-crate 5-layer DAG dependency boundaries (`scripts/verify-framework-boundaries.py`), `0/0/0/0/0` zero-panic/zero-indexing lint ratchets (`scripts/verify-lint-ratchets.py`), SQLite journal and platform weld checks, smoke testing (`scripts/smoke-kernel.sh`), unit/integration suites, and the L1–L4 deterministic replay + real sandbox benchmark gate (`scripts/run-benchmarks.py --mode replay`).
 
+- [Benchmarks (L1–L4)](benchmarks/文件说明.md): frozen `nofy.eval/v1` suites, fixtures, replay PR gate, live runner, and objective baseline.
 - [Module integration](docs/manual/modules.md): factories, slots, dependencies, and external implementations.
 - [Sessions](docs/manual/sessions.md): policies, branches, and lifecycle.
 - [MCP](docs/manual/mcp.md): stdio, Streamable HTTP, toolset bitmasks, and payload budgets.

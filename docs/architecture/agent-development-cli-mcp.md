@@ -34,7 +34,7 @@ flowchart LR
 
 ## 当前依据与职责
 
-现有 [API](../../crates/nofy-agent-host/src/api.rs) 已提供 modules/dependencies、validate、import、draft、publish、export、plan、apply 和版本历史；[运行 API](../../crates/nofy-agent-host/src/api/runs.rs) 已提供提交、分页事件/SSE、审批、输入、取消、恢复及持久 action。现有 [main.rs](../../crates/nofy-agent-host/src/main.rs) 是宿主启动入口，还没有面向外部开发者的完整 CLI。
+现有 [API](../../crates/nofy-agent-host/src/api.rs) 与[运行 API](../../crates/nofy-agent-host/src/api/runs.rs) 已提供 `nofy.kernel/v2` 控制面与运行生命周期；常驻守护入口已独立至 [nofy-server/src/main.rs](../../crates/nofy-server/src/main.rs)（`nofyd`），微内核库 `nofy-agent-host` 保持纯库边界。
 
 [已交付的 MCP HTTP 工具源](mcp-http-tools.md) 负责框架 Agent 调用外部 MCP 服务。本方案增加 MCP Server，供外部 Agent 开发和控制本内核中的 Agent。这两个方向独立命名、共享既有权限边界。
 

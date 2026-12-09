@@ -31,7 +31,9 @@ jobs:
         # restricts that with AppArmor, so without this its tests fail with
         # "required process-tree bootstrap failed: Permission denied".
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Release checks
+      - name: Release checks (including L1-L4 benchmarks_replay PR gate)
+        env:
+          NOFY_BENCHMARK_REQUIRE_SANDBOX: "1"
         run: bash scripts/check-release.sh
 
   clippy:

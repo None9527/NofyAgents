@@ -30,7 +30,7 @@ flowchart LR
   Observe -->|关键回归| Revert[以新代次应用上一版本]
 ```
 
-1. **发现与起草。** 接入受限的 SDK 操作，由 Agent 调用 `describe`、`schema`、工程检查与模块查询，再向独立草稿提交修改。第一批候选允许修改提示词、Skill、Workflow 和已授权能力的接线。草稿使用 revision CAS，构建及计划生成精确摘要与结构化差异。 [SDK 操作目录](../../crates/nofy-agent-client/contracts/operations.json#L384)
+1. **发现与起草。** 接入受限的 SDK 操作，由 Agent 调用 `describe`、`schema`、工程检查与模块查询，再向独立工程提交补丁。第一批候选允许修改提示词、Skill、Workflow 和已授权能力的接线。工程使用 revision CAS，校验与计划生成精确摘要与结构化差异。 [SDK 操作契约](../../crates/nofy-protocol/src/operations.rs)
 2. **评估。** 候选和当前版本使用相同任务、输入资源和预算上限，在隔离环境运行。由候选之外的评估器检查任务结果、权限差异、错误恢复和成本。记录基线版本、候选摘要、评估方案版本、运行 ID、结果与失败原因。首版允许能力新增和任务质量改善，权限基线由现有授权独立控制。
 3. **应用。** 用既有发布入口激活精确候选 release，绑定评估摘要、预期 generation 和幂等命令 ID。申请跨既有授权范围的变更时使用现有授权入口。授权可提前覆盖限定的变更类型、资源和预算，范围内的候选通过评估后可自动应用。候选修订或当前代次变化时重新校验，防止以新内容使用旧证据。 [发布命令与回执](../../crates/nofy-agent-runtime/src/control.rs#L57)
 4. **观察和回退。** 先让新会话使用新发布，活动运行沿用其已锁定版本。关键回归触发一次以当前 generation 为条件的回退命令，重新激活上一 release 并保留候选及全部证据。回退恢复 Agent 版本，已发生的外部效果按各自回执处理。 [代次与回执](../../crates/nofy-agent-runtime/src/control/service.rs#L197) · [运行中显式更新](live-source-transitions.md)

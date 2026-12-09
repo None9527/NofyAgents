@@ -80,7 +80,7 @@ Reload MCP configuration in the client, then discover tools and call `nofy_descr
 
 - The registered [omni preset](../presets/omni/README.md) is the single default source baseline. Complete pi and other reference presets have not been released.
 - Inject model credentials separately through the [private CLI credential interface](manual/cli.md). Declarations keep references only.
-- [System examples](../crates/nofy-agent-host/examples) and the [operation catalog](../crates/nofy-agent-client/contracts/operations.json) document native declarations and input/output contracts.
+- [System examples](../crates/nofy-agent-host/examples) and the [contract operation registry](../crates/nofy-protocol/src/operations.rs) (also exported via `nofy contract export`) document native declarations and `nofy.kernel/v2` input/output contracts.
 - Source archives contain source and ordinary dependency lists. Users install interpreters, compilers, and libraries; archives have no package-size quota.
 - Terminal tools that spawn processes require an explicit [cgroup delegation environment](architecture/process-tree-contract.md).
 

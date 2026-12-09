@@ -39,6 +39,8 @@ cargo test --locked -p nofy-agent-host --test http credentials::
 cargo test --locked -p nofy-agent-eval
 cargo test --locked -p nofy-server --lib --bins --test dev_proxy --test http_security --test kernel_sdk_v2 --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests
+# L1-L4 frozen benchmark deterministic replay + real sandbox verifier + baseline regression gate.
+python3 scripts/run-benchmarks.py --mode replay
 
 # Sandbox acceptance: real namespaces, cgroups and seccomp under a delegated
 # cgroup. It needs a systemd user manager that grants Delegate=yes. Probe that

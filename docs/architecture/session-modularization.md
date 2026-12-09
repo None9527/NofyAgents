@@ -115,7 +115,7 @@ close 禁止后续接纳；reopen 恢复接纳。二者在静止边界检查，�
 
 ## CLI、MCP 与 HTTP 契约
 
-CLI 和 MCP 共享[操作目录](../../crates/nofy-agent-client/contracts/operations.json)。Session 操作输入/结果在同一 Schema 中定义；普通模块 add/set/bind/detach/remove 同时支持 session/session_policy 插槽。
+CLI 和 MCP 共享唯一 Code-First [操作契约](../../crates/nofy-protocol/src/operations.rs)。Session 操作输入/结果在同一 Schema 中定义；普通模块 add/set/bind/detach/remove 同时支持 session/session_policy 插槽。
 
 | 操作 | 状态 |
 |---|---|

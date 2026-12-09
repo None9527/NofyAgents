@@ -43,9 +43,9 @@
 | sampling-types 直接依赖 nofy-tools | Cargo.toml（历史路径 `crates/codegen/nofy-sampling-types/Cargo.toml`，源码已移出）、types.rs（历史路径 `crates/codegen/nofy-sampling-types/src/types.rs#L392`，源码已移出） | 原因包括重导出 ToolDefinition/FunctionTool；必须先下移中立 schema 类型，否则模型层仍拉入具体工具 |
 | ConversationItem 暴露 Responses API 的 Reasoning 和后端工具类型 | conversation.rs（历史路径 `crates/codegen/nofy-sampling-types/src/conversation.rs#L77`，源码已移出） | 不可称为完全 provider-neutral；短期适配，后续中立事件加不透明 provider payload，保留原始顺序与 round-trip |
 | 提示词使用工具注册表内的 TemplateRenderer | context.rs（历史路径 `crates/codegen/nofy-agent/src/prompt/context.rs#L269`，源码已移出） | 已有 render_with_renderer 切口；改用只读目录快照，不依赖执行器 |
-| 统一 Tool / ToolDispatch 已存在 | [tool.rs](../../crates/nofy-tool-runtime/src/tool.rs#L37)、[dispatch.rs](../../crates/nofy-tool-runtime/src/dispatch.rs#L32) | 复用类型化 authoring 和类型擦除 dispatch，不再发明第二套 Tool trait |
+| 统一 Tool / ToolDispatch 已存在 | [tool.rs](../../crates/nofy-tool/src/runtime/tool.rs)、[dispatch.rs](../../crates/nofy-tool/src/runtime/dispatch.rs) | 复用类型化 authoring 和类型擦除 dispatch，不再发明第二套 Tool trait |
 | 注册器直接导入全部具体工具，并有进程全局 TOOL_PACKS | registry/types.rs（历史路径 `crates/codegen/nofy-tools/src/registry/types.rs#L1`，源码已移出） | 抽无默认业务工具的 instance-scoped catalog；旧全局注册仅留兼容层 |
-| 通用 ToolCallContext 已支持 TypedExtensions、取消扩展 | [context.rs](../../crates/nofy-tool-runtime/src/context.rs#L1) | 可承载调用能力；TypeId/Arc 不能被当作可持久化状态，必须分层 |
+| 通用 ToolCallContext 已支持 TypedExtensions、取消扩展 | [context.rs](../../crates/nofy-tool/src/runtime/context.rs) | 可承载调用能力；TypeId/Arc 不能被当作可持久化状态，必须分层 |
 | 设置合并与运行时解析分散 | loader.rs（历史路径 `crates/codegen/nofy-config/src/loader.rs#L667`，源码已移出）、agent/config.rs（历史路径 `crates/codegen/nofy-shell/src/agent/config.rs#L1952`，源码已移出）、reloader.rs（历史路径 `crates/codegen/nofy-shell/src/config/reloader.rs#L17`，源码已移出） | 通用配置解析与 Nofy 的磁盘来源、campaign、认证环境分离 |
 | 生命周期贡献者已有 Local / Send 两种接口 | lifecycle/lib.rs（历史路径 `crates/codegen/nofy-agent-lifecycle/src/lib.rs`，源码已移出）、local/registry.rs（历史路径 `crates/codegen/nofy-agent-lifecycle/src/local/registry.rs`，源码已移出） | 可复用事件和贡献语义，不等于已有完整 middleware；本次检索 shell 未发现 turn_input_contributors 的消费点 |
 | pack manifest 与两个组合投影已经存在 | packcore/lib.rs（历史路径 `crates/codegen/nofy-packcore/src/lib.rs`，源码已移出）、orchestra/compile.rs（历史路径 `crates/codegen/nofy-orchestra/src/compile.rs`，源码已移出） | 保留 host-plane / pack-plane 分界，通过适配编译到统一 AgentSpec |

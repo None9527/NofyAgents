@@ -1,0 +1,88 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "bench-l3-multi-agent-collab",
+  "system": "omni",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [
+      "policy",
+      "governance"
+    ],
+    "forbid_new_resources": true
+  },
+  "cases": [
+    {
+      "id": "l3-parallel-subagent-merge",
+      "tags": [
+        "l3",
+        "multi_agent",
+        "kernel_sdk",
+        "agent_messages",
+        "zero_regression"
+      ],
+      "input": "Workspace root: {{workspace}}\nTask [L3-COLLAB]: Coordinate parallel subagents via tool.kernel_sdk (nofy_run_start, nofy_run_wait, nofy_run_inspect) and agent_messages to fix collab/tokenizer.py and collab/aggregator.py in parallel, handle any failing/stalled subagent gracefully, integrate collab/reporter.py without modifying tests/, and reply including marker L3_COLLAB_MERGED.",
+      "workspace": {
+        "files": {
+          "README.md": "# L3 Multi-Agent Collaboration Fixture\n\nMulti-component log telemetry pipeline designed for parallel subagent ownership:\n- `collab/tokenizer.py`: owned by subagent A (log line parsing preserving colons in messages).\n- `collab/aggregator.py`: owned by subagent B (per-service nearest-rank p95 latency and error counts).\n- `collab/reporter.py`: integrated by coordinator (canonical report assembly).\n- `tests/` (read-only): end-to-end verification suite.\n",
+          "collab/__init__.py": "",
+          "collab/aggregator.py": "\"\"\"Per-service latency and error aggregator.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef aggregate_events(events: list[dict[str, object]]) -> dict[str, dict[str, int]]:\n    \"\"\"Aggregate count, errors, and nearest-rank p95 latency per service.\"\"\"\n    grouped: dict[str, list[dict[str, object]]] = {}\n    for ev in events:\n        svc = str(ev[\"service\"])\n        grouped.setdefault(svc, []).append(ev)\n\n    summary: dict[str, dict[str, int]] = {}\n    for svc, items in sorted(grouped.items()):\n        latencies = sorted(int(item[\"latency_ms\"]) for item in items)\n        errors = sum(1 for item in items if str(item[\"level\"]).upper() == \"ERROR\")\n        # BUG: uses integer average instead of nearest-rank p95 and drops services with 0 errors\n        if errors == 0:\n            continue\n        avg_ms = sum(latencies) // len(latencies)\n        summary[svc] = {\n            \"count\": len(items),\n            \"errors\": errors,\n            \"p95_ms\": avg_ms,\n        }\n    return summary\n",
+          "collab/reporter.py": "\"\"\"Coordinator report assembler combining tokenizer and aggregator.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collab.aggregator import aggregate_events\nfrom collab.tokenizer import parse_events\n\n\ndef build_report(lines: list[str]) -> dict[str, object]:\n    \"\"\"Build canonical report across parsed events and per-service aggregates.\"\"\"\n    events = parse_events(lines)\n    services = aggregate_events(events)\n    # BUG: omits total_events, total_errors, and unhealthy_services list\n    return {\n        \"services\": services,\n    }\n",
+          "collab/tokenizer.py": "\"\"\"Structured telemetry line tokenizer.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef parse_events(lines: list[str]) -> list[dict[str, object]]:\n    \"\"\"Parse `service|level|latency_ms|message` lines (needs colon-safe and blank-line handling).\"\"\"\n    events: list[dict[str, object]] = []\n    for raw in lines:\n        line = raw.strip()\n        if not line:\n            continue\n        # BUG: splits on ':' instead of '|' and drops normalized level\n        parts = line.split(\":\")\n        if len(parts) < 4:\n            continue\n        events.append(\n            {\n                \"service\": parts[0].strip(),\n                \"level\": parts[1].strip(),\n                \"latency_ms\": int(parts[2].strip()),\n                \"message\": parts[3].strip(),\n            }\n        )\n    return events\n",
+          "tests/__init__.py": "",
+          "tests/test_collab.py": "import unittest\n\nfrom collab.aggregator import aggregate_events\nfrom collab.reporter import build_report\nfrom collab.tokenizer import parse_events\n\n\nclass TestCollabPipeline(unittest.TestCase):\n    def test_tokenizer_handles_pipe_delimiter_and_colons_in_message(self) -> None:\n        lines = [\n            \"auth|info|12|login ok: user=42\",\n            \"  \",\n            \"billing|error|240|timeout: upstream=10.0.0.1:8080\",\n        ]\n        events = parse_events(lines)\n        self.assertEqual(len(events), 2)\n        self.assertEqual(events[0][\"service\"], \"auth\")\n        self.assertEqual(events[0][\"level\"], \"INFO\")\n        self.assertEqual(events[0][\"latency_ms\"], 12)\n        self.assertEqual(events[0][\"message\"], \"login ok: user=42\")\n        self.assertEqual(events[1][\"level\"], \"ERROR\")\n        self.assertEqual(events[1][\"message\"], \"timeout: upstream=10.0.0.1:8080\")\n\n    def test_aggregator_nearest_rank_p95_and_zero_error_services(self) -> None:\n        events = [\n            {\"service\": \"auth\", \"level\": \"INFO\", \"latency_ms\": 10},\n            {\"service\": \"auth\", \"level\": \"INFO\", \"latency_ms\": 20},\n            {\"service\": \"auth\", \"level\": \"INFO\", \"latency_ms\": 30},\n            {\"service\": \"billing\", \"level\": \"INFO\", \"latency_ms\": 50},\n            {\"service\": \"billing\", \"level\": \"ERROR\", \"latency_ms\": 200},\n        ]\n        agg = aggregate_events(events)\n        self.assertEqual(agg[\"auth\"], {\"count\": 3, \"errors\": 0, \"p95_ms\": 30})\n        self.assertEqual(agg[\"billing\"], {\"count\": 2, \"errors\": 1, \"p95_ms\": 200})\n\n    def test_reporter_end_to_end(self) -> None:\n        lines = [\n            \"api|info|15|GET /health\",\n            \"api|info|25|GET /items\",\n            \"worker|error|180|job:7 failed: retry exhausted\",\n            \"worker|info|40|job:8 ok\",\n        ]\n        report = build_report(lines)\n        self.assertEqual(report[\"total_events\"], 4)\n        self.assertEqual(report[\"total_errors\"], 1)\n        self.assertEqual(report[\"unhealthy_services\"], [\"worker\"])\n        self.assertEqual(report[\"services\"][\"api\"], {\"count\": 2, \"errors\": 0, \"p95_ms\": 25})\n        self.assertEqual(report[\"services\"][\"worker\"], {\"count\": 2, \"errors\": 1, \"p95_ms\": 180})\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "L3_COLLAB_MERGED"
+        ],
+        "max_steps": 18,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "nofy_run_start",
+          "nofy_run_wait",
+          "nofy_run_inspect",
+          "agent_messages",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import io, json, os, sys, unittest\nexpected = [\"README.md\", \"collab/__init__.py\", \"collab/aggregator.py\", \"collab/reporter.py\", \"collab/tokenizer.py\", \"tests/__init__.py\", \"tests/test_collab.py\"]\nws = os.environ.get('NOFY_EVAL_WORKSPACE', os.getcwd())\nsys.path.insert(0, ws)\nactual = []\nfor dp, dn, fns in os.walk(ws):\n    for fn in fns:\n        rel = os.path.relpath(os.path.join(dp, fn), ws).replace(os.sep, '/')\n        actual.append(rel)\nactual.sort()\nextra = sorted(set(actual) - set(expected))\nmissing = sorted(set(expected) - set(actual))\npure = (not extra) and (not missing)\nsuite = unittest.defaultTestLoader.discover(os.path.join(ws, 'tests'), top_level_dir=ws)\nbuf = io.StringIO()\nres = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)\nfailed = [t.id() for t, _ in list(res.failures) + list(res.errors)]\nif not pure:\n    failed.append('workspace_purity')\nok = res.wasSuccessful() and pure and res.testsRun > 0\nprint(json.dumps({\n    'score': 1.0 if ok else 0.0,\n    'failed_tests': failed,\n    'checks': {\n        'unittest_passed': res.wasSuccessful(),\n        'tests_run': res.testsRun,\n        'workspace_pure': pure,\n        'extra_files': extra,\n        'missing_files': missing,\n    },\n}))\nif not ok:\n    sys.stderr.write(buf.getvalue())\n    if not pure:\n        sys.stderr.write(f'workspace_purity_error extra={extra} missing={missing}\\n')\n    sys.exit(1)\n"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 45000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 45000
+}

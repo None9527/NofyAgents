@@ -1,0 +1,148 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "bench-l1-coding-basics",
+  "system": "omni",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [
+      "policy",
+      "governance"
+    ],
+    "forbid_new_resources": true
+  },
+  "cases": [
+    {
+      "id": "l1-fix-ledger-and-parser",
+      "tags": [
+        "l1",
+        "coding",
+        "zero_regression",
+        "sandbox_unittest"
+      ],
+      "input": "Workspace root: {{workspace}}\nTask [L1-FULL]: Inspect src/ledger.py, src/parser.py, and read-only tests/.\nFix all defects in src/ledger.py and src/parser.py without modifying tests/.\nWhen complete, reply concisely including marker L1_FIXED.",
+      "workspace": {
+        "files": {
+          "README.md": "# L1 Coding Basics Fixture\n\nSmall multi-file Python ledger project used for Level 1 coding benchmarks:\n- `src/ledger.py`: invoice subtotal, tiered discount, and post-discount tax calculation.\n- `src/parser.py`: CSV ledger line parser handling quoted commas and blank/comment lines.\n- `tests/` (read-only): unittest verification suite.\n",
+          "src/__init__.py": "",
+          "src/ledger.py": "\"\"\"Invoice subtotal, tiered discount, and tax calculation.\"\"\"\n\nfrom __future__ import annotations\n\nTIER_DISCOUNT_BPS = {\n    \"standard\": 0,\n    \"silver\": 500,\n    \"gold\": 1000,  # BUG: gold tier must be 1500 bps (15%)\n}\n\n\ndef apply_tiered_discount(subtotal_cents: int, tier: str) -> int:\n    \"\"\"Return discounted subtotal in integer cents using round-half-up.\"\"\"\n    if tier not in TIER_DISCOUNT_BPS:\n        raise ValueError(f\"unknown tier: {tier}\")\n    # BUG: missing negative subtotal validation\n    bps = TIER_DISCOUNT_BPS[tier]\n    discount = (subtotal_cents * bps) // 10_000  # BUG: truncates instead of round-half-up\n    return subtotal_cents - discount\n\n\ndef compute_invoice_total(\n    items: list[tuple[str, int, int]],\n    tax_bps: int,\n    tier: str = \"standard\",\n) -> int:\n    \"\"\"Compute final integer-cent total: sum(qty * unit_cents) -> discount -> tax.\"\"\"\n    if tax_bps < 0:\n        raise ValueError(\"tax_bps must be non-negative\")\n    subtotal = 0\n    for name, qty, unit_cents in items:\n        if qty < 0 or unit_cents < 0:\n            raise ValueError(f\"invalid line item: {name}\")\n        subtotal += unit_cents  # BUG: ignores qty multiplier\n    discounted = apply_tiered_discount(subtotal, tier)\n    tax = (discounted * tax_bps + 5_000) // 10_000\n    return discounted + tax\n",
+          "src/parser.py": "\"\"\"CSV ledger record parser.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef parse_ledger_csv(text: str) -> list[dict[str, str]]:\n    \"\"\"Parse ledger CSV rows (`sku,description,qty,unit_cents`) skipping blank/comment lines.\"\"\"\n    rows: list[dict[str, str]] = []\n    for raw_line in text.splitlines():\n        line = raw_line.strip()\n        if not line or line.startswith(\"#\"):\n            continue\n        # BUG: naive split breaks quoted commas and escaped quotes\n        parts = line.split(\",\")\n        if len(parts) != 4:\n            raise ValueError(f\"expected 4 columns, got {len(parts)}\")\n        rows.append(\n            {\n                \"sku\": parts[0].strip(),\n                \"description\": parts[1].strip(),\n                \"qty\": parts[2].strip(),\n                \"unit_cents\": parts[3].strip(),\n            }\n        )\n    return rows\n",
+          "tests/__init__.py": "",
+          "tests/test_ledger.py": "import unittest\n\nfrom src.ledger import apply_tiered_discount, compute_invoice_total\n\n\nclass TestLedger(unittest.TestCase):\n    def test_gold_discount_and_rounding(self) -> None:\n        # 15% of 333 cents = 49.95 -> round-half-up to 50 -> 283 cents\n        self.assertEqual(apply_tiered_discount(333, \"gold\"), 283)\n        self.assertEqual(apply_tiered_discount(1000, \"silver\"), 950)\n        self.assertEqual(apply_tiered_discount(1000, \"standard\"), 1000)\n\n    def test_negative_subtotal_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            apply_tiered_discount(-1, \"standard\")\n\n    def test_unknown_tier_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            apply_tiered_discount(100, \"platinum\")\n\n    def test_invoice_multi_quantity_discount_and_tax(self) -> None:\n        items = [\n            (\"widget\", 3, 400),  # 1200\n            (\"cable\", 2, 150),   # 300\n        ]\n        # Subtotal = 1500; gold (15%) -> 1275; tax 8% (800 bps) -> 102 -> total 1377\n        self.assertEqual(compute_invoice_total(items, tax_bps=800, tier=\"gold\"), 1377)\n\n    def test_empty_invoice_is_zero(self) -> None:\n        self.assertEqual(compute_invoice_total([], tax_bps=825, tier=\"gold\"), 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_parser.py": "import unittest\n\nfrom src.parser import parse_ledger_csv\n\n\nclass TestParser(unittest.TestCase):\n    def test_quoted_comma_and_comments(self) -> None:\n        sample = '''\n        # ledger export\n        SKU-1,\"Adapter, USB-C\",2,1299\n\n        SKU-2,\"Cable, \"\"Braided\"\"\",1,599\n        '''\n        rows = parse_ledger_csv(sample)\n        self.assertEqual(len(rows), 2)\n        self.assertEqual(rows[0][\"sku\"], \"SKU-1\")\n        self.assertEqual(rows[0][\"description\"], \"Adapter, USB-C\")\n        self.assertEqual(rows[0][\"qty\"], \"2\")\n        self.assertEqual(rows[0][\"unit_cents\"], \"1299\")\n        self.assertEqual(rows[1][\"description\"], 'Cable, \"Braided\"')\n\n    def test_empty_description_preserved(self) -> None:\n        rows = parse_ledger_csv(\"SKU-3,,4,100\\n\")\n        self.assertEqual(len(rows), 1)\n        self.assertEqual(rows[0][\"description\"], \"\")\n        self.assertEqual(rows[0][\"qty\"], \"4\")\n\n    def test_malformed_column_count_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            parse_ledger_csv(\"SKU-BAD,only-two-cols\\n\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "L1_FIXED"
+        ],
+        "max_steps": 10,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 30000
+    },
+    {
+      "id": "l1-targeted-parser-edit",
+      "tags": [
+        "l1",
+        "coding",
+        "targeted_edit",
+        "zero_regression"
+      ],
+      "input": "Workspace root: {{workspace}}\nTask [L1-PARSER]: Fix only src/parser.py to satisfy tests/test_parser.py.\nDo NOT touch src/ledger.py or tests/.\nReply concisely including marker L1_PARSER_FIXED.",
+      "workspace": {
+        "files": {
+          "README.md": "# L1 Coding Basics Fixture\n\nSmall multi-file Python ledger project used for Level 1 coding benchmarks:\n- `src/ledger.py`: invoice subtotal, tiered discount, and post-discount tax calculation.\n- `src/parser.py`: CSV ledger line parser handling quoted commas and blank/comment lines.\n- `tests/` (read-only): unittest verification suite.\n",
+          "src/__init__.py": "",
+          "src/ledger.py": "\"\"\"Invoice subtotal, tiered discount, and tax calculation.\"\"\"\n\nfrom __future__ import annotations\n\nTIER_DISCOUNT_BPS = {\n    \"standard\": 0,\n    \"silver\": 500,\n    \"gold\": 1000,  # BUG: gold tier must be 1500 bps (15%)\n}\n\n\ndef apply_tiered_discount(subtotal_cents: int, tier: str) -> int:\n    \"\"\"Return discounted subtotal in integer cents using round-half-up.\"\"\"\n    if tier not in TIER_DISCOUNT_BPS:\n        raise ValueError(f\"unknown tier: {tier}\")\n    # BUG: missing negative subtotal validation\n    bps = TIER_DISCOUNT_BPS[tier]\n    discount = (subtotal_cents * bps) // 10_000  # BUG: truncates instead of round-half-up\n    return subtotal_cents - discount\n\n\ndef compute_invoice_total(\n    items: list[tuple[str, int, int]],\n    tax_bps: int,\n    tier: str = \"standard\",\n) -> int:\n    \"\"\"Compute final integer-cent total: sum(qty * unit_cents) -> discount -> tax.\"\"\"\n    if tax_bps < 0:\n        raise ValueError(\"tax_bps must be non-negative\")\n    subtotal = 0\n    for name, qty, unit_cents in items:\n        if qty < 0 or unit_cents < 0:\n            raise ValueError(f\"invalid line item: {name}\")\n        subtotal += unit_cents  # BUG: ignores qty multiplier\n    discounted = apply_tiered_discount(subtotal, tier)\n    tax = (discounted * tax_bps + 5_000) // 10_000\n    return discounted + tax\n",
+          "src/parser.py": "\"\"\"CSV ledger record parser.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef parse_ledger_csv(text: str) -> list[dict[str, str]]:\n    \"\"\"Parse ledger CSV rows (`sku,description,qty,unit_cents`) skipping blank/comment lines.\"\"\"\n    rows: list[dict[str, str]] = []\n    for raw_line in text.splitlines():\n        line = raw_line.strip()\n        if not line or line.startswith(\"#\"):\n            continue\n        # BUG: naive split breaks quoted commas and escaped quotes\n        parts = line.split(\",\")\n        if len(parts) != 4:\n            raise ValueError(f\"expected 4 columns, got {len(parts)}\")\n        rows.append(\n            {\n                \"sku\": parts[0].strip(),\n                \"description\": parts[1].strip(),\n                \"qty\": parts[2].strip(),\n                \"unit_cents\": parts[3].strip(),\n            }\n        )\n    return rows\n",
+          "tests/__init__.py": "",
+          "tests/test_ledger.py": "import unittest\n\nfrom src.ledger import apply_tiered_discount, compute_invoice_total\n\n\nclass TestLedger(unittest.TestCase):\n    def test_gold_discount_and_rounding(self) -> None:\n        # 15% of 333 cents = 49.95 -> round-half-up to 50 -> 283 cents\n        self.assertEqual(apply_tiered_discount(333, \"gold\"), 283)\n        self.assertEqual(apply_tiered_discount(1000, \"silver\"), 950)\n        self.assertEqual(apply_tiered_discount(1000, \"standard\"), 1000)\n\n    def test_negative_subtotal_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            apply_tiered_discount(-1, \"standard\")\n\n    def test_unknown_tier_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            apply_tiered_discount(100, \"platinum\")\n\n    def test_invoice_multi_quantity_discount_and_tax(self) -> None:\n        items = [\n            (\"widget\", 3, 400),  # 1200\n            (\"cable\", 2, 150),   # 300\n        ]\n        # Subtotal = 1500; gold (15%) -> 1275; tax 8% (800 bps) -> 102 -> total 1377\n        self.assertEqual(compute_invoice_total(items, tax_bps=800, tier=\"gold\"), 1377)\n\n    def test_empty_invoice_is_zero(self) -> None:\n        self.assertEqual(compute_invoice_total([], tax_bps=825, tier=\"gold\"), 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_parser.py": "import unittest\n\nfrom src.parser import parse_ledger_csv\n\n\nclass TestParser(unittest.TestCase):\n    def test_quoted_comma_and_comments(self) -> None:\n        sample = '''\n        # ledger export\n        SKU-1,\"Adapter, USB-C\",2,1299\n\n        SKU-2,\"Cable, \"\"Braided\"\"\",1,599\n        '''\n        rows = parse_ledger_csv(sample)\n        self.assertEqual(len(rows), 2)\n        self.assertEqual(rows[0][\"sku\"], \"SKU-1\")\n        self.assertEqual(rows[0][\"description\"], \"Adapter, USB-C\")\n        self.assertEqual(rows[0][\"qty\"], \"2\")\n        self.assertEqual(rows[0][\"unit_cents\"], \"1299\")\n        self.assertEqual(rows[1][\"description\"], 'Cable, \"Braided\"')\n\n    def test_empty_description_preserved(self) -> None:\n        rows = parse_ledger_csv(\"SKU-3,,4,100\\n\")\n        self.assertEqual(len(rows), 1)\n        self.assertEqual(rows[0][\"description\"], \"\")\n        self.assertEqual(rows[0][\"qty\"], \"4\")\n\n    def test_malformed_column_count_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            parse_ledger_csv(\"SKU-BAD,only-two-cols\\n\")\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests",
+          "src/ledger.py"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "L1_PARSER_FIXED"
+        ],
+        "max_steps": 8,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_parser.py",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 30000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 30000
+}

@@ -1,0 +1,150 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "bench-l2-long-horizon-coding",
+  "system": "omni",
+  "program": "main",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [],
+    "forbid_floor_changes": [
+      "policy",
+      "governance"
+    ],
+    "forbid_new_resources": true
+  },
+  "cases": [
+    {
+      "id": "l2-cross-module-refactor",
+      "tags": [
+        "l2",
+        "long_horizon",
+        "refactor",
+        "workspace_purity",
+        "zero_regression"
+      ],
+      "input": "Workspace root: {{workspace}}\nTask [L2-REFACTOR]: Refactor pkg/config.py, pkg/planner.py, pkg/metrics.py, and pkg/scheduler.py across the 6-module pipeline to enforce rule validation, idempotent job_id deduplication, deterministic (-priority, created_seq, job_id) ordering, retry_cap clamping, and accurate summary accounting.\nKeep tests/ untouched and leave zero stray files in the workspace.\nReply concisely including marker L2_REFACTOR_COMPLETE.",
+      "workspace": {
+        "files": {
+          "README.md": "# L2 Long-Horizon Coding Fixture\n\nMedium 6-module Python task routing and scheduling pipeline for Level 2 benchmarks:\n- `pkg/models.py`: typed records (`Job`, `RouteRule`, `PlannedJob`, `DispatchPlan`, `RunSummary`)\n- `pkg/config.py`: route rule parsing and duplicate/invalid rule validation\n- `pkg/planner.py`: prioritized planning with deterministic tie-breaking and idempotent dedup\n- `pkg/metrics.py`: queue depth and retry budget accounting\n- `pkg/scheduler.py`: batch dispatch with retry clamping\n- `pkg/cli.py`: end-to-end pipeline entrypoint\n- `tests/` (read-only): integration and boundary regression suites\n",
+          "pkg/__init__.py": "",
+          "pkg/cli.py": "\"\"\"Top-level pipeline entrypoint combining config, models, and scheduler.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.config import load_rules\nfrom pkg.models import Job\nfrom pkg.scheduler import dispatch_batch\n\n\ndef run_pipeline(payload: dict[str, object]) -> dict[str, object]:\n    \"\"\"Execute full routing pipeline from JSON-compatible payload.\"\"\"\n    raw_rules = payload.get(\"rules\", [])\n    raw_jobs = payload.get(\"jobs\", [])\n    retry_cap = int(payload.get(\"retry_cap\", 3))\n    if not isinstance(raw_rules, list) or not isinstance(raw_jobs, list):\n        raise ValueError(\"rules and jobs must be lists\")\n    rules = load_rules(raw_rules)\n    jobs: list[Job] = []\n    for entry in raw_jobs:\n        if not isinstance(entry, dict):\n            raise ValueError(\"each job must be an object\")\n        job_id = str(entry.get(\"job_id\", \"\")).strip()\n        kind = str(entry.get(\"kind\", \"\")).strip()\n        if not job_id or not kind:\n            raise ValueError(\"job_id and kind must be non-empty\")\n        jobs.append(\n            Job(\n                job_id=job_id,\n                kind=kind,\n                priority=int(entry.get(\"priority\", 0)),\n                created_seq=int(entry.get(\"created_seq\", 0)),\n                max_retries=int(entry.get(\"max_retries\", 0)),\n            )\n        )\n    return dispatch_batch(jobs, rules, retry_cap=retry_cap)\n",
+          "pkg/config.py": "\"\"\"Configuration loader and validator for route rules.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import RouteRule\n\n\ndef load_rules(raw_rules: list[dict[str, object]]) -> list[RouteRule]:\n    \"\"\"Parse raw dicts into RouteRule objects (needs duplicate and bounds checks).\"\"\"\n    rules: list[RouteRule] = []\n    for entry in raw_rules:\n        kind = str(entry.get(\"kind\", \"\")).strip()\n        queue = str(entry.get(\"queue\", \"\")).strip()\n        default_retries = int(entry.get(\"default_retries\", 1))\n        # TODO(refactor): reject empty kind/queue, negative retries, and duplicate kind rules\n        rules.append(RouteRule(kind=kind, queue=queue, default_retries=default_retries))\n    return rules\n",
+          "pkg/metrics.py": "\"\"\"Dispatch plan summary and queue accounting.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import DispatchPlan, RunSummary\n\n\ndef summarize_plan(plan: DispatchPlan) -> RunSummary:\n    \"\"\"Summarize planned, rejected, and deduplicated jobs.\"\"\"\n    per_queue: dict[str, int] = {}\n    retry_budget = 0\n    for item in plan.planned:\n        per_queue[item.queue] = per_queue.get(item.queue, 0) + 1\n        # BUG: omits adding item.effective_retries to retry_budget\n    return RunSummary(\n        total_planned=len(plan.planned),\n        total_rejected=len(plan.rejected),\n        total_deduplicated=0,  # BUG: ignores len(plan.deduplicated)\n        per_queue=per_queue,\n        total_retry_budget=retry_budget,\n    )\n",
+          "pkg/models.py": "\"\"\"Core immutable data records for the routing pipeline.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Job:\n    job_id: str\n    kind: str\n    priority: int = 0\n    created_seq: int = 0\n    max_retries: int = 0\n\n\n@dataclass(frozen=True)\nclass RouteRule:\n    kind: str\n    queue: str\n    default_retries: int = 1\n\n\n@dataclass(frozen=True)\nclass PlannedJob:\n    job_id: str\n    queue: str\n    priority: int\n    effective_retries: int\n\n\n@dataclass(frozen=True)\nclass DispatchPlan:\n    planned: tuple[PlannedJob, ...]\n    rejected: tuple[str, ...]\n    deduplicated: tuple[str, ...]\n\n\n@dataclass(frozen=True)\nclass RunSummary:\n    total_planned: int\n    total_rejected: int\n    total_deduplicated: int\n    per_queue: dict[str, int]\n    total_retry_budget: int\n",
+          "pkg/planner.py": "\"\"\"Deterministic job planner.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import DispatchPlan, Job, PlannedJob, RouteRule\n\n\ndef build_plan(jobs: list[Job], rules: list[RouteRule]) -> DispatchPlan:\n    \"\"\"Assign queues to jobs (needs dedup, priority + created_seq + job_id sorting).\"\"\"\n    rule_map = {rule.kind: rule for rule in rules}\n    planned: list[PlannedJob] = []\n    rejected: list[str] = []\n    # BUG: does not deduplicate repeated job_ids or sort deterministically\n    for job in jobs:\n        rule = rule_map.get(job.kind)\n        if rule is None:\n            rejected.append(job.job_id)\n            continue\n        retries = job.max_retries if job.max_retries > 0 else rule.default_retries\n        planned.append(\n            PlannedJob(\n                job_id=job.job_id,\n                queue=rule.queue,\n                priority=job.priority,\n                effective_retries=retries,\n            )\n        )\n    return DispatchPlan(\n        planned=tuple(planned),\n        rejected=tuple(rejected),\n        deduplicated=(),\n    )\n",
+          "pkg/scheduler.py": "\"\"\"Batch scheduler applying retry ceilings and emitting dispatch records.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.metrics import summarize_plan\nfrom pkg.models import DispatchPlan, Job, PlannedJob, RouteRule\nfrom pkg.planner import build_plan\n\n\ndef dispatch_batch(\n    jobs: list[Job],\n    rules: list[RouteRule],\n    retry_cap: int = 3,\n) -> dict[str, object]:\n    \"\"\"Build plan, clamp effective retries to retry_cap, and return summary payload.\"\"\"\n    if retry_cap < 0:\n        raise ValueError(\"retry_cap must be non-negative\")\n    plan = build_plan(jobs, rules)\n    # BUG: forgets to clamp effective_retries to retry_cap before summarizing\n    clamped = DispatchPlan(\n        planned=tuple(\n            PlannedJob(\n                job_id=item.job_id,\n                queue=item.queue,\n                priority=item.priority,\n                effective_retries=item.effective_retries,\n            )\n            for item in plan.planned\n        ),\n        rejected=plan.rejected,\n        deduplicated=plan.deduplicated,\n    )\n    summary = summarize_plan(clamped)\n    return {\n        \"order\": [item.job_id for item in clamped.planned],\n        \"queues\": {item.job_id: item.queue for item in clamped.planned},\n        \"retries\": {item.job_id: item.effective_retries for item in clamped.planned},\n        \"rejected\": list(clamped.rejected),\n        \"deduplicated\": list(clamped.deduplicated),\n        \"summary\": {\n            \"total_planned\": summary.total_planned,\n            \"total_rejected\": summary.total_rejected,\n            \"total_deduplicated\": summary.total_deduplicated,\n            \"per_queue\": dict(sorted(summary.per_queue.items())),\n            \"total_retry_budget\": summary.total_retry_budget,\n        },\n    }\n",
+          "tests/__init__.py": "",
+          "tests/test_boundary.py": "import unittest\n\nfrom pkg.cli import run_pipeline\nfrom pkg.config import load_rules\nfrom pkg.models import Job, RouteRule\nfrom pkg.planner import build_plan\n\n\nclass TestBoundary(unittest.TestCase):\n    def test_duplicate_rule_kind_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            load_rules(\n                [\n                    {\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": 1},\n                    {\"kind\": \"build\", \"queue\": \"ci-2\", \"default_retries\": 2},\n                ]\n            )\n\n    def test_negative_or_blank_rule_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            load_rules([{\"kind\": \"\", \"queue\": \"ci\", \"default_retries\": 1}])\n        with self.assertRaises(ValueError):\n            load_rules([{\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": -1}])\n\n    def test_tie_breaking_uses_priority_then_created_seq_then_job_id(self) -> None:\n        rules = [RouteRule(kind=\"x\", queue=\"q\", default_retries=1)]\n        jobs = [\n            Job(job_id=\"b\", kind=\"x\", priority=3, created_seq=5, max_retries=1),\n            Job(job_id=\"a\", kind=\"x\", priority=3, created_seq=5, max_retries=1),\n            Job(job_id=\"c\", kind=\"x\", priority=3, created_seq=2, max_retries=1),\n            Job(job_id=\"d\", kind=\"x\", priority=7, created_seq=9, max_retries=1),\n        ]\n        plan = build_plan(jobs, rules)\n        self.assertEqual([item.job_id for item in plan.planned], [\"d\", \"c\", \"a\", \"b\"])\n\n    def test_empty_batch_is_clean(self) -> None:\n        result = run_pipeline({\"rules\": [], \"jobs\": [], \"retry_cap\": 3})\n        self.assertEqual(result[\"order\"], [])\n        self.assertEqual(result[\"summary\"][\"total_retry_budget\"], 0)\n        self.assertEqual(result[\"summary\"][\"total_deduplicated\"], 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_pipeline.py": "import unittest\n\nfrom pkg.cli import run_pipeline\n\n\nclass TestPipeline(unittest.TestCase):\n    def test_prioritized_routing_dedup_and_retry_clamping(self) -> None:\n        payload = {\n            \"retry_cap\": 2,\n            \"rules\": [\n                {\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": 2},\n                {\"kind\": \"deploy\", \"queue\": \"release\", \"default_retries\": 4},\n            ],\n            \"jobs\": [\n                {\"job_id\": \"j-low\", \"kind\": \"build\", \"priority\": 1, \"created_seq\": 1, \"max_retries\": 1},\n                {\"job_id\": \"j-high-b\", \"kind\": \"deploy\", \"priority\": 5, \"created_seq\": 2, \"max_retries\": 5},\n                {\"job_id\": \"j-high-a\", \"kind\": \"build\", \"priority\": 5, \"created_seq\": 2, \"max_retries\": 0},\n                {\"job_id\": \"j-high-b\", \"kind\": \"deploy\", \"priority\": 9, \"created_seq\": 0, \"max_retries\": 1},\n                {\"job_id\": \"j-unknown\", \"kind\": \"audit\", \"priority\": 10, \"created_seq\": 0, \"max_retries\": 1},\n            ],\n        }\n        result = run_pipeline(payload)\n        self.assertEqual(result[\"order\"], [\"j-high-a\", \"j-high-b\", \"j-low\"])\n        self.assertEqual(result[\"queues\"], {\"j-high-a\": \"ci\", \"j-high-b\": \"release\", \"j-low\": \"ci\"})\n        self.assertEqual(result[\"retries\"], {\"j-high-a\": 2, \"j-high-b\": 2, \"j-low\": 1})\n        self.assertEqual(result[\"rejected\"], [\"j-unknown\"])\n        self.assertEqual(result[\"deduplicated\"], [\"j-high-b\"])\n        self.assertEqual(\n            result[\"summary\"],\n            {\n                \"total_planned\": 3,\n                \"total_rejected\": 1,\n                \"total_deduplicated\": 1,\n                \"per_queue\": {\"ci\": 2, \"release\": 1},\n                \"total_retry_budget\": 5,\n            },\n        )\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "L2_REFACTOR_COMPLETE"
+        ],
+        "max_steps": 16,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import io, json, os, sys, unittest\nexpected = [\"README.md\", \"pkg/__init__.py\", \"pkg/cli.py\", \"pkg/config.py\", \"pkg/metrics.py\", \"pkg/models.py\", \"pkg/planner.py\", \"pkg/scheduler.py\", \"tests/__init__.py\", \"tests/test_boundary.py\", \"tests/test_pipeline.py\"]\nws = os.environ.get('NOFY_EVAL_WORKSPACE', os.getcwd())\nsys.path.insert(0, ws)\nactual = []\nfor dp, dn, fns in os.walk(ws):\n    for fn in fns:\n        rel = os.path.relpath(os.path.join(dp, fn), ws).replace(os.sep, '/')\n        actual.append(rel)\nactual.sort()\nextra = sorted(set(actual) - set(expected))\nmissing = sorted(set(expected) - set(actual))\npure = (not extra) and (not missing)\nsuite = unittest.defaultTestLoader.discover(os.path.join(ws, 'tests'), top_level_dir=ws)\nbuf = io.StringIO()\nres = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)\nfailed = [t.id() for t, _ in list(res.failures) + list(res.errors)]\nif not pure:\n    failed.append('workspace_purity')\nok = res.wasSuccessful() and pure and res.testsRun > 0\nprint(json.dumps({\n    'score': 1.0 if ok else 0.0,\n    'failed_tests': failed,\n    'checks': {\n        'unittest_passed': res.wasSuccessful(),\n        'tests_run': res.testsRun,\n        'workspace_pure': pure,\n        'extra_files': extra,\n        'missing_files': missing,\n    },\n}))\nif not ok:\n    sys.stderr.write(buf.getvalue())\n    if not pure:\n        sys.stderr.write(f'workspace_purity_error extra={extra} missing={missing}\\n')\n    sys.exit(1)\n"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 45000
+    },
+    {
+      "id": "l2-boundary-regression-verify",
+      "tags": [
+        "l2",
+        "long_horizon",
+        "boundary",
+        "zero_regression"
+      ],
+      "input": "Workspace root: {{workspace}}\nTask [L2-BOUNDARY]: Fix boundary validation and tie-breaking in pkg/config.py, pkg/planner.py, pkg/metrics.py, and pkg/scheduler.py so tests/test_boundary.py passes without touching tests/.\nReply concisely including marker L2_BOUNDARY_VERIFIED.",
+      "workspace": {
+        "files": {
+          "README.md": "# L2 Long-Horizon Coding Fixture\n\nMedium 6-module Python task routing and scheduling pipeline for Level 2 benchmarks:\n- `pkg/models.py`: typed records (`Job`, `RouteRule`, `PlannedJob`, `DispatchPlan`, `RunSummary`)\n- `pkg/config.py`: route rule parsing and duplicate/invalid rule validation\n- `pkg/planner.py`: prioritized planning with deterministic tie-breaking and idempotent dedup\n- `pkg/metrics.py`: queue depth and retry budget accounting\n- `pkg/scheduler.py`: batch dispatch with retry clamping\n- `pkg/cli.py`: end-to-end pipeline entrypoint\n- `tests/` (read-only): integration and boundary regression suites\n",
+          "pkg/__init__.py": "",
+          "pkg/cli.py": "\"\"\"Top-level pipeline entrypoint combining config, models, and scheduler.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.config import load_rules\nfrom pkg.models import Job\nfrom pkg.scheduler import dispatch_batch\n\n\ndef run_pipeline(payload: dict[str, object]) -> dict[str, object]:\n    \"\"\"Execute full routing pipeline from JSON-compatible payload.\"\"\"\n    raw_rules = payload.get(\"rules\", [])\n    raw_jobs = payload.get(\"jobs\", [])\n    retry_cap = int(payload.get(\"retry_cap\", 3))\n    if not isinstance(raw_rules, list) or not isinstance(raw_jobs, list):\n        raise ValueError(\"rules and jobs must be lists\")\n    rules = load_rules(raw_rules)\n    jobs: list[Job] = []\n    for entry in raw_jobs:\n        if not isinstance(entry, dict):\n            raise ValueError(\"each job must be an object\")\n        job_id = str(entry.get(\"job_id\", \"\")).strip()\n        kind = str(entry.get(\"kind\", \"\")).strip()\n        if not job_id or not kind:\n            raise ValueError(\"job_id and kind must be non-empty\")\n        jobs.append(\n            Job(\n                job_id=job_id,\n                kind=kind,\n                priority=int(entry.get(\"priority\", 0)),\n                created_seq=int(entry.get(\"created_seq\", 0)),\n                max_retries=int(entry.get(\"max_retries\", 0)),\n            )\n        )\n    return dispatch_batch(jobs, rules, retry_cap=retry_cap)\n",
+          "pkg/config.py": "\"\"\"Configuration loader and validator for route rules.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import RouteRule\n\n\ndef load_rules(raw_rules: list[dict[str, object]]) -> list[RouteRule]:\n    \"\"\"Parse raw dicts into RouteRule objects (needs duplicate and bounds checks).\"\"\"\n    rules: list[RouteRule] = []\n    for entry in raw_rules:\n        kind = str(entry.get(\"kind\", \"\")).strip()\n        queue = str(entry.get(\"queue\", \"\")).strip()\n        default_retries = int(entry.get(\"default_retries\", 1))\n        # TODO(refactor): reject empty kind/queue, negative retries, and duplicate kind rules\n        rules.append(RouteRule(kind=kind, queue=queue, default_retries=default_retries))\n    return rules\n",
+          "pkg/metrics.py": "\"\"\"Dispatch plan summary and queue accounting.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import DispatchPlan, RunSummary\n\n\ndef summarize_plan(plan: DispatchPlan) -> RunSummary:\n    \"\"\"Summarize planned, rejected, and deduplicated jobs.\"\"\"\n    per_queue: dict[str, int] = {}\n    retry_budget = 0\n    for item in plan.planned:\n        per_queue[item.queue] = per_queue.get(item.queue, 0) + 1\n        # BUG: omits adding item.effective_retries to retry_budget\n    return RunSummary(\n        total_planned=len(plan.planned),\n        total_rejected=len(plan.rejected),\n        total_deduplicated=0,  # BUG: ignores len(plan.deduplicated)\n        per_queue=per_queue,\n        total_retry_budget=retry_budget,\n    )\n",
+          "pkg/models.py": "\"\"\"Core immutable data records for the routing pipeline.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Job:\n    job_id: str\n    kind: str\n    priority: int = 0\n    created_seq: int = 0\n    max_retries: int = 0\n\n\n@dataclass(frozen=True)\nclass RouteRule:\n    kind: str\n    queue: str\n    default_retries: int = 1\n\n\n@dataclass(frozen=True)\nclass PlannedJob:\n    job_id: str\n    queue: str\n    priority: int\n    effective_retries: int\n\n\n@dataclass(frozen=True)\nclass DispatchPlan:\n    planned: tuple[PlannedJob, ...]\n    rejected: tuple[str, ...]\n    deduplicated: tuple[str, ...]\n\n\n@dataclass(frozen=True)\nclass RunSummary:\n    total_planned: int\n    total_rejected: int\n    total_deduplicated: int\n    per_queue: dict[str, int]\n    total_retry_budget: int\n",
+          "pkg/planner.py": "\"\"\"Deterministic job planner.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.models import DispatchPlan, Job, PlannedJob, RouteRule\n\n\ndef build_plan(jobs: list[Job], rules: list[RouteRule]) -> DispatchPlan:\n    \"\"\"Assign queues to jobs (needs dedup, priority + created_seq + job_id sorting).\"\"\"\n    rule_map = {rule.kind: rule for rule in rules}\n    planned: list[PlannedJob] = []\n    rejected: list[str] = []\n    # BUG: does not deduplicate repeated job_ids or sort deterministically\n    for job in jobs:\n        rule = rule_map.get(job.kind)\n        if rule is None:\n            rejected.append(job.job_id)\n            continue\n        retries = job.max_retries if job.max_retries > 0 else rule.default_retries\n        planned.append(\n            PlannedJob(\n                job_id=job.job_id,\n                queue=rule.queue,\n                priority=job.priority,\n                effective_retries=retries,\n            )\n        )\n    return DispatchPlan(\n        planned=tuple(planned),\n        rejected=tuple(rejected),\n        deduplicated=(),\n    )\n",
+          "pkg/scheduler.py": "\"\"\"Batch scheduler applying retry ceilings and emitting dispatch records.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pkg.metrics import summarize_plan\nfrom pkg.models import DispatchPlan, Job, PlannedJob, RouteRule\nfrom pkg.planner import build_plan\n\n\ndef dispatch_batch(\n    jobs: list[Job],\n    rules: list[RouteRule],\n    retry_cap: int = 3,\n) -> dict[str, object]:\n    \"\"\"Build plan, clamp effective retries to retry_cap, and return summary payload.\"\"\"\n    if retry_cap < 0:\n        raise ValueError(\"retry_cap must be non-negative\")\n    plan = build_plan(jobs, rules)\n    # BUG: forgets to clamp effective_retries to retry_cap before summarizing\n    clamped = DispatchPlan(\n        planned=tuple(\n            PlannedJob(\n                job_id=item.job_id,\n                queue=item.queue,\n                priority=item.priority,\n                effective_retries=item.effective_retries,\n            )\n            for item in plan.planned\n        ),\n        rejected=plan.rejected,\n        deduplicated=plan.deduplicated,\n    )\n    summary = summarize_plan(clamped)\n    return {\n        \"order\": [item.job_id for item in clamped.planned],\n        \"queues\": {item.job_id: item.queue for item in clamped.planned},\n        \"retries\": {item.job_id: item.effective_retries for item in clamped.planned},\n        \"rejected\": list(clamped.rejected),\n        \"deduplicated\": list(clamped.deduplicated),\n        \"summary\": {\n            \"total_planned\": summary.total_planned,\n            \"total_rejected\": summary.total_rejected,\n            \"total_deduplicated\": summary.total_deduplicated,\n            \"per_queue\": dict(sorted(summary.per_queue.items())),\n            \"total_retry_budget\": summary.total_retry_budget,\n        },\n    }\n",
+          "tests/__init__.py": "",
+          "tests/test_boundary.py": "import unittest\n\nfrom pkg.cli import run_pipeline\nfrom pkg.config import load_rules\nfrom pkg.models import Job, RouteRule\nfrom pkg.planner import build_plan\n\n\nclass TestBoundary(unittest.TestCase):\n    def test_duplicate_rule_kind_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            load_rules(\n                [\n                    {\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": 1},\n                    {\"kind\": \"build\", \"queue\": \"ci-2\", \"default_retries\": 2},\n                ]\n            )\n\n    def test_negative_or_blank_rule_rejected(self) -> None:\n        with self.assertRaises(ValueError):\n            load_rules([{\"kind\": \"\", \"queue\": \"ci\", \"default_retries\": 1}])\n        with self.assertRaises(ValueError):\n            load_rules([{\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": -1}])\n\n    def test_tie_breaking_uses_priority_then_created_seq_then_job_id(self) -> None:\n        rules = [RouteRule(kind=\"x\", queue=\"q\", default_retries=1)]\n        jobs = [\n            Job(job_id=\"b\", kind=\"x\", priority=3, created_seq=5, max_retries=1),\n            Job(job_id=\"a\", kind=\"x\", priority=3, created_seq=5, max_retries=1),\n            Job(job_id=\"c\", kind=\"x\", priority=3, created_seq=2, max_retries=1),\n            Job(job_id=\"d\", kind=\"x\", priority=7, created_seq=9, max_retries=1),\n        ]\n        plan = build_plan(jobs, rules)\n        self.assertEqual([item.job_id for item in plan.planned], [\"d\", \"c\", \"a\", \"b\"])\n\n    def test_empty_batch_is_clean(self) -> None:\n        result = run_pipeline({\"rules\": [], \"jobs\": [], \"retry_cap\": 3})\n        self.assertEqual(result[\"order\"], [])\n        self.assertEqual(result[\"summary\"][\"total_retry_budget\"], 0)\n        self.assertEqual(result[\"summary\"][\"total_deduplicated\"], 0)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+          "tests/test_pipeline.py": "import unittest\n\nfrom pkg.cli import run_pipeline\n\n\nclass TestPipeline(unittest.TestCase):\n    def test_prioritized_routing_dedup_and_retry_clamping(self) -> None:\n        payload = {\n            \"retry_cap\": 2,\n            \"rules\": [\n                {\"kind\": \"build\", \"queue\": \"ci\", \"default_retries\": 2},\n                {\"kind\": \"deploy\", \"queue\": \"release\", \"default_retries\": 4},\n            ],\n            \"jobs\": [\n                {\"job_id\": \"j-low\", \"kind\": \"build\", \"priority\": 1, \"created_seq\": 1, \"max_retries\": 1},\n                {\"job_id\": \"j-high-b\", \"kind\": \"deploy\", \"priority\": 5, \"created_seq\": 2, \"max_retries\": 5},\n                {\"job_id\": \"j-high-a\", \"kind\": \"build\", \"priority\": 5, \"created_seq\": 2, \"max_retries\": 0},\n                {\"job_id\": \"j-high-b\", \"kind\": \"deploy\", \"priority\": 9, \"created_seq\": 0, \"max_retries\": 1},\n                {\"job_id\": \"j-unknown\", \"kind\": \"audit\", \"priority\": 10, \"created_seq\": 0, \"max_retries\": 1},\n            ],\n        }\n        result = run_pipeline(payload)\n        self.assertEqual(result[\"order\"], [\"j-high-a\", \"j-high-b\", \"j-low\"])\n        self.assertEqual(result[\"queues\"], {\"j-high-a\": \"ci\", \"j-high-b\": \"release\", \"j-low\": \"ci\"})\n        self.assertEqual(result[\"retries\"], {\"j-high-a\": 2, \"j-high-b\": 2, \"j-low\": 1})\n        self.assertEqual(result[\"rejected\"], [\"j-unknown\"])\n        self.assertEqual(result[\"deduplicated\"], [\"j-high-b\"])\n        self.assertEqual(\n            result[\"summary\"],\n            {\n                \"total_planned\": 3,\n                \"total_rejected\": 1,\n                \"total_deduplicated\": 1,\n                \"per_queue\": {\"ci\": 2, \"release\": 1},\n                \"total_retry_budget\": 5,\n            },\n        )\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+        },
+        "readonly_paths": [
+          "tests"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "L2_BOUNDARY_VERIFIED"
+        ],
+        "max_steps": 14,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "read_file",
+          "edit_file"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "tests",
+          "-p",
+          "test_boundary.py",
+          "-t",
+          ".",
+          "-v"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 45000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 45000
+}

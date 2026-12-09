@@ -6,15 +6,16 @@
 
 [开始使用](docs/getting-started.md) · [CLI／MCP 手册](docs/manual/README.md) · [当前版本范围](docs/release-notes.md) · [English](README.md)
 
-> 当前为可使用的开发者预览。工作区收敛至 **18 个 Rust 包**：微内核库（`nofy-agent-host`）、常驻服务（`nofyd`）、评测与晋升门控引擎（`nofy-agent-eval`）、以及内置入站 MCP 桥的统一 CLI（`nofy`）。
+> 当前为可使用的开发者预览。工作区收敛至 **18 个 Rust 包五层单向 DAG** 与 **3 个单一二进制**——常驻服务（`nofyd`）、Linux 沙箱守护（`nofy-proc-daemon`）、内置入站 MCP 桥的统一 CLI（`nofy`），并配套纯微内核库（`nofy-agent-host`）、声明式评测晋升门控引擎（`nofy-agent-eval`）及冻结的 L1–L4 基准套件（`benchmarks/`）。
 
 ## 已经可以做什么
 
-- **单一 Code-First 契约（`nofy.kernel/v2`，修订 `2.0`）。** 全系统唯一的 **43 项 SDK 操作**（**41 个 MCP 工具** + 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`）、**2 条 SSE 流** 与 **21 个错误码**统一定义在 `crates/nofy-protocol`，可离线执行 `nofy contract export` 导出。
+- **单一 Code-First 契约（`nofy.kernel/v2`，修订 `2.0`）。** 全系统唯一的 **43 项 SDK 操作**（**41 个 MCP 工具** + 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`）、**2 条 SSE 流**、**45 条挂载路由**与 **21 个错误码**统一定义在 `crates/nofy-protocol`，可离线执行 `nofy contract export` 导出。
 - **极简三步构建发布。** `project.create` → `project.patch`（7 个正交 `PatchOp`）→ `release.deploy`（`mode: "activate"`），随后通过 `session.send` 与有界 `run.inspect` / `run.wait` / `run.control`（含短 ID 原子审批续跑）驱动运行。
 - **唯一进程内 SDK（`tool.kernel_sdk`）。** 默认 [omni 预设](presets/omni/README.md) 仅挂载单一契约驱动的 `tool.kernel_sdk` 模块，与 CLI/MCP 共享完全同构的工具定义与原生 JSON 参数。
-- **声明式评测与自动回滚晋升门控（`eval` 工具集）。** 支持成对基线/候选评测（`eval.run`、`eval.inspect`）及带失败自动回滚的晋升门控（`gate.promote`、`gate.status`、`gate.abort`）。
-- **超低上下文税 MCP（`nofy mcp`）。** 正交位掩码 `--toolset run|build|eval|ops|full`（支持逗号组合，默认 `run` `<= 15` 工具 / `<= 16 KB`），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重字符串载体。
+- **声明式评测晋升门控与 L1–L4 冻结基准体系。** `nofy-agent-eval`（`eval.run`、`eval.inspect`、`gate.promote`、`gate.status`、`gate.abort`）支撑版本化 [L1–L4 基准套件](benchmarks/文件说明.md)，配合真实 `nofy-proc-daemon` 沙盒验证器、PR 确定性 Replay 门禁（`scripts/run-benchmarks.py --mode replay`）、Top-N 摩擦根因聚类与客观实测基线（[`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)）。
+- **超低上下文税 MCP（`nofy mcp`）。** 正交位掩码 `--toolset run|build|eval|ops|full`（默认 `run` 仅 `13` 工具 / `9,139 B`，`build` `18` 工具 / `8,380 B`，`full` `41` 工具 / `22,996 B`，MCP 工具税较 v1 压缩 **91.5%–98.3%**），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重字符串载体。
+- **全仓零 panic 生产基线。** Workspace 启用 `panic = "abort"`，严格保持 `0/0/0/0/0` 棘轮（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0`。
 
 ## 核心概念：目标（Goal）与递归自我改进（RSI）
 
@@ -113,10 +114,12 @@ nofy mcp serve --transport http --listen 127.0.0.1:7332 \
 
 ```sh
 bash scripts/check-release.sh
+NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay
 ```
 
-该入口集中检查格式、v2 契约双向闭环与 MCP 字节预算（`scripts/verify-contract.py`）、模块仓库同步（`scripts/verify-module-sync.py`）、18 包依赖边界（`scripts/verify-framework-boundaries.py`）、零 panic/indexing 棘轮（`scripts/verify-lint-ratchets.py`）、平台边界、强杀重启冒烟（`scripts/smoke-kernel.sh`）及全套单测/集成测试。
+`check-release.sh` 集中检查格式、v2 契约双向闭环与 MCP 字节预算（`scripts/verify-contract.py`）、模块仓库同步（`scripts/verify-module-sync.py`）、18 包五层依赖边界（`scripts/verify-framework-boundaries.py`）、`0/0/0/0/0` 零 panic/indexing 棘轮（`scripts/verify-lint-ratchets.py`）、SQLite journal 与平台边界、强杀重启冒烟（`scripts/smoke-kernel.sh`）、全套单测/集成测试以及 L1–L4 确定性 Replay 真实沙盒基准门禁（`scripts/run-benchmarks.py --mode replay`）。
 
+- [冻结基准套件（L1–L4）](benchmarks/文件说明.md)：`nofy.eval/v1` 套件、夹具、PR 确定性重放门禁、实模运行器与客观基线。
 - [模块接入](docs/manual/modules.md)：工厂、插槽、依赖与外部实现。
 - [Session](docs/manual/sessions.md)：策略、分支与生命周期。
 - [MCP](docs/manual/mcp.md)：stdio、Streamable HTTP、位掩码工具集与载荷预算。

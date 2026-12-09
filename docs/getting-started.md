@@ -84,7 +84,7 @@ codex mcp add nofy -- "$PWD/target/debug/nofy" mcp serve \
 
 - [omni 预设](../presets/omni/文件说明.md)是唯一登记的默认源码预设模板；pi 等完整复现预设尚未发布。
 - 模型 API key 通过 [CLI 私有凭据入口](manual/cli.md)单独注入，声明只引用凭据名称。
-- [完整系统示例](../crates/nofy-agent-host/examples)展示原生系统；[操作目录](../crates/nofy-agent-client/contracts/operations.json)提供可发现输入／输出契约。
+- [完整系统示例](../crates/nofy-agent-host/examples)展示原生系统；[契约操作源码](../crates/nofy-protocol/src/operations.rs)（及 `nofy contract export`）提供唯一 `nofy.kernel/v2` 输入／输出契约。
 - 源码归档只交付源码和普通依赖清单，不安装或打包 Python、GCC、库，也不设置包体配额。
 - 可派生进程的终端工具需要显式 [cgroup 委派环境](architecture/process-tree-contract.md)；普通文件工具与 Bash 进程树各有运行前提。
 - 内核 API 是明文 HTTP 并携带 Bearer 令牌，因此 `--listen` 为非回环地址时默认拒绝启动，需显式传 `--allow-non-loopback`；仅应在 TLS 终结代理或隧道之后这样做。
