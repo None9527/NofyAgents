@@ -1,13 +1,13 @@
 //! Standard server assembly helper composing all Layer 4 extensions onto `KernelHost`.
 
 use crate::extensions::{
-    AuthoringExtension, MemoryExtension, SessionTitleExtension, WorkAndSdkExtension,
+    AuthoringExtension, KernelSdkExtension, MemoryExtension, SessionTitleExtension,
 };
 use nofy_agent_eval::EvalGateExtension;
 use nofy_agent_host::{
     HostError, KernelHost, Result, auth::Authorizer, credentials::FileCredentials,
 };
-use nofy_agent_project::repository::ModuleStore;
+use nofy_agent_project::{ProjectStore, TemplateRegistry, repository::ModuleStore};
 use nofy_agent_runtime::{credentials::CredentialProvider, registry::ModuleRegistry};
 use std::{
     path::{Path, PathBuf},
@@ -24,7 +24,7 @@ pub struct ServerOptions {
 }
 
 /// High-level builder that wires `MemoryExtension`, `AuthoringExtension`,
-/// `EvalGateExtension`, `SessionTitleExtension`, and `WorkAndSdkExtension` into
+/// `EvalGateExtension`, `SessionTitleExtension`, and `KernelSdkExtension` into
 /// `KernelHost::builder`.
 pub struct ServerBuilder {
     state_dir: PathBuf,
@@ -111,12 +111,19 @@ impl ServerBuilder {
         .await
         .map_err(|e| HostError::Unavailable(e.to_string()))??;
 
-        let (memory_ext, authoring_ext, eval_gate_ext, module_store) = {
+        let (memory_ext, authoring_ext, eval_gate_ext, project_store, module_store, templates) = {
             let root = canonical_state.clone();
             let preset_dir = self.options.preset_dir.clone();
             let module_dirs = self.options.module_dirs.clone();
             tokio::task::spawn_blocking(
-                move || -> Result<(MemoryExtension, AuthoringExtension, EvalGateExtension, ModuleStore)> {
+                move || -> Result<(
+                    MemoryExtension,
+                    AuthoringExtension,
+                    EvalGateExtension,
+                    ProjectStore,
+                    ModuleStore,
+                    Option<TemplateRegistry>,
+                )> {
                     let memory = MemoryExtension::open(&root)?;
                     let mut authoring = AuthoringExtension::open(&root)?;
                     if let Some(dir) = preset_dir {
@@ -126,15 +133,24 @@ impl ServerBuilder {
                         authoring = authoring.with_module_directory(&repo, &dir)?;
                     }
                     let eval_gate = EvalGateExtension::open(&root)?;
+                    let project_store = authoring.project_store().clone();
                     let module_store = authoring.module_store().clone();
-                    Ok((memory, authoring, eval_gate, module_store))
+                    let templates = authoring.templates().cloned();
+                    Ok((
+                        memory,
+                        authoring,
+                        eval_gate,
+                        project_store,
+                        module_store,
+                        templates,
+                    ))
                 },
             )
             .await
             .map_err(|e| HostError::Unavailable(e.to_string()))??
         };
 
-        let work_sdk_ext = WorkAndSdkExtension::new(module_store);
+        let kernel_sdk_ext = KernelSdkExtension::new(project_store, module_store, templates);
 
         let mut builder = KernelHost::builder(&canonical_state, self.auth);
         if let Some(registry) = self.registry {
@@ -152,7 +168,7 @@ impl ServerBuilder {
             .with_extension(memory_ext)
             .with_extension(authoring_ext)
             .with_extension(eval_gate_ext)
-            .with_extension(work_sdk_ext);
+            .with_extension(kernel_sdk_ext);
         if self.options.enable_session_titles {
             builder = builder.with_extension(SessionTitleExtension::new());
         }

@@ -224,17 +224,6 @@ impl KernelHost {
         // async request executor. No compile/build/restore occurs here.
         collector = tokio::task::spawn_blocking(move || {
             if let Some(catalog) = catalog {
-                for (name, draft) in catalog.data.drafts {
-                    let origin = RetentionOrigin {
-                        kind: "draft".into(),
-                        key: name,
-                        slot: draft.revision.to_string(),
-                    };
-                    match module_walk::collect(&draft.document) {
-                        Ok(modules) => collector.modules(&origin, modules),
-                        Err(_) => collector.opaque(&origin),
-                    }
-                }
                 for (id, publication) in catalog.data.publications {
                     let origin = RetentionOrigin {
                         kind: "publication".into(),

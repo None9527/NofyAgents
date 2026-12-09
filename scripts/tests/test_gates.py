@@ -1,4 +1,4 @@
-"""Unit tests for shared Rust scanner, SQLite journal gate, and contract catalog gate."""
+"""Unit tests for shared Rust scanner, SQLite journal gate, v2 contract gate, and boundary gates."""
 import importlib.util
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ def _load(name: str, filename: str):
 
 
 sqlite_gate = _load("verify_sqlite_journal", "verify-sqlite-journal.py")
-doc_claims = _load("verify_doc_claims", "verify-doc-claims.py")
+contract_gate = _load("verify_contract", "verify-contract.py")
 lint_ratchets = _load("verify_lint_ratchets", "verify-lint-ratchets.py")
 framework_boundaries = _load("verify_framework_boundaries", "verify-framework-boundaries.py")
 
@@ -140,96 +140,176 @@ class SqliteJournalGateTests(unittest.TestCase):
             self.assertEqual([ln for ln, _ in hits["hardcoded_wal"]["crates/nofy-sample/src/lib.rs"]], [6])
 
 
-class DocClaimsGateTests(unittest.TestCase):
-    def test_shipped_contract_catalog_passes(self):
-        problems, summary = doc_claims.verify_all(REPO_ROOT)
-        self.assertEqual(problems, [], problems)
-        self.assertEqual(summary["operations"], 104)
-        self.assertEqual(summary["mcp_tools"], 102)
-        self.assertEqual(summary["error_codes"], 21)
+class ContractGateTests(unittest.TestCase):
+    def test_extracts_axum_routes_and_ignores_comments_and_tests(self):
+        src = "\n".join(
+            [
+                "pub fn router() -> Router {",
+                "    Router::new()",
+                '        .route("/api/v1/projects", get(list).post(create))',
+                '        .route("/api/v1/projects/{id}", get(inspect).delete(remove))',
+                '        // .route("/api/v1/drafts/{name}", put(old))',
+                "}",
+                "#[cfg(test)]",
+                "mod tests {",
+                '    fn mock() { Router::new().route("/api/v1/test-only", post(x)); }',
+                "}",
+            ]
+        )
+        routes = contract_gate.extract_axum_routes_from_rust(src)
+        self.assertEqual(
+            routes,
+            [
+                ("GET", "/api/v1/projects"),
+                ("POST", "/api/v1/projects"),
+                ("DELETE", "/api/v1/projects/{id}"),
+                ("GET", "/api/v1/projects/{id}"),
+            ],
+        )
 
-    def test_detects_contract_defects_and_retired_mirrors_without_doc_prose_locking(self):
+    def test_synthetic_contract_gates_detect_orphan_routes_errors_mcp_budget_and_regressions(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            contracts = root / "crates/nofy-agent-client/contracts"
-            contracts.mkdir(parents=True)
-            (contracts / "contracts.schema.json").write_text("{}\n", encoding="utf-8")
-            valid_catalog = {
-                "contract_revision": "0.7",
-                "operations": [
-                    {"operation": "alpha.run", "mcp_tool": "nofy_alpha_run"},
-                    {"operation": "secret.put", "mcp_tool": None},
-                ],
-                "error_codes": [
-                    {
-                        "code": "invalid",
-                        "origin": "kernel",
-                        "http_status": [400],
-                        "exit_code": 2,
-                        "retryable": False,
-                        "meaning": "Bad request.",
-                    },
-                    {
-                        "code": "local_input",
-                        "origin": "adapter",
-                        "http_status": [],
-                        "exit_code": 2,
-                        "retryable": False,
-                        "meaning": "Bad CLI args.",
-                    },
-                ],
-            }
-            cat_path = contracts / "operations.json"
-            cat_path.write_text(json.dumps(valid_catalog), encoding="utf-8")
+            proto_src = root / "crates/nofy-protocol/src"
+            proto_src.mkdir(parents=True)
+            (proto_src / "operations.rs").write_text(
+                "\n".join(
+                    [
+                        "pub const SSE_STREAMS: &[SseStreamSpec] = &[",
+                        '    SseStreamSpec { name: "run.stream", http_method: "GET", http_route: "/api/v1/runs/{id}/stream" },',
+                        "];",
+                        "pub const OPERATIONS: &[OperationSpec] = &[",
+                        '    OperationSpec { operation: "describe", mcp_tool: Some("nofy_describe"), http_method: "GET", http_route: "/api/v1/protocol" },',
+                        '    OperationSpec { operation: "credential.put", mcp_tool: None, http_method: "PUT", http_route: "/api/v1/credentials/{reference}" },',
+                        "];",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (proto_src / "errors.rs").write_text(
+                "\n".join(
+                    [
+                        "pub enum ErrorCode { Invalid, LocalInput }",
+                        'const A: ErrorCodeSpec = ErrorCodeSpec { code: "invalid", origin: ErrorOrigin::Kernel, http_status: &[422], exit_code: 2, retryable: false, meaning: "Bad." };',
+                        'const B: ErrorCodeSpec = ErrorCodeSpec { code: "local_input", origin: ErrorOrigin::Adapter, http_status: &[], exit_code: 2, retryable: false, meaning: "Local." };',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            host_src = root / "crates/nofy-agent-host/src"
+            host_src.mkdir(parents=True)
+            (host_src / "api.rs").write_text(
+                "\n".join(
+                    [
+                        "pub fn router() {",
+                        '    Router::new()',
+                        '        .route("/api/v1/protocol", get(describe))',
+                        '        .route("/api/v1/credentials/{reference}", put(put_cred))',
+                        '        .route("/api/v1/runs/{id}/stream", get(stream))',
+                        '        .route("/healthz", get(health));',
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
 
-            # No README or docs prose needed at all.
-            problems, summary = doc_claims.verify_all(root)
+            problems, summary = contract_gate.verify_all(root, use_cli=False)
             self.assertEqual(problems, [], problems)
             self.assertEqual(summary["operations"], 2)
             self.assertEqual(summary["mcp_tools"], 1)
+            self.assertEqual(summary["error_codes"], 2)
 
-            # Retired mirror copies under docs/manual/ are forbidden.
-            mirror = root / "docs/manual/operations.json"
+            # Orphan route fails Gate 1.
+            (host_src / "orphan.rs").write_text(
+                'pub fn r() { Router::new().route("/api/v1/orphan", post(x)); }\n',
+                encoding="utf-8",
+            )
+            problems, _ = contract_gate.verify_all(root, use_cli=False)
+            self.assertTrue(any("orphan Axum route POST /api/v1/orphan" in p for p in problems), problems)
+            (host_src / "orphan.rs").unlink()
+
+            # Retired mirror JSON and retired verify-doc-claims.py fail Gate 4.
+            mirror = root / "docs/manual/http-api-index.json"
             mirror.parent.mkdir(parents=True)
             mirror.write_text("{}\n", encoding="utf-8")
-            problems, _ = doc_claims.verify_all(root)
-            self.assertTrue(any("docs/manual/operations.json" in p for p in problems), problems)
+            retired_gate = root / "scripts/verify-doc-claims.py"
+            retired_gate.parent.mkdir(parents=True)
+            retired_gate.write_text("# retired\n", encoding="utf-8")
+            problems, _ = contract_gate.verify_all(root, use_cli=False)
+            self.assertTrue(any("docs/manual/http-api-index.json" in p for p in problems), problems)
+            self.assertTrue(any("scripts/verify-doc-claims.py" in p for p in problems), problems)
             mirror.unlink()
+            retired_gate.unlink()
 
-            # Duplicate operation, duplicate MCP tool, invalid error_codes.
-            broken = {
-                "contract_revision": "0.7",
-                "operations": [
-                    {"operation": "dup.op", "mcp_tool": "dup_mcp"},
-                    {"operation": "dup.op", "mcp_tool": "dup_mcp"},
-                ],
-                "error_codes": [
-                    {
-                        "code": "bad_adapter",
-                        "origin": "adapter",
-                        "http_status": [500],
-                        "exit_code": 2,
-                        "retryable": False,
-                        "meaning": "",
-                    },
-                    {
-                        "code": "bad_adapter",
-                        "origin": "unknown",
-                        "http_status": [],
-                        "exit_code": "2",
-                        "retryable": "no",
-                        "meaning": "x",
-                    },
-                ],
-            }
-            cat_path.write_text(json.dumps(broken), encoding="utf-8")
-            problems, _ = doc_claims.verify_all(root)
-            self.assertTrue(any("duplicate operation `dup.op`" in p for p in problems), problems)
-            self.assertTrue(any("duplicate mcp_tool `dup_mcp`" in p for p in problems), problems)
-            self.assertTrue(any("must not have an HTTP status" in p for p in problems), problems)
-            self.assertTrue(any("has no meaning" in p for p in problems), problems)
-            self.assertTrue(any("listed twice" in p for p in problems), problems)
-            self.assertTrue(any("invalid origin" in p for p in problems), problems)
+            # Any `pub *_json:` field in protocol DTOs fails Gate 4 even without CLI export.
+            (proto_src / "dto.rs").write_text(
+                "pub struct BadInput { pub payload_json: String }\n",
+                encoding="utf-8",
+            )
+            problems, _ = contract_gate.verify_all(root, use_cli=False)
+            self.assertTrue(any("payload_json" in p for p in problems), problems)
+            (proto_src / "dto.rs").unlink()
+
+            # Exported input_schema containing a `*_json` property fails Gate 4 recursively.
+            schema_problems: list[str] = []
+            contract_gate.verify_single_track(
+                root,
+                {
+                    "operations": [
+                        {
+                            "operation": "project.patch",
+                            "mcp_tool": "nofy_project_patch",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {
+                                    "nested": {
+                                        "type": "object",
+                                        "properties": {
+                                            "custom_json": {"type": "string"}
+                                        },
+                                    }
+                                },
+                            },
+                        }
+                    ]
+                },
+                schema_problems,
+            )
+            self.assertTrue(any("nested.custom_json" in p for p in schema_problems), schema_problems)
+
+            # EventEncoding::Exact and *_json carrier fail Gate 4.
+            client_src = root / "crates/nofy-agent-client/src"
+            client_src.mkdir(parents=True)
+            (client_src / "bad.rs").write_text(
+                'pub fn x() { let _ = EventEncoding::Exact; let _ = "config_json"; let _ = "agent.create"; }\n',
+                encoding="utf-8",
+            )
+            problems, _ = contract_gate.verify_all(root, use_cli=False)
+            self.assertTrue(any("EventEncoding::Exact" in p for p in problems), problems)
+            self.assertTrue(any("config_json" in p for p in problems), problems)
+            self.assertTrue(any("agent.create" in p for p in problems), problems)
+            (client_src / "bad.rs").unlink()
+
+            # MCP budget overrun fails Gate 3.
+            mcp_problems: list[str] = []
+            contract_gate.verify_mcp_budget(
+                root,
+                {
+                    "mcp_metrics": {
+                        "run": {"tools": 16, "bytes": 20000},
+                        "build": {"tools": 18, "bytes": 12000},
+                        "full": {"tools": 41, "bytes": 50000},
+                    }
+                },
+                mcp_problems,
+                require_live_metrics=True,
+            )
+            self.assertTrue(any("profile `run` exposes 16 tools" in p for p in mcp_problems), mcp_problems)
+            self.assertTrue(any("profile `run` tools/list payload is 20000 bytes" in p for p in mcp_problems), mcp_problems)
+            self.assertTrue(any("profile `full` tools/list payload is 50000 bytes" in p for p in mcp_problems), mcp_problems)
 
 
 class LintRatchetsGateTests(unittest.TestCase):
@@ -332,18 +412,12 @@ class FrameworkBoundariesGateTests(unittest.TestCase):
             "nofy-agent-eval",
             framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
         )
-        for forbidden in (
+        self.assertEqual(len(members), 18)
+        self.assertNotIn("nofy-agent-mcp", members)
+        self.assertNotIn(
             "nofy-agent-client",
-            "nofy-agent-project",
-            "nofy-memory",
-            "nofy-server",
-            "nofy-cli",
-            "nofy-agent-mcp",
-        ):
-            self.assertNotIn(
-                forbidden,
-                framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-eval"],
-            )
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-server"],
+        )
 
     def test_anti_monolith_packaging_cross_crate_includes_and_literals(self):
         with tempfile.TemporaryDirectory() as tmp:

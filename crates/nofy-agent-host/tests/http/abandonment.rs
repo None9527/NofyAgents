@@ -113,12 +113,17 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             let server = serve(host.router()).await;
             // Enqueue before starting the worker: administrative priority must
             // beat normal automatic recovery of the crash-persisted job.
-            let command = json!({"command_id":"abandon","run_id":"root","command":{"kind":"abandon","reason":"provider outcome unknown; retain evidence","acknowledge_unresolved":true}});
+            let command = json!({
+                "action": "abandon",
+                "reason": "provider outcome unknown; retain evidence",
+                "acknowledge_unresolved": true,
+                "idempotency_key": "abandon"
+            });
             assert_eq!(
                 request(
                     &server,
                     reqwest::Method::POST,
-                    "/api/v1/actions",
+                    "/api/v1/runs/root/control",
                     VIEW,
                     command.clone()
                 )
@@ -127,12 +132,12 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
                 403
             );
             let mut invalid = command.clone();
-            invalid["command"]["acknowledge_unresolved"] = json!(false);
+            invalid["acknowledge_unresolved"] = json!(false);
             assert_eq!(
                 request(
                     &server,
                     reqwest::Method::POST,
-                    "/api/v1/actions",
+                    "/api/v1/runs/root/control",
                     ADMIN,
                     invalid
                 )
@@ -151,13 +156,13 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
                 .await
                 .unwrap()
                 .unwrap();
-            post(&server, "/api/v1/actions", command.clone()).await;
+            control(&server, "root", command.clone()).await;
             let stop = CancellationToken::new();
             let worker_stop = stop.clone();
             let worker_host = host.clone();
             let worker =
                 tokio::spawn(async move { worker_host.run_worker(worker_stop, 1).await.unwrap() });
-            let settled = action_result(&server, "abandon").await;
+            let settled = action_result(&server, "root", "abandon").await;
             assert!(
                 settled["error"].is_null() && settled["outcome"].is_null(),
                 "{settled}"
@@ -168,38 +173,52 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
                 assert!(settled["abandonment"]["child_count"].as_u64().unwrap() > 0);
             }
             let view = outcome(&server, "root").await;
-            assert_eq!(view["run"]["status"], "abandoned");
-            assert_eq!(view["execution"]["status"], "abandoned");
+            assert_eq!(view["job_status"], "abandoned");
+            assert_eq!(view["status"], "abandoned");
+            let current_record = host
+                .store()
+                .execution_record("root")
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                view["execution"]["outcome"],
+                serde_json::to_value(current_record.outcome).unwrap(),
                 serde_json::to_value(original.outcome).unwrap()
             );
             assert_eq!(
-                post(&server, "/api/v1/actions", command.clone()).await,
+                control(&server, "root", command.clone()).await["record"],
                 settled
             );
             assert_eq!(
                 request(
                     &server,
                     reqwest::Method::POST,
-                    "/api/v1/actions",
+                    "/api/v1/runs/root/control",
                     ADMIN,
-                    json!({"command_id":"resume","run_id":"root","command":{"kind":"resume"}})
+                    json!({"action":"resume","idempotency_key":"resume"})
                 )
                 .await
                 .0,
                 409
             );
-            let mut next = serde_json::to_value(
-                host.store()
-                    .managed_run("root")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .request,
-            )
-            .unwrap();
-            next["run_id"] = json!("new-same-thread");
+            let orig_req = host
+                .store()
+                .managed_run("root")
+                .await
+                .unwrap()
+                .unwrap()
+                .request;
+            let mut next = json!({
+                "run_id": "new-same-thread",
+                "thread_id": orig_req.thread_id,
+                "system": orig_req.system,
+                "release": orig_req.release,
+                "program": orig_req.program,
+            });
+            if let Some(input) = orig_req.input {
+                next["text"] = json!(input.text);
+                next["attachments"] = json!(input.attachments);
+            }
             assert_eq!(
                 request(&server, reqwest::Method::POST, "/api/v1/runs", ADMIN, next)
                     .await
@@ -210,9 +229,9 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
                 request(
                     &server,
                     reqwest::Method::POST,
-                    "/api/v1/runs/root/cancel",
+                    "/api/v1/runs/root/control",
                     ADMIN,
-                    json!({"command_id":"after-abandon"})
+                    json!({"action":"cancel","idempotency_key":"after-abandon"})
                 )
                 .await
                 .0,

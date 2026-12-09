@@ -24,82 +24,56 @@ async fn submit(server: &Serving, release: &Value, run: &str, thread: &str, valu
     outcome(server, run).await
 }
 async fn approve(server: &Serving, run: &str, scope: &str) -> Value {
-    let approval = request(
-        server,
-        reqwest::Method::GET,
-        &format!("/api/v1/runs/{run}/approvals"),
-        ADMIN,
-        Value::Null,
-    )
-    .await
-    .1[0]
-        .clone();
+    let rec = recovery(server, run).await;
+    let approval = &rec["approvals"][0];
     assert!(approval["policy_id"].as_str().is_some());
-    post(
+    let approval_id = approval["approval_id"].as_str().unwrap().to_owned();
+    control(
         server,
-        &format!("/api/v1/runs/{run}/approvals"),
-        json!({"request":approval,"allow":true,"scope":scope}),
+        run,
+        json!({"action":"approve","approval_id":approval_id,"allow":true,"scope":scope,"continue_run":false}),
     )
     .await;
-    post(
+    control(
         server,
-        "/api/v1/actions",
-        json!({"command_id":format!("resume-{run}"),"run_id":run,"command":{"kind":"resume"}}),
+        run,
+        json!({"action":"resume","idempotency_key":format!("resume-{run}")}),
     )
     .await;
-    action_result(server, &format!("resume-{run}")).await
+    action_result(server, run, &format!("resume-{run}")).await
 }
 #[tokio::test]
 async fn remembered_thread_rule_survives_restart_is_bounded_and_exactly_revocable() {
     let directory = tempfile::tempdir().unwrap();
     let kernel = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(kernel.router()).await;
-    let imported = post(&server, "/api/v1/import", document()).await;
-    let release = imported["bundle"]["digest"].clone();
+    let release = json!(import_value(&server, document()).await);
     let (stop, worker) = self::worker(&kernel);
     assert_eq!(
-        submit(&server, &release, "first", "same-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "first", "same-thread", 1).await["status"],
         "paused"
     );
-    let accepted = approve(&server, "first", "thread").await;
+    let accepted = approve(&server, "first", "workspace").await;
     assert!(accepted["error"].is_null(), "{accepted}");
     assert_eq!(
-        submit(&server, &release, "second", "same-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "second", "same-thread", 1).await["status"],
         "completed"
     );
-    assert_eq!(
-        submit(&server, &release, "outside", "outside-thread", 99).await["execution"]["status"],
-        "completed"
-    );
-    let original = request(
-        &server,
-        reqwest::Method::GET,
-        "/api/v1/runs/outside",
-        ADMIN,
-        Value::Null,
-    )
-    .await
-    .1;
+    let outside = submit(&server, &release, "outside", "outside-thread", 99).await;
+    assert_eq!(outside["status"], "completed");
     assert!(
-        original
+        outside
             .to_string()
             .contains("outside the declared permission rules"),
-        "{original}"
+        "{outside}"
     );
     assert_eq!(
-        submit(&server, &release, "other", "other-thread", 3).await["execution"]["status"],
+        submit(&server, &release, "other", "other-thread", 3).await["status"],
         "paused"
     );
-    let grants = request(
-        &server,
-        reqwest::Method::GET,
-        "/api/v1/approval-grants",
-        ADMIN,
-        Value::Null,
-    )
-    .await
-    .1;
-    assert_eq!(grants.as_array().unwrap().len(), 1);
+    let grants_resp = post(&server, "/api/v1/policy/inspect", json!({"mode": "grants"})).await;
+    let grants = grants_resp["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1, "{grants_resp}");
     let grant = grants[0].clone();
     stop.cancel();
     worker.await.unwrap();
@@ -109,19 +83,19 @@ async fn remembered_thread_rule_survives_restart_is_bounded_and_exactly_revocabl
     let server = serve(kernel.router()).await;
     let (stop, worker) = self::worker(&kernel);
     assert_eq!(
-        submit(&server, &release, "after-restart", "same-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "after-restart", "same-thread", 1).await["status"],
         "completed"
     );
-    let revoke = json!({"expected_revision":"0","command_id":"revoke-original"});
+    let revoke = json!({"expected_revision":"0","idempotency_key":"revoke-original"});
     let path = format!(
-        "/api/v1/approval-grants/{}/revoke",
+        "/api/v1/policy/grants/{}/revoke",
         grant["grant_id"].as_str().unwrap()
     );
     let first = post(&server, &path, revoke.clone()).await;
     assert_eq!(first["active"], false);
     assert_eq!(post(&server, &path, revoke).await, first);
     assert_eq!(
-        submit(&server, &release, "after-revoke", "same-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "after-revoke", "same-thread", 1).await["status"],
         "paused"
     );
     stop.cancel();
@@ -146,66 +120,45 @@ async fn remembered_policy_never_approves_another_policy_namespace() {
         .as_array_mut()
         .unwrap()
         .push(r("second-rules"));
-    let imported = post(&server, "/api/v1/import", source).await;
-    let release = imported["bundle"]["digest"].clone();
+    let release = json!(import_value(&server, source).await);
     let (stop, worker) = self::worker(&kernel);
     assert_eq!(
-        submit(&server, &release, "double", "double-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "double", "double-thread", 1).await["status"],
         "paused"
     );
     let mut identities = Vec::new();
-    for (index, scope) in ["thread", "once"].into_iter().enumerate() {
-        let requests = request(
-            &server,
-            reqwest::Method::GET,
-            "/api/v1/runs/double/approvals",
-            ADMIN,
-            Value::Null,
-        )
-        .await
-        .1;
-        assert_eq!(requests.as_array().unwrap().len(), 1, "{requests}");
+    for (index, scope) in ["workspace", "once"].into_iter().enumerate() {
+        let rec = recovery(&server, "double").await;
+        let requests = rec["approvals"].as_array().unwrap();
+        assert_eq!(requests.len(), 1, "{rec}");
         identities.push(requests[0]["policy_id"].clone());
-        post(
+        let approval_id = requests[0]["approval_id"].as_str().unwrap().to_owned();
+        control(
             &server,
-            "/api/v1/runs/double/approvals",
-            json!({"request":requests[0],"allow":true,"scope":scope}),
+            "double",
+            json!({"action":"approve","approval_id":approval_id,"allow":true,"scope":scope,"continue_run":false}),
         )
         .await;
         let id = format!("double-resume-{index}");
-        post(
+        control(
             &server,
-            "/api/v1/actions",
-            json!({"command_id":id,"run_id":"double","command":{"kind":"resume"}}),
+            "double",
+            json!({"action":"resume","idempotency_key":id}),
         )
         .await;
-        let action = action_result(&server, &id).await;
+        let action = action_result(&server, "double", &id).await;
         assert!(action["error"].is_null(), "{action}");
         if index == 0 {
-            assert_eq!(
-                outcome(&server, "double").await["execution"]["status"],
-                "paused"
-            );
+            assert_eq!(outcome(&server, "double").await["status"], "paused");
         }
     }
     assert_ne!(identities[0], identities[1]);
+    assert_eq!(outcome(&server, "double").await["status"], "completed");
     assert_eq!(
-        outcome(&server, "double").await["execution"]["status"],
-        "completed"
-    );
-    assert_eq!(
-        submit(&server, &release, "double-next", "double-thread", 1).await["execution"]["status"],
+        submit(&server, &release, "double-next", "double-thread", 1).await["status"],
         "paused"
     );
-    let pending = request(
-        &server,
-        reqwest::Method::GET,
-        "/api/v1/runs/double-next/approvals",
-        ADMIN,
-        Value::Null,
-    )
-    .await
-    .1;
+    let pending = recovery(&server, "double-next").await["approvals"].clone();
     assert_eq!(pending[0]["policy_id"], identities[1]);
     stop.cancel();
     worker.await.unwrap();

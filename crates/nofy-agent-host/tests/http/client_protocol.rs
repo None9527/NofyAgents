@@ -6,7 +6,7 @@ use nofy_agent_runtime::events::{EventEnvelope, EventScope, RunEvent};
 async fn frame(server: &Serving, after: &str, resume: Option<&str>) -> String {
     let mut request = reqwest::Client::new()
         .get(format!(
-            "{}/api/v1/runs/exact-run/stream?encoding=exact&after={after}&limit=1",
+            "{}/api/v1/runs/exact-run/stream?after={after}&limit=1",
             server.url
         ))
         .bearer_auth(VIEW);
@@ -75,26 +75,31 @@ async fn exact_http_events_preserve_u64_resume_and_native_compatibility() {
         let server = &server;
         async move { request(server, reqwest::Method::GET, &path, VIEW, Value::Null).await }
     };
-    let (status, native) = get("/api/v1/runs/exact-run/events?limit=1".into()).await;
-    assert_eq!(status, 200);
-    assert_eq!(native["events"][0]["cursor"].as_u64(), Some(first));
-    assert_eq!(native.as_object().unwrap().len(), 1);
-    let (status, exact) = get("/api/v1/runs/exact-run/events?encoding=exact&limit=1".into()).await;
-    assert_eq!(status, 200);
-    assert_eq!(exact["protocol"], "nofy.events/v1");
-    assert_eq!(exact["next_cursor"], first.to_string());
-    assert_eq!(exact["events"][0]["cursor"], first.to_string());
-    let decoded: Value =
-        serde_json::from_str(exact["events"][0]["event_json"].as_str().unwrap()).unwrap();
-    assert_eq!(decoded, native["events"][0]);
-    assert_eq!(decoded["timestamp_ms"].as_u64(), Some(u64::MAX));
+    // Retired v1 /events endpoint returns 404.
+    assert_eq!(get("/api/v1/runs/exact-run/events".into()).await.0, 404);
+    // Retired encoding=exact query parameter is rejected.
+    assert_eq!(
+        get("/api/v1/runs/exact-run/stream?encoding=exact".into())
+            .await
+            .0,
+        400
+    );
+    let (status, page) =
+        get("/api/v1/runs/exact-run/wait?mode=events&limit=1&timeout_ms=50".into()).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["mode"], "events");
+    assert_eq!(page["next_cursor"], first.to_string());
+    assert_eq!(page["events"][0]["cursor"].as_u64(), Some(first));
+    assert_eq!(page["events"][0]["timestamp_ms"].as_u64(), Some(u64::MAX));
+    assert!(page["events"][0].get("event_json").is_none());
     let (_, next) = get(format!(
-        "/api/v1/runs/exact-run/events?encoding=exact&after={first}&limit=1"
+        "/api/v1/runs/exact-run/wait?mode=events&after={first}&limit=1&timeout_ms=50"
     ))
     .await;
-    assert_eq!(next["events"][0]["cursor"], (first + 1).to_string());
+    assert_eq!(next["events"][0]["cursor"].as_u64(), Some(first + 1));
+    assert_eq!(next["next_cursor"], (first + 1).to_string());
     let (_, empty) = get(format!(
-        "/api/v1/runs/exact-run/events?encoding=exact&after={}",
+        "/api/v1/runs/exact-run/wait?mode=events&after={}&timeout_ms=50",
         first + 1
     ))
     .await;
@@ -109,26 +114,20 @@ async fn exact_http_events_preserve_u64_resume_and_native_compatibility() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(first_data, exact["events"][0]);
+    assert_eq!(first_data, page["events"][0]);
     // A disconnected reader catches up exclusively; the header overrides after.
     let resumed = frame(&server, "0", Some(&first.to_string())).await;
     assert!(resumed.contains(&format!("id: {}", first + 1)));
     for query in [
-        "encoding=unknown",
-        "encoding=exact&after=01",
-        "encoding=exact&after=9223372036854775808",
-        "encoding=exact&limit=0",
+        "mode=unknown",
+        "mode=events&after=01",
+        "mode=events&after=9223372036854775808",
+        "mode=events&limit=0",
     ] {
-        assert!(
-            [400, 422].contains(
-                &get(format!("/api/v1/runs/exact-run/events?{query}"))
-                    .await
-                    .0
-            )
-        );
+        assert!([400, 422].contains(&get(format!("/api/v1/runs/exact-run/wait?{query}")).await.0));
     }
     assert_eq!(
-        get("/api/v1/runs/missing/events?encoding=exact".into())
+        get("/api/v1/runs/missing/wait?mode=events&timeout_ms=50".into())
             .await
             .0,
         404
@@ -137,7 +136,7 @@ async fn exact_http_events_preserve_u64_resume_and_native_compatibility() {
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/exact-run/events?encoding=exact",
+            "/api/v1/runs/exact-run/wait?mode=events",
             "wrong",
             Value::Null
         )
@@ -149,7 +148,7 @@ async fn exact_http_events_preserve_u64_resume_and_native_compatibility() {
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/exact-run/stream?encoding=exact",
+            "/api/v1/runs/exact-run/stream",
             "wrong",
             Value::Null
         )
@@ -173,8 +172,33 @@ async fn protocol_discovery_and_session_receipts_preserve_server_authority() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(contract["protocol"], "nofy.client/v1");
+    assert_eq!(contract["protocol"], "nofy.kernel/v2");
     assert_eq!(contract["transports"], json!(["http-sse"]));
+    assert!(contract["operations"].as_array().unwrap().len() >= 25);
+    assert_eq!(contract["sse_streams"].as_array().unwrap().len(), 2);
+    // Empty query parameters are tolerated, and toolset filtering works.
+    let (status_empty, _) = request(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/protocol?toolset=&group=&include_details=",
+        VIEW,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status_empty, 200);
+    let (status_run, run_contract) = request(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/protocol?toolset=run",
+        VIEW,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status_run, 200);
+    assert!(
+        run_contract["operations"].as_array().unwrap().len()
+            < contract["operations"].as_array().unwrap().len()
+    );
     assert_eq!(
         request(
             &server,
@@ -188,12 +212,22 @@ async fn protocol_discovery_and_session_receipts_preserve_server_authority() {
         401
     );
     let release = import(&server, &document("http://127.0.0.1:9")).await;
-    let command = json!({"session_id":"exact-session","command_id":"stable-start","expected_session_revision":null,"request_json":serde_json::to_string(&run(&release,"receipt-run")).unwrap(),"labels":{}});
+    let command = json!({
+        "session_id": "exact-session",
+        "run_id": "receipt-run",
+        "system": "portable-assistant",
+        "release": release,
+        "program": "chat",
+        "text": "hello",
+        "attachments": [],
+        "labels": {},
+        "idempotency_key": "stable-start"
+    });
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions/start",
+            "/api/v1/sessions/send",
             VIEW,
             command.clone()
         )
@@ -201,30 +235,33 @@ async fn protocol_discovery_and_session_receipts_preserve_server_authority() {
         .0,
         403
     );
-    let receipt = post(&server, "/api/v1/sessions/start", command.clone()).await;
+    let receipt = post(&server, "/api/v1/sessions/send", command.clone()).await;
+    assert_eq!(receipt["created"], true);
     assert_eq!(receipt["phase"], "applied");
     assert_eq!(receipt["session_revision"], "0");
-    assert_eq!(
-        receipt,
-        post(&server, "/api/v1/sessions/start", command.clone()).await
-    );
+    assert!(receipt["session"].get("native_view_json").is_none());
+    let replayed = post(&server, "/api/v1/sessions/send", command.clone()).await;
+    assert_eq!(replayed["created"], false);
+    assert_eq!(replayed["request_digest"], receipt["request_digest"]);
+    assert_eq!(replayed["session"], receipt["session"]);
     let (status, readback) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/sessions/exact-session/commands/stable-start",
+        "/api/v1/sessions/exact-session?view=command&command_id=stable-start",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(receipt, readback);
+    assert_eq!(readback["request_digest"], receipt["request_digest"]);
+    assert_eq!(readback["session"], receipt["session"]);
     let mut changed = command;
     changed["labels"] = json!({"changed":"payload"});
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions/start",
+            "/api/v1/sessions/send",
             ADMIN,
             changed
         )

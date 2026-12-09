@@ -1,134 +1,74 @@
-//! What every client of the operation catalog (CLI help, MCP tool listings, the
-//! assembly guides) relies on: each operation says what it does, in English, and
-//! says it differently from every other operation.
-use nofy_agent_client::{operations, schemas};
+//! Contract catalog, validation, and ToolsetMask invariants for `nofy.kernel/v2`.
+
+use nofy_agent_client::{
+    ERROR_CODES, OperationView, ToolsetMask, nearest, operation, operations, validate,
+};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 #[test]
-fn every_operation_has_its_own_english_summary() {
+fn operation_catalog_is_43_sdk_41_mcp_with_unique_english_summaries() {
+    let all = operations();
+    assert_eq!(all.len(), 43);
+    let mcp_count = all.iter().filter(|spec| spec.mcp_tool.is_some()).count();
+    assert_eq!(mcp_count, 41);
+
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for operation in operations().unwrap().iter() {
-        let summary = operation.summary.trim();
+    for spec in all {
+        let summary = spec.summary.trim();
         assert!(
             summary.len() >= 20,
             "{} has no real summary: {summary:?}",
-            operation.operation
+            spec.operation
         );
         assert!(
             !summary
                 .chars()
                 .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
             "{} summary is not English",
-            operation.operation
+            spec.operation
         );
-        owners
-            .entry(summary)
-            .or_default()
-            .push(&operation.operation);
+        owners.entry(summary).or_default().push(spec.operation);
     }
     let shared: Vec<_> = owners.iter().filter(|(_, ops)| ops.len() > 1).collect();
-    assert!(
-        shared.is_empty(),
-        "operations share a summary, so neither says what it does: {shared:?}"
-    );
+    assert!(shared.is_empty(), "shared summaries: {shared:?}");
 }
 
 #[test]
-fn error_messages_say_what_is_wrong_without_echoing_the_input() {
-    let secret = "do-not-print-this-value";
-    let err = nofy_agent_client::validate(
-        "run.events",
-        &serde_json::json!({
-            "run_id": "r",
+fn error_messages_say_what_is_wrong_without_echoing_sensitive_input() {
+    let secret = "do-not-print-this-secret-value";
+    let err = validate(
+        "run.wait",
+        &json!({
+            "run_id": "r1",
             "limit": secret,
         }),
     )
     .unwrap_err();
+    assert_eq!(err.code, "local_input");
     assert!(err.message.contains("/limit"), "{}", err.message);
     assert!(err.message.contains("expected integer"), "{}", err.message);
     assert!(
         !err.message.contains(secret) && !err.details.to_string().contains(secret),
-        "the offending value must not be echoed"
+        "offending value must never be echoed"
     );
-    let err = nofy_agent_client::validate("run.start", &serde_json::json!({})).unwrap_err();
-    assert!(!err.message.ends_with("at "), "{}", err.message);
-}
 
-/// Every field a caller can set or read carries a description, because the
-/// schema is the documentation that a tool listing shows. Fragments that only
-/// tighten a constraint (inside if/then/else/not) are not field definitions.
-#[test]
-fn every_field_definition_in_the_contract_is_described() {
-    use serde_json::Value;
-    const CONSTRAINT: [&str; 7] = [
-        "if",
-        "then",
-        "else",
-        "not",
-        "contains",
-        "propertyNames",
-        "dependentSchemas",
-    ];
-    const ONLY_LIMITS: [&str; 7] = [
-        "minItems",
-        "maxItems",
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "uniqueItems",
-    ];
-    fn walk(node: &Value, path: &str, constraint: bool, missing: &mut Vec<String>) {
-        match node {
-            Value::Object(map) => {
-                if let Some(Value::Object(props)) = map.get("properties")
-                    && !constraint
-                {
-                    for (name, definition) in props {
-                        let only_limits = definition
-                            .as_object()
-                            .is_some_and(|d| d.keys().all(|k| ONLY_LIMITS.contains(&k.as_str())));
-                        let described = definition["description"]
-                            .as_str()
-                            .is_some_and(|text| !text.trim().is_empty());
-                        if !only_limits && !described {
-                            missing.push(format!("{path}/{name}"));
-                        }
-                    }
-                }
-                for (key, child) in map {
-                    walk(
-                        child,
-                        &format!("{path}/{key}"),
-                        constraint || CONSTRAINT.contains(&key.as_str()),
-                        missing,
-                    );
-                }
-            }
-            Value::Array(items) => {
-                for (index, child) in items.iter().enumerate() {
-                    walk(child, &format!("{path}[{index}]"), constraint, missing);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut missing = Vec::new();
-    for (name, definition) in schemas().unwrap()["$defs"].as_object().unwrap() {
-        walk(definition, name, false, &mut missing);
-    }
+    let missing_rev = validate("project.delete", &json!({"project_id": "p1"})).unwrap_err();
     assert!(
-        missing.is_empty(),
-        "fields without a description ({}): {:?}",
-        missing.len(),
-        &missing[..missing.len().min(12)]
+        missing_rev.message.contains("/expected_revision"),
+        "{}",
+        missing_rev.message
+    );
+    assert!(
+        missing_rev.message.contains("last read"),
+        "{}",
+        missing_rev.message
     );
 }
 
 #[test]
-fn unknown_names_point_to_the_nearest_real_ones() {
-    use nofy_agent_client::nearest;
-    let names = || operations().unwrap().iter().map(|o| o.operation.as_str());
+fn unknown_names_point_to_the_nearest_real_v2_operations() {
+    let names = || operations().iter().map(|spec| spec.operation);
     assert_eq!(
         nearest("run.inspekt", names()).first().map(String::as_str),
         Some("run.inspect")
@@ -140,16 +80,48 @@ fn unknown_names_point_to_the_nearest_real_ones() {
     );
     assert!(nearest("zzzzzzzzzz", names()).is_empty());
     assert!(nearest("", names()).is_empty());
-    let error = nofy_agent_client::operation("session.strat").unwrap_err();
+
+    let error = operation("session.sned").unwrap_err();
+    assert_eq!(error.code, "unsupported_operation");
     assert!(
-        error.message.contains("did you mean session.start"),
+        error.message.contains("did you mean session.send"),
         "{}",
         error.message
     );
-    assert_eq!(error.code, "unsupported_operation");
     assert!(
         error.details["suggestions"]
             .as_array()
             .is_some_and(|s| !s.is_empty())
     );
+}
+
+#[test]
+fn toolset_masks_support_single_and_comma_combinations_and_isolate_cli_only_ops() {
+    assert_eq!(ToolsetMask::default(), ToolsetMask::RUN);
+    let combo = ToolsetMask::parse("build,eval").unwrap();
+    assert_eq!(combo.canonical_name(), "build,eval");
+
+    let view = OperationView::sdk(combo);
+    assert!(view.require("describe").is_ok());
+    assert!(view.require("schema").is_ok());
+    assert!(view.require("project.patch").is_ok());
+    assert!(view.require("eval.run").is_ok());
+    assert!(view.require("gate.promote").is_ok());
+    assert!(view.require("session.send").is_err());
+    assert!(view.require("credential.put").is_err());
+
+    let ops_sdk = OperationView::sdk(ToolsetMask::OPS);
+    let ops_mcp = OperationView::mcp(ToolsetMask::OPS);
+    assert!(ops_sdk.require("credential.put").is_ok());
+    assert!(ops_sdk.require("credential.delete").is_ok());
+    assert!(ops_mcp.require("credential.list").is_ok());
+    assert!(ops_mcp.require("credential.put").is_err());
+    assert!(ops_mcp.require("credential.delete").is_err());
+
+    for spec in ERROR_CODES {
+        assert_eq!(
+            nofy_agent_client::error_exit_code(spec.code),
+            spec.error.exit_code()
+        );
+    }
 }

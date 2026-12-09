@@ -71,13 +71,13 @@ async fn page(server: &Serving) -> Value {
     let (status, value) = request(
         server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/recovery/hooks",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200, "{value}");
-    value
+    value["reconciliation"]["hooks"].clone()
 }
 async fn submit(
     host: &KernelHost,
@@ -112,10 +112,11 @@ async fn submit(
         })
     };
     let registry = compiled.registry().clone();
-    let release = post(server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
+    let release = import_value(server, doc).await;
     let mut body = json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"});
     if !child {
-        body["input"] = json!({"text":"finish","attachments":[]});
+        body["text"] = json!("finish");
+        body["attachments"] = json!([]);
     }
     post(server, "/api/v1/runs", body).await;
     (registry, scope)
@@ -154,16 +155,13 @@ async fn hook_permission_pause_requires_original_approval_and_is_not_an_effect_t
         .as_array_mut()
         .unwrap()
         .push(json!({"reference":r("approval"),"factory":"policy.approval","config":{}}));
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
-    post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute","input":{"text":"finish","attachments":[]}})).await;
+    let release = import_value(&server, doc).await;
+    post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute","text":"finish","attachments":[]})).await;
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "paused");
     assert_eq!(values(&counts), [0, 0, 0]);
     assert!(
         page(&server).await["targets"]
@@ -171,33 +169,35 @@ async fn hook_permission_pause_requires_original_approval_and_is_not_an_effect_t
             .unwrap()
             .is_empty()
     );
-    let (status, approvals) = request(
+    let (status, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/approvals",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(approvals.as_array().unwrap().len(), 1, "{approvals}");
+    let approvals = rec["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1, "{rec}");
     assert_eq!(approvals[0]["call"]["name"], "close_effect");
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
     let (status, _) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runs/root/approvals",
+        "/api/v1/runs/root/control",
         ADMIN,
-        json!({"request":approvals[0],"allow":true}),
+        json!({"action":"approve","approval_id":approval_id,"allow":true,"continue_run":false}),
     )
     .await;
-    assert_eq!(status, 204);
-    post(
+    assert_eq!(status, 200);
+    control(
         &server,
-        "/api/v1/actions",
-        json!({"run_id":"root","command_id":"approve-hook","command":{"kind":"resume"}}),
+        "root",
+        json!({"action":"resume","idempotency_key":"approve-hook"}),
     )
     .await;
-    let result = action_result(&server, "approve-hook").await;
+    let result = action_result(&server, "root", "approve-hook").await;
     assert!(result["error"].is_null(), "{result}");
     assert!(result["outcome"]["Completed"].is_object(), "{result}");
     assert_eq!(values(&counts), [1, 1, 0]);
@@ -239,13 +239,13 @@ async fn approval_decision_continues_the_waiting_hook_workflow() {
             "config":{"document":graph,"bindings":{"effect":"tool_pack","approval":"policy"}},
             "dependencies":{"effect":r("close-tool"),"approval":r("approval")}}),
     ]);
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
+    let release = import_value(&server, doc).await;
     post(
         &server,
         "/api/v1/runs",
         json!({"run_id":"root","thread_id":"thread",
         "system":"model-evidence","release":release,"program":"execute",
-        "input":{"text":"finish","attachments":[]}}),
+        "text":"finish","attachments":[]}),
     )
     .await;
     let stop = CancellationToken::new();
@@ -254,29 +254,28 @@ async fn approval_decision_continues_the_waiting_hook_workflow() {
         async move { host.run_worker(stop, 2).await.unwrap() }
     });
     let paused = outcome(&server, "root").await;
-    assert_eq!(
-        paused["execution"]["outcome"]["Paused"]["reason"]["kind"],
-        "hook_workflow_paused"
-    );
+    assert_eq!(paused["outcome"]["reason"]["kind"], "hook_workflow_paused");
     assert_eq!(values(&counts), [0, 0, 0]);
-    let (_, approvals) = request(
+    let (_, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/approvals",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(approvals.as_array().unwrap().len(), 1);
+    let approvals = rec["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
     let (status, _) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runs/root/approvals",
+        "/api/v1/runs/root/control",
         ADMIN,
-        json!({"request":approvals[0],"allow":true,"continue_run":true}),
+        json!({"action":"approve","approval_id":approval_id,"allow":true,"continue_run":true}),
     )
     .await;
-    assert_eq!(status, 204);
+    assert_eq!(status, 200);
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let (_, row) = request(
@@ -319,7 +318,7 @@ async fn workflow_fact_hook_recovers_against_its_original_graph_checkpoint() {
         .unwrap()
         .registry()
         .clone();
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
+    let release = import_value(&server, doc).await;
     post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"})).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
@@ -336,13 +335,13 @@ async fn workflow_fact_hook_recovers_against_its_original_graph_checkpoint() {
     let target = page(&server).await;
     assert_eq!(target["targets"].as_array().unwrap().len(), 1, "{target}");
     assert_eq!(target["targets"][0]["event"]["name"], "workflow_start");
-    post(&server, "/api/v1/actions", json!({"command_id":"graph-hook","run_id":"root","command":{"kind":"reconcile_hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}})).await;
+    control(&server, "root", json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"graph-hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-    let done = action_result(&server, "graph-hook").await;
+    let done = action_result(&server, "root", "graph-hook").await;
     assert!(done["error"].is_null(), "{done}");
     assert!(done["outcome"]["Completed"].is_object(), "{done}");
     assert_eq!(values(&counts), [1, 1, 1]);
@@ -464,12 +463,12 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
             assert_eq!(budget.used.tool_calls, 0);
             assert_eq!(budget.reserved.tool_calls, 1);
         }
-        let command = json!({"command_id":"resolve","run_id":"root","command":{"kind":"reconcile_hook","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}});
+        let command = json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"resolve","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}});
         assert_eq!(
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/actions",
+                "/api/v1/runs/root/control",
                 VIEW,
                 command.clone()
             )
@@ -477,14 +476,14 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
             .0,
             403
         );
-        let accepted = post(&server, "/api/v1/actions", command.clone()).await;
-        assert!(!accepted["finished"].as_bool().unwrap());
+        let accepted = control(&server, "root", command.clone()).await;
+        assert!(!accepted["record"]["finished"].as_bool().unwrap());
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let worker_host = host.clone();
         let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-        let finished = action_result(&server, "resolve").await;
+        let finished = action_result(&server, "root", "resolve").await;
         assert!(finished["error"].is_null(), "{finished}");
         assert!(finished["outcome"]["Completed"].is_object(), "{finished}");
         assert_eq!(values(&counts), [1, 1, 0]);
@@ -494,7 +493,7 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(post(&server, "/api/v1/actions", command).await, finished);
+        assert_eq!(control(&server, "root", command).await["record"], finished);
         let current = host
             .store()
             .execution_record("root")
@@ -542,10 +541,7 @@ async fn known_hook_gate_keeps_its_tool_receipt_and_does_not_repeat_http() {
         let stopped = stop.clone();
         let worker_host = host.clone();
         let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-        assert_eq!(
-            outcome(&server, "root").await["execution"]["status"],
-            "paused"
-        );
+        assert_eq!(outcome(&server, "root").await["status"], "paused");
         let target = page(&server).await;
         assert_eq!(target["targets"][0]["ticket"]["kind"], "gate", "{target}");
         let before = if let Some(scope) = &scope {
@@ -553,8 +549,8 @@ async fn known_hook_gate_keeps_its_tool_receipt_and_does_not_repeat_http() {
         } else {
             None
         };
-        post(&server,"/api/v1/actions",json!({"command_id":"gate","run_id":"root","command":{"kind":"reconcile_hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}})).await;
-        let done = action_result(&server, "gate").await;
+        control(&server, "root", json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"gate","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
+        let done = action_result(&server, "root", "gate").await;
         assert!(done["error"].is_null(), "{done}");
         assert!(done["outcome"]["Completed"].is_object(), "{done}");
         assert_eq!(values(&counts), [1, 1, 0]);
@@ -601,13 +597,13 @@ async fn original_child_hook_effect_settles_and_resumes_its_workflow_without_new
         assert_eq!(target["targets"].as_array().unwrap().len(), 1, "{target}");
         assert_ne!(target["targets"][0]["event"]["scope"]["run_id"], "root");
         let before = host.store().children("root").await.unwrap();
-        post(&server,"/api/v1/actions",json!({"command_id":"child-hook","run_id":"root","command":{"kind":"reconcile_hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}})).await;
+        control(&server, "root", json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"child-hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let worker_host = host.clone();
         let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-        let done = action_result(&server, "child-hook").await;
+        let done = action_result(&server, "root", "child-hook").await;
         assert!(done["error"].is_null(), "{done}");
         assert!(done["outcome"]["Completed"].is_object(), "{done}");
         assert_eq!(values(&counts), [1, 1, 1]);

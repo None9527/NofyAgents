@@ -15,6 +15,80 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc};
 
+struct TestDriverBinding(nofy_agent_runtime::tasks::Drivers);
+impl nofy_agent_runtime::context::ContextBinding for TestDriverBinding {
+    fn bind(&self, context: &mut RunContext) -> Result<(), Error> {
+        context.capabilities.insert(self.0.clone());
+        Ok(())
+    }
+}
+struct TestScopeTool;
+#[async_trait::async_trait]
+impl nofy_tool::runtime::ToolDispatch for TestScopeTool {
+    fn is_resumable(&self) -> bool {
+        true
+    }
+    fn recovery_identity(&self) -> Option<String> {
+        Some("test-scope-tool/v1".into())
+    }
+    async fn call(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        args: Value,
+        ctx: nofy_tool::runtime::ToolCallContext,
+    ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
+        let res = async {
+            let scope = ctx
+                .get::<nofy_agent_runtime::tasks::Scope>()
+                .ok_or_else(|| Error::Composition("task scope unavailable".into()))?;
+            match args.get("action").and_then(Value::as_str).unwrap_or("") {
+                "spawn" => {
+                    scope
+                        .spawn(
+                            args["task_id"].as_str().unwrap(),
+                            args["tool"].as_str().unwrap(),
+                            args["arguments"].clone(),
+                            &ctx,
+                        )
+                        .await
+                }
+                "poll" => scope.read(args["task_id"].as_str(), 0).await,
+                "wait" => {
+                    scope
+                        .read(
+                            args["task_id"].as_str(),
+                            args.get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(60000),
+                        )
+                        .await
+                }
+                "cancel" => scope.cancel(args["task_id"].as_str().unwrap()).await,
+                "list" => scope.read(None, 0).await,
+                _ => Err(Error::Tool("unknown task action".into())),
+            }
+        }
+        .await;
+        nofy_tool::runtime::terminal_only(
+            res.map(|v| nofy_tool::runtime::TypedToolOutput::from_value(id, v))
+                .map_err(|e| nofy_tool::runtime::ToolError::custom("test_tasks", e.to_string())),
+        )
+    }
+}
+fn test_scope_tool_pack() -> ToolCatalog {
+    let mut pack = ToolCatalog::new();
+    pack.insert(ToolEntry {
+        definition: nofy_tool::types::ToolDefinition::function(
+            "agent_tasks",
+            Some("test scope tool"),
+            json!({"type": "object"}),
+        ),
+        dispatch: Arc::new(TestScopeTool),
+    })
+    .unwrap();
+    pack
+}
+
 fn context() -> RunContext {
     RunContext::new("duplex-thread", "root")
 }
@@ -231,22 +305,17 @@ fn fixture(duplex: bool) -> Fixture {
     children
         .insert(child.agent.as_tool("child", "deterministic child"))
         .unwrap();
-    let resource = TasksResourceFactory
-        .build(
-            &json!({}),
-            &BTreeMap::from([("children".into(), ModuleInstance::ToolPack(children))]),
-        )
-        .unwrap();
-    let deps = BTreeMap::from([("tasks".into(), resource)]);
     install(
         &mut registry,
         "tasks",
-        TasksToolFactory.build(&json!({}), &deps).unwrap(),
+        ModuleInstance::ToolPack(test_scope_tool_pack()),
     );
     install(
         &mut registry,
         "binding",
-        TasksBindingFactory.build(&json!({}), &deps).unwrap(),
+        ModuleInstance::Binding(Arc::new(TestDriverBinding(
+            nofy_agent_runtime::tasks::Drivers(children),
+        ))),
     );
     let compiled = compile_agent(serde_json::from_value(json!({
         "name":"parent", "model":reference("parent-model"), "prompt":reference("prompt"),

@@ -4,9 +4,9 @@ async fn inspect(server: &Serving, objects: Value) -> Value {
     let (status, value) = request(
         server,
         reqwest::Method::POST,
-        "/api/v1/loader/references",
+        "/api/v1/resources/inspect",
         VIEW,
-        json!({"objects":objects,"sample_limit":2}),
+        json!({"kind": "loader", "action": "references", "params": {"objects": objects, "sample_limit": 2}}),
     )
     .await;
     assert_eq!(status, 200, "{value}");
@@ -27,8 +27,8 @@ async fn reference_views_cover_drafts_unapplied_publications_jobs_and_execution_
     let objects = json!([{"kind":"artifact","digest":digest}]);
     let absent = inspect(&server, objects.clone()).await;
     assert_eq!(absent["references"][0]["state"], "not_observed");
-    let publication = post(&server, "/api/v1/import", source.clone()).await;
-    let release = publication["bundle"]["digest"].as_str().unwrap();
+    let publication = publish_doc(&server, source.clone()).await;
+    let release = publication["release"].as_str().unwrap();
     let first = inspect(&server, objects.clone()).await;
     assert_eq!(first["references"][0]["counts"]["publication"], 1);
     // No apply has occurred; every publication is retained, not only active.
@@ -43,17 +43,9 @@ async fn reference_views_cover_drafts_unapplied_publications_jobs_and_execution_
             .active
             .is_empty()
     );
-    kernel
-        .control()
-        .save_draft("draft", None, serde_json::from_value(source).unwrap())
-        .await
-        .unwrap();
-    let drafted = inspect(&server, objects.clone()).await;
-    assert_eq!(drafted["references"][0]["counts"]["draft"], 1);
     post(&server, "/api/v1/runs", run(release, "reference-run")).await;
     let queued = inspect(&server, objects.clone()).await;
     assert_eq!(queued["references"][0]["counts"]["job"], 1);
-    assert_eq!(queued["references"][0]["more_samples"], true);
     assert_eq!(
         queued["references"][0]["samples"].as_array().unwrap().len(),
         2
@@ -67,6 +59,14 @@ async fn reference_views_cover_drafts_unapplied_publications_jobs_and_execution_
     let finished = inspect(&server, objects.clone()).await;
     assert_eq!(finished["references"][0]["counts"]["execution"], 1);
     assert_eq!(finished["references"][0]["counts"]["checkpoint"], 1);
+    assert_eq!(finished["references"][0]["more_samples"], true);
+    assert_eq!(
+        finished["references"][0]["samples"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(finished["runtime"]["opaque_compositions"], 0);
     assert!(!finished.to_string().contains("main.py"));
     assert!(!finished.to_string().contains("import json"));
@@ -76,8 +76,8 @@ async fn reference_views_cover_drafts_unapplied_publications_jobs_and_execution_
         finished["runtime"]["fingerprint"]
     );
     assert_eq!(
-        outcome(&server, "reference-run").await["execution"]["outcome"],
-        outcome_before["execution"]["outcome"]
+        outcome(&server, "reference-run").await["outcome"],
+        outcome_before["outcome"]
     );
     stop.cancel();
     worker.await.unwrap();
@@ -123,36 +123,24 @@ async fn invalid_draft_and_opaque_checkpoint_are_unknown_not_absent_and_invalid_
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/loader/references",
+                "/api/v1/resources/inspect",
                 VIEW,
-                json!({"objects":objects})
+                json!({"kind": "loader", "action": "references", "params": {"objects": objects}})
             )
             .await
             .0,
             422
         );
     }
-    let mut draft = document(&Value::Null, json!({"bundle":package(2)}));
-    draft["modules"][1]["factory"] = json!("resource.process_locked");
-    draft["modules"][1]["config"] = json!({});
-    // The control-plane draft API deliberately permits incomplete drafts.
-    kernel
-        .control()
-        .save_draft("incomplete", None, serde_json::from_value(draft).unwrap())
-        .await
-        .unwrap();
-    let response = inspect(&server, json!([key])).await;
-    assert_eq!(response["references"][0]["state"], "unknown");
-    assert_eq!(response["opaque_declarations"], 1);
+    let checkpoint = inspect(&server, json!([key])).await;
+    assert_eq!(checkpoint["references"][0]["state"], "unknown");
+    assert_eq!(checkpoint["runtime"]["opaque_compositions"], 1);
     assert!(
-        response["references"][0]["samples"]
+        checkpoint["references"][0]["samples"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-    let checkpoint = inspect(&server, json!([key])).await;
-    assert_eq!(checkpoint["references"][0]["state"], "unknown");
-    assert_eq!(checkpoint["runtime"]["opaque_compositions"], 1);
     let origin = &checkpoint["runtime"]["opaque_samples"][0];
     assert_eq!(origin["kind"], "checkpoint");
     assert!(origin["key"].as_str().unwrap().starts_with("sha256:"));

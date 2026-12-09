@@ -6,7 +6,7 @@
 //! - [`extensions::AuthoringExtension`]
 //! - [`nofy_agent_eval::EvalGateExtension`]
 //! - [`extensions::SessionTitleExtension`]
-//! - [`extensions::WorkAndSdkExtension`]
+//! - [`extensions::KernelSdkExtension`]
 //!
 //! Also provides the independent [`dev_proxy`] BFF reverse proxy and
 //! [`image_cli`] runtime image capture/sign subcommands.

@@ -55,37 +55,46 @@ async fn unknown_root_effect_and_accepted_recovery_move_without_redispatch_with_
         let scope = scoped(&host, "root-evidence", "root").await;
         assert_eq!(scope.is_some(), metered);
         let before = budget(&host, &scope).await;
-        let pending = read(&server, "/api/v1/runs/root/recovery/root").await;
+        let pending =
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["root_tool"]
+                .clone();
         assert_eq!(pending["call"]["name"], "effect");
         if let Some(value) = &before {
             assert_eq!(value["used"]["tool_calls"], 0);
             assert_eq!(value["reserved"]["tool_calls"], 1);
         }
-        let command = json!({"command_id":"original-root-proof","run_id":"root","command":{"kind":"reconcile_root_tool","receipt":{"model_sequence":pending["model_sequence"],"call":pending["call"],"result":{"accepted":true},"is_error":false}}});
-        let accepted = post(&server, "/api/v1/actions", command.clone()).await;
+        let command = json!({
+            "action": "reconcile",
+            "reconcile_kind": "root_tool",
+            "idempotency_key": "original-root-proof",
+            "receipt": {
+                "model_sequence": pending["model_sequence"],
+                "call": pending["call"],
+                "result": {"accepted": true},
+                "is_error": false
+            }
+        });
+        let accepted =
+            post(&server, "/api/v1/runs/root/control", command.clone()).await["record"].clone();
         assert_eq!(accepted["finished"], false);
         let storage = storage(&server, &dir.path().join("external")).await;
         relocate(&host, &server, &storage, false, "root-forward").await;
         assert_eq!(budget(&host, &scope).await, before);
         assert_eq!(
-            read(&server, "/api/v1/runs/root/recovery/root").await,
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["root_tool"],
             pending
         );
         assert_eq!(
-            read(&server, "/api/v1/actions/original-root-proof").await,
+            read(&server, "/api/v1/runs/root?action_id=original-root-proof").await,
             accepted
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let (stop, worker) = start(&host);
-        let receipt = action_result(&server, "original-root-proof").await;
+        let receipt = action_result(&server, "root", "original-root-proof").await;
         assert!(receipt["error"].is_null(), "{receipt}");
-        assert_eq!(
-            outcome(&server, "root").await["execution"]["status"],
-            "completed"
-        );
+        assert_eq!(outcome(&server, "root").await["status"], "completed");
         assert!(
-            read(&server, "/api/v1/runs/root/recovery/root")
-                .await
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["root_tool"]
                 .is_null()
         );
         if let Some(scope) = &scope {
@@ -95,7 +104,10 @@ async fn unknown_root_effect_and_accepted_recovery_move_without_redispatch_with_
             assert_eq!(after.active_operations, 0);
         }
         relocate(&host, &server, &storage, true, "root-reverse").await;
-        assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+        assert_eq!(
+            post(&server, "/api/v1/runs/root/control", command).await["record"],
+            receipt
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         finish.cancel();
         stop_worker(&host, stop, worker).await;
@@ -133,7 +145,7 @@ async fn uncertain_root_process() {
         .registry()
         .clone();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"].clone();
+    let release = publish_doc(&server, document).await["release"].clone();
     post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"root-evidence","release":release,"program":"execute"})).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
@@ -188,8 +200,8 @@ async fn effect_exit_process() {
         .unwrap()
         .registry()
         .clone();
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
-    post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute","input":{"text":"finish","attachments":[]}})).await;
+    let release = publish_doc(&server, doc).await["release"].clone();
+    post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute","text":"finish","attachments":[]})).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
         .unwrap();
@@ -218,16 +230,17 @@ async fn effect_exit_process() {
     let (status, view) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/recovery/hooks",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200, "{view}");
-    assert_eq!(view["targets"].as_array().unwrap().len(), 1, "{view}");
+    let hooks = &view["reconciliation"]["hooks"];
+    assert_eq!(hooks["targets"].as_array().unwrap().len(), 1, "{view}");
     std::fs::write(
         std::path::Path::new(&path).join("ticket.json"),
-        serde_json::to_vec(&view["targets"][0]["ticket"]).unwrap(),
+        serde_json::to_vec(&hooks["targets"][0]["ticket"]).unwrap(),
     )
     .unwrap();
     std::process::exit(76);
@@ -281,7 +294,9 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
         let host = host(&state, Arc::new(AtomicUsize::new(0))).await;
         let server = serve(host.router()).await;
         expired_leases(&host).await;
-        let target = read(&server, "/api/v1/runs/root/recovery/hooks").await;
+        let target =
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["hooks"]
+                .clone();
         assert_eq!(target["targets"][0]["ticket"], original_ticket);
         let scope = scoped(&host, "model-evidence", "root").await;
         assert_eq!(scope.is_none(), unmetered);
@@ -292,27 +307,37 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
             .await
             .unwrap()
             .unwrap();
-        let command = json!({"command_id":"original-hook-proof","run_id":"root","command":{"kind":"reconcile_hook","receipt":{"ticket":original_ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}});
-        let accepted = post(&server, "/api/v1/actions", command.clone()).await;
+        let command = json!({
+            "action": "reconcile",
+            "reconcile_kind": "hook",
+            "idempotency_key": "original-hook-proof",
+            "receipt": {
+                "ticket": original_ticket,
+                "resolution": {"kind": "decision", "decision": {"decision": "continue"}}
+            }
+        });
+        let accepted =
+            post(&server, "/api/v1/runs/root/control", command.clone()).await["record"].clone();
         assert_eq!(accepted["finished"], false);
         let storage = storage(&server, &dir.path().join("external")).await;
         relocate(&host, &server, &storage, false, "hook-forward").await;
         assert_eq!(
-            read(&server, "/api/v1/runs/root/recovery/hooks").await,
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["hooks"],
             target
         );
         assert_eq!(budget(&host, &scope).await, before);
         assert_eq!(
-            read(&server, "/api/v1/actions/original-hook-proof").await,
+            read(&server, "/api/v1/runs/root?action_id=original-hook-proof").await,
             accepted
         );
         let (stop, worker) = start(&host);
-        let receipt = action_result(&server, "original-hook-proof").await;
+        let receipt = action_result(&server, "root", "original-hook-proof").await;
         assert!(receipt["error"].is_null(), "{receipt}");
         assert!(receipt["outcome"]["Completed"].is_object(), "{receipt}");
         assert_eq!(counts(&observed), [1, 1, 0]);
         assert!(
-            read(&server, "/api/v1/runs/root/recovery/hooks").await["targets"]
+            read(&server, "/api/v1/runs/root?view=recovery").await["reconciliation"]["hooks"]
+                ["targets"]
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -332,7 +357,10 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
             assert_eq!(ledger.reserved.tool_calls, 0);
         }
         relocate(&host, &server, &storage, true, "hook-reverse").await;
-        assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+        assert_eq!(
+            post(&server, "/api/v1/runs/root/control", command).await["record"],
+            receipt
+        );
         assert_eq!(counts(&observed), [1, 1, 0]);
         finish.cancel();
         stop_worker(&host, stop, worker).await;

@@ -30,7 +30,9 @@ impl ProjectStore {
                 .ok_or_else(|| Error::new("not_found", "project not found"))?,
         };
         if view.revision != expected_revision {
-            return Err(Error::new("conflict", "project revision changed"));
+            let mut err = Error::new("conflict", "project revision changed");
+            err.details = json!({"current_revision": view.revision});
+            return Err(err);
         }
         let directory = self.root.join("deleted");
         std::fs::create_dir_all(&directory)?;

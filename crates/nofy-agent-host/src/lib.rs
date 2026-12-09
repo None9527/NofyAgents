@@ -364,6 +364,54 @@ impl KernelHost {
         Ok(None)
     }
 
+    /// Collect optional discovery metadata from mounted extensions.
+    pub(crate) async fn describe_extensions_metadata(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let ctx = self.context();
+        let mut merged = serde_json::Map::new();
+        for ext in self.extensions.iter() {
+            if let Some(map) = ext.describe_metadata(&ctx, headers).await? {
+                for (k, v) in map {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Query mounted extensions to resolve an extension-backed schema request.
+    pub(crate) async fn resolve_extension_schema(
+        &self,
+        headers: &axum::http::HeaderMap,
+        request: &nofy_protocol::SchemaInput,
+    ) -> Result<Option<serde_json::Value>> {
+        let ctx = self.context();
+        for ext in self.extensions.iter() {
+            if let Some(value) = ext.resolve_schema(&ctx, headers, request).await? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Delegate a resource inspect/apply request to the first matching extension.
+    pub(crate) async fn handle_extension_resource(
+        &self,
+        headers: &axum::http::HeaderMap,
+        apply: bool,
+        request: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        let ctx = self.context();
+        for ext in self.extensions.iter() {
+            if let Some(value) = ext.handle_resource(&ctx, headers, apply, request).await? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
     /// Drain all mounted extensions concurrently without short-circuiting on the first error.
     pub(crate) async fn drain_extensions(&self) -> Result<()> {
         let futures = self.extension_drains.iter().map(|hook| hook());

@@ -13,7 +13,7 @@ pub enum ApprovalScope {
     Session,
 }
 impl ApprovalScope {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Once => "once",
             Self::Root => "root",

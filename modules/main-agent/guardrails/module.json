@@ -18,7 +18,6 @@
           "maxLength": 128
         },
         "default": [
-          "agent_tasks",
           "task",
           "agent_messages",
           "ask_user",

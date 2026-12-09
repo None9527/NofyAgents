@@ -1,6 +1,4 @@
 {
-  "crates/nofy-agent-client/src/guides/factory.rs": 1,
-  "crates/nofy-agent-client/src/operations.rs": 2,
   "crates/nofy-agent-executors/src/mcp/transport.rs": 1,
   "crates/nofy-agent-host/src/loader/sources/fetch.rs": 1,
   "crates/nofy-agent-modules/src/skills/execution.rs": 4,

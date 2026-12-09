@@ -10,58 +10,29 @@ async fn tree_resource_preview_is_pure_but_publication_rechecks_delegation_witho
         "reference":{"id":"bounded-tree","version":"1"},"factory":"resource.process_sandbox",
         "config":{"cgroup_root":"/sys/fs/cgroup/absent-nofy-delegation/jobs"}
     }));
-    let (status, preview) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        source.clone(),
-    )
-    .await;
+    let (status, preview) = validate_as(&server, VIEW, source.clone()).await;
     assert_eq!(status, 200, "{preview}");
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            source.clone()
-        )
-        .await
-        .0,
-        403
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            ADMIN,
-            source
-        )
-        .await
-        .0,
-        503
-    );
+    assert_eq!(publish_as(&server, PUBLISH, source.clone()).await.0, 403);
+    assert_eq!(publish_as(&server, ADMIN, source).await.0, 503);
     assert!(kernel.control().inspect().await.unwrap().is_none());
     assert_eq!(kernel.loader().process_trees.pending().unwrap(), 0);
-    let modules = request(
+    let protocol = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/modules",
+        "/api/v1/protocol",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(modules.0, 200);
+    assert_eq!(protocol.0, 200);
     assert!(
-        modules.1["factories"]
+        protocol.1["factories"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| m["factory"] == "resource.process_sandbox")
     );
     let original = example_system("native-system.json");
-    post(&server, "/api/v1/import", original).await;
+    publish_doc(&server, original).await;
     assert!(kernel.control().inspect().await.unwrap().is_some());
 }

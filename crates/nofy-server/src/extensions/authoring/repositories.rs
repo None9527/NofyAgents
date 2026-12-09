@@ -6,10 +6,14 @@ use axum::{
     http::HeaderMap,
     routing::{get, post},
 };
-use nofy_agent_host::{HostError, Result, auth::Scope};
+use nofy_agent_host::{HostError, Result, auth::Scope, extension::structured_error};
 use nofy_agent_project::{
     Source,
-    repository::{ModuleStore, PackageView, RepositoryOrigin, RepositoryView},
+    repository::{ModuleStore, PackageManifest, RepositoryOrigin},
+};
+use nofy_protocol::{
+    ErrorCode, PackageAdminAction, PackageAdminInput, PackageInitInput, PackageInspectInput,
+    PackageListInput, PackageReposInput, RepoManageAction,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,78 +23,19 @@ mod git;
 
 pub(super) fn router() -> Router<AuthoringRouteState> {
     Router::new()
-        .route("/api/v1/module-repositories", get(list))
+        .route("/api/v1/packages/repos", get(repos_list_or_inspect))
+        .route("/api/v1/packages/repos/{repository}", post(repo_manage))
+        .route("/api/v1/packages", get(packages_list))
         .route(
-            "/api/v1/module-repositories/{repository}",
-            get(inspect).put(register).delete(remove),
+            "/api/v1/packages/{repository}/{name}/{version}",
+            get(package_inspect),
         )
+        .route("/api/v1/packages/init", post(package_init))
         .route(
-            "/api/v1/module-repositories/{repository}/sync",
-            post(synchronize),
+            "/api/v1/packages/repos/{repository}/publish",
+            post(package_publish),
         )
-        .route(
-            "/api/v1/module-repositories/{repository}/packages",
-            post(publish),
-        )
-        .route(
-            "/api/v1/module-repositories/{repository}/packages/{name}/{version}",
-            get(package),
-        )
-        .route("/api/v1/module-packages", get(packages))
-        .route("/api/v1/module-packages/{digest}", get(source))
-        .route("/api/v1/module-packages/gc", post(gc))
-        .route(
-            "/api/v1/module-repositories/{repository}/packages/{name}/{version}/yank",
-            post(yank),
-        )
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Yank {
-    expected_revision: String,
-    yanked: bool,
-}
-
-async fn yank(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path((repository, name, version)): Path<(String, String, String)>,
-    Json(q): Json<Yank>,
-) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Publish)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || {
-            store
-                .set_yanked(&repository, &name, &version, &q.expected_revision, q.yanked)
-                .map_err(project_error)
-        })
-        .await?,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GarbageCollect {
-    #[serde(default = "gc_preview")]
-    dry_run: bool,
-}
-
-fn gc_preview() -> bool {
-    true
-}
-
-async fn gc(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Json(q): Json<GarbageCollect>,
-) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Publish)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || store.garbage_collect(q.dry_run).map_err(project_error)).await?,
-    ))
+        .route("/api/v1/packages/admin", post(package_admin))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -103,6 +48,28 @@ async fn blocking<T: Send + 'static>(
 
 fn same_host_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     nofy_fs::path::starts_with(a, b) && nofy_fs::path::starts_with(b, a)
+}
+
+fn revision_conflict(current_revision: &str) -> HostError {
+    structured_error(
+        ErrorCode::Conflict,
+        "repository revision changed",
+        json!({ "current_revision": current_revision }),
+    )
+}
+
+fn map_repo_error(
+    store: &ModuleStore,
+    repository: &str,
+    err: nofy_agent_project::Error,
+) -> HostError {
+    if err.code == "conflict"
+        && err.details.is_null()
+        && let Ok(current) = store.get(repository)
+    {
+        return revision_conflict(&current.revision);
+    }
+    project_error(err)
 }
 
 fn admit(origin: &RepositoryOrigin, library: &ModuleStore) -> Result<()> {
@@ -135,236 +102,361 @@ fn admit(origin: &RepositoryOrigin, library: &ModuleStore) -> Result<()> {
     }
 }
 
-async fn list(State(state): State<AuthoringRouteState>, headers: HeaderMap) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Read)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || Ok(json!({"repositories": store.list().map_err(project_error)?}))).await?,
-    ))
-}
-
-async fn inspect(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path(repository): Path<String>,
-) -> Result<Json<RepositoryView>> {
-    state.ctx.auth().require(&headers, Scope::Read)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || store.get(&repository).map_err(project_error)).await?,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Register {
-    origin: RepositoryOrigin,
-    expected_revision: Option<String>,
-}
-
-async fn register(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path(repository): Path<String>,
-    Json(q): Json<Register>,
-) -> Result<Json<RepositoryView>> {
-    state.ctx.auth().require(&headers, Scope::Edit)?;
-    if !matches!(q.origin, RepositoryOrigin::Managed) {
-        state.ctx.auth().require(&headers, Scope::Resources)?;
-    }
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || {
-            admit(&q.origin, &store)?;
-            store
-                .put(&repository, q.expected_revision.as_deref(), q.origin)
-                .map_err(project_error)
-        })
-        .await?,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Revision {
-    expected_revision: String,
-}
-
-async fn remove(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path(repository): Path<String>,
-    Json(q): Json<Revision>,
-) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Edit)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || {
-            store
-                .remove(&repository, &q.expected_revision)
-                .map_err(project_error)
-        })
-        .await?,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Publish {
-    expected_revision: String,
-    source: Source,
-}
-
-async fn publish(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path(repository): Path<String>,
-    Json(q): Json<Publish>,
-) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Publish)?;
-    let store = state.module_library.clone();
-    let registry = state.ctx.registry().clone();
-    Ok(Json(
-        blocking(move || {
-            let manifest = nofy_agent_project::repository::PackageManifest::from_source(&q.source)
-                .map_err(project_error)?;
-            let issues = check::check_package(&registry, &manifest);
-            if let Some(first) = issues.first() {
-                let listed: Vec<Value> = issues
-                    .iter()
-                    .map(|i| json!({"path": i.path, "message": i.message}))
-                    .collect();
-                let mut error = nofy_agent_project::Error::new(
-                    "local_input",
-                    format!(
-                        "package {}@{} does not fit this kernel: {} problem(s); first: {} ({})",
-                        manifest.name,
-                        manifest.version,
-                        issues.len(),
-                        first.message,
-                        first.path
-                    ),
-                );
-                error.details = json!({"issues": listed});
-                return Err(project_error(error));
-            }
-            let (repository, package) = store
-                .publish(&repository, &q.expected_revision, q.source)
-                .map_err(project_error)?;
-            Ok(json!({"repository": repository, "package": package}))
-        })
-        .await?,
-    ))
-}
-
-async fn synchronize(
-    State(state): State<AuthoringRouteState>,
-    headers: HeaderMap,
-    Path(repository): Path<String>,
-    Json(q): Json<Revision>,
-) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Edit)?;
-    state.ctx.auth().require(&headers, Scope::Resources)?;
-    let store = state.module_library.clone();
-    let lookup = store.clone();
-    let id = repository.clone();
-    let view = blocking(move || {
-        let view = lookup.get(&id).map_err(project_error)?;
-        admit(&view.origin, &lookup)?;
-        Ok(view)
+pub(crate) async fn op_package_repos(
+    store: ModuleStore,
+    input: PackageReposInput,
+) -> Result<Value> {
+    blocking(move || match input.repository {
+        Some(repository) => {
+            let view = store.get(&repository).map_err(project_error)?;
+            serde_json::to_value(view)
+                .map_err(|err| HostError::Unavailable(format!("repository encode failed: {err}")))
+        }
+        None => Ok(json!({ "repositories": store.list().map_err(project_error)? })),
     })
-    .await?;
-    if view.revision != q.expected_revision {
-        return Err(project_error(nofy_agent_project::Error::new(
-            "conflict",
-            "repository revision changed",
-        )));
-    }
-    let (sources, source_revision) = match &view.origin {
-        RepositoryOrigin::Managed => {
-            return Err(HostError::Invalid(
-                "managed module repositories use module.publish".into(),
-            ));
+    .await
+}
+
+pub(crate) async fn op_package_list(store: ModuleStore, input: PackageListInput) -> Result<Value> {
+    let after = input.after.unwrap_or_default();
+    let limit = usize::try_from(input.limit.unwrap_or(32))
+        .map_err(|_| HostError::Invalid("package page limit out of range".into()))?;
+    blocking(move || {
+        store
+            .packages(input.repository.as_deref(), &after, limit)
+            .map_err(project_error)
+    })
+    .await
+}
+
+pub(crate) async fn op_package_inspect(
+    store: ModuleStore,
+    input: PackageInspectInput,
+) -> Result<Value> {
+    let include_source = input.include_source.unwrap_or(false);
+    blocking(move || {
+        let pkg = store
+            .package(&input.repository, &input.name, &input.version)
+            .map_err(project_error)?;
+        let mut value = serde_json::to_value(&pkg)
+            .map_err(|err| HostError::Unavailable(format!("package encode failed: {err}")))?;
+        if include_source {
+            let source = store.source(&pkg.digest).map_err(project_error)?;
+            let encoded = serde_json::to_value(source)
+                .map_err(|err| HostError::Unavailable(format!("source encode failed: {err}")))?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("source".into(), encoded);
+            }
         }
-        RepositoryOrigin::Directory { host_path } => {
-            let path = host_path.clone();
-            blocking(move || {
-                nofy_agent_project::repository::load_repository_directory(&path)
-                    .map_err(project_error)
-            })
-            .await?
-        }
-        RepositoryOrigin::Git { .. } => git::collect(&view.origin, store.root()).await?,
-    };
-    Ok(Json(
-        blocking(move || {
-            let (repository, packages) = store
-                .synchronize(&repository, &q.expected_revision, sources, source_revision)
-                .map_err(project_error)?;
-            Ok(json!({"repository": repository, "packages": packages}))
-        })
-        .await?,
-    ))
+        Ok(value)
+    })
+    .await
+}
+
+pub(crate) async fn op_package_init(input: PackageInitInput) -> Result<Value> {
+    blocking(move || {
+        nofy_agent_project::package_template(
+            input.name.as_deref(),
+            input.version.as_deref(),
+            input.kind.unwrap_or_default(),
+        )
+        .map_err(project_error)
+    })
+    .await
+}
+
+async fn repos_list_or_inspect(
+    State(state): State<AuthoringRouteState>,
+    headers: HeaderMap,
+    Query(q): Query<PackageReposInput>,
+) -> Result<Json<Value>> {
+    state.ctx.auth().require(&headers, Scope::Read)?;
+    op_package_repos(state.module_library.clone(), q)
+        .await
+        .map(Json)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
-    repository: Option<String>,
+struct RepoManageBody {
     #[serde(default)]
-    after: String,
-    #[serde(default = "page_limit")]
-    limit: usize,
+    repository: Option<String>,
+    action: RepoManageAction,
+    #[serde(default)]
+    origin: Option<RepositoryOrigin>,
+    #[serde(default)]
+    expected_revision: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
-fn page_limit() -> usize {
-    32
-}
-
-async fn packages(
+async fn repo_manage(
     State(state): State<AuthoringRouteState>,
     headers: HeaderMap,
-    Query(q): Query<Page>,
+    Path(repository): Path<String>,
+    Json(q): Json<RepoManageBody>,
 ) -> Result<Json<Value>> {
-    state.ctx.auth().require(&headers, Scope::Read)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || {
-            store
-                .packages(q.repository.as_deref(), &q.after, q.limit)
-                .map_err(project_error)
-        })
-        .await?,
-    ))
+    if let Some(body_repo) = q.repository.as_deref()
+        && body_repo != repository
+    {
+        return Err(HostError::Invalid(
+            "repository in body does not match path parameter".into(),
+        ));
+    }
+    let _ = &q.idempotency_key;
+    match q.action {
+        RepoManageAction::Add => {
+            state.ctx.auth().require(&headers, Scope::Edit)?;
+            let origin = q.origin.unwrap_or(RepositoryOrigin::Managed);
+            if !matches!(origin, RepositoryOrigin::Managed) {
+                state.ctx.auth().require(&headers, Scope::Resources)?;
+            }
+            let store = state.module_library.clone();
+            blocking(move || {
+                admit(&origin, &store)?;
+                let view = store
+                    .put(&repository, q.expected_revision.as_deref(), origin)
+                    .map_err(|err| map_repo_error(&store, &repository, err))?;
+                serde_json::to_value(view).map_err(|err| {
+                    HostError::Unavailable(format!("repository encode failed: {err}"))
+                })
+            })
+            .await
+            .map(Json)
+        }
+        RepoManageAction::Sync => {
+            state.ctx.auth().require(&headers, Scope::Edit)?;
+            state.ctx.auth().require(&headers, Scope::Resources)?;
+            let store = state.module_library.clone();
+            let lookup = store.clone();
+            let id = repository.clone();
+            let view = blocking(move || {
+                let view = lookup.get(&id).map_err(project_error)?;
+                admit(&view.origin, &lookup)?;
+                Ok(view)
+            })
+            .await?;
+            let revision = match q.expected_revision {
+                Some(exp) => {
+                    if view.revision != exp {
+                        return Err(revision_conflict(&view.revision));
+                    }
+                    exp
+                }
+                None => view.revision.clone(),
+            };
+            let (sources, source_revision) = match &view.origin {
+                RepositoryOrigin::Managed => {
+                    return Err(HostError::Invalid(
+                        "managed repositories use package.publish instead of sync".into(),
+                    ));
+                }
+                RepositoryOrigin::Directory { host_path } => {
+                    let path = host_path.clone();
+                    blocking(move || {
+                        nofy_agent_project::repository::load_repository_directory(&path)
+                            .map_err(project_error)
+                    })
+                    .await?
+                }
+                RepositoryOrigin::Git { .. } => git::collect(&view.origin, store.root()).await?,
+            };
+            blocking(move || {
+                let (repo_view, packages) = store
+                    .synchronize(&repository, &revision, sources, source_revision)
+                    .map_err(|err| map_repo_error(&store, &repository, err))?;
+                Ok(json!({ "repository": repo_view, "packages": packages }))
+            })
+            .await
+            .map(Json)
+        }
+        RepoManageAction::Remove => {
+            state.ctx.auth().require(&headers, Scope::Edit)?;
+            let store = state.module_library.clone();
+            blocking(move || {
+                let view = store.get(&repository).map_err(project_error)?;
+                let revision = match q.expected_revision {
+                    Some(exp) => {
+                        if view.revision != exp {
+                            return Err(revision_conflict(&view.revision));
+                        }
+                        exp
+                    }
+                    None => view.revision,
+                };
+                store
+                    .remove(&repository, &revision)
+                    .map_err(|err| map_repo_error(&store, &repository, err))
+            })
+            .await
+            .map(Json)
+        }
+    }
 }
 
-async fn package(
+async fn packages_list(
+    State(state): State<AuthoringRouteState>,
+    headers: HeaderMap,
+    Query(q): Query<PackageListInput>,
+) -> Result<Json<Value>> {
+    state.ctx.auth().require(&headers, Scope::Read)?;
+    op_package_list(state.module_library.clone(), q)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageInspectQuery {
+    #[serde(default)]
+    include_source: Option<bool>,
+}
+
+async fn package_inspect(
     State(state): State<AuthoringRouteState>,
     headers: HeaderMap,
     Path((repository, name, version)): Path<(String, String, String)>,
-) -> Result<Json<PackageView>> {
+    Query(q): Query<PackageInspectQuery>,
+) -> Result<Json<Value>> {
     state.ctx.auth().require(&headers, Scope::Read)?;
-    let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || {
-            store
-                .package(&repository, &name, &version)
-                .map_err(project_error)
-        })
-        .await?,
-    ))
+    op_package_inspect(
+        state.module_library.clone(),
+        PackageInspectInput {
+            repository,
+            name,
+            version,
+            include_source: q.include_source,
+        },
+    )
+    .await
+    .map(Json)
 }
 
-async fn source(
+async fn package_init(
     State(state): State<AuthoringRouteState>,
     headers: HeaderMap,
-    Path(digest): Path<String>,
-) -> Result<Json<Source>> {
+    Json(q): Json<PackageInitInput>,
+) -> Result<Json<Value>> {
     state.ctx.auth().require(&headers, Scope::Read)?;
+    op_package_init(q).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishPackageBody {
+    #[serde(default)]
+    repository: Option<String>,
+    source: Source,
+    #[serde(default)]
+    expected_revision: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn package_publish(
+    State(state): State<AuthoringRouteState>,
+    headers: HeaderMap,
+    Path(repository): Path<String>,
+    Json(q): Json<PublishPackageBody>,
+) -> Result<Json<Value>> {
+    state.ctx.auth().require(&headers, Scope::Publish)?;
+    if let Some(body_repo) = q.repository.as_deref()
+        && body_repo != repository
+    {
+        return Err(HostError::Invalid(
+            "repository in body does not match path parameter".into(),
+        ));
+    }
+    let _ = &q.idempotency_key;
     let store = state.module_library.clone();
-    Ok(Json(
-        blocking(move || store.source(&digest).map_err(project_error)).await?,
-    ))
+    let registry = state.ctx.registry().clone();
+    blocking(move || {
+        let manifest = PackageManifest::from_source(&q.source).map_err(project_error)?;
+        let issues = check::check_package(&registry, &manifest);
+        if let Some(first) = issues.first() {
+            let listed: Vec<Value> = issues
+                .iter()
+                .map(|i| json!({"path": i.path, "message": i.message}))
+                .collect();
+            let mut error = nofy_agent_project::Error::new(
+                "local_input",
+                format!(
+                    "package {}@{} does not fit this kernel: {} problem(s); first: {} ({})",
+                    manifest.name,
+                    manifest.version,
+                    issues.len(),
+                    first.message,
+                    first.path
+                ),
+            );
+            error.details = json!({"issues": listed});
+            return Err(project_error(error));
+        }
+        let view = store.get(&repository).map_err(project_error)?;
+        let revision = match q.expected_revision {
+            Some(exp) => {
+                if view.revision != exp {
+                    return Err(revision_conflict(&view.revision));
+                }
+                exp
+            }
+            None => view.revision,
+        };
+        let (repo_view, package) = store
+            .publish(&repository, &revision, q.source)
+            .map_err(|err| map_repo_error(&store, &repository, err))?;
+        Ok(json!({ "repository": repo_view, "package": package }))
+    })
+    .await
+    .map(Json)
+}
+
+async fn package_admin(
+    State(state): State<AuthoringRouteState>,
+    headers: HeaderMap,
+    Json(q): Json<PackageAdminInput>,
+) -> Result<Json<Value>> {
+    state.ctx.auth().require(&headers, Scope::Publish)?;
+    let store = state.module_library.clone();
+    match q.action {
+        PackageAdminAction::Yank => {
+            let repository = q.repository.ok_or_else(|| {
+                HostError::Invalid("package.admin yank requires repository".into())
+            })?;
+            let name = q
+                .name
+                .ok_or_else(|| HostError::Invalid("package.admin yank requires name".into()))?;
+            let version = q
+                .version
+                .ok_or_else(|| HostError::Invalid("package.admin yank requires version".into()))?;
+            let yanked = q
+                .yanked
+                .ok_or_else(|| HostError::Invalid("package.admin yank requires yanked".into()))?;
+            blocking(move || {
+                let view = store.get(&repository).map_err(project_error)?;
+                let revision = match q.expected_revision {
+                    Some(exp) => {
+                        if view.revision != exp {
+                            return Err(revision_conflict(&view.revision));
+                        }
+                        exp
+                    }
+                    None => view.revision,
+                };
+                store
+                    .set_yanked(&repository, &name, &version, &revision, yanked)
+                    .map_err(|err| map_repo_error(&store, &repository, err))
+            })
+            .await
+            .map(Json)
+        }
+        PackageAdminAction::Gc => {
+            let dry_run = q.dry_run.unwrap_or(true);
+            blocking(move || store.garbage_collect(dry_run).map_err(project_error))
+                .await
+                .map(Json)
+        }
+    }
 }
 
 #[cfg(test)]

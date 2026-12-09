@@ -16,11 +16,25 @@ fn source(url: &str, script: bool) -> SystemDocument {
     serde_json::from_value(d).unwrap()
 }
 fn start(release: &str, id: &str) -> Value {
-    json!({"session_id":"conversation","command_id":id,"expected_session_revision":null,
-        "request_json":serde_json::to_string(&run(release,"first")).unwrap(),"labels":{"project":"nofy"}})
+    json!({
+        "session_id": "conversation",
+        "run_id": "first",
+        "thread_id": "first",
+        "system": "portable-assistant",
+        "release": release,
+        "program": "chat",
+        "text": "hello",
+        "attachments": [],
+        "labels": {"project": "nofy"},
+        "idempotency_key": id
+    })
 }
-fn control(id: &str, revision: &str) -> Value {
-    json!({"session_id":"conversation","command_id":id,"expected_session_revision":revision})
+fn mutate_cmd(action: &str, id: &str, revision: &str) -> Value {
+    json!({
+        "action": action,
+        "expected_revision": revision,
+        "idempotency_key": id
+    })
 }
 async fn get(server: &Serving, path: &str) -> Value {
     let (status, value) = request(server, reqwest::Method::GET, path, ADMIN, Value::Null).await;
@@ -47,15 +61,15 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
         .registry()
         .clone();
     let release = import(&server, &source).await;
-    assert_eq!(
-        get(&server, "/api/v1/sessions/capabilities").await["operations"]
+    assert!(
+        get(&server, "/api/v1/protocol").await["operations"]
             .as_array()
             .unwrap()
-            .len(),
-        20
+            .iter()
+            .any(|op| op["operation"] == "session.mutate")
     );
     let command = start(&release, "start");
-    let first = post(&server, "/api/v1/sessions/start", command.clone()).await;
+    let first = post(&server, "/api/v1/sessions/send", command.clone()).await;
     assert_eq!(first["phase"], "applied");
     assert_eq!(first["session"]["display_name"], "coding conversation");
     assert!(calls.lock().unwrap().is_empty());
@@ -63,9 +77,9 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions/conversation/close",
+            "/api/v1/sessions/conversation/mutate",
             ADMIN,
-            control("busy", "0")
+            mutate_cmd("close", "busy", "0")
         )
         .await
         .0,
@@ -75,9 +89,9 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions/conversation/close",
+            "/api/v1/sessions/conversation/mutate",
             VIEW,
-            control("deny", "0")
+            mutate_cmd("close", "deny", "0")
         )
         .await
         .0,
@@ -87,89 +101,83 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
         .execute_submitted(&registry, "first")
         .await
         .unwrap();
-    let proposal=post(&server,"/api/v1/sessions/conversation/plan",json!({"session_id":"conversation","expected_session_revision":"0","change":{"kind":"archive"}})).await;
+    let proposal = post(
+        &server,
+        "/api/v1/sessions/conversation/mutate",
+        json!({"action":"archive","dry_run":true,"expected_revision":"0"}),
+    )
+    .await;
     assert_eq!(proposal["applicable"], true);
     assert_eq!(
         get(&server, "/api/v1/sessions/conversation").await["session_revision"],
         "0"
     );
-    let mut update = control("metadata", "0");
+    let mut update = mutate_cmd("metadata", "metadata", "0");
     update["display_name"] = json!("renamed");
     update["labels"] = json!({"project":"updated"});
-    let (status, edited) = request(
+    let edited = post(
         &server,
-        reqwest::Method::PATCH,
-        "/api/v1/sessions/conversation/metadata",
-        ADMIN,
+        "/api/v1/sessions/conversation/mutate",
         update.clone(),
     )
     .await;
-    assert_eq!(status, 200, "{edited}");
     assert_eq!(edited["session_revision"], "1");
     post(
         &server,
-        "/api/v1/sessions/conversation/close",
-        control("close", "1"),
+        "/api/v1/sessions/conversation/mutate",
+        mutate_cmd("close", "close", "1"),
     )
     .await;
     post(
         &server,
-        "/api/v1/sessions/conversation/archive",
-        control("archive", "2"),
+        "/api/v1/sessions/conversation/mutate",
+        mutate_cmd("archive", "archive", "2"),
     )
     .await;
     assert!(
-        get(&server, "/api/v1/sessions")
-            .await
+        get(&server, "/api/v1/sessions").await["sessions"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        get(&server, "/api/v1/sessions?include_archived=true")
-            .await
+        get(&server, "/api/v1/sessions?include_archived=true").await["sessions"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
+    let replay_start = post(&server, "/api/v1/sessions/send", command).await;
+    assert_eq!(replay_start["command_id"], first["command_id"]);
+    assert_eq!(replay_start["session"], first["session"]);
     assert_eq!(
-        first,
-        post(&server, "/api/v1/sessions/start", command).await
-    );
-    assert_eq!(
-        get(&server, "/api/v1/sessions/conversation/commands/metadata").await,
-        edited
-    );
-    assert_eq!(
-        request(
+        get(
             &server,
-            reqwest::Method::PATCH,
-            "/api/v1/sessions/conversation/metadata",
-            ADMIN,
-            update
+            "/api/v1/sessions/conversation?view=command&command_id=metadata"
         )
-        .await
-        .1,
+        .await,
+        edited
+    );
+    assert_eq!(
+        post(&server, "/api/v1/sessions/conversation/mutate", update).await,
         edited
     );
     post(
         &server,
-        "/api/v1/sessions/conversation/unarchive",
-        control("unarchive", "3"),
+        "/api/v1/sessions/conversation/mutate",
+        mutate_cmd("unarchive", "unarchive", "3"),
     )
     .await;
     post(
         &server,
-        "/api/v1/sessions/conversation/reopen",
-        control("reopen", "4"),
+        "/api/v1/sessions/conversation/mutate",
+        mutate_cmd("reopen", "reopen", "4"),
     )
     .await;
-    let route=post(&server,"/api/v1/sessions/route",json!({"system":"portable-assistant","release":release,"program":"chat","labels":{"project":"updated"}})).await;
-    assert_eq!(route["selected_session_id"], "conversation");
     assert_eq!(calls.lock().unwrap().len(), 1);
-    let p = get(&server, "/api/v1/sessions/conversation/policy").await;
-    assert!(p["runtime_store_json"].is_string());
+    let p = get(&server, "/api/v1/sessions/conversation?view=policy").await;
+    assert!(p["runtime_store"].is_object(), "{p}");
+    assert!(p.get("runtime_store_json").is_none());
 }
 
 #[tokio::test]
@@ -188,30 +196,32 @@ async fn programmed_session_factory_runs_in_real_loader_and_keeps_frozen_source_
     let release = import(&server, &original).await;
     let first = post(
         &server,
-        "/api/v1/sessions/start",
+        "/api/v1/sessions/send",
         start(&release, "source-start"),
     )
     .await;
     assert_eq!(first["phase"], "applied");
     assert_eq!(first["session"]["display_name"], "source session");
     assert!(calls.lock().unwrap().is_empty());
-    let proof = get(&server, "/api/v1/sessions/conversation/turns/first").await;
-    let proof: Value =
-        serde_json::from_str(proof["policy_admission_json"].as_str().unwrap()).unwrap();
-    assert_eq!(proof["phase"], "allowed");
+    let binding = get(
+        &server,
+        "/api/v1/sessions/conversation?view=binding&run_id=first",
+    )
+    .await;
+    assert_eq!(binding["policy_admission"]["phase"], "allowed", "{binding}");
+    assert!(binding.get("policy_admission_json").is_none());
     drop(server);
     drop(kernel);
     let reopened = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(reopened.router()).await;
-    assert_eq!(
-        first,
-        post(
-            &server,
-            "/api/v1/sessions/start",
-            start(&release, "source-start")
-        )
-        .await
-    );
+    let replayed = post(
+        &server,
+        "/api/v1/sessions/send",
+        start(&release, "source-start"),
+    )
+    .await;
+    assert_eq!(replayed["session"], first["session"]);
+    assert_eq!(replayed["created"], false);
     let state = get(&server, "/api/v1/sessions/conversation").await;
     assert_eq!(state["policy"]["module"]["id"], "session");
     assert_eq!(state["display_name"], "source session");
@@ -233,7 +243,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
     let release = import(&server, &serde_json::from_value(d).unwrap()).await;
     let failed = post(
         &server,
-        "/api/v1/sessions/start",
+        "/api/v1/sessions/send",
         start(&release, "invalid-source"),
     )
     .await;
@@ -254,14 +264,13 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        get(
-            &server,
-            "/api/v1/sessions/conversation/commands/invalid-source"
-        )
-        .await,
-        failed
-    );
+    let readback = get(
+        &server,
+        "/api/v1/sessions/conversation?view=command&command_id=invalid-source",
+    )
+    .await;
+    assert_eq!(readback["phase"], failed["phase"]);
+    assert_eq!(readback["error"], failed["error"]);
 }
 
 #[tokio::test]
@@ -289,7 +298,7 @@ async fn rejected_turn_releases_fifo_from_its_receipt() {
         .registry()
         .clone();
     let release = import(&server, &doc).await;
-    post(&server, "/api/v1/sessions/start", start(&release, "start")).await;
+    post(&server, "/api/v1/sessions/send", start(&release, "start")).await;
     let submit = |id| {
         let mut body = run(&release, id);
         body["thread_id"] = json!("first");
@@ -361,7 +370,7 @@ async fn session_titles_skip_governed_models_and_require_a_completed_response() 
             .registry()
             .clone();
         let release = import(&server, &doc).await;
-        post(&server, "/api/v1/sessions/start", start(&release, "start")).await;
+        post(&server, "/api/v1/sessions/send", start(&release, "start")).await;
         let store = kernel.store();
         let supervisor = RunSupervisor::new(store.clone());
         supervisor

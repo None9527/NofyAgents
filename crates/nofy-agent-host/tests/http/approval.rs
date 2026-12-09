@@ -34,70 +34,96 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     let worker_stop = stop.clone();
     let store = host.store().clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "approval-run").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "approval-run").await["status"], "paused");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let approvals = request(
+    let (status, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/approval-run/approvals",
+        "/api/v1/runs/approval-run?view=recovery",
         VIEW,
         Value::Null,
     )
-    .await
-    .1;
-    assert_eq!(approvals.as_array().unwrap().len(), 1);
-    let approval = approvals[0].clone();
-    let mut forged = approval.clone();
-    forged["call"]["arguments"] = json!({"changed":true});
+    .await;
+    assert_eq!(status, 200, "{rec}");
+    let approvals = rec["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1);
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
+    assert!(approval_id.starts_with("apr_") && approval_id.len() == 20);
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runs/approval-run/approvals",
+            "/api/v1/runs/approval-run/control",
             ADMIN,
-            json!({"request":forged,"allow":true})
+            json!({"action":"approve","approval_id":"apr_0000000000000000","allow":true})
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/runs/approval-run/control",
+            ADMIN,
+            json!({"action":"approve","approval_id":approval_id,"allow":true,"continue_run":false})
+        )
+        .await
+        .0,
+        200
+    );
+    // Identical idempotent replay succeeds with 200.
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/runs/approval-run/control",
+            ADMIN,
+            json!({"action":"approve","approval_id":approval_id,"allow":true,"continue_run":false})
+        )
+        .await
+        .0,
+        200
+    );
+    // Conflicting allow decision returns 409 Conflict.
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/runs/approval-run/control",
+            ADMIN,
+            json!({"action":"approve","approval_id":approval_id,"allow":false,"continue_run":false})
         )
         .await
         .0,
         409
     );
+    // Conflicting approval scope returns 409 Conflict.
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runs/approval-run/approvals",
+            "/api/v1/runs/approval-run/control",
             ADMIN,
-            json!({"request":approval,"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/runs/approval-run/approvals",
-            ADMIN,
-            json!({"request":approval,"allow":false})
+            json!({"action":"approve","approval_id":approval_id,"allow":true,"scope":"session","continue_run":false})
         )
         .await
         .0,
         409
     );
-    let action =
-        json!({"run_id":"approval-run","command_id":"resume-approval","command":{"kind":"resume"}});
-    post(&server, "/api/v1/actions", action.clone()).await;
-    let receipt = action_result(&server, "resume-approval").await;
+    let action = json!({"action":"resume","idempotency_key":"resume-approval"});
+    control(&server, "approval-run", action.clone()).await;
+    let receipt = action_result(&server, "approval-run", "resume-approval").await;
     assert!(receipt["error"].is_null());
     assert_eq!(
-        outcome(&server, "approval-run").await["execution"]["status"],
+        outcome(&server, "approval-run").await["status"],
         "completed"
     );
-    assert_eq!(post(&server, "/api/v1/actions", action).await, receipt);
+    assert_eq!(
+        control(&server, "approval-run", action).await["record"],
+        receipt
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     for (id, decision) in [
@@ -106,7 +132,20 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
         ("abort", None),
     ] {
         post(&server,"/api/v1/runs",json!({"run_id":id,"thread_id":id,"system":"managed-http-tool","release":release,"program":"execute"})).await;
-        assert_eq!(outcome(&server, id).await["execution"]["status"], "paused");
+        assert_eq!(outcome(&server, id).await["status"], "paused");
+        // Cross-run apr_* short ID from another run must fail closed with 404.
+        assert_eq!(
+            request(
+                &server,
+                reqwest::Method::POST,
+                &format!("/api/v1/runs/{id}/control"),
+                ADMIN,
+                json!({"action":"approve","approval_id":approval_id,"allow":true})
+            )
+            .await
+            .0,
+            404
+        );
         let approval = store.pending_approvals(id).await.unwrap().pop().unwrap();
         let expected = if let Some(allow) = decision {
             for _ in 0..2 {
@@ -117,17 +156,17 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
             }
             "completed"
         } else {
-            post(
+            control(
                 &server,
-                &format!("/api/v1/runs/{id}/cancel"),
-                json!({"command_id":"abort-approval"}),
+                id,
+                json!({"action":"cancel","idempotency_key":"abort-approval"}),
             )
             .await;
             "cancelled"
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if outcome(&server, id).await["execution"]["status"] == expected {
+                if outcome(&server, id).await["status"] == expected {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -150,7 +189,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     document.required_policies.clear();
     let release = import(&server, &document).await;
     for (id, mode, scope, expected_effects) in [
-        ("mode-build-first", "build", Some("thread"), 3),
+        ("mode-build-first", "build", Some("workspace"), 3),
         ("mode-build-repeat", "build", None, 4),
         ("mode-guarded-first", "guarded", None, 5),
         ("mode-guarded-repeat", "guarded", None, 6),
@@ -167,25 +206,25 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
         )
         .await;
         if let Some(scope) = scope {
-            assert_eq!(outcome(&server, id).await["execution"]["status"], "paused");
-            let approval = store.pending_approvals(id).await.unwrap().pop().unwrap();
+            assert_eq!(outcome(&server, id).await["status"], "paused");
+            let rec = recovery(&server, id).await;
+            let apr_id = rec["approvals"][0]["approval_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
             assert_eq!(calls.load(Ordering::SeqCst), expected_effects - 1);
-            assert_eq!(
-                request(
-                    &server,
-                    reqwest::Method::POST,
-                    &format!("/api/v1/runs/{id}/approvals"),
-                    ADMIN,
-                    json!({"request":approval,"allow":true,"scope":scope,"continue_run":true})
-                )
-                .await
-                .0,
-                204
-            );
+            // Default continue_run=true resumes atomically.
+            let resp = control(
+                &server,
+                id,
+                json!({"action":"approve","approval_id":apr_id,"allow":true,"scope":scope}),
+            )
+            .await;
+            assert_eq!(resp["continue_run"], true);
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if outcome(&server, id).await["execution"]["status"] == "completed" {
+                if outcome(&server, id).await["status"] == "completed" {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -213,7 +252,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
             }),
         )
         .await;
-        assert_eq!(outcome(&server, id).await["execution"]["status"], expected);
+        assert_eq!(outcome(&server, id).await["status"], expected);
         if expected == "paused" {
             let pending = store.pending_approvals(id).await.unwrap().pop().unwrap();
             assert!(pending.policy_id.is_none());
@@ -234,7 +273,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if outcome(&server, id).await["execution"]["status"] == "completed" {
+                    if outcome(&server, id).await["status"] == "completed" {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -257,10 +296,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
         }),
     )
     .await;
-    assert_eq!(
-        outcome(&server, "build-read").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "build-read").await["status"], "completed");
     assert!(
         store
             .pending_approvals("build-read")

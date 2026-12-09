@@ -54,62 +54,10 @@ impl ControlPlane {
         }
         Err(ControlError::Busy)
     }
-    /// Revision is a global monotonic catalog revision, preventing ABA after
-    /// deletion and recreation of a draft with the same name.
-    pub async fn save_draft(
-        &self,
-        name: &str,
-        expected: Option<u64>,
-        document: SystemDocument,
-    ) -> Result<Draft> {
-        bounded_name(name)?;
-        if serde_json::to_vec(&document).map_or(true, |v| v.len() > 8 * 1024 * 1024) {
-            return Err(ControlError::Invalid("draft exceeds 8 MiB".into()));
-        }
-        self.transact(|data, revision| {
-            let actual = data.drafts.get(name).map(|d| d.revision);
-            if actual != expected {
-                return Err(ControlError::Conflict { expected, actual });
-            }
-            let draft = Draft {
-                revision,
-                document: document.clone(),
-            };
-            data.drafts.insert(name.into(), draft.clone());
-            Ok(draft)
-        })
-        .await
-    }
-    pub async fn delete_draft(&self, name: &str, expected: u64) -> Result<()> {
-        self.transact(|data, _| {
-            let actual = data.drafts.get(name).map(|d| d.revision);
-            if actual != Some(expected) {
-                return Err(ControlError::Conflict {
-                    expected: Some(expected),
-                    actual,
-                });
-            }
-            data.drafts.remove(name);
-            Ok(())
-        })
-        .await
-    }
-    pub async fn publish(&self, name: &str, expected: u64) -> Result<Publication> {
-        let draft = self
-            .store
-            .load()
-            .await?
-            .and_then(|v| v.data.drafts.get(name).cloned())
-            .ok_or_else(|| ControlError::NotFound(name.into()))?;
-        if draft.revision != expected {
-            return Err(ControlError::Conflict {
-                expected: Some(expected),
-                actual: Some(draft.revision),
-            });
-        }
-        let compiled = self.prepare_async(draft.document).await?;
-        self.install_publication(compiled.bundle, Some((name, expected)))
-            .await
+    /// Compiles and stores an immutable publication directly from a [`SystemDocument`].
+    pub async fn publish_document(&self, document: SystemDocument) -> Result<Publication> {
+        let compiled = self.prepare_async(document).await?;
+        self.install_publication(compiled.bundle).await
     }
     /// Imports exactly the same locked single-file representation that export
     /// returns. Verification finishes before changing persistent configuration.
@@ -121,23 +69,10 @@ impl ControlPlane {
         let compiled = tokio::task::spawn_blocking(move || file.prepare(&host))
             .await
             .map_err(|e| ControlError::CompileTask(e.to_string()))??;
-        self.install_publication(compiled.bundle, None).await
+        self.install_publication(compiled.bundle).await
     }
-    async fn install_publication(
-        &self,
-        bundle: SystemBundle,
-        draft: Option<(&str, u64)>,
-    ) -> Result<Publication> {
+    async fn install_publication(&self, bundle: SystemBundle) -> Result<Publication> {
         self.transact(|data, revision| {
-            if let Some((name, expected)) = draft {
-                let actual = data.drafts.get(name).map(|d| d.revision);
-                if actual != Some(expected) {
-                    return Err(ControlError::Conflict {
-                        expected: Some(expected),
-                        actual,
-                    });
-                }
-            }
             if let Some(old) = data.publications.get(&bundle.digest) {
                 return Ok(old.clone());
             }

@@ -83,7 +83,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
         .unwrap();
     let server = serve(host.router()).await;
     let source = source(&service.url, &provider.url);
-    let locked = post(&server, "/api/v1/validate", source.clone()).await;
+    let locked = validate_doc(&server, source.clone()).await["bundle"].clone();
     assert!(!path.exists());
     assert!(calls.lock().unwrap().is_empty());
     assert!(model_calls.lock().unwrap().is_empty());
@@ -118,7 +118,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
         .clone();
     extra["reference"]["id"] = json!("unrelated-service");
     unrelated["modules"].as_array_mut().unwrap().push(extra);
-    let extra = post(&server, "/api/v1/validate", unrelated).await;
+    let extra = validate_doc(&server, unrelated).await["bundle"].clone();
     assert_eq!(
         extra["lock"]["programs"]["chat"]["composition_digest"],
         locked["lock"]["programs"]["chat"]["composition_digest"]
@@ -140,9 +140,9 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/validate",
+                "/api/v1/releases/check",
                 ADMIN,
-                invalid
+                json!({"mode":"validate","source":{"document":v2(invalid)}})
             )
             .await
             .0,
@@ -160,9 +160,9 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            wrong
+            json!({"mode":"validate","source":{"document":v2(wrong)}})
         )
         .await
         .0,
@@ -180,44 +180,38 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
                 reqwest::Method::PUT,
                 &format!("/api/v1/credentials/{reference}"),
                 ADMIN,
-                json!({"expected_revision":null,"value":value})
+                json!({"value":value})
             )
             .await
             .0,
             200
         );
     }
-    let release = post(&server, "/api/v1/import", locked.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, locked.clone()).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 4).await.unwrap() });
     tool_request(&server, &release, "external-one").await;
     assert_eq!(
-        outcome(&server, "external-one").await["execution"]["status"],
+        outcome(&server, "external-one").await["status"],
         "completed"
     );
     post(&server, "/api/v1/runs", run(&release, "hook-one")).await;
     assert_eq!(
-        outcome(&server, "hook-one").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "hook-one").await["outcome"]["output"],
         "hook version one"
     );
     let mut next = source.clone();
     config(&mut next, "remote-tool")["path"] = json!("tool2");
     config(&mut next, "hook-tool")["path"] = json!("hook2");
-    let next = post(&server, "/api/v1/import", next).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = import_value(&server, next).await;
     assert_eq!(
         request(
             &server,
             reqwest::Method::PUT,
             "/api/v1/credentials/SERVICE_TOKEN",
             ADMIN,
-            json!({"expected_revision":2,"value":"service-value-two"})
+            json!({"expected_revision":"2","value":"service-value-two"})
         )
         .await
         .0,
@@ -225,17 +219,17 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
     );
     tool_request(&server, &next, "external-two").await;
     assert_eq!(
-        outcome(&server, "external-two").await["execution"]["status"],
+        outcome(&server, "external-two").await["status"],
         "completed"
     );
     post(&server, "/api/v1/runs", run(&next, "hook-two")).await;
     assert_eq!(
-        outcome(&server, "hook-two").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "hook-two").await["outcome"]["output"],
         "hook version two"
     );
     tool_request(&server, &release, "external-old").await;
     assert_eq!(
-        outcome(&server, "external-old").await["execution"]["status"],
+        outcome(&server, "external-old").await["status"],
         "completed"
     );
     let captured = calls.lock().unwrap().clone();

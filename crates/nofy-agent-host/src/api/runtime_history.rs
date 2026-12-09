@@ -1,44 +1,42 @@
+//! Runtime history storage migration helpers backing `resource.inspect` and `resource.apply`
+//! for `kind = "runtime_storage"`.
+
 use super::*;
-use crate::loader::runtime_history::{BackendDefinition, HistoryLease, Plan, Receipt};
+use crate::loader::runtime_history::{BackendDefinition, HistoryLease, Plan, Receipt, StorageView};
 use nofy_agent_runtime::registry::ModuleRef;
-pub(super) fn router() -> Router<KernelHost> {
-    Router::new()
-        .route("/api/v1/runtime/storage", get(inspect))
-        .route("/api/v1/runtime/storage/plan", post(plan))
-        .route("/api/v1/runtime/storage/prepare", post(prepare))
-        .route("/api/v1/runtime/storage/apply", post(apply))
-        .route("/api/v1/runtime/storage/abort", post(abort))
-        .route("/api/v1/runtime/storage/transfers/{id}", get(status))
-        .layer(DefaultBodyLimit::max(16384))
-}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selector {
-    system: String,
-    release: String,
-    module: ModuleRef,
+pub(super) struct Selector {
+    pub system: String,
+    pub release: String,
+    pub module: ModuleRef,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selection {
-    scope: String,
-    target: Selector,
+pub(super) struct Selection {
+    pub scope: String,
+    pub target: Selector,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Preparation {
-    scope: String,
-    target: Selector,
-    command_id: String,
-    fingerprint: String,
+pub(super) struct Preparation {
+    pub scope: String,
+    pub target: Selector,
+    pub command_id: String,
+    pub fingerprint: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Command {
-    command_id: String,
-    fingerprint: String,
+pub(super) struct Command {
+    pub command_id: String,
+    pub fingerprint: String,
 }
-fn scope(value: &str) -> Result<()> {
+
+fn check_scope(value: &str) -> Result<()> {
     if value == "instance-runtime" {
         Ok(())
     } else {
@@ -47,7 +45,8 @@ fn scope(value: &str) -> Result<()> {
         ))
     }
 }
-async fn target(host: &KernelHost, selector: Selector) -> Result<BackendDefinition> {
+
+async fn resolve_target(host: &KernelHost, selector: Selector) -> Result<BackendDefinition> {
     let bundle = host.control.export(&selector.release).await?;
     if bundle.document.name != selector.system {
         return Err(HostError::NotFound);
@@ -65,19 +64,14 @@ async fn target(host: &KernelHost, selector: Selector) -> Result<BackendDefiniti
     }
     BackendDefinition::parse(module.config.get("backend").ok_or(HostError::NotFound)?)
 }
-async fn inspect(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-) -> Result<Json<crate::loader::runtime_history::StorageView>> {
-    host.auth.require(&headers, Scope::Read)?;
-    host.auth.require(&headers, Scope::Resources)?;
+
+pub(super) async fn inspect_view(host: &KernelHost) -> Result<StorageView> {
     let controller = host.runtime_history.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || controller.view())
-            .await
-            .map_err(|_| HostError::Unavailable("runtime history inspection failed".into()))??,
-    ))
+    tokio::task::spawn_blocking(move || controller.view())
+        .await
+        .map_err(|_| HostError::Unavailable("runtime history inspection failed".into()))?
 }
+
 struct QuiesceLease {
     _execution: HistoryLease,
     _resources: HistoryLease,
@@ -127,6 +121,7 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
         _workers: workers,
     })
 }
+
 async fn preflight(host: &KernelHost, target: BackendDefinition) -> Result<()> {
     let catalog = host.control.inspect().await?;
     let controller = host.runtime_history.clone();
@@ -134,46 +129,35 @@ async fn preflight(host: &KernelHost, target: BackendDefinition) -> Result<()> {
         .await
         .map_err(|_| HostError::Unavailable("runtime destination grant inspection failed".into()))?
 }
-async fn previous(host: &KernelHost, id: String) -> Result<Option<Receipt>> {
+
+pub(super) async fn transfer_status(host: &KernelHost, id: String) -> Result<Option<Receipt>> {
     let controller = host.runtime_history.clone();
     tokio::task::spawn_blocking(move || controller.status(&id))
         .await
         .map_err(|_| HostError::Unavailable("runtime transfer receipt unavailable".into()))?
 }
-async fn plan(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(selection): Json<Selection>,
-) -> Result<Json<Plan>> {
-    host.auth.require(&headers, Scope::Read)?;
-    host.auth.require(&headers, Scope::Resources)?;
-    scope(&selection.scope)?;
-    let target = target(&host, selection.target).await?;
-    let permit =
-        super::loader::acquire_management_work(&host, "runtime history management").await?;
-    let lease = quiesce(&host).await?;
-    preflight(&host, target.clone()).await?;
+
+pub(super) async fn plan_transfer(host: &KernelHost, selection: Selection) -> Result<Plan> {
+    check_scope(&selection.scope)?;
+    let target = resolve_target(host, selection.target).await?;
+    let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
+    let lease = quiesce(host).await?;
+    preflight(host, target.clone()).await?;
     let controller = host.runtime_history.clone();
     let now = host.store.now_ms();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            let _lease = lease;
-            let _permit = permit;
-            controller.plan(&target, now)
-        })
-        .await
-        .map_err(|_| HostError::Unavailable("runtime history planning failed".into()))??,
-    ))
+    tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let _permit = permit;
+        controller.plan(&target, now)
+    })
+    .await
+    .map_err(|_| HostError::Unavailable("runtime history planning failed".into()))?
 }
-async fn prepare(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(command): Json<Preparation>,
-) -> Result<Json<Receipt>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    scope(&command.scope)?;
-    let target = target(&host, command.target).await?;
-    if let Some(old) = previous(&host, command.command_id.clone()).await?
+
+pub(super) async fn prepare_transfer(host: &KernelHost, command: Preparation) -> Result<Receipt> {
+    check_scope(&command.scope)?;
+    let target = resolve_target(host, command.target).await?;
+    if let Some(old) = transfer_status(host, command.command_id.clone()).await?
         && matches!(old.phase.as_str(), "completed" | "aborted")
     {
         if old.fingerprint != command.fingerprint || old.plan.target != target {
@@ -181,12 +165,11 @@ async fn prepare(
                 nofy_agent_runtime::control::ControlError::CommandConflict,
             ));
         }
-        return Ok(Json(old));
+        return Ok(old);
     }
-    let permit =
-        super::loader::acquire_management_work(&host, "runtime history management").await?;
-    let lease = quiesce(&host).await?;
-    preflight(&host, target.clone()).await?;
+    let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
+    let lease = quiesce(host).await?;
+    preflight(host, target.clone()).await?;
     let controller = host.runtime_history.clone();
     let store = host.store.clone();
     let receipt = tokio::task::spawn_blocking(move || {
@@ -197,15 +180,11 @@ async fn prepare(
     .await
     .map_err(|_| HostError::Unavailable("runtime history preparation failed".into()))??;
     host.wake.notify_one();
-    Ok(Json(receipt))
+    Ok(receipt)
 }
-async fn apply(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(command): Json<Command>,
-) -> Result<Json<Receipt>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    let old = previous(&host, command.command_id.clone())
+
+pub(super) async fn apply_transfer(host: &KernelHost, command: Command) -> Result<Receipt> {
+    let old = transfer_status(host, command.command_id.clone())
         .await?
         .ok_or(HostError::NotFound)?;
     if old.fingerprint != command.fingerprint {
@@ -214,11 +193,10 @@ async fn apply(
         ));
     }
     if matches!(old.phase.as_str(), "completed" | "aborted") {
-        return Ok(Json(old));
+        return Ok(old);
     }
-    let permit =
-        super::loader::acquire_management_work(&host, "runtime history management").await?;
-    let lease = quiesce(&host).await?;
+    let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
+    let lease = quiesce(host).await?;
     let controller = host.runtime_history.clone();
     let store = host.store.clone();
     let receipt = tokio::task::spawn_blocking(move || {
@@ -229,15 +207,11 @@ async fn apply(
     .await
     .map_err(|_| HostError::Unavailable("runtime history commit failed".into()))??;
     host.wake.notify_one();
-    Ok(Json(receipt))
+    Ok(receipt)
 }
-async fn abort(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(command): Json<Command>,
-) -> Result<Json<Receipt>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    let old = previous(&host, command.command_id.clone())
+
+pub(super) async fn abort_transfer(host: &KernelHost, command: Command) -> Result<Receipt> {
+    let old = transfer_status(host, command.command_id.clone())
         .await?
         .ok_or(HostError::NotFound)?;
     if old.fingerprint != command.fingerprint {
@@ -246,16 +220,15 @@ async fn abort(
         ));
     }
     if old.phase == "aborted" {
-        return Ok(Json(old));
+        return Ok(old);
     }
     if old.phase == "completed" {
         return Err(HostError::Invalid(
             "published runtime history requires a reverse transfer".into(),
         ));
     }
-    let permit =
-        super::loader::acquire_management_work(&host, "runtime history management").await?;
-    let lease = quiesce(&host).await?;
+    let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
+    let lease = quiesce(host).await?;
     let controller = host.runtime_history.clone();
     let receipt = tokio::task::spawn_blocking(move || {
         let _lease = lease;
@@ -265,14 +238,5 @@ async fn abort(
     .await
     .map_err(|_| HostError::Unavailable("runtime history abort failed".into()))??;
     host.wake.notify_one();
-    Ok(Json(receipt))
-}
-async fn status(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Receipt>> {
-    host.auth.require(&headers, Scope::Read)?;
-    host.auth.require(&headers, Scope::Resources)?;
-    Ok(Json(previous(&host, id).await?.ok_or(HostError::NotFound)?))
+    Ok(receipt)
 }

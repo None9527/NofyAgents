@@ -158,7 +158,7 @@ async fn resident_scoped_substitution_failure_does_not_start_child_or_reset_root
         root_run_id: "scoped-expansion".into(),
         identity: quota.identity().into(),
     };
-    let release = post(&server, "/api/v1/import", source).await;
+    let release = publish_doc(&server, source).await;
     let stop = CancellationToken::new();
     let worker_host = host.clone();
     let worker_stop = stop.clone();
@@ -167,14 +167,14 @@ async fn resident_scoped_substitution_failure_does_not_start_child_or_reset_root
         &server,
         "/api/v1/runs",
         launch(
-            release["bundle"]["digest"].as_str().unwrap(),
+            release["release"].as_str().unwrap(),
             "scoped-expansion",
             "chat",
         ),
     )
     .await;
     let outcome = outcome(&server, "scoped-expansion").await;
-    assert_eq!(outcome["execution"]["status"], "completed", "{outcome}");
+    assert_eq!(outcome["status"], "completed", "{outcome}");
     let requests = requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     assert!(
@@ -204,16 +204,19 @@ async fn resident_scoped_substitution_failure_does_not_start_child_or_reset_root
             .unwrap()
             .is_empty()
     );
-    let (status, approvals) = request(
+    let (status, recovery) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/scoped-expansion/approvals",
+        "/api/v1/runs/scoped-expansion?view=recovery",
         ADMIN,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{approvals}");
-    assert!(approvals.as_array().unwrap().is_empty(), "{approvals}");
+    assert_eq!(status, 200, "{recovery}");
+    assert!(
+        recovery["approvals"].as_array().unwrap().is_empty(),
+        "{recovery}"
+    );
     let summary = host.store().inspect(&scope).await.unwrap().unwrap();
     assert_eq!(summary.used.model_calls, 2);
     assert_eq!(summary.used.tool_calls, 1);
@@ -291,38 +294,41 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
             root_run_id: id.into(),
             identity: quota.identity().into(),
         };
-        let release = post(&server, "/api/v1/import", source).await;
+        let release = publish_doc(&server, source).await;
         post(
             &server,
             "/api/v1/runs",
-            launch(release["bundle"]["digest"].as_str().unwrap(), id, "chat"),
+            launch(release["release"].as_str().unwrap(), id, "chat"),
         )
         .await;
         if allowed {
             let paused = outcome(&server, id).await;
-            assert_eq!(paused["execution"]["status"], "paused", "{paused}");
+            assert_eq!(paused["status"], "paused", "{paused}");
             let before = calls.load(Ordering::SeqCst);
-            let (_, pending) = request(
+            let (_, recovery) = request(
                 &server,
                 reqwest::Method::GET,
-                &format!("/api/v1/runs/{id}/approvals"),
+                &format!("/api/v1/runs/{id}?view=recovery"),
                 VIEW,
                 Value::Null,
             )
             .await;
-            assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+            let pending = recovery["approvals"].as_array().unwrap();
+            assert_eq!(pending.len(), 1, "{recovery}");
             assert_eq!(pending[0]["call"]["name"], "lookup");
+            let approval_id = pending[0]["approval_id"].as_str().unwrap();
             let model_before = requests.lock().unwrap().len();
             assert_eq!(model_before % 4, 2);
             if id == "approved-child" {
-                let approval = serde_json::from_value(pending[0].clone()).unwrap();
-                host.store()
-                    .decide_scoped_and_continue(id, &approval, true, Default::default())
-                    .await
-                    .unwrap();
+                post(
+                    &server,
+                    &format!("/api/v1/runs/{id}/control"),
+                    json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": true}),
+                )
+                .await;
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
-                        if outcome(&server, id).await["execution"]["status"] == status {
+                        if outcome(&server, id).await["status"] == status {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -331,25 +337,31 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
                 .await
                 .unwrap();
             } else {
-                let (status, _) = request(
+                post(
                     &server,
-                    reqwest::Method::POST,
-                    &format!("/api/v1/runs/{id}/approvals"),
-                    ADMIN,
-                    json!({"request":pending[0],"allow":true}),
+                    &format!("/api/v1/runs/{id}/control"),
+                    json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": false}),
                 )
                 .await;
-                assert_eq!(status, 204);
-                let action = json!({"run_id":id,"command_id":format!("resume-{id}"),"command":{"kind":"resume"}});
-                post(&server, "/api/v1/actions", action.clone()).await;
-                let receipt = action_result(&server, action["command_id"].as_str().unwrap()).await;
+                let cmd_id = format!("resume-{id}");
+                let action = json!({"action": "resume", "idempotency_key": cmd_id});
+                post(
+                    &server,
+                    &format!("/api/v1/runs/{id}/control"),
+                    action.clone(),
+                )
+                .await;
+                let receipt = action_result(&server, id, &cmd_id).await;
                 assert!(receipt["error"].is_null(), "{receipt}");
-                assert_eq!(post(&server, "/api/v1/actions", action).await, receipt);
+                assert_eq!(
+                    post(&server, &format!("/api/v1/runs/{id}/control"), action).await["record"],
+                    receipt
+                );
             }
             assert_eq!(calls.load(Ordering::SeqCst), before + 1);
         }
         let result = outcome(&server, id).await;
-        assert_eq!(result["execution"]["status"], status, "{result}");
+        assert_eq!(result["status"], status, "{result}");
         if !allowed {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
@@ -368,11 +380,11 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
             let effects = calls.load(Ordering::SeqCst);
             post(
                 &server,
-                "/api/v1/actions",
-                json!({"run_id":id,"command_id":"same-budget","command":{"kind":"resume"}}),
+                &format!("/api/v1/runs/{id}/control"),
+                json!({"action": "resume", "idempotency_key": "same-budget"}),
             )
             .await;
-            assert!(action_result(&server, "same-budget").await["error"].is_null());
+            assert!(action_result(&server, id, "same-budget").await["error"].is_null());
             assert_eq!(requests.lock().unwrap().len(), before);
             assert_eq!(calls.load(Ordering::SeqCst), effects);
             assert_eq!(

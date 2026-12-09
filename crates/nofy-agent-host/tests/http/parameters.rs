@@ -13,12 +13,7 @@ fn submission(release: &str, id: &str, program: &str) -> Value {
     json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":program})
 }
 fn result(execution: &Value) -> Value {
-    serde_json::from_str(
-        execution["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str(execution["outcome"]["output"].as_str().unwrap()).unwrap()
 }
 #[tokio::test]
 async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_changing_code_or_defaults()
@@ -27,31 +22,18 @@ async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_chang
     let reads = Arc::new(AtomicUsize::new(0));
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let path = format!("/api/v1/releases/{release}/programs");
-    let (status, interfaces) =
-        request(&server, reqwest::Method::GET, &path, VIEW, Value::Null).await;
-    assert_eq!(status, 200);
-    let tool = interfaces
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "do_work")
-        .unwrap();
+    let release = import_value(&server, source()).await;
+    let path = format!("/api/v1/releases/{release}?view=programs");
+    let (status, payload) = request(&server, reqwest::Method::GET, &path, VIEW, Value::Null).await;
+    assert_eq!(status, 200, "{payload}");
+    let interfaces = payload["programs"].as_array().unwrap();
+    let tool = interfaces.iter().find(|p| p["name"] == "do_work").unwrap();
     assert_eq!(tool["default_parameters"], json!({"value":7}));
     assert_eq!(
         tool["parameters_schema"]["properties"]["value"]["type"],
         "integer"
     );
-    let agent = interfaces
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "chat")
-        .unwrap();
+    let agent = interfaces.iter().find(|p| p["name"] == "chat").unwrap();
     assert_eq!(agent["accepts_message"], true);
     assert!(agent.get("default_parameters").is_none());
     for (id, program, value) in [
@@ -68,7 +50,8 @@ async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_chang
         let mut body = submission(&release, id, program);
         body["parameters"] = value;
         if program == "chat" {
-            body["input"] = json!({"text":"hello","attachments":[]});
+            body["text"] = json!("hello");
+            body["attachments"] = json!([]);
         }
         let (status, _) =
             request(&server, reqwest::Method::POST, "/api/v1/runs", ADMIN, body).await;
@@ -111,7 +94,7 @@ async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_chang
             request(&server, reqwest::Method::POST, "/api/v1/runs", ADMIN, body)
                 .await
                 .0,
-            422
+            409
         );
     }
     for (id, value) in [("flow-data", json!(19)), ("flow-null", Value::Null)] {
@@ -156,10 +139,7 @@ async fn parameter_accept_then_exit_child() {
     )
     .await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source()).await;
     let mut body = submission(&release, "parameter-recovery", "do_work");
     body["parameters"] = json!({"value":23});
     let accepted = post(&server, "/api/v1/runs", body.clone()).await;

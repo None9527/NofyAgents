@@ -86,16 +86,13 @@ async fn mcp_declarations_approval_restart_credentials_budget_and_receipt_use_or
     .unwrap();
     kernel.control().prepare(example).unwrap();
     let document = source(&protocol.url, true, 1);
-    let validated = post(&server, "/api/v1/validate", document.clone()).await;
-    let release = post(&server, "/api/v1/import", validated).await["bundle"]["digest"].clone();
+    let validated = validate_doc(&server, document.clone()).await["bundle"].clone();
+    let release = json!(import_value(&server, validated).await);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(protocol.state.requests.lock().unwrap().is_empty());
     post(&server, "/api/v1/runs", run(&release)).await;
     execute(&kernel, &document).await;
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "paused");
     assert_eq!(
         protocol.state.calls.load(Ordering::SeqCst),
         0,
@@ -104,14 +101,15 @@ async fn mcp_declarations_approval_restart_credentials_budget_and_receipt_use_or
     let approval = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/approvals",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await
-    .1[0]
+    .1["approvals"][0]
         .clone();
     assert_eq!(approval["call"]["name"], "project_read");
+    let approval_id = approval["approval_id"].as_str().unwrap().to_owned();
     let before = budget(&kernel, &document).await;
     kernel.shutdown();
     drop(server);
@@ -123,60 +121,53 @@ async fn mcp_declarations_approval_restart_credentials_budget_and_receipt_use_or
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/root/approvals",
+            "/api/v1/runs/root?view=recovery",
             VIEW,
             Value::Null
         )
         .await
-        .1[0],
+        .1["approvals"][0],
         approval
     );
-    let mut forged = approval.clone();
-    forged["call"]["arguments"]["value"] = json!(99);
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runs/root/approvals",
+            "/api/v1/runs/root/control",
             ADMIN,
-            json!({"request":forged,"allow":true})
+            json!({"action":"approve","approval_id":"apr_0000000000000000","allow":true})
         )
         .await
         .0,
-        409
+        404
     );
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runs/root/approvals",
+            "/api/v1/runs/root/control",
             ADMIN,
-            json!({"request":approval,"allow":true})
+            json!({"action":"approve","approval_id":approval_id,"allow":true,"continue_run":false})
         )
         .await
         .0,
-        204
+        200
     );
     assert_eq!(budget(&kernel, &document).await, before);
     let (stop, task) = worker(&kernel);
-    let command =
-        json!({"run_id":"root","command_id":"resume-original","command":{"kind":"resume"}});
-    post(&server, "/api/v1/actions", command.clone()).await;
-    let receipt = action_result(&server, "resume-original").await;
+    let command = json!({"action":"resume","idempotency_key":"resume-original"});
+    control(&server, "root", command.clone()).await;
+    let receipt = action_result(&server, "root", "resume-original").await;
     assert!(receipt["error"].is_null(), "{receipt}");
     let completed = outcome(&server, "root").await;
-    assert_eq!(completed["execution"]["status"], "completed");
-    let output: Value = serde_json::from_str(
-        completed["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    assert_eq!(completed["status"], "completed");
+    let output: Value =
+        serde_json::from_str(completed["outcome"]["output"].as_str().unwrap()).unwrap();
     assert_eq!(output["value"]["structuredContent"]["value"], 8);
     assert_eq!(budget(&kernel, &document).await["used"]["tool_calls"], 1);
     assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 1);
     assert!(protocol.state.sessions.load(Ordering::SeqCst) >= 2);
-    assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+    assert_eq!(control(&server, "root", command).await["record"], receipt);
     assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 1);
     stop.cancel();
     task.await.unwrap();
@@ -189,14 +180,10 @@ async fn mcp_budget_floor_refuses_call_before_any_remote_effect() {
     let kernel = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(kernel.router()).await;
     let document = source(&protocol.url, false, 0);
-    let release =
-        post(&server, "/api/v1/import", document.clone()).await["bundle"]["digest"].clone();
+    let release = json!(import_value(&server, document.clone()).await);
     post(&server, "/api/v1/runs", run(&release)).await;
     let (stop, task) = worker(&kernel);
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "budget_exceeded"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "budget_exceeded");
     assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 0);
     assert_eq!(budget(&kernel, &document).await["used"]["tool_calls"], 0);
     stop.cancel();
@@ -216,8 +203,7 @@ async fn uncertain_mcp_process() {
     .await;
     let server = serve(kernel.router()).await;
     let document = source(&endpoint, false, 1);
-    let release =
-        post(&server, "/api/v1/import", document.clone()).await["bundle"]["digest"].clone();
+    let release = json!(import_value(&server, document.clone()).await);
     post(&server, "/api/v1/runs", run(&release)).await;
     let prepared = kernel
         .control()
@@ -285,31 +271,26 @@ async fn original_mcp_intent_recovers_after_real_exit_without_repeating_server_e
     let server = serve(kernel.router()).await;
     let document = source(&protocol.url, false, 1);
     execute(&kernel, &document).await;
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "paused");
     assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 1);
-    let (status, pending) = request(
+    let (status, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/recovery/root",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{pending}");
+    assert_eq!(status, 200, "{rec}");
+    let pending = &rec["reconciliation"]["root_tool"];
     assert_eq!(pending["call"]["name"], "project_read");
-    let command = json!({"run_id":"root","command_id":"original-mcp-result","command":{"kind":"reconcile_root_tool","receipt":{"model_sequence":pending["model_sequence"],"call":pending["call"],"result":actual_effect,"is_error":false}}});
+    let command = json!({"action":"reconcile","reconcile_kind":"root_tool","idempotency_key":"original-mcp-result","receipt":{"model_sequence":pending["model_sequence"],"call":pending["call"],"result":actual_effect,"is_error":false}});
     let (stop, task) = worker(&kernel);
-    post(&server, "/api/v1/actions", command.clone()).await;
-    let receipt = action_result(&server, "original-mcp-result").await;
+    control(&server, "root", command.clone()).await;
+    let receipt = action_result(&server, "root", "original-mcp-result").await;
     assert!(receipt["error"].is_null(), "{receipt}");
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "completed"
-    );
-    assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+    assert_eq!(outcome(&server, "root").await["status"], "completed");
+    assert_eq!(control(&server, "root", command).await["record"], receipt);
     assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 1);
     assert_eq!(budget(&kernel, &document).await["used"]["tool_calls"], 1);
     stop.cancel();

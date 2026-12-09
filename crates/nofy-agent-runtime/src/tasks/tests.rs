@@ -64,9 +64,61 @@ impl crate::context::ContextBinding for DriverBinding {
         Ok(())
     }
 }
+struct TestScopeTool;
+#[async_trait::async_trait]
+impl nofy_tool::runtime::ToolDispatch for TestScopeTool {
+    fn is_resumable(&self) -> bool {
+        true
+    }
+    fn recovery_identity(&self) -> Option<String> {
+        Some("test-scope-tool/v1".into())
+    }
+    async fn call(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        args: Value,
+        ctx: ToolCallContext,
+    ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
+        let res = async {
+            let scope = ctx
+                .get::<Scope>()
+                .ok_or_else(|| Error::Composition("task scope unavailable".into()))?;
+            match args.get("action").and_then(Value::as_str).unwrap_or("") {
+                "spawn" => {
+                    scope
+                        .spawn(
+                            args["task_id"].as_str().unwrap(),
+                            args["tool"].as_str().unwrap(),
+                            args["arguments"].clone(),
+                            &ctx,
+                        )
+                        .await
+                }
+                "poll" => scope.read(args["task_id"].as_str(), 0).await,
+                "wait" => {
+                    scope
+                        .read(
+                            args["task_id"].as_str(),
+                            args.get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(60000),
+                        )
+                        .await
+                }
+                "cancel" => scope.cancel(args["task_id"].as_str().unwrap()).await,
+                "list" => scope.read(None, 0).await,
+                _ => Err(Error::Tool("unknown task action".into())),
+            }
+        }
+        .await;
+        nofy_tool::runtime::terminal_only(
+            res.map(|v| nofy_tool::runtime::TypedToolOutput::from_value(id, v))
+                .map_err(|e| nofy_tool::runtime::ToolError::custom("test_tasks", e.to_string())),
+        )
+    }
+}
 #[tokio::test]
 async fn parent_join_pauses_and_explicit_resume_finishes_child_once() {
-    use crate::registry::{ModuleFactory, ModuleInstance};
     let count = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let allowed = Arc::new(AtomicBool::new(false));
@@ -100,21 +152,17 @@ async fn parent_join_pauses_and_explicit_resume_finishes_child_once() {
         .unwrap();
     let mut children = ToolCatalog::new();
     children.insert(child.as_tool("child", "child")).unwrap();
-    let resource = declarative::TasksResourceFactory
-        .build(
-            &json!({}),
-            &BTreeMap::from([(
-                "children".into(),
-                ModuleInstance::ToolPack(children.clone()),
-            )]),
-        )
+    let mut tasks = ToolCatalog::new();
+    tasks
+        .insert(ToolEntry {
+            definition: nofy_tool::types::ToolDefinition::function(
+                "agent_tasks",
+                Some("test scope tool"),
+                json!({"type": "object"}),
+            ),
+            dispatch: Arc::new(TestScopeTool),
+        })
         .unwrap();
-    let ModuleInstance::ToolPack(tasks) = declarative::TasksToolFactory
-        .build(&json!({}), &BTreeMap::from([("tasks".into(), resource)]))
-        .unwrap()
-    else {
-        panic!("tasks")
-    };
     components.tool_packs.insert("tasks".into(), tasks);
     let parent = AgentBuilder::new("parent")
         .model("spawn")
@@ -223,7 +271,7 @@ async fn asynchronous_children_run_concurrently_and_recovery_keeps_receipts() {
     let store: Arc<dyn Checkpointer> = Arc::new(InMemoryCheckpointer::default());
     let mut context = RunContext::new("parent-thread", "parent-run");
     context.capabilities.insert(Drivers(children));
-    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent")
+    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent", None)
         .await
         .unwrap();
     let one = crate::tools::call_context("spawn-one", &context).unwrap();
@@ -261,7 +309,9 @@ async fn asynchronous_children_run_concurrently_and_recovery_keeps_receipts() {
             .is_err()
     );
     owner.shutdown().await;
-    let (restored, restored_owner) = Scope::open(&context, Some(store), "parent").await.unwrap();
+    let (restored, restored_owner) = Scope::open(&context, Some(store), "parent", None)
+        .await
+        .unwrap();
     restored.recover().await.unwrap();
     restored.finish().await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 2);
@@ -399,7 +449,7 @@ async fn recover_preflights_all_tasks_before_clearing_outcomes_or_launching_any(
         .await
         .unwrap();
 
-    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent")
+    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent", None)
         .await
         .unwrap();
     assert!(matches!(scope.recover().await, Err(Error::Checkpoint(_))));

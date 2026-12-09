@@ -37,12 +37,6 @@ pub enum ControlError {
 pub type Result<T> = std::result::Result<T, ControlError>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Draft {
-    pub revision: u64,
-    pub document: SystemDocument,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Publication {
     pub created_revision: u64,
     pub bundle: SystemBundle,
@@ -73,26 +67,18 @@ pub struct ApplyReceipt {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogData {
-    pub drafts: BTreeMap<String, Draft>,
     pub publications: BTreeMap<String, Publication>,
     pub active: BTreeMap<String, Activation>,
     pub commands: BTreeMap<String, ApplyReceipt>,
 }
 impl CatalogData {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.drafts.len() > 1024
-            || self.publications.len() > 4096
+        if self.publications.len() > 4096
             || self.commands.len() > 8192
             || self.active.len() > 256
             || serde_json::to_vec(self).map_or(true, |v| v.len() > 64 * 1024 * 1024)
         {
             return Err(ControlError::Invalid("catalog capacity exceeded".into()));
-        }
-        for (name, draft) in &self.drafts {
-            bounded_name(name)?;
-            if draft.revision == 0 {
-                return Err(ControlError::Invalid("zero draft revision".into()));
-            }
         }
         for (id, publication) in &self.publications {
             publication.bundle.validate()?;

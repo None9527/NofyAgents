@@ -26,7 +26,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
-pub(crate) struct Drivers(pub ToolCatalog);
+pub struct Drivers(pub ToolCatalog);
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     tasks: BTreeMap<String, Task>,
@@ -80,7 +80,7 @@ impl Owner {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Scope {
+pub struct Scope {
     shared: Arc<Shared>,
     owner: Weak<Owner>,
     drivers: ToolCatalog,
@@ -88,10 +88,15 @@ pub(crate) struct Scope {
     store: Option<Arc<dyn Checkpointer>>,
 }
 impl Scope {
-    pub async fn open(
+    pub fn drivers(&self) -> &ToolCatalog {
+        &self.drivers
+    }
+
+    pub(crate) async fn open(
         context: &RunContext,
         store: Option<Arc<dyn Checkpointer>>,
         composition: &str,
+        fallback_tools: Option<&ToolCatalog>,
     ) -> Result<(Self, Arc<Owner>), Error> {
         let journal = Journal::open(
             store.clone(),
@@ -105,6 +110,28 @@ impl Scope {
             cancels: Mutex::new(BTreeMap::new()),
             failure: Arc::new(Mutex::new(None)),
         });
+        let mut drivers = context
+            .capabilities
+            .get::<Drivers>()
+            .map(|d| d.0.clone())
+            .unwrap_or_default();
+        if let Some(tools) = fallback_tools {
+            for name in tools.names() {
+                if name == "agent_messages" || name.starts_with("nofy_") {
+                    continue;
+                }
+                if drivers.get(&name).is_none()
+                    && let Some(entry) = tools.get(&name)
+                    && entry.dispatch.is_resumable()
+                    && entry
+                        .dispatch
+                        .recovery_identity()
+                        .is_some_and(|id| !id.is_empty())
+                {
+                    let _ = drivers.insert(entry.clone());
+                }
+            }
+        }
         Ok((
             Self {
                 shared: Arc::new(Shared {
@@ -112,11 +139,7 @@ impl Scope {
                     notify: Notify::new(),
                 }),
                 owner: Arc::downgrade(&owner),
-                drivers: context
-                    .capabilities
-                    .get::<Drivers>()
-                    .map(|d| d.0.clone())
-                    .unwrap_or_default(),
+                drivers,
                 context: context.clone(),
                 store,
             },
@@ -171,7 +194,7 @@ impl Scope {
         let entry = self
             .drivers
             .get(tool)
-            .ok_or_else(|| Error::Tool("task tool is not in binding.agent_tasks".into()))?;
+            .ok_or_else(|| Error::Tool("task tool is not an authorized resumable driver".into()))?;
         crate::settings::validate_json_value(&entry.definition.function.parameters, &arguments)
             .map_err(|e| Error::Tool(e.to_string()))?;
         let identity = entry

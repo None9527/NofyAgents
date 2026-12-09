@@ -12,7 +12,7 @@ async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_hos
         .await
         .unwrap();
     let (server, mut parent) = super::process::binary(dir.path(), &file).await;
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
+    let release = publish_doc(&server, source()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -29,7 +29,7 @@ async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_hos
     let revised = value(&outcome(&server, "durable-revise").await);
     let closed = post(
         &server,
-        "/api/v1/memory/resources/apply",
+        "/api/v1/resources/apply",
         control::change(&release, "process-close", 0, false),
     )
     .await;
@@ -41,8 +41,8 @@ async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_hos
     assert_eq!(
         post(
             &server,
-            "/api/v1/memory/resources/inspect",
-            control::selector(&release)
+            "/api/v1/resources/inspect",
+            control::inspect_req(&release)
         )
         .await["open"],
         false
@@ -50,7 +50,7 @@ async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_hos
     assert_eq!(
         post(
             &server,
-            "/api/v1/memory/resources/apply",
+            "/api/v1/resources/apply",
             control::change(&release, "process-close", 0, false)
         )
         .await,
@@ -58,7 +58,7 @@ async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_hos
     );
     post(
         &server,
-        "/api/v1/memory/resources/apply",
+        "/api/v1/resources/apply",
         control::change(&release, "process-open", 1, true),
     )
     .await;
@@ -101,25 +101,19 @@ fn submission(release: &str, id: &str, program: &str) -> Value {
     json!({"system":"declared-memory","release":release,"run_id":id,"thread_id":id,"program":program})
 }
 fn value(outcome: &Value) -> Value {
-    assert_eq!(outcome["execution"]["status"], "completed", "{outcome}");
-    let output: Value = serde_json::from_str(
-        outcome["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let output: Value = serde_json::from_str(completed_output(outcome)).unwrap();
     output["value"].clone()
 }
 async fn status(server: &Serving) -> Value {
     let (status, value) = request(
         server,
-        reqwest::Method::GET,
-        "/api/v1/memory/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({"kind": "memory_status"}),
     )
     .await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "{value}");
     value
 }
 #[tokio::test]
@@ -128,7 +122,7 @@ async fn declaration_is_pure_strict_and_resource_grants_are_not_manual_rust_regi
     let reads = Arc::new(AtomicUsize::new(0));
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
-    post(&server, "/api/v1/validate", source()).await;
+    validate_doc(&server, source()).await;
     assert!(!dir.path().join("memory").exists());
     assert_eq!(status(&server).await["opened"], 0);
     assert!(
@@ -152,18 +146,7 @@ async fn declaration_is_pure_strict_and_resource_grants_are_not_manual_rust_regi
     ] {
         let mut source = source();
         config(&mut source, "memory-store")["backend"][key] = bad;
-        assert_eq!(
-            request(
-                &server,
-                reqwest::Method::POST,
-                "/api/v1/validate",
-                VIEW,
-                source
-            )
-            .await
-            .0,
-            422
-        );
+        assert_eq!(validate_as(&server, VIEW, source).await.0, 422);
     }
     for (id, key, bad) in [
         ("memory-store", "grants", json!({"capture":true})),
@@ -174,31 +157,9 @@ async fn declaration_is_pure_strict_and_resource_grants_are_not_manual_rust_regi
     ] {
         let mut source = source();
         config(&mut source, id)[key] = bad;
-        assert_eq!(
-            request(
-                &server,
-                reqwest::Method::POST,
-                "/api/v1/validate",
-                VIEW,
-                source
-            )
-            .await
-            .0,
-            422
-        );
+        assert_eq!(validate_as(&server, VIEW, source).await.0, 422);
     }
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            source()
-        )
-        .await
-        .0,
-        403
-    );
+    assert_eq!(publish_as(&server, PUBLISH, source()).await.0, 403);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(!dir.path().join("memory").exists());
 }
@@ -229,7 +190,7 @@ async fn real_memory_survives_reopen_ranking_changes_keep_undo_and_context_reach
     );
     source["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"prompt","version":"1"},"factory":"prompt.static","config":{"text":"Use the admitted project notes."}}));
     source["programs"]["chat"] = json!({"kind":"agent","definition":{"name":"memory-assistant","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"context_sources":[{"id":"memory-context","version":"1"}]}});
-    let release = post(&server, "/api/v1/import", source.clone()).await["bundle"]["digest"]
+    let release = publish_doc(&server, source.clone()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -270,13 +231,7 @@ async fn real_memory_survives_reopen_ranking_changes_keep_undo_and_context_reach
     let conflicting = outcome(&server, "conflicting-undo").await;
     // A one-tool program completes with the original structured tool error;
     // the managed root itself has not failed or lost its durable receipt.
-    assert_eq!(conflicting["execution"]["status"], "completed");
-    let error: Value = serde_json::from_str(
-        conflicting["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let error: Value = serde_json::from_str(completed_output(&conflicting)).unwrap();
     assert!(
         error["error"]
             .as_str()
@@ -285,7 +240,7 @@ async fn real_memory_survives_reopen_ranking_changes_keep_undo_and_context_reach
     );
     config(&mut source, "memory-store")["backend"]["search"]["mmr"] =
         json!({"enabled":true,"lambda":0.3});
-    let next = post(&server, "/api/v1/import", source.clone()).await["bundle"]["digest"]
+    let next = publish_doc(&server, source.clone()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -298,7 +253,8 @@ async fn real_memory_survives_reopen_ranking_changes_keep_undo_and_context_reach
     post(&server, "/api/v1/runs", undo).await;
     value(&outcome(&server, "undo-note").await);
     let mut chat = submission(&next, "memory-chat", "chat");
-    chat["input"] = json!({"text":"deployment release channel","attachments":[]});
+    chat["text"] = json!("deployment release channel");
+    chat["attachments"] = json!([]);
     post(&server, "/api/v1/runs", chat).await;
     outcome(&server, "memory-chat").await;
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -311,13 +267,8 @@ async fn real_memory_survives_reopen_ranking_changes_keep_undo_and_context_reach
     let target = tempfile::tempdir().unwrap();
     let imported = super::host(target.path(), Arc::new(AtomicUsize::new(0))).await;
     let other = serve(imported.router()).await;
-    let portable = post(
-        &other,
-        "/api/v1/import",
-        serde_json::to_value(bundle).unwrap(),
-    )
-    .await;
-    assert_eq!(portable["bundle"]["digest"], release);
+    let portable = publish_doc(&other, serde_json::to_value(bundle).unwrap()).await;
+    assert_eq!(portable["release"], release);
     assert!(!target.path().join("memory").exists());
     let other_stop = CancellationToken::new();
     let signal = other_stop.clone();
@@ -369,7 +320,7 @@ async fn shipped_system_file_keeps_real_notes_after_hard_restart_and_rejects_imp
         .await
         .unwrap();
     let (server, mut parent) = super::process::binary(dir.path(), &file).await;
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
+    let release = publish_doc(&server, source()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -407,7 +358,7 @@ async fn shipped_system_file_keeps_real_notes_after_hard_restart_and_rejects_imp
     config(&mut incompatible, "memory-store")["backend"]["embedding_dimensions"] = json!(2048);
     // Offline validation cannot read local memory. The actual open checks the
     // durable format before DB work, not during pure compilation.
-    let next = post(&server, "/api/v1/import", incompatible).await["bundle"]["digest"]
+    let next = publish_doc(&server, incompatible).await["release"]
         .as_str()
         .unwrap()
         .to_owned();

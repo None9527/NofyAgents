@@ -42,19 +42,15 @@ async fn resident_plain_skill_rejects_expansion_and_utf8_byte_overflow_then_runs
         let mut source = source();
         config(&mut source, "skills")["skills"][0]["body"] = json!(body);
         source["programs"]["load-skill"]["call"]["arguments"]["args"] = json!(args);
-        let release = post(&server, "/api/v1/import", source).await;
+        let release = publish_doc(&server, source).await;
         post(
             &server,
             "/api/v1/runs",
-            launch(
-                release["bundle"]["digest"].as_str().unwrap(),
-                id,
-                "load-skill",
-            ),
+            launch(release["release"].as_str().unwrap(), id, "load-skill"),
         )
         .await;
         let outcome = outcome(&server, id).await;
-        assert_eq!(outcome["execution"]["status"], "completed", "{outcome}");
+        assert_eq!(outcome["status"], "completed", "{outcome}");
         let output = value(&outcome);
         assert!(output.to_string().contains(expected), "{output}");
         if !matches!(id, "plain-good" | "plain-no-secondary") {

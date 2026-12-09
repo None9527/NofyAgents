@@ -198,31 +198,6 @@ impl CatalogStore for FileCatalogStore {
                         }
                     }
                 }
-                for (id, draft) in &data.drafts {
-                    let changed = match old_data.and_then(|d| d.drafts.get(id)) {
-                        None => true,
-                        Some(previous) => {
-                            previous.revision != draft.revision
-                                || digest(&previous.document)? != digest(&draft.document)?
-                        }
-                    };
-                    if changed {
-                        permit.validate(
-                            "draft",
-                            &draft.document.modules.iter().collect::<Vec<_>>(),
-                        )?;
-                        for program in draft.document.programs.values() {
-                            if let crate::system::ProgramDefinition::Workflow { document, .. } =
-                                program
-                            {
-                                permit.validate(
-                                    "draft",
-                                    &document.modules.iter().collect::<Vec<_>>(),
-                                )?;
-                            }
-                        }
-                    }
-                }
             }
             let revision = actual
                 .unwrap_or(0)

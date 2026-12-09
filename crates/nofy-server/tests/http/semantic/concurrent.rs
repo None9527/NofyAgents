@@ -7,7 +7,10 @@ async fn forgetting_during_embedding_discards_the_old_plan_before_primary_infere
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release=post(&server,"/api/v1/import",source(&remote.url,false,false)).await["bundle"]["digest"].as_str().unwrap().to_owned();
+    let release = publish_doc(&server, source(&remote.url, false, false)).await["release"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (stop, worker) = start(&host);
     let created = write(
         &server,
@@ -54,7 +57,10 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release=post(&server,"/api/v1/import",source(&remote.url,false,false)).await["bundle"]["digest"].as_str().unwrap().to_owned();
+    let release = publish_doc(&server, source(&remote.url, false, false)).await["release"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (stop, worker) = start(&host);
     write(
         &server,
@@ -91,14 +97,11 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
         .scope;
     let cancelled = post(
         &server,
-        "/api/v1/runs/root/cancel",
-        json!({"command_id":"cancel-embedding"}),
+        "/api/v1/runs/root/control",
+        json!({"action": "cancel", "idempotency_key": "cancel-embedding"}),
     )
     .await;
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "cancelled"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "cancelled");
     let after = host
         .store()
         .load("18:semantic-assistantroot")
@@ -109,8 +112,17 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
     assert!(wire.chats.lock().unwrap().is_empty());
     wire.hold_embedding.store(false, Ordering::SeqCst);
     wire.embedding_gate.cancel();
-    post(&server,"/api/v1/actions",json!({"command_id":"resume-cancelled-embedding","run_id":"root","command":{"kind":"resume_after_cancel","through":cancelled["cursor"]}})).await;
-    let result = action_result(&server, "resume-cancelled-embedding").await;
+    post(
+        &server,
+        "/api/v1/runs/root/control",
+        json!({
+            "action": "resume",
+            "value": cancelled["cursor"],
+            "idempotency_key": "resume-cancelled-embedding"
+        }),
+    )
+    .await;
+    let result = action_result(&server, "root", "resume-cancelled-embedding").await;
     assert!(result["error"].is_null(), "{result}");
     // Closed roots are immutable readbacks. Continue through a newly admitted
     // root on the same thread, rather than reopening the cancelled submission.

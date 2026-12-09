@@ -14,7 +14,7 @@ mod effects;
 mod models;
 
 async fn storage(server: &Serving, external: &Path) -> String {
-    post(server, "/api/v1/import", source(external)).await["bundle"]["digest"]
+    publish_doc(server, source(external)).await["release"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -47,8 +47,12 @@ async fn relocate(
     assert_eq!(current(server).await["writable"], false);
     let moved = post(
         server,
-        "/api/v1/runtime/storage/apply",
-        command(id, &inspected),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "runtime_storage",
+            "action": "apply",
+            "payload": command(id, &inspected)
+        }),
     )
     .await;
     assert_eq!(moved["phase"], "completed");

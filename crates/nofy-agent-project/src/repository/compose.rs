@@ -2,7 +2,7 @@ use super::*;
 use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,35 +109,6 @@ pub fn resolve_reference(system: &Value, requested: &str) -> Result<Option<Value
         }
     }
     Ok(None)
-}
-pub(crate) fn imported_factory(system: &Value, reference: &Value) -> Result<Option<String>> {
-    let Some(id) = reference.get("$module").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    for (alias, p) in read_imports(system)? {
-        if let Some(id) = id.strip_prefix(&format!("{alias}."))
-            && let Some(factory) = p.factories.get(id)
-        {
-            return Ok(Some(factory.clone()));
-        }
-    }
-    Ok(None)
-}
-pub(crate) fn imported_modules(system: &Value) -> Result<Vec<Value>> {
-    let mut modules = vec![];
-    for (alias, p) in read_imports(system)? {
-        for id in p.exports.values().collect::<BTreeSet<_>>() {
-            let name = format!("{alias}.{id}");
-            let factory = p.factories.get(id).ok_or_else(|| {
-                Error::new(
-                    "local_input",
-                    format!("imported module factory missing: {id}"),
-                )
-            })?;
-            modules.push(json!({"id":name,"reference":{"$module":name},"factory":factory,"import_alias":alias,"package":{"repository":p.repository,"name":p.name,"version":p.version,"digest":p.digest},"exports":p.exports.iter().filter(|(_,v)|*v==id).map(|(k,_)|k).collect::<Vec<_>>()}));
-        }
-    }
-    Ok(modules)
 }
 fn binding(system: &Value, value: &Value) -> Result<Value> {
     if let Some(id) = value.as_str() {
@@ -327,8 +298,8 @@ pub fn use_package(
             kind,
             input["replace_slot"] == true,
         )?;
-    } else {
-        crate::edit::check_agent(system, text(input, "agent")?)?;
+    } else if let Some(agent_name) = input.get("agent").and_then(Value::as_str) {
+        crate::edit::check_agent(system, agent_name)?;
     }
     candidate.put_json(&candidate.declaration.clone(), &doc)?;
     candidate.refresh_manifest()?;

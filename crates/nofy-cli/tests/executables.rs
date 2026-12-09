@@ -1,11 +1,15 @@
-//! `--executable` and `--no-executable` on the commands that collect a directory.
-//! They run the real `nofy` binary against local projects with `--offline`, so no
-//! kernel is needed. Where a test looks at a host file mode it is only to show
-//! that the declared answer ignores it.
+//! Offline CLI contract export, executable-declaration, profile login/logout,
+//! and SSE streaming tests running the real `nofy` binary (no `nofy-sandbox` needed).
+
 use nofy_agent_project::{
-    EXECUTABLE_DECLARATION, ExecutableOrigin, File, Source, load_directory, write_directory,
+    EXECUTABLE_DECLARATION, File, Source, repository::load_package_directory, write_directory,
 };
-use std::{collections::BTreeMap, path::Path, process::Command};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
 
 const TOKEN: &str = "executables-test-token-0000000000000000000001";
 const OFFLINE: &str = "http://127.0.0.1:1";
@@ -15,15 +19,17 @@ struct Run {
     stdout: String,
     stderr: String,
 }
-fn nofy(args: &[&str]) -> Run {
+
+fn nofy(endpoint: &str, toolset: &str, args: &[&str]) -> Run {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(config.path(), "[profiles.local]\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_nofy"))
         .env("NOFY_TOKEN_FOR_TEST", TOKEN)
         .env_remove("NOFY_CONFIG")
         .env_remove("NOFY_PROFILE")
-        .args(["--endpoint", OFFLINE])
         .args([
+            "--endpoint",
+            endpoint,
             "--config",
             config.path().to_str().unwrap(),
             "--token-env",
@@ -31,7 +37,7 @@ fn nofy(args: &[&str]) -> Run {
             "--format",
             "json",
             "--toolset",
-            "development",
+            toolset,
         ])
         .args(args)
         .output()
@@ -42,14 +48,19 @@ fn nofy(args: &[&str]) -> Run {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
-fn ok(args: &[&str]) -> Run {
-    let run = nofy(args);
-    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+
+fn ok(endpoint: &str, toolset: &str, args: &[&str]) -> Run {
+    let run = nofy(endpoint, toolset, args);
+    assert_eq!(
+        run.code, 0,
+        "stdout: {}\nstderr: {}",
+        run.stdout, run.stderr
+    );
     run
 }
 
-/// A project with one script and one text file, neither declared.
-fn project(root: &Path) -> String {
+/// A local project directory with one `#!` script and one text file, undeclared.
+fn sample_project(root: &Path) -> String {
     let mut source = Source::empty("coder", "coder").unwrap();
     source.files.insert(
         "scripts/run.sh".into(),
@@ -64,199 +75,362 @@ fn project(root: &Path) -> String {
     set_mode(&path.join("scripts/run.sh"), 0o755);
     path.to_str().unwrap().to_owned()
 }
+
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
 #[cfg(not(unix))]
 fn set_mode(_: &Path, _: u32) {}
 
-fn archive_modes(path: &Path) -> BTreeMap<String, u32> {
-    let file = std::fs::File::open(path).unwrap();
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    archive
-        .entries()
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            (
-                entry.path().unwrap().to_string_lossy().into_owned(),
-                entry.header().mode().unwrap(),
-            )
-        })
-        .collect()
+#[test]
+fn contract_export_runs_offline_and_meets_counts_and_mcp_budgets() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_CONFIG")
+        .env_remove("NOFY_ACCESS_TOKEN")
+        .args(["contract", "export"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["protocol"], "nofy.kernel/v2");
+    assert_eq!(doc["contract_revision"], "2.0");
+    assert_eq!(doc["counts"]["sdk_operations"], 43);
+    assert_eq!(doc["counts"]["mcp_tools"], 41);
+    assert_eq!(doc["counts"]["sse_streams"], 2);
+    assert_eq!(doc["counts"]["error_codes"], 21);
+    assert_eq!(doc["sse_streams"].as_array().unwrap().len(), 2);
+
+    let metrics = &doc["mcp_metrics"];
+    assert!(metrics["run"]["tools"].as_u64().unwrap() <= 15);
+    assert!(metrics["run"]["bytes"].as_u64().unwrap() <= 16 * 1024);
+    assert!(metrics["build"]["tools"].as_u64().unwrap() <= 20);
+    assert!(metrics["build"]["bytes"].as_u64().unwrap() <= 24 * 1024);
+    assert!(metrics["full"]["tools"].as_u64().unwrap() <= 42);
+    assert!(metrics["full"]["bytes"].as_u64().unwrap() <= 48 * 1024);
+    assert!(metrics["eval"]["tools"].as_u64().unwrap() > 0);
+    assert!(metrics["ops"]["tools"].as_u64().unwrap() > 0);
 }
 
-#[test]
-fn executable_names_the_complete_set_and_the_archive_is_the_same_whatever_the_host_says() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executable_flag_declares_complete_set_independently_of_host_modes() {
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = captured.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/api/v1/projects",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body.clone());
+                    axum::Json(json!({
+                        "project_id": body["project_id"],
+                        "revision": "0",
+                        "source_digest": "abc",
+                    }))
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
     let dir = tempfile::tempdir().unwrap();
-    let project = project(dir.path());
-    let mut archives = vec![];
-    // Modes that match the flag, then modes that contradict it.
+    let project = sample_project(dir.path());
     for (run_mode, note_mode) in [(0o755, 0o644), (0o600, 0o777)] {
         set_mode(&Path::new(&project).join("scripts/run.sh"), run_mode);
         set_mode(&Path::new(&project).join("scripts/note.txt"), note_mode);
-        let archive = dir.path().join(format!("{run_mode:o}.tar.gz"));
-        let run = ok(&[
-            "project",
-            "pack",
-            &project,
-            "--executable",
-            "scripts/run.sh",
-            "--output",
-            archive.to_str().unwrap(),
-        ]);
-        // Declared, so there is nothing host-dependent to warn about.
+        let run = ok(
+            &url,
+            "build",
+            &[
+                "project",
+                "create",
+                "demo",
+                "--directory",
+                &project,
+                "--executable",
+                "scripts/run.sh",
+            ],
+        );
         assert!(run.stderr.is_empty(), "{}", run.stderr);
-        let modes = archive_modes(&archive);
-        assert_eq!(modes["scripts/run.sh"], 0o755, "{modes:?}");
-        assert_eq!(modes["scripts/note.txt"], 0o644, "{modes:?}");
-        assert_eq!(modes[EXECUTABLE_DECLARATION], 0o644, "{modes:?}");
-        archives.push(modes);
     }
-    assert_eq!(archives[0], archives[1]);
+
+    let seen = captured.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["source"], seen[1]["source"]);
+    let source: Source = serde_json::from_value(seen[0]["source"].clone()).unwrap();
+    assert_eq!(source.executable_files(), ["scripts/run.sh"]);
+    assert!(source.files.contains_key(EXECUTABLE_DECLARATION));
+    server.abort();
 }
 
-#[test]
-fn without_a_flag_nothing_is_executable_and_the_note_says_so() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_executable_flag_nothing_is_executable_and_no_executable_writes_empty_manifest() {
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = captured.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/api/v1/projects",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(body.clone());
+                    axum::Json(json!({"project_id": body["project_id"], "revision": "0"}))
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
     let dir = tempfile::tempdir().unwrap();
-    let project = project(dir.path());
-    let archive = dir.path().join("plain.tar.gz");
-    let run = ok(&[
-        "project",
-        "pack",
-        &project,
-        "--output",
-        archive.to_str().unwrap(),
-    ]);
-    let modes = archive_modes(&archive);
-    // No declaration is added behind the user's back, and host modes are never read.
-    assert!(!modes.contains_key(EXECUTABLE_DECLARATION), "{modes:?}");
-    assert_eq!(modes["scripts/run.sh"], 0o644);
-    assert!(
-        run.stderr.contains(EXECUTABLE_DECLARATION) && run.stderr.contains("scripts/run.sh"),
-        "{}",
-        run.stderr
+    let project = sample_project(dir.path());
+
+    let plain = ok(
+        &url,
+        "build",
+        &["project", "create", "plain", "--directory", &project],
     );
-    assert_eq!(modes["scripts/note.txt"], 0o644);
+    assert!(
+        plain.stderr.contains(EXECUTABLE_DECLARATION) && plain.stderr.contains("scripts/run.sh"),
+        "expected note in stderr: {}",
+        plain.stderr
+    );
+
+    let none = ok(
+        &url,
+        "build",
+        &[
+            "project",
+            "create",
+            "none",
+            "--directory",
+            &project,
+            "--no-executable",
+        ],
+    );
+    assert!(none.stderr.is_empty(), "{}", none.stderr);
+
+    let seen = captured.lock().unwrap();
+    let s0: Source = serde_json::from_value(seen[0]["source"].clone()).unwrap();
+    assert!(!s0.files.contains_key(EXECUTABLE_DECLARATION));
+    assert!(s0.executable_files().is_empty());
+
+    let s1: Source = serde_json::from_value(seen[1]["source"].clone()).unwrap();
+    assert!(s1.files.contains_key(EXECUTABLE_DECLARATION));
+    assert!(s1.executable_files().is_empty());
+    server.abort();
 }
 
 #[test]
-fn no_executable_declares_that_nothing_is() {
+fn invalid_or_dangling_executable_flags_and_package_init_offline_work_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    let project = project(dir.path());
-    let archive = dir.path().join("none.tar.gz");
-    ok(&[
-        "project",
-        "pack",
-        &project,
-        "--no-executable",
-        "--output",
-        archive.to_str().unwrap(),
-    ]);
-    let modes = archive_modes(&archive);
-    assert!(modes.values().all(|mode| *mode == 0o644), "{modes:?}");
-    assert!(modes.contains_key(EXECUTABLE_DECLARATION), "{modes:?}");
-}
+    let project = sample_project(dir.path());
 
-#[test]
-fn a_flag_with_nothing_to_apply_to_is_an_error_not_a_silent_no_op() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = project(dir.path());
-    let archive = dir.path().join("never.tar.gz");
-    let output = archive.to_str().unwrap();
     for (args, expect) in [
         (
-            vec!["agent", "list", "--executable", "scripts/run.sh"],
-            "--project or --directory",
+            vec!["project", "list", "--executable", "scripts/run.sh"],
+            "--directory",
         ),
         (
             vec![
                 "project",
-                "pack",
-                &project,
-                "--source-executable",
-                "/nope",
-                "--output",
-                output,
-            ],
-            "matches no --source",
-        ),
-        (
-            vec![
-                "project",
-                "pack",
+                "create",
+                "bad",
+                "--directory",
                 &project,
                 "--executable",
                 "scripts/missing.sh",
-                "--output",
-                output,
             ],
             "scripts/missing.sh",
         ),
     ] {
-        let run = nofy(&args);
+        let run = nofy(OFFLINE, "build", &args);
         assert_ne!(run.code, 0, "{args:?}");
         assert!(run.stdout.contains(expect), "{args:?}: {}", run.stdout);
     }
-    assert!(!archive.exists());
-    // The two flags contradict each other.
-    let run = nofy(&[
-        "project",
-        "pack",
-        &project,
-        "--executable",
-        "scripts/run.sh",
-        "--no-executable",
-        "--output",
-        output,
-    ]);
-    assert_ne!(run.code, 0);
+
+    let conflict = nofy(
+        OFFLINE,
+        "build",
+        &[
+            "project",
+            "create",
+            "bad",
+            "--directory",
+            &project,
+            "--executable",
+            "scripts/run.sh",
+            "--no-executable",
+        ],
+    );
+    assert_ne!(conflict.code, 0);
+
+    // Offline `package init --directory` writes a publishable starter package.
+    let pkg_dir = dir.path().join("starter-pkg");
+    let init = ok(
+        OFFLINE,
+        "run,build",
+        &[
+            "package",
+            "init",
+            "starter-tool",
+            "--offline",
+            "--directory",
+            pkg_dir.to_str().unwrap(),
+        ],
+    );
+    let parsed: Value = serde_json::from_str(&init.stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["data"]["package"]["name"], "starter-tool");
+    let loaded = load_package_directory(&pkg_dir).unwrap();
+    assert!(loaded.files.contains_key("module.json"));
+    assert!(loaded.files.contains_key("source-files.json"));
 }
 
-#[test]
-fn a_source_file_declared_executable_is_kept_by_the_project_directory() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_status_logout_and_sse_stream_commands_work_end_to_end() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/protocol",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if auth != Some(&format!("Bearer {TOKEN}")) {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error":{"code":"unauthorized","message":"authentication required"}})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "protocol": "nofy.kernel/v2",
+                            "contract_revision": "2.0",
+                            "scopes": ["read", "execute"],
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/runs/{id}/stream",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "id: 7\nevent: runtime\ndata: {\"cursor\":\"7\",\"kind\":\"completed\"}\n\n",
+                    )
+                }),
+            );
+        axum::serve(listener, app).await.unwrap();
+    });
+
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("project");
-    let p = project.to_str().unwrap();
-    ok(&["project", "init", p, "--empty", "--agent", "coder"]);
-    let code = dir.path().join("method.rhai");
-    std::fs::write(&code, "args.value * 2").unwrap();
-    let binding = format!("/source=@{}", code.display());
-    ok(&[
-        "agent",
-        "module",
-        "add",
-        "coder",
-        "--project",
-        p,
-        "--offline",
-        "--id",
-        "tools/read",
-        "--factory",
-        "tool.rhai",
-        "--slot",
-        "tool_packs",
-        "--source",
-        &binding,
-        "--source-executable",
-        "/source",
-    ]);
-    let source = load_directory(&project).unwrap();
-    let kept: Vec<_> = source
-        .executable_files()
-        .into_iter()
-        .filter(|path| path.ends_with("method.rhai"))
-        .collect();
-    assert_eq!(kept.len(), 1, "{:?}", source.executable_files());
-    // The directory carries the answer in a declaration, so another host reads
-    // the same flag back even where the file cannot hold an executable bit.
-    assert_eq!(source.executable_origin(), ExecutableOrigin::Declared);
-    assert!(
-        source
-            .raw(EXECUTABLE_DECLARATION)
+    let cfg = dir.path().join("nofy").join("config.toml");
+
+    // 1. Login storing private token via stdin and verifying against GET /api/v1/protocol.
+    #[allow(clippy::disallowed_methods)] // Reaped immediately by `wait_with_output()` below.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_ACCESS_TOKEN")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--profile",
+            "dev",
+            "--endpoint",
+            &url,
+            "login",
+            "--token-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
             .unwrap()
-            .contains("method.rhai")
+            .write_all(format!("{TOKEN}\n").as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
+    let login_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(login_env["data"]["verified"], true);
+    assert_eq!(login_env["data"]["protocol"], "nofy.kernel/v2");
+
+    // 2. Status reuses saved profile + private token without env var.
+    let status_out = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_ACCESS_TOKEN")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--profile",
+            "dev",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(0));
+    let status_env: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_env["data"]["connected"], true);
+
+    // 3. Live SSE stream command emits decoded JSON frame.
+    let stream_out = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_ACCESS_TOKEN")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--profile",
+            "dev",
+            "stream",
+            "run",
+            "r-1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(stream_out.status.code(), Some(0));
+    let frame: Value = serde_json::from_slice(&stream_out.stdout).unwrap();
+    assert_eq!(frame["id"], "7");
+    assert_eq!(frame["event"], "runtime");
+    assert_eq!(frame["data"]["kind"], "completed");
+
+    // 4. Logout removes profile and managed token file.
+    let logout_out = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_ACCESS_TOKEN")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--profile",
+            "dev",
+            "logout",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(logout_out.status.code(), Some(0));
+    let logout_env: Value = serde_json::from_slice(&logout_out.stdout).unwrap();
+    assert_eq!(logout_env["data"]["removed"], true);
+    server.abort();
 }

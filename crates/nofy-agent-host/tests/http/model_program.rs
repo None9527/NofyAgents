@@ -151,9 +151,9 @@ async fn managed_preview_accepts_new_examples_and_rejects_removed_factories_with
         let (status, result) = request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            source,
+            json!({"mode":"validate","source":{"document":source}}),
         )
         .await;
         assert_eq!(status, 200, "{name}: {result}");
@@ -164,9 +164,9 @@ async fn managed_preview_accepts_new_examples_and_rejects_removed_factories_with
         let (status, result) = request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            v2(source),
+            json!({"mode":"validate","source":{"document":v2(source)}}),
         )
         .await;
         assert!((400..500).contains(&status), "{old}: {status}: {result}");
@@ -226,17 +226,11 @@ async fn external_three_protocol_modules_run_through_one_resident_host_without_s
         source["programs"]["chat"]["definition"]["settings"]["model"] = json!({"stream":false});
         assert!(!source.to_string().contains("resource.sampler"));
         assert!(!source.to_string().contains("model.connected"));
-        let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let release = import_value(&server, source).await;
         assert_eq!(reads.load(Ordering::SeqCst), index);
         let id = format!("external-{profile}");
         post(&server, "/api/v1/runs", run(&release, &id)).await;
-        assert_eq!(
-            outcome(&server, &id).await["execution"]["outcome"]["Completed"]["output"],
-            expected
-        );
+        assert_eq!(outcome(&server, &id).await["outcome"]["output"], expected);
         assert_eq!(reads.load(Ordering::SeqCst), index + 1);
     }
     assert_eq!(calls.lock().unwrap().len(), 3);
@@ -281,10 +275,7 @@ async fn protocol_source_is_managed_in_the_system_document_and_changes_without_k
         "factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"protocol.rhai":SOURCE}}}});
     assert!(!source.to_string().contains("resource.sampler"));
     assert!(!source.to_string().contains("model.connected"));
-    let first = post(&server, "/api/v1/import", source.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let first = import_value(&server, source.clone()).await;
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(calls.lock().unwrap().is_empty());
     let stop = CancellationToken::new();
@@ -292,26 +283,23 @@ async fn protocol_source_is_managed_in_the_system_document_and_changes_without_k
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 4).await.unwrap() });
     post(&server, "/api/v1/runs", run(&first, "protocol-one")).await;
     assert_eq!(
-        outcome(&server, "protocol-one").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "protocol-one").await["outcome"]["output"],
         "protocol-one"
     );
     source["modules"][4]["config"]["bundle"]["files"]["protocol.rhai"] =
         json!(SOURCE.replace("protocol-one", "protocol-two"));
-    let second = post(&server, "/api/v1/import", source.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let second = import_value(&server, source.clone()).await;
     assert_ne!(first, second);
     post(&server, "/api/v1/runs", run(&second, "protocol-two")).await;
     assert_eq!(
-        outcome(&server, "protocol-two").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "protocol-two").await["outcome"]["output"],
         "protocol-two"
     );
     // The pinned previous release remains executable; no mutable global parser
     // or implicit product sampler participates in either release.
     post(&server, "/api/v1/runs", run(&first, "protocol-pinned")).await;
     assert_eq!(
-        outcome(&server, "protocol-pinned").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "protocol-pinned").await["outcome"]["output"],
         "protocol-one"
     );
     {

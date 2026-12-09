@@ -1,9 +1,13 @@
 mod command;
 mod config;
 mod input;
+mod mcp;
 mod output;
-mod positional;
-use nofy_agent_client::{Envelope, Error, Result, Toolset, refs_from_input};
+
+use nofy_agent_client::{
+    EnvelopeExt, Error, OperationView, Result, ToolsetMask, contract_document, envelope_failed,
+    envelope_ok, refs_from_input,
+};
 use serde_json::{Value, json};
 use std::{io::Read, path::Path};
 
@@ -33,41 +37,50 @@ fn main() {
     std::process::exit(code);
 }
 
-async fn async_main() -> i32 {
-    let args: Vec<_> = std::env::args_os().collect();
+fn parse_toolset_prepass(args: &[std::ffi::OsString]) -> (ToolsetMask, bool) {
     let mut flags = args.iter().skip(1);
-    let mut toolset = Toolset::default();
+    let mut toolset = ToolsetMask::default();
+    let mut explicit = false;
     while let Some(arg) = flags.next() {
         if arg == "--" {
             break;
         }
-        let name = if arg == "--toolset" {
+        let raw = if arg == "--toolset" {
             flags.next().and_then(|value| value.to_str())
         } else {
             arg.to_str()
                 .and_then(|value| value.strip_prefix("--toolset="))
         };
-        if let Some(name) = name {
-            match name.parse() {
-                Ok(value) => toolset = value,
+        if let Some(name) = raw {
+            match ToolsetMask::parse(name) {
+                Ok(mask) => {
+                    toolset = mask;
+                    explicit = true;
+                }
                 Err(error) => command::cli(toolset)
                     .error(clap::error::ErrorKind::InvalidValue, format!("{error}"))
                     .exit(),
             }
         }
     }
+    (toolset, explicit)
+}
+
+async fn async_main() -> i32 {
+    let args: Vec<_> = std::env::args_os().collect();
+    let (toolset, explicit_toolset) = parse_toolset_prepass(&args);
     let matches = command::cli(toolset).get_matches_from(args);
     let (op, leaf) = command::selected(&matches);
-    let mcp = op == "mcp.serve";
-    let result = run(&op, leaf, toolset).await;
+    let is_mcp = op == "mcp.serve";
+    let result = run(&op, leaf, toolset, explicit_toolset).await;
     match result {
         Ok(code) => code,
-        Err(e) => {
-            if mcp {
-                eprintln!("{}: {}", e.code, e.message);
-                output::exit_code(&Envelope::failed(&op, e))
+        Err(error) => {
+            if is_mcp {
+                eprintln!("{}: {}", error.code, error.message);
+                output::exit_code(&envelope_failed(&op, error))
             } else {
-                let envelope = Envelope::failed(&op, e);
+                let envelope = envelope_failed(&op, error);
                 let code = output::exit_code(&envelope);
                 let _ = output::emit(&envelope, "json");
                 code
@@ -75,94 +88,233 @@ async fn async_main() -> i32 {
         }
     }
 }
-async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
+
+fn read_secret_stdin() -> Result<zeroize::Zeroizing<String>> {
+    let mut text = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut text)?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    Ok(text)
+}
+
+fn export_contract(mask: ToolsetMask, include_schemas: bool) -> Result<Value> {
+    let mut doc = contract_document(mask, include_schemas);
+    let metrics = mcp::mcp_metrics()?;
+    set_field(&mut doc, "mcp_metrics", metrics);
+    Ok(doc)
+}
+
+async fn run(
+    op: &str,
+    m: &clap::ArgMatches,
+    toolset: ToolsetMask,
+    explicit_toolset: bool,
+) -> Result<i32> {
+    // 1. Offline contract export (no daemon / no config required).
+    if op == "contract.export" {
+        let export_mask = if explicit_toolset {
+            toolset
+        } else {
+            ToolsetMask::FULL
+        };
+        let include_schemas = m.try_get_one::<bool>("no_schemas").ok().flatten() != Some(&true);
+        let doc = export_contract(export_mask, include_schemas)?;
+        let rendered = serde_json::to_string_pretty(&doc)?;
+        println!("{rendered}");
+        return Ok(0);
+    }
+
+    // 2. Local profile login / logout commands.
+    if op == "cli.login" {
+        let endpoint = m
+            .try_get_one::<String>("endpoint")
+            .ok()
+            .flatten()
+            .cloned()
+            .or_else(|| {
+                std::env::var("NOFY_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:7331".to_owned());
+        let stdin_token = if m.try_get_one::<bool>("token_stdin").ok().flatten() == Some(&true) {
+            Some(read_secret_stdin()?)
+        } else {
+            None
+        };
+        let (config_path, profile_name, token_file) =
+            config::save_login(m, &endpoint, stdin_token)?;
+        let no_verify = m.try_get_one::<bool>("no_verify").ok().flatten() == Some(&true);
+        let mut verified = false;
+        let mut protocol_info = Value::Null;
+        if !no_verify {
+            let settings = config::load(m, false)?;
+            protocol_info = settings.engine.client.authorize().await?;
+            verified = true;
+        }
+        let format = m
+            .try_get_one::<String>("format")
+            .ok()
+            .flatten()
+            .map(String::as_str)
+            .unwrap_or("json");
+        let env = envelope_ok(
+            "login",
+            json!({
+                "profile": profile_name,
+                "endpoint": endpoint,
+                "config_path": config_path,
+                "token_file": token_file,
+                "verified": verified,
+                "protocol": protocol_info.get("protocol"),
+            }),
+        );
+        output::emit(&env, format)?;
+        return Ok(0);
+    }
+
+    if op == "cli.logout" {
+        let (config_path, profile_name, removed) = config::remove_login(m)?;
+        let format = m
+            .try_get_one::<String>("format")
+            .ok()
+            .flatten()
+            .map(String::as_str)
+            .unwrap_or("json");
+        let env = envelope_ok(
+            "logout",
+            json!({
+                "profile": profile_name,
+                "config_path": config_path,
+                "removed": removed,
+            }),
+        );
+        output::emit(&env, format)?;
+        return Ok(0);
+    }
+
     let http_mcp = op == "mcp.serve"
-        && m.get_one::<String>("transport")
+        && m.try_get_one::<String>("transport")
+            .ok()
+            .flatten()
             .is_some_and(|s| s == "http");
     let settings = config::load(m, http_mcp)?;
-    let engine = &settings.engine.clone().with_operation_view(toolset.sdk());
+    let engine = settings
+        .engine
+        .clone()
+        .with_operation_view(OperationView::sdk(toolset));
+
+    // 3. Connection & profile status check.
+    if op == "cli.status" {
+        let info = engine.client.authorize().await?;
+        let env = envelope_ok(
+            "status",
+            json!({
+                "profile": settings.profile_name,
+                "endpoint": settings.endpoint,
+                "toolset": toolset.canonical_name(),
+                "connected": true,
+                "protocol": info.get("protocol"),
+                "contract_revision": info.get("contract_revision"),
+                "scopes": info.get("scopes"),
+            }),
+        );
+        output::emit(&env, &settings.format)?;
+        return Ok(0);
+    }
+
+    // 4. Integrated MCP server (stdio or Streamable HTTP).
     if op == "mcp.serve" {
         let result = if http_mcp {
             let address = m
-                .get_one::<String>("listen")
+                .try_get_one::<String>("listen")
+                .ok()
+                .flatten()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| Error::new("local_input", "invalid MCP listen address"))?;
             let origins = m
-                .get_many::<String>("allowed_origin")
+                .try_get_many::<String>("allowed_origin")
+                .ok()
+                .flatten()
                 .map(|v| v.cloned().collect())
                 .unwrap_or_default();
             let hosts = m
-                .get_many::<String>("allowed_host")
+                .try_get_many::<String>("allowed_host")
+                .ok()
+                .flatten()
                 .map(|v| v.cloned().collect())
                 .unwrap_or_default();
-            let allow_non_loopback = m.get_flag("allow_non_loopback");
-            nofy_agent_mcp::serve_http(engine.clone(), address, allow_non_loopback, origins, hosts)
-                .await
+            let allow_non_loopback =
+                m.try_get_one::<bool>("allow_non_loopback").ok().flatten() == Some(&true);
+            mcp::serve_http(engine, address, allow_non_loopback, origins, hosts).await
         } else {
             if let Err(error) = nofy_tty_utils::kill_current_process_on_parent_death() {
                 eprintln!("warning: could not bind MCP stdio process to parent lifetime: {error}");
             }
-            nofy_agent_mcp::serve_stdio(engine.clone()).await
+            mcp::serve_stdio(engine).await
         };
-        result.map_err(|e| Error::new("unavailable", e.to_string()))?;
+        result.map_err(|err| Error::new("unavailable", err.to_string()))?;
         return Ok(0);
     }
-    engine.require_operation(op)?;
-    if m.get_flag("wait") && !matches!(op, "run.start" | "session.start" | "session.turn") {
-        return Err(Error::new(
-            "local_input",
-            "--wait requires run start, session start or session turn",
-        ));
-    }
-    let mut prepared = input::prepare(op, m, engine).await?;
-    for note in &prepared.notes {
-        eprintln!("{note}");
-    }
-    if op == "project.pack" && prepared.value.get("source").is_some() {
-        if m.get_one::<String>("output").is_none() {
-            return Err(Error::new(
-                "local_input",
-                "local project pack requires --output",
-            ));
-        }
-        let source =
-            serde_json::from_value(prepared.value.get("source").cloned().unwrap_or(Value::Null))?;
-        set_field(
-            &mut prepared.value,
-            "source",
-            serde_json::to_value(engine.resolve_source(&source).await?)?,
-        );
-    }
-    if m.get_flag("follow") {
-        if op != "run.events" {
-            return Err(Error::new(
-                "local_input",
-                "--follow is supported only for run events",
-            ));
-        }
+
+    // 5. Live SSE streaming subcommands.
+    if op == "stream.run" {
+        let run_id = m
+            .try_get_one::<String>("run_id")
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::new("local_input", "run_id is required"))?;
+        let after = m
+            .try_get_one::<String>("after")
+            .ok()
+            .flatten()
+            .map(String::as_str);
+        let last_event_id = m
+            .try_get_one::<String>("last_event_id")
+            .ok()
+            .flatten()
+            .map(String::as_str);
         return tokio::select! {
-            result = output::follow(engine, prepared.value.clone(), &settings.format) => result,
+            res = output::stream_run(&engine, run_id, after, last_event_id, &settings.format) => res,
             _ = tokio::signal::ctrl_c() => Ok(130),
         };
     }
+
+    if op == "stream.changes" {
+        let topics: Option<Vec<String>> =
+            m.try_get_one::<String>("topics").ok().flatten().map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            });
+        return tokio::select! {
+            res = output::stream_workspace_changes(&engine, topics.as_deref(), &settings.format) => res,
+            _ = tokio::signal::ctrl_c() => Ok(130),
+        };
+    }
+
+    // 6. Standard protocol operations (all 43 SDK operations, including CLI-only credential ops).
+    engine.require_operation(op)?;
+    let wait_flag = m.try_get_one::<bool>("wait").ok().flatten() == Some(&true);
+    if wait_flag && !matches!(op, "run.start" | "session.send" | "session.branch") {
+        return Err(Error::new(
+            "local_input",
+            "--wait requires run start, session send, or session branch",
+        ));
+    }
+
+    let prepared = input::prepare(op, m)?;
+    for note in &prepared.notes {
+        eprintln!("{note}");
+    }
+
     let execute = async {
-        if prepared.local_create && op == "agent.create" {
-            let mut template = json!({"agent":prepared.value.get("agent")});
-            if let Some(preset) = prepared.value.get("preset") {
-                set_field(&mut template, "preset", preset.clone());
-                if let Some(version) = prepared.value.get("preset_version") {
-                    set_field(&mut template, "version", version.clone());
-                }
-            } else {
-                set_field(&mut template, "empty", json!(true));
-            }
-            let mut output = engine.execute("project.template", template).await;
-            output.operation = op.into();
-            return Ok(output);
-        }
-        if op == "project.pack" && prepared.value.get("source").is_some() {
-            return output::offline_archive(op, &prepared);
-        }
         if op == "credential.put" {
             nofy_agent_client::validate(op, &prepared.value)?;
             let secret = match prepared
@@ -177,15 +329,7 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
                             "operation JSON and credential value cannot both read stdin",
                         ));
                     }
-                    let mut text = zeroize::Zeroizing::new(String::new());
-                    std::io::stdin().read_to_string(&mut text)?;
-                    if text.ends_with('\n') {
-                        text.pop();
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
-                    }
-                    text
+                    read_secret_stdin()?
                 }
                 Some("file") => config::private_text(Path::new(
                     prepared
@@ -197,7 +341,7 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
                 _ => {
                     return Err(Error::new(
                         "local_input",
-                        "choose private credential stdin or file input",
+                        "choose private credential input via --value-stdin, --value-file, or value_from",
                     ));
                 }
             };
@@ -205,48 +349,44 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
         }
         Ok(engine.execute(op, prepared.value.clone()).await)
     };
+
     let mut result = tokio::select! {
-        output = execute => output?,
+        out = execute => out?,
         _ = tokio::signal::ctrl_c() => {
-            let mut e = Error::new(
+            let mut err = Error::new(
                 "result_unconfirmed",
-                "CLI wait interrupted; inspect the original business IDs before retrying",
+                "CLI wait interrupted; inspect the original business refs before retrying",
             );
-            e.unconfirmed = true;
-            e.refs = refs_from_input(&prepared.value);
-            let envelope = Envelope::failed(op, e);
-            output::emit(&envelope, &settings.format)?;
+            err.unconfirmed = true;
+            err.refs = refs_from_input(&prepared.value);
+            let env = envelope_failed(op, err);
+            output::emit(&env, &settings.format)?;
             return Ok(130);
         }
     };
+
     let finish = async {
-        output::persist_local(&prepared, &mut result)?;
-        // Only some commands have a --directory; asking another for it would panic.
         let directory = m.try_get_one::<String>("directory").ok().flatten();
-        output::persist_template(op, directory, &mut result)?;
-        if let Some(path) = m.get_one::<String>("output") {
-            output::persist_output(
-                engine,
-                op,
-                &prepared,
-                &result,
-                Path::new(path),
-                m.get_flag("replace_output"),
-            )
-            .await?;
+        output::persist_package_init(op, directory, &mut result)?;
+        if let Some(path) = m.try_get_one::<String>("output").ok().flatten() {
+            let replace = m.try_get_one::<bool>("replace_output").ok().flatten() == Some(&true);
+            output::persist_output(&engine, op, &prepared, &result, Path::new(path), replace)
+                .await?;
             result.refs.insert("output".into(), Some(path.clone()));
         }
         Ok::<(), Error>(())
     }
     .await;
-    if let Err(mut e) = finish {
-        e.refs.extend(result.refs.clone());
-        e.details = json!({"completed_operation":result,"pending_stage":"local_output"});
-        return Err(e);
+
+    if let Err(mut error) = finish {
+        error.refs.extend(result.refs.clone());
+        error.details = json!({"completed_operation": result, "pending_stage": "local_output"});
+        return Err(error);
     }
+
     let mut code = output::exit_code(&result);
-    if m.get_flag("wait") && !result.is_error() {
-        let id = result
+    if wait_flag && !result.is_error() {
+        let run_id = result
             .refs
             .get("run_id")
             .and_then(|v| v.as_deref())
@@ -254,11 +394,11 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
             .ok_or_else(|| {
                 Error::new(
                     "local_input",
-                    "--wait requires an operation that returns run_id",
+                    "--wait requires an operation response carrying run_id",
                 )
             })?;
         let waited = tokio::select! {
-            result = output::wait(engine, id, settings.timeout) => result?,
+            res = output::wait(&engine, run_id, settings.timeout) => res?,
             _ = tokio::signal::ctrl_c() => return Ok(130),
         };
         set_field(
@@ -268,6 +408,39 @@ async fn run(op: &str, m: &clap::ArgMatches, toolset: Toolset) -> Result<i32> {
         );
         code = waited.1;
     }
+
     output::emit(&result, &settings.format)?;
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract_export_includes_all_43_ops_and_real_mcp_metrics_within_budgets() {
+        let doc = export_contract(ToolsetMask::FULL, true).unwrap();
+        assert_eq!(doc["protocol"], nofy_agent_client::KERNEL_PROTOCOL_V2);
+        assert_eq!(
+            doc["contract_revision"],
+            nofy_agent_client::CONTRACT_REVISION
+        );
+        assert_eq!(doc["counts"]["sdk_operations"], 43);
+        assert_eq!(doc["counts"]["mcp_tools"], 41);
+        assert_eq!(doc["counts"]["sse_streams"], 2);
+        assert_eq!(doc["counts"]["error_codes"], 21);
+
+        let metrics = doc["mcp_metrics"].as_object().expect("mcp_metrics");
+        for profile in ["run", "build", "eval", "ops", "full"] {
+            let entry = metrics.get(profile).expect(profile);
+            assert!(entry["tools"].as_u64().unwrap() > 0, "{profile}");
+            assert!(entry["bytes"].as_u64().unwrap() > 0, "{profile}");
+        }
+        assert!(metrics["run"]["tools"].as_u64().unwrap() <= 15);
+        assert!(metrics["run"]["bytes"].as_u64().unwrap() <= 16 * 1024);
+        assert!(metrics["build"]["tools"].as_u64().unwrap() <= 20);
+        assert!(metrics["build"]["bytes"].as_u64().unwrap() <= 24 * 1024);
+        assert!(metrics["full"]["tools"].as_u64().unwrap() <= 42);
+        assert!(metrics["full"]["bytes"].as_u64().unwrap() <= 48 * 1024);
+    }
 }

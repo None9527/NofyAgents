@@ -230,13 +230,13 @@ rollback 将旧 release 作为目标，再产生新 generation；不会把 gener
 
 `nofy resource list/inspect/apply`、`nofy budget list`、`nofy credential list/put/delete` 作为资源组入口；复杂请求可用 `nofy call <operation-id> --input request.json`。operation-id 必须来自版本化目录，不能任意指定 HTTP URL。凭据正文只从指定 stdin/私有文件输入，不出现在命令行、普通结果或日志里；MCP 不向模型开放读取密钥值的工具。
 
-原生管理路径的完整出处见 [HTTP API 索引](http-api-index.json)。操作目录会明确哪些功能已实现，不能靠 generic call 掩盖尚未实现的能力。
+原生管理路径的完整定义见单一 Code-First 契约源 [operations.rs](../../crates/nofy-protocol/src/operations.rs)（可离线运行 `nofy contract export` 导出）。操作目录会明确哪些功能已实现，不能靠 generic call 掩盖尚未实现的能力。
 
 ## 输出、退出码与排错
 
 默认 stdout 是一个协议结果对象；follow 输出 NDJSON，进度和诊断到 stderr。机器消费者同时检查信封 status、运行状态与外部工具业务结果，不能只看进程退出码。
 
-`nofy --help` 末尾列出同一张退出码表。哪个错误码对应哪个退出码，由契约 `operations.json` 的 `error_codes` 决定，命令行、手册和内核实现都受它约束。每个命令的 `--help` 以操作目录中的一句话摘要开头，列出该命令的全部输入字段（带说明，必填字段标注 `required`）、位置参数各自填入哪个字段（例如 `run inspect [RUN_ID]`）、权限提示，以及查看完整契约和装配指南的 `nofy schema --operation …` 入口。
+`nofy --help` 末尾列出同一张退出码表。哪个错误码对应哪个退出码，由 `crates/nofy-protocol/src/errors.rs` 的 `ERROR_CODES` 决定，命令行、手册和内核实现都受它约束。每个命令的 `--help` 以操作目录中的一句话摘要开头，列出该命令的全部输入字段（带说明，必填字段标注 `required`）、位置参数各自填入哪个字段（例如 `run inspect [RUN_ID]`）、权限提示，以及查看完整契约和装配指南的 `nofy schema --operation …` 入口。
 
 | 退出码 | 含义 |
 |---:|---|

@@ -189,6 +189,64 @@ impl SqliteStore {
         .await
     }
 
+    /// Authorize a supervised root run to mutate (`run.control` / `run.input`) `target_root`:
+    /// - Never allows targeting `caller` itself (attached children must be verified explicitly).
+    /// - Background runs may only mutate their own direct or transitive background descendants
+    ///   (denying parent turns, historical turns, and sibling background runs).
+    /// - Session turns may only mutate background runs owned by that exact session
+    ///   (denying historical or active session turns).
+    pub async fn work_can_control(&self, caller: &str, target_root: &str) -> Result<bool, Error> {
+        bounded_name(caller)?;
+        bounded_name(target_root)?;
+        if caller == target_root {
+            return Ok(false);
+        }
+        let (caller, target_root) = (caller.to_owned(), target_root.to_owned());
+        self.read_transaction(move |tx| {
+            let caller_is_bg: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM agent_runtime_children
+                        WHERE mode = 'background' AND run_id = ?1
+                    )",
+                    [&caller],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if caller_is_bg {
+                tx.query_row(
+                    "WITH RECURSIVE descendants(run_id, depth) AS (
+                        SELECT run_id, 1 FROM agent_runtime_children
+                        WHERE mode = 'background' AND origin_run_id = ?1
+                        UNION ALL
+                        SELECT c.run_id, d.depth + 1
+                        FROM agent_runtime_children c
+                        JOIN descendants d ON c.origin_run_id = d.run_id
+                        WHERE c.mode = 'background' AND d.depth < 32
+                    )
+                    SELECT EXISTS(SELECT 1 FROM descendants WHERE run_id = ?2)",
+                    params![caller, target_root],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+            } else {
+                tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM agent_runtime_session_turns t
+                        JOIN agent_runtime_children w
+                          ON w.mode = 'background' AND w.session_id = t.session_id
+                        WHERE t.run_id = ?1 AND w.run_id = ?2
+                    )",
+                    params![caller, target_root],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)
+            }
+        })
+        .await
+    }
+
     pub async fn work_list(
         &self,
         root: &str,

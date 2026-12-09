@@ -5,55 +5,29 @@
       "assembly": {
         "bindings": {
           "model": {
-            "$if": {
-              "condition": {
-                "$parameter": "/supply_subagent_with_backup"
+            "$lookup": {
+              "key": {
+                "$parameter": "/subagent_model_slot"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/supply_subagent_enabled"
-                  },
-                  "else": {
-                    "$if": {
-                      "condition": {
-                        "$parameter": "/supply_enabled"
-                      },
-                      "else": {
-                        "$if": {
-                          "condition": {
-                            "$parameter": "/use_responses"
-                          },
-                          "else": {
-                            "$if": {
-                              "condition": {
-                                "$parameter": "/use_messages"
-                              },
-                              "else": {
-                                "$module": "provider.model"
-                              },
-                              "then": {
-                                "$module": "provider-messages.model"
-                              }
-                            }
-                          },
-                          "then": {
-                            "$module": "provider-responses.model"
-                          }
-                        }
-                      },
-                      "then": {
-                        "$module": "supply.main"
-                      }
-                    }
-                  },
-                  "then": {
-                    "$module": "supply.subagent"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.model"
+                },
+                "messages": {
+                  "$module": "provider-messages.model"
+                },
+                "responses": {
+                  "$module": "provider-responses.model"
+                },
+                "supply": {
+                  "$module": "supply.subagent"
+                },
+                "supply_backup": {
+                  "$module": "supply.subagent_fallback"
+                },
+                "supply_main": {
+                  "$module": "supply.main"
                 }
-              },
-              "then": {
-                "$module": "supply.subagent_fallback"
               }
             }
           },
@@ -124,55 +98,29 @@
       "compaction": {
         "bindings": {
           "model": {
-            "$if": {
-              "condition": {
-                "$parameter": "/supply_compaction_with_backup"
+            "$lookup": {
+              "key": {
+                "$parameter": "/compaction_model_slot"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/supply_compaction_enabled"
-                  },
-                  "else": {
-                    "$if": {
-                      "condition": {
-                        "$parameter": "/supply_enabled"
-                      },
-                      "else": {
-                        "$if": {
-                          "condition": {
-                            "$parameter": "/use_responses"
-                          },
-                          "else": {
-                            "$if": {
-                              "condition": {
-                                "$parameter": "/use_messages"
-                              },
-                              "else": {
-                                "$module": "provider.model"
-                              },
-                              "then": {
-                                "$module": "provider-messages.model"
-                              }
-                            }
-                          },
-                          "then": {
-                            "$module": "provider-responses.model"
-                          }
-                        }
-                      },
-                      "then": {
-                        "$module": "supply.main"
-                      }
-                    }
-                  },
-                  "then": {
-                    "$module": "supply.compaction"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.model"
+                },
+                "messages": {
+                  "$module": "provider-messages.model"
+                },
+                "responses": {
+                  "$module": "provider-responses.model"
+                },
+                "supply": {
+                  "$module": "supply.compaction"
+                },
+                "supply_backup": {
+                  "$module": "supply.compaction_fallback"
+                },
+                "supply_main": {
+                  "$module": "supply.main"
                 }
-              },
-              "then": {
-                "$module": "supply.compaction_fallback"
               }
             }
           }
@@ -202,22 +150,13 @@
         "version": "0.2.2"
       },
       "coordination": {
-        "bindings": {
-          "children": {
-            "$module": "children"
-          }
-        },
-        "digest": "0202953941ce576580752ac00f27ee4e3c06be7482d7b4d8b356dee6c02c9573",
+        "bindings": {},
+        "digest": "ad12c766872d211db3d1313ff1fced1898f8f6ae2ade66d2d44030a1472bec1a",
         "exports": {
-          "binding": "binding",
-          "messages": "messages",
-          "tools": "tools"
+          "messages": "messages"
         },
         "factories": {
-          "binding": "binding.agent_tasks",
-          "messages": "tool.agent_messages",
-          "tasks": "resource.agent_tasks",
-          "tools": "tool.agent_tasks"
+          "messages": "tool.agent_messages"
         },
         "name": "agent-collaboration",
         "parameters": {},
@@ -227,55 +166,29 @@
       "delegate": {
         "bindings": {
           "model": {
-            "$if": {
-              "condition": {
-                "$parameter": "/supply_subagent_with_backup"
+            "$lookup": {
+              "key": {
+                "$parameter": "/subagent_model_slot"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/supply_subagent_enabled"
-                  },
-                  "else": {
-                    "$if": {
-                      "condition": {
-                        "$parameter": "/supply_enabled"
-                      },
-                      "else": {
-                        "$if": {
-                          "condition": {
-                            "$parameter": "/use_responses"
-                          },
-                          "else": {
-                            "$if": {
-                              "condition": {
-                                "$parameter": "/use_messages"
-                              },
-                              "else": {
-                                "$module": "provider.model"
-                              },
-                              "then": {
-                                "$module": "provider-messages.model"
-                              }
-                            }
-                          },
-                          "then": {
-                            "$module": "provider-responses.model"
-                          }
-                        }
-                      },
-                      "then": {
-                        "$module": "supply.main"
-                      }
-                    }
-                  },
-                  "then": {
-                    "$module": "supply.subagent"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.model"
+                },
+                "messages": {
+                  "$module": "provider-messages.model"
+                },
+                "responses": {
+                  "$module": "provider-responses.model"
+                },
+                "supply": {
+                  "$module": "supply.subagent"
+                },
+                "supply_backup": {
+                  "$module": "supply.subagent_fallback"
+                },
+                "supply_main": {
+                  "$module": "supply.main"
                 }
-              },
-              "then": {
-                "$module": "supply.subagent_fallback"
               }
             }
           },
@@ -350,7 +263,7 @@
       },
       "guardrails": {
         "bindings": {},
-        "digest": "5b1859ebc6a87d4a22474cde1244f6759d1a3f66c9bc87c6ca5c8af5cd5d5a4c",
+        "digest": "157c80ffaf4d932bf3ba4d7dd714c0d735d6a586d8a764bbbf151621a07bf232",
         "exports": {
           "floor": "floor",
           "quota": "quota"
@@ -500,71 +413,56 @@
       "supply": {
         "bindings": {
           "connection": {
-            "$if": {
-              "condition": {
-                "$parameter": "/use_responses"
+            "$lookup": {
+              "key": {
+                "$setting": "/model_protocol"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/use_messages"
-                  },
-                  "else": {
-                    "$module": "provider.connection"
-                  },
-                  "then": {
-                    "$module": "provider-messages.connection"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.connection"
+                },
+                "messages": {
+                  "$module": "provider-messages.connection"
+                },
+                "responses": {
+                  "$module": "provider-responses.connection"
                 }
-              },
-              "then": {
-                "$module": "provider-responses.connection"
               }
             }
           },
           "primary": {
-            "$if": {
-              "condition": {
-                "$parameter": "/use_responses"
+            "$lookup": {
+              "key": {
+                "$setting": "/model_protocol"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/use_messages"
-                  },
-                  "else": {
-                    "$module": "provider.model"
-                  },
-                  "then": {
-                    "$module": "provider-messages.model"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.model"
+                },
+                "messages": {
+                  "$module": "provider-messages.model"
+                },
+                "responses": {
+                  "$module": "provider-responses.model"
                 }
-              },
-              "then": {
-                "$module": "provider-responses.model"
               }
             }
           },
           "protocol": {
-            "$if": {
-              "condition": {
-                "$parameter": "/use_responses"
+            "$lookup": {
+              "key": {
+                "$setting": "/model_protocol"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/use_messages"
-                  },
-                  "else": {
-                    "$module": "provider.protocol"
-                  },
-                  "then": {
-                    "$module": "provider-messages.protocol"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.protocol"
+                },
+                "messages": {
+                  "$module": "provider-messages.protocol"
+                },
+                "responses": {
+                  "$module": "provider-responses.protocol"
                 }
-              },
-              "then": {
-                "$module": "provider-responses.protocol"
               }
             }
           }
@@ -692,6 +590,8 @@
       {
         "config": {
           "packs": [
+            "messages",
+            "human",
             "delegate",
             "assembly"
           ]
@@ -702,24 +602,6 @@
           },
           "delegate": {
             "$module": "delegate.delegate"
-          }
-        },
-        "factory": "tool.compose",
-        "reference": {
-          "$module": "children"
-        }
-      },
-      {
-        "config": {
-          "packs": [
-            "messages",
-            "human",
-            "assembly"
-          ]
-        },
-        "dependencies": {
-          "assembly": {
-            "$module": "assembly.tools"
           },
           "human": {
             "$module": "human.tool"
@@ -771,17 +653,26 @@
         }
       },
       {
-        "config": {},
-        "factory": "tool.sdk_authoring",
+        "config": {
+          "allow_operations": [
+            "schema",
+            "run.list",
+            "run.inspect",
+            "run.start",
+            "run.wait",
+            "run.input",
+            "run.control",
+            "package.list",
+            "package.init"
+          ],
+          "attached_targets": [
+            "task",
+            "assemble"
+          ]
+        },
+        "factory": "tool.kernel_sdk",
         "reference": {
-          "$module": "sdk-tools"
-        }
-      },
-      {
-        "config": {},
-        "factory": "tool.sdk_work",
-        "reference": {
-          "$module": "sdk-work"
+          "$module": "kernel-sdk"
         }
       }
     ],
@@ -792,9 +683,6 @@
       "main": {
         "definition": {
           "bindings": [
-            {
-              "$module": "coordination.binding"
-            },
             {
               "$when": {
                 "parameter": "/workspace_enabled",
@@ -823,35 +711,23 @@
             }
           ],
           "model": {
-            "$if": {
-              "condition": {
-                "$parameter": "/supply_enabled"
+            "$lookup": {
+              "key": {
+                "$parameter": "/main_model_slot"
               },
-              "else": {
-                "$if": {
-                  "condition": {
-                    "$parameter": "/use_responses"
-                  },
-                  "else": {
-                    "$if": {
-                      "condition": {
-                        "$parameter": "/use_messages"
-                      },
-                      "else": {
-                        "$module": "provider.model"
-                      },
-                      "then": {
-                        "$module": "provider-messages.model"
-                      }
-                    }
-                  },
-                  "then": {
-                    "$module": "provider-responses.model"
-                  }
+              "value": {
+                "chat_completions": {
+                  "$module": "provider.model"
+                },
+                "messages": {
+                  "$module": "provider-messages.model"
+                },
+                "responses": {
+                  "$module": "provider-responses.model"
+                },
+                "supply": {
+                  "$module": "supply.main"
                 }
-              },
-              "then": {
-                "$module": "supply.main"
               }
             }
           },
@@ -883,10 +759,7 @@
               "$module": "main-tools"
             },
             {
-              "$module": "sdk-tools"
-            },
-            {
-              "$module": "sdk-work"
+              "$module": "kernel-sdk"
             },
             {
               "$when": {

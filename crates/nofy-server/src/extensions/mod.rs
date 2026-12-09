@@ -2,11 +2,13 @@
 //! [`nofy_agent_host::extension::HostExtension`].
 
 pub mod authoring;
+pub mod kernel_sdk;
 pub mod memory;
 pub mod session_titles;
-pub mod work_sdk;
 
 pub use authoring::AuthoringExtension;
+pub use kernel_sdk::{
+    BackgroundTargetConfig, ExplicitBackgroundTarget, KernelSdkConfig, KernelSdkExtension,
+};
 pub use memory::MemoryExtension;
 pub use session_titles::SessionTitleExtension;
-pub use work_sdk::WorkAndSdkExtension;

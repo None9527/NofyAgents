@@ -561,25 +561,65 @@ async fn child_budget_and_cancellation_remain_root_owned() {
 
 #[tokio::test]
 async fn dynamic_compositions_execute_as_existing_task_children() {
-    use nofy_agent_runtime::tasks::declarative::*;
+    struct TestDriverBinding(nofy_agent_runtime::tasks::Drivers);
+    impl nofy_agent_runtime::context::ContextBinding for TestDriverBinding {
+        fn bind(&self, context: &mut RunContext) -> Result<(), Error> {
+            context.capabilities.insert(self.0.clone());
+            Ok(())
+        }
+    }
+    struct TestScopeTool;
+    #[async_trait::async_trait]
+    impl nofy_tool::runtime::ToolDispatch for TestScopeTool {
+        fn is_resumable(&self) -> bool {
+            true
+        }
+        fn recovery_identity(&self) -> Option<String> {
+            Some("test-scope-tool/v1".into())
+        }
+        async fn call(
+            &self,
+            id: nofy_tool::protocol::ToolId,
+            args: Value,
+            ctx: nofy_tool::runtime::ToolCallContext,
+        ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
+            let res = async {
+                let scope = ctx
+                    .get::<nofy_agent_runtime::tasks::Scope>()
+                    .ok_or_else(|| Error::Composition("task scope unavailable".into()))?;
+                scope
+                    .spawn(
+                        args["task_id"].as_str().unwrap(),
+                        args["tool"].as_str().unwrap(),
+                        args["arguments"].clone(),
+                        &ctx,
+                    )
+                    .await
+            }
+            .await;
+            nofy_tool::runtime::terminal_only(
+                res.map(|v| nofy_tool::runtime::TypedToolOutput::from_value(id, v))
+                    .map_err(|e| {
+                        nofy_tool::runtime::ToolError::custom("test_tasks", e.to_string())
+                    }),
+            )
+        }
+    }
     for args in [agent_request(), workflow_request()] {
         let f = Fixture::new();
-        let resource = TasksResourceFactory
-            .build(
-                &json!({}),
-                &BTreeMap::from([("children".into(), ModuleInstance::ToolPack(f.tools.clone()))]),
-            )
-            .unwrap();
-        let deps = BTreeMap::from([("tasks".into(), resource)]);
-        let ModuleInstance::Binding(binding) =
-            TasksBindingFactory.build(&json!({}), &deps).unwrap()
-        else {
-            panic!()
-        };
-        let ModuleInstance::ToolPack(pack) = TasksToolFactory.build(&json!({}), &deps).unwrap()
-        else {
-            panic!()
-        };
+        let binding: Arc<dyn nofy_agent_runtime::context::ContextBinding> = Arc::new(
+            TestDriverBinding(nofy_agent_runtime::tasks::Drivers(f.tools.clone())),
+        );
+        let mut pack = ToolCatalog::new();
+        pack.insert(ToolEntry {
+            definition: nofy_tool::types::ToolDefinition::function(
+                "agent_tasks",
+                Some("test scope tool"),
+                json!({"type": "object"}),
+            ),
+            dispatch: Arc::new(TestScopeTool),
+        })
+        .unwrap();
         let mut components = Components::default();
         components.models.insert("model".into(),Arc::new(Parent{
             tool_name:"agent_tasks",args:json!({"action":"spawn","task_id":"dynamic-task","tool":"assemble","arguments":args}),

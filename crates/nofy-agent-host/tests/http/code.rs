@@ -31,10 +31,7 @@ async fn source_code_from_one_file_runs_as_tool_and_hook_then_changes_in_the_sam
     );
     module(&mut source, "provider", "models", json!(["test-model"]));
     module(&mut source, "model", "model", json!("test-model"));
-    let release = post(&server, "/api/v1/import", source.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source.clone()).await;
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(requests.lock().unwrap().is_empty());
     let stop = CancellationToken::new();
@@ -43,18 +40,14 @@ async fn source_code_from_one_file_runs_as_tool_and_hook_then_changes_in_the_sam
     let submit = |release: &str, id: &str| json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":"do_work"});
     post(&server, "/api/v1/runs", submit(&release, "code-one")).await;
     let first = outcome(&server, "code-one").await;
-    assert_eq!(first["execution"]["status"], "completed");
-    let first_output: Value = serde_json::from_str(
-        first["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    assert_eq!(first["status"], "completed");
+    let first_output: Value =
+        serde_json::from_str(first["outcome"]["output"].as_str().unwrap()).unwrap();
     assert_eq!(first_output["value"]["result"], 14);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     post(&server, "/api/v1/runs", run(&release, "source-hook-one")).await;
     assert_eq!(
-        outcome(&server, "source-hook-one").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "source-hook-one").await["outcome"]["output"],
         "code hook one"
     );
     module(
@@ -71,30 +64,20 @@ async fn source_code_from_one_file_runs_as_tool_and_hook_then_changes_in_the_sam
             "let payload=args.payload;payload.request.messages[0].content=\"code hook two\";#{decision:\"patch\",payload:payload}"
         ),
     );
-    let next = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = import_value(&server, source).await;
     post(&server, "/api/v1/runs", submit(&next, "code-two")).await;
     let second = outcome(&server, "code-two").await;
-    assert_eq!(second["execution"]["status"], "completed");
-    let second_output: Value = serde_json::from_str(
-        second["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    assert_eq!(second["status"], "completed");
+    let second_output: Value =
+        serde_json::from_str(second["outcome"]["output"].as_str().unwrap()).unwrap();
     assert_eq!(second_output["value"]["result"], 21);
     post(&server, "/api/v1/runs", run(&next, "source-hook-two")).await;
     assert_eq!(
-        outcome(&server, "source-hook-two").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "source-hook-two").await["outcome"]["output"],
         "code hook two"
     );
     post(&server, "/api/v1/runs", submit(&release, "code-old")).await;
-    assert_eq!(
-        outcome(&server, "code-old").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "code-old").await["status"], "completed");
     post(&server, "/api/v1/runs", submit(&release, "code-one")).await;
     assert_eq!(requests.lock().unwrap().len(), 2);
     stop.cancel();

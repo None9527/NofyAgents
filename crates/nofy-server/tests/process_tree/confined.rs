@@ -114,18 +114,10 @@ async fn request_as(
     value: Value,
     token: &str,
 ) -> (u16, Value) {
-    let payload = if matches!(path, "/validate" | "/import")
-        && value.get("format").is_none()
-        && value.get("schema_version").is_some()
-    {
-        json!({"format": "nofy.deployment/v2", "system": value, "runtime_sources": []})
-    } else {
-        value
-    };
     let response = reqwest::Client::new()
         .request(method, format!("{base}/api/v1{path}"))
         .bearer_auth(token)
-        .json(&payload)
+        .json(&value)
         .send()
         .await
         .unwrap();
@@ -133,10 +125,30 @@ async fn request_as(
     let value = response.json().await.unwrap();
     (status, value)
 }
+async fn validate_as(base: &str, source: Value, token: &str) -> (u16, Value) {
+    request_as(
+        base,
+        reqwest::Method::POST,
+        "/releases/check",
+        json!({"mode": "validate", "source": {"document": source}}),
+        token,
+    )
+    .await
+}
+async fn publish_as(base: &str, source: Value, token: &str) -> (u16, Value) {
+    request_as(
+        base,
+        reqwest::Method::POST,
+        "/releases/deploy",
+        json!({"mode": "publish", "source": {"document": source}}),
+        token,
+    )
+    .await
+}
 async fn launch(base: &str, source: Value, id: &str) {
-    let (status, published) = request(base, reqwest::Method::POST, "/import", source).await;
+    let (status, published) = publish_as(base, source, ADMIN).await;
     assert_eq!(status, 200, "{published}");
-    let (status,submitted)=request(base,reqwest::Method::POST,"/runs",json!({"run_id":id,"thread_id":id,"system":"tree-system","release":published["bundle"]["digest"],"program":"probe"})).await;
+    let (status,submitted)=request(base,reqwest::Method::POST,"/runs",json!({"run_id":id,"thread_id":id,"system":"tree-system","release":published["release"],"program":"probe"})).await;
     assert!(status < 300, "{submitted}");
 }
 async fn settled(base: &str, id: &str) -> Value {
@@ -145,19 +157,19 @@ async fn settled(base: &str, id: &str) -> Value {
             let (status, record) = request(
                 base,
                 reqwest::Method::GET,
-                &format!("/runs/{id}"),
+                &format!("/runs/{id}?view=result"),
                 Value::Null,
             )
             .await;
             assert_eq!(status, 200, "{record}");
-            if record["execution"]["status"].as_str().is_some_and(|s| {
+            if record["status"].as_str().is_some_and(|s| {
                 matches!(
                     s,
                     "completed" | "failed" | "cancelled" | "uncertain" | "paused"
                 )
             }) && matches!(
-                record["run"]["status"].as_str(),
-                Some("waiting" | "closed" | "cancelled" | "abandoned")
+                record["job_status"].as_str(),
+                Some("waiting" | "closed" | "cancelled" | "abandoned" | "failed")
             ) {
                 // The execution checkpoint precedes the queue commit. Capture
                 // both after settling before comparing records across restart.
@@ -169,18 +181,40 @@ async fn settled(base: &str, id: &str) -> Value {
     .await
     .expect("declared guest command did not finish")
 }
+async fn finished(base: &str, id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let (status, record) = request(
+                base,
+                reqwest::Method::GET,
+                &format!("/runs/{id}?view=result"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, 200, "{record}");
+            if record["status"]
+                .as_str()
+                .is_some_and(|s| matches!(s, "completed" | "failed" | "cancelled" | "uncertain"))
+                && matches!(
+                    record["job_status"].as_str(),
+                    Some("waiting" | "closed" | "cancelled" | "abandoned" | "failed")
+                )
+            {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("approved guest command did not reach terminal state")
+}
 async fn execute(base: &str, source: Value, id: &str) -> Value {
     launch(base, source, id).await;
     settled(base, id).await
 }
 fn output(record: &Value) -> Value {
-    assert_eq!(record["execution"]["status"], "completed", "{record}");
-    let value: Value = serde_json::from_str(
-        record["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    assert_eq!(record["status"], "completed", "{record}");
+    let value: Value = serde_json::from_str(record["outcome"]["output"].as_str().unwrap()).unwrap();
     value.get("value").cloned().unwrap_or(value)
 }
 async fn run(work: &Path, config: Config) {
@@ -228,7 +262,7 @@ async fn run(work: &Path, config: Config) {
         "read_write",
         code,
     );
-    let (status, preview) = request_as(&base, reqwest::Method::POST, "/validate", pure, VIEW).await;
+    let (status, preview) = validate_as(&base, pure, VIEW).await;
     assert_eq!(status, 200, "{preview}");
     assert!(host.control().inspect().await.unwrap().is_none());
     assert_eq!(host.loader().process_trees.pending().unwrap(), 0);
@@ -259,7 +293,7 @@ async fn run(work: &Path, config: Config) {
                 invalid["modules"][3]["config"]["access"] = json!("read_write_execute");
             }
         }
-        let (status, result) = request(&base, reqwest::Method::POST, "/validate", invalid).await;
+        let (status, result) = validate_as(&base, invalid, ADMIN).await;
         assert_eq!(status, 422, "variant {variant}: {result}");
     }
     for variant in 0..3 {
@@ -293,8 +327,7 @@ async fn run(work: &Path, config: Config) {
                 "runtime_sources": [source_cmd]
             });
         }
-        let (status, result) =
-            request_as(&base, reqwest::Method::POST, "/validate", invalid, VIEW).await;
+        let (status, result) = validate_as(&base, invalid, VIEW).await;
         assert_eq!(status, 422, "combined variant {variant}: {result}");
         assert!(
             result.to_string().contains(if variant == 2 {
@@ -317,18 +350,7 @@ async fn run(work: &Path, config: Config) {
             "{kind}"
         );
     }
-    assert_eq!(
-        request_as(
-            &base,
-            reqwest::Method::POST,
-            "/import",
-            source.clone(),
-            PUBLISHER
-        )
-        .await
-        .0,
-        403
-    );
+    assert_eq!(publish_as(&base, source.clone(), PUBLISHER).await.0, 403);
     let record = execute(&base, source, "smoke").await;
     let result = output(&record);
     assert_eq!(result["pid"], 2, "{result}");
@@ -503,13 +525,13 @@ print(json.dumps(report))
     let (status, cancelled) = request(
         &base,
         reqwest::Method::POST,
-        "/runs/cancel-guest/cancel",
-        json!({"command_id":"stop-tree"}),
+        "/runs/cancel-guest/control",
+        json!({"action": "cancel", "idempotency_key": "stop-tree"}),
     )
     .await;
     assert_eq!(status, 200, "{cancelled}");
     let result = settled(&base, "cancel-guest").await;
-    assert_eq!(result["execution"]["status"], "cancelled", "{result}");
+    assert_eq!(result["status"], "cancelled", "{result}");
     idle(&host.loader().process_trees).await;
     all_dead(&fds).await;
     host.shutdown();
@@ -547,8 +569,13 @@ print(json.dumps(report))
     )
     .await;
     assert_eq!(output(&actual)["native"]["threads"], true);
-    let (status, restored) =
-        request(cli_base, reqwest::Method::GET, "/runs/smoke", Value::Null).await;
+    let (status, restored) = request(
+        cli_base,
+        reqwest::Method::GET,
+        "/runs/smoke?view=result",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(restored, record);
     unsafe {
@@ -618,7 +645,7 @@ print(json.dumps(report))
     )
     .await;
     assert!(
-        result["execution"]
+        result
             .to_string()
             .contains("required tree confinement failed"),
         "{result}"

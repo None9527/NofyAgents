@@ -35,13 +35,7 @@ fn start(host: &KernelHost) -> (CancellationToken, tokio::task::JoinHandle<()>) 
     )
 }
 fn value(record: &Value) -> Value {
-    assert_eq!(record["execution"]["status"], "completed", "{record}");
-    serde_json::from_str::<Value>(
-        record["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str::<Value>(completed_output(record)).unwrap()
 }
 async fn operation(
     server: &Serving,
@@ -82,16 +76,29 @@ async fn listed(server: &Serving, release: &str, id: &str, target: bool) -> Valu
 async fn plan(server: &Serving, release: &str, reverse: bool) -> Value {
     post(
         server,
-        "/api/v1/memory/transfers/plan",
-        selection(release, reverse),
+        "/api/v1/resources/inspect",
+        json!({
+            "kind": "memory_transfer",
+            "action": "plan",
+            "params": selection(release, reverse)
+        }),
     )
     .await
 }
 async fn prepare(server: &Serving, release: &str, reverse: bool, id: &str, plan: &Value) -> Value {
-    let mut command = selection(release, reverse);
-    command["command_id"] = json!(id);
-    command["fingerprint"] = plan["fingerprint"].clone();
-    post(server, "/api/v1/memory/transfers/prepare", command).await
+    let mut payload = selection(release, reverse);
+    payload["command_id"] = json!(id);
+    payload["fingerprint"] = plan["fingerprint"].clone();
+    post(
+        server,
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "memory_transfer",
+            "action": "prepare",
+            "payload": payload
+        }),
+    )
+    .await
 }
 fn command(id: &str, plan: &Value) -> Value {
     json!({"command_id":id,"fingerprint":plan["fingerprint"]})
@@ -115,7 +122,16 @@ fn canonical(root: &std::path::Path) -> std::collections::BTreeMap<std::path::Pa
     result
 }
 async fn apply(server: &Serving, id: &str, plan: &Value) -> Value {
-    post(server, "/api/v1/memory/transfers/apply", command(id, plan)).await
+    post(
+        server,
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "memory_transfer",
+            "action": "apply",
+            "payload": command(id, plan)
+        }),
+    )
+    .await
 }
 async fn cached_list(
     supervisor: &RunSupervisor,
@@ -148,12 +164,12 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
     let doc = source();
-    post(&server, "/api/v1/validate", doc.clone()).await;
+    validate_doc(&server, doc.clone()).await;
     let compiled = host
         .control()
         .prepare(serde_json::from_value(doc.clone()).unwrap())
         .unwrap();
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"]
+    let release = publish_doc(&server, doc).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -195,9 +211,13 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/memory/transfers/plan",
+            "/api/v1/resources/inspect",
             VIEW,
-            selection(&release, false)
+            json!({
+                "kind": "memory_transfer",
+                "action": "plan",
+                "params": selection(&release, false)
+            })
         )
         .await
         .0,
@@ -209,9 +229,13 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/memory/transfers/plan",
+            "/api/v1/resources/inspect",
             ADMIN,
-            invalid
+            json!({
+                "kind": "memory_transfer",
+                "action": "plan",
+                "params": invalid
+            })
         )
         .await
         .0,
@@ -232,9 +256,13 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/memory/transfers/prepare",
+            "/api/v1/resources/apply",
             ADMIN,
-            stale
+            json!({
+                "kind": "memory_transfer",
+                "action": "prepare",
+                "payload": stale
+            })
         )
         .await
         .0,
@@ -243,10 +271,14 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/memory/transfers/stale",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             ADMIN,
-            Value::Null
+            json!({
+                "kind": "memory_transfer",
+                "action": "status",
+                "id": "stale"
+            })
         )
         .await
         .0,
@@ -258,8 +290,8 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
         assert_eq!(
             post(
                 &server,
-                "/api/v1/memory/resources/inspect",
-                selector(&release, target)
+                "/api/v1/resources/inspect",
+                json!({"kind": "memory", "selector": selector(&release, target)})
             )
             .await["effective_open"],
             false
@@ -292,7 +324,24 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
             .is_file()
     );
     assert_eq!(canonical(&original), original_files);
-    assert_eq!(request(&server,reqwest::Method::POST,"/api/v1/memory/resources/apply",ADMIN,json!({"resource":selector(&release,false),"command":{"command_id":"bypass-retired","expected_revision":0,"open":true}})).await.0,503);
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/resources/apply",
+            ADMIN,
+            json!({
+                "kind": "memory",
+                "selector": selector(&release, false),
+                "idempotency_key": "bypass-retired",
+                "expected_revision": "0",
+                "payload": {"open": true}
+            })
+        )
+        .await
+        .0,
+        503
+    );
     let items = listed(&server, &release, "target-read", true).await;
     assert!(items.to_string().contains("keeps this"));
     assert!(!items.to_string().contains("must remain forgotten"));
@@ -338,8 +387,8 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
     assert_eq!(
         post(
             &server,
-            "/api/v1/memory/resources/inspect",
-            selector(&release, false)
+            "/api/v1/resources/inspect",
+            json!({"kind": "memory", "selector": selector(&release, false)})
         )
         .await["namespace"]["active"],
         true
@@ -347,11 +396,11 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
     // A completed root is a durable readback even though its old namespace retired.
     post(
         &server,
-        "/api/v1/actions",
-        json!({"command_id":"read-old-target","run_id":"target-read","command":{"kind":"resume"}}),
+        "/api/v1/runs/target-read/control",
+        json!({"action": "resume", "idempotency_key": "read-old-target"}),
     )
     .await;
-    let replay = action_result(&server, "read-old-target").await;
+    let replay = action_result(&server, "target-read", "read-old-target").await;
     assert!(replay["error"].is_null(), "{replay}");
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     stop.cancel();
@@ -369,7 +418,7 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
         .prepare(serde_json::from_value(source()).unwrap())
         .unwrap();
     let registry = compiled.registry().clone();
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
+    let release = publish_doc(&server, source()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -393,9 +442,13 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/memory/transfers/plan",
+            "/api/v1/resources/inspect",
             ADMIN,
-            selection(&release, false)
+            json!({
+                "kind": "memory_transfer",
+                "action": "plan",
+                "params": selection(&release, false)
+            })
         )
         .await
         .0,
@@ -404,8 +457,8 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
     assert_eq!(
         post(
             &server,
-            "/api/v1/runs/queued/cancel",
-            json!({"command_id":"cancel-queued"})
+            "/api/v1/runs/queued/control",
+            json!({"action": "cancel", "idempotency_key": "cancel-queued"})
         )
         .await["queued_cancelled"],
         true
@@ -414,16 +467,24 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
     prepare(&server, &release, false, "abandon-copy", &first).await;
     let aborted = post(
         &server,
-        "/api/v1/memory/transfers/abort",
-        command("abandon-copy", &first),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "memory_transfer",
+            "action": "abort",
+            "payload": command("abandon-copy", &first)
+        }),
     )
     .await;
     assert_eq!(aborted["phase"], "aborted");
     assert_eq!(
         post(
             &server,
-            "/api/v1/memory/transfers/abort",
-            command("abandon-copy", &first)
+            "/api/v1/resources/apply",
+            json!({
+                "kind": "memory_transfer",
+                "action": "abort",
+                "payload": command("abandon-copy", &first)
+            })
         )
         .await,
         aborted
@@ -450,9 +511,13 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/memory/transfers/plan",
+            "/api/v1/resources/inspect",
             ADMIN,
-            selection(&release, false)
+            json!({
+                "kind": "memory_transfer",
+                "action": "plan",
+                "params": selection(&release, false)
+            })
         )
         .await
         .0,
@@ -478,7 +543,7 @@ async fn ordinary_tool_payloads_are_not_treated_as_memory_definitions() {
         json!({"reference":{"id":"echo","version":"1"},"factory":"tool.http_connected","config":{"contract":{"name":"echo","input_schema":{"type":"object","additionalProperties":true}},"method":"POST","path":"echo"},"dependencies":{"connection":{"id":"http","version":"1"}}})
     ]);
     doc["programs"]["echo"] = json!({"kind":"tool","definition":{"name":"payload-echo","tool_packs":[{"id":"echo","version":"1"}]},"call":{"id":"echo-call","name":"echo","arguments":{"factory":"resource.memory","config":{"backend":{"namespace":"project-notes"}}}}});
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"]
+    let release = publish_doc(&server, doc).await["release"]
         .as_str()
         .unwrap()
         .to_owned();

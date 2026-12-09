@@ -11,12 +11,6 @@ fn conversation_document(url: &str) -> SystemDocument {
     value["required_governance"] = json!([{"id":"quota","version":"1"}]);
     serde_json::from_value(value).unwrap()
 }
-fn turn(release: &str, id: &str) -> Value {
-    let mut value = run(release, id);
-    value["thread_id"] = json!("stable-thread");
-    value["input"]["text"] = json!(id);
-    value
-}
 #[tokio::test]
 async fn queued_session_turns_and_shared_budget_continue_after_forward_and_reverse_migration() {
     let requests = Arc::new(Mutex::new(vec![]));
@@ -41,15 +35,35 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
         .clone();
     let release = import(&server, &doc).await;
     let storage = storage(&server, &dir.path().join("external")).await;
-    for id in ["first", "second", "third"] {
-        post(&server, "/api/v1/runs", turn(&release, id)).await;
-    }
-    let adoption = post(
+    let created = post(
         &server,
-        "/api/v1/sessions",
-        json!({"session_id":"conversation","root_run_id":"first"}),
+        "/api/v1/sessions/send",
+        json!({
+            "session_id": "conversation",
+            "run_id": "first",
+            "thread_id": "stable-thread",
+            "system": "portable-assistant",
+            "release": release,
+            "program": "chat",
+            "text": "first",
+            "attachments": []
+        }),
     )
     .await;
+    let adoption = created["session"].clone();
+    for id in ["second", "third"] {
+        post(
+            &server,
+            "/api/v1/sessions/send",
+            json!({
+                "session_id": "conversation",
+                "run_id": id,
+                "text": id,
+                "attachments": []
+            }),
+        )
+        .await;
+    }
     RunSupervisor::new(host.store().clone())
         .execute_submitted(&registry, "first")
         .await
@@ -57,16 +71,19 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
     let scope = scoped(&host, "portable-assistant", "first").await;
     let original = budget(&host, &scope).await.unwrap();
     assert_eq!(original["used"]["model_calls"], 1);
-    let first_turns = read(&server, "/api/v1/sessions/conversation/turns").await;
-    let first_turns = session_turn_items(&first_turns);
-    let cursor = first_turns[0]["sequence"].as_u64().unwrap();
-    let first_record = read(&server, "/api/v1/runs/first").await;
+    let first_turns = read(&server, "/api/v1/sessions/conversation?view=turns").await;
+    let cursor = first_turns["turns"][0]["sequence"].as_u64().unwrap();
+    let first_record = read(&server, "/api/v1/runs/first?view=result").await;
     let invalid = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime/storage/plan",
+        "/api/v1/resources/inspect",
         ADMIN,
-        selection(&storage, true),
+        json!({
+            "kind": "runtime_storage",
+            "action": "plan",
+            "params": selection(&storage, true)
+        }),
     )
     .await;
     assert_eq!(invalid.0, 422, "{}", invalid.1);
@@ -76,8 +93,12 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
     assert_eq!(
         post(
             &server,
-            "/api/v1/runtime/storage/abort",
-            command("session-abort", &abort_plan)
+            "/api/v1/resources/apply",
+            json!({
+                "kind": "runtime_storage",
+                "action": "abort",
+                "payload": command("session-abort", &abort_plan)
+            })
         )
         .await["phase"],
         "aborted"
@@ -86,16 +107,13 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
     assert_eq!(budget(&host, &scope).await.unwrap(), original);
     relocate(&host, &server, &storage, false, "session-forward").await;
     assert_eq!(budget(&host, &scope).await.unwrap(), original);
-    assert_eq!(read(&server, "/api/v1/runs/first").await, first_record);
+    assert_eq!(
+        read(&server, "/api/v1/runs/first?view=result").await,
+        first_record
+    );
     let (stop, worker) = start(&host);
-    assert_eq!(
-        outcome(&server, "second").await["execution"]["status"],
-        "completed"
-    );
-    assert_eq!(
-        outcome(&server, "third").await["execution"]["status"],
-        "budget_exceeded"
-    );
+    assert_eq!(outcome(&server, "second").await["status"], "completed");
+    assert_eq!(outcome(&server, "third").await["status"], "budget_exceeded");
     assert_eq!(requests.lock().unwrap().len(), 2);
     let messages = requests.lock().unwrap()[1]["messages"].to_string();
     assert!(messages.contains("first") && messages.contains("second"));
@@ -109,26 +127,25 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
     relocate(&host, &server, &storage, true, "session-reverse").await;
     assert_eq!(budget(&host, &scope).await.unwrap(), after);
     let session = read(&server, "/api/v1/sessions/conversation").await;
-    assert_eq!(session_origin(&session), session_origin(&adoption));
+    assert_eq!(session["session_id"], adoption["session_id"]);
+    assert_eq!(session["root_run_id"], adoption["root_run_id"]);
+    assert_eq!(session["thread_id"], adoption["thread_id"]);
+    assert_eq!(session["created_at_ms"], adoption["created_at_ms"]);
     assert_eq!(session["active_run_id"], "third");
     let tail = read(
         &server,
-        &format!("/api/v1/sessions/conversation/turns?after={cursor}"),
+        &format!("/api/v1/sessions/conversation?view=turns&after={cursor}"),
     )
     .await;
-    let tail = session_turn_items(&tail);
-    assert_eq!(tail.as_array().unwrap().len(), 2);
+    let tail = tail["turns"].as_array().unwrap();
+    assert_eq!(tail.len(), 2);
     assert_eq!(tail[0]["run_id"], "second");
     assert_eq!(tail[1]["run_id"], "third");
-    let retry =
-        json!({"command_id":"still-exhausted","run_id":"third","command":{"kind":"resume"}});
-    post(&server, "/api/v1/actions", retry).await;
-    let result = action_result(&server, "still-exhausted").await;
+    let retry = json!({"action": "resume", "idempotency_key": "still-exhausted"});
+    post(&server, "/api/v1/runs/third/control", retry).await;
+    let result = action_result(&server, "third", "still-exhausted").await;
     assert!(result["error"].is_null(), "{result}");
-    assert_eq!(
-        outcome(&server, "third").await["execution"]["status"],
-        "budget_exceeded"
-    );
+    assert_eq!(outcome(&server, "third").await["status"], "budget_exceeded");
     assert_eq!(requests.lock().unwrap().len(), 2);
     stop_worker(&host, stop, worker).await;
 }
@@ -146,7 +163,7 @@ fn approval_document(url: &str) -> SystemDocument {
     serde_json::from_value(value).unwrap()
 }
 fn approval_run(release: &str, id: &str) -> Value {
-    json!({"run_id":id,"thread_id":id,"system":"approval-continuity","release":release,"program":"chat","input":{"text":id,"attachments":[]}})
+    json!({"run_id":id,"thread_id":id,"system":"approval-continuity","release":release,"program":"chat","text":id,"attachments":[]})
 }
 fn pending_cancel(host: &KernelHost) -> (u64, bool) {
     let db = rusqlite::Connection::open_with_flags(
@@ -182,94 +199,91 @@ async fn pending_approval_fifo_mail_and_durable_cancel_keep_original_identity_ac
     let storage = storage(&server, &dir.path().join("external")).await;
     let (stop, worker) = start(&host);
     post(&server, "/api/v1/runs", approval_run(&release, "approved")).await;
-    assert_eq!(
-        outcome(&server, "approved").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "approved").await["status"], "paused");
     assert_eq!(effects.load(Ordering::SeqCst), 0);
-    let approvals = read(&server, "/api/v1/runs/approved/approvals").await;
+    let approvals = read(&server, "/api/v1/runs/approved?view=recovery").await["approvals"].clone();
     assert_eq!(approvals.as_array().unwrap().len(), 1);
-    let approval = approvals[0].clone();
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
     let record = host
         .store()
         .execution_record("approved")
         .await
         .unwrap()
         .unwrap();
-    let mut envelopes = Vec::new();
+    let address = nofy_agent_runtime::mailbox::InputAddress {
+        root_run_id: "approved".into(),
+        run_id: "approved".into(),
+        thread_id: record.thread_id.clone(),
+        agent: record.snapshot.name().to_owned(),
+    };
+    let mut input_ids = Vec::new();
     for (id, text) in [("mail-one", "first-mail"), ("mail-two", "second-mail")] {
-        let envelope = json!({"address":{"root_run_id":"approved","run_id":"approved","thread_id":record.thread_id,"agent":record.snapshot.name()},"input_id":id,"input":{"kind":"interject","message":{"text":text,"attachments":[]}}});
-        let accepted = post(&server, "/api/v1/runs/approved/inputs", envelope.clone()).await;
+        let accepted = post(
+            &server,
+            "/api/v1/runs/approved/inputs",
+            json!({
+                "kind": "steer",
+                "text": text,
+                "attachments": [],
+                "thread_id": record.thread_id,
+                "agent": record.snapshot.name(),
+                "idempotency_key": id
+            }),
+        )
+        .await;
         assert!(accepted["sequence"].as_u64().unwrap() > 0);
-        envelopes.push(envelope);
+        input_ids.push(id);
     }
     relocate(&host, &server, &storage, false, "approval-forward").await;
     assert_eq!(
-        read(&server, "/api/v1/runs/approved/approvals").await,
+        read(&server, "/api/v1/runs/approved?view=recovery").await["approvals"],
         approvals
     );
     assert_eq!(effects.load(Ordering::SeqCst), 0);
-    let mut forged = approval.clone();
-    forged["call"]["arguments"] = json!({"changed":true});
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runs/approved/approvals",
+            "/api/v1/runs/approved/control",
             ADMIN,
-            json!({"request":forged,"allow":true})
+            json!({"action": "approve", "approval_id": "apr_0000000000000000", "allow": true})
         )
         .await
         .0,
-        409
+        404
     );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/runs/approved/approvals",
-            ADMIN,
-            json!({"request":approval,"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
-    let resume =
-        json!({"command_id":"resume-original","run_id":"approved","command":{"kind":"resume"}});
-    post(&server, "/api/v1/actions", resume.clone()).await;
-    let receipt = action_result(&server, "resume-original").await;
+    post(
+        &server,
+        "/api/v1/runs/approved/control",
+        json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": false}),
+    )
+    .await;
+    let resume = json!({"action": "resume", "idempotency_key": "resume-original"});
+    post(&server, "/api/v1/runs/approved/control", resume.clone()).await;
+    let receipt = action_result(&server, "approved", "resume-original").await;
     assert!(receipt["error"].is_null(), "{receipt}");
-    assert_eq!(
-        outcome(&server, "approved").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "approved").await["status"], "completed");
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     let requests = models.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     let messages = requests[1]["messages"].to_string();
     assert!(messages.find("first-mail").unwrap() < messages.find("second-mail").unwrap());
     relocate(&host, &server, &storage, true, "approval-reverse").await;
-    assert_eq!(post(&server, "/api/v1/actions", resume).await, receipt);
+    assert_eq!(
+        post(&server, "/api/v1/runs/approved/control", resume).await["record"],
+        receipt
+    );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    for envelope in envelopes {
-        let body: nofy_agent_runtime::mailbox::MailEnvelope =
-            serde_json::from_value(envelope).unwrap();
-        let status = nofy_agent_runtime::mailbox::MailboxSender::input_status(
-            host.store(),
-            &body.address,
-            &body.input_id,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    for id in input_ids {
+        let status =
+            nofy_agent_runtime::mailbox::MailboxSender::input_status(host.store(), &address, id)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(serde_json::to_value(status).unwrap()["status"], "delivered");
     }
     post(&server, "/api/v1/runs", approval_run(&release, "cancelled")).await;
-    assert_eq!(
-        outcome(&server, "cancelled").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "cancelled").await["status"], "paused");
     // Record the pending cancellation while no worker can consume it. The
     // preserve-across-transfer assertion then describes one durable state.
     stop_worker(&host, stop, worker).await;
@@ -279,8 +293,8 @@ async fn pending_approval_fifo_mail_and_durable_cancel_keep_original_identity_ac
     let server = serve(host.router()).await;
     let cancelled = post(
         &server,
-        "/api/v1/runs/cancelled/cancel",
-        json!({"command_id":"cancel-original"}),
+        "/api/v1/runs/cancelled/control",
+        json!({"action": "cancel", "idempotency_key": "cancel-original"}),
     )
     .await;
     assert!(cancelled["cursor"].as_u64().unwrap() > 0);
@@ -290,17 +304,14 @@ async fn pending_approval_fifo_mail_and_durable_cancel_keep_original_identity_ac
     assert_eq!(pending_cancel(&host), original_cancel);
     post(
         &server,
-        "/api/v1/actions",
-        json!({"command_id":"resume-cancelled","run_id":"cancelled","command":{"kind":"resume"}}),
+        "/api/v1/runs/cancelled/control",
+        json!({"action": "resume", "idempotency_key": "resume-cancelled"}),
     )
     .await;
     let (stop, worker) = start(&host);
-    let cancelled = action_result(&server, "resume-cancelled").await;
+    let cancelled = action_result(&server, "cancelled", "resume-cancelled").await;
     assert!(cancelled["error"].is_null(), "{cancelled}");
-    assert_eq!(
-        outcome(&server, "cancelled").await["execution"]["status"],
-        "cancelled"
-    );
+    assert_eq!(outcome(&server, "cancelled").await["status"], "cancelled");
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     stop_worker(&host, stop, worker).await;
 }

@@ -223,9 +223,13 @@ impl Agent {
                 ),
             };
             context.capabilities.insert_arc(board);
-            let (scope, owner) =
-                crate::tasks::Scope::open(&context, self.checkpoint.clone(), &self.composition)
-                    .await?;
+            let (scope, owner) = crate::tasks::Scope::open(
+                &context,
+                self.checkpoint.clone(),
+                &self.composition,
+                Some(&self.tools),
+            )
+            .await?;
             context.capabilities.insert(scope.clone());
             task_owner = Some(owner);
             task_scope = Some(scope.clone());

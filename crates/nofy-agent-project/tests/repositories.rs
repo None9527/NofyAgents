@@ -1,6 +1,11 @@
 use nofy_agent_project::{repository::*, *};
+use nofy_protocol::{JsonAny, JsonObject, PatchOp};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+fn no_pkg(_: &str, _: &str, _: &str) -> Result<PackageView> {
+    Err(Error::new("not_found", "no packages"))
+}
 
 fn package(name: &str, version: &str, body: Value) -> Source {
     let mut source = Source {
@@ -22,7 +27,22 @@ fn package(name: &str, version: &str, body: Value) -> Source {
 }
 fn agent() -> Source {
     let mut source = Source::empty("coder", "coder").unwrap();
-    edit(&mut source,"agent.module.add",&json!({"agent":"coder","id":"model","factory":"model.programmed","config":{},"slot":"model"}),&kinds()).unwrap();
+    patch(
+        &mut source,
+        &[PatchOp::UpsertModule {
+            module_id: "model".into(),
+            factory: "model.programmed".into(),
+            config: Some(JsonObject(Default::default())),
+            dependencies: None,
+            agent: Some("coder".into()),
+            slot: Some("model".into()),
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
     source
 }
 fn kinds() -> FactoryKinds {
@@ -80,27 +100,63 @@ fn deletion_unset_and_yank_preserve_identity_and_existing_pins() {
             .is_empty()
     );
     let mut configured = agent();
-    edit(&mut configured,"agent.module.add",&json!({"agent":"coder","id":"p","factory":"prompt.static","config":{"text":"keep","extra":1},"slot":"prompt"}),&kinds()).unwrap();
-    edit(
+    patch(
         &mut configured,
-        "agent.module.set",
-        &json!({"agent":"coder","module":"p","unset":["/extra"],"set":{"/nullable":null}}),
+        &[PatchOp::UpsertModule {
+            module_id: "p".into(),
+            factory: "prompt.static".into(),
+            config: Some(JsonObject(
+                json!({"text":"keep","extra":1})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )),
+            dependencies: None,
+            agent: Some("coder".into()),
+            slot: Some("prompt".into()),
+            replace_slot: None,
+            when: None,
+        }],
         &kinds(),
+        no_pkg,
+    )
+    .unwrap();
+    patch(
+        &mut configured,
+        &[PatchOp::UpsertModule {
+            module_id: "p".into(),
+            factory: "prompt.static".into(),
+            config: Some(JsonObject(
+                json!({"text":"keep","nullable":null})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            )),
+            dependencies: None,
+            agent: None,
+            slot: None,
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
     )
     .unwrap();
     let rendered = rendered(&configured);
-    let modules = rendered["system"]["modules"].as_array().unwrap();
+    let modules = rendered["modules"].as_array().unwrap();
     let config = &modules
         .iter()
         .find(|m| m["reference"]["id"] == "p")
         .unwrap()["config"];
     assert!(config.get("extra").is_none());
     assert_eq!(config["nullable"], Value::Null);
-    edit(
+    patch(
         &mut configured,
-        "agent.delete",
-        &json!({"agent":"coder"}),
+        &[PatchOp::RemoveProgram {
+            program_id: "coder".into(),
+        }],
         &kinds(),
+        no_pkg,
     )
     .unwrap();
     assert!(agent_names(&configured).unwrap().is_empty());
@@ -108,8 +164,42 @@ fn deletion_unset_and_yank_preserve_identity_and_existing_pins() {
 #[test]
 fn dependency_replacement_removes_old_slots_and_failed_removal_is_atomic() {
     let mut source = agent();
-    edit(&mut source,"agent.module.add",&json!({"agent":"coder","id":"aggregate","factory":"resource.artifact","config":{},"dependencies":{"old":"model"}}),&kinds()).unwrap();
-    edit(&mut source,"agent.module.bind",&json!({"agent":"coder","module":"aggregate","dependencies":{"new":"model"},"replace_dependencies":true}),&kinds()).unwrap();
+    let mut old_deps = BTreeMap::new();
+    old_deps.insert("old".into(), JsonAny(json!("model")));
+    patch(
+        &mut source,
+        &[PatchOp::UpsertModule {
+            module_id: "aggregate".into(),
+            factory: "resource.artifact".into(),
+            config: Some(JsonObject(Default::default())),
+            dependencies: Some(old_deps),
+            agent: None,
+            slot: None,
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
+    let mut new_deps = BTreeMap::new();
+    new_deps.insert("new".into(), JsonAny(json!("model")));
+    patch(
+        &mut source,
+        &[PatchOp::UpsertModule {
+            module_id: "aggregate".into(),
+            factory: "resource.artifact".into(),
+            config: Some(JsonObject(Default::default())),
+            dependencies: Some(new_deps),
+            agent: None,
+            slot: None,
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
     let doc = source.json(&source.declaration).unwrap();
     let root = doc.get("system").unwrap_or(&doc);
     let aggregate = root["modules"]
@@ -121,20 +211,49 @@ fn dependency_replacement_removes_old_slots_and_failed_removal_is_atomic() {
     assert!(aggregate["dependencies"].get("old").is_none());
     assert!(aggregate["dependencies"].get("new").is_some());
     let before = source.digest().unwrap();
-    assert!(edit(&mut source,"agent.module.bind",&json!({"agent":"coder","module":"aggregate","dependencies":{},"remove_dependencies":["missing"]}),&kinds()).is_err());
+    let mut bad_deps = BTreeMap::new();
+    bad_deps.insert("bad".into(), JsonAny(json!("missing-mod")));
+    assert!(
+        patch(
+            &mut source,
+            &[PatchOp::UpsertModule {
+                module_id: "aggregate".into(),
+                factory: "resource.artifact".into(),
+                config: Some(JsonObject(Default::default())),
+                dependencies: Some(bad_deps),
+                agent: None,
+                slot: None,
+                replace_slot: None,
+                when: None,
+            }],
+            &kinds(),
+            no_pkg,
+        )
+        .is_err()
+    );
     assert_eq!(source.digest().unwrap(), before);
-    edit(&mut source,"agent.module.bind",&json!({"agent":"coder","module":"aggregate","dependencies":{},"remove_dependencies":["new"]}),&kinds()).unwrap();
+    patch(
+        &mut source,
+        &[PatchOp::UpsertModule {
+            module_id: "aggregate".into(),
+            factory: "resource.artifact".into(),
+            config: Some(JsonObject(Default::default())),
+            dependencies: None,
+            agent: None,
+            slot: None,
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
 }
 fn use_prompt(source: &mut Source, package: &PackageView, alias: &str, label: &str) {
     use_package(source,package,&json!({"agent":"coder","alias":alias,"parameters":{"label":label},"export":"main","slot":"prompt"}),&kinds()).unwrap();
 }
 fn rendered(source: &Source) -> Value {
-    serde_json::from_str(
-        build(source, &kinds()).unwrap()["deployment_json"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    build(source, &kinds()).unwrap()["document"].clone()
 }
 #[test]
 fn shared_pins_are_parameterized_exportable_and_survive_repository_removal() {
@@ -163,7 +282,7 @@ fn shared_pins_are_parameterized_exportable_and_survive_repository_removal() {
     let frozen = store.hydrate(&a).unwrap();
     let other = store.hydrate(&b).unwrap();
     let text = |s: &Source| {
-        rendered(s)["system"]["modules"]
+        rendered(s)["modules"]
             .as_array()
             .unwrap()
             .iter()
@@ -195,11 +314,15 @@ fn shared_pins_are_parameterized_exportable_and_survive_repository_removal() {
     let before = a.digest().unwrap();
     assert!(unuse_package(&mut a, "common").is_err());
     assert_eq!(a.digest().unwrap(), before);
-    edit(
+    patch(
         &mut a,
-        "agent.module.detach",
-        &json!({"agent":"coder","module":"common.main","slot":"prompt"}),
+        &[PatchOp::RemoveModule {
+            module_id: "common.main".into(),
+            agent: Some("coder".into()),
+            detach_only: Some(true),
+        }],
         &kinds(),
+        no_pkg,
     )
     .unwrap();
     unuse_package(&mut a, "common").unwrap();
@@ -314,7 +437,7 @@ fn cross_package_ports_and_literals_resolve_through_the_same_graph() {
     .unwrap();
     use_package(&mut a,&consumer,&json!({"agent":"coder","alias":"consumer","bindings":{"asset":{"$module":"assets.main"}},"export":"main","slot":"prompt"}),&kinds()).unwrap();
     let native = rendered(&store.hydrate(&a).unwrap());
-    let entry = native["system"]["modules"]
+    let entry = native["modules"]
         .as_array()
         .unwrap()
         .iter()

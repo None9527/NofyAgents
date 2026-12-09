@@ -172,7 +172,7 @@ async fn prepared_image_manifests_are_rechecked_at_publication_and_direct_runtim
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases?view=publications",
             VIEW,
             Value::Null
         )
@@ -192,13 +192,13 @@ async fn settled(server: &Serving, id: &str) -> Value {
             let (status, value) = request(
                 server,
                 reqwest::Method::GET,
-                &format!("/api/v1/runs/{id}"),
+                &format!("/api/v1/runs/{id}?view=result"),
                 ADMIN,
                 Value::Null,
             )
             .await;
             assert_eq!(status, 200, "{value}");
-            if !value["execution"].is_null() && value["execution"]["status"] != "running" {
+            if value["status"].is_string() && value["status"] != "running" {
                 return value;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -216,10 +216,8 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
     let (kernel, server) = hosted(dir.path()).await;
     // Retired v1 inline-image deployment format is rejected.
     assert_eq!(
-        request_raw(
+        validate_as(
             &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
             ADMIN,
             json!({"format":"nofy.deployment/v1","system":system(&image,2),"runtime_images":[&image]})
         )
@@ -240,28 +238,17 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runtime-images",
+            "/api/v1/resources/apply",
             VIEW,
-            json!(&image)
+            json!({"kind": "images", "payload": &image})
         )
         .await
         .0,
         403
     );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            file.clone()
-        )
-        .await
-        .0,
-        403
-    );
-    let preview = post(&server, "/api/v1/validate", file.clone()).await;
-    assert!(preview["document"]["modules"][1]["config"]["manifest"]["files"].is_object());
+    assert_eq!(publish_as(&server, PUBLISH, file.clone()).await.0, 403);
+    let preview = validate_doc(&server, file.clone()).await;
+    assert!(preview["bundle"]["document"]["modules"][1]["config"]["manifest"]["files"].is_object());
     assert_eq!(repository.requests(), 0);
     for path in ["objects", "trees"] {
         assert_eq!(
@@ -271,20 +258,10 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
             0
         );
     }
-    assert!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            ADMIN,
-            system(&image, 2)
-        )
-        .await
-        .0 >= 400
-    );
-    let imported = post(&server, "/api/v1/import", file).await;
-    let release = imported["bundle"]["digest"].as_str().unwrap();
-    assert_eq!(preview["digest"], release);
+    assert!(validate_as(&server, ADMIN, system(&image, 2)).await.0 >= 400);
+    let imported = publish_doc(&server, file).await;
+    let release = imported["release"].as_str().unwrap();
+    assert_eq!(preview["release"], release);
     assert!(!imported["bundle"].to_string().contains("blobs"));
     assert_eq!(repository.requests(), 1);
     let stop = CancellationToken::new();
@@ -297,7 +274,7 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
     let exported = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/releases/{release}/deployment"),
+        &format!("/api/v1/releases/{release}?view=deployment"),
         VIEW,
         Value::Null,
     )
@@ -338,16 +315,16 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
         .0,
         404
     );
-    let active = request(
+    let releases = request(
         &other,
         reqwest::Method::GET,
-        "/api/v1/systems/artifact-system/active",
+        "/api/v1/releases?system=artifact-system",
         ADMIN,
         Value::Null,
     )
     .await
     .1;
-    assert_eq!(active["release"], release);
+    assert_eq!(releases["active"]["release"], release);
     post(&other, "/api/v1/runs", run(release, "only-deployment")).await;
     assert_eq!(
         output(&settled(&other, "only-deployment").await)["result"],
@@ -399,7 +376,12 @@ async fn bundled_linker_and_environment_never_read_host_libraries_or_run_before_
         serde_json::from_value(json!({"kind":"literal","value":preload})).unwrap(),
     );
     let (kernel, server) = hosted(dir.path()).await;
-    post(&server, "/api/v1/runtime-images", json!(&image)).await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "images", "payload": &image}),
+    )
+    .await;
     let mut file = v2(system(&image, 2));
     file["system"]["modules"][0]["config"]["bundle"]["files"] = json!({"main.py":r#"import os,sys,json,ctypes,hashlib,sqlite3,decimal
 json.load(sys.stdin)
@@ -415,8 +397,8 @@ except PermissionError:
     denied=True
 print(json.dumps({'library':info.name.decode(),'host_denied':denied,'hash':hashlib.sha256(b'locked').hexdigest(),'decimal':str(decimal.Decimal('1.25')*2),'sqlite':sqlite3.connect(':memory:').execute('select 7').fetchone()[0]}))
 "#});
-    let imported = post(&server, "/api/v1/import", file).await;
-    let release = imported["bundle"]["digest"].as_str().unwrap();
+    let imported = publish_doc(&server, file).await;
+    let release = imported["release"].as_str().unwrap();
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker = tokio::spawn(async move { kernel.run_worker(signal, 1).await.unwrap() });
@@ -528,12 +510,17 @@ async fn shipped_binary_selects_new_dependency_images_in_same_pid_and_keeps_old_
     let mut releases = Vec::new();
     for (name, factor) in [("one", 2), ("two", 3)] {
         let image = versioned(original.clone(), factor);
-        let installed = post(&server, "/api/v1/runtime-images", json!(&image)).await;
+        let installed = post(
+            &server,
+            "/api/v1/resources/apply",
+            json!({"kind": "images", "payload": &image}),
+        )
+        .await;
         assert_eq!(installed["digest"], image.manifest.digest().unwrap());
         let mut file = system(&image, 2);
         file["modules"][0]["config"]["bundle"]["files"] = json!({"main.py":"import json,sys,os\nfrom nofy_image_version import FACTOR\nprint(json.dumps({'result':json.load(sys.stdin)['n']*FACTOR,'secret_inherited':'NOFY_SECRET_MODEL_TOKEN' in os.environ}))\n"});
-        let imported = post(&server, "/api/v1/import", file).await;
-        let release = imported["bundle"]["digest"].as_str().unwrap().to_owned();
+        let imported = publish_doc(&server, file).await;
+        let release = imported["release"].as_str().unwrap().to_owned();
         post(&server, "/api/v1/runs", run(&release, name)).await;
         let result = settled(&server, name).await;
         assert_eq!(output(&result)["result"], 7 * factor, "{result}");
@@ -548,10 +535,10 @@ async fn shipped_binary_selects_new_dependency_images_in_same_pid_and_keeps_old_
     assert_eq!(output(&settled(&server, "one").await)["result"], 14);
     let listed = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/runtime-images?limit=1",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({"kind": "images", "limit": 1}),
     )
     .await;
     assert_eq!(listed.0, 200);
@@ -559,23 +546,20 @@ async fn shipped_binary_selects_new_dependency_images_in_same_pid_and_keeps_old_
     assert!(listed.1[0].get("blobs").is_none());
     let next = request(
         &server,
-        reqwest::Method::GET,
-        &format!(
-            "/api/v1/runtime-images?limit=1&after={}",
-            listed.1[0]["digest"].as_str().unwrap()
-        ),
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({"kind": "images", "limit": 1, "after": listed.1[0]["digest"]}),
     )
     .await;
     assert_eq!(next.1.as_array().unwrap().len(), 1);
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/runtime-images?limit=0",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             ADMIN,
-            Value::Null
+            json!({"kind": "images", "limit": 0})
         )
         .await
         .0,

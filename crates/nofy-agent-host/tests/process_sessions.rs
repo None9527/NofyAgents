@@ -87,20 +87,34 @@ async fn request(url: &str, method: reqwest::Method, path: &str, body: Value) ->
     )
 }
 async fn post(url: &str, path: &str, body: Value) -> Value {
-    let payload = if matches!(path, "/validate" | "/import")
-        && body.get("format").is_none()
-        && body.get("schema_version").is_some()
-    {
-        json!({"format": "nofy.deployment/v2", "system": body, "runtime_sources": []})
-    } else {
-        body
-    };
-    let (status, value) = request(url, reqwest::Method::POST, path, payload).await;
+    let (status, value) = request(url, reqwest::Method::POST, path, body).await;
     assert!((200..300).contains(&status), "{status}: {value}");
     value
 }
-async fn terminal(url: &str, release: &Value, action: Value) -> Value {
-    post(url,"/terminal",json!({"release":release,"module_ref":r("session"),"owner":"operator-test","action":action})).await
+async fn publish_doc(url: &str, doc: Value) -> Value {
+    let published = post(
+        url,
+        "/releases/deploy",
+        json!({
+            "mode": "publish",
+            "source": {
+                "document": {
+                    "format": "nofy.deployment/v2",
+                    "system": doc,
+                    "runtime_sources": []
+                }
+            }
+        }),
+    )
+    .await;
+    published["release"].clone()
+}
+async fn terminal(url: &str, release: &Value, mut action: Value) -> Value {
+    let obj = action.as_object_mut().unwrap();
+    obj.insert("release".into(), release.clone());
+    obj.insert("module_ref".into(), r("session"));
+    obj.insert("owner".into(), json!("operator-test"));
+    post(url, "/terminal", action).await
 }
 async fn until(url: &str, release: &Value, id: &Value, needle: &str) -> Value {
     let mut last = Value::Null;
@@ -132,20 +146,19 @@ async fn pty_receipts_resize_tree_close_and_restart_use_real_processes() {
     let kernel = host(state.path()).await;
     let (url, server) = serve(&kernel).await;
     let code = "import os,sys,json,fcntl,termios,struct,time\nprint(json.dumps({'tty':all(os.isatty(fd) for fd in [0,1,2])}))\nfor line in sys.stdin:\n if line.strip()=='size':\n  print('size='+str(struct.unpack('HHHH',fcntl.ioctl(0,termios.TIOCGWINSZ,b'\\0'*8))[:2]))\n else: print('received='+line.strip())\n";
-    let published = post(&url, "/import", source(code, true)).await;
-    let release = published["bundle"]["digest"].clone();
-    let start = terminal(&url, &release, json!({"op":"start","start_id":"once"})).await;
+    let release = publish_doc(&url, source(code, true)).await;
+    let start = terminal(&url, &release, json!({"op":"start","command_id":"once"})).await;
     let id = start["session_id"].clone();
-    let again = terminal(&url, &release, json!({"op":"start","start_id":"once"})).await;
+    let again = terminal(&url, &release, json!({"op":"start","command_id":"once"})).await;
     assert_eq!(again["session_id"], id);
     let ready = until(&url, &release, &id, "\"tty\": true").await;
     assert_eq!(ready["terminal"], true);
-    let input = json!({"op":"write","session_id":id,"command_id":"one-input","text":"one\n"});
+    let input = json!({"op":"write","session_id":id,"command_id":"one-input","input":"one\n"});
     let first = terminal(&url, &release, input.clone()).await;
     let repeated = terminal(&url, &release, input).await;
     assert_eq!(first["receipt"], repeated["receipt"]);
     assert_eq!(first["receipt"]["state"], "committed");
-    let conflicting = json!({"release":release,"module_ref":r("session"),"owner":"operator-test","action":{"op":"write","session_id":id,"command_id":"one-input","text":"different\n"}});
+    let conflicting = json!({"release":release,"module_ref":r("session"),"owner":"operator-test","op":"write","session_id":id,"command_id":"one-input","input":"different\n"});
     assert_eq!(
         request(&url, reqwest::Method::POST, "/terminal", conflicting)
             .await
@@ -164,13 +177,13 @@ async fn pty_receipts_resize_tree_close_and_restart_use_real_processes() {
     terminal(
         &url,
         &release,
-        json!({"op":"resize","session_id":id,"rows":31,"columns":101}),
+        json!({"op":"resize","session_id":id,"rows":31,"cols":101}),
     )
     .await;
     terminal(
         &url,
         &release,
-        json!({"op":"write","session_id":id,"command_id":"size-input","text":"size\n"}),
+        json!({"op":"write","session_id":id,"command_id":"size-input","input":"size\n"}),
     )
     .await;
     until(&url, &release, &id, "size=(31, 101)").await;
@@ -215,8 +228,7 @@ for line in sys.stdin:
     ]);
     document["programs"]["mcp"] = json!({"kind":"tool","definition":{"name":"stdio-mcp","tool_sources":[r("tools")]},"call":{"id":"original-call","name":"local_echo","arguments":{"value":37}}});
     document["programs"]["command"] = json!({"kind":"tool","definition":{"name":"namespace-command","tool_packs":[r("command")]},"call":{"id":"original-command","name":"command","arguments":{"value":41}}});
-    let imported = post(&url, "/import", document).await;
-    let release = &imported["bundle"]["digest"];
+    let release = publish_doc(&url, document).await;
     let stop = CancellationToken::new();
     let worker_kernel = kernel.clone();
     let worker_stop = stop.clone();
@@ -229,12 +241,12 @@ for line in sys.stdin:
                 let (status, value) = request(
                     &url,
                     reqwest::Method::GET,
-                    &format!("/runs/{program}"),
+                    &format!("/runs/{program}?view=result"),
                     Value::Null,
                 )
                 .await;
                 assert_eq!(status, 200);
-                if !value["execution"].is_null() && value["execution"]["status"] != "running" {
+                if !value["status"].is_null() && value["status"] != "running" {
                     break value;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -242,7 +254,7 @@ for line in sys.stdin:
         })
         .await
         .unwrap();
-        assert_eq!(result["execution"]["status"], "completed", "{result}");
+        assert_eq!(result["status"], "completed", "{result}");
         assert!(result.to_string().contains(needle), "{result}");
     }
     stop.cancel();
@@ -271,15 +283,14 @@ for line in sys.stdin:
 "#;
     let mut doc = source(code, true);
     doc["modules"][3]["config"]["survive_host_restart"] = json!(true);
-    let published = post(&url, "/import", doc).await;
-    let release = published["bundle"]["digest"].clone();
+    let release = publish_doc(&url, doc).await;
 
     // Start a surviving PTY (`survive_host_restart: true`) AND an ephemeral PTY
     // (`survive_host_restart: false`) on the same Host before simulating a crash.
     let started = terminal(
         &url,
         &release,
-        json!({"op":"start","start_id":"survive-restart"}),
+        json!({"op":"start","command_id":"survive-restart"}),
     )
     .await;
     let id = started["session_id"].clone();
@@ -288,7 +299,7 @@ for line in sys.stdin:
     let ephemeral = terminal(
         &url,
         &release,
-        json!({"op":"start","start_id":"ephemeral-crash","survive_host_restart":false}),
+        json!({"op":"start","command_id":"ephemeral-crash","survive_host_restart":false}),
     )
     .await;
     let ephemeral_id = ephemeral["session_id"].clone();
@@ -297,7 +308,7 @@ for line in sys.stdin:
     let write_res = terminal(
         &url,
         &release,
-        json!({"op":"write","session_id":id,"command_id":"cmd-before","text":"START_TICK\n"}),
+        json!({"op":"write","session_id":id,"command_id":"cmd-before","input":"START_TICK\n"}),
     )
     .await;
     assert_eq!(write_res["receipt"]["state"], "committed");
@@ -353,7 +364,7 @@ for line in sys.stdin:
             let view = terminal(
                 &url2,
                 &release,
-                json!({"op":"poll","session_id":id,"stdout_cursor":next_cursor,"wait_ms":300}),
+                json!({"op":"poll","session_id":id,"after":next_cursor,"wait_ms":300}),
             )
             .await;
             assert_eq!(
@@ -379,7 +390,7 @@ for line in sys.stdin:
     let after_write = terminal(
         &url2,
         &release,
-        json!({"op":"write","session_id":id,"command_id":"cmd-after","text":"ALIVE_AFTER_RESTART\n"}),
+        json!({"op":"write","session_id":id,"command_id":"cmd-after","input":"ALIVE_AFTER_RESTART\n"}),
     )
     .await;
     assert_eq!(after_write["receipt"]["state"], "committed");

@@ -27,10 +27,7 @@ async fn uncertain_child_process() {
         .await
         .unwrap();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source(&url)).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source(&url)).await;
     post(&server, "/api/v1/runs", json!({"run_id":"uncertain-root","thread_id":"thread","system":"recover-effect","release":release,"program":"execute"})).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
@@ -61,17 +58,17 @@ async fn uncertain_child_process() {
     .unwrap();
     std::process::exit(97);
 }
-async fn recovery(server: &Serving) -> Value {
+async fn child_recovery(server: &Serving) -> Value {
     let (status, page) = request(
         server,
         reqwest::Method::GET,
-        "/api/v1/runs/uncertain-root/recovery?limit=1",
+        "/api/v1/runs/uncertain-root?view=recovery&limit=1",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200, "{page}");
-    page
+    page["reconciliation"]["children"].clone()
 }
 #[tokio::test]
 async fn operator_child_evidence_continues_original_workflow_after_real_process_exit_without_repeating_http_effect()
@@ -137,37 +134,58 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
     let paused = outcome(&server, "uncertain-root").await;
-    assert_eq!(paused["execution"]["status"], "paused");
-    let (status, root) = request(
+    assert_eq!(paused["status"], "paused");
+    let (status, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/uncertain-root/recovery/root",
+        "/api/v1/runs/uncertain-root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{root}");
+    assert_eq!(status, 200, "{rec}");
+    let root = &rec["reconciliation"]["root_tool"];
     assert!(root["call"].is_object(), "{root}");
-    post(&server,"/api/v1/actions",json!({"command_id":"reject-root-controller","run_id":"uncertain-root","command":{"kind":"reconcile_root_tool","receipt":{"model_sequence":root["model_sequence"],"call":root["call"],"result":{"forged":"skip workflow"},"is_error":false}}})).await;
-    assert!(action_result(&server, "reject-root-controller").await["error"].is_string());
+    control(
+        &server,
+        "uncertain-root",
+        json!({
+            "action": "reconcile",
+            "reconcile_kind": "root_tool",
+            "idempotency_key": "reject-root-controller",
+            "receipt": {
+                "model_sequence": root["model_sequence"],
+                "call": root["call"],
+                "result": {"forged": "skip workflow"},
+                "is_error": false
+            }
+        }),
+    )
+    .await;
+    assert!(
+        action_result(&server, "uncertain-root", "reject-root-controller").await["error"]
+            .is_string()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let marker = paused["children"]
-        .as_array()
+    let marker = host
+        .store()
+        .children("uncertain-root")
+        .await
         .unwrap()
-        .iter()
-        .find(|c| c["kind"] == "workflow_tool")
-        .unwrap()["run_id"]
-        .clone();
-    let page = recovery(&server).await;
+        .into_iter()
+        .find(|c| c.kind.as_deref() == Some("workflow_tool"))
+        .unwrap()
+        .run_id;
+    let page = child_recovery(&server).await;
     assert_eq!(page["targets"].as_array().unwrap().len(), 1, "{page}");
     let target = &page["targets"][0];
     assert_eq!(target["kind"], "tool_program");
     assert_eq!(target["call"]["name"], "effect");
     let receipt = json!({"child_run_id":target["run_id"],"model_sequence":target["model_sequence"],"call":target["call"],"result":{"accepted":true},"is_error":false});
-    let command = json!({"command_id":"confirm-effect","run_id":"uncertain-root","command":{"kind":"reconcile_child","receipt":receipt}});
+    let command = json!({"action":"reconcile","reconcile_kind":"child","idempotency_key":"confirm-effect","receipt":receipt});
     let mut missing = command.clone();
-    missing["command_id"] = json!("missing-epoch");
-    missing["command"]["receipt"]
+    missing["idempotency_key"] = json!("missing-epoch");
+    missing["receipt"]
         .as_object_mut()
         .unwrap()
         .remove("model_sequence");
@@ -175,7 +193,7 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/actions",
+            "/api/v1/runs/uncertain-root/control",
             ADMIN,
             missing
         )
@@ -186,7 +204,7 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
     for (id, field, value) in [
         ("foreign-child", "child_run_id", json!("unknown-child")),
         ("wrong-epoch", "model_sequence", json!(1)),
-        ("graph-marker", "child_run_id", marker),
+        ("graph-marker", "child_run_id", json!(marker)),
         (
             "wrong-call",
             "call",
@@ -194,17 +212,17 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
         ),
     ] {
         let mut bad = command.clone();
-        bad["command_id"] = json!(id);
-        bad["command"]["receipt"][field] = value;
-        post(&server, "/api/v1/actions", bad).await;
-        assert!(action_result(&server, id).await["error"].is_string());
+        bad["idempotency_key"] = json!(id);
+        bad["receipt"][field] = value;
+        control(&server, "uncertain-root", bad).await;
+        assert!(action_result(&server, "uncertain-root", id).await["error"].is_string());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/actions",
+            "/api/v1/runs/uncertain-root/control",
             VIEW,
             command.clone()
         )
@@ -212,16 +230,19 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
         .0,
         403
     );
-    post(&server, "/api/v1/actions", command.clone()).await;
-    let settled = action_result(&server, "confirm-effect").await;
+    control(&server, "uncertain-root", command.clone()).await;
+    let settled = action_result(&server, "uncertain-root", "confirm-effect").await;
     assert!(settled["error"].is_null(), "{settled}");
     assert_eq!(
-        outcome(&server, "uncertain-root").await["execution"]["status"],
+        outcome(&server, "uncertain-root").await["status"],
         "completed"
     );
-    assert_eq!(post(&server, "/api/v1/actions", command).await, settled);
+    assert_eq!(
+        control(&server, "uncertain-root", command).await["record"],
+        settled
+    );
     assert!(
-        recovery(&server).await["targets"]
+        child_recovery(&server).await["targets"]
             .as_array()
             .unwrap()
             .is_empty()

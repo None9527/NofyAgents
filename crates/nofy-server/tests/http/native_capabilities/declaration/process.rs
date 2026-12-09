@@ -41,16 +41,16 @@ async fn shipped_file_entry_restores_declared_scope_and_pending_approval_after_h
     .await
     .unwrap();
     let (server, mut child) = super::super::super::process::binary(dir.path(), &path).await;
-    let (status, active) = request(
+    let (status, releases) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/systems/native-capabilities/active",
+        "/api/v1/releases?system=native-capabilities",
         ADMIN,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{active}");
-    let release = active["release"].as_str().unwrap();
+    assert_eq!(status, 200, "{releases}");
+    let release = releases["active"]["release"].as_str().unwrap();
     post(
         &server,
         "/api/v1/runs",
@@ -58,7 +58,7 @@ async fn shipped_file_entry_restores_declared_scope_and_pending_approval_after_h
     )
     .await;
     let paused = outcome(&server, "declared-process").await;
-    assert_eq!(paused["execution"]["status"], "paused", "{paused}");
+    assert_eq!(paused["status"], "paused", "{paused}");
     let before = pending(&server, "declared-process").await;
     assert_eq!(before.as_array().unwrap().len(), 1);
     assert_eq!(requests.lock().unwrap().len(), 2);
@@ -83,8 +83,8 @@ async fn shipped_file_entry_restores_declared_scope_and_pending_approval_after_h
     )
     .await;
     assert_eq!(
-        outcome(&server, "declared-process").await["execution"]["outcome"],
-        result["execution"]["outcome"]
+        outcome(&server, "declared-process").await["outcome"],
+        result["outcome"]
     );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(requests.lock().unwrap().len(), 5);

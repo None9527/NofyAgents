@@ -24,10 +24,10 @@ async fn unbound_host_renders_prompts_in_process_and_status_is_lightweight_metad
     let server = serve(host.router()).await;
     let (status, metadata) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/prompts/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "prompts", "action": "status"}),
     )
     .await;
     assert_eq!(status, 200);
@@ -37,9 +37,9 @@ async fn unbound_host_renders_prompts_in_process_and_status_is_lightweight_metad
     let (status, rendered) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/prompts/preview",
+        "/api/v1/resources/inspect",
         VIEW,
-        preview_body(),
+        prompt_preview_req(preview_body()),
     )
     .await;
     assert_eq!(status, 200, "{rendered}");
@@ -61,14 +61,7 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
     config(&mut system, "prompt")["fragments"] =
         body("{{ 'x' * 1099511627776 }}")["document"]["fragments"].clone();
     let before = host.loader().prompt_status().started;
-    let (validate_status, validate_body) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        system,
-    )
-    .await;
+    let (validate_status, validate_body) = validate_as(&server, VIEW, system).await;
     assert_eq!(validate_status, 422, "{validate_body}");
     assert_eq!(
         host.loader().prompt_status().started,
@@ -100,9 +93,9 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
         let (status, value) = request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/prompts/preview",
+            "/api/v1/resources/inspect",
             VIEW,
-            body(template),
+            prompt_preview_req(body(template)),
         )
         .await;
         assert_eq!(status, 422, "{template}: {value}");
@@ -111,7 +104,7 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
             request(
                 &server,
                 reqwest::Method::GET,
-                "/api/v1/modules",
+                "/api/v1/protocol",
                 VIEW,
                 Value::Null
             )
@@ -133,9 +126,9 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/prompts/preview",
+                "/api/v1/resources/inspect",
                 VIEW,
-                oversized
+                prompt_preview_req(oversized)
             )
             .await
             .0,
@@ -145,7 +138,12 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
     let mut complex = body("{% set x %}{{ team * 2 }}{% endset %}{{ x[:3] }} {{ range(5)|sum }}");
     complex["variables"] = json!({"team":"proof"});
     assert_eq!(
-        post(&server, "/api/v1/prompts/preview", complex).await["text"],
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(complex)
+        )
+        .await["text"],
         "pro 10"
     );
     let mut too_complex = body(&"{{ team }}".repeat(1500));
@@ -155,9 +153,9 @@ async fn constant_folding_and_intermediate_memory_cpu_and_output_limits_never_ki
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/prompts/preview",
+            "/api/v1/resources/inspect",
             VIEW,
-            too_complex
+            prompt_preview_req(too_complex)
         )
         .await
         .0,
@@ -194,10 +192,26 @@ async fn cancelled_prompt_context_and_shutdown_reject_new_renders_and_drain_clea
 
     let server = serve(host.router()).await;
     let (a, b, c, d) = tokio::join!(
-        post(&server, "/api/v1/prompts/preview", preview_body()),
-        post(&server, "/api/v1/prompts/preview", preview_body()),
-        post(&server, "/api/v1/prompts/preview", preview_body()),
-        post(&server, "/api/v1/prompts/preview", preview_body()),
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        ),
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        ),
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        ),
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        ),
     );
     assert_eq!(
         a["text"],
@@ -220,9 +234,9 @@ async fn cancelled_prompt_context_and_shutdown_reject_new_renders_and_drain_clea
     let (status, _) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/prompts/preview",
+        "/api/v1/resources/inspect",
         VIEW,
-        preview_body(),
+        prompt_preview_req(preview_body()),
     )
     .await;
     assert_eq!(status, 503);
@@ -243,7 +257,12 @@ async fn resource_maintenance_fences_do_not_block_existing_document_prompt_rende
     fs2::FileExt::try_lock_exclusive(&usage).unwrap();
     let server = serve(host.router()).await;
     assert_eq!(
-        post(&server, "/api/v1/prompts/preview", preview_body()).await["text"],
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        )
+        .await["text"],
         "Help support. Tools: skill\n\nKeep {{ literal }} exactly."
     );
     drop((commit, usage));
@@ -282,20 +301,13 @@ async fn actual_model_root_enforces_in_process_prompt_limits_before_credentials_
     });
     config(&mut source, "prompt")["fragments"] =
         body("{{ 'x' * 1099511627776 }}")["document"]["fragments"].clone();
-    let (rejected_status, rejected_body) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/import",
-        ADMIN,
-        source.clone(),
-    )
-    .await;
+    let (rejected_status, rejected_body) = publish_as(&server, ADMIN, source.clone()).await;
     assert_eq!(rejected_status, 422, "{rejected_body}");
     assert_eq!(host.loader().prompt_status().started, 0);
 
     config(&mut source, "prompt")["fragments"] =
         body(FUEL_EXHAUSTING)["document"]["fragments"].clone();
-    let bad = post(&server, "/api/v1/import", source.clone()).await;
+    let bad = publish_doc(&server, source.clone()).await;
     assert_eq!(host.loader().prompt_status().started, 0);
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
@@ -304,15 +316,11 @@ async fn actual_model_root_enforces_in_process_prompt_limits_before_credentials_
     post(
         &server,
         "/api/v1/runs",
-        launch(
-            bad["bundle"]["digest"].as_str().unwrap(),
-            "isolated-bad",
-            "chat",
-        ),
+        launch(bad["release"].as_str().unwrap(), "isolated-bad", "chat"),
     )
     .await;
     let failed = outcome(&server, "isolated-bad").await;
-    assert_eq!(failed["execution"]["status"], "failed", "{failed}");
+    assert_eq!(failed["status"], "failed", "{failed}");
     assert!(requests.lock().unwrap().is_empty());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(host.loader().prompt_status().started, 1);
@@ -320,19 +328,15 @@ async fn actual_model_root_enforces_in_process_prompt_limits_before_credentials_
 
     config(&mut source, "prompt")["fragments"] =
         body("normal after isolated failure")["document"]["fragments"].clone();
-    let good = post(&server, "/api/v1/import", source).await;
+    let good = publish_doc(&server, source).await;
     post(
         &server,
         "/api/v1/runs",
-        launch(
-            good["bundle"]["digest"].as_str().unwrap(),
-            "isolated-good",
-            "chat",
-        ),
+        launch(good["release"].as_str().unwrap(), "isolated-good", "chat"),
     )
     .await;
     assert_eq!(
-        outcome(&server, "isolated-good").await["execution"]["status"],
+        outcome(&server, "isolated-good").await["status"],
         "completed"
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -350,7 +354,12 @@ async fn binary_restart_starts_with_clean_prompt_status_and_renders_in_process()
         .unwrap();
     let (server, mut parent) = super::super::process::binary(dir.path(), &source).await;
     assert_eq!(
-        post(&server, "/api/v1/prompts/preview", preview_body()).await["tools"],
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        )
+        .await["tools"],
         json!(["skill"])
     );
     parent.kill().await.unwrap();
@@ -360,17 +369,22 @@ async fn binary_restart_starts_with_clean_prompt_status_and_renders_in_process()
     let (server, mut parent) = super::super::process::binary(dir.path(), &source).await;
     let (code, status) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/prompts/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({"kind": "prompts", "action": "status"}),
     )
     .await;
     assert_eq!(code, 200);
     assert_eq!(status["in_flight"], 0);
     assert_eq!(status["started"], 0);
     assert_eq!(
-        post(&server, "/api/v1/prompts/preview", preview_body()).await["tools"],
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(preview_body())
+        )
+        .await["tools"],
         json!(["skill"])
     );
     parent.kill().await.unwrap();

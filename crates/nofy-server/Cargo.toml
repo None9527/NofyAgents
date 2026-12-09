@@ -3,7 +3,7 @@ name = "nofy-server"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Resident Nofy daemon (nofyd) composing the microkernel with memory, authoring, session titles, work/SDK, image tools, and dev-proxy"
+description = "Resident Nofy daemon (nofyd) composing the microkernel with memory, authoring, session titles, kernel SDK, image tools, and dev-proxy"
 default-run = "nofyd"
 
 [[bin]]
@@ -17,7 +17,6 @@ nofy-agent-eval = { path = "../nofy-agent-eval" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
 nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
 nofy-agent-project = { path = "../nofy-agent-project" }
-nofy-agent-client = { path = "../nofy-agent-client" }
 nofy-sandbox = { path = "../nofy-sandbox" }
 nofy-tool = { workspace = true }
 nofy-fs = { workspace = true }
@@ -28,6 +27,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 futures = { workspace = true }
+jsonschema = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

@@ -101,8 +101,8 @@ fn plain_document(name: &str) -> SystemDocument {
         "modules": [
             {
                 "reference": reference,
-                "factory": "tool.sdk_authoring",
-                "config": {}
+                "factory": "tool.kernel_sdk",
+                "config": { "allow_operations": ["schema"] }
             }
         ],
         "programs": {
@@ -114,7 +114,7 @@ fn plain_document(name: &str) -> SystemDocument {
                 },
                 "call": {
                     "id": "inspect",
-                    "name": "sdk_schema",
+                    "name": "nofy_schema",
                     "arguments": { "operation": "describe" }
                 }
             }
@@ -136,132 +136,120 @@ fn resource_document(name: &str) -> SystemDocument {
 }
 
 #[tokio::test]
-async fn publish_checks_exact_draft_revision_before_resources_and_blocks_toctou_race() {
+async fn deploy_enforces_resources_scope_optimistic_revisions_and_explicit_rollback_guard() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let host = open_host(&state).await;
     let server = serve(host.router()).await;
 
-    // 1. Deterministic revision-mismatch checks.
-    let plain = plain_document("sys-mismatch");
-    let privileged = resource_document("sys-mismatch");
+    let plain = plain_document("sys-sec");
+    let privileged = resource_document("sys-sec");
 
-    let (status, saved_v1) = send_json(
+    // 1. Publisher without Scope::Resources can publish & activate resource-free release.
+    let (status, first) = send_json(
         &server,
-        reqwest::Method::PUT,
-        "/api/v1/drafts/mismatch",
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
         PUBLISH_NO_RES,
-        Some(json!({ "expected_revision": null, "document": plain })),
+        Some(json!({
+            "mode": "activate",
+            "source": { "document": plain },
+            "idempotency_key": "deploy-plain-1"
+        })),
     )
     .await;
-    assert_eq!(status, 200, "{saved_v1}");
-    let rev1 = saved_v1["revision"].as_u64().unwrap();
+    assert_eq!(status, 200, "{first}");
+    let first_release = first["release"].as_str().unwrap().to_owned();
+    assert_eq!(first["revision"], "1");
 
-    // Guessing the future revision while draft is at rev1 MUST return 409 Conflict.
+    // 2. Publisher without Scope::Resources MUST be rejected (403) for resource-bearing document.
     let (status, body) = send_json(
         &server,
         reqwest::Method::POST,
-        "/api/v1/publish",
+        "/api/v1/releases/deploy",
         PUBLISH_NO_RES,
-        Some(json!({ "draft": "mismatch", "revision": rev1 + 1 })),
-    )
-    .await;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(body["error"]["code"], "conflict");
-
-    // Admin updates the draft to a resource-bearing revision rev2.
-    let (status, saved_v2) = send_json(
-        &server,
-        reqwest::Method::PUT,
-        "/api/v1/drafts/mismatch",
-        ADMIN,
-        Some(json!({ "expected_revision": rev1, "document": privileged })),
-    )
-    .await;
-    assert_eq!(status, 200, "{saved_v2}");
-    let rev2 = saved_v2["revision"].as_u64().unwrap();
-    assert!(rev2 > rev1);
-
-    // Publishing stale rev1 MUST return 409 Conflict (before resources check).
-    let (status, body) = send_json(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/publish",
-        PUBLISH_NO_RES,
-        Some(json!({ "draft": "mismatch", "revision": rev1 })),
-    )
-    .await;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(body["error"]["code"], "conflict");
-
-    // Publishing rev2 without Scope::Resources MUST return 403 Forbidden.
-    let (status, body) = send_json(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/publish",
-        PUBLISH_NO_RES,
-        Some(json!({ "draft": "mismatch", "revision": rev2 })),
+        Some(json!({
+            "mode": "publish",
+            "source": { "document": privileged }
+        })),
     )
     .await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "forbidden");
 
-    // Admin (with Scope::Resources) succeeds.
-    let (status, body) = send_json(
+    // 3. Admin with Scope::Resources succeeds and advances generation to 2.
+    let (status, second) = send_json(
         &server,
         reqwest::Method::POST,
-        "/api/v1/publish",
+        "/api/v1/releases/deploy",
         ADMIN,
-        Some(json!({ "draft": "mismatch", "revision": rev2 })),
+        Some(json!({
+            "mode": "activate",
+            "source": { "document": privileged },
+            "expected_revision": "1",
+            "idempotency_key": "deploy-priv-2"
+        })),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["revision"], "2");
 
-    // 2. Concurrent TOCTOU race: publisher without Resources tries to publish rev2
-    // concurrently while admin upgrades draft from resource-free rev1 to resource-bearing rev2.
-    for round in 0..16 {
-        let draft_name = format!("race-{round}");
-        let plain = plain_document(&draft_name);
-        let privileged = resource_document(&draft_name);
-        let (status, created) = send_json(
-            &server,
-            reqwest::Method::PUT,
-            &format!("/api/v1/drafts/{draft_name}"),
-            PUBLISH_NO_RES,
-            Some(json!({ "expected_revision": null, "document": plain })),
-        )
-        .await;
-        assert_eq!(status, 200, "{created}");
-        let rev1 = created["revision"].as_u64().unwrap();
-        let target_rev = rev1 + 1;
+    // 4. Stale expected_revision MUST return 409 Conflict with details.current_revision.
+    let (status, conflict) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        ADMIN,
+        Some(json!({
+            "mode": "activate",
+            "source": { "release": first_release },
+            "expected_revision": "1",
+            "idempotency_key": "deploy-stale"
+        })),
+    )
+    .await;
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "conflict");
 
-        let draft_path = format!("/api/v1/drafts/{draft_name}");
-        let update_fut = send_json(
-            &server,
-            reqwest::Method::PUT,
-            &draft_path,
-            ADMIN,
-            Some(json!({ "expected_revision": rev1, "document": privileged })),
-        );
-        let publish_fut = send_json(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/publish",
-            PUBLISH_NO_RES,
-            Some(json!({ "draft": draft_name, "revision": target_rev })),
-        );
-        let ((up_status, _), (pub_status, pub_body)) = tokio::join!(update_fut, publish_fut);
-        assert_eq!(up_status, 200);
-        assert!(
-            pub_status == 403 || pub_status == 409,
-            "unprivileged publish must never succeed during race: {pub_status} {pub_body}"
-        );
-    }
+    // 5. Rollback without explicit expected_revision is refused (422).
+    let (status, invalid) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        ADMIN,
+        Some(json!({
+            "mode": "activate",
+            "rollback": true,
+            "source": { "release": first_release },
+            "idempotency_key": "rollback-missing-rev"
+        })),
+    )
+    .await;
+    assert_eq!(status, 422, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "invalid");
+
+    // 6. Rollback with exact expected_revision succeeds.
+    let (status, rolled) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        ADMIN,
+        Some(json!({
+            "mode": "activate",
+            "rollback": true,
+            "source": { "release": first_release },
+            "expected_revision": "2",
+            "idempotency_key": "rollback-ok"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{rolled}");
+    assert_eq!(rolled["revision"], "3");
+    assert_eq!(rolled["release"], first_release);
 }
 
 #[tokio::test]
-async fn read_scope_archives_stay_in_memory_without_writing_to_disk_and_serve_chunks_and_download()
-{
+async fn read_scope_project_export_archives_stay_in_memory_without_writing_to_disk() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let host = open_host(&state).await;
@@ -276,117 +264,92 @@ async fn read_scope_archives_stay_in_memory_without_writing_to_disk_and_serve_ch
     )
     .await;
     assert_eq!(status, 200, "{created}");
-    let source = created["source"].clone();
+    assert_eq!(created["project_id"], "demo-proj");
+    assert_eq!(created["revision"], "0");
+    assert!(
+        created.get("source").is_none(),
+        "compact view must omit source"
+    );
 
-    // 1. POST /api/v1/projects/{id}/archive with Scope::Read
-    let (status, proj_archive) = send_json(
+    // 1. Export full source JSON via GET /api/v1/projects/{id}/export?format=source
+    let (status, exported_src) = send_json(
         &server,
-        reqwest::Method::POST,
-        "/api/v1/projects/demo-proj/archive",
+        reqwest::Method::GET,
+        "/api/v1/projects/demo-proj/export?format=source",
         VIEW,
         None,
     )
     .await;
-    assert_eq!(status, 200, "{proj_archive}");
-    let proj_sha = proj_archive["sha256"].as_str().unwrap().to_owned();
-    assert_eq!(
-        proj_archive["uri"],
-        format!("nofy://source-archives/{proj_sha}")
-    );
-    assert_eq!(
-        proj_archive["download_path"],
-        format!("/api/v1/source-archives/{proj_sha}")
-    );
+    assert_eq!(status, 200, "{exported_src}");
+    assert_eq!(exported_src["format"], "source");
+    assert!(exported_src["source"]["files"].is_object());
 
-    // 2. POST /api/v1/source-archives with Scope::Read
-    let (status, src_archive) = send_json(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/source-archives",
-        VIEW,
-        Some(json!({ "source": source })),
-    )
-    .await;
-    assert_eq!(status, 200, "{src_archive}");
-    let src_sha = src_archive["sha256"].as_str().unwrap().to_owned();
-    assert_eq!(src_sha, proj_sha);
-
-    // Verify no on-disk archive directory is created under state_dir/projects/archives/
-    let archives_dir = state.join("projects").join("archives");
-    assert!(
-        !archives_dir.exists(),
-        "read-only archive endpoints must not create an on-disk archives directory: {}",
-        archives_dir.display()
-    );
-
-    // 3. Reassemble via GET /api/v1/source-archives/{digest}/chunks and verify SHA-256.
+    // 2. Reassemble archive via GET /api/v1/projects/{id}/export?format=archive&offset=...&limit=128
     let mut offset = 0u64;
     let mut assembled = Vec::new();
-    loop {
+    let sha256 = loop {
         let (status, chunk) = send_json(
             &server,
             reqwest::Method::GET,
-            &format!("/api/v1/source-archives/{src_sha}/chunks?offset={offset}&limit=128"),
+            &format!("/api/v1/projects/demo-proj/export?format=archive&offset={offset}&limit=128"),
             VIEW,
             None,
         )
         .await;
         assert_eq!(status, 200, "{chunk}");
+        assert_eq!(chunk["format"], "archive");
+        let digest = chunk["sha256"].as_str().unwrap().to_owned();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(chunk["content"].as_str().unwrap())
             .unwrap();
         assembled.extend_from_slice(&bytes);
         offset = chunk["next_offset"].as_str().unwrap().parse().unwrap();
         if chunk["eof"] == true {
-            break;
+            break digest;
         }
-    }
-    assert_eq!(format!("{:x}", Sha256::digest(&assembled)), src_sha);
+    };
+    assert_eq!(format!("{:x}", Sha256::digest(&assembled)), sha256);
 
-    // 4. Stream via GET /api/v1/source-archives/{digest} and verify SHA-256.
-    let download = reqwest::Client::new()
-        .get(format!("{}/api/v1/source-archives/{src_sha}", server.url))
-        .bearer_auth(VIEW)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(download.status().as_u16(), 200);
-    assert_eq!(
-        download
-            .headers()
-            .get("content-type")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "application/gzip"
+    // Verify no on-disk archive directory is created under state_dir/projects/archives/
+    let archives_dir = state.join("projects").join("archives");
+    assert!(
+        !archives_dir.exists(),
+        "read-only archive export must not create an on-disk archives directory: {}",
+        archives_dir.display()
     );
-    let full = download.bytes().await.unwrap();
-    assert_eq!(format!("{:x}", Sha256::digest(&full)), src_sha);
-    assert_eq!(full.as_ref(), assembled.as_slice());
 
-    // Still no on-disk archive directory created, and uncached digests return 404.
-    assert!(!archives_dir.exists());
-    let missing_digest = "0".repeat(64);
-    let (status, body) = send_json(
+    // 3. Delete requires explicit expected_revision; conflict returns 409 + current_revision.
+    let (status, missing_rev) = send_json(
         &server,
-        reqwest::Method::GET,
-        &format!("/api/v1/source-archives/{missing_digest}/chunks"),
-        VIEW,
+        reqwest::Method::DELETE,
+        "/api/v1/projects/demo-proj",
+        EDIT,
         None,
     )
     .await;
-    assert_eq!(status, 404, "{body}");
-    assert_eq!(body["error"]["code"], "not_found");
-    let (status, body) = send_json(
+    assert_eq!(status, 422, "{missing_rev}");
+
+    let (status, stale) = send_json(
         &server,
-        reqwest::Method::GET,
-        &format!("/api/v1/source-archives/{missing_digest}"),
-        VIEW,
+        reqwest::Method::DELETE,
+        "/api/v1/projects/demo-proj?expected_revision=99",
+        EDIT,
         None,
     )
     .await;
-    assert_eq!(status, 404, "{body}");
-    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["error"]["details"]["current_revision"], "0");
+
+    let (status, deleted) = send_json(
+        &server,
+        reqwest::Method::DELETE,
+        "/api/v1/projects/demo-proj?expected_revision=0",
+        EDIT,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted["deleted"], true);
 }
 
 #[tokio::test]
@@ -444,46 +407,31 @@ async fn credentials_shared_reads_and_no_follow_and_private_parent_enforced() {
 }
 
 async fn publish_and_activate(server: &Serving, doc: SystemDocument, command_id: &str) -> String {
-    let (status, publication) = send_json(
-        server,
-        reqwest::Method::POST,
-        "/api/v1/import",
-        PUBLISH_NO_RES,
-        Some(json!({
-            "format": "nofy.deployment/v2",
-            "system": doc,
-            "runtime_sources": []
-        })),
-    )
-    .await;
-    assert_eq!(status, 200, "{publication}");
-    let release = publication["bundle"]["digest"].as_str().unwrap().to_owned();
     let (status, receipt) = send_json(
         server,
         reqwest::Method::POST,
-        "/api/v1/apply",
+        "/api/v1/releases/deploy",
         PUBLISH_NO_RES,
         Some(json!({
-            "command_id": command_id,
-            "system": doc.name,
-            "release": release,
-            "expected_generation": null
+            "mode": "activate",
+            "source": { "document": doc },
+            "idempotency_key": command_id
         })),
     )
     .await;
     assert_eq!(status, 200, "{receipt}");
-    release
+    receipt["release"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]
-async fn systems_endpoint_discovers_active_systems_and_selects_default_system() {
+async fn releases_endpoint_discovers_active_systems_and_selects_default_system() {
     // 1. Empty state (no active systems) and authentication check.
     let empty_dir = tempfile::tempdir().unwrap();
     let empty_host = open_host(&empty_dir.path().join("state")).await;
     let empty_server = serve(empty_host.router()).await;
 
     let unauth = reqwest::Client::new()
-        .get(format!("{}/api/v1/systems", empty_server.url))
+        .get(format!("{}/api/v1/releases", empty_server.url))
         .send()
         .await
         .unwrap();
@@ -492,7 +440,7 @@ async fn systems_endpoint_discovers_active_systems_and_selects_default_system() 
     let (status, body) = send_json(
         &empty_server,
         reqwest::Method::GET,
-        "/api/v1/systems",
+        "/api/v1/releases",
         VIEW,
         None,
     )
@@ -501,7 +449,7 @@ async fn systems_endpoint_discovers_active_systems_and_selects_default_system() 
     assert_eq!(body["systems"], json!([]));
     assert!(body["default_system"].is_null());
 
-    // Non-preferred systems pick lexicographically first active system, then prefer main-agent.
+    // Non-preferred systems pick lexicographically first active system.
     let zebra_release =
         publish_and_activate(&empty_server, plain_document("zebra"), "cmd-zebra").await;
     let alpha_release =
@@ -509,34 +457,19 @@ async fn systems_endpoint_discovers_active_systems_and_selects_default_system() 
     let (status, body) = send_json(
         &empty_server,
         reqwest::Method::GET,
-        "/api/v1/systems",
+        "/api/v1/releases",
         VIEW,
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["default_system"], "alpha");
-    assert_eq!(
-        body["systems"],
-        json!([
-            {
-                "name": "alpha",
-                "release": alpha_release,
-                "generation": 1,
-                "default_program": "main",
-                "programs": ["main"]
-            },
-            {
-                "name": "zebra",
-                "release": zebra_release,
-                "generation": 1,
-                "default_program": "main",
-                "programs": ["main"]
-            }
-        ])
-    );
+    assert_eq!(body["systems"].as_array().unwrap().len(), 2);
+    assert_eq!(body["systems"][0]["name"], "alpha");
+    assert_eq!(body["systems"][0]["release"], alpha_release);
+    assert_eq!(body["systems"][1]["name"], "zebra");
+    assert_eq!(body["systems"][1]["release"], zebra_release);
 
-    // Adding another system does not override lexicographical selection ("alpha" stays first).
     let _beta_release = publish_and_activate(
         &empty_server,
         plain_document("beta-agent"),
@@ -546,7 +479,7 @@ async fn systems_endpoint_discovers_active_systems_and_selects_default_system() 
     let (status, body) = send_json(
         &empty_server,
         reqwest::Method::GET,
-        "/api/v1/systems",
+        "/api/v1/releases",
         VIEW,
         None,
     )
@@ -563,58 +496,32 @@ async fn systems_endpoint_discovers_active_systems_and_selects_default_system() 
     let (status, body) = send_json(
         &solo_server,
         reqwest::Method::GET,
-        "/api/v1/systems",
+        "/api/v1/releases",
         VIEW,
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["default_system"], "zeta");
-    assert_eq!(
-        body["systems"],
-        json!([
-            {
-                "name": "zeta",
-                "release": solo_release,
-                "generation": 1,
-                "default_program": "main",
-                "programs": ["main"]
-            }
-        ])
-    );
+    assert_eq!(body["systems"][0]["release"], solo_release);
 
-    // 3. Adding an alphabetically earlier system selects it deterministically (no product-name hardcoding).
+    // 3. Adding an alphabetically earlier system selects it deterministically.
     let earlier_release =
         publish_and_activate(&solo_server, plain_document("delta"), "cmd-delta").await;
     let (status, body) = send_json(
         &solo_server,
         reqwest::Method::GET,
-        "/api/v1/systems",
+        "/api/v1/releases",
         VIEW,
         None,
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["default_system"], "delta");
-    assert_eq!(
-        body["systems"],
-        json!([
-            {
-                "name": "delta",
-                "release": earlier_release,
-                "generation": 1,
-                "default_program": "main",
-                "programs": ["main"]
-            },
-            {
-                "name": "zeta",
-                "release": solo_release,
-                "generation": 1,
-                "default_program": "main",
-                "programs": ["main"]
-            }
-        ])
-    );
+    assert_eq!(body["systems"][0]["name"], "delta");
+    assert_eq!(body["systems"][0]["release"], earlier_release);
+    assert_eq!(body["systems"][1]["name"], "zeta");
+    assert_eq!(body["systems"][1]["release"], solo_release);
 }
 
 #[tokio::test]

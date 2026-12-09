@@ -29,7 +29,7 @@ async fn rejected_workflow_entry_is_failed_work() {
         if permitted {
             source["modules"][0]["config"]["allowed"] = json!(["workflow_execute"]);
         }
-        let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"].clone();
+        let release = import_value(&server, source).await;
         post(
             &server,
             "/api/v1/runs",
@@ -39,7 +39,7 @@ async fn rejected_workflow_entry_is_failed_work() {
         .await;
         let finished = outcome(&server, run).await;
         assert_eq!(
-            finished["execution"]["status"],
+            finished["status"],
             if program == "flow" && !permitted {
                 "failed"
             } else {
@@ -54,12 +54,8 @@ async fn rejected_workflow_entry_is_failed_work() {
             );
         }
         if permitted {
-            let output: Value = serde_json::from_str(
-                finished["execution"]["outcome"]["Completed"]["output"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
+            let output: Value =
+                serde_json::from_str(finished["outcome"]["output"].as_str().unwrap()).unwrap();
             assert_eq!(output["value"], "allowed");
         }
     }
@@ -80,28 +76,21 @@ async fn inline_workflow_resources_require_resource_scope_before_any_publication
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/import",
+            "/api/v1/releases/deploy",
             PUBLISH,
-            v2(source.clone())
-        )
-        .await
-        .0,
-        403
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::PUT,
-            "/api/v1/drafts/inline",
-            PUBLISH,
-            json!({"document":source,"expected_revision":null})
+            json!({"mode":"publish","source":{"document":v2(source.clone())}})
         )
         .await
         .0,
         403
     );
     assert!(host.control().inspect().await.unwrap().is_none());
-    let imported = post(&server, "/api/v1/import", source).await;
+    let imported = post(
+        &server,
+        "/api/v1/releases/deploy",
+        json!({"mode":"publish","source":{"document":v2(source)}}),
+    )
+    .await;
     assert_eq!(imported["bundle"]["document"]["name"], "inline-resource");
 }
 fn module<'a>(value: &'a mut Value, id: &str) -> &'a mut Value {
@@ -113,12 +102,7 @@ fn module<'a>(value: &'a mut Value, id: &str) -> &'a mut Value {
         .unwrap()
 }
 fn result(value: &Value) -> Value {
-    serde_json::from_str(
-        value["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str(value["outcome"]["output"].as_str().unwrap()).unwrap()
 }
 #[tokio::test]
 async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dependencies() {
@@ -137,9 +121,17 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     module(&mut source, "provider")["config"]["base_url"] = json!(format!("{}/v1/", provider.url));
     module(&mut source, "provider")["config"]["models"] = json!(["test-model"]);
     module(&mut source, "model")["config"]["model"] = json!("test-model");
-    let dependency=post(&server,"/api/v1/modules/dependencies",json!({"factory":"resource.workflow","config":module(&mut source,"calculator-workflow")["config"]})).await;
-    assert_eq!(dependency["dependencies"]["calculator"], "tool_pack");
-    let preview = post(&server, "/api/v1/validate", source.clone()).await;
+    let dependency = post(
+        &server,
+        "/api/v1/schema",
+        json!({"factory":"resource.workflow","config":module(&mut source,"calculator-workflow")["config"]}),
+    )
+    .await;
+    assert_eq!(
+        dependency["required_dependencies"]["calculator"],
+        "tool_pack"
+    );
+    let preview = validate_doc(&server, source.clone()).await["bundle"].clone();
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(calls.lock().unwrap().is_empty());
     // A parent definition exists but is unavailable without a declared wire.
@@ -150,9 +142,9 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            hidden
+            json!({"mode":"validate","source":{"document":v2(hidden)}})
         )
         .await
         .0,
@@ -165,9 +157,9 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            wrong
+            json!({"mode":"validate","source":{"document":v2(wrong)}})
         )
         .await
         .0,
@@ -176,13 +168,10 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     let mut unrelated = source.clone();
     unrelated["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"unrelated","version":"1"},"factory":"prompt.static","config":{"text":"extra"}}));
     assert_eq!(
-        post(&server, "/api/v1/validate", unrelated).await["lock"]["programs"]["do_work"]["composition_digest"],
+        validate_doc(&server, unrelated).await["bundle"]["lock"]["programs"]["do_work"]["composition_digest"],
         preview["lock"]["programs"]["do_work"]["composition_digest"]
     );
-    let release = post(&server, "/api/v1/import", preview).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, preview).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_host = host.clone();
@@ -195,12 +184,12 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     )
     .await;
     let first = outcome(&server, "wf-tool").await;
-    assert_eq!(first["execution"]["status"], "completed");
+    assert_eq!(first["status"], "completed");
     assert_eq!(result(&first)["value"]["result"], 14);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     post(&server, "/api/v1/runs", run(&release, "wf-hook")).await;
     assert_eq!(
-        outcome(&server, "wf-hook").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "wf-hook").await["outcome"]["output"],
         "code hook one"
     );
     post(
@@ -209,10 +198,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
         submit(&release, "wf-agent", "delegate"),
     )
     .await;
-    assert_eq!(
-        outcome(&server, "wf-agent").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "wf-agent").await["status"], "completed");
     assert!(
         host.store()
             .children("wf-agent")
@@ -226,10 +212,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     module(&mut source, "hook-code")["config"]["source"] = json!(
         "let payload=args.payload;payload.request.messages[0].content=\"workflow source two\";#{decision:\"patch\",payload:payload}"
     );
-    let next = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let next = import_value(&server, source).await;
     post(
         &server,
         "/api/v1/runs",
@@ -242,7 +225,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     );
     post(&server, "/api/v1/runs", run(&next, "wf-hook-two")).await;
     assert_eq!(
-        outcome(&server, "wf-hook-two").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "wf-hook-two").await["outcome"]["output"],
         "workflow source two"
     );
     post(

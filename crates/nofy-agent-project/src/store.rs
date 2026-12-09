@@ -177,7 +177,11 @@ impl ProjectStore {
         self.ensure_no_case_collision(id)?;
         let before = self.read(id)?;
         if before.as_ref().map(|v| v.revision.as_str()) != expected {
-            return Err(Error::new("conflict", "project revision changed"));
+            let mut err = Error::new("conflict", "project revision changed");
+            if let Some(current) = &before {
+                err.details = json!({"current_revision": current.revision});
+            }
+            return Err(err);
         }
         let source = change(before.as_ref().map(|v| &v.source))?;
         source.validate()?;
@@ -204,6 +208,53 @@ impl ProjectStore {
                 None => 0,
             },
         };
+        let view = ProjectView {
+            project_id: id.into(),
+            revision: revision.to_string(),
+            source_digest: source.digest()?,
+            source,
+        };
+        atomic(
+            &self.root.join(format!("{id}.json")),
+            &serde_json::to_vec(&view)?,
+        )?;
+        Ok(view)
+    }
+    /// Single-shot optimistic update for an existing project.
+    ///
+    /// When `expected` is `Some(rev)`, enforces exact revision match (returning
+    /// `conflict` with `details.current_revision` on mismatch). When `expected` is
+    /// `None`, reads the latest revision under exclusive lock and commits atomically.
+    pub fn update_optimistic(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        change: impl FnOnce(&Source) -> Result<Source>,
+    ) -> Result<ProjectView> {
+        let _lock = self.lock(id)?;
+        self.ensure_no_case_collision(id)?;
+        let before = self
+            .read(id)?
+            .ok_or_else(|| Error::new("not_found", "project not found"))?;
+        if let Some(exp) = expected
+            && before.revision != exp
+        {
+            let mut err = Error::new("conflict", "project revision changed");
+            err.details = json!({"current_revision": before.revision});
+            return Err(err);
+        }
+        let source = change(&before.source)?;
+        source.validate()?;
+        complete(&source)?;
+        if before.source.digest()? == source.digest()? {
+            return Ok(before);
+        }
+        let revision = before
+            .revision
+            .parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| Error::new("conflict", "project revision exhausted"))?;
         let view = ProjectView {
             project_id: id.into(),
             revision: revision.to_string(),

@@ -12,9 +12,7 @@ use nofy_agent_runtime::{
         jobs::{ManagedRunRequest, SessionStart, SessionTurnInput, SessionTurnRequest},
     },
     system::{CompiledSystem, SystemDocument},
-    tasks::declarative::{
-        MessagesToolFactory, TasksBindingFactory, TasksResourceFactory, TasksToolFactory,
-    },
+    tasks::declarative::MessagesToolFactory,
     workflow::declarative::{ConnectedWorkflowToolFactory, WorkflowResourceFactory},
     *,
 };
@@ -435,15 +433,6 @@ impl MatrixEnv {
             .register_factory(Arc::new(ConnectedBudgetFactory))
             .unwrap();
         registry
-            .register_factory(Arc::new(TasksResourceFactory))
-            .unwrap();
-        registry
-            .register_factory(Arc::new(TasksBindingFactory))
-            .unwrap();
-        registry
-            .register_factory(Arc::new(TasksToolFactory))
-            .unwrap();
-        registry
             .register_factory(Arc::new(MessagesToolFactory))
             .unwrap();
         registry
@@ -514,13 +503,7 @@ impl MatrixEnv {
     ) -> (String, CompiledSystem) {
         let doc: SystemDocument = serde_json::from_value(doc).unwrap();
         let name = doc.name.clone();
-        let expected_draft = cp
-            .inspect()
-            .await
-            .unwrap()
-            .and_then(|v| v.data.drafts.get(&name).map(|d| d.revision));
-        let draft = cp.save_draft(&name, expected_draft, doc).await.unwrap();
-        let pub_rec = cp.publish(&name, draft.revision).await.unwrap();
+        let pub_rec = cp.publish_document(doc).await.unwrap();
         cp.apply(ApplyCommand {
             system: name,
             release: pub_rec.bundle.digest.clone(),

@@ -70,8 +70,9 @@ impl CommitPermit for Permit {
 
 #[cfg(feature = "control-file")]
 #[tokio::test]
-async fn file_catalog_marks_authority_blocks_old_handles_and_revalidates_same_revision_content() {
-    use crate::control::{CatalogData, CatalogStore, Draft, FileCatalogStore};
+async fn file_catalog_marks_authority_blocks_old_handles_and_validates_publications() {
+    use crate::control::{CatalogData, CatalogStore, FileCatalogStore, Publication};
+    use crate::system::{SystemDocument, SystemFile};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.json");
     let old = FileCatalogStore::open(&path).unwrap();
@@ -90,20 +91,70 @@ async fn file_catalog_marks_authority_blocks_old_handles_and_revalidates_same_re
             .await
             .is_err()
     );
+    let mut reg = crate::registry::ModuleRegistry::default();
+    reg.register_factory(Arc::new(crate::registry::StaticPromptFactory))
+        .unwrap();
+    reg.register_factory(Arc::new(crate::tasks::declarative::MessagesToolFactory))
+        .unwrap();
+    let doc_for = |name: &str, text: &str| -> SystemDocument {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": name,
+            "modules": [
+                {
+                    "reference": {"id": "p", "version": "1"},
+                    "factory": "prompt.static",
+                    "config": {"text": text}
+                },
+                {
+                    "reference": {"id": "t", "version": "1"},
+                    "factory": "tool.agent_messages",
+                    "config": {}
+                }
+            ],
+            "programs": {
+                "main": {
+                    "kind": "tool",
+                    "definition": {
+                        "schema_version": 1,
+                        "name": "main",
+                        "tool_packs": [{"id": "t", "version": "1"}]
+                    },
+                    "call": {
+                        "id": "c1",
+                        "name": "agent_messages",
+                        "arguments": {"action": "read"}
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    };
+    let bundle_a = SystemFile::Source(doc_for("sys-a", "a"))
+        .prepare(&reg)
+        .unwrap()
+        .bundle;
+    let bundle_b = SystemFile::Source(doc_for("sys-b", "b"))
+        .prepare(&reg)
+        .unwrap()
+        .bundle;
     let mut data = CatalogData::default();
-    data.drafts.insert(
-        "draft".into(),
-        Draft {
-            revision: 1,
-            document: serde_json::from_value(
-                serde_json::json!({"schema_version":1,"name":"draft","modules":[],"programs":{}}),
-            )
-            .unwrap(),
+    data.publications.insert(
+        bundle_a.digest.clone(),
+        Publication {
+            created_revision: 1,
+            bundle: bundle_a.clone(),
         },
     );
     let first = managed.compare_exchange(None, data.clone()).await.unwrap();
-    assert_eq!(*policy.0.validations.lock().unwrap(), vec!["draft"]);
-    data.drafts.get_mut("draft").unwrap().document.name = "changed".into();
+    assert_eq!(*policy.0.validations.lock().unwrap(), vec!["publication"]);
+    data.publications.insert(
+        bundle_b.digest.clone(),
+        Publication {
+            created_revision: 2,
+            bundle: bundle_b.clone(),
+        },
+    );
     policy.0.deny.store(true, Ordering::SeqCst);
     assert!(
         managed
@@ -118,9 +169,10 @@ async fn file_catalog_marks_authority_blocks_old_handles_and_revalidates_same_re
     assert_eq!(policy.0.active.load(Ordering::SeqCst), 0);
     let reopened = FileCatalogStore::open_with_admission(&path, policy).unwrap();
     assert_eq!(
-        reopened.load().await.unwrap().unwrap().data.drafts["draft"]
+        reopened.load().await.unwrap().unwrap().data.publications[&bundle_a.digest]
+            .bundle
             .document
             .name,
-        "draft"
+        "sys-a"
     );
 }

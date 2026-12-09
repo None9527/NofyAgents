@@ -1,40 +1,50 @@
 use clap::ArgMatches;
 use nofy_agent_client::{Engine, Error, KernelClient, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
 use zeroize::Zeroizing;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
 }
-#[derive(Clone, Default, Deserialize)]
+
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
+    #[serde(skip_serializing_if = "Option::is_none")]
     endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     token_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     token_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<String>,
-    preset_dir: Option<PathBuf>,
 }
+
 pub struct Settings {
     pub engine: Engine,
     pub format: String,
     pub timeout: Duration,
+    pub profile_name: String,
+    pub endpoint: String,
 }
+
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
+
 fn get(m: &ArgMatches, name: &str) -> Option<String> {
-    m.get_one::<String>(name).cloned()
+    m.try_get_one::<String>(name).ok().flatten().cloned()
 }
+
 pub fn private_text(path: &Path) -> Result<Zeroizing<String>> {
     let before = path.symlink_metadata()?;
     if !before.is_file() || before.file_type().is_symlink() {
@@ -72,6 +82,7 @@ pub fn private_text(path: &Path) -> Result<Zeroizing<String>> {
     }
     Ok(text)
 }
+
 fn default_config_path_with(
     is_windows: bool,
     mut lookup: impl FnMut(&str) -> Option<String>,
@@ -101,6 +112,154 @@ fn default_config_path_with(
     })
 }
 
+pub fn resolve_config_path(m: &ArgMatches) -> Result<PathBuf> {
+    get(m, "config")
+        .map(PathBuf::from)
+        .or_else(|| env("NOFY_CONFIG").map(PathBuf::from))
+        .or_else(|| default_config_path_with(cfg!(windows), env))
+        .ok_or_else(|| {
+            Error::new(
+                "local_input",
+                "cannot resolve config path; set --config or HOME/XDG_CONFIG_HOME",
+            )
+        })
+}
+
+pub fn profile_name(m: &ArgMatches) -> String {
+    get(m, "profile")
+        .or_else(|| env("NOFY_PROFILE"))
+        .unwrap_or_else(|| "local".into())
+}
+
+fn write_atomic_private(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| Error::new("local_io", "config parent directory missing"))?;
+    let _guard = nofy_fs::private::ensure_private_dir(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    nofy_fs::private::set_file_mode(temp.as_file(), 0o600)?;
+    temp.as_file_mut().write_all(content)?;
+    temp.as_file_mut().flush()?;
+    temp.as_file().sync_all()?;
+    nofy_fs::durable::persist_file(temp, path)?;
+    nofy_fs::durable::sync_directory(parent)?;
+    Ok(())
+}
+
+fn managed_token_path(config_path: &Path, profile: &str) -> Result<PathBuf> {
+    if profile.is_empty()
+        || !profile
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || matches!(profile, "." | "..")
+    {
+        return Err(Error::new(
+            "local_input",
+            "profile name must contain only ASCII letters, digits, '.', '-' or '_'",
+        ));
+    }
+    let dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(dir.join("tokens").join(format!("{profile}.token")))
+}
+
+/// Save login profile settings (endpoint + token reference or private stdin token file).
+pub fn save_login(
+    m: &ArgMatches,
+    endpoint: &str,
+    stdin_token: Option<Zeroizing<String>>,
+) -> Result<(PathBuf, String, Option<PathBuf>)> {
+    let config_path = resolve_config_path(m)?;
+    let name = profile_name(m);
+    let mut config = if config_path.exists() {
+        toml::from_str::<Config>(&std::fs::read_to_string(&config_path)?)
+            .map_err(|_| Error::new("local_input", "invalid client TOML configuration"))?
+    } else {
+        Config::default()
+    };
+
+    let explicit_env = get(m, "token_env");
+    let explicit_file = get(m, "token_file").map(PathBuf::from);
+    if usize::from(stdin_token.is_some())
+        + usize::from(explicit_env.is_some())
+        + usize::from(explicit_file.is_some())
+        > 1
+    {
+        return Err(Error::new(
+            "local_input",
+            "choose at most one of --token-stdin, --token-env, or --token-file",
+        ));
+    }
+
+    let mut stored_token_file = None;
+    let (token_env, token_file) = if let Some(secret) = stdin_token {
+        if secret.is_empty() || secret.chars().any(char::is_whitespace) {
+            return Err(Error::new("local_input", "invalid kernel access token"));
+        }
+        if let Some(config_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _guard = nofy_fs::private::ensure_private_dir(config_dir)?;
+        }
+        let target = managed_token_path(&config_path, &name)?;
+        write_atomic_private(&target, secret.as_bytes())?;
+        stored_token_file = Some(target.clone());
+        (None, Some(target))
+    } else if let Some(path) = explicit_file {
+        let _ = private_text(&path)?;
+        (None, Some(path))
+    } else {
+        (explicit_env, None)
+    };
+
+    let format = get(m, "format");
+    if let Some(fmt) = &format
+        && !matches!(fmt.as_str(), "json" | "text")
+    {
+        return Err(Error::new("local_input", "format must be json or text"));
+    }
+
+    config.profiles.insert(
+        name.clone(),
+        Profile {
+            endpoint: Some(endpoint.to_owned()),
+            token_env,
+            token_file,
+            format,
+        },
+    );
+    let rendered = toml::to_string_pretty(&config)
+        .map_err(|_| Error::new("local_io", "failed to serialize client TOML configuration"))?;
+    write_atomic_private(&config_path, rendered.as_bytes())?;
+    Ok((config_path, name, stored_token_file))
+}
+
+/// Remove a stored profile from the config file (and its managed token file if present).
+pub fn remove_login(m: &ArgMatches) -> Result<(PathBuf, String, bool)> {
+    let config_path = resolve_config_path(m)?;
+    let name = profile_name(m);
+    let managed = managed_token_path(&config_path, &name)?;
+    let mut removed = false;
+
+    if config_path.exists() {
+        let mut config = toml::from_str::<Config>(&std::fs::read_to_string(&config_path)?)
+            .map_err(|_| Error::new("local_input", "invalid client TOML configuration"))?;
+        if config.profiles.remove(&name).is_some() {
+            removed = true;
+            let rendered = toml::to_string_pretty(&config).map_err(|_| {
+                Error::new("local_io", "failed to serialize client TOML configuration")
+            })?;
+            write_atomic_private(&config_path, rendered.as_bytes())?;
+        }
+    }
+    if managed.is_file() {
+        let _ = std::fs::remove_file(&managed);
+        removed = true;
+    }
+    Ok((config_path, name, removed))
+}
+
 pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
     let default_path = default_config_path_with(cfg!(windows), env);
     let configured = get(m, "config")
@@ -114,12 +273,10 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
         }
         _ => Config::default(),
     };
-    let profile_name = get(m, "profile")
-        .or_else(|| env("NOFY_PROFILE"))
-        .unwrap_or_else(|| "local".into());
-    let profile = match config.profiles.get(&profile_name) {
+    let name = profile_name(m);
+    let profile = match config.profiles.get(&name) {
         Some(p) => p.clone(),
-        None if profile_name == "local" && config.profiles.is_empty() => Profile::default(),
+        None if name == "local" && config.profiles.is_empty() => Profile::default(),
         None => {
             return Err(Error::new(
                 "local_input",
@@ -171,8 +328,8 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
         if let Some(path) = token_file {
             Some(private_text(&path)?)
         } else {
-            let name = token_env.unwrap_or_else(|| "NOFY_ACCESS_TOKEN".into());
-            match std::env::var(&name) {
+            let env_name = token_env.unwrap_or_else(|| "NOFY_ACCESS_TOKEN".into());
+            match std::env::var(&env_name) {
                 Ok(token) => Some(Zeroizing::new(token)),
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => {
@@ -185,16 +342,7 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
         }
     };
     let mut engine = Engine::new(KernelClient::new_zeroized(&endpoint, token, timeout)?);
-    let preset_dir = get(m, "preset_dir")
-        .map(PathBuf::from)
-        .or(profile.preset_dir)
-        .or_else(|| env("NOFY_PRESET_DIR").map(PathBuf::from));
-    if let Some(path) = preset_dir {
-        engine = engine.with_templates(nofy_agent_project::TemplateRegistry::open(
-            &std::fs::canonicalize(path)?,
-        )?);
-    }
-    engine.offline = m.get_flag("offline");
+    engine.offline = m.try_get_one::<bool>("offline").ok().flatten() == Some(&true);
     let format = get(m, "format")
         .or(profile.format)
         .or_else(|| env("NOFY_FORMAT"))
@@ -206,6 +354,8 @@ pub fn load(m: &ArgMatches, http_mcp: bool) -> Result<Settings> {
         engine,
         format,
         timeout,
+        profile_name: name,
+        endpoint,
     })
 }
 

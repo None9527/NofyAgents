@@ -33,10 +33,10 @@ async fn queued_cancel_and_disconnected_event_client_do_not_lose_or_duplicate_li
     let release = import(&server, &document(&provider.url)).await;
     post(&server, "/api/v1/runs", run(&release, "queued-cancel")).await;
     assert_eq!(
-        post(
+        control(
             &server,
-            "/api/v1/runs/queued-cancel/cancel",
-            json!({"command_id":"cancel-queued"})
+            "queued-cancel",
+            json!({"action":"cancel","idempotency_key":"cancel-queued"})
         )
         .await["queued_cancelled"],
         true
@@ -93,10 +93,14 @@ async fn queued_cancel_and_disconnected_event_client_do_not_lose_or_duplicate_li
     let accepted = post(
         &server,
         "/api/v1/runs/live-cancel/inputs",
-        json!({"address":{"root_run_id":"live-cancel","run_id":"live-cancel",
-            "thread_id":record.thread_id,"agent":record.snapshot.name()},
-            "input_id":"mail-during-maintenance","input":{"kind":"tool",
-                "call":{"id":"","name":"maintenance-input","arguments":{}}}}),
+        json!({
+            "kind": "host_tool",
+            "tool": "maintenance-input",
+            "arguments": {},
+            "thread_id": record.thread_id,
+            "agent": record.snapshot.name(),
+            "idempotency_key": "mail-during-maintenance"
+        }),
     )
     .await;
     assert!(accepted["sequence"].as_u64().unwrap() > 0);
@@ -112,17 +116,14 @@ async fn queued_cancel_and_disconnected_event_client_do_not_lose_or_duplicate_li
         .1["execution"]["status"],
         "running"
     );
-    let cancelled = post(
+    let cancelled = control(
         &server,
-        "/api/v1/runs/live-cancel/cancel",
-        json!({"command_id":"cancel-live"}),
+        "live-cancel",
+        json!({"action":"cancel","idempotency_key":"cancel-live"}),
     )
     .await;
     assert!(cancelled["cursor"].as_u64().unwrap() > 0);
-    assert_eq!(
-        outcome(&server, "live-cancel").await["execution"]["status"],
-        "cancelled"
-    );
+    assert_eq!(outcome(&server, "live-cancel").await["status"], "cancelled");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(maintenance);
     let cursor = host

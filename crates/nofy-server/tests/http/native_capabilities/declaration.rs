@@ -55,43 +55,43 @@ async fn provider(
     })))
 }
 async fn pending(server: &Serving, id: &str) -> Value {
-    let (status, pending) = request(
+    let (status, recovery) = request(
         server,
         reqwest::Method::GET,
-        &format!("/api/v1/runs/{id}/approvals"),
+        &format!("/api/v1/runs/{id}?view=recovery"),
         ADMIN,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{pending}");
-    pending
+    assert_eq!(status, 200, "{recovery}");
+    recovery["approvals"].clone()
 }
 async fn approve_and_resume(server: &Serving, id: &str) -> Value {
     let pending = pending(server, id).await;
     assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
     assert_eq!(pending[0]["call"]["arguments"]["file_path"], "src/lib.rs");
-    assert_eq!(
-        request(
-            server,
-            reqwest::Method::POST,
-            &format!("/api/v1/runs/{id}/approvals"),
-            ADMIN,
-            json!({"request":pending[0],"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
-    let action =
-        json!({"command_id":format!("resume-{id}"),"run_id":id,"command":{"kind":"resume"}});
-    post(server, "/api/v1/actions", action.clone()).await;
-    let receipt = action_result(server, action["command_id"].as_str().unwrap()).await;
+    let approval_id = pending[0]["approval_id"].as_str().unwrap();
+    post(
+        server,
+        &format!("/api/v1/runs/{id}/control"),
+        json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": false}),
+    )
+    .await;
+    let cmd_id = format!("resume-{id}");
+    let action = json!({"action": "resume", "idempotency_key": cmd_id});
+    post(
+        server,
+        &format!("/api/v1/runs/{id}/control"),
+        action.clone(),
+    )
+    .await;
+    let receipt = action_result(server, id, &cmd_id).await;
     assert!(receipt["error"].is_null(), "{receipt}");
+    assert_eq!(outcome(server, id).await["status"], "completed");
     assert_eq!(
-        outcome(server, id).await["execution"]["status"],
-        "completed"
+        post(server, &format!("/api/v1/runs/{id}/control"), action).await["record"],
+        receipt
     );
-    assert_eq!(post(server, "/api/v1/actions", action).await, receipt);
     receipt
 }
 fn quota(host: &KernelHost, source: Value, id: &str) -> BudgetScope {
@@ -128,26 +128,19 @@ async fn declared_native_rules_are_pure_strict_and_leave_the_exact_factory_uncha
         true,
         "/declared/workspace",
     );
-    let (status, valid) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        source.clone(),
-    )
-    .await;
+    let (status, valid) = validate_as(&server, VIEW, source.clone()).await;
     assert_eq!(status, 200, "{valid}");
-    let (_, modules) = request(
+    let (_, protocol) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/modules",
+        "/api/v1/protocol",
         VIEW,
         Value::Null,
     )
     .await;
     for name in ["tool.skills", "binding.cwd", "resource.scope_program"] {
         assert!(
-            modules["factories"]
+            protocol["factories"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -186,18 +179,7 @@ async fn declared_native_rules_are_pure_strict_and_leave_the_exact_factory_uncha
                 module["config"]["skills"][0]["allowed_tools"] = json!(["Read(src/**)"]);
             }
         }
-        assert_eq!(
-            request(
-                &server,
-                reqwest::Method::POST,
-                "/api/v1/validate",
-                VIEW,
-                invalid
-            )
-            .await
-            .0,
-            422
-        );
+        assert_eq!(validate_as(&server, VIEW, invalid).await.0, 422);
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(host.loader().prompt_status().started, 0);
@@ -236,8 +218,8 @@ async fn declared_rules_preserve_approval_and_success_receipts_after_reopen_and_
     let host = resident(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
     let scope = quota(&host, source.clone(), "declared-reopen");
-    let release = post(&server, "/api/v1/import", source).await;
-    let digest = release["bundle"]["digest"].as_str().unwrap();
+    let release = publish_doc(&server, source).await;
+    let digest = release["release"].as_str().unwrap();
     let stop = CancellationToken::new();
     let worker_host = host.clone();
     let worker_stop = stop.clone();
@@ -249,7 +231,7 @@ async fn declared_rules_preserve_approval_and_success_receipts_after_reopen_and_
     )
     .await;
     let paused = outcome(&server, "declared-reopen").await;
-    assert_eq!(paused["execution"]["status"], "paused", "{paused}");
+    assert_eq!(paused["status"], "paused", "{paused}");
     let before = pending(&server, "declared-reopen").await;
     assert_eq!(before.as_array().unwrap().len(), 1);
     assert!(calls.lock().unwrap().is_empty());
@@ -285,8 +267,8 @@ async fn declared_rules_preserve_approval_and_success_receipts_after_reopen_and_
     let target = tempfile::tempdir().unwrap();
     let migrated = resident(target.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(migrated.router()).await;
-    let imported = post(&server, "/api/v1/import", release["bundle"].clone()).await;
-    assert_eq!(imported["bundle"]["digest"], digest);
+    let imported = publish_doc(&server, release["bundle"].clone()).await;
+    assert_eq!(imported["release"], digest);
     let stop = CancellationToken::new();
     let worker_host = migrated.clone();
     let worker_stop = stop.clone();
@@ -298,7 +280,7 @@ async fn declared_rules_preserve_approval_and_success_receipts_after_reopen_and_
     )
     .await;
     assert_eq!(
-        outcome(&server, "declared-migrated").await["execution"]["status"],
+        outcome(&server, "declared-migrated").await["status"],
         "paused"
     );
     approve_and_resume(&server, "declared-migrated").await;
@@ -361,12 +343,12 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
     let server = serve(host.router()).await;
     let pid = std::process::id();
     let binary = binary_digest();
-    let first = post(&server, "/api/v1/import", source.clone()).await;
-    let first = first["bundle"]["digest"].as_str().unwrap().to_owned();
+    let first = publish_doc(&server, source.clone()).await;
+    let first = first["release"].as_str().unwrap().to_owned();
     let applied = post(
         &server,
-        "/api/v1/apply",
-        json!({"command_id":"scope-one","system":"native-capabilities","release":first,"expected_generation":null}),
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","idempotency_key":"scope-one","system":"native-capabilities","source":{"release":first}}),
     ).await;
     assert_eq!(applied["active"], json!({"generation":1,"release":first}));
     let stop = CancellationToken::new();
@@ -380,7 +362,7 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
     )
     .await;
     assert_eq!(
-        outcome(&server, "scope-pending-original").await["execution"]["status"],
+        outcome(&server, "scope-pending-original").await["status"],
         "paused"
     );
     let original_approval = pending(&server, "scope-pending-original").await;
@@ -403,13 +385,13 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
             module["dependencies"]["scope"]["version"] = json!("2");
         }
     }
-    let second = post(&server, "/api/v1/import", next).await;
-    let second = second["bundle"]["digest"].as_str().unwrap().to_owned();
+    let second = publish_doc(&server, next).await;
+    let second = second["release"].as_str().unwrap().to_owned();
     assert_ne!(first, second);
     let applied = post(
         &server,
-        "/api/v1/apply",
-        json!({"command_id":"scope-two","system":"native-capabilities","release":second,"expected_generation":1}),
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","idempotency_key":"scope-two","system":"native-capabilities","source":{"release":second},"expected_revision":"1"}),
     ).await;
     assert_eq!(applied["active"], json!({"generation":2,"release":second}));
     assert_eq!(
@@ -426,7 +408,7 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
     )
     .await;
     assert_eq!(
-        outcome(&server, "scope-new-code").await["execution"]["status"],
+        outcome(&server, "scope-new-code").await["status"],
         "completed"
     );
     assert!(
@@ -440,8 +422,8 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
 
     let applied = post(
         &server,
-        "/api/v1/apply",
-        json!({"command_id":"scope-rollback","system":"native-capabilities","release":first,"expected_generation":2}),
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","rollback":true,"idempotency_key":"scope-rollback","system":"native-capabilities","source":{"release":first},"expected_revision":"2"}),
     ).await;
     assert_eq!(applied["active"], json!({"generation":3,"release":first}));
     post(
@@ -451,7 +433,7 @@ async fn published_scope_code_changes_new_runs_while_pending_approval_keeps_orig
     )
     .await;
     assert_eq!(
-        outcome(&server, "scope-rolled-back").await["execution"]["status"],
+        outcome(&server, "scope-rolled-back").await["status"],
         "paused"
     );
     approve_and_resume(&server, "scope-rolled-back").await;
@@ -512,17 +494,17 @@ async fn declared_cwd_conflicts_stop_before_child_model_and_native_scope_cannot_
             config(&mut source, "skills")["skills"][0]["allowed_tools"] = Value::Null;
         }
         let scope = quota(&host, source.clone(), id);
-        let release = post(&server, "/api/v1/import", source).await;
+        let release = publish_doc(&server, source).await;
         let before = requests.lock().unwrap().len();
         post(
             &server,
             "/api/v1/runs",
-            launch(release["bundle"]["digest"].as_str().unwrap(), id, "chat"),
+            launch(release["release"].as_str().unwrap(), id, "chat"),
         )
         .await;
         let result = outcome(&server, id).await;
         assert_eq!(
-            result["execution"]["status"],
+            result["status"],
             if id.starts_with("cwd-") {
                 "failed"
             } else {
@@ -541,7 +523,7 @@ async fn declared_cwd_conflicts_stop_before_child_model_and_native_scope_cannot_
             assert!(
                 result.to_string().contains("scope cwd conflicts"),
                 "{}",
-                result["execution"]["error"]
+                result["error"]
             );
         }
         assert_eq!(effects.load(Ordering::SeqCst), 0);

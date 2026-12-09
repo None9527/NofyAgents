@@ -47,46 +47,35 @@ async fn nested_resource_path_reaches_only_the_matching_frozen_human_graph() {
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
     post(&server, "/api/v1/runs", run(&release, "nested", "nested")).await;
-    let target = target(&server, "nested").await;
+    let gate = gate_id(&server, "nested").await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    post(
-        &server,
-        "/api/v1/actions",
-        command(
-            "wrong-level",
-            "nested",
-            &target,
-            json!([r("outer-resource")]),
-        ),
-    )
-    .await;
-    assert!(action_result(&server, "wrong-level").await["error"].is_string());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    post(
-        &server,
-        "/api/v1/actions",
-        command(
-            "nested-answer",
-            "nested",
-            &target,
-            json!([r("outer-resource"), r("review-resource")]),
-        ),
-    )
-    .await;
-    let receipt = action_result(&server, "nested-answer").await;
-    assert!(receipt["error"].is_null(), "{receipt}");
     assert_eq!(
-        outcome(&server, "nested").await["execution"]["status"],
-        "completed"
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/runs/nested/control",
+            ADMIN,
+            human_control("wrong-gate", "hum_0000000000000000", json!(true)),
+        )
+        .await
+        .0,
+        404
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    control(
+        &server,
+        "nested",
+        human_control("nested-answer", &gate, json!(true)),
+    )
+    .await;
+    let receipt = action_result(&server, "nested", "nested-answer").await;
+    assert!(receipt["error"].is_null(), "{receipt}");
+    assert_eq!(outcome(&server, "nested").await["status"], "completed");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     stop.cancel();
     worker.await.unwrap();
@@ -94,21 +83,19 @@ async fn nested_resource_path_reaches_only_the_matching_frozen_human_graph() {
 pub(super) fn run(release: &str, id: &str, program: &str) -> Value {
     json!({"run_id":id,"thread_id":id,"system":"human-system","release":release,"program":program})
 }
-pub(super) fn command(id: &str, root: &str, target: &str, path: Value) -> Value {
-    json!({"command_id":id,"run_id":root,"command":{"kind":"human","target_run_id":target,"workflow_path":path,"expected_request":{"question":"continue"},"value":true}})
+pub(super) fn human_control(idempotency_key: &str, gate_id: &str, value: Value) -> Value {
+    json!({"action":"human","gate_id":gate_id,"value":value,"idempotency_key":idempotency_key})
 }
-pub(super) async fn target(server: &Serving, root: &str) -> String {
+pub(super) async fn gate_id(server: &Serving, root: &str) -> String {
     let state = outcome(server, root).await;
-    assert_eq!(state["execution"]["status"], "paused");
-    state["children"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|child| child["kind"] == "workflow_human")
-        .unwrap()["run_id"]
+    assert_eq!(state["status"], "paused", "{state}");
+    let rec = recovery(server, root).await;
+    let gate = rec["human_gates"][0]["gate_id"]
         .as_str()
         .unwrap()
-        .into()
+        .to_owned();
+    assert!(gate.starts_with("hum_") && gate.len() == 20, "{rec}");
+    gate
 }
 #[tokio::test]
 async fn human_commands_bind_frozen_root_or_resource_and_preserve_completed_http_effects() {
@@ -117,50 +104,53 @@ async fn human_commands_bind_frozen_root_or_resource_and_preserve_completed_http
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source(&service.url)).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source(&service.url)).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 3).await.unwrap() });
     post(&server, "/api/v1/runs", run(&release, "direct", "direct")).await;
-    let direct = target(&server, "direct").await;
+    let direct_gate = gate_id(&server, "direct").await;
     post(&server, "/api/v1/runs", run(&release, "module", "module")).await;
-    let module = target(&server, "module").await;
+    let module_gate = gate_id(&server, "module").await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let mut wrong_request = command("wrong-request", "direct", &direct, json!([]));
-    wrong_request["command"]["expected_request"] = json!({"question":"changed"});
-    let mut wrong_value = command("wrong-value", "direct", &direct, json!([]));
-    wrong_value["command"]["value"] = json!("wrong");
-    for body in [
-        wrong_request,
-        wrong_value,
-        command("wrong-root", "direct", &module, json!([])),
-        command("wrong-path", "module", &module, json!([r("connection")])),
-        command(
-            "missing-path",
-            "module",
-            &module,
-            json!([r("not-in-snapshot")]),
-        ),
+    // Forged or cross-run gate IDs return 404.
+    for (root, bad_gate) in [
+        ("direct", "hum_0000000000000000"),
+        ("direct", module_gate.as_str()),
+        ("module", direct_gate.as_str()),
     ] {
-        post(&server, "/api/v1/actions", body.clone()).await;
-        let receipt = action_result(&server, body["command_id"].as_str().unwrap()).await;
-        assert!(receipt["error"].is_string(), "{receipt}");
-        assert!(receipt["outcome"].is_null());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-    for (root, target, path) in [
-        ("direct", direct, json!([])),
-        ("module", module, json!([r("review-resource")])),
-    ] {
-        let body = command(&format!("respond-{root}"), root, &target, path);
         assert_eq!(
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/actions",
+                &format!("/api/v1/runs/{root}/control"),
+                ADMIN,
+                human_control("bad-gate", bad_gate, json!(true)),
+            )
+            .await
+            .0,
+            404
+        );
+    }
+    // Schema-invalid value fails execution without advancing effects.
+    control(
+        &server,
+        "direct",
+        human_control("wrong-value", &direct_gate, json!("wrong")),
+    )
+    .await;
+    let bad_receipt = action_result(&server, "direct", "wrong-value").await;
+    assert!(bad_receipt["error"].is_string(), "{bad_receipt}");
+    assert!(bad_receipt["outcome"].is_null());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    for (root, gate) in [("direct", direct_gate), ("module", module_gate)] {
+        let body = human_control(&format!("respond-{root}"), &gate, json!(true));
+        assert_eq!(
+            request(
+                &server,
+                reqwest::Method::POST,
+                &format!("/api/v1/runs/{root}/control"),
                 VIEW,
                 body.clone()
             )
@@ -168,24 +158,21 @@ async fn human_commands_bind_frozen_root_or_resource_and_preserve_completed_http
             .0,
             403
         );
-        post(&server, "/api/v1/actions", body.clone()).await;
-        let receipt = action_result(&server, body["command_id"].as_str().unwrap()).await;
+        control(&server, root, body.clone()).await;
+        let receipt = action_result(&server, root, &format!("respond-{root}")).await;
         assert!(receipt["error"].is_null(), "{receipt}");
+        assert_eq!(outcome(&server, root).await["status"], "completed");
         assert_eq!(
-            outcome(&server, root).await["execution"]["status"],
-            "completed"
-        );
-        assert_eq!(
-            post(&server, "/api/v1/actions", body.clone()).await,
+            control(&server, root, body.clone()).await["record"],
             receipt
         );
         let mut changed = body.clone();
-        changed["command"]["value"] = json!(false);
+        changed["value"] = json!(false);
         assert_eq!(
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/actions",
+                &format!("/api/v1/runs/{root}/control"),
                 ADMIN,
                 changed
             )
@@ -193,12 +180,34 @@ async fn human_commands_bind_frozen_root_or_resource_and_preserve_completed_http
             .0,
             409
         );
-        let mut newer = body;
-        newer["command_id"] = json!(format!("new-response-{root}"));
-        post(&server, "/api/v1/actions", newer.clone()).await;
-        assert!(
-            action_result(&server, newer["command_id"].as_str().unwrap()).await["error"]
-                .is_string()
+        // Same idempotency_key + value but a wrong/forged gate_id must fail with 409 Conflict.
+        let mut wrong_gate = body.clone();
+        wrong_gate["gate_id"] = json!("hum_0000000000000000");
+        assert_eq!(
+            request(
+                &server,
+                reqwest::Method::POST,
+                &format!("/api/v1/runs/{root}/control"),
+                ADMIN,
+                wrong_gate
+            )
+            .await
+            .0,
+            409
+        );
+        let mut stale = body;
+        stale["idempotency_key"] = json!(format!("new-response-{root}"));
+        assert_eq!(
+            request(
+                &server,
+                reqwest::Method::POST,
+                &format!("/api/v1/runs/{root}/control"),
+                ADMIN,
+                stale
+            )
+            .await
+            .0,
+            404
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -220,10 +229,7 @@ async fn human_accept_then_exit_child() {
         .await
         .unwrap();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source(&url)).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source(&url)).await;
     post(
         &server,
         "/api/v1/runs",
@@ -234,15 +240,10 @@ async fn human_accept_then_exit_child() {
         .execute_submitted(&registry, "restart-human")
         .await
         .unwrap();
-    let target = target(&server, "restart-human").await;
-    let body = command(
-        "respond-after-restart",
-        "restart-human",
-        &target,
-        json!([r("review-resource")]),
-    );
+    let gate = gate_id(&server, "restart-human").await;
+    let body = human_control("respond-after-restart", &gate, json!(true));
     assert_eq!(
-        post(&server, "/api/v1/actions", body.clone()).await["finished"],
+        control(&server, "restart-human", body.clone()).await["record"]["finished"],
         false
     );
     use std::io::Write;
@@ -285,16 +286,19 @@ async fn human_acceptance_survives_actual_process_exit_and_continues_only_remain
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
-    let receipt = action_result(&server, "respond-after-restart").await;
+    let receipt = action_result(&server, "restart-human", "respond-after-restart").await;
     assert!(receipt["error"].is_null(), "{receipt}");
     assert_eq!(
-        outcome(&server, "restart-human").await["execution"]["status"],
+        outcome(&server, "restart-human").await["status"],
         "completed"
     );
     let body =
         serde_json::from_slice(&std::fs::read(dir.path().join("human-action.json")).unwrap())
             .unwrap();
-    assert_eq!(post(&server, "/api/v1/actions", body).await, receipt);
+    assert_eq!(
+        control(&server, "restart-human", body).await["record"],
+        receipt
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     stop.cancel();
     worker.await.unwrap();

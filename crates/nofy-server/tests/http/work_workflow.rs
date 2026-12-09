@@ -1,4 +1,4 @@
-//! Verification of `/api/v1/work/inspect` via `WorkAndSdkExtension` on `nofy-server`.
+//! Verification of v2 run status + work node + result inspection on `nofy-server`.
 use super::*;
 
 #[tokio::test]
@@ -31,7 +31,7 @@ async fn rejected_workflow_entry_is_failed_work() {
         if permitted {
             source["modules"][0]["config"]["allowed"] = json!(["workflow_execute"]);
         }
-        let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"].clone();
+        let release = publish_doc(&server, source).await["release"].clone();
         post(
             &server,
             "/api/v1/runs",
@@ -40,12 +40,16 @@ async fn rejected_workflow_entry_is_failed_work() {
         )
         .await;
         let finished = outcome(&server, run).await;
-        let work = post(
+        let (status, status_view) = request(
             &server,
-            "/api/v1/work/inspect",
-            json!({"work_id":run,"include_result":true}),
+            reqwest::Method::GET,
+            &format!("/api/v1/runs/{run}?view=status"),
+            ADMIN,
+            Value::Null,
         )
         .await;
+        assert_eq!(status, 200, "{status_view}");
+        let work = &status_view["work"];
         assert_eq!(
             work["status"],
             if program == "flow" && !permitted {
@@ -55,18 +59,14 @@ async fn rejected_workflow_entry_is_failed_work() {
             },
             "{finished}"
         );
-        assert_eq!(work["status"], finished["execution"]["status"]);
+        assert_eq!(work["status"], finished["status"]);
         if program == "tool" {
-            let tool_out: Value = serde_json::from_str(
-                finished["execution"]["outcome"]["Completed"]["output"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
+            let tool_out: Value = serde_json::from_str(completed_output(&finished)).unwrap();
             assert_eq!(tool_out["error"], "tool outside configured scope: ordinary");
         }
         if permitted {
-            assert_eq!(work["result"]["value"], "allowed");
+            let workflow_out: Value = serde_json::from_str(completed_output(&finished)).unwrap();
+            assert_eq!(workflow_out["value"], "allowed", "{workflow_out}");
         }
     }
     stop.cancel();

@@ -41,7 +41,7 @@ async fn uncertain_root_process() {
         .registry()
         .clone();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"].clone();
+    let release = import_value(&server, document).await;
     post(&server,"/api/v1/runs",json!({"run_id":"root","thread_id":"thread","system":"root-evidence","release":release,"program":"execute"})).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
@@ -73,14 +73,15 @@ async fn uncertain_root_process() {
     std::process::exit(97);
 }
 async fn target(server: &Serving, token: &str) -> (u16, Value) {
-    request(
+    let (status, rec) = request(
         server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/recovery/root",
+        "/api/v1/runs/root?view=recovery",
         token,
         Value::Null,
     )
-    .await
+    .await;
+    (status, rec["reconciliation"]["root_tool"].clone())
 }
 #[tokio::test]
 async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budget() {
@@ -170,16 +171,13 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
         let worker_host = host.clone();
         let worker =
             tokio::spawn(async move { worker_host.run_worker(worker_stop, 1).await.unwrap() });
-        assert_eq!(
-            outcome(&server, "root").await["execution"]["status"],
-            "paused"
-        );
+        assert_eq!(outcome(&server, "root").await["status"], "paused");
         let (status, pending) = target(&server, VIEW).await;
         assert_eq!(status, 200, "{pending}");
         assert_eq!(pending["call"]["name"], "effect");
         assert_eq!(
             reqwest::Client::new()
-                .get(format!("{}/api/v1/runs/root/recovery/root", server.url))
+                .get(format!("{}/api/v1/runs/root?view=recovery", server.url))
                 .bearer_auth("invalid")
                 .send()
                 .await
@@ -188,15 +186,15 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
             401
         );
         let receipt = json!({"model_sequence":pending["model_sequence"],"call":pending["call"],"result":{"accepted":true},"is_error":false});
-        let command = json!({"command_id":"root-proof","run_id":"root","command":{"kind":"reconcile_root_tool","receipt":receipt}});
+        let command = json!({"action":"reconcile","reconcile_kind":"root_tool","idempotency_key":"root-proof","receipt":receipt});
         let mut missing = command.clone();
-        missing["command"]["receipt"]
+        missing["receipt"]
             .as_object_mut()
             .unwrap()
             .remove("model_sequence");
         assert_eq!(
             reqwest::Client::new()
-                .post(format!("{}/api/v1/actions", server.url))
+                .post(format!("{}/api/v1/runs/root/control", server.url))
                 .bearer_auth(ADMIN)
                 .json(&missing)
                 .send()
@@ -209,7 +207,7 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/actions",
+                "/api/v1/runs/root/control",
                 VIEW,
                 command.clone()
             )
@@ -226,10 +224,10 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
             ),
         ] {
             let mut bad = command.clone();
-            bad["command_id"] = json!(id);
-            bad["command"]["receipt"][field] = value;
-            post(&server, "/api/v1/actions", bad).await;
-            assert!(action_result(&server, id).await["error"].is_string());
+            bad["idempotency_key"] = json!(id);
+            bad["receipt"][field] = value;
+            control(&server, "root", bad).await;
+            assert!(action_result(&server, "root", id).await["error"].is_string());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
         if let Some(scope) = &scope {
@@ -237,27 +235,24 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
             assert_eq!(before.used.tool_calls, 0);
             assert_eq!(before.reserved.tool_calls, 1);
         }
-        post(&server, "/api/v1/actions", command.clone()).await;
-        let settled = action_result(&server, "root-proof").await;
+        control(&server, "root", command.clone()).await;
+        let settled = action_result(&server, "root", "root-proof").await;
         assert!(settled["error"].is_null(), "{settled}");
-        assert_eq!(
-            outcome(&server, "root").await["execution"]["status"],
-            "completed"
-        );
+        assert_eq!(outcome(&server, "root").await["status"], "completed");
         assert!(target(&server, VIEW).await.1.is_null());
         assert_eq!(
-            post(&server, "/api/v1/actions", command.clone()).await,
+            control(&server, "root", command.clone()).await["record"],
             settled
         );
         let mut changed = command.clone();
-        changed["command_id"] = json!("changed-result");
-        changed["command"]["receipt"]["result"] = json!({"forged":true});
-        post(&server, "/api/v1/actions", changed).await;
-        assert!(action_result(&server, "changed-result").await["error"].is_string());
+        changed["idempotency_key"] = json!("changed-result");
+        changed["receipt"]["result"] = json!({"forged":true});
+        control(&server, "root", changed).await;
+        assert!(action_result(&server, "root", "changed-result").await["error"].is_string());
         let mut same = command;
-        same["command_id"] = json!("same-evidence");
-        post(&server, "/api/v1/actions", same).await;
-        assert!(action_result(&server, "same-evidence").await["error"].is_null());
+        same["idempotency_key"] = json!("same-evidence");
+        control(&server, "root", same).await;
+        assert!(action_result(&server, "root", "same-evidence").await["error"].is_null());
         if let Some(scope) = &scope {
             let after = host.store().inspect(scope).await.unwrap().unwrap();
             assert_eq!(after.used.tool_calls, 1);

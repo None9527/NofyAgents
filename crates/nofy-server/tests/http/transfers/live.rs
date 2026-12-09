@@ -73,7 +73,7 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
             root_run_id: "root".into(),
             identity: profile.identity().into(),
         };
-        let release = post(&server, "/api/v1/import", original.clone()).await["bundle"]["digest"]
+        let release = publish_doc(&server, original.clone()).await["release"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -87,7 +87,8 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
         )
         .await;
         let mut body = submission(&release, "root", "chat");
-        body["input"] = json!({"text":"canonical history","attachments":[]});
+        body["text"] = json!("canonical history");
+        body["attachments"] = json!([]);
         post(&server, "/api/v1/runs", body).await;
         tokio::time::timeout(Duration::from_secs(30), wire.entered.notified())
             .await
@@ -97,9 +98,13 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/memory/transfers/plan",
+                "/api/v1/resources/inspect",
                 ADMIN,
-                selection(&release, false)
+                json!({
+                    "kind": "memory_transfer",
+                    "action": "plan",
+                    "params": selection(&release, false)
+                })
             )
             .await
             .0,
@@ -107,11 +112,7 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
         );
         wire.gate.cancel();
         let finished = outcome(&server, "root").await;
-        assert_eq!(finished["execution"]["status"], "completed", "{finished}");
-        assert_eq!(
-            finished["execution"]["outcome"]["Completed"]["output"],
-            "history-verified"
-        );
+        assert_eq!(completed_output(&finished), "history-verified");
         assert_eq!(wire.effects.load(Ordering::SeqCst), 1);
         assert_eq!(wire.requests.lock().unwrap().len(), 2);
         let budget = host.store().inspect(&scope).await.unwrap().unwrap();

@@ -34,34 +34,32 @@ async fn human_response_resumes_original_model_hook_before_any_model_dispatch() 
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
     let mut run = human::run(&release, "human-hook", "chat");
-    run["input"] = json!({"text":"hello","attachments":[]});
+    run["text"] = json!("hello");
+    run["attachments"] = json!([]);
     post(&server, "/api/v1/runs", run).await;
-    let target = human::target(&server, "human-hook").await;
+    let gate = human::gate_id(&server, "human-hook").await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(requests.lock().unwrap().is_empty());
-    let mut command = human::command(
-        "hook-human-answer",
-        "human-hook",
-        &target,
-        json!([human::r("hook-resource")]),
-    );
-    command["command"]["value"] = json!({"decision":"continue"});
-    post(&server, "/api/v1/actions", command.clone()).await;
+    let command = human::human_control("hook-human-answer", &gate, json!({"decision":"continue"}));
+    control(&server, "human-hook", command.clone()).await;
     // This multi-stage durable workflow owns its declared 30s controller
     // budget plus preparation/settlement; it is not a default-timeout test.
-    let receipt = action_result_within(&server, "hook-human-answer", Duration::from_secs(45)).await;
+    let receipt = action_result_within(
+        &server,
+        "human-hook",
+        "hook-human-answer",
+        Duration::from_secs(45),
+    )
+    .await;
     assert!(receipt["error"].is_null(), "{receipt}");
     let resumed = outcome(&server, "human-hook").await;
     assert_eq!(
-        resumed["execution"]["outcome"]["Completed"]["output"],
+        resumed["outcome"]["output"],
         "approved after human",
         "receipt_finished={}; receipt_error={}; resumed={}; effects={}; model_requests={}",
         receipt["finished"],
@@ -70,7 +68,10 @@ async fn human_response_resumes_original_model_hook_before_any_model_dispatch() 
         calls.load(Ordering::SeqCst),
         requests.lock().unwrap().len(),
     );
-    assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+    assert_eq!(
+        control(&server, "human-hook", command).await["record"],
+        receipt
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(requests.lock().unwrap().len(), 1);
     stop.cancel();

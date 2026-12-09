@@ -62,17 +62,9 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-sqlite-journal",
         "nofy-tool",
     },
-    "nofy-agent-project": {"nofy-agent-project", "nofy-fs"},
+    "nofy-agent-project": {"nofy-agent-project", "nofy-fs", "nofy-protocol"},
     "nofy-agent-client": {"nofy-agent-client", "nofy-agent-project", "nofy-fs", "nofy-protocol"},
-    "nofy-agent-mcp": {
-        "nofy-agent-mcp",
-        "nofy-agent-client",
-        "nofy-agent-project",
-        "nofy-fs",
-        "nofy-protocol",
-        "nofy-tty-utils",
-    },
-    # Layer 3: pure microkernel library (strictly NO client/project/memory/server/cli/mcp)
+    # Layer 3: pure microkernel library (strictly NO client/project/memory/server/cli)
     "nofy-agent-host": {
         "nofy-agent-host",
         "nofy-agent-runtime",
@@ -117,12 +109,10 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-tty-utils",
         "nofy-memory",
         "nofy-agent-project",
-        "nofy-agent-client",
     },
     "nofy-cli": {
         "nofy-cli",
         "nofy-agent-client",
-        "nofy-agent-mcp",
         "nofy-agent-project",
         "nofy-fs",
         "nofy-protocol",
@@ -137,6 +127,7 @@ FORBIDDEN_RETIRED = {
     "nofy-config-types",
     "nofy-env",
     "nofy-http",
+    "nofy-agent-mcp",
     "nofy-mcp",
     "nofy-pager",
     "nofy-shell",
@@ -263,6 +254,9 @@ RETIRED_SOURCE_PATHS = (
     "crates/nofy-agent-host/src/api/repositories",
     "crates/nofy-agent-host/src/loader/memory.rs",
     "crates/nofy-agent-host/src/loader/memory",
+    "crates/nofy-agent-mcp",
+    "crates/nofy-server/src/extensions/work_sdk.rs",
+    "crates/nofy-server/src/extensions/work_sdk",
 )
 
 INCLUDE_MACRO_RE = re.compile(r"\b(include_str|include_bytes|include)\s*!\s*([(\[{])")

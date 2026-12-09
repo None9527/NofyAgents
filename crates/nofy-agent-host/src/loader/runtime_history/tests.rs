@@ -290,48 +290,27 @@ fn declaration_factory_is_pure_and_execution_resource_boundaries_exclude_concurr
     drop(resources);
 }
 #[test]
-fn incomplete_unpublished_drafts_do_not_grant_authority_or_block_history_transfer() {
-    use nofy_agent_runtime::{
-        control::{CatalogData, CatalogView, Draft},
-        system::SystemDocument,
-    };
+fn empty_catalog_does_not_grant_authority_or_block_history_transfer() {
+    use nofy_agent_runtime::control::{CatalogData, CatalogView};
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let (control, store) = setup(&dir.path().join("host"));
-    let mut document: SystemDocument = crate::loader::deployment::DeploymentFile::from_json(
-        include_bytes!("../../../examples/runtime-history-system.json"),
-    )
-    .unwrap()
-    .into_document();
-    document
-        .modules
-        .push(nofy_agent_runtime::registry::ModuleDefinition {
-            reference: nofy_agent_runtime::registry::ModuleRef::new("unfinished-directory", "1"),
-            factory: "resource.directory".into(),
-            config: json!({}),
-            dependencies: Default::default(),
-        });
     let catalog = CatalogView {
         revision: 1,
-        data: CatalogData {
-            drafts: [(
-                "unfinished".into(),
-                Draft {
-                    revision: 1,
-                    document,
-                },
-            )]
-            .into(),
-            ..Default::default()
-        },
+        data: CatalogData::default(),
     };
     let target = backend(&dir.path().join("external"));
     control.preflight_grants(&target, Some(catalog)).unwrap();
     let plan = control.plan(&target, store.now_ms()).unwrap();
     control
-        .prepare("draft-safe-move", &target, &plan.fingerprint, &store)
+        .prepare(
+            "empty-catalog-safe-move",
+            &target,
+            &plan.fingerprint,
+            &store,
+        )
         .unwrap();
     let receipt = control
-        .apply("draft-safe-move", &plan.fingerprint, &store)
+        .apply("empty-catalog-safe-move", &plan.fingerprint, &store)
         .unwrap();
     assert_eq!(receipt.phase, "completed");
     assert_eq!(control.view().unwrap().backend, target);

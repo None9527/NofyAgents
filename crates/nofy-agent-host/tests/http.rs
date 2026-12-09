@@ -26,25 +26,6 @@ const ADMIN: &str = "fixture-administrator-token-00000000000001";
 const VIEW: &str = "fixture-viewer-token-000000000000000000001";
 const EDIT: &str = "fixture-editor-token-000000000000000000001";
 const PUBLISH: &str = "fixture-publisher-token-000000000000000001";
-fn session_origin(value: &Value) -> Value {
-    let native: Value = serde_json::from_str(
-        value["native_view_json"]
-            .as_str()
-            .expect("native session JSON"),
-    )
-    .unwrap();
-    native["session"].clone()
-}
-fn session_turn_items(value: &Value) -> Value {
-    Value::Array(
-        value["turns_json"]
-            .as_array()
-            .expect("lossless turn page")
-            .iter()
-            .map(|v| serde_json::from_str(v.as_str().expect("native turn JSON")).unwrap())
-            .collect(),
-    )
-}
 #[path = "http/abandonment.rs"]
 mod abandonment;
 #[path = "http/approval.rs"]
@@ -219,13 +200,18 @@ async fn request(
     token: &str,
     body: Value,
 ) -> (u16, Value) {
-    let response = reqwest::Client::new()
-        .request(method, format!("{}{path}", server.url))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let mut builder = reqwest::Client::new()
+        .request(method.clone(), format!("{}{path}", server.url))
+        .bearer_auth(token);
+    if !body.is_null()
+        || !matches!(
+            method,
+            reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::DELETE
+        )
+    {
+        builder = builder.json(&body);
+    }
+    let response = builder.send().await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.bytes().await.unwrap();
     let value = if bytes.is_empty() {
@@ -236,23 +222,64 @@ async fn request(
     (status, value)
 }
 async fn post(server: &Serving, path: &str, body: Value) -> Value {
-    let payload = if matches!(path, "/api/v1/validate" | "/api/v1/import")
-        && body.get("format").is_none()
-        && body.get("schema_version").is_some()
-    {
-        v2(body)
-    } else {
-        body
-    };
-    let (status, value) = request(server, reqwest::Method::POST, path, ADMIN, payload).await;
+    let (status, value) = request(server, reqwest::Method::POST, path, ADMIN, body).await;
     assert!((200..300).contains(&status), "{status}: {value}");
     value
 }
-async fn import(server: &Serving, document: &SystemDocument) -> String {
-    post(server, "/api/v1/import", v2(json!(document))).await["bundle"]["digest"]
+async fn validate_doc(server: &Serving, doc: Value) -> Value {
+    post(
+        server,
+        "/api/v1/releases/check",
+        json!({"mode": "validate", "source": {"document": v2(doc)}}),
+    )
+    .await
+}
+async fn import_value(server: &Serving, doc: Value) -> String {
+    post(
+        server,
+        "/api/v1/releases/deploy",
+        json!({"mode": "publish", "source": {"document": v2(doc)}}),
+    )
+    .await["release"]
         .as_str()
         .unwrap()
         .into()
+}
+async fn import(server: &Serving, document: &SystemDocument) -> String {
+    import_value(server, json!(document)).await
+}
+async fn activate(
+    server: &Serving,
+    system: &str,
+    release: &str,
+    key: &str,
+    expected_revision: Option<&str>,
+) -> Value {
+    let mut payload = json!({
+        "mode": "activate",
+        "system": system,
+        "source": {"release": release},
+        "idempotency_key": key,
+    });
+    if let Some(rev) = expected_revision {
+        payload["expected_revision"] = json!(rev);
+    }
+    post(server, "/api/v1/releases/deploy", payload).await
+}
+async fn recovery(server: &Serving, id: &str) -> Value {
+    let (status, value) = request(
+        server,
+        reqwest::Method::GET,
+        &format!("/api/v1/runs/{id}?view=recovery"),
+        ADMIN,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{value}");
+    value
+}
+async fn control(server: &Serving, run_id: &str, body: Value) -> Value {
+    post(server, &format!("/api/v1/runs/{run_id}/control"), body).await
 }
 async fn outcome(server: &Serving, id: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -260,13 +287,13 @@ async fn outcome(server: &Serving, id: &str) -> Value {
             let (status, value) = request(
                 server,
                 reqwest::Method::GET,
-                &format!("/api/v1/runs/{id}"),
+                &format!("/api/v1/runs/{id}?view=result"),
                 ADMIN,
                 Value::Null,
             )
             .await;
             assert_eq!(status, 200, "{value}");
-            if value["execution"]["status"] != "running" && !value["execution"].is_null() {
+            if value["status"] != "running" && !value["status"].is_null() {
                 return value;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -276,19 +303,24 @@ async fn outcome(server: &Serving, id: &str) -> Value {
     .unwrap()
 }
 fn run(release: &str, id: &str) -> Value {
-    json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":"chat","input":{"text":"hello","attachments":[]}})
+    json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":"chat","text":"hello","attachments":[]})
 }
-async fn action_result(server: &Serving, id: &str) -> Value {
-    action_result_within(server, id, Duration::from_secs(15)).await
+async fn action_result(server: &Serving, run_id: &str, id: &str) -> Value {
+    action_result_within(server, run_id, id, Duration::from_secs(15)).await
 }
-async fn action_result_within(server: &Serving, id: &str, deadline: Duration) -> Value {
+async fn action_result_within(
+    server: &Serving,
+    run_id: &str,
+    id: &str,
+    deadline: Duration,
+) -> Value {
     let mut last = Value::Null;
     let settled = tokio::time::timeout(deadline, async {
         loop {
             last = request(
                 server,
                 reqwest::Method::GET,
-                &format!("/api/v1/actions/{id}"),
+                &format!("/api/v1/runs/{run_id}?action_id={id}"),
                 ADMIN,
                 Value::Null,
             )
@@ -306,23 +338,19 @@ async fn action_result_within(server: &Serving, id: &str, deadline: Duration) ->
         Err(_) => {
             // Collect evidence after the unchanged deadline; do not turn a
             // late success into a passing assertion or leave diagnostics hung.
-            let run = if let Some(run_id) = last["action"]["run_id"].as_str() {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    request(
-                        server,
-                        reqwest::Method::GET,
-                        &format!("/api/v1/runs/{run_id}"),
-                        ADMIN,
-                        Value::Null,
-                    ),
-                )
-                .await
-                .ok()
-                .map(|(_, value)| value)
-            } else {
-                None
-            };
+            let run = tokio::time::timeout(
+                Duration::from_secs(2),
+                request(
+                    server,
+                    reqwest::Method::GET,
+                    &format!("/api/v1/runs/{run_id}?view=result"),
+                    ADMIN,
+                    Value::Null,
+                ),
+            )
+            .await
+            .ok()
+            .map(|(_, value)| value);
             let diagnostic = run.as_ref().map(run_diagnostics).unwrap_or(Value::Null);
             panic!("management action did not settle: receipt={last}; run={diagnostic}")
         }
@@ -330,10 +358,18 @@ async fn action_result_within(server: &Serving, id: &str, deadline: Duration) ->
 }
 
 fn run_diagnostics(value: &Value) -> Value {
-    let outcome = &value["execution"]["outcome"];
-    let pause = &outcome["Paused"]["reason"];
-    let children=value["children"].as_array().into_iter().flatten().map(|child|json!({"id":child["run_id"],"kind":child["kind"],"status":child["status"],"node":child["node_id"],"error":child["error"]})).collect::<Vec<_>>();
-    json!({"queue_status":value["run"]["status"],"execution_status":value["execution"]["status"],"outcome_kind":outcome.as_object().map(|map|map.keys().collect::<Vec<_>>()),"pause_kind":pause["kind"],"event_id":pause["event_id"],"hook_identity_bytes":pause["hook"].as_str().map(str::len),"error":value["execution"]["error"],"children":children})
+    let outcome = &value["outcome"];
+    let pause = &outcome["reason"];
+    json!({
+        "job_status": value["job_status"],
+        "status": value["status"],
+        "outcome_kind": outcome["kind"],
+        "pause_kind": pause["kind"],
+        "event_id": pause["event_id"],
+        "hook_identity_bytes": pause["hook"].as_str().map(str::len),
+        "error": value["error"],
+        "children_summary": value["children_summary"],
+    })
 }
 
 #[tokio::test]
@@ -361,7 +397,7 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases",
             "wrong",
             Value::Null
         )
@@ -369,79 +405,96 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
         .0,
         401
     );
+    // Retired v1 routes are permanently gone.
+    for (method, retired) in [
+        (reqwest::Method::GET, "/api/v1/catalog"),
+        (reqwest::Method::POST, "/api/v1/validate"),
+        (reqwest::Method::POST, "/api/v1/import"),
+        (reqwest::Method::POST, "/api/v1/apply"),
+        (reqwest::Method::PUT, "/api/v1/drafts/draft"),
+        (reqwest::Method::POST, "/api/v1/actions"),
+    ] {
+        assert_eq!(
+            request(&server, method, retired, ADMIN, json!({})).await.0,
+            404,
+            "retired route {retired} must return 404"
+        );
+    }
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/import",
+            "/api/v1/releases/deploy",
             VIEW,
-            v2(json!(&document))
+            json!({"mode":"publish","source":{"document":v2(json!(&document))}})
         )
         .await
         .0,
         403
     );
-    // Single-track deployment format: bare legacy SystemDocument and v1 are rejected.
+    // Single-track deployment format: legacy v1 envelope is rejected.
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/validate",
+            "/api/v1/releases/check",
             ADMIN,
-            json!(&document)
+            json!({"mode":"validate","source":{"document":{"format":"nofy.deployment/v1","system":&document,"runtime_images":[]}}})
         )
         .await
         .0,
         422
     );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            ADMIN,
-            json!({"format":"nofy.deployment/v1","system":&document,"runtime_images":[]})
-        )
-        .await
-        .0,
-        422
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::PUT,
-            "/api/v1/drafts/draft",
-            EDIT,
-            json!({"expected_revision":null,"document":document})
-        )
-        .await
-        .0,
-        403
-    );
-    let preview = post(&server, "/api/v1/validate", json!(&document)).await;
-    assert!(preview["digest"].is_string());
+    let preview = validate_doc(&server, json!(&document)).await;
+    assert_eq!(preview["valid"], true);
+    assert!(preview["release"].is_string());
+    assert!(preview["bundle"]["digest"].is_string());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert!(requests.lock().unwrap().is_empty());
     let first = import(&server, &document).await;
-    post(&server,"/api/v1/apply",json!({"command_id":"apply-one","system":"portable-assistant","release":first,"expected_generation":null})).await;
+    activate(&server, "portable-assistant", &first, "apply-one", None).await;
     let stop = CancellationToken::new();
     let worker_host = host.clone();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
     let accepted = post(&server, "/api/v1/runs", run(&first, "first")).await;
-    assert_eq!(accepted["request"]["release"], first);
+    assert_eq!(accepted["release"], first);
     assert_eq!(
-        outcome(&server, "first").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "first").await["outcome"]["output"],
         "version one"
     );
     let mut next = document.clone();
     next.modules[2].config["text"] = json!("version two");
     next.modules[0].config["base_url"] = json!(format!("{}/v1/", next_provider.url));
     let second = import(&server, &next).await;
-    post(&server,"/api/v1/apply",json!({"command_id":"apply-two","system":"portable-assistant","release":second,"expected_generation":1})).await;
+    // Wrong expected_revision returns 409 Conflict with details.current_revision.
+    let (conflict_status, conflict_body) = request(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        ADMIN,
+        json!({
+            "mode": "activate",
+            "system": "portable-assistant",
+            "source": {"release": second},
+            "expected_revision": "99",
+            "idempotency_key": "apply-two-conflict"
+        }),
+    )
+    .await;
+    assert_eq!(conflict_status, 409, "{conflict_body}");
+    assert_eq!(conflict_body["error"]["details"]["current_revision"], "1");
+    activate(
+        &server,
+        "portable-assistant",
+        &second,
+        "apply-two",
+        Some("1"),
+    )
+    .await;
     post(&server, "/api/v1/runs", run(&second, "second")).await;
     assert_eq!(
-        outcome(&server, "second").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "second").await["outcome"]["output"],
         "version two"
     );
     post(&server, "/api/v1/runs", run(&first, "first")).await;
@@ -450,28 +503,26 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
     assert_eq!(next_requests.lock().unwrap().len(), 1);
     post(&server, "/api/v1/runs", run(&first, "old-again")).await;
     assert_eq!(
-        outcome(&server, "old-again").await["execution"]["outcome"]["Completed"]["output"],
+        outcome(&server, "old-again").await["outcome"]["output"],
         "version one"
     );
     assert_eq!(requests.lock().unwrap().len(), 2);
     let (status, events) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/second/events",
+        "/api/v1/runs/second/wait?mode=events&timeout_ms=50",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(status, 200);
     assert!(!events["events"].as_array().unwrap().is_empty());
-    let last = events["events"].as_array().unwrap().last().unwrap()["cursor"]
-        .as_u64()
-        .unwrap();
+    let last = events["next_cursor"].as_str().unwrap();
     assert!(
         request(
             &server,
             reqwest::Method::GET,
-            &format!("/api/v1/runs/second/events?after={last}"),
+            &format!("/api/v1/runs/second/wait?mode=events&after={last}&timeout_ms=50"),
             VIEW,
             Value::Null
         )
@@ -481,7 +532,56 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
             .unwrap()
             .is_empty()
     );
-    post(&server,"/api/v1/apply",json!({"command_id":"rollback","system":"portable-assistant","release":first,"expected_generation":2})).await;
+    // Rollback without explicit expected_revision is rejected with 422.
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/releases/deploy",
+            ADMIN,
+            json!({
+                "mode": "activate",
+                "rollback": true,
+                "system": "portable-assistant",
+                "source": {"release": first},
+                "idempotency_key": "rollback-missing-rev"
+            }),
+        )
+        .await
+        .0,
+        422
+    );
+    post(
+        &server,
+        "/api/v1/releases/deploy",
+        json!({
+            "mode": "activate",
+            "rollback": true,
+            "system": "portable-assistant",
+            "source": {"release": first},
+            "expected_revision": "2",
+            "idempotency_key": "rollback"
+        }),
+    )
+    .await;
+    // Schema endpoint returns full operation and factory schemas.
+    let op_schema = post(
+        &server,
+        "/api/v1/schema",
+        json!({"operation": "run.control"}),
+    )
+    .await;
+    assert_eq!(op_schema["kind"], "operation");
+    assert_eq!(op_schema["operation"], "run.control");
+    assert!(op_schema["input_schema"].is_object());
+    let factory_schema = post(
+        &server,
+        "/api/v1/schema",
+        json!({"factory": "prompt.static"}),
+    )
+    .await;
+    assert_eq!(factory_schema["kind"], "factory");
+    assert_eq!(factory_schema["factory"], "prompt.static");
     stop.cancel();
     worker.await.unwrap();
 }
@@ -513,10 +613,7 @@ async fn accepted_http_request_survives_server_disconnect_and_reopen_before_work
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { restored.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "recovered").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "recovered").await["status"], "completed");
     post(&server, "/api/v1/runs", run(&release, "recovered")).await;
     assert_eq!(requests.lock().unwrap().len(), 1);
     stop.cancel();

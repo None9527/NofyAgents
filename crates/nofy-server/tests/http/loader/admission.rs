@@ -11,7 +11,7 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
     let dir = tempfile::tempdir().unwrap();
     let (kernel, server, installed) = setup(dir.path()).await;
     let source = document(&installed, json!({"bundle":package(2)}));
-    let release = post(&server, "/api/v1/import", source.clone()).await;
+    let release = publish_doc(&server, source.clone()).await;
     let revision = kernel.control().inspect().await.unwrap().unwrap().revision;
     let held = kernel.loader().commits.exclusive().unwrap();
     assert!(kernel.loader().commits.shared().is_err());
@@ -19,18 +19,19 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/artifacts",
+            "/api/v1/resources/apply",
             ADMIN,
-            package(3)
+            json!({"kind": "artifacts", "payload": package(3)})
         )
         .await
         .0,
         503
     );
+    let blocked_source = document(&installed, json!({"bundle": package(3)}));
     assert!(
         kernel
             .control()
-            .save_draft("blocked", None, serde_json::from_value(source).unwrap())
+            .publish_document(serde_json::from_value(blocked_source).unwrap())
             .await
             .is_err()
     );
@@ -39,7 +40,7 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
         reqwest::Method::POST,
         "/api/v1/runs",
         ADMIN,
-        run(release["bundle"]["digest"].as_str().unwrap(), "blocked"),
+        run(release["release"].as_str().unwrap(), "blocked"),
     )
     .await;
     assert!(status >= 400);
@@ -47,7 +48,7 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases?view=publications",
             VIEW,
             Value::Null
         )
@@ -70,11 +71,16 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
     );
     assert!(SqliteStore::open(&dir.path().join("runtime.sqlite")).is_err());
     assert!(FileCatalogStore::open(dir.path().join("catalog.json")).is_err());
-    post(&server, "/api/v1/artifacts", package(3)).await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": package(3)}),
+    )
+    .await;
     post(
         &server,
         "/api/v1/runs",
-        run(release["bundle"]["digest"].as_str().unwrap(), "accepted"),
+        run(release["release"].as_str().unwrap(), "accepted"),
     )
     .await;
 }
@@ -86,7 +92,12 @@ async fn cached_compilation_cannot_admit_a_missing_image_and_exact_readmission_r
     let digest = image.manifest.digest().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (kernel, server, _) = setup(dir.path()).await;
-    post(&server, "/api/v1/runtime-images", json!(&image)).await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "images", "payload": &image}),
+    )
+    .await;
     let bundle = json!({"schema_version":1,"files":{"main.sh":"IFS= read -r line || :\nn=${line#'{\"n\":'}\nn=${n%'}'}\nprintf '{\"result\":%s,\"pid\":%s}' \"$((n*2))\" \"$$\"\n"}});
     let mut source = document(&Value::Null, json!({"bundle":bundle}));
     source["modules"][1]["factory"] = json!("resource.process_locked");
@@ -142,7 +153,7 @@ async fn cached_compilation_cannot_admit_a_missing_image_and_exact_readmission_r
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases?view=publications",
             VIEW,
             Value::Null
         )

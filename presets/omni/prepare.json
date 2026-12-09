@@ -109,6 +109,33 @@
         }
       }
     },
+    "compaction_model_slot": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_compaction_with_backup"
+        },
+        "else": {
+          "$if": {
+            "condition": {
+              "$parameter": "/supply_compaction_enabled"
+            },
+            "else": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/supply_enabled"
+                },
+                "else": {
+                  "$setting": "/model_protocol"
+                },
+                "then": "supply_main"
+              }
+            },
+            "then": "supply"
+          }
+        },
+        "then": "supply_backup"
+      }
+    },
     "files_environment": {
       "$if": {
         "condition": {
@@ -129,6 +156,17 @@
         "then": {
           "$setting": "/workspace"
         }
+      }
+    },
+    "main_model_slot": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_enabled"
+        },
+        "else": {
+          "$setting": "/model_protocol"
+        },
+        "then": "supply"
       }
     },
     "messages_connection": {
@@ -173,6 +211,33 @@
         "then": {
           "$setting": "/model"
         }
+      }
+    },
+    "subagent_model_slot": {
+      "$if": {
+        "condition": {
+          "$parameter": "/supply_subagent_with_backup"
+        },
+        "else": {
+          "$if": {
+            "condition": {
+              "$parameter": "/supply_subagent_enabled"
+            },
+            "else": {
+              "$if": {
+                "condition": {
+                  "$parameter": "/supply_enabled"
+                },
+                "else": {
+                  "$setting": "/model_protocol"
+                },
+                "then": "supply_main"
+              }
+            },
+            "then": "supply"
+          }
+        },
+        "then": "supply_backup"
       }
     },
     "supply_backup_connection": {

@@ -85,8 +85,7 @@ print(json.dumps(dict(allowed=allowed,denied=denied,bypass=bypass,unix_denied=un
         .unwrap()["config"]["network_proxy"] = json!({"allowed":[{"host":"127.0.0.1","ports":[port],"allow_private":true}],"idle_timeout_ms":10000});
     document["modules"].as_array_mut().unwrap().push(json!({"reference":r("probe"),"factory":"tool.process","config":{"contract":{"name":"probe","timeout_ms":20000},"entrypoint":"entry.py"},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits")}}));
     document["programs"]["probe"] = json!({"kind":"tool","definition":{"name":"proxy-check","tool_packs":[r("probe")]},"call":{"id":"proxy-check","name":"probe","arguments":{}}});
-    let imported = post(&url, "/import", document).await;
-    let release = &imported["bundle"]["digest"];
+    let release = publish_doc(&url, document).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_host = kernel.clone();
@@ -94,8 +93,14 @@ print(json.dumps(dict(allowed=allowed,denied=denied,bypass=bypass,unix_denied=un
     post(&url,"/runs",json!({"run_id":"proxy","thread_id":"proxy","system":"process-sessions","release":release,"program":"probe"})).await;
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let (_, view) = request(&url, reqwest::Method::GET, "/runs/proxy", Value::Null).await;
-            if !view["execution"].is_null() && view["execution"]["status"] != "running" {
+            let (_, view) = request(
+                &url,
+                reqwest::Method::GET,
+                "/runs/proxy?view=result",
+                Value::Null,
+            )
+            .await;
+            if !view["status"].is_null() && view["status"] != "running" {
                 break view;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -103,7 +108,7 @@ print(json.dumps(dict(allowed=allowed,denied=denied,bypass=bypass,unix_denied=un
     })
     .await
     .unwrap();
-    assert_eq!(result["execution"]["status"], "completed", "{result}");
+    assert_eq!(result["status"], "completed", "{result}");
     for needle in ["real-proxy-response", "403", "unix_denied", "tunnel"] {
         assert!(result.to_string().contains(needle), "{result}");
     }

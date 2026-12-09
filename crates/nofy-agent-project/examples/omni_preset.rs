@@ -22,15 +22,12 @@ fn reference(id: &str) -> Value {
 
 fn selected_provider_export(export: &str) -> Value {
     json!({
-        "$if": {
-            "condition": {"$parameter": "/use_responses"},
-            "then": reference(&format!("provider-responses.{export}")),
-            "else": {
-                "$if": {
-                    "condition": {"$parameter": "/use_messages"},
-                    "then": reference(&format!("provider-messages.{export}")),
-                    "else": reference(&format!("provider.{export}"))
-                }
+        "$lookup": {
+            "key": {"$setting": "/model_protocol"},
+            "value": {
+                "chat_completions": reference(&format!("provider.{export}")),
+                "responses": reference(&format!("provider-responses.{export}")),
+                "messages": reference(&format!("provider-messages.{export}"))
             }
         }
     })
@@ -38,25 +35,29 @@ fn selected_provider_export(export: &str) -> Value {
 
 fn selected_main_model() -> Value {
     json!({
-        "$if": {
-            "condition": {"$parameter": "/supply_enabled"},
-            "then": reference("supply.main"),
-            "else": selected_provider_export("model")
+        "$lookup": {
+            "key": {"$parameter": "/main_model_slot"},
+            "value": {
+                "supply": reference("supply.main"),
+                "chat_completions": reference("provider.model"),
+                "responses": reference("provider-responses.model"),
+                "messages": reference("provider-messages.model")
+            }
         }
     })
 }
 
 fn selected_compaction_model() -> Value {
     json!({
-        "$if": {
-            "condition": {"$parameter": "/supply_compaction_with_backup"},
-            "then": reference("supply.compaction_fallback"),
-            "else": {
-                "$if": {
-                    "condition": {"$parameter": "/supply_compaction_enabled"},
-                    "then": reference("supply.compaction"),
-                    "else": selected_main_model()
-                }
+        "$lookup": {
+            "key": {"$parameter": "/compaction_model_slot"},
+            "value": {
+                "supply_backup": reference("supply.compaction_fallback"),
+                "supply": reference("supply.compaction"),
+                "supply_main": reference("supply.main"),
+                "chat_completions": reference("provider.model"),
+                "responses": reference("provider-responses.model"),
+                "messages": reference("provider-messages.model")
             }
         }
     })
@@ -64,15 +65,15 @@ fn selected_compaction_model() -> Value {
 
 fn selected_subagent_model() -> Value {
     json!({
-        "$if": {
-            "condition": {"$parameter": "/supply_subagent_with_backup"},
-            "then": reference("supply.subagent_fallback"),
-            "else": {
-                "$if": {
-                    "condition": {"$parameter": "/supply_subagent_enabled"},
-                    "then": reference("supply.subagent"),
-                    "else": selected_main_model()
-                }
+        "$lookup": {
+            "key": {"$parameter": "/subagent_model_slot"},
+            "value": {
+                "supply_backup": reference("supply.subagent_fallback"),
+                "supply": reference("supply.subagent"),
+                "supply_main": reference("supply.main"),
+                "chat_completions": reference("provider.model"),
+                "responses": reference("provider-responses.model"),
+                "messages": reference("provider-messages.model")
             }
         }
     })
@@ -350,6 +351,51 @@ fn prepare_document() -> Value {
                 "condition": {"$parameter": "/supply_structured_enabled"},
                 "then": {"$parameter": "/supply_backup_enabled"},
                 "else": false
+            }
+        },
+        "main_model_slot": {
+            "$if": {
+                "condition": {"$parameter": "/supply_enabled"},
+                "then": "supply",
+                "else": {"$setting": "/model_protocol"}
+            }
+        },
+        "compaction_model_slot": {
+            "$if": {
+                "condition": {"$parameter": "/supply_compaction_with_backup"},
+                "then": "supply_backup",
+                "else": {
+                    "$if": {
+                        "condition": {"$parameter": "/supply_compaction_enabled"},
+                        "then": "supply",
+                        "else": {
+                            "$if": {
+                                "condition": {"$parameter": "/supply_enabled"},
+                                "then": "supply_main",
+                                "else": {"$setting": "/model_protocol"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "subagent_model_slot": {
+            "$if": {
+                "condition": {"$parameter": "/supply_subagent_with_backup"},
+                "then": "supply_backup",
+                "else": {
+                    "$if": {
+                        "condition": {"$parameter": "/supply_subagent_enabled"},
+                        "then": "supply",
+                        "else": {
+                            "$if": {
+                                "condition": {"$parameter": "/supply_enabled"},
+                                "then": "supply_main",
+                                "else": {"$setting": "/model_protocol"}
+                            }
+                        }
+                    }
+                }
             }
         }
     });
@@ -690,18 +736,15 @@ fn base_settings_schema() -> Value {
                     "list_files",
                     "search_files",
                     "run_command",
-                    "sdk_schema",
-                    "sdk_run_inspect",
-                    "sdk_work_list",
-                    "sdk_work_inspect",
-                    "sdk_work_targets",
-                    "sdk_work_attached_targets",
-                    "sdk_work_start",
-                    "sdk_work_wait",
-                    "sdk_work_control",
-                    "sdk_work_task",
-                    "sdk_module_template",
-                    "sdk_module_list"
+                    "nofy_schema",
+                    "nofy_run_list",
+                    "nofy_run_inspect",
+                    "nofy_run_start",
+                    "nofy_run_wait",
+                    "nofy_run_input",
+                    "nofy_run_control",
+                    "nofy_package_list",
+                    "nofy_package_init"
                 ]
             },
             "assembly_max_steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 32},
@@ -791,21 +834,13 @@ fn main() -> Result<()> {
                     "dependencies": {"messages": reference("coordination.messages")}
                 },
                 {
-                    "reference": reference("children"),
-                    "factory": "tool.compose",
-                    "config": {"packs": ["delegate", "assembly"]},
-                    "dependencies": {
-                        "delegate": reference("delegate.delegate"),
-                        "assembly": reference("assembly.tools")
-                    }
-                },
-                {
                     "reference": reference("main-tools"),
                     "factory": "tool.compose",
-                    "config": {"packs": ["messages", "human", "assembly"]},
+                    "config": {"packs": ["messages", "human", "delegate", "assembly"]},
                     "dependencies": {
                         "messages": reference("coordination.messages"),
                         "human": reference("human.tool"),
+                        "delegate": reference("delegate.delegate"),
                         "assembly": reference("assembly.tools")
                     }
                 },
@@ -826,14 +861,22 @@ fn main() -> Result<()> {
                     "dependencies": {"policy": reference("approval")}
                 },
                 {
-                    "reference": reference("sdk-tools"),
-                    "factory": "tool.sdk_authoring",
-                    "config": {}
-                },
-                {
-                    "reference": reference("sdk-work"),
-                    "factory": "tool.sdk_work",
-                    "config": {}
+                    "reference": reference("kernel-sdk"),
+                    "factory": "tool.kernel_sdk",
+                    "config": {
+                        "allow_operations": [
+                            "schema",
+                            "run.list",
+                            "run.inspect",
+                            "run.start",
+                            "run.wait",
+                            "run.input",
+                            "run.control",
+                            "package.list",
+                            "package.init"
+                        ],
+                        "attached_targets": ["task", "assemble"]
+                    }
                 }
             ],
             "programs": {
@@ -846,8 +889,7 @@ fn main() -> Result<()> {
                         "model": main_model_ref,
                         "tool_packs": [
                             reference("main-tools"),
-                            reference("sdk-tools"),
-                            reference("sdk-work"),
+                            reference("kernel-sdk"),
                             conditional("/workspace_enabled", reference("files.file-read")),
                             conditional("/workspace_enabled", reference("files.file-write")),
                             conditional("/workspace_enabled", reference("files.file-edit")),
@@ -857,7 +899,6 @@ fn main() -> Result<()> {
                             conditional("/command_enabled", reference("command.command"))
                         ],
                         "bindings": [
-                            reference("coordination.binding"),
                             conditional("/workspace_enabled", reference("files.cwd")),
                             reference("compaction.journal")
                         ],
@@ -926,7 +967,7 @@ fn main() -> Result<()> {
         "agent-foundation/agent-collaboration",
         "coordination",
         json!({}),
-        json!({"children": reference("children")}),
+        json!({}),
     )?;
     import_package(
         &mut system["module_imports"],

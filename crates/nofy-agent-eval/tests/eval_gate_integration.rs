@@ -394,12 +394,17 @@ impl TestHarness {
     async fn import_system(&self, doc: Value) -> String {
         let resp = self
             .http
-            .post(format!("{}/api/v1/import", self.url))
+            .post(format!("{}/api/v1/releases/deploy", self.url))
             .bearer_auth(ADMIN_TOKEN)
             .json(&json!({
-                "format": "nofy.deployment/v2",
-                "system": doc,
-                "runtime_sources": []
+                "mode": "publish",
+                "source": {
+                    "document": {
+                        "format": "nofy.deployment/v2",
+                        "system": doc,
+                        "runtime_sources": []
+                    }
+                }
             }))
             .send()
             .await
@@ -407,7 +412,7 @@ impl TestHarness {
         let status = resp.status();
         let body: Value = resp.json().await.unwrap();
         assert!(status.is_success(), "import failed ({status}): {body}");
-        body["bundle"]["digest"].as_str().unwrap().to_owned()
+        body["release"].as_str().unwrap().to_owned()
     }
 
     async fn apply_release(
@@ -417,29 +422,36 @@ impl TestHarness {
         release: &str,
         expected_generation: Option<u64>,
     ) -> Value {
+        let mut payload = json!({
+            "mode": "activate",
+            "idempotency_key": cmd_id,
+            "system": system,
+            "source": { "release": release }
+        });
+        if let Some(generation) = expected_generation {
+            payload["expected_revision"] = json!(generation.to_string());
+        }
         let resp = self
             .http
-            .post(format!("{}/api/v1/apply", self.url))
+            .post(format!("{}/api/v1/releases/deploy", self.url))
             .bearer_auth(ADMIN_TOKEN)
-            .json(&json!({
-                "command_id": cmd_id,
-                "system": system,
-                "release": release,
-                "expected_generation": expected_generation
-            }))
+            .json(&payload)
             .send()
             .await
             .unwrap();
         let status = resp.status();
         let body: Value = resp.json().await.unwrap();
         assert!(status.is_success(), "apply failed ({status}): {body}");
-        body
+        body["receipt"].clone()
     }
 
     async fn active_system(&self, system: &str) -> Value {
         let resp = self
             .http
-            .get(format!("{}/api/v1/systems/{system}/active", self.url))
+            .get(format!(
+                "{}/api/v1/releases?view=active&system={system}",
+                self.url
+            ))
             .bearer_auth(ADMIN_TOKEN)
             .send()
             .await
@@ -449,7 +461,8 @@ impl TestHarness {
             "active failed: {}",
             resp.status()
         );
-        resp.json().await.unwrap()
+        let body: Value = resp.json().await.unwrap();
+        body["active"].clone()
     }
 
     async fn submit_eval(&self, body: Value) -> (reqwest::StatusCode, Value) {
@@ -689,24 +702,19 @@ async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation()
     h.apply_release("init-1", "eval-sys", &base_rel, None).await;
 
     // Start an in-flight baseline session pinned to `base_rel`.
-    let session_req_json = serde_json::to_string(&json!({
-        "run_id": "sess-run-1",
-        "thread_id": "sess-thread-1",
-        "system": "eval-sys",
-        "release": base_rel,
-        "program": "main",
-        "input": { "text": "HOLD_INFLIGHT_SESSION", "attachments": [] }
-    }))
-    .unwrap();
     let sess_resp = h
         .http
-        .post(format!("{}/api/v1/sessions/start", h.url))
+        .post(format!("{}/api/v1/sessions/send", h.url))
         .bearer_auth(ADMIN_TOKEN)
         .json(&json!({
-            "command_id": "cmd-sess-start-1",
+            "idempotency_key": "cmd-sess-start-1",
             "session_id": "sess-base-1",
-            "expected_session_revision": null,
-            "request_json": session_req_json
+            "run_id": "sess-run-1",
+            "thread_id": "sess-thread-1",
+            "system": "eval-sys",
+            "release": base_rel,
+            "program": "main",
+            "text": "HOLD_INFLIGHT_SESSION"
         }))
         .send()
         .await
@@ -790,7 +798,7 @@ async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation()
         loop {
             let v: Value = h
                 .http
-                .get(format!("{}/api/v1/runs/sess-run-1", h.url))
+                .get(format!("{}/api/v1/runs/sess-run-1?view=result", h.url))
                 .bearer_auth(ADMIN_TOKEN)
                 .send()
                 .await
@@ -798,7 +806,7 @@ async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation()
                 .json()
                 .await
                 .unwrap();
-            if v["run"]["status"] == "closed" {
+            if v["job_status"] == "closed" {
                 break v;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -806,9 +814,9 @@ async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation()
     })
     .await
     .expect("in-flight baseline session turn must finish without interruption");
-    assert_eq!(run_view["execution"]["status"], "completed");
+    assert_eq!(run_view["status"], "completed");
     assert_eq!(
-        run_view["execution"]["outcome"]["Completed"]["output"],
+        run_view["outcome"]["output"],
         "OK:base:HOLD_INFLIGHT_SESSION"
     );
 
@@ -1757,14 +1765,18 @@ async fn test_8_concurrency_one_zero_deadlock_managed_sqlite_and_restart_recover
     let rh_rel = h.import_system(rh_doc).await;
     let plan_resp = h
         .http
-        .post(format!("{}/api/v1/runtime/storage/plan", h.url))
+        .post(format!("{}/api/v1/resources/inspect", h.url))
         .bearer_auth(ADMIN_TOKEN)
         .json(&json!({
-            "scope": "instance-runtime",
-            "target": {
-                "system": "rh-overlap-test",
-                "release": rh_rel,
-                "module": { "id": "overlap-history", "version": "1" }
+            "kind": "runtime_storage",
+            "action": "plan",
+            "params": {
+                "scope": "instance-runtime",
+                "target": {
+                    "system": "rh-overlap-test",
+                    "release": rh_rel,
+                    "module": { "id": "overlap-history", "version": "1" }
+                }
             }
         }))
         .send()

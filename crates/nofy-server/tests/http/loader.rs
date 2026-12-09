@@ -37,7 +37,12 @@ fn local_runtime() -> Value {
 async fn setup(path: &std::path::Path) -> (KernelHost, Serving, Value) {
     let kernel = host(path, Arc::new(AtomicUsize::new(0))).await;
     let server = serve(kernel.router()).await;
-    let probe = post(&server, "/api/v1/runtimes/probe", json!({})).await;
+    let probe = post(
+        &server,
+        "/api/v1/resources/inspect",
+        json!({"kind": "runtimes"}),
+    )
+    .await;
     assert_eq!(probe["enforced"], true);
     (kernel, server, local_runtime())
 }
@@ -57,12 +62,7 @@ fn run(release: &str, id: &str) -> Value {
     json!({"run_id":id,"thread_id":id,"system":"artifact-system","release":release,"program":"compute","parameters":{"n":7}})
 }
 fn output(value: &Value) -> Value {
-    let decoded: Value = serde_json::from_str(
-        value["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let decoded: Value = serde_json::from_str(completed_output(value)).unwrap();
     decoded.get("value").cloned().unwrap_or(decoded)
 }
 
@@ -74,9 +74,9 @@ async fn loader_rejects_invalid_packages_slots_bindings_and_tampered_metadata_wi
         let (status, _) = request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/artifacts",
+            "/api/v1/resources/apply",
             ADMIN,
-            json!({"schema_version":1,"files":{path:"pass"}}),
+            json!({"kind": "artifacts", "payload": {"schema_version": 1, "files": {path: "pass"}}}),
         )
         .await;
         assert!(status >= 400, "{path}: {status}");
@@ -89,43 +89,11 @@ async fn loader_rejects_invalid_packages_slots_bindings_and_tampered_metadata_wi
     ] {
         let mut source = document(&installed, json!({"bundle":package(2)}));
         source["modules"][2]["config"]["scratch_files"] = slots;
-        assert!(
-            request(
-                &server,
-                reqwest::Method::POST,
-                "/api/v1/validate",
-                ADMIN,
-                source
-            )
-            .await
-            .0 >= 400
-        );
+        assert!(validate_as(&server, ADMIN, source).await.0 >= 400);
     }
     let source = document(&installed, json!({"digest":"0".repeat(64)}));
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            source.clone()
-        )
-        .await
-        .0,
-        403
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            ADMIN,
-            source
-        )
-        .await
-        .0,
-        404
-    );
+    assert_eq!(publish_as(&server, PUBLISH, source.clone()).await.0, 403);
+    assert_eq!(validate_as(&server, ADMIN, source).await.0, 404);
     assert_eq!(
         request(
             &server,
@@ -152,24 +120,12 @@ async fn loader_rejects_invalid_packages_slots_bindings_and_tampered_metadata_wi
     );
     let mut legacy = document(&installed, json!({"bundle":package(2)}));
     legacy["modules"][1] = json!({"reference":{"id":"environment","version":"1"},"factory":"resource.process","config":{"runtime":{"id":"python","revision":"0".repeat(64)}}});
-    assert!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            ADMIN,
-            legacy
-        )
-        .await
-        .0 >= 400
-    );
+    assert!(validate_as(&server, ADMIN, legacy).await.0 >= 400);
     let mut broad = installed.clone();
     broad["paths"] = json!([{"path":"/","execute":true}]);
     assert!(
-        request(
+        validate_as(
             &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
             ADMIN,
             document(&broad, json!({"bundle":package(2)}))
         )
@@ -177,17 +133,12 @@ async fn loader_rejects_invalid_packages_slots_bindings_and_tampered_metadata_wi
         .0 >= 400
     );
     // An optional Loader failure must not poison unrelated systems.
-    post(
-        &server,
-        "/api/v1/validate",
-        json!(super::document("http://127.0.0.1:9")),
-    )
-    .await;
+    validate_doc(&server, json!(super::document("http://127.0.0.1:9"))).await;
     assert_eq!(
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases?view=publications",
             VIEW,
             Value::Null
         )
@@ -227,20 +178,33 @@ async fn artifact_process_loader_runs_versions_without_restarting_and_exports_a_
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/artifacts",
+            "/api/v1/resources/apply",
             VIEW,
-            bundle.clone()
+            json!({"kind": "artifacts", "payload": bundle.clone()})
         )
         .await
         .0,
         403
     );
-    let artifact = post(&server, "/api/v1/artifacts", bundle.clone()).await;
-    assert_eq!(artifact, post(&server, "/api/v1/artifacts", bundle).await);
+    let artifact = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": bundle.clone()}),
+    )
+    .await;
+    assert_eq!(
+        artifact,
+        post(
+            &server,
+            "/api/v1/resources/apply",
+            json!({"kind": "artifacts", "payload": bundle})
+        )
+        .await
+    );
     let source = document(&installed, json!({"digest":artifact["digest"]}));
-    let prepared = post(&server, "/api/v1/validate", source.clone()).await;
+    let prepared = validate_doc(&server, source.clone()).await;
     assert!(
-        prepared["document"]["modules"]
+        prepared["bundle"]["document"]["modules"]
             .to_string()
             .contains("from helper import compute")
     );
@@ -258,50 +222,51 @@ async fn artifact_process_loader_runs_versions_without_restarting_and_exports_a_
             .count(),
         0
     );
-    let publication = post(&server, "/api/v1/import", source.clone()).await;
-    let release = publication["bundle"]["digest"].as_str().unwrap();
-    assert_eq!(
-        post(&server, "/api/v1/validate", source).await["digest"],
-        release
-    );
+    let publication = publish_doc(&server, source.clone()).await;
+    let release = publication["release"].as_str().unwrap();
+    assert_eq!(validate_doc(&server, source).await["release"], release);
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
     let worker_kernel = kernel.clone();
     let worker = tokio::spawn(async move { worker_kernel.run_worker(shutdown, 2).await.unwrap() });
     post(&server, "/api/v1/runs", run(release, "one")).await;
     let one = outcome(&server, "one").await;
-    assert_eq!(one["execution"]["status"], "completed", "{one}");
+    assert_eq!(one["status"], "completed", "{one}");
     assert_eq!(output(&one)["result"], 14);
     post(&server, "/api/v1/runs", run(release, "one")).await;
-    assert_eq!(one["execution"], outcome(&server, "one").await["execution"]);
-    let changed = post(&server, "/api/v1/artifacts", package(3)).await;
-    let second = post(
+    assert_eq!(one, outcome(&server, "one").await);
+    let changed = post(
         &server,
-        "/api/v1/import",
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": package(3)}),
+    )
+    .await;
+    let second = publish_doc(
+        &server,
         document(&installed, json!({"digest":changed["digest"]})),
     )
     .await;
     post(
         &server,
         "/api/v1/runs",
-        run(second["bundle"]["digest"].as_str().unwrap(), "two"),
+        run(second["release"].as_str().unwrap(), "two"),
     )
     .await;
     let two = outcome(&server, "two").await;
-    assert_eq!(two["execution"]["status"], "completed", "{two}");
+    assert_eq!(two["status"], "completed", "{two}");
     assert_eq!(output(&two)["result"], 21);
     post(&server, "/api/v1/runs", run(release, "old")).await;
     assert_eq!(output(&outcome(&server, "old").await)["result"], 14);
     let target = tempfile::tempdir().unwrap();
     let (other, remote, _) = setup(target.path()).await;
-    let imported = post(&remote, "/api/v1/import", publication["bundle"].clone()).await;
-    assert_eq!(imported["bundle"]["digest"], release);
+    let imported = publish_doc(&remote, publication["bundle"].clone()).await;
+    assert_eq!(imported["release"], release);
     let admitted = request(
         &remote,
-        reqwest::Method::GET,
-        "/api/v1/artifacts",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "artifacts"}),
     )
     .await
     .1;
@@ -380,7 +345,7 @@ print(json.dumps(result))
         json!({"bundle":{"schema_version":1,"files":{"main.py":script}}}),
     );
     source["modules"][2]["config"]["scratch_files"] = json!(["scratch-result"]);
-    let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
+    let release = publish_doc(&server, source).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -389,7 +354,7 @@ print(json.dumps(result))
     let worker = tokio::spawn(async move { kernel.run_worker(signal, 1).await.unwrap() });
     post(&server, "/api/v1/runs", run(&release, "isolation")).await;
     let value = outcome(&server, "isolation").await;
-    assert_eq!(value["execution"]["status"], "completed", "{value}");
+    assert_eq!(value["status"], "completed", "{value}");
     let out = output(&value);
     for name in [
         "read",

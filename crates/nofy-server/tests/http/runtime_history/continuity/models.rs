@@ -1,19 +1,27 @@
 use super::*;
 
 async fn targets(server: &Serving, target: &str) -> Value {
-    let mut url =
-        reqwest::Url::parse(&format!("{}/api/v1/runs/root/recovery/models", server.url)).unwrap();
-    url.query_pairs_mut().append_pair("target_run_id", target);
-    let response = reqwest::Client::new()
-        .get(url)
-        .bearer_auth(VIEW)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let value: Value = response.json().await.unwrap();
+    let (status, value) = request(
+        server,
+        reqwest::Method::GET,
+        "/api/v1/runs/root?view=recovery",
+        VIEW,
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, 200, "{value}");
-    value
+    let items: Vec<Value> = value["reconciliation"]["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            entry["ticket"]["target_run_id"]
+                .as_str()
+                .is_none_or(|id| id == target)
+        })
+        .collect();
+    Value::Array(items)
 }
 #[tokio::test]
 async fn original_root_and_child_model_tickets_preserve_claims_and_history_across_migration_in_both_budget_modes()
@@ -102,18 +110,17 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
             let server = serve(host.router()).await;
             expired_leases(&host).await;
             pause_original(&host, "model-evidence").await;
-            let paused = read(&server, "/api/v1/runs/root").await;
-            assert_eq!(paused["execution"]["status"], "paused");
+            let paused = read(&server, "/api/v1/runs/root?view=result").await;
+            assert_eq!(paused["status"], "paused");
             let target = if child {
-                paused["children"]
-                    .as_array()
+                host.store()
+                    .children("root")
+                    .await
                     .unwrap()
-                    .iter()
-                    .find(|c| c["kind"] == "agent")
-                    .unwrap()["run_id"]
-                    .as_str()
+                    .into_iter()
+                    .find(|c| c.kind.as_deref() == Some("agent"))
                     .unwrap()
-                    .to_owned()
+                    .run_id
             } else {
                 "root".into()
             };
@@ -144,26 +151,32 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
                 },
                 ..Default::default()
             };
-            let command = json!({"command_id":"original-model-proof","run_id":"root","command":{"kind":"reconcile_model","receipt":{"ticket":page[0]["ticket"],"result":{"kind":"completed","response":response}}}});
-            let accepted = post(&server, "/api/v1/actions", command.clone()).await;
+            let command = json!({
+                "action": "reconcile",
+                "reconcile_kind": "model",
+                "idempotency_key": "original-model-proof",
+                "receipt": {
+                    "ticket": page[0]["ticket"],
+                    "result": {"kind": "completed", "response": response}
+                }
+            });
+            let accepted =
+                post(&server, "/api/v1/runs/root/control", command.clone()).await["record"].clone();
             assert_eq!(accepted["finished"], false);
             let storage = storage(&server, &dir.path().join("external")).await;
             relocate(&host, &server, &storage, false, "model-forward").await;
             assert_eq!(targets(&server, &target).await, page);
             assert_eq!(budget(&host, &scope).await, before);
             assert_eq!(
-                read(&server, "/api/v1/actions/original-model-proof").await,
+                read(&server, "/api/v1/runs/root?action_id=original-model-proof").await,
                 accepted
             );
             assert_eq!(initial.load(Ordering::SeqCst), 1);
             assert_eq!(effects.load(Ordering::SeqCst), 0);
             let (stop, worker) = start(&host);
-            let receipt = action_result(&server, "original-model-proof").await;
+            let receipt = action_result(&server, "root", "original-model-proof").await;
             assert!(receipt["error"].is_null(), "{receipt}");
-            assert_eq!(
-                outcome(&server, "root").await["execution"]["status"],
-                "completed"
-            );
+            assert_eq!(outcome(&server, "root").await["status"], "completed");
             assert!(
                 targets(&server, &target)
                     .await
@@ -190,10 +203,16 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
                         >= page[0]["reserved"]["output_tokens"].as_u64().unwrap()
                 );
             }
-            let completed = read(&server, "/api/v1/runs/root").await;
+            let completed = read(&server, "/api/v1/runs/root?view=result").await;
             relocate(&host, &server, &storage, true, "model-reverse").await;
-            assert_eq!(read(&server, "/api/v1/runs/root").await, completed);
-            assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+            assert_eq!(
+                read(&server, "/api/v1/runs/root?view=result").await,
+                completed
+            );
+            assert_eq!(
+                post(&server, "/api/v1/runs/root/control", command).await["record"],
+                receipt
+            );
             assert_eq!(initial.load(Ordering::SeqCst), 1);
             assert_eq!(effects.load(Ordering::SeqCst), 1);
             finish.cancel();
@@ -270,10 +289,11 @@ async fn uncertain_model_process() {
         .registry()
         .clone();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"].clone();
+    let release = publish_doc(&server, document).await["release"].clone();
     let mut run = json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"});
     if !child {
-        run["input"] = json!({"text":"continue","attachments":[]});
+        run["text"] = json!("continue");
+        run["attachments"] = json!([]);
     }
     post(&server, "/api/v1/runs", run).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())

@@ -1,5 +1,5 @@
 //! Layer 4 `nofy-server` HTTP integration tests covering upper-layer extensions
-//! (`MemoryExtension`, `AuthoringExtension`, `WorkAndSdkExtension`), loader/image
+//! (`MemoryExtension`, `AuthoringExtension`, `KernelSdkExtension`), loader/image
 //! binary workflows, native capabilities, and runtime history binary restarts.
 
 use axum::{
@@ -215,18 +215,18 @@ fn worker_probe() -> &'static nofy_isolation::Probe {
                     let dir = tempfile::tempdir().unwrap();
                     let host = unbound_host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
                     let server = serve(host.router()).await;
-                    let (_, modules) = request(
+                    let (_, protocol) = request(
                         &server,
                         reqwest::Method::GET,
-                        "/api/v1/modules",
+                        "/api/v1/protocol",
                         VIEW,
                         Value::Null,
                     )
                     .await;
                     nofy_test_support::probe_from_report(
-                        &modules["development"]["worker_isolation"],
+                        &protocol["capabilities"]["worker_isolation"],
                     )
-                    .expect("discovery reports the worker isolation probe")
+                    .expect("protocol discovery reports the worker isolation probe")
                 })
         })
         .join()
@@ -278,15 +278,7 @@ async fn request(
     token: &str,
     body: Value,
 ) -> (u16, Value) {
-    let payload = if matches!(path, "/api/v1/validate" | "/api/v1/import")
-        && body.get("format").is_none()
-        && body.get("schema_version").is_some()
-    {
-        v2(body)
-    } else {
-        body
-    };
-    request_raw(server, method, path, token, payload).await
+    request_raw(server, method, path, token, body).await
 }
 
 async fn post(server: &Serving, path: &str, body: Value) -> Value {
@@ -295,61 +287,50 @@ async fn post(server: &Serving, path: &str, body: Value) -> Value {
     value
 }
 
+async fn validate_as(server: &Serving, token: &str, doc: Value) -> (u16, Value) {
+    request(
+        server,
+        reqwest::Method::POST,
+        "/api/v1/releases/check",
+        token,
+        json!({"mode": "validate", "source": {"document": doc}}),
+    )
+    .await
+}
+
+async fn validate_doc(server: &Serving, doc: Value) -> Value {
+    let (status, value) = validate_as(server, ADMIN, doc).await;
+    assert!((200..300).contains(&status), "{status}: {value}");
+    value
+}
+
+async fn publish_as(server: &Serving, token: &str, doc: Value) -> (u16, Value) {
+    request(
+        server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        token,
+        json!({"mode": "publish", "source": {"document": doc}}),
+    )
+    .await
+}
+
+async fn publish_doc(server: &Serving, doc: Value) -> Value {
+    let (status, value) = publish_as(server, ADMIN, doc).await;
+    assert!((200..300).contains(&status), "{status}: {value}");
+    value
+}
+
 async fn import(server: &Serving, document: &SystemDocument) -> String {
-    post(server, "/api/v1/import", v2(json!(document))).await["bundle"]["digest"]
+    publish_doc(server, json!(document)).await["release"]
         .as_str()
         .unwrap()
         .into()
 }
 
-fn session_origin(value: &Value) -> Value {
-    let native: Value = serde_json::from_str(
-        value["native_view_json"]
-            .as_str()
-            .expect("native session JSON"),
-    )
-    .unwrap();
-    native["session"].clone()
-}
-
-fn session_turn_items(value: &Value) -> Value {
-    Value::Array(
-        value["turns_json"]
-            .as_array()
-            .expect("lossless turn page")
-            .iter()
-            .map(|v| serde_json::from_str(v.as_str().expect("native turn JSON")).unwrap())
-            .collect(),
-    )
-}
-
-fn run_diagnostics(value: &Value) -> Value {
-    let outcome = &value["execution"]["outcome"];
-    let pause = &outcome["Paused"]["reason"];
-    let children = value["children"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|child| {
-            json!({
-                "id": child["run_id"],
-                "kind": child["kind"],
-                "status": child["status"],
-                "node": child["node_id"],
-                "error": child["error"],
-            })
-        })
-        .collect::<Vec<_>>();
-    json!({
-        "queue_status": value["run"]["status"],
-        "execution_status": value["execution"]["status"],
-        "outcome_kind": outcome.as_object().map(|map| map.keys().collect::<Vec<_>>()),
-        "pause_kind": pause["kind"],
-        "event_id": pause["event_id"],
-        "hook_identity_bytes": pause["hook"].as_str().map(str::len),
-        "error": value["execution"]["error"],
-        "children": children,
-    })
+fn completed_output(result: &Value) -> &str {
+    assert_eq!(result["status"], "completed", "{result}");
+    result["outcome"]["output"].as_str().unwrap()
 }
 
 async fn outcome(server: &Serving, id: &str) -> Value {
@@ -358,13 +339,13 @@ async fn outcome(server: &Serving, id: &str) -> Value {
             let (status, value) = request(
                 server,
                 reqwest::Method::GET,
-                &format!("/api/v1/runs/{id}"),
+                &format!("/api/v1/runs/{id}?view=result"),
                 ADMIN,
                 Value::Null,
             )
             .await;
             assert_eq!(status, 200, "{value}");
-            if value["execution"]["status"] != "running" && !value["execution"].is_null() {
+            if value["status"].is_string() && value["status"] != "running" {
                 return value;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -375,21 +356,26 @@ async fn outcome(server: &Serving, id: &str) -> Value {
 }
 
 fn run(release: &str, id: &str) -> Value {
-    json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":"chat","input":{"text":"hello","attachments":[]}})
+    json!({"run_id":id,"thread_id":id,"system":"portable-assistant","release":release,"program":"chat","text":"hello","attachments":[]})
 }
 
-async fn action_result(server: &Serving, id: &str) -> Value {
-    action_result_within(server, id, Duration::from_secs(15)).await
+async fn action_result(server: &Serving, run_id: &str, id: &str) -> Value {
+    action_result_within(server, run_id, id, Duration::from_secs(15)).await
 }
 
-async fn action_result_within(server: &Serving, id: &str, deadline: Duration) -> Value {
+async fn action_result_within(
+    server: &Serving,
+    run_id: &str,
+    id: &str,
+    deadline: Duration,
+) -> Value {
     let mut last = Value::Null;
     let settled = tokio::time::timeout(deadline, async {
         loop {
             last = request(
                 server,
                 reqwest::Method::GET,
-                &format!("/api/v1/actions/{id}"),
+                &format!("/api/v1/runs/{run_id}?action_id={id}"),
                 ADMIN,
                 Value::Null,
             )

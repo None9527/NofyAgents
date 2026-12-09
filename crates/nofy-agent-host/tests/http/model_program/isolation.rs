@@ -156,10 +156,10 @@ async fn model_status_is_read_only_metadata_without_work_or_private_configuratio
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/models/status",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             &execute,
-            Value::Null
+            json!({"kind":"models"})
         )
         .await
         .0,
@@ -167,10 +167,10 @@ async fn model_status_is_read_only_metadata_without_work_or_private_configuratio
     );
     let (status, metadata) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/models/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind":"models"}),
     )
     .await;
     assert_eq!(status, 200);
@@ -366,7 +366,7 @@ async fn intermediate_allocation_and_timeout_are_rejected_in_process_and_host_re
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/modules",
+            "/api/v1/protocol?include_details=true",
             VIEW,
             Value::Null
         )

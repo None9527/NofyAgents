@@ -325,18 +325,21 @@ async fn external_workspace_source_update_keeps_resource_versions_and_applies_an
     }
     add_file_entries(&mut first["system"]);
     add_file_entries(&mut next["system"]);
-    let one = post(&server, "/api/v1/import", first).await["bundle"]["digest"]
+    let one = publish_doc(&server, first).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
-    let two = post(&server, "/api/v1/import", next).await["bundle"]["digest"]
+    let two = publish_doc(&server, next).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
     assert_ne!(one, two);
-    let activate = json!({"command_id":"files-first","system":"workspace-files","release":one,"expected_generation":null});
-    let receipt = post(&server, "/api/v1/apply", activate.clone()).await;
-    assert_eq!(post(&server, "/api/v1/apply", activate).await, receipt);
+    let activate = json!({"mode":"activate","idempotency_key":"files-first","system":"workspace-files","source":{"release":one}});
+    let receipt = post(&server, "/api/v1/releases/deploy", activate.clone()).await;
+    assert_eq!(
+        post(&server, "/api/v1/releases/deploy", activate).await,
+        receipt
+    );
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker_kernel = kernel.clone();
@@ -356,15 +359,18 @@ async fn external_workspace_source_update_keeps_resource_versions_and_applies_an
     );
     let diff = post(
         &server,
-        "/api/v1/plan",
-        json!({"system":"workspace-files","release":two}),
+        "/api/v1/releases/check",
+        json!({"mode":"plan","system":"workspace-files","source":{"release":two}}),
     )
     .await;
-    assert!(!diff["changes"].as_array().unwrap().is_empty(), "{diff}");
+    assert!(
+        !diff["diff"]["changes"].as_array().unwrap().is_empty(),
+        "{diff}"
+    );
     post(
         &server,
-        "/api/v1/apply",
-        json!({"command_id":"files-next","system":"workspace-files","release":two,"expected_generation":1}),
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","idempotency_key":"files-next","system":"workspace-files","source":{"release":two},"expected_revision":"1"}),
     )
     .await;
     assert_eq!(
@@ -380,18 +386,23 @@ async fn external_workspace_source_update_keeps_resource_versions_and_applies_an
         )["edition"],
         "two"
     );
-    post(&server, "/api/v1/apply", json!({"command_id":"files-rollback","system":"workspace-files","release":one,"expected_generation":2})).await;
+    post(
+        &server,
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","rollback":true,"idempotency_key":"files-rollback","system":"workspace-files","source":{"release":one},"expected_revision":"2"}),
+    )
+    .await;
     let active = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/systems/workspace-files/active",
+        "/api/v1/releases?system=workspace-files",
         VIEW,
         Value::Null,
     )
     .await;
     assert_eq!(active.0, 200, "{}", active.1);
-    assert_eq!(active.1["release"], one);
-    assert_eq!(active.1["generation"], 3);
+    assert_eq!(active.1["active"]["release"], one);
+    assert_eq!(active.1["active"]["generation"], 3);
     assert!(
         successful(
             &file_run(
@@ -451,63 +462,50 @@ async fn file_run(server: &Serving, release: &str, id: &str, tool: &str, input: 
 }
 
 async fn approve(server: &Serving, id: &str) -> Value {
-    let (status, approvals) = request(
+    let (status, recovery) = request(
         server,
         reqwest::Method::GET,
-        &format!("/api/v1/runs/{id}/approvals"),
+        &format!("/api/v1/runs/{id}?view=recovery"),
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(approvals.as_array().unwrap().len(), 1, "{approvals}");
-    let approval = &approvals[0];
-    let mut forged = approval.clone();
-    forged["call"]["arguments"] = json!({"path":"other.txt"});
+    assert_eq!(status, 200, "{recovery}");
+    let approvals = recovery["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1, "{recovery}");
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap();
     assert_eq!(
         request(
             server,
             reqwest::Method::POST,
-            &format!("/api/v1/runs/{id}/approvals"),
+            &format!("/api/v1/runs/{id}/control"),
             ADMIN,
-            json!({"request":forged,"allow":true})
+            json!({"action": "approve", "approval_id": "apr_0000000000000000", "allow": true})
         )
         .await
         .0,
-        409
+        404
     );
-    assert_eq!(
-        request(
-            server,
-            reqwest::Method::POST,
-            &format!("/api/v1/runs/{id}/approvals"),
-            ADMIN,
-            json!({"request":approval,"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
+    post(
+        server,
+        &format!("/api/v1/runs/{id}/control"),
+        json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": false}),
+    )
+    .await;
     let command = format!("resume-{id}");
     post(
         server,
-        "/api/v1/actions",
-        json!({"run_id":id,"command_id":command,
-        "command":{"kind":"resume"}}),
+        &format!("/api/v1/runs/{id}/control"),
+        json!({"action": "resume", "idempotency_key": command}),
     )
     .await;
-    let receipt = action_result(server, &command).await;
+    let receipt = action_result(server, id, &command).await;
     assert!(receipt["error"].is_null(), "{receipt}");
     settled(server, id).await
 }
 
 fn successful(record: &Value) -> Value {
-    assert_eq!(
-        record["execution"]["status"],
-        "completed",
-        "{}",
-        run_diagnostics(record)
-    );
+    assert_eq!(record["status"], "completed", "{record}");
     let value = output(record);
     assert_eq!(value["ok"], true, "{value}");
     value["result"].clone()
@@ -545,14 +543,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
     // These diagnostic entry points reuse the exact packed modules/floor, not a
     // second preset or a separate filesystem implementation.
     add_file_entries(&mut deployment["system"]);
-    let (status, preview) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        deployment.clone(),
-    )
-    .await;
+    let (status, preview) = validate_as(&server, VIEW, deployment.clone()).await;
     assert_eq!(status, 200, "{preview}");
     assert_eq!(
         repository.requests(),
@@ -564,7 +555,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         Err(nofy_agent_host::HostError::NotFound)
     ));
     assert!(!project.path().join("created.txt").exists());
-    let imported = post(&server, "/api/v1/import", deployment.clone()).await;
+    let imported = publish_doc(&server, deployment.clone()).await;
     assert_eq!(
         repository.requests(),
         1,
@@ -574,11 +565,8 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         serde_json::to_value(kernel.loader().images.get(&image_digest).unwrap().manifest).unwrap(),
         serde_json::to_value(&image.manifest).unwrap()
     );
-    let release = imported["bundle"]["digest"].as_str().unwrap().to_owned();
-    assert_eq!(
-        post(&server, "/api/v1/import", deployment).await["bundle"]["digest"],
-        release
-    );
+    let release = imported["release"].as_str().unwrap().to_owned();
+    assert_eq!(publish_doc(&server, deployment).await["release"], release);
     assert_eq!(
         repository.requests(),
         1,
@@ -601,12 +589,12 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/files-read/approvals",
+            "/api/v1/runs/files-read?view=recovery",
             VIEW,
             Value::Null
         )
         .await
-        .1,
+        .1["approvals"],
         json!([])
     );
     let paused = file_run(
@@ -617,12 +605,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         json!({"path":"created.txt","content":"first\r\n","expected_sha256":null}),
     )
     .await;
-    assert_eq!(
-        paused["execution"]["status"],
-        "paused",
-        "{}",
-        run_diagnostics(&paused)
-    );
+    assert_eq!(paused["status"], "paused", "{paused}");
     assert!(!project.path().join("created.txt").exists());
     stop.cancel();
     worker.await.unwrap();
@@ -632,13 +615,13 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
     let restored = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/files-create",
+        "/api/v1/runs/files-create?view=result",
         VIEW,
         Value::Null,
     )
     .await
     .1;
-    assert_eq!(restored["execution"], paused["execution"]);
+    assert_eq!(restored, paused);
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker_kernel = kernel.clone();
@@ -658,7 +641,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         "edits":[{"old_text":"first","new_text":"second","expected_count":1}]}),
     )
     .await;
-    assert_eq!(edited["execution"]["status"], "paused");
+    assert_eq!(edited["status"], "paused");
     successful(&approve(&server, "files-edit").await);
     assert_eq!(
         std::fs::read(project.path().join("created.txt")).unwrap(),
@@ -689,7 +672,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         json!({"path":"nested/deeper"}),
     )
     .await;
-    assert_eq!(directory["execution"]["status"], "paused");
+    assert_eq!(directory["status"], "paused");
     successful(&approve(&server, "files-mkdir").await);
     assert!(project.path().join("nested/deeper").is_dir());
     let listed = file_run(
@@ -745,12 +728,12 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/files-create",
+            "/api/v1/runs/files-create?view=result",
             VIEW,
             Value::Null
         )
         .await
-        .1["execution"]["status"],
+        .1["status"],
         "completed"
     );
     stop.cancel();

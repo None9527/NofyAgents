@@ -136,7 +136,7 @@ jobs:
       - name: Build the nofy command line
         run: cargo build --locked -p nofy-cli
       - name: Test the portable crates
-        run: cargo test --locked --no-fail-fast -p nofy-protocol -p nofy-agent-project -p nofy-agent-client -p nofy-agent-mcp -p nofy-isolation -p nofy-fs -p nofy-tool
+        run: cargo test --locked --no-fail-fast -p nofy-protocol -p nofy-agent-project -p nofy-agent-client -p nofy-isolation -p nofy-fs -p nofy-tool
       # Needs the command line only, not a kernel: the same source directory must
       # collect to the same package on every platform.
       - name: Test the command line without a kernel

@@ -131,9 +131,128 @@ impl KernelContext {
         }
     }
 
-    /// Inspect a managed run using the kernel's canonical view projection.
-    pub async fn inspect_run(&self, id: &str, full: bool) -> Result<Value> {
-        inspect_run(&self.host.store, id, full).await
+    /// Return a cycle-free weak handle to this [`KernelContext`] for long-lived
+    /// factories owned by an extension.
+    pub fn downgrade(&self) -> WeakKernelContext {
+        WeakKernelContext {
+            host: Arc::downgrade(&self.host),
+        }
+    }
+
+    /// Inspect a managed run using the kernel's canonical bounded view projection.
+    pub async fn inspect_run(
+        &self,
+        id: &str,
+        view: nofy_protocol::RunInspectView,
+    ) -> Result<Value> {
+        inspect_run(&self.host.store, id, view).await
+    }
+
+    /// Resolve a managed project identifier into a [`SystemDocument`] via mounted extensions.
+    pub async fn resolve_project_document(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<SystemDocument>> {
+        self.host.resolve_project_document(project_id).await
+    }
+
+    /// Collect optional discovery metadata contributed by mounted extensions.
+    pub async fn describe_extensions_metadata(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<serde_json::Map<String, Value>> {
+        self.host.describe_extensions_metadata(headers).await
+    }
+
+    /// Query mounted extensions to resolve a schema request (`preset`, `package`, etc.).
+    pub async fn resolve_extension_schema(
+        &self,
+        headers: &axum::http::HeaderMap,
+        request: &nofy_protocol::SchemaInput,
+    ) -> Result<Option<Value>> {
+        self.host.resolve_extension_schema(headers, request).await
+    }
+
+    /// Delegate a resource inspect/apply request to the first matching extension.
+    pub async fn handle_extension_resource(
+        &self,
+        headers: &axum::http::HeaderMap,
+        apply: bool,
+        request: &Value,
+    ) -> Result<Option<Value>> {
+        self.host
+            .handle_extension_resource(headers, apply, request)
+            .await
+    }
+
+    /// Resolve any `schema` request (`operation`, `factory`, or extension-backed `preset`/`package`) in-process.
+    pub async fn schema_for_request(
+        &self,
+        headers: &axum::http::HeaderMap,
+        request: &nofy_protocol::SchemaInput,
+    ) -> Result<Value> {
+        crate::api::schema_for_request(&self.host, headers, request).await
+    }
+
+    /// Start a standalone or session-scoped background run in-process.
+    pub async fn start_run_in_process(
+        &self,
+        input: nofy_protocol::RunStartInput,
+        parent_session_id: Option<String>,
+        parent_run_id: Option<String>,
+        caller: Option<nofy_agent_runtime::supervisor::WorkCaller>,
+    ) -> Result<Value> {
+        crate::api::start_run_in_process(
+            &self.host,
+            input,
+            parent_session_id,
+            parent_run_id,
+            caller,
+        )
+        .await
+    }
+
+    /// List managed runs or work-tree nodes in-process.
+    pub async fn list_runs_in_process(&self, input: nofy_protocol::RunListInput) -> Result<Value> {
+        crate::api::list_runs_in_process(&self.host, input).await
+    }
+
+    /// Wait for run events, work-tree changes, or terminal settlement in-process.
+    pub async fn wait_run_in_process(&self, input: nofy_protocol::RunWaitInput) -> Result<Value> {
+        crate::api::wait_run_in_process(&self.host, input).await
+    }
+
+    /// Deliver durable steer, follow-up, or host-tool input to an active run in-process.
+    pub async fn send_run_input_in_process(
+        &self,
+        input: nofy_protocol::RunInputRequest,
+    ) -> Result<Value> {
+        crate::api::send_run_input_in_process(&self.host, input).await
+    }
+
+    /// Execute one of the 8 canonical run control actions in-process.
+    pub async fn control_run_in_process(
+        &self,
+        input: nofy_protocol::RunControlInput,
+        caller: Option<nofy_agent_runtime::supervisor::WorkCaller>,
+    ) -> Result<Value> {
+        crate::api::control_run_in_process(&self.host, input, caller).await
+    }
+}
+
+/// Cycle-free weak handle to [`KernelContext`] held by extension-owned factories.
+#[derive(Clone, Default)]
+pub struct WeakKernelContext {
+    host: std::sync::Weak<KernelHost>,
+}
+
+impl WeakKernelContext {
+    pub fn upgrade(&self) -> Result<KernelContext> {
+        let host = self
+            .host
+            .upgrade()
+            .ok_or_else(|| HostError::Unavailable("host stopped".into()))?;
+        Ok(KernelContext { host })
     }
 }
 
@@ -159,13 +278,12 @@ impl AdmissionGate {
     }
 }
 
-/// Inspect a managed run using the kernel's canonical view projection.
-pub async fn inspect_run(store: &SqliteStore, id: &str, full: bool) -> Result<Value> {
-    let view = if full {
-        crate::api::RunView::Full
-    } else {
-        crate::api::RunView::Status
-    };
+/// Inspect a managed run using the kernel's canonical bounded view projection.
+pub async fn inspect_run(
+    store: &SqliteStore,
+    id: &str,
+    view: nofy_protocol::RunInspectView,
+) -> Result<Value> {
     crate::api::inspect_run(store, id, view).await
 }
 
@@ -218,11 +336,11 @@ pub struct ExtensionLifecycle {
     pub managed_sqlite_files: Vec<PathBuf>,
 }
 
-/// Minimal 6-hook microkernel extension contract.
+/// Microkernel extension contract.
 ///
 /// Upper-layer services (`MemoryExtension`, `AuthoringExtension`,
-/// `SessionTitleExtension`, `WorkAndSdkExtension`) attach cleanly to
-/// [`KernelHost`] without reverse dependencies from the microkernel.
+/// `SessionTitleExtension`, `EvalGateExtension`, `KernelSdkExtension`) attach
+/// cleanly to [`KernelHost`] without reverse dependencies from the microkernel.
 #[async_trait::async_trait]
 pub trait HostExtension: Send + Sync + 'static {
     /// Stable identifier for this extension (unique within a host).
@@ -251,6 +369,37 @@ pub trait HostExtension: Send + Sync + 'static {
     /// Optionally resolve a managed project identifier into a [`SystemDocument`]
     /// without coupling the microkernel to project storage formats.
     async fn resolve_project_document(&self, _project_id: &str) -> Result<Option<SystemDocument>> {
+        Ok(None)
+    }
+
+    /// Optionally contribute discovery metadata fields to `GET /api/v1/protocol`.
+    async fn describe_metadata(
+        &self,
+        _ctx: &KernelContext,
+        _headers: &axum::http::HeaderMap,
+    ) -> Result<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
+
+    /// Optionally resolve a schema lookup (`preset`, `package`, etc.) for `POST /api/v1/schema`.
+    async fn resolve_schema(
+        &self,
+        _ctx: &KernelContext,
+        _headers: &axum::http::HeaderMap,
+        _request: &nofy_protocol::SchemaInput,
+    ) -> Result<Option<Value>> {
+        Ok(None)
+    }
+
+    /// Optionally handle a resource inspect (`apply == false`) or apply (`apply == true`)
+    /// request routed through `/api/v1/resources/{inspect,apply}`.
+    async fn handle_resource(
+        &self,
+        _ctx: &KernelContext,
+        _headers: &axum::http::HeaderMap,
+        _apply: bool,
+        _request: &Value,
+    ) -> Result<Option<Value>> {
         Ok(None)
     }
 }

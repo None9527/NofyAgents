@@ -180,16 +180,25 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
 
     let http = reqwest::Client::new();
     let imported: Value = http
-        .post(format!("{url}/api/v1/import"))
+        .post(format!("{url}/api/v1/releases/deploy"))
         .bearer_auth(TOKEN)
-        .json(&json!({"format": "nofy.deployment/v2", "system": document, "runtime_sources": []}))
+        .json(&json!({
+            "mode": "publish",
+            "source": {
+                "document": {
+                    "format": "nofy.deployment/v2",
+                    "system": document,
+                    "runtime_sources": []
+                }
+            }
+        }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let release = imported["bundle"]["digest"].as_str().unwrap().to_string();
+    let release = imported["release"].as_str().unwrap().to_string();
 
     let stop = CancellationToken::new();
     let worker_host = host.clone();
@@ -217,7 +226,7 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
         let result = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let view: Value = http
-                    .get(format!("{url}/api/v1/runs/{run_id}"))
+                    .get(format!("{url}/api/v1/runs/{run_id}?view=result"))
                     .bearer_auth(TOKEN)
                     .send()
                     .await
@@ -225,7 +234,7 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
                     .json()
                     .await
                     .unwrap();
-                if !view["execution"].is_null() && view["execution"]["status"] != "running" {
+                if view["status"].is_string() && view["status"] != "running" {
                     break view;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -233,12 +242,10 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
         })
         .await
         .unwrap();
-        assert_eq!(result["execution"]["status"], "completed", "{result}");
-        assert!(
-            result.to_string().contains(&format!("\"echo\":{index}"))
-                || result.to_string().contains(&format!("\"echo\": {index}")),
-            "{result}"
-        );
+        assert_eq!(result["status"], "completed", "{result}");
+        let parsed_output: Value =
+            serde_json::from_str(result["outcome"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_output["value"]["echo"], index, "{result}");
     }
 
     let sessions_dir = state_dir.join("loader/process-sessions");
@@ -313,7 +320,7 @@ async fn sigterm_triggers_graceful_shutdown_without_orphans() {
 
         let http = reqwest::Client::new();
         let status = http
-            .get(format!("{url}/api/v1/catalog"))
+            .get(format!("{url}/api/v1/protocol"))
             .bearer_auth(TOKEN)
             .send()
             .await
@@ -337,7 +344,7 @@ async fn sigterm_triggers_graceful_shutdown_without_orphans() {
 
         // Confirm the listener closed and the state directory reopens cleanly.
         assert!(
-            http.get(format!("{url}/api/v1/catalog"))
+            http.get(format!("{url}/api/v1/protocol"))
                 .bearer_auth(TOKEN)
                 .send()
                 .await

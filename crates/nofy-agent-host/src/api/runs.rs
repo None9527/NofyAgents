@@ -1,9 +1,24 @@
-use super::client_protocol::{EventEncoding, EventPage, exact_event, exact_page};
+//! Run lifecycle routes (`run.{start,list,inspect,wait,input,control}`),
+//! SSE event stream (`GET /api/v1/runs/{id}/stream`), short-ID recovery projection,
+//! and in-process control functions shared with [`crate::extension::KernelContext`].
+
+use super::protocol::EventPage;
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use nofy_agent_runtime::{
-    mailbox::{InputAddress, MailEnvelope, MailboxSender},
-    supervisor::{ApprovalRequest, jobs::*},
+    RunOutcome, ToolCall,
+    control::ControlError,
+    governance::{BudgetLimits, ModelRetryCommand, ModelRetryTicket},
+    mailbox::{InputAddress, MailEnvelope, MailInput, MailboxSender},
+    supervisor::{
+        ApprovalRequest, ApprovalScope, ChildCancelResumeCommand, RunControlCommand, WorkAction,
+        WorkCommand, jobs::*,
+    },
+};
+use nofy_protocol::{
+    ApprovalScopeDto, ExactU64, JsonAny, JsonObject, ReconcileKind, RunControlAction,
+    RunControlInput, RunInputKind, RunInputRequest, RunInspectView, RunListInput, RunScope,
+    RunStartInput, RunWaitInput, RunWaitMode,
 };
 use std::{
     collections::HashMap,
@@ -11,11 +26,12 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-mod input_receipts;
 
 const MAX_GLOBAL_RUN_STREAMS: usize = 128;
 const MAX_STREAMS_PER_RUN: usize = 16;
 const MAX_RUN_STREAM_LIFETIME: Duration = Duration::from_secs(3600);
+const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Default)]
 struct RunStreamCounts {
@@ -89,236 +105,1750 @@ pub(super) fn router() -> Router<KernelHost> {
         MAX_STREAMS_PER_RUN,
     ));
     Router::new()
-        .route("/api/v1/runs", post(submit).get(list))
-        .route("/api/v1/runs/{id}", get(inspect))
-        .route("/api/v1/runs/{id}/events", get(events))
+        .route("/api/v1/runs", post(start_http).get(list_http))
+        .route("/api/v1/runs/{id}", get(inspect_http))
+        .route("/api/v1/runs/{id}/wait", get(wait_http))
+        .route("/api/v1/runs/{id}/inputs", post(input_http))
+        .route("/api/v1/runs/{id}/control", post(control_http))
         .route(
             "/api/v1/runs/{id}/stream",
-            get(stream).layer(axum::Extension(stream_limiter)),
+            get(stream_http).layer(axum::Extension(stream_limiter)),
         )
-        .route("/api/v1/runs/{id}/approvals", get(approvals).post(decide))
-        .route("/api/v1/runs/{id}/cancel", post(cancel))
-        .route("/api/v1/runs/{id}/inputs", post(input))
-        .route(
-            "/api/v1/runs/{id}/inputs/{input_id}",
-            get(input_receipts::inspect),
-        )
-        .route("/api/v1/runs/{id}/recovery", get(recovery))
-        .route("/api/v1/runs/{id}/recovery/root", get(root_recovery))
-        .route("/api/v1/runs/{id}/recovery/models", get(model_recovery))
-        .route("/api/v1/runs/{id}/recovery/hooks", get(hook_recovery))
-        .route("/api/v1/runs/{id}/recovery/humans", get(human_recovery))
-        .route(
-            "/api/v1/runs/{id}/recovery/model-retry",
-            get(model_retry_ticket),
-        )
-        .route("/api/v1/actions", post(action))
-        .route("/api/v1/actions/{id}", get(action_status))
-}
-async fn managed(host: &KernelHost, id: &str) -> Result<ManagedRun> {
-    host.store.managed_run(id).await?.ok_or(HostError::NotFound)
-}
-async fn submit(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(request): Json<ManagedRunRequest>,
-) -> Result<(StatusCode, Json<ManagedRun>)> {
-    host.auth.require(&headers, Scope::Execute)?;
-    if let Some(old) = host.store.managed_run(&request.run_id).await? {
-        if content_digest(&old.request)? != content_digest(&request)? {
-            return Err(HostError::Invalid(
-                "run ID reused with a different request".into(),
-            ));
-        }
-        host.wake.notify_one();
-        return Ok((StatusCode::OK, Json(old)));
-    }
-    let bundle = host.control.export(&request.release).await?;
-    let registry = host.registry.clone();
-    let system = tokio::task::spawn_blocking(move || bundle.restore(&registry))
-        .await
-        .map_err(|e| HostError::Unavailable(e.to_string()))??;
-    let _admitted = host
-        .admit(extension::AdmissionTarget::Program(
-            system.program(&request.program)?,
-        ))
-        .await?;
-    let result = host.supervisor.submit_managed(request, &system).await?;
-    host.wake.notify_one();
-    Ok((StatusCode::ACCEPTED, Json(result)))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    after: u64,
-    #[serde(default = "limit")]
-    limit: usize,
-}
-fn limit() -> usize {
-    100
-}
-async fn list(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Query(page): Query<Page>,
-) -> Result<Json<Vec<ManagedRun>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(host.store.managed_runs(page.after, page.limit).await?))
-}
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RunView {
-    Status,
-    #[default]
-    Full,
-}
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct InspectQuery {
-    view: RunView,
-}
-async fn inspect(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<InspectQuery>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    inspect_run(&host.store, &id, query.view).await.map(Json)
 }
 
-pub(crate) async fn inspect_run(store: &SqliteStore, id: &str, view: RunView) -> Result<Value> {
-    let run = store.managed_run(id).await?.ok_or(HostError::NotFound)?;
-    if matches!(view, RunView::Status) {
-        let mut result = store.execution_status(id).await?;
-        if let Some(obj) = result.as_object_mut() {
-            obj.insert("format".into(), json!("nofy.run-status/v1"));
-            obj.insert(
-                "run".into(),
-                json!({"sequence":run.sequence,"status":run.status,"request":{"run_id":run.request.run_id,"thread_id":run.request.thread_id,"system":run.request.system,"release":run.request.release,"program":run.request.program}}),
-            );
-            obj.insert(
-                "details_read".into(),
-                json!({"operation":"run.inspect","arguments":{"run_id":id,"view":"full"}}),
-            );
-        }
-        return Ok(result);
+async fn managed(store: &SqliteStore, id: &str) -> Result<ManagedRun> {
+    store.managed_run(id).await?.ok_or(HostError::NotFound)
+}
+
+async fn resolve_root_id(store: &SqliteStore, id: &str) -> Result<String> {
+    Ok(store.work_root_run(id).await?)
+}
+
+fn short_id(prefix: &str, domain: &str, value: &impl Serialize) -> Result<String> {
+    let digest = content_digest(&(domain, value))?;
+    let hex = digest
+        .get(..16)
+        .ok_or_else(|| HostError::Unavailable("short id digest truncated".into()))?;
+    Ok(format!("{prefix}_{hex}"))
+}
+
+fn valid_short_id(raw: &str, prefix: &str) -> bool {
+    let Some(hex) = raw
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('_'))
+    else {
+        return false;
+    };
+    hex.len() == 16
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn approval_short_id(request: &ApprovalRequest) -> Result<String> {
+    short_id("apr", "nofy.short-id.approval/v2", request)
+}
+
+fn human_gate_short_id_from_command(root_run_id: &str, command: &RunCommand) -> Result<String> {
+    let RunCommand::Human {
+        target_run_id,
+        workflow_path,
+        expected_request,
+        ..
+    } = command
+    else {
+        return Err(HostError::Invalid(
+            "expected RunCommand::Human for human gate short ID".into(),
+        ));
+    };
+    short_id(
+        "hum",
+        "nofy.short-id.human/v2",
+        &(root_run_id, target_run_id, workflow_path, expected_request),
+    )
+}
+
+fn human_gate_short_id(target: &HumanRecoveryTarget) -> Result<String> {
+    human_gate_short_id_from_command(&target.root_run_id, &target.command)
+}
+
+fn retry_ticket_short_id(ticket: &ModelRetryTicket) -> Result<String> {
+    short_id("rtk", "nofy.short-id.retry-model/v2", ticket)
+}
+
+fn map_approval_scope(scope: ApprovalScopeDto) -> ApprovalScope {
+    match scope {
+        ApprovalScopeDto::Once => ApprovalScope::Once,
+        ApprovalScopeDto::Session => ApprovalScope::Session,
+        ApprovalScopeDto::Workspace => ApprovalScope::Thread,
     }
-    Ok(json!({
-        "run": run,
-        "execution": store.execution_record(id).await?,
-        "children": store.children(id).await?,
-    }))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecoveryPage {
+
+async fn start_http(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
+    host.auth.require(&headers, Scope::Execute)?;
+    let explicit_null_parameters = raw
+        .as_object()
+        .and_then(|obj| obj.get("parameters"))
+        .is_some_and(Value::is_null);
+    let mut input: RunStartInput =
+        serde_json::from_value(raw).map_err(|e| HostError::Invalid(e.to_string()))?;
+    if explicit_null_parameters && input.parameters.is_none() {
+        input.parameters = Some(JsonAny(Value::Null));
+    }
+    let out = start_run_in_process(&host, input, None, None, None).await?;
+    let status = if out.get("created").and_then(Value::as_bool) == Some(false) {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(out)))
+}
+
+/// Start a standalone or session-scoped background run in-process.
+pub(crate) async fn start_run_in_process(
+    host: &KernelHost,
+    input: RunStartInput,
+    parent_session_id: Option<String>,
+    parent_run_id: Option<String>,
+    caller: Option<nofy_agent_runtime::supervisor::WorkCaller>,
+) -> Result<Value> {
+    let scope = input.scope.unwrap_or(RunScope::Standalone);
+    match scope {
+        RunScope::Attached => Err(HostError::Invalid(
+            "scope=attached is only supported in-process inside a parent run tree".into(),
+        )),
+        RunScope::Standalone => {
+            let (system_name, release, program, compiled) =
+                releases::resolve_run_target(host, input.system, input.release, input.program)
+                    .await?;
+            let run_id = match input.run_id {
+                Some(id) => id,
+                None => match &input.idempotency_key {
+                    Some(key) => deterministic_id("run", "nofy.run.start.id/v2", key)?,
+                    None => format!("run-{}", uuid::Uuid::now_v7()),
+                },
+            };
+            let thread_id = input
+                .thread_id
+                .unwrap_or_else(|| format!("thread-{run_id}"));
+            let message = sessions::parse_message(input.text, input.attachments)?;
+            let approval_mode = sessions::parse_approval_mode(input.approval_mode)?;
+            let parameters = input.parameters.or(input.arguments).map(|v| v.0);
+            let request = ManagedRunRequest {
+                approval_mode,
+                run_id,
+                thread_id,
+                system: system_name,
+                release,
+                program: program.clone(),
+                input: message,
+                parameters,
+            };
+            if let Some(old) = host.store.managed_run(&request.run_id).await? {
+                if content_digest(&old.request)? != content_digest(&request)? {
+                    return Err(HostError::Control(ControlError::CommandConflict));
+                }
+                host.wake.notify_one();
+                return Ok(json!({
+                    "created": false,
+                    "scope": "standalone",
+                    "run_id": old.request.run_id,
+                    "thread_id": old.request.thread_id,
+                    "system": old.request.system,
+                    "release": old.request.release,
+                    "program": old.request.program,
+                    "sequence": old.sequence,
+                    "status": old.status,
+                    "run": old,
+                }));
+            }
+            let _admitted = host
+                .admit(extension::AdmissionTarget::Program(
+                    compiled.program(&program)?,
+                ))
+                .await?;
+            let result = host.supervisor.submit_managed(request, &compiled).await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "created": true,
+                "scope": "standalone",
+                "run_id": result.request.run_id,
+                "thread_id": result.request.thread_id,
+                "system": result.request.system,
+                "release": result.request.release,
+                "program": result.request.program,
+                "sequence": result.sequence,
+                "status": result.status,
+                "run": result,
+            }))
+        }
+        RunScope::Background => {
+            let session_id = input
+                .session_id
+                .or(parent_session_id)
+                .ok_or_else(|| HostError::Invalid("scope=background requires session_id".into()))?;
+            let sess = sessions::session_state(host, &session_id).await?;
+            let origin_run_id = parent_run_id
+                .or_else(|| sess.active_run_id.clone())
+                .unwrap_or_else(|| sess.root_run_id.clone());
+            let origin_managed = managed(&host.store, &origin_run_id).await?;
+            let system_name = input
+                .system
+                .unwrap_or_else(|| origin_managed.request.system.clone());
+            let release = input
+                .release
+                .unwrap_or_else(|| origin_managed.request.release.clone());
+            let compiled = sessions::load_system(host, &release).await?;
+            let program = match input.program {
+                Some(p) => p,
+                None => releases::default_program_name(&compiled.bundle.document.programs)
+                    .ok_or_else(|| {
+                        HostError::Invalid("release contains no runnable programs".into())
+                    })?,
+            };
+            let command_id = input
+                .idempotency_key
+                .unwrap_or_else(|| format!("bg-{}", uuid::Uuid::now_v7()));
+            let message = sessions::parse_message(input.text, input.attachments)?;
+            let approval_mode = sessions::parse_approval_mode(input.approval_mode)?;
+            let parameters = input.parameters.or(input.arguments).map(|v| v.0);
+            let request = ManagedRunRequest {
+                approval_mode,
+                run_id: String::new(),
+                thread_id: String::new(),
+                system: system_name,
+                release,
+                program: program.clone(),
+                input: message,
+                parameters,
+            };
+            let _admitted = host
+                .admit(extension::AdmissionTarget::Program(
+                    compiled.program(&program)?,
+                ))
+                .await?;
+            let admission = host
+                .supervisor
+                .start_work(
+                    &session_id,
+                    &origin_run_id,
+                    &command_id,
+                    request,
+                    &compiled,
+                    caller,
+                )
+                .await?;
+            host.wake.notify_one();
+            let mut value = serde_json::to_value(&admission)
+                .map_err(|e| HostError::Unavailable(e.to_string()))?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("created".into(), json!(true));
+                obj.insert("scope".into(), json!("background"));
+            }
+            Ok(value)
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunListQuery {
+    #[serde(deserialize_with = "empty_str_as_none")]
     after: Option<String>,
-    #[serde(default = "limit")]
-    limit: usize,
+    #[serde(deserialize_with = "empty_str_as_none_u64")]
+    limit: Option<u64>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    session_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    run_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none_bool")]
+    targets: Option<bool>,
 }
-async fn recovery(
+
+async fn list_http(
     State(host): State<KernelHost>,
     headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(page): Query<RecoveryPage>,
-) -> Result<Json<nofy_agent_runtime::supervisor::ChildRecoveryPage>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(
-        host.store
-            .child_recovery_targets(&id, page.after.as_deref(), page.limit)
-            .await?,
-    ))
-}
-async fn root_recovery(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Option<nofy_agent_runtime::supervisor::RootRecoveryTarget>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(host.store.root_recovery_target(&id).await?))
-}
-async fn human_recovery(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<HumanRecoveryPage>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(
-        host.supervisor
-            .human_recovery_targets(&host.registry, &id)
-            .await?,
-    ))
-}
-async fn model_retry_ticket(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Option<nofy_agent_runtime::governance::ModelRetryTicket>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(host.supervisor.root_model_retry_ticket(&id).await?))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelRecoveryQuery {
-    target_run_id: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HookRecoveryQuery {
-    after: Option<String>,
-    #[serde(default = "limit")]
-    limit: usize,
-}
-async fn hook_recovery(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(page): Query<HookRecoveryQuery>,
-) -> Result<Json<nofy_agent_runtime::hooks::primitive::HookRecoveryPage>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(
-        host.supervisor
-            .hook_reconciliation_targets(&id, page.after.as_deref(), page.limit)
-            .await?,
-    ))
-}
-async fn model_recovery(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<ModelRecoveryQuery>,
-) -> Result<Json<Vec<nofy_agent_runtime::governance::ModelReconciliationTarget>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    Ok(Json(
-        host.supervisor
-            .model_reconciliation_targets(&id, query.target_run_id.as_deref().unwrap_or(&id))
-            .await?,
-    ))
-}
-async fn events(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(page): Query<EventPage>,
+    Query(query): Query<RunListQuery>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    let after = page.cursor()?;
-    let events = host.store.events(&id, after, page.limit).await?;
-    Ok(Json(match page.encoding {
-        EventEncoding::Native => json!({"events":events}),
-        EventEncoding::Exact => exact_page(&events, after)?,
+    let input = RunListInput {
+        after: query.after,
+        limit: query.limit,
+        session_id: query.session_id,
+        run_id: query.run_id,
+        targets: query.targets,
+    };
+    list_runs_in_process(&host, input).await.map(Json)
+}
+
+/// List managed runs, work-tree nodes, or available targets in-process.
+pub(crate) async fn list_runs_in_process(host: &KernelHost, input: RunListInput) -> Result<Value> {
+    if input.targets == Some(true) {
+        if let Some(session_id) = &input.session_id {
+            let sess = sessions::session_state(host, session_id).await?;
+            let bundle = host.control.export(&sess.release).await?;
+            let targets: Vec<Value> = bundle
+                .document
+                .programs
+                .keys()
+                .map(|program| {
+                    json!({
+                        "system": sess.system,
+                        "release": sess.release,
+                        "program": program,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "session_id": session_id,
+                "targets": targets,
+            }));
+        }
+        let summaries = releases::active_summaries(host).await?;
+        let mut targets = Vec::new();
+        for sys in summaries {
+            for program in sys.programs {
+                targets.push(json!({
+                    "system": sys.name,
+                    "release": sys.release,
+                    "program": program,
+                }));
+            }
+        }
+        return Ok(json!({ "targets": targets }));
+    }
+
+    if let Some(run_id) = &input.run_id {
+        let root_id = resolve_root_id(&host.store, run_id).await?;
+        let limit = usize::try_from(input.limit.unwrap_or(64))
+            .map_err(|_| HostError::Invalid("invalid limit".into()))?;
+        let page = host
+            .store
+            .work_list(&root_id, input.after, limit)
+            .await?
+            .ok_or(HostError::NotFound)?;
+        return serde_json::to_value(page).map_err(|e| HostError::Unavailable(e.to_string()));
+    }
+
+    if let Some(session_id) = &input.session_id {
+        sessions::session_state(host, session_id).await?;
+        let limit = usize::try_from(input.limit.unwrap_or(64))
+            .map_err(|_| HostError::Invalid("invalid limit".into()))?;
+        let page = host
+            .store
+            .session_work_list(session_id, input.after, limit)
+            .await?;
+        return serde_json::to_value(page).map_err(|e| HostError::Unavailable(e.to_string()));
+    }
+
+    let after = match input.after.as_deref() {
+        None | Some("") => 0,
+        Some(raw) => ExactU64::parse_canonical(raw)
+            .map(ExactU64::value)
+            .map_err(|_| HostError::Invalid("invalid run list cursor".into()))?,
+    };
+    let limit = usize::try_from(input.limit.unwrap_or(100))
+        .map_err(|_| HostError::Invalid("invalid limit".into()))?;
+    let runs = host.store.managed_runs(after, limit).await?;
+    let next_cursor = (runs.len() == limit)
+        .then(|| runs.last().map(|r| ExactU64::new(r.sequence)))
+        .flatten();
+    Ok(json!({
+        "runs": runs,
+        "next_cursor": next_cursor,
     }))
 }
-async fn stream(
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunInspectQuery {
+    #[serde(deserialize_with = "empty_str_as_none")]
+    view: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    work_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    action_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    input_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    after: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none_usize")]
+    limit: Option<usize>,
+}
+
+fn parse_run_view(raw: Option<&str>) -> Result<RunInspectView> {
+    match raw {
+        None => Ok(RunInspectView::Status),
+        Some(value) => serde_json::from_value(Value::String(value.to_owned()))
+            .map_err(|_| HostError::Invalid(format!("invalid run inspect view: {value}"))),
+    }
+}
+
+async fn inspect_http(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RunInspectQuery>,
+) -> Result<Response> {
+    host.auth.require(&headers, Scope::Read)?;
+    let root_id = resolve_root_id(&host.store, &id).await?;
+
+    if let Some(action_id) = &query.action_id {
+        let record = host
+            .store
+            .managed_action(action_id)
+            .await?
+            .ok_or(HostError::NotFound)?;
+        if record.action.run_id != root_id {
+            return Err(HostError::NotFound);
+        }
+        return Ok(Json(record).into_response());
+    }
+
+    if let Some(work_id) = &query.work_id {
+        let node = host
+            .store
+            .work_inspect(&root_id, work_id)
+            .await?
+            .ok_or(HostError::NotFound)?;
+        return Ok(Json(node).into_response());
+    }
+
+    if let Some(input_id) = &query.input_id {
+        let receipt = inspect_input_receipt(&host.store, &root_id, input_id).await?;
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return Ok((resp_headers, Json(receipt)).into_response());
+    }
+
+    let view = parse_run_view(query.view.as_deref())?;
+    let projected = inspect_run_inner(
+        &host.store,
+        Some((&host.supervisor, &host.registry)),
+        &id,
+        view,
+        query.after.as_deref(),
+        query.limit.unwrap_or(100),
+    )
+    .await?;
+    Ok(Json(projected).into_response())
+}
+
+async fn inspect_input_receipt(
+    store: &SqliteStore,
+    root_id: &str,
+    input_id: &str,
+) -> Result<nofy_agent_runtime::mailbox::MailDelivery> {
+    if input_id.trim().is_empty() || input_id.len() > 256 {
+        return Err(HostError::Invalid(
+            "mailbox input ID must be 1..=256 bytes".into(),
+        ));
+    }
+    managed(store, root_id).await?;
+    let root = store
+        .execution_record(root_id)
+        .await?
+        .ok_or(HostError::NotFound)?;
+    let root_addr = InputAddress {
+        root_run_id: root_id.to_owned(),
+        run_id: root_id.to_owned(),
+        thread_id: root.thread_id,
+        agent: root.snapshot.name().into(),
+    };
+    if let Some(receipt) = store.input_status(&root_addr, input_id).await? {
+        if receipt.envelope.address != root_addr || receipt.envelope.input_id != input_id {
+            return Err(HostError::Unavailable(
+                "input receipt identity mismatch".into(),
+            ));
+        }
+        return Ok(receipt);
+    }
+    for child in store.children(root_id).await? {
+        if child.kind.as_deref().is_some_and(|k| k != "agent") {
+            continue;
+        }
+        let child_addr = InputAddress {
+            root_run_id: root_id.to_owned(),
+            run_id: child.run_id,
+            thread_id: child.thread_id,
+            agent: child.agent_name,
+        };
+        if let Some(receipt) = store.input_status(&child_addr, input_id).await? {
+            if receipt.envelope.address != child_addr || receipt.envelope.input_id != input_id {
+                return Err(HostError::Unavailable(
+                    "input receipt identity mismatch".into(),
+                ));
+            }
+            return Ok(receipt);
+        }
+    }
+    Err(HostError::NotFound)
+}
+
+/// Inspect a managed run using the kernel's canonical bounded view projection
+/// (`status`, `result`, or `recovery`; `full` tree dump is permanently retired).
+pub(crate) async fn inspect_run(
+    store: &SqliteStore,
+    id: &str,
+    view: RunInspectView,
+) -> Result<Value> {
+    inspect_run_inner(store, None, id, view, None, 100).await
+}
+
+async fn inspect_run_inner(
+    store: &SqliteStore,
+    host_handles: Option<(&RunSupervisor, &ModuleRegistry)>,
+    id: &str,
+    view: RunInspectView,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let root_id = resolve_root_id(store, id).await?;
+    let run = managed(store, &root_id).await?;
+    match view {
+        RunInspectView::Status => {
+            let mut result = store.execution_status(&root_id).await?;
+            let work = store.work_inspect(&root_id, id).await?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("format".into(), json!("nofy.run-status/v2"));
+                obj.insert(
+                    "run".into(),
+                    json!({
+                        "sequence": run.sequence,
+                        "status": run.status,
+                        "request": {
+                            "run_id": run.request.run_id,
+                            "thread_id": run.request.thread_id,
+                            "system": run.request.system,
+                            "release": run.request.release,
+                            "program": run.request.program,
+                        },
+                    }),
+                );
+                if let Some(node) = work {
+                    obj.insert("work".into(), json!(node));
+                }
+            }
+            Ok(result)
+        }
+        RunInspectView::Result => {
+            let record = store.execution_record(&root_id).await?;
+            let status_view = store.execution_status(&root_id).await?;
+            let outcome = record
+                .as_ref()
+                .and_then(|rec| rec.outcome.as_ref())
+                .map(|outcome| match outcome {
+                    RunOutcome::Completed { output, state } => json!({
+                        "kind": "completed",
+                        "output": output,
+                        "message_count": state.messages.len(),
+                        "has_pending_work": state.has_pending_work(),
+                    }),
+                    RunOutcome::Paused { reason, state } => json!({
+                        "kind": "paused",
+                        "reason": reason,
+                        "message_count": state.messages.len(),
+                        "has_pending_work": state.has_pending_work(),
+                    }),
+                    RunOutcome::Cancelled { state } => json!({
+                        "kind": "cancelled",
+                        "message_count": state.messages.len(),
+                        "has_pending_work": state.has_pending_work(),
+                    }),
+                    RunOutcome::BudgetExceeded { state } => json!({
+                        "kind": "budget_exceeded",
+                        "message_count": state.messages.len(),
+                        "has_pending_work": state.has_pending_work(),
+                    }),
+                });
+            Ok(json!({
+                "format": "nofy.run-result/v2",
+                "run_id": root_id,
+                "job_status": run.status,
+                "status": record.as_ref().map(|r| r.status.as_str()),
+                "outcome": outcome,
+                "error": record.as_ref().and_then(|r| r.error.as_deref()),
+                "model_failure": record.as_ref().and_then(|r| r.model_failure.as_ref()),
+                "children_summary": status_view.get("children_summary").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        RunInspectView::Recovery => {
+            let mut pending_approvals = store.pending_approval_options(&root_id).await?;
+            for child in store.children(&root_id).await? {
+                pending_approvals.extend(store.pending_approval_options(&child.run_id).await?);
+            }
+            let approvals = pending_approvals
+                .into_iter()
+                .map(|pending| {
+                    let approval_id = approval_short_id(&pending.request)?;
+                    Ok(json!({
+                        "approval_id": approval_id,
+                        "run_id": pending.request.run_id,
+                        "thread_id": pending.request.thread_id,
+                        "step": pending.request.step,
+                        "call": pending.request.call,
+                        "policy_id": pending.request.policy_id,
+                        "can_allow_for_session": pending.can_allow_for_session,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+
+            let fallback_supervisor = if host_handles.is_none() {
+                Some(RunSupervisor::new(store.clone()))
+            } else {
+                None
+            };
+            let supervisor = host_handles
+                .map(|(sup, _)| sup)
+                .or(fallback_supervisor.as_ref())
+                .ok_or_else(|| HostError::Unavailable("supervisor unavailable".into()))?;
+
+            let human_gates = if let Some((_, registry)) = host_handles {
+                let page = supervisor
+                    .human_recovery_targets(registry, &root_id)
+                    .await?;
+                page.targets
+                    .into_iter()
+                    .map(|target| {
+                        let gate_id = human_gate_short_id(&target)?;
+                        let expected_request = match &target.command {
+                            RunCommand::Human {
+                                expected_request, ..
+                            } => expected_request.clone(),
+                            _ => Value::Null,
+                        };
+                        Ok(json!({
+                            "gate_id": gate_id,
+                            "root_run_id": target.root_run_id,
+                            "target_run_id": target.target_run_id,
+                            "node_id": target.node_id,
+                            "response_schema": target.response_schema,
+                            "expected_request": expected_request,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+
+            let root_record = store.execution_record(&root_id).await?;
+            let model_retry = if root_record.as_ref().is_some_and(|r| r.snapshot.is_agent()) {
+                match supervisor.root_model_retry_ticket(&root_id).await {
+                    Ok(Some(ticket)) => {
+                        let ticket_id = retry_ticket_short_id(&ticket)?;
+                        Some(json!({
+                            "ticket_id": ticket_id,
+                            "ticket": ticket,
+                        }))
+                    }
+                    Ok(None) | Err(nofy_agent_runtime::Error::Checkpoint(_)) => None,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                None
+            };
+
+            let root_tool = store.root_recovery_target(&root_id).await?;
+            let child_recovery = store.child_recovery_targets(&root_id, after, limit).await?;
+            let mut model_reconciliation = Vec::new();
+            if root_record.as_ref().is_some_and(|r| r.snapshot.is_agent()) {
+                match supervisor
+                    .model_reconciliation_targets(&root_id, &root_id)
+                    .await
+                {
+                    Ok(targets) => model_reconciliation.extend(targets),
+                    Err(nofy_agent_runtime::Error::Checkpoint(_)) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            for child in store.children(&root_id).await? {
+                if child.kind.as_deref().is_none_or(|k| k == "agent") {
+                    match supervisor
+                        .model_reconciliation_targets(&root_id, &child.run_id)
+                        .await
+                    {
+                        Ok(targets) => model_reconciliation.extend(targets),
+                        Err(nofy_agent_runtime::Error::Checkpoint(_)) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            let hook_reconciliation = supervisor
+                .hook_reconciliation_targets(&root_id, after, limit)
+                .await?;
+
+            Ok(json!({
+                "format": "nofy.run-recovery/v2",
+                "run_id": root_id,
+                "approvals": approvals,
+                "human_gates": human_gates,
+                "model_retry": model_retry,
+                "reconciliation": {
+                    "root_tool": root_tool,
+                    "children": child_recovery,
+                    "models": model_reconciliation,
+                    "hooks": hook_reconciliation,
+                },
+            }))
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RunWaitQuery {
+    #[serde(deserialize_with = "empty_str_as_none")]
+    session_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    mode: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    after: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none_u64")]
+    limit: Option<u64>,
+    #[serde(deserialize_with = "empty_str_as_none_u64")]
+    timeout_ms: Option<u64>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    work_ids: Option<String>,
+}
+
+fn parse_wait_mode(raw: Option<&str>) -> Result<RunWaitMode> {
+    match raw {
+        None => Ok(RunWaitMode::Settled),
+        Some(value) => serde_json::from_value(Value::String(value.to_owned()))
+            .map_err(|_| HostError::Invalid(format!("invalid run wait mode: {value}"))),
+    }
+}
+
+async fn wait_http(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RunWaitQuery>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Read)?;
+    let run_id = (id != "_").then_some(id);
+    let mode = parse_wait_mode(query.mode.as_deref())?;
+    let work_ids = query.work_ids.map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let input = RunWaitInput {
+        run_id,
+        session_id: query.session_id,
+        mode: Some(mode),
+        after: query.after,
+        limit: query.limit,
+        timeout_ms: query.timeout_ms,
+        work_ids,
+    };
+    wait_run_in_process(&host, input).await.map(Json)
+}
+
+async fn run_is_settled(store: &SqliteStore, root_id: &str) -> Result<bool> {
+    let run = managed(store, root_id).await?;
+    if matches!(run.status, JobStatus::Queued | JobStatus::Running) {
+        return Ok(false);
+    }
+    let pending_actions = store.pending_managed_actions(256).await?;
+    if pending_actions
+        .iter()
+        .any(|rec| rec.action.run_id == root_id && !rec.finished)
+    {
+        return Ok(false);
+    }
+    if let Some(rec) = store.execution_record(root_id).await?
+        && rec.status == "running"
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Wait for run events, work-tree changes, or terminal settlement in-process.
+pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) -> Result<Value> {
+    let mode = input.mode.unwrap_or(RunWaitMode::Settled);
+    let timeout_ms = input.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+    if timeout_ms > MAX_WAIT_TIMEOUT_MS {
+        return Err(HostError::Invalid(format!(
+            "timeout_ms must be <= {MAX_WAIT_TIMEOUT_MS}"
+        )));
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    match mode {
+        RunWaitMode::Events => {
+            let run_id = input
+                .run_id
+                .as_deref()
+                .ok_or_else(|| HostError::Invalid("run.wait mode=events requires run_id".into()))?;
+            let root_id = resolve_root_id(&host.store, run_id).await?;
+            managed(&host.store, &root_id).await?;
+            let after = match input.after.as_deref() {
+                None | Some("") => 0,
+                Some(raw) => ExactU64::parse_cursor(raw)
+                    .map(ExactU64::value)
+                    .map_err(|_| HostError::Invalid("invalid event cursor".into()))?,
+            };
+            let limit = usize::try_from(input.limit.unwrap_or(100))
+                .map_err(|_| HostError::Invalid("invalid event limit".into()))?;
+            if !(1..=1000).contains(&limit) {
+                return Err(HostError::Invalid(
+                    "event page limit must be 1..=1000".into(),
+                ));
+            }
+            let mut changes = host.store.watch_run(&root_id)?;
+            loop {
+                let observed = *changes.borrow_and_update();
+                let events = host.store.events(&root_id, after, limit).await?;
+                if !events.is_empty() || tokio::time::Instant::now() >= deadline {
+                    let next_cursor = ExactU64::new(events.last().map_or(after, |e| e.cursor));
+                    return Ok(json!({
+                        "mode": "events",
+                        "run_id": root_id,
+                        "events": events,
+                        "next_cursor": next_cursor,
+                    }));
+                }
+                if *changes.borrow_and_update() != observed {
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = host.stop.cancelled() => {
+                        return Ok(json!({
+                            "mode": "events",
+                            "run_id": root_id,
+                            "events": [],
+                            "next_cursor": ExactU64::new(after),
+                        }));
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    res = changes.changed() => {
+                        if res.is_err() {
+                            return Ok(json!({
+                                "mode": "events",
+                                "run_id": root_id,
+                                "events": [],
+                                "next_cursor": ExactU64::new(after),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        RunWaitMode::Changes => {
+            let limit = usize::try_from(input.limit.unwrap_or(64))
+                .map_err(|_| HostError::Invalid("invalid changes limit".into()))?;
+            let work_ids = input.work_ids.unwrap_or_default();
+            if let Some(run_id) = &input.run_id {
+                let root_id = resolve_root_id(&host.store, run_id).await?;
+                managed(&host.store, &root_id).await?;
+                let changes = host
+                    .store
+                    .wait_work(false, &root_id, input.after, work_ids, limit, timeout)
+                    .await?;
+                return serde_json::to_value(changes)
+                    .map_err(|e| HostError::Unavailable(e.to_string()));
+            }
+            if let Some(session_id) = &input.session_id {
+                sessions::session_state(host, session_id).await?;
+                let changes = host
+                    .store
+                    .wait_work(true, session_id, input.after, work_ids, limit, timeout)
+                    .await?;
+                return serde_json::to_value(changes)
+                    .map_err(|e| HostError::Unavailable(e.to_string()));
+            }
+            Err(HostError::Invalid(
+                "run.wait mode=changes requires run_id or session_id".into(),
+            ))
+        }
+        RunWaitMode::Settled => {
+            let run_id = input.run_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("run.wait mode=settled requires run_id".into())
+            })?;
+            let root_id = resolve_root_id(&host.store, run_id).await?;
+            managed(&host.store, &root_id).await?;
+            let mut workspace = host.store.observe_workspace();
+            let mut run_watch = host.store.watch_run(&root_id)?;
+            loop {
+                let obs_ws = *workspace.borrow_and_update();
+                let obs_run = *run_watch.borrow_and_update();
+                let settled = run_is_settled(&host.store, &root_id).await?;
+                if settled || tokio::time::Instant::now() >= deadline {
+                    let status = inspect_run(&host.store, &root_id, RunInspectView::Status).await?;
+                    return Ok(json!({
+                        "mode": "settled",
+                        "settled": settled,
+                        "run_id": root_id,
+                        "status": status,
+                    }));
+                }
+                if *workspace.borrow_and_update() != obs_ws
+                    || *run_watch.borrow_and_update() != obs_run
+                {
+                    continue;
+                }
+                let next_poll =
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(200));
+                tokio::select! {
+                    biased;
+                    _ = host.stop.cancelled() => {
+                        let status = inspect_run(&host.store, &root_id, RunInspectView::Status).await?;
+                        return Ok(json!({
+                            "mode": "settled",
+                            "settled": false,
+                            "run_id": root_id,
+                            "status": status,
+                        }));
+                    }
+                    _ = tokio::time::sleep_until(next_poll) => {}
+                    _ = workspace.changed() => {}
+                    _ = run_watch.changed() => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunInputWire {
+    #[serde(default)]
+    run_id: Option<String>,
+    kind: RunInputKind,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    attachments: Option<Vec<JsonAny>>,
+    #[serde(default)]
+    call_id: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    arguments: Option<JsonAny>,
+    #[serde(default)]
+    target_run_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn input_http(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(wire): Json<RunInputWire>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Execute)?;
+    if let Some(body_id) = &wire.run_id {
+        sessions::same_id(&id, body_id)?;
+    }
+    let request = RunInputRequest {
+        run_id: id,
+        kind: wire.kind,
+        text: wire.text,
+        attachments: wire.attachments,
+        call_id: wire.call_id,
+        tool: wire.tool,
+        arguments: wire.arguments,
+        target_run_id: wire.target_run_id,
+        thread_id: wire.thread_id,
+        agent: wire.agent,
+        idempotency_key: wire.idempotency_key,
+    };
+    send_run_input_in_process(&host, request).await.map(Json)
+}
+
+/// Deliver durable steer, follow-up, or host-tool input to an active run in-process.
+pub(crate) async fn send_run_input_in_process(
+    host: &KernelHost,
+    input: RunInputRequest,
+) -> Result<Value> {
+    let root_id = resolve_root_id(&host.store, &input.run_id).await?;
+    let managed_run = managed(&host.store, &root_id).await?;
+
+    let address = match input.target_run_id.as_deref() {
+        None => {
+            let record = host.store.execution_record(&root_id).await?;
+            let thread_id = input.thread_id.unwrap_or_else(|| {
+                record.as_ref().map_or_else(
+                    || managed_run.request.thread_id.clone(),
+                    |r| r.thread_id.clone(),
+                )
+            });
+            let agent = input.agent.unwrap_or_else(|| {
+                record.as_ref().map_or_else(
+                    || managed_run.request.program.clone(),
+                    |r| r.snapshot.name().to_owned(),
+                )
+            });
+            InputAddress {
+                root_run_id: root_id.clone(),
+                run_id: root_id.clone(),
+                thread_id,
+                agent,
+            }
+        }
+        Some(target) if target == root_id => {
+            let record = host.store.execution_record(&root_id).await?;
+            let thread_id = input.thread_id.unwrap_or_else(|| {
+                record.as_ref().map_or_else(
+                    || managed_run.request.thread_id.clone(),
+                    |r| r.thread_id.clone(),
+                )
+            });
+            let agent = input.agent.unwrap_or_else(|| {
+                record.as_ref().map_or_else(
+                    || managed_run.request.program.clone(),
+                    |r| r.snapshot.name().to_owned(),
+                )
+            });
+            InputAddress {
+                root_run_id: root_id.clone(),
+                run_id: root_id.clone(),
+                thread_id,
+                agent,
+            }
+        }
+        Some(target) => {
+            let child = host
+                .store
+                .children(&root_id)
+                .await?
+                .into_iter()
+                .find(|c| c.run_id == target)
+                .ok_or_else(|| {
+                    HostError::Invalid("target_run_id is outside this run tree".into())
+                })?;
+            InputAddress {
+                root_run_id: root_id.clone(),
+                run_id: child.run_id,
+                thread_id: input.thread_id.unwrap_or(child.thread_id),
+                agent: input.agent.unwrap_or(child.agent_name),
+            }
+        }
+    };
+
+    let input_id = input
+        .idempotency_key
+        .unwrap_or_else(|| format!("inp-{}", uuid::Uuid::now_v7()));
+    let mail_input = match input.kind {
+        RunInputKind::Steer => {
+            let message =
+                sessions::parse_message(input.text, input.attachments)?.ok_or_else(|| {
+                    HostError::Invalid("steer input requires text or attachments".into())
+                })?;
+            MailInput::Interject { message }
+        }
+        RunInputKind::FollowUp => {
+            let message =
+                sessions::parse_message(input.text, input.attachments)?.ok_or_else(|| {
+                    HostError::Invalid("follow_up input requires text or attachments".into())
+                })?;
+            MailInput::FollowUp { message }
+        }
+        RunInputKind::HostTool => {
+            let tool = input
+                .tool
+                .ok_or_else(|| HostError::Invalid("host_tool input requires tool".into()))?;
+            let call = ToolCall {
+                id: input.call_id.unwrap_or_default(),
+                name: tool,
+                arguments: input.arguments.map_or_else(|| json!({}), |a| a.0),
+            };
+            MailInput::Tool { call }
+        }
+    };
+
+    let envelope = MailEnvelope {
+        address,
+        input_id,
+        input: mail_input,
+    };
+    let receipt = host.store.submit(envelope).await?;
+    host.wake.notify_one();
+    serde_json::to_value(receipt).map_err(|e| HostError::Unavailable(e.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunControlWire {
+    #[serde(default)]
+    run_id: Option<String>,
+    action: RunControlAction,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    allow: Option<bool>,
+    #[serde(default)]
+    continue_run: Option<bool>,
+    #[serde(default)]
+    scope: Option<ApprovalScopeDto>,
+    #[serde(default)]
+    gate_id: Option<String>,
+    #[serde(default)]
+    ticket_id: Option<String>,
+    #[serde(default)]
+    value: Option<JsonAny>,
+    #[serde(default)]
+    reconcile_kind: Option<ReconcileKind>,
+    #[serde(default)]
+    receipt: Option<JsonObject>,
+    #[serde(default)]
+    limits: Option<JsonObject>,
+    #[serde(default)]
+    profile_identity: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    acknowledge_unresolved: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<ExactU64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn control_http(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(wire): Json<RunControlWire>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Execute)?;
+    if let Some(body_id) = &wire.run_id {
+        sessions::same_id(&id, body_id)?;
+    }
+    let input = RunControlInput {
+        run_id: id,
+        action: wire.action,
+        work_id: wire.work_id,
+        approval_id: wire.approval_id,
+        allow: wire.allow,
+        continue_run: wire.continue_run,
+        scope: wire.scope,
+        gate_id: wire.gate_id,
+        ticket_id: wire.ticket_id,
+        value: wire.value,
+        reconcile_kind: wire.reconcile_kind,
+        receipt: wire.receipt,
+        limits: wire.limits,
+        profile_identity: wire.profile_identity,
+        reason: wire.reason,
+        acknowledge_unresolved: wire.acknowledge_unresolved,
+        expected_revision: wire.expected_revision,
+        idempotency_key: wire.idempotency_key,
+    };
+    control_run_in_process(&host, input, None).await.map(Json)
+}
+
+async fn check_optional_work_revision(
+    store: &SqliteStore,
+    root_id: &str,
+    work_id: Option<&str>,
+    expected_revision: Option<ExactU64>,
+) -> Result<()> {
+    let Some(expected) = expected_revision else {
+        return Ok(());
+    };
+    let target = work_id.unwrap_or(root_id);
+    if let Some(node) = store.work_inspect(root_id, target).await? {
+        let actual = node.revision.parse::<u64>().ok();
+        if node.revision != expected.as_canonical_string() {
+            return Err(HostError::Control(ControlError::Conflict {
+                expected: Some(expected.value()),
+                actual,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Execute one of the 8 canonical `nofy.kernel/v2` run control actions in-process.
+pub(crate) async fn control_run_in_process(
+    host: &KernelHost,
+    input: RunControlInput,
+    caller: Option<nofy_agent_runtime::supervisor::WorkCaller>,
+) -> Result<Value> {
+    let root_id = resolve_root_id(&host.store, &input.run_id).await?;
+    managed(&host.store, &root_id).await?;
+    let command_id = input
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| format!("ctl-{}", uuid::Uuid::now_v7()));
+
+    match input.action {
+        RunControlAction::Cancel => {
+            if command_id.trim().is_empty() || command_id.len() > 256 {
+                return Err(HostError::Invalid(
+                    "cancel ID requires 1..=256 bytes".into(),
+                ));
+            }
+            let use_work_control = caller.is_some()
+                || input
+                    .work_id
+                    .as_deref()
+                    .is_some_and(|work_id| work_id != root_id);
+            if use_work_control {
+                let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
+                let node = host
+                    .store
+                    .work_inspect(&root_id, target_work_id)
+                    .await?
+                    .ok_or(HostError::NotFound)?;
+                let expected_revision = match input.expected_revision {
+                    Some(rev) => rev.as_canonical_string(),
+                    None => node.revision,
+                };
+                let receipt = host
+                    .store
+                    .control_work(
+                        &root_id,
+                        &root_id,
+                        WorkCommand {
+                            work_id: target_work_id.to_owned(),
+                            command_id,
+                            expected_revision,
+                            action: WorkAction::Cancel,
+                        },
+                        caller,
+                    )
+                    .await?;
+                host.wake.notify_one();
+                return Ok(receipt);
+            }
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let Some(record) = host.store.execution_record(&root_id).await? else {
+                host.supervisor.cancel_submitted(&root_id).await?;
+                host.wake.notify_one();
+                return Ok(json!({
+                    "action": "cancel",
+                    "run_id": root_id,
+                    "command_id": command_id,
+                    "queued_cancelled": true,
+                }));
+            };
+            let address = InputAddress {
+                root_run_id: root_id.clone(),
+                run_id: root_id.clone(),
+                thread_id: record.thread_id,
+                agent: record.snapshot.name().into(),
+            };
+            let cursor = host.store.cancel(&address, &command_id).await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "cancel",
+                "run_id": root_id,
+                "command_id": command_id,
+                "cursor": cursor,
+            }))
+        }
+        RunControlAction::Resume => {
+            let use_work_control = input.value.is_none()
+                && (caller.is_some()
+                    || input
+                        .work_id
+                        .as_deref()
+                        .is_some_and(|work_id| work_id != root_id));
+            if use_work_control {
+                let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
+                let node = host
+                    .store
+                    .work_inspect(&root_id, target_work_id)
+                    .await?
+                    .ok_or(HostError::NotFound)?;
+                let expected_revision = match input.expected_revision {
+                    Some(rev) => rev.as_canonical_string(),
+                    None => node.revision,
+                };
+                let receipt = host
+                    .store
+                    .control_work(
+                        &root_id,
+                        &root_id,
+                        WorkCommand {
+                            work_id: target_work_id.to_owned(),
+                            command_id,
+                            expected_revision,
+                            action: WorkAction::Resume,
+                        },
+                        caller,
+                    )
+                    .await?;
+                host.wake.notify_one();
+                return Ok(receipt);
+            }
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let command = match input.value {
+                None => RunCommand::Resume,
+                Some(JsonAny(val)) => {
+                    if let Some(through) = val.as_u64() {
+                        RunCommand::ResumeAfterCancel { through }
+                    } else if val.get("address").is_some() {
+                        let through =
+                            val.get("through").and_then(Value::as_u64).ok_or_else(|| {
+                                HostError::Invalid("child cancel resume requires through".into())
+                            })?;
+                        let address: InputAddress = serde_json::from_value(
+                            val.get("address").cloned().unwrap_or(Value::Null),
+                        )
+                        .map_err(|e| HostError::Invalid(e.to_string()))?;
+                        RunCommand::Control {
+                            control: RunControlCommand::ResumeChildCancel(
+                                ChildCancelResumeCommand {
+                                    command_id: command_id.clone(),
+                                    address,
+                                    through,
+                                },
+                            ),
+                        }
+                    } else if let Some(through) = val.get("through").and_then(Value::as_u64) {
+                        RunCommand::ResumeAfterCancel { through }
+                    } else {
+                        return Err(HostError::Invalid(
+                            "resume value must be empty, a cancel cursor, or {through, address?}"
+                                .into(),
+                        ));
+                    }
+                }
+            };
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command,
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "resume",
+                "run_id": root_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+        RunControlAction::Approve => {
+            let approval_id = input.approval_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("run.control action=approve requires approval_id".into())
+            })?;
+            let allow = input.allow.ok_or_else(|| {
+                HostError::Invalid("run.control action=approve requires allow".into())
+            })?;
+            if !valid_short_id(approval_id, "apr") {
+                return Err(HostError::NotFound);
+            }
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let continue_run = input.continue_run.unwrap_or(true);
+            let scope_dto = input.scope.unwrap_or_default();
+            let scope = map_approval_scope(scope_dto);
+
+            let mut pending = host.store.pending_approval_options(&root_id).await?;
+            let children = host.store.children(&root_id).await?;
+            for child in &children {
+                pending.extend(host.store.pending_approval_options(&child.run_id).await?);
+            }
+            let mut matched = None;
+            for item in pending {
+                if approval_short_id(&item.request)? == approval_id {
+                    matched = Some(item.request);
+                    break;
+                }
+            }
+            if let Some(target_req) = matched {
+                if continue_run {
+                    host.store
+                        .decide_scoped_and_continue(&root_id, &target_req, allow, scope)
+                        .await?;
+                    host.wake.notify_one();
+                } else {
+                    host.store.decide_scoped(&target_req, allow, scope).await?;
+                }
+            } else {
+                // Check already-recorded approvals in this run tree so identical retries
+                // succeed idempotently (200) and conflicting retries return 409 Conflict,
+                // while forged or cross-run short IDs still fail closed with 404.
+                let mut recorded = host.store.recorded_approvals(&root_id).await?;
+                for child in &children {
+                    recorded.extend(host.store.recorded_approvals(&child.run_id).await?);
+                }
+                let mut found = None;
+                for entry in recorded {
+                    if approval_short_id(&entry.0)? == approval_id {
+                        found = Some(entry);
+                        break;
+                    }
+                }
+                let (req, prev_decision, prev_scope, prev_continue_root) =
+                    found.ok_or(HostError::NotFound)?;
+                match prev_decision {
+                    Some(prev_allow) => {
+                        if prev_allow != allow || prev_scope != scope.name() {
+                            return Err(HostError::Control(ControlError::CommandConflict));
+                        }
+                        if continue_run && prev_continue_root.is_none() {
+                            host.store
+                                .decide_scoped_and_continue(&root_id, &req, allow, scope)
+                                .await?;
+                            host.wake.notify_one();
+                        }
+                    }
+                    None => {
+                        if continue_run {
+                            host.store
+                                .decide_scoped_and_continue(&root_id, &req, allow, scope)
+                                .await?;
+                            host.wake.notify_one();
+                        } else {
+                            host.store.decide_scoped(&req, allow, scope).await?;
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "action": "approve",
+                "run_id": root_id,
+                "approval_id": approval_id,
+                "allow": allow,
+                "continue_run": continue_run,
+                "scope": scope_dto,
+            }))
+        }
+        RunControlAction::Human => {
+            let gate_id = input.gate_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("run.control action=human requires gate_id".into())
+            })?;
+            if !valid_short_id(gate_id, "hum") {
+                return Err(HostError::NotFound);
+            }
+            let value = input.value.map_or(Value::Null, |v| v.0);
+            if input.idempotency_key.is_some()
+                && let Some(existing) = host.store.managed_action(&command_id).await?
+            {
+                if existing.action.run_id != root_id {
+                    return Err(HostError::Control(ControlError::CommandConflict));
+                }
+                if let RunCommand::Human {
+                    value: existing_val,
+                    ..
+                } = &existing.action.command
+                {
+                    let existing_gate_id = human_gate_short_id_from_command(
+                        &existing.action.run_id,
+                        &existing.action.command,
+                    )?;
+                    if existing_gate_id != gate_id || *existing_val != value {
+                        return Err(HostError::Control(ControlError::CommandConflict));
+                    }
+                    return Ok(json!({
+                        "action": "human",
+                        "run_id": root_id,
+                        "gate_id": gate_id,
+                        "command_id": existing.action.command_id,
+                        "record": existing,
+                    }));
+                }
+                return Err(HostError::Control(ControlError::CommandConflict));
+            }
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let page = host
+                .supervisor
+                .human_recovery_targets(&host.registry, &root_id)
+                .await?;
+            let mut matched = None;
+            for target in page.targets {
+                if human_gate_short_id(&target)? == gate_id {
+                    matched = Some(target);
+                    break;
+                }
+            }
+            let target = matched.ok_or(HostError::NotFound)?;
+            let mut command = target.command;
+            if let RunCommand::Human {
+                value: ref mut slot,
+                ..
+            } = command
+            {
+                *slot = value;
+            }
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command,
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "human",
+                "run_id": root_id,
+                "gate_id": gate_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+        RunControlAction::RetryModel => {
+            let ticket_id = input.ticket_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("run.control action=retry_model requires ticket_id".into())
+            })?;
+            if !valid_short_id(ticket_id, "rtk") {
+                return Err(HostError::NotFound);
+            }
+            if input.idempotency_key.is_some()
+                && let Some(existing) = host.store.managed_action(&command_id).await?
+            {
+                if existing.action.run_id != root_id {
+                    return Err(HostError::Control(ControlError::CommandConflict));
+                }
+                if let RunCommand::Control {
+                    control: RunControlCommand::RetryModel(cmd),
+                } = &existing.action.command
+                {
+                    if retry_ticket_short_id(&cmd.ticket)? != ticket_id {
+                        return Err(HostError::Control(ControlError::CommandConflict));
+                    }
+                    return Ok(json!({
+                        "action": "retry_model",
+                        "run_id": root_id,
+                        "ticket_id": ticket_id,
+                        "command_id": existing.action.command_id,
+                        "record": existing,
+                    }));
+                }
+                return Err(HostError::Control(ControlError::CommandConflict));
+            }
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let ticket = match host.supervisor.root_model_retry_ticket(&root_id).await {
+                Ok(Some(ticket)) => ticket,
+                Ok(None) | Err(nofy_agent_runtime::Error::Checkpoint(_)) => {
+                    return Err(HostError::NotFound);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if retry_ticket_short_id(&ticket)? != ticket_id {
+                return Err(HostError::NotFound);
+            }
+            if caller.is_some() {
+                let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
+                let node = host
+                    .store
+                    .work_inspect(&root_id, target_work_id)
+                    .await?
+                    .ok_or(HostError::NotFound)?;
+                let expected_revision = match input.expected_revision {
+                    Some(rev) => rev.as_canonical_string(),
+                    None => node.revision,
+                };
+                let receipt = host
+                    .store
+                    .control_work(
+                        &root_id,
+                        &root_id,
+                        WorkCommand {
+                            work_id: target_work_id.to_owned(),
+                            command_id: command_id.clone(),
+                            expected_revision,
+                            action: WorkAction::RetryModel {
+                                ticket: RunControlCommand::RetryModel(ModelRetryCommand {
+                                    command_id,
+                                    ticket,
+                                }),
+                            },
+                        },
+                        caller,
+                    )
+                    .await?;
+                host.wake.notify_one();
+                return Ok(receipt);
+            }
+            let command = RunCommand::Control {
+                control: RunControlCommand::RetryModel(ModelRetryCommand {
+                    command_id: command_id.clone(),
+                    ticket,
+                }),
+            };
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command,
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "retry_model",
+                "run_id": root_id,
+                "ticket_id": ticket_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+        RunControlAction::Reconcile => {
+            let kind = input.reconcile_kind.ok_or_else(|| {
+                HostError::Invalid("run.control action=reconcile requires reconcile_kind".into())
+            })?;
+            let receipt_obj = input.receipt.ok_or_else(|| {
+                HostError::Invalid("run.control action=reconcile requires receipt".into())
+            })?;
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let receipt_val = Value::Object(receipt_obj.0);
+            let command = match kind {
+                ReconcileKind::Model => RunCommand::ReconcileModel {
+                    receipt: Box::new(
+                        serde_json::from_value(receipt_val)
+                            .map_err(|e| HostError::Invalid(e.to_string()))?,
+                    ),
+                },
+                ReconcileKind::Hook => RunCommand::ReconcileHook {
+                    receipt: serde_json::from_value(receipt_val)
+                        .map_err(|e| HostError::Invalid(e.to_string()))?,
+                },
+                ReconcileKind::RootTool => RunCommand::ReconcileRootTool {
+                    receipt: serde_json::from_value(receipt_val)
+                        .map_err(|e| HostError::Invalid(e.to_string()))?,
+                },
+                ReconcileKind::Child => RunCommand::ReconcileChild {
+                    receipt: serde_json::from_value(receipt_val)
+                        .map_err(|e| HostError::Invalid(e.to_string()))?,
+                },
+            };
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command,
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "reconcile",
+                "reconcile_kind": kind,
+                "run_id": root_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+        RunControlAction::AmendBudget => {
+            let limits_obj = input.limits.ok_or_else(|| {
+                HostError::Invalid("run.control action=amend_budget requires limits".into())
+            })?;
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let limits: BudgetLimits = serde_json::from_value(Value::Object(limits_obj.0))
+                .map_err(|e| HostError::Invalid(e.to_string()))?;
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command: RunCommand::AmendBudget {
+                        limits,
+                        profile_identity: input.profile_identity,
+                    },
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "amend_budget",
+                "run_id": root_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+        RunControlAction::Abandon => {
+            let reason = input.reason.ok_or_else(|| {
+                HostError::Invalid("run.control action=abandon requires reason".into())
+            })?;
+            check_optional_work_revision(
+                &host.store,
+                &root_id,
+                input.work_id.as_deref(),
+                input.expected_revision,
+            )
+            .await?;
+            let record = host
+                .store
+                .enqueue_managed_action(ManagedAction {
+                    command_id,
+                    run_id: root_id.clone(),
+                    command: RunCommand::Abandon {
+                        reason,
+                        acknowledge_unresolved: input.acknowledge_unresolved.unwrap_or(false),
+                    },
+                })
+                .await?;
+            host.wake.notify_one();
+            Ok(json!({
+                "action": "abandon",
+                "run_id": root_id,
+                "command_id": record.action.command_id,
+                "record": record,
+            }))
+        }
+    }
+}
+
+async fn stream_http(
     State(host): State<KernelHost>,
     axum::Extension(limiter): axum::Extension<Arc<RunStreamLimiter>>,
     headers: HeaderMap,
@@ -326,10 +1856,14 @@ async fn stream(
     Query(page): Query<EventPage>,
 ) -> Result<Response> {
     host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
+    let root_id = resolve_root_id(&host.store, &id).await?;
+    managed(&host.store, &root_id).await?;
     let after = page.resume_after(&headers)?;
-    let permit = limiter.try_acquire(&id)?;
-    Ok(build_run_stream(host, id, page, after, permit, MAX_RUN_STREAM_LIFETIME)?.into_response())
+    let permit = limiter.try_acquire(&root_id)?;
+    Ok(
+        build_run_stream(host, root_id, page, after, permit, MAX_RUN_STREAM_LIFETIME)?
+            .into_response(),
+    )
 }
 
 fn build_run_stream(
@@ -376,7 +1910,6 @@ fn build_run_stream(
                                 }
                             }
                         }
-                        // Batch bursts of committed tokens without querying an idle journal.
                         let batch_until = deadline
                             .min(tokio::time::Instant::now() + Duration::from_millis(100));
                         tokio::select! {
@@ -388,13 +1921,7 @@ fn build_run_stream(
                     }
                     for event in events {
                         after = event.cursor;
-                        let data = match page.encoding {
-                            EventEncoding::Native => serde_json::to_string(&event),
-                            EventEncoding::Exact => {
-                                exact_event(&event).and_then(|event| serde_json::to_string(&event))
-                            }
-                        };
-                        match data {
+                        match serde_json::to_string(&event) {
                             Ok(data) => {
                                 yield Ok::<_, Infallible>(
                                     Event::default()
@@ -419,132 +1946,6 @@ fn build_run_stream(
         }
     };
     Ok(Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
-}
-async fn approvals(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<nofy_agent_runtime::supervisor::PendingApproval>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    managed(&host, &id).await?;
-    let mut requests = host.store.pending_approval_options(&id).await?;
-    for child in host.store.children(&id).await? {
-        requests.extend(host.store.pending_approval_options(&child.run_id).await?);
-    }
-    Ok(Json(requests))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decision {
-    request: ApprovalRequest,
-    allow: bool,
-    #[serde(default)]
-    continue_run: bool,
-    #[serde(default)]
-    scope: nofy_agent_runtime::supervisor::ApprovalScope,
-}
-async fn decide(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(decision): Json<Decision>,
-) -> Result<StatusCode> {
-    host.auth.require(&headers, Scope::Execute)?;
-    managed(&host, &id).await?;
-    if decision.request.run_id != id
-        && !host
-            .store
-            .children(&id)
-            .await?
-            .iter()
-            .any(|c| c.run_id == decision.request.run_id)
-    {
-        return Err(HostError::Invalid(
-            "approval is outside this run tree".into(),
-        ));
-    }
-    if decision.continue_run {
-        host.store
-            .decide_scoped_and_continue(&id, &decision.request, decision.allow, decision.scope)
-            .await?;
-        host.wake.notify_one();
-    } else {
-        host.store
-            .decide_scoped(&decision.request, decision.allow, decision.scope)
-            .await?;
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cancel {
-    command_id: String,
-}
-async fn cancel(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(command): Json<Cancel>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Execute)?;
-    if command.command_id.trim().is_empty() || command.command_id.len() > 256 {
-        return Err(HostError::Invalid(
-            "cancel ID requires 1..=256 bytes".into(),
-        ));
-    }
-    managed(&host, &id).await?;
-    let Some(record) = host.store.execution_record(&id).await? else {
-        host.supervisor.cancel_submitted(&id).await?;
-        host.wake.notify_one();
-        return Ok(Json(json!({"queued_cancelled":true})));
-    };
-    let address = InputAddress {
-        root_run_id: id.clone(),
-        run_id: id,
-        thread_id: record.thread_id,
-        agent: record.snapshot.name().into(),
-    };
-    Ok(Json(
-        json!({"cursor":host.store.cancel(&address,&command.command_id).await?}),
-    ))
-}
-async fn input(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(envelope): Json<MailEnvelope>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Execute)?;
-    managed(&host, &id).await?;
-    if envelope.address.root_run_id != id {
-        return Err(HostError::Invalid("input is outside this run tree".into()));
-    }
-    let receipt = host.store.submit(envelope).await?;
-    host.wake.notify_one();
-    Ok(Json(json!(receipt)))
-}
-async fn action(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(action): Json<ManagedAction>,
-) -> Result<(StatusCode, Json<ManagedActionRecord>)> {
-    host.auth.require(&headers, Scope::Execute)?;
-    let record = host.store.enqueue_managed_action(action).await?;
-    host.wake.notify_one();
-    Ok((StatusCode::ACCEPTED, Json(record)))
-}
-async fn action_status(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<ManagedActionRecord>> {
-    host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(
-        host.store
-            .managed_action(&id)
-            .await?
-            .ok_or(HostError::NotFound)?,
-    ))
 }
 
 #[cfg(test)]
@@ -649,6 +2050,28 @@ mod tests {
     }
 
     #[test]
+    fn short_id_validation_and_determinism() {
+        let req = ApprovalRequest {
+            run_id: "r1".into(),
+            thread_id: "t1".into(),
+            step: 1,
+            call: ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"x": 1}),
+            },
+            policy_id: None,
+        };
+        let id1 = approval_short_id(&req).unwrap();
+        let id2 = approval_short_id(&req).unwrap();
+        assert_eq!(id1, id2);
+        assert!(valid_short_id(&id1, "apr"));
+        assert!(!valid_short_id(&id1, "hum"));
+        assert!(!valid_short_id("apr_ZZZZZZZZZZZZZZZZ", "apr"));
+        assert!(!valid_short_id("apr_1234", "apr"));
+    }
+
+    #[test]
     fn run_stream_limiter_enforces_per_run_and_global_limits_and_cleans_up() {
         let limiter = Arc::new(RunStreamLimiter::new(5, 2));
         let p1 = limiter.try_acquire("run-a").unwrap();
@@ -681,7 +2104,6 @@ mod tests {
     async fn run_stream_http_rejects_excess_connections_and_respects_max_lifetime() {
         let (_dir, host, token) = test_host_with_run("sse-cap-run").await;
 
-        // Verify max lifetime closes an idle stream and frees its permit.
         let limiter = Arc::new(RunStreamLimiter::new(4, 1));
         let permit = limiter.try_acquire("sse-cap-run").unwrap();
         assert!(limiter.try_acquire("sse-cap-run").is_err());
@@ -707,7 +2129,6 @@ mod tests {
             "permit must be released after max_lifetime expiry"
         );
 
-        // Verify real HTTP /api/v1/runs/{id}/stream enforces MAX_STREAMS_PER_RUN.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = tokio_util::sync::CancellationToken::new();
@@ -741,7 +2162,6 @@ mod tests {
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // Dropping one active stream frees a slot once the server observes disconnect.
         open_streams.pop();
         let reopened = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -766,5 +2186,42 @@ mod tests {
         host.shutdown();
         stop.cancel();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn human_gate_short_id_distinguishes_parallel_targets_with_identical_requests() {
+        let cmd_a = RunCommand::Human {
+            target_run_id: "child-branch-a".into(),
+            workflow_path: vec![],
+            expected_request: json!({ "question": "proceed?" }),
+            value: Value::Null,
+        };
+        let cmd_a_answered = RunCommand::Human {
+            target_run_id: "child-branch-a".into(),
+            workflow_path: vec![],
+            expected_request: json!({ "question": "proceed?" }),
+            value: json!(true),
+        };
+        let cmd_b = RunCommand::Human {
+            target_run_id: "child-branch-b".into(),
+            workflow_path: vec![],
+            expected_request: json!({ "question": "proceed?" }),
+            value: Value::Null,
+        };
+
+        let id_a = human_gate_short_id_from_command("root-run", &cmd_a).unwrap();
+        let id_a_answered = human_gate_short_id_from_command("root-run", &cmd_a_answered).unwrap();
+        let id_b = human_gate_short_id_from_command("root-run", &cmd_b).unwrap();
+
+        assert!(valid_short_id(&id_a, "hum"), "{id_a}");
+        assert!(valid_short_id(&id_b, "hum"), "{id_b}");
+        assert_eq!(
+            id_a, id_a_answered,
+            "answered replay command must hash to the same hum_* short ID"
+        );
+        assert_ne!(
+            id_a, id_b,
+            "distinct target_run_id branches with identical request must produce distinct hum_* IDs"
+        );
     }
 }

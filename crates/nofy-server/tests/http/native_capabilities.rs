@@ -29,20 +29,19 @@ fn config<'a>(system: &'a mut Value, id: &str) -> &'a mut Value {
 fn launch(release: &str, id: &str, program: &str) -> Value {
     let mut request = json!({"run_id":id,"thread_id":id,"system":"native-capabilities","release":release,"program":program});
     if program == "chat" {
-        request["input"] = json!({"text":"review","attachments":[]});
+        request["text"] = json!("review");
+        request["attachments"] = json!([]);
     }
     request
 }
 fn value(outcome: &Value) -> Value {
-    serde_json::from_str(
-        outcome["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str(completed_output(outcome)).unwrap()
 }
 fn preview_body() -> Value {
     json!({"document":config(&mut source(),"prompt"),"variables":{},"tools":["skill"]})
+}
+fn prompt_preview_req(params: Value) -> Value {
+    json!({"kind": "prompts", "action": "preview", "params": params})
 }
 
 #[tokio::test]
@@ -58,9 +57,9 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
     let (status, preview) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/prompts/preview",
+        "/api/v1/resources/inspect",
         VIEW,
-        body.clone(),
+        prompt_preview_req(body.clone()),
     )
     .await;
     assert_eq!(status, 200, "{preview}");
@@ -80,7 +79,12 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
     let mut overridden = body.clone();
     overridden["variables"] = json!({"team":"audit"});
     assert!(
-        post(&server, "/api/v1/prompts/preview", overridden).await["text"]
+        post(
+            &server,
+            "/api/v1/resources/inspect",
+            prompt_preview_req(overridden)
+        )
+        .await["text"]
             .as_str()
             .unwrap()
             .contains("Help audit")
@@ -102,9 +106,9 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/prompts/preview",
+                "/api/v1/resources/inspect",
                 VIEW,
-                invalid
+                prompt_preview_req(invalid)
             )
             .await
             .0,
@@ -112,10 +116,10 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
         );
     }
     let response = reqwest::Client::new()
-        .post(format!("{}/api/v1/prompts/preview", server.url))
+        .post(format!("{}/api/v1/resources/inspect", server.url))
         .bearer_auth(VIEW)
         .header("content-type", "application/json")
-        .body(vec![b'x'; 2 * 1024 * 1024 + 1])
+        .body(vec![b'x'; 32 * 1024 * 1024 + 1])
         .send()
         .await
         .unwrap();
@@ -123,9 +127,9 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
     let mut unknown = body.clone();
     unknown["execute"] = json!(true);
     let response = reqwest::Client::new()
-        .post(format!("{}/api/v1/prompts/preview", server.url))
+        .post(format!("{}/api/v1/resources/inspect", server.url))
         .bearer_auth(VIEW)
-        .json(&unknown)
+        .json(&prompt_preview_req(unknown))
         .send()
         .await
         .unwrap();
@@ -134,8 +138,16 @@ async fn prompt_preview_is_pure_bounded_and_uses_original_schema_fragments_and_a
     // middleware plus a second permit inside the handler.
     tokio::time::timeout(Duration::from_secs(3), async {
         let (left, right) = tokio::join!(
-            post(&server, "/api/v1/prompts/preview", body.clone()),
-            post(&server, "/api/v1/prompts/preview", body)
+            post(
+                &server,
+                "/api/v1/resources/inspect",
+                prompt_preview_req(body.clone())
+            ),
+            post(
+                &server,
+                "/api/v1/resources/inspect",
+                prompt_preview_req(body)
+            )
         );
         assert_eq!(left, right);
     })
@@ -155,10 +167,10 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
     let reads = Arc::new(AtomicUsize::new(0));
     let host = resident(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
-    let (_, modules) = request(
+    let (_, protocol) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/modules",
+        "/api/v1/protocol",
         VIEW,
         Value::Null,
     )
@@ -170,7 +182,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
         "tool.skills",
     ] {
         assert!(
-            modules["factories"]
+            protocol["factories"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -179,7 +191,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
     }
     // Discovery reports what the workers can be confined to, measured, not guessed
     // from the operating system's name.
-    let isolation = &modules["development"]["worker_isolation"];
+    let isolation = &protocol["capabilities"]["worker_isolation"];
     assert_eq!(isolation["backend"], "linux-landlock");
     assert_eq!(isolation["capabilities"].as_object().unwrap().len(), 12);
     assert!(
@@ -187,12 +199,12 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
             .contains(&isolation["capabilities"]["filesystem"].as_str().unwrap())
     );
     let original = source();
-    post(&server, "/api/v1/validate", original.clone()).await;
-    let first = post(&server, "/api/v1/import", original).await;
+    validate_doc(&server, original.clone()).await;
+    let first = publish_doc(&server, original).await;
     let mut next = source();
     config(&mut next, "skills")["skills"][0]["body"] = json!("Revised review of $ARGUMENTS.");
-    let second = post(&server, "/api/v1/import", next).await;
-    assert_ne!(first["bundle"]["digest"], second["bundle"]["digest"]);
+    let second = publish_doc(&server, next).await;
+    assert_ne!(first["release"], second["release"]);
     for (release, id, expected) in [
         (&first, "old-skill", "Distinguish verified facts"),
         (&second, "new-skill", "Revised review"),
@@ -200,11 +212,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
         post(
             &server,
             "/api/v1/runs",
-            launch(
-                release["bundle"]["digest"].as_str().unwrap(),
-                id,
-                "load-skill",
-            ),
+            launch(release["release"].as_str().unwrap(), id, "load-skill"),
         )
         .await;
         let system = host
@@ -227,11 +235,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
     post(
         &server,
         "/api/v1/runs",
-        launch(
-            first["bundle"]["digest"].as_str().unwrap(),
-            id,
-            "load-skill",
-        ),
+        launch(first["release"].as_str().unwrap(), id, "load-skill"),
     )
     .await;
     let system = reopened
@@ -255,8 +259,8 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
         .unwrap();
     assert!(compiled.program_names().contains(&"load-skill"));
     let migrated_server = serve(migrated.router()).await;
-    let imported = post(&migrated_server, "/api/v1/import", first["bundle"].clone()).await;
-    assert_eq!(imported["bundle"]["digest"], first["bundle"]["digest"]);
+    let imported = publish_doc(&migrated_server, first["bundle"].clone()).await;
+    assert_eq!(imported["release"], first["release"]);
 }
 
 #[tokio::test]
@@ -285,7 +289,7 @@ async fn original_prompt_rules_and_skill_context_reach_real_model_with_exact_pre
             .cloned(),
     );
     system["programs"]["chat"] = json!({"kind":"agent","definition":{"name":"native-agent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_packs":[{"id":"skills","version":"1"}],"context_sources":[{"id":"rules","version":"1"},{"id":"skill-context","version":"1"}]}});
-    let release = post(&server, "/api/v1/import", system).await;
+    let release = publish_doc(&server, system).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_host = host.clone();
@@ -294,17 +298,22 @@ async fn original_prompt_rules_and_skill_context_reach_real_model_with_exact_pre
         &server,
         "/api/v1/runs",
         launch(
-            release["bundle"]["digest"].as_str().unwrap(),
+            release["release"].as_str().unwrap(),
             "native-context",
             "chat",
         ),
     )
     .await;
     assert_eq!(
-        outcome(&server, "native-context").await["execution"]["status"],
+        outcome(&server, "native-context").await["status"],
         "completed"
     );
-    let preview = post(&server, "/api/v1/prompts/preview", preview_body()).await;
+    let preview = post(
+        &server,
+        "/api/v1/resources/inspect",
+        prompt_preview_req(preview_body()),
+    )
+    .await;
     let calls = requests.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["messages"][0]["content"], preview["text"]);
@@ -327,15 +336,15 @@ async fn shipped_file_entry_loads_native_skill_and_replays_it_after_real_process
         .await
         .unwrap();
     let (server, mut child) = super::process::binary(dir.path(), &source).await;
-    let (_, active) = request(
+    let (_, releases) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/systems/native-capabilities/active",
+        "/api/v1/releases?system=native-capabilities",
         ADMIN,
         Value::Null,
     )
     .await;
-    let release = active["release"].as_str().unwrap().to_owned();
+    let release = releases["active"]["release"].as_str().unwrap().to_owned();
     let command = launch(&release, "native-binary", "load-skill");
     post(&server, "/api/v1/runs", command.clone()).await;
     let old = outcome(&server, "native-binary").await;
@@ -350,8 +359,8 @@ async fn shipped_file_entry_loads_native_skill_and_replays_it_after_real_process
     let (server, mut child) = super::process::binary(dir.path(), &source).await;
     post(&server, "/api/v1/runs", command).await;
     assert_eq!(
-        outcome(&server, "native-binary").await["execution"]["outcome"],
-        old["execution"]["outcome"]
+        outcome(&server, "native-binary").await["outcome"],
+        old["outcome"]
     );
     child.kill().await.unwrap();
     child.wait().await.unwrap();

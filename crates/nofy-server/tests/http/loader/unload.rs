@@ -4,23 +4,37 @@ async fn preview(server: &Serving, objects: Value) -> Value {
     let (status, value) = request(
         server,
         reqwest::Method::POST,
-        "/api/v1/loader/unload/plan",
+        "/api/v1/resources/inspect",
         VIEW,
-        json!({"objects":objects}),
+        json!({"kind": "unload", "action": "plan", "params": {"objects": objects}}),
     )
     .await;
     assert_eq!(status, 200, "{value}");
     value
 }
 fn command(plan: &Value, id: &str) -> Value {
-    json!({"command_id":id,"expected_revision":plan["revision"],"fingerprint":plan["fingerprint"],"objects":plan["objects"]})
+    json!({
+        "kind": "unload",
+        "action": "execute",
+        "payload": {
+            "command_id": id,
+            "expected_revision": plan["revision"],
+            "fingerprint": plan["fingerprint"],
+            "objects": plan["objects"]
+        }
+    })
 }
 #[tokio::test]
 async fn scoped_http_unload_is_explicit_cas_bound_and_completed_replay_preserves_readmission() {
     let dir = tempfile::tempdir().unwrap();
     let (_host, server, _) = setup(dir.path()).await;
     let bundle = package(3);
-    let info = post(&server, "/api/v1/artifacts", bundle.clone()).await;
+    let info = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": bundle.clone()}),
+    )
+    .await;
     let key = json!({"kind":"artifact","digest":info["digest"]});
     for objects in [
         json!([]),
@@ -37,9 +51,9 @@ async fn scoped_http_unload_is_explicit_cas_bound_and_completed_replay_preserves
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/loader/unload/plan",
+                "/api/v1/resources/inspect",
                 VIEW,
-                json!({"objects":objects})
+                json!({"kind": "unload", "action": "plan", "params": {"objects": objects}})
             )
             .await
             .0,
@@ -55,7 +69,7 @@ async fn scoped_http_unload_is_explicit_cas_bound_and_completed_replay_preserves
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/unload",
+            "/api/v1/resources/apply",
             VIEW,
             command.clone()
         )
@@ -64,12 +78,12 @@ async fn scoped_http_unload_is_explicit_cas_bound_and_completed_replay_preserves
         403
     );
     let mut wrong = command.clone();
-    wrong["fingerprint"] = json!("0".repeat(64));
+    wrong["payload"]["fingerprint"] = json!("0".repeat(64));
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/unload",
+            "/api/v1/resources/apply",
             ADMIN,
             wrong
         )
@@ -77,43 +91,60 @@ async fn scoped_http_unload_is_explicit_cas_bound_and_completed_replay_preserves
         .0,
         409
     );
-    let receipt = post(&server, "/api/v1/loader/unload", command.clone()).await;
+    let receipt = post(&server, "/api/v1/resources/apply", command.clone()).await;
     assert_eq!(receipt["state"], "complete");
     assert_eq!(receipt["revision"], 1);
-    let path = format!("/api/v1/artifacts/{}", info["digest"].as_str().unwrap());
+    let digest = info["digest"].as_str().unwrap();
     assert_eq!(
-        request(&server, reqwest::Method::GET, &path, VIEW, Value::Null)
-            .await
-            .0,
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
+            VIEW,
+            json!({"kind": "artifacts", "id": digest})
+        )
+        .await
+        .0,
         404
     );
-    post(&server, "/api/v1/artifacts", bundle).await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": bundle}),
+    )
+    .await;
     assert_eq!(
-        post(&server, "/api/v1/loader/unload", command).await,
+        post(&server, "/api/v1/resources/apply", command).await,
         receipt
     );
     assert_eq!(
-        request(&server, reqwest::Method::GET, &path, VIEW, Value::Null)
-            .await
-            .0,
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
+            VIEW,
+            json!({"kind": "artifacts", "id": digest})
+        )
+        .await
+        .0,
         200
     );
     let (status, stored) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/loader/unload/receipts/1",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "unload", "action": "receipt", "id": "1"}),
     )
     .await;
     assert_eq!(status, 200);
     assert_eq!(stored, receipt);
     let (status, state) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/loader/unload",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "unload", "action": "status"}),
     )
     .await;
     assert_eq!(status, 200);
@@ -128,7 +159,12 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
     let dir = tempfile::tempdir().unwrap();
     let (host, server, installed) = setup(dir.path()).await;
     let bundle = package(2);
-    let artifact = post(&server, "/api/v1/artifacts", bundle.clone()).await;
+    let artifact = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": bundle.clone()}),
+    )
+    .await;
     let key = json!({"kind":"artifact","digest":artifact["digest"]});
     let before = preview(&server, json!([key.clone()])).await;
     let source = document(&installed, json!({"bundle":bundle}));
@@ -136,12 +172,12 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
         .control()
         .prepare(serde_json::from_value(source.clone()).unwrap())
         .unwrap();
-    let publication = post(&server, "/api/v1/import", source).await;
+    let publication = publish_doc(&server, source).await;
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/unload",
+            "/api/v1/resources/apply",
             ADMIN,
             command(&before, "stale-preview")
         )
@@ -169,10 +205,7 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
     post(
         &server,
         "/api/v1/runs",
-        run(
-            publication["bundle"]["digest"].as_str().unwrap(),
-            "retained-history",
-        ),
+        run(publication["release"].as_str().unwrap(), "retained-history"),
     )
     .await;
     let queued = preview(&server, objects.clone()).await;
@@ -194,7 +227,7 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/unload",
+            "/api/v1/resources/apply",
             ADMIN,
             command(&finished, "history-is-not-garbage")
         )
@@ -203,8 +236,8 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
         409
     );
     assert_eq!(
-        outcome(&server, "retained-history").await["execution"]["outcome"],
-        successful["execution"]["outcome"]
+        outcome(&server, "retained-history").await["outcome"],
+        successful["outcome"]
     );
     assert_eq!(host.loader().unload.status().unwrap().revision, 0);
 }
@@ -219,12 +252,12 @@ async fn exclusive_commit_maintenance_keeps_run_views_and_cancel_acceptance_avai
         .control()
         .prepare(serde_json::from_value(source.clone()).unwrap())
         .unwrap();
-    let publication = post(&server, "/api/v1/import", source).await;
+    let publication = publish_doc(&server, source).await;
     post(
         &server,
         "/api/v1/runs",
         run(
-            publication["bundle"]["digest"].as_str().unwrap(),
+            publication["release"].as_str().unwrap(),
             "cancel-maintenance",
         ),
     )
@@ -243,8 +276,8 @@ async fn exclusive_commit_maintenance_keeps_run_views_and_cancel_acceptance_avai
         Duration::from_secs(2),
         post(
             &server,
-            "/api/v1/runs/cancel-maintenance/cancel",
-            json!({"command_id":"cancel-under-fence"}),
+            "/api/v1/runs/cancel-maintenance/control",
+            json!({"action": "cancel", "idempotency_key": "cancel-under-fence"}),
         ),
     )
     .await
@@ -283,9 +316,14 @@ async fn unloading_an_unused_artifact_keeps_an_old_release_immediately_usable_wi
     let dir = tempfile::tempdir().unwrap();
     let (host, server, installed) = setup(dir.path()).await;
     let source = document(&installed, json!({"bundle":package(2)}));
-    let publication = post(&server, "/api/v1/import", source.clone()).await;
-    let release = publication["bundle"]["digest"].as_str().unwrap();
-    let unused = post(&server, "/api/v1/artifacts", package(5)).await;
+    let publication = publish_doc(&server, source.clone()).await;
+    let release = publication["release"].as_str().unwrap();
+    let unused = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": package(5)}),
+    )
+    .await;
     let plan = preview(
         &server,
         json!([{"kind":"artifact","digest":unused["digest"]}]),
@@ -295,7 +333,7 @@ async fn unloading_an_unused_artifact_keeps_an_old_release_immediately_usable_wi
     assert_eq!(plan["parts"].as_array().unwrap().len(), 1);
     let receipt = post(
         &server,
-        "/api/v1/loader/unload",
+        "/api/v1/resources/apply",
         command(&plan, "remove-unused-artifact"),
     )
     .await;
@@ -305,7 +343,7 @@ async fn unloading_an_unused_artifact_keeps_an_old_release_immediately_usable_wi
     let (status, programs) = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/releases/{release}/programs"),
+        &format!("/api/v1/releases/{release}?view=programs"),
         VIEW,
         Value::Null,
     )

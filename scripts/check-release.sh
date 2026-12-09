@@ -6,14 +6,13 @@ cd "$repository_root"
 
 cargo fmt --all --check
 python3 scripts/verify-format-blindspots.py
-python3 scripts/verify-doc-claims.py
 python3 scripts/verify-sqlite-journal.py
 python3 scripts/verify-module-sync.py
 cargo check --workspace --all-features --all-targets --locked
 # Build the standalone sandbox daemon (`nofy-proc-daemon`), resident server (`nofyd`), and CLI
-# before integration tests run (`cargo test -p nofy-agent-host` / `-p nofy-cli`
-# do not automatically build binaries from sibling crates).
+# before integration tests and contract verification run.
 cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli
+python3 scripts/verify-contract.py
 cargo test --locked \
   -p nofy-protocol \
   -p nofy-tool \
@@ -21,7 +20,6 @@ cargo test --locked \
   -p nofy-test-support \
   -p nofy-agent-project \
   -p nofy-agent-client \
-  -p nofy-agent-mcp \
   -p nofy-agent-modules \
   -p nofy-agent-executors \
   -p nofy-isolation \
@@ -39,7 +37,7 @@ cargo test --locked -p nofy-agent-host --test http accepted_http_request_survive
 cargo test --locked -p nofy-agent-host --test http session_policy::
 cargo test --locked -p nofy-agent-host --test http credentials::
 cargo test --locked -p nofy-agent-eval
-cargo test --locked -p nofy-server --lib --bins --test dev_proxy --test http_security --test main_agent --test ops_lifecycle
+cargo test --locked -p nofy-server --lib --bins --test dev_proxy --test http_security --test kernel_sdk_v2 --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests
 
 # Sandbox acceptance: real namespaces, cgroups and seccomp under a delegated

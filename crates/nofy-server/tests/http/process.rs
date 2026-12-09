@@ -150,7 +150,7 @@ async fn real_process_exit_after_http_acceptance_preserves_launch_and_event_repl
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { restored.run_worker(worker_stop, 2).await.unwrap() });
     assert_eq!(
-        outcome(&server, "process-recovery").await["execution"]["status"],
+        outcome(&server, "process-recovery").await["status"],
         "completed"
     );
     post(&server, "/api/v1/runs", run(&release, "process-recovery")).await;
@@ -159,7 +159,7 @@ async fn real_process_exit_after_http_acceptance_preserves_launch_and_event_repl
     let events = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/process-recovery/events",
+        "/api/v1/runs/process-recovery/wait?mode=events&after=0&limit=100",
         ADMIN,
         Value::Null,
     )
@@ -194,27 +194,24 @@ async fn shipped_binary_loads_single_file_and_reuses_durable_result_after_real_r
     .await
     .unwrap();
     let (server, mut child) = binary(dir.path(), &source).await;
-    let active = request(
+    let releases = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/systems/portable-assistant/active",
+        "/api/v1/releases?system=portable-assistant",
         ADMIN,
         Value::Null,
     )
     .await
     .1;
-    let release = active["release"].as_str().unwrap().to_owned();
+    let release = releases["active"]["release"].as_str().unwrap().to_owned();
     post(&server, "/api/v1/runs", run(&release, "binary-run")).await;
-    assert_eq!(
-        outcome(&server, "binary-run").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "binary-run").await["status"], "completed");
     child.kill().await.unwrap();
     drop(server);
     let (server, mut child) = binary(dir.path(), &source).await;
     post(&server, "/api/v1/runs", run(&release, "binary-run")).await;
     assert_eq!(
-        outcome(&server, "binary-run").await["execution"]["outcome"]["Completed"]["output"],
+        completed_output(&outcome(&server, "binary-run").await),
         "version one"
     );
     assert_eq!(requests.lock().unwrap().len(), 1);

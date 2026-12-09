@@ -58,18 +58,18 @@ async fn filesystem_modes_restrict_real_grants_without_mutating_declared_directo
             json!({"reference":r("probe"),"factory":"tool.process","config":{"contract":{"name":"probe"},"entrypoint":"entry.py","directories":{"WORKSPACE":"workspace","OTHER":"other"}},"dependencies":{"environment":r("environment"),"artifact":r("artifact"),"sandbox":r("limits"),"workspace":r("workspace"),"other":r("other")}})
         ]);
         document["programs"]["probe"] = json!({"kind":"tool","definition":{"name":"mode-check","tool_packs":[r("probe")]},"call":{"id":"probe","name":"probe","arguments":{}}});
-        let imported = post(&url, "/import", document).await;
-        post(&url,"/runs",json!({"run_id":mode,"thread_id":mode,"system":"process-sessions","release":imported["bundle"]["digest"],"program":"probe"})).await;
+        let release = publish_doc(&url, document).await;
+        post(&url,"/runs",json!({"run_id":mode,"thread_id":mode,"system":"process-sessions","release":release,"program":"probe"})).await;
         let result = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let (_, view) = request(
                     &url,
                     reqwest::Method::GET,
-                    &format!("/runs/{mode}"),
+                    &format!("/runs/{mode}?view=result"),
                     Value::Null,
                 )
                 .await;
-                if !view["execution"].is_null() && view["execution"]["status"] != "running" {
+                if !view["status"].is_null() && view["status"] != "running" {
                     break view;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -77,8 +77,10 @@ async fn filesystem_modes_restrict_real_grants_without_mutating_declared_directo
         })
         .await
         .unwrap();
-        assert_eq!(result["execution"]["status"], "completed", "{result}");
-        assert_eq!(observed(&result), Some(&expected), "{result}");
+        assert_eq!(result["status"], "completed", "{result}");
+        let output: Value =
+            serde_json::from_str(result["outcome"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(observed(&output), Some(&expected), "{result}");
     }
     assert_eq!(
         std::fs::read_to_string(workspace.path().join("effect.txt"))

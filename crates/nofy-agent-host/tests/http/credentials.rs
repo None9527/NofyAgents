@@ -57,7 +57,7 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
             reqwest::Method::PUT,
             "/api/v1/credentials/MODEL_TOKEN",
             VIEW,
-            json!({"value":"forbidden-secret","expected_revision":null})
+            json!({"value":"forbidden-secret"})
         )
         .await
         .0,
@@ -68,10 +68,10 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
         reqwest::Method::PUT,
         "/api/v1/credentials/MODEL_TOKEN",
         ADMIN,
-        json!({"value":"private-rotation-one","expected_revision":null}),
+        json!({"value":"private-rotation-one"}),
     )
     .await;
-    assert_eq!(set.0, 200);
+    assert_eq!(set.0, 200, "{set:?}");
     assert_eq!(set.1["revision"], 1);
     assert!(!set.1.to_string().contains("private-rotation-one"));
     let stop = CancellationToken::new();
@@ -79,7 +79,7 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
     post(&server, "/api/v1/runs", run(&release, "credential-one")).await;
     assert_eq!(
-        outcome(&server, "credential-one").await["execution"]["status"],
+        outcome(&server, "credential-one").await["status"],
         "completed"
     );
     assert_eq!(
@@ -88,41 +88,39 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
             reqwest::Method::PUT,
             "/api/v1/credentials/MODEL_TOKEN",
             ADMIN,
-            json!({"value":"private-rotation-two","expected_revision":1})
+            json!({"value":"private-rotation-two","expected_revision":"1"})
         )
         .await
         .0,
         200
     );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::PUT,
-            "/api/v1/credentials/MODEL_TOKEN",
-            ADMIN,
-            json!({"value":"private-stale-value","expected_revision":1})
-        )
-        .await
-        .0,
-        409
-    );
+    let (stale_status, stale_body) = request(
+        &server,
+        reqwest::Method::PUT,
+        "/api/v1/credentials/MODEL_TOKEN",
+        ADMIN,
+        json!({"value":"private-stale-value","expected_revision":"1"}),
+    )
+    .await;
+    assert_eq!(stale_status, 409, "{stale_body}");
+    assert_eq!(stale_body["error"]["details"]["current_revision"], "2");
     post(&server, "/api/v1/runs", run(&release, "credential-two")).await;
     assert_eq!(
-        outcome(&server, "credential-two").await["execution"]["status"],
+        outcome(&server, "credential-two").await["status"],
         "completed"
     );
     assert_eq!(
         &*headers.lock().unwrap(),
         &["Bearer private-rotation-one", "Bearer private-rotation-two"]
     );
-    for route in ["/api/v1/catalog", "/api/v1/credentials"] {
+    for route in ["/api/v1/releases?view=publications", "/api/v1/credentials"] {
         let (_, data) = request(&server, reqwest::Method::GET, route, ADMIN, Value::Null).await;
         assert!(!data.to_string().contains("private-rotation"));
     }
     let export = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/releases/{release}"),
+        &format!("/api/v1/releases/{release}?view=bundle"),
         ADMIN,
         Value::Null,
     )
@@ -135,7 +133,7 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
         reqwest::Method::PUT,
         "/api/v1/credentials/MODEL_TOKEN",
         ADMIN,
-        json!({"value":{"sensitive-invalid-content":true},"expected_revision":2}),
+        json!({"value":{"sensitive-invalid-content":true},"expected_revision":"2"}),
     )
     .await;
     assert_eq!(malformed.0, 422);
@@ -145,13 +143,26 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
             .to_string()
             .contains("sensitive-invalid-content")
     );
+    // DELETE without expected_revision is rejected with 422.
     assert_eq!(
         request(
             &server,
             reqwest::Method::DELETE,
             "/api/v1/credentials/MODEL_TOKEN",
             ADMIN,
-            json!({"expected_revision":2})
+            Value::Null
+        )
+        .await
+        .0,
+        422
+    );
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::DELETE,
+            "/api/v1/credentials/MODEL_TOKEN?expected_revision=2",
+            ADMIN,
+            Value::Null
         )
         .await
         .1["available"],
@@ -159,7 +170,7 @@ async fn live_credential_api_rotates_without_republishing_and_never_exports_valu
     );
     post(&server, "/api/v1/runs", run(&release, "credential-revoked")).await;
     assert_eq!(
-        outcome(&server, "credential-revoked").await["execution"]["status"],
+        outcome(&server, "credential-revoked").await["status"],
         "failed"
     );
     assert_eq!(headers.lock().unwrap().len(), 2);

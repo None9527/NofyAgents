@@ -1,157 +1,105 @@
-use crate::positional;
+//! Dynamic CLI command tree generated 100% from [`nofy_protocol::OPERATIONS`].
+
 use clap::{Arg, ArgAction, Command};
-use nofy_agent_client::{Operation, Toolset, operations, schemas};
+use nofy_agent_client::{OperationSpec, OperationView, ToolsetMask, lookup_cli_path};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct Node {
     children: BTreeMap<String, Node>,
-    operation: Option<&'static Operation>,
+    operation: Option<&'static OperationSpec>,
 }
-fn schema_def(name: &str) -> Option<&'static Value> {
-    schemas().ok()?.get("$defs")?.get(name)
-}
+
+/// Extract top-level schema properties from a compact `OperationSpec::input_schema()`.
 pub fn properties(schema: &Value) -> BTreeMap<String, Value> {
-    fn walk(schema: &Value, out: &mut BTreeMap<String, Value>, seen: &mut BTreeSet<String>) {
-        if let Some(r) = schema
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|s| s.strip_prefix("#/$defs/"))
-            && seen.insert(r.into())
-            && let Some(target) = schema_def(r)
-        {
-            walk(target, out, seen);
-        }
-        if let Some(p) = schema.get("properties").and_then(Value::as_object) {
-            out.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        for k in ["oneOf", "anyOf", "allOf"] {
-            if let Some(a) = schema.get(k).and_then(Value::as_array) {
-                for s in a {
-                    walk(s, out, seen);
-                }
-            }
+    let mut out = BTreeMap::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (k, v) in props {
+            out.insert(k.clone(), v.clone());
         }
     }
-    let mut out = BTreeMap::new();
-    walk(schema, &mut out, &mut BTreeSet::new());
     out
 }
-fn operation_schema(o: &Operation) -> &'static Value {
-    static EMPTY: Value = Value::Null;
-    schema_def(o.input_schema.rsplit('/').next().unwrap_or("")).unwrap_or(&EMPTY)
+
+/// Map a schema property name to its clap Arg id and `--long` flag name,
+/// avoiding collisions with global CLI flags (`--config`, `--format`, `--input`).
+pub fn property_arg_spec(key: &str) -> (String, String) {
+    match key {
+        "config" => ("prop_config".to_owned(), "factory-config".to_owned()),
+        "format" => ("prop_format".to_owned(), "export-format".to_owned()),
+        "input" => ("prop_input".to_owned(), "terminal-input".to_owned()),
+        other => (other.to_owned(), other.replace('_', "-")),
+    }
 }
-/// One line for `--help`: the schema's own description when it has one, else
-/// what kind of value the flag takes, and whether it is required.
-/// What a flag does when left out, from the `default` the contract declares for
-/// it, so the help, the command line and MCP all say the same thing.
-fn default_label(schema: &Value) -> Option<String> {
-    let default = schema.get("default")?;
-    Some(match default {
-        Value::Null => "none".to_owned(),
-        Value::String(text) => text.clone(),
-        Value::Object(fields) => match fields.get("kind").and_then(Value::as_str) {
-            Some(kind) => kind.to_owned(),
-            None => default.to_string(),
-        },
-        other => other.to_string(),
-    })
+
+/// Positional arg id for the `index`-th entry of `spec.positional_args`.
+pub fn positional_arg_id(index: usize) -> String {
+    format!("pos_{index}")
 }
-fn flag_help(key: &str, schema: &Value, required: bool, default: Option<&str>) -> String {
-    let target = schema
-        .get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|s| s.strip_prefix("#/$defs/"))
-        .and_then(schema_def)
-        .unwrap_or(schema);
-    let note = if let Some(text) = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .or_else(|| target.get("description").and_then(Value::as_str))
-    {
+
+fn flag_help(key: &str, schema: &Value, required: bool) -> String {
+    let note = if let Some(text) = schema.get("description").and_then(Value::as_str) {
         text.to_owned()
-    } else if key.ends_with("_json") {
-        "JSON text, or @FILE".to_owned()
-    } else if let Some(options) = target.get("enum").and_then(Value::as_array) {
+    } else if let Some(options) = schema.get("enum").and_then(Value::as_array) {
         let names: Vec<_> = options.iter().filter_map(Value::as_str).collect();
         format!("one of: {}", names.join(", "))
     } else {
-        match target.get("type").and_then(Value::as_str) {
+        match schema.get("type").and_then(Value::as_str) {
             Some("integer") => "integer",
             Some("number") => "number",
             Some("boolean") => "true or false",
-            Some("array") => "JSON array",
-            Some("object") => "JSON object",
-            _ => "",
+            Some("array") => "JSON array (or comma-separated strings, or @FILE)",
+            Some("object") => "JSON object (or @FILE)",
+            _ => {
+                if key == "expected_revision" {
+                    "compare-and-set revision string from the last read"
+                } else {
+                    ""
+                }
+            }
         }
         .to_owned()
     };
-    // The contract's own sentence may already say it ("Defaults to managed.").
-    let says_default = note.to_lowercase().contains("default");
-    match (note.is_empty(), required, default) {
-        (_, _, Some(default)) if note.is_empty() => format!("default: {default}"),
-        (_, _, Some(_)) if says_default => note,
-        (_, _, Some(default)) => format!("{note} (default: {default})"),
+    let default = schema.get("default").map(|value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    });
+    match (note.is_empty(), required, default.as_deref()) {
+        (_, _, Some(def)) if note.is_empty() => format!("default: {def}"),
+        (_, _, Some(def)) => format!("{note} (default: {def})"),
         (true, true, None) => "required".to_owned(),
         (false, true, None) => format!("{note} (required)"),
         (_, false, None) => note,
     }
 }
-fn positional_arg(index: usize, name: &str, field: Option<(&str, &str)>) -> Arg {
-    let arg = Arg::new(name.to_owned()).index(index);
-    match field {
-        Some((value_name, help)) => arg.value_name(value_name.to_owned()).help(help.to_owned()),
-        None => arg.hide(true),
-    }
-}
-fn field_positional(index: usize, name: &str, field: &str) -> Arg {
-    positional_arg(
-        index,
-        name,
-        Some((
-            &field.to_uppercase(),
-            &format!("Sets `{field}`, the same as --{}", field.replace('_', "-")),
-        )),
-    )
-}
-fn leaf(mut cmd: Command, o: &Operation) -> Command {
-    let scopes = if o.scope_hint.is_empty() {
+
+fn leaf(mut cmd: Command, spec: &'static OperationSpec) -> Command {
+    let scopes = if spec.required_scopes.is_empty() {
         "none".to_owned()
     } else {
-        o.scope_hint.join(", ")
+        spec.required_scopes.join(", ")
     };
-    cmd = cmd.about(o.summary.clone()).after_help(format!(
-        "Operation: {op}\nScopes: {scopes}\nContract and assembly guide: nofy schema --operation {op}\nGive the complete input with --input FILE (or --input - for stdin). Flags named *_json take literal JSON text or @FILE.",
-        op = o.operation
+    cmd = cmd.about(spec.summary).after_help(format!(
+        "Operation: {op}\nRoute: {method} {route}\nScopes: {scopes}\nFull input schema: nofy schema --operation {op}\nPass a complete JSON payload with --input FILE (or --input - for stdin).",
+        op = spec.operation,
+        method = spec.http_method,
+        route = spec.http_route,
     ));
-    let required: BTreeSet<String> = operation_schema(o)
+
+    let schema = spec.input_schema();
+    let required: BTreeSet<String> = schema
         .get("required")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let properties = properties(operation_schema(o));
-    let has_module_field = properties.contains_key("module");
-    let skip = [
-        "config",
-        "target",
-        "source",
-        "set",
-        "sources",
-        "source_bindings",
-        "expected_revision",
-        "project_id",
-    ];
-    for (key, value) in properties {
-        if skip.contains(&key.as_str()) {
-            continue;
-        }
-        let mut arg = Arg::new(key.clone()).long(key.replace('_', "-"));
-        if key == "empty" {
-            arg = arg.action(ArgAction::SetTrue);
-        } else if value.get("type").and_then(Value::as_str) == Some("boolean") {
+
+    for (key, prop_schema) in properties(&schema) {
+        let (arg_id, long_name) = property_arg_spec(&key);
+        let mut arg = Arg::new(arg_id).long(long_name);
+        if prop_schema.get("type").and_then(Value::as_str) == Some("boolean") {
             arg = arg
                 .num_args(0..=1)
                 .default_missing_value("true")
@@ -159,134 +107,93 @@ fn leaf(mut cmd: Command, o: &Operation) -> Command {
         } else {
             arg = arg.num_args(1);
         }
-        arg = arg.help(flag_help(
-            &key,
-            &value,
-            required.contains(&key),
-            default_label(&value).as_deref(),
-        ));
-        if key == "module_ref" {
-            arg = arg.visible_alias("module");
-        }
-        if key == "session_id" {
-            arg = arg.visible_alias("session");
-        }
-        if key == "root_run_id" {
-            arg = arg.visible_alias("root");
-        }
+        arg = arg.help(flag_help(&key, &prop_schema, required.contains(&key)));
         cmd = cmd.arg(arg);
     }
-    if o.operation.starts_with("agent.module.") || o.operation == "agent.tool.add" {
-        for key in ["set", "set-json", "source", "bind"] {
-            cmd = cmd.arg(
-                Arg::new(key)
-                    .long(key)
-                    .action(ArgAction::Append)
-                    .num_args(1),
+
+    // Convenience local-channel flags for CLI-only credential storage and directory IO.
+    if spec.operation == "credential.put" {
+        cmd = cmd
+            .arg(
+                Arg::new("value_stdin")
+                    .long("value-stdin")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with("value_file")
+                    .help("Read the secret credential value from stdin"),
+            )
+            .arg(
+                Arg::new("value_file")
+                    .long("value-file")
+                    .num_args(1)
+                    .value_name("PATH")
+                    .conflicts_with("value_stdin")
+                    .help("Read the secret credential value from a private (0600) file"),
             );
-        }
-        cmd = cmd.arg(
-            Arg::new("from")
-                .long("from")
-                .value_name("NATIVE_MODULE_FILE"),
-        );
     }
-    if o.operation == "repository.add" {
-        for (key, help) in [
-            (
-                "host-directory",
-                "Use a directory on the kernel host as the origin (an absolute path; needs the resources scope)",
-            ),
-            (
-                "git-url",
-                "Use a Git repository as the origin (needs the resources scope)",
-            ),
-            (
-                "git-ref",
-                "Git reference to fetch: branch, tag or commit [default: HEAD]",
-            ),
-            (
-                "subdirectory",
-                "Subdirectory of the checkout that holds the modules [default: its root]",
-            ),
-        ] {
-            cmd = cmd.arg(Arg::new(key).long(key).num_args(1).help(help));
-        }
-    }
-    if o.operation == "module.publish" {
+    if spec.operation == "project.create" {
         cmd = cmd.arg(
             Arg::new("directory")
                 .long("directory")
                 .num_args(1)
-                .help("Local directory holding module.json and source-files.json to publish"),
+                .value_name("DIR")
+                .help("Load a local project directory into the native `source` object"),
         );
     }
-    if o.operation == "module.template" {
+    if spec.operation == "package.publish" {
         cmd = cmd.arg(
             Arg::new("directory")
                 .long("directory")
                 .num_args(1)
-                .help("Write the new package into this directory, which must not exist yet"),
+                .value_name("DIR")
+                .help("Load a local module package directory (module.json + source-files.json)"),
         );
     }
-    if o.operation == "agent.configure" {
-        for key in ["set", "set-json"] {
-            cmd = cmd.arg(
-                Arg::new(key)
-                    .long(key)
-                    .action(ArgAction::Append)
-                    .num_args(1),
-            );
-        }
+    if spec.operation == "package.init" {
+        cmd = cmd.arg(
+            Arg::new("directory")
+                .long("directory")
+                .num_args(1)
+                .value_name("DIR")
+                .help("Write the generated starter module package into this new directory"),
+        );
     }
-    let first = match positional::first(&o.operation) {
-        Some(positional::First::Project) => positional_arg(
-            1,
-            "arg1",
-            Some((
-                "PROJECT_DIR",
-                "Local project directory, the same as --project",
-            )),
-        ),
-        Some(positional::First::Field(field)) => field_positional(1, "arg1", field),
-        None => positional_arg(1, "arg1", None),
-    };
-    let second = match positional::second(&o.operation, has_module_field) {
-        Some(field) => field_positional(2, "arg2", field),
-        None => positional_arg(2, "arg2", None),
-    };
-    cmd.arg(first).arg(second)
+
+    for (index, field) in spec.positional_args.iter().enumerate() {
+        let (_, long_name) = property_arg_spec(field);
+        cmd = cmd.arg(
+            Arg::new(positional_arg_id(index))
+                .index(index + 1)
+                .value_name(field.to_uppercase())
+                .help(format!("Sets `{field}`, equivalent to --{long_name}")),
+        );
+    }
+
+    cmd
 }
-/// What a command group is for. Leaves are described by their catalog summary.
+
 fn group_about(path: &str) -> Option<&'static str> {
     Some(match path {
-        "action" => "Read the recorded outcome of a command",
-        "agent" => "Create, inspect and edit Agent declarations",
-        "agent module" => "Add, change, wire and remove the modules of an Agent",
-        "agent tool" => "Add tools to an Agent",
-        "budget" => "Inspect budgets",
-        "command" => "Analyze a shell command without running it",
+        "session" => "Durable conversational sessions, turns, branches, and lifecycle control",
+        "run" => "Managed runs: start, list, inspect, wait, steer, and control",
+        "project" => "Managed source projects: create, inspect, atomic patch, export, and delete",
+        "release" => "Immutable releases: validate, plan, publish, activate, and inspect",
+        "package" => "Versioned module packages and package repositories",
+        "eval" => "Paired baseline/candidate evaluation suites",
+        "gate" => "Guarded promotion gates with automatic post-promotion rollback",
+        "terminal" => "Interactive kernel terminal process sessions",
+        "resource" => "Kernel resources, artifacts, images, sources, storage, budgets, and memory",
+        "policy" => "Durable approval grants and static shell command analysis",
         "credential" => {
-            "Manage credential references (secret values go in over stdin or a private file)"
+            "Secret credential references (values flow only over CLI stdin/private file)"
         }
-        "draft" => "Native deployment drafts",
-        "module" => "Immutable, reusable module packages in a repository",
-        "permission" => "Durable approval grants",
-        "project" => "Source projects: create, inspect, build and pack",
-        "repository" => "Module repositories: managed, host directory or Git",
-        "resource" => "Kernel-published resources (artifacts, runtime images, sources and memory)",
-        "run" => "Durable runs: start, observe, decide, cancel and recover",
-        "session" => "Durable sessions and their turns",
-        "system" => "Published deployments: validate, publish, activate and roll back",
-        "terminal" => "Interactive process resources",
-        "work" => "Inspect durable Agent and Workflow execution trees",
         _ => return None,
     })
 }
-fn tree(path: String, name: String, node: Node) -> Command {
+
+fn build_tree(path: String, name: String, node: Node) -> Command {
     let mut cmd = Command::new(name);
-    if let Some(o) = node.operation {
-        cmd = leaf(cmd, o);
+    if let Some(spec) = node.operation {
+        cmd = leaf(cmd, spec);
     } else {
         cmd = cmd.subcommand_required(true).arg_required_else_help(true);
         if let Some(about) = group_about(&path) {
@@ -299,77 +206,102 @@ fn tree(path: String, name: String, node: Node) -> Command {
         } else {
             format!("{path} {child_name}")
         };
-        cmd = cmd.subcommand(tree(child_path, child_name, child));
+        cmd = cmd.subcommand(build_tree(child_path, child_name, child));
     }
     cmd
 }
-/// Help for the options every command shares.
+
 fn global_help(key: &str) -> &'static str {
     match key {
         "endpoint" => {
             "Kernel base URL [default: profile, then $NOFY_ENDPOINT, then http://127.0.0.1:7331]"
         }
         "token_env" => {
-            "Name of the environment variable that holds the access token [default: profile, then $NOFY_TOKEN_ENV, then NOFY_ACCESS_TOKEN]"
+            "Environment variable holding the access token [default: profile, then $NOFY_TOKEN_ENV, then NOFY_ACCESS_TOKEN]"
         }
-        "token_file" => "File that holds the access token; it must be private to you",
-        "config" => "Client configuration file [default: $NOFY_CONFIG, then the XDG config path]",
+        "token_file" => "Private (0600) file holding the access token",
+        "config" => "Client TOML configuration file [default: $NOFY_CONFIG, then XDG config path]",
         "profile" => {
             "Named profile in the configuration file [default: $NOFY_PROFILE, then `local`]"
         }
         "format" => "Output format: json or text [default: json]",
-        "output" => {
-            "Write the result (an exported archive or source set where the command makes one) to this file"
-        }
+        "output" => "Write the command result or exported archive to this file atomically",
         "timeout" => "Request timeout in seconds, up to 86400 [default: $NOFY_TIMEOUT, then 30]",
-        "input" => "Read the complete JSON input from this file, or - for stdin",
-        "project" => "Local project directory to read and write, instead of a managed project",
-        "project_id" => "Managed project id, as an alternative to --project",
-        "preset_dir" => "Directory of local presets [default: profile, then $NOFY_PRESET_DIR]",
-        "expected_revision" => {
-            "Revision the target must still have (compare-and-set): a managed project's source, or a module repository's. Where the contract gives a default, it is used when omitted"
-        }
-        "expected_digest" => "Source digest the local project must still have (compare-and-set)",
-        "settings" => "Preset settings: inline JSON, @FILE, or the path of a JSON file",
-        "file" => "Native JSON body from this file, or - for stdin, for commands that take one",
+        "input" => "Read the complete native JSON operation input from this file, or - for stdin",
         "replace_output" => "Overwrite --output if it already exists",
-        "offline" => "Do not contact the kernel for operations that can run on local files",
-        "follow" => "Keep streaming events until interrupted (run events only)",
-        "wait" => {
-            "After starting, wait for the run to finish (run start, session start, session turn)"
-        }
+        "offline" => "Run offline-capable commands locally without contacting the kernel",
+        "wait" => "Wait for the started run to settle (run start, session send, session branch)",
         "executable" => {
-            "Declare a file of the --project or --directory source executable, whatever this host's file modes say: a package-relative path, repeated for each. The files named are then the complete set. Needs no executable bit, so it works the same on Windows"
+            "Declare a relative file path inside --directory as executable (repeatable)"
         }
-        "source_executable" => {
-            "Declare a --source file executable by its /pointer, whatever this host's file modes say. Repeat for each; the pointers named are then the complete set of executable --source files"
-        }
-        "no_executable" => {
-            "Declare that no collected file is executable, whatever this host's file modes say"
-        }
+        "no_executable" => "Declare that no file inside --directory is executable",
         _ => "",
     }
 }
-pub fn cli(toolset: Toolset) -> Command {
+
+fn mcp_args(cmd: Command) -> Command {
+    cmd.arg(
+        Arg::new("transport")
+            .long("transport")
+            .value_parser(["stdio", "http"])
+            .default_value("stdio")
+            .help("stdio talks over stdin/stdout; http listens on --listen"),
+    )
+    .arg(
+        Arg::new("listen")
+            .long("listen")
+            .default_value("127.0.0.1:7332")
+            .help("Address for --transport http"),
+    )
+    .arg(
+        Arg::new("allow_non_loopback")
+            .long("allow-non-loopback")
+            .action(ArgAction::SetTrue)
+            .help(
+                "Allow --listen on a non-loopback address (plain HTTP carries Bearer tokens; use only behind TLS or a tunnel)",
+            ),
+    )
+    .arg(
+        Arg::new("allowed_origin")
+            .long("allowed-origin")
+            .action(ArgAction::Append)
+            .help("Browser origin allowed to call the HTTP MCP server (repeatable)"),
+    )
+    .arg(
+        Arg::new("allowed_host")
+            .long("allowed-host")
+            .action(ArgAction::Append)
+            .help("Host header value the HTTP MCP server accepts (repeatable)"),
+    )
+}
+
+pub fn cli(mask: ToolsetMask) -> Command {
     let mut root = Node::default();
-    for o in toolset.sdk().operations() {
+    for spec in OperationView::sdk(mask).operations() {
         let mut node = &mut root;
-        for name in o.cli.split_whitespace().skip(1) {
-            node = node.children.entry(name.into()).or_default();
+        for segment in spec.cli_path.split_whitespace() {
+            node = node.children.entry(segment.to_owned()).or_default();
         }
-        node.operation = Some(o);
+        node.operation = Some(spec);
     }
-    let mut cmd = tree(String::new(), "nofy".into(), root)
+
+    let mut cmd = build_tree(String::new(), "nofy".to_owned(), root)
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Develop and control declarative Agents through one kernel")
-        .after_help(if toolset == Toolset::Full {
+        .about("Control and build declarative Nofy agents over nofy.kernel/v2")
+        .after_help(if mask == ToolsetMask::FULL {
             crate::output::root_help()
         } else {
-            "Choose --toolset development, operations or full for additional commands. `nofy describe` lists the selected operations.".into()
+            "Pass --toolset <run|build|eval|ops|full> (or comma combinations like run,build) for additional commands. `nofy describe` lists visible operations.".into()
         })
-        .arg(Arg::new("toolset").long("toolset").global(true)
-            .value_parser(Toolset::NAMES).default_value("run")
-            .help("Operation visibility for CLI, SDK discovery and MCP"));
+        .arg(
+            Arg::new("toolset")
+                .long("toolset")
+                .global(true)
+                .value_parser(clap::value_parser!(ToolsetMask))
+                .default_value("run")
+                .help("Capability mask: run, build, eval, ops, full, or comma-separated subset"),
+        );
+
     for key in [
         "endpoint",
         "token_env",
@@ -380,13 +312,6 @@ pub fn cli(toolset: Toolset) -> Command {
         "output",
         "timeout",
         "input",
-        "project",
-        "project_id",
-        "preset_dir",
-        "expected_revision",
-        "expected_digest",
-        "settings",
-        "file",
     ] {
         let mut arg = Arg::new(key)
             .long(key.replace('_', "-"))
@@ -396,12 +321,9 @@ pub fn cli(toolset: Toolset) -> Command {
         if key == "token_env" {
             arg = arg.conflicts_with("token_file");
         }
-        if key == "project" {
-            arg = arg.conflicts_with("project_id");
-        }
         cmd = cmd.arg(arg);
     }
-    for key in ["replace_output", "offline", "follow", "wait"] {
+    for key in ["replace_output", "offline", "wait"] {
         cmd = cmd.arg(
             Arg::new(key)
                 .long(key.replace('_', "-"))
@@ -410,117 +332,182 @@ pub fn cli(toolset: Toolset) -> Command {
                 .help(global_help(key)),
         );
     }
-    for key in ["executable", "source_executable"] {
-        cmd = cmd.arg(
-            Arg::new(key)
-                .long(key.replace('_', "-"))
+    cmd = cmd
+        .arg(
+            Arg::new("executable")
+                .long("executable")
                 .global(true)
                 .action(ArgAction::Append)
                 .num_args(1)
                 .conflicts_with("no_executable")
-                .help(global_help(key)),
+                .help(global_help("executable")),
+        )
+        .arg(
+            Arg::new("no_executable")
+                .long("no-executable")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help(global_help("no_executable")),
         );
-    }
-    cmd = cmd.arg(
-        Arg::new("no_executable")
-            .long("no-executable")
-            .global(true)
-            .action(ArgAction::SetTrue)
-            .help(global_help("no_executable")),
-    );
-    cmd = cmd.subcommand(
-        Command::new("call")
-            .about("Call one operation by name, with the complete JSON input from --input")
-            .arg(
-                Arg::new("operation")
-                    .required(true)
-                    .value_name("OPERATION")
-                    .help("Operation name such as run.start; `nofy describe` lists them"),
+
+    cmd = cmd
+        .subcommand(
+            Command::new("call")
+                .about("Invoke any visible operation by canonical name with --input JSON")
+                .arg(
+                    Arg::new("operation")
+                        .required(true)
+                        .value_name("OPERATION")
+                        .help("Canonical operation name (e.g. session.send, project.patch)"),
+                ),
+        )
+        .subcommand(
+            Command::new("contract")
+                .about("Export the offline nofy.kernel/v2 contract and MCP metrics")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("export")
+                        .about("Export the authoritative nofy.kernel/v2 contract JSON offline")
+                        .arg(
+                            Arg::new("no_schemas")
+                                .long("no-schemas")
+                                .action(ArgAction::SetTrue)
+                                .help("Omit per-operation input_schema fields from the export"),
+                        ),
+                ),
+        )
+        .subcommand(
+            mcp_args(
+                Command::new("mcp")
+                    .about("Serve visible operations as an MCP server over stdio or Streamable HTTP")
+                    .subcommand(mcp_args(
+                        Command::new("serve")
+                            .about("Run the MCP server on stdio (default) or Streamable HTTP"),
+                    )),
             ),
-    );
-    cmd.subcommand(
-        Command::new("mcp")
-            .about("Serve the operations as MCP tools")
-            .subcommand_required(true)
-            .subcommand(
-                Command::new("serve")
-                    .about("Run the MCP server on stdio (default) or Streamable HTTP")
-                    .arg(
-                        Arg::new("transport")
-                            .long("transport")
-                            .value_parser(["stdio", "http"])
-                            .default_value("stdio")
-                            .help("stdio talks over stdin/stdout; http listens on --listen"),
-                    )
-                    .arg(
-                        Arg::new("listen")
-                            .long("listen")
-                            .default_value("127.0.0.1:7332")
-                            .help("Address for --transport http"),
-                    )
-                    .arg(
-                        Arg::new("allow_non_loopback")
-                            .long("allow-non-loopback")
-                            .action(ArgAction::SetTrue)
-                            .help(
-                                "Allow --listen on a non-loopback address (plain HTTP carries Bearer tokens; use only behind TLS termination or a tunnel)",
-                            ),
-                    )
-                    .arg(
-                        Arg::new("allowed_origin")
-                            .long("allowed-origin")
-                            .action(ArgAction::Append)
-                            .help("Browser origin allowed to call the HTTP server (repeatable)"),
-                    )
-                    .arg(
-                        Arg::new("allowed_host")
-                            .long("allowed-host")
-                            .action(ArgAction::Append)
-                            .help("Host header value the HTTP server accepts (repeatable)"),
-                    ),
-            ),
-    )
+        )
+        .subcommand(
+            Command::new("stream")
+                .about("Stream live runtime events or workspace invalidations over SSE")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    Command::new("run")
+                        .about("Stream committed runtime events for a run over SSE")
+                        .arg(
+                            Arg::new("run_id")
+                                .required(true)
+                                .value_name("RUN_ID")
+                                .help("Managed run identifier"),
+                        )
+                        .arg(
+                            Arg::new("after")
+                                .long("after")
+                                .num_args(1)
+                                .help("Exclusive decimal cursor to resume after"),
+                        )
+                        .arg(
+                            Arg::new("last_event_id")
+                                .long("last-event-id")
+                                .num_args(1)
+                                .help("Explicit Last-Event-ID header value"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("changes")
+                        .about("Stream coalesced workspace session/run invalidations over SSE")
+                        .arg(
+                            Arg::new("topics")
+                                .long("topics")
+                                .num_args(1)
+                                .help("Comma-separated topics filter (e.g. sessions,runs)"),
+                        ),
+                ),
+        )
+        .subcommand(
+            Command::new("login")
+                .about("Save a kernel endpoint and private token configuration to a profile")
+                .arg(
+                    Arg::new("token_stdin")
+                        .long("token-stdin")
+                        .action(ArgAction::SetTrue)
+                        .help("Read the Bearer access token from stdin and store it in a private 0600 file"),
+                )
+                .arg(
+                    Arg::new("no_verify")
+                        .long("no-verify")
+                        .action(ArgAction::SetTrue)
+                        .help("Save profile without contacting GET /api/v1/protocol to verify connectivity"),
+                ),
+        )
+        .subcommand(
+            Command::new("logout")
+                .about("Remove a saved client profile and its managed private token file"),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Check active profile configuration and kernel protocol connectivity"),
+        );
+
+    cmd
 }
+
+/// Resolve the selected command into a canonical operation name or built-in action tag.
 pub fn selected<'a>(matches: &'a clap::ArgMatches) -> (String, &'a clap::ArgMatches) {
-    let mut names = vec![];
+    let mut names = Vec::new();
     let mut leaf = matches;
     while let Some((name, child)) = leaf.subcommand() {
         names.push(name);
         leaf = child;
     }
-    let path = format!("nofy {}", names.join(" "));
-    if path == "nofy call" {
-        return (
+    let path = names.join(" ");
+    match path.as_str() {
+        "call" => (
             leaf.get_one::<String>("operation")
                 .cloned()
                 .unwrap_or_default(),
             leaf,
-        );
+        ),
+        "mcp" | "mcp serve" => ("mcp.serve".to_owned(), leaf),
+        "contract export" => ("contract.export".to_owned(), leaf),
+        "stream run" => ("stream.run".to_owned(), leaf),
+        "stream changes" => ("stream.changes".to_owned(), leaf),
+        "login" => ("cli.login".to_owned(), leaf),
+        "logout" => ("cli.logout".to_owned(), leaf),
+        "status" => ("cli.status".to_owned(), leaf),
+        _ => (
+            lookup_cli_path(&path)
+                .map(|spec| spec.operation.to_owned())
+                .unwrap_or_else(|| names.join(".")),
+            leaf,
+        ),
     }
-    (
-        operations()
-            .unwrap_or(&[])
-            .iter()
-            .find(|o| o.cli == path)
-            .map(|o| o.operation.clone())
-            .unwrap_or_else(|| names.join(".")),
-        leaf,
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nofy_agent_client::operations;
 
     #[test]
-    fn the_generated_command_tree_is_well_formed() {
-        for name in Toolset::NAMES {
-            cli(name.parse().unwrap()).debug_assert();
+    fn generated_command_tree_is_well_formed_for_every_profile_and_combination() {
+        for raw in [
+            "run",
+            "build",
+            "eval",
+            "ops",
+            "full",
+            "run,build",
+            "build,eval",
+        ] {
+            let mask = ToolsetMask::parse(raw).unwrap();
+            cli(mask).debug_assert();
         }
     }
 
     #[test]
-    fn every_command_is_described_and_every_group_has_a_description() {
+    fn every_command_and_group_has_a_description() {
         fn walk(command: &Command, path: &str, problems: &mut Vec<String>) {
             for child in command.get_subcommands() {
                 let name = child.get_name();
@@ -535,7 +522,7 @@ mod tests {
             }
         }
         let mut problems = Vec::new();
-        walk(&cli(Toolset::Full), "nofy", &mut problems);
+        walk(&cli(ToolsetMask::FULL), "nofy", &mut problems);
         assert!(
             problems.is_empty(),
             "commands without a description: {problems:?}"
@@ -543,44 +530,61 @@ mod tests {
     }
 
     #[test]
-    fn positional_arguments_fill_real_input_fields() {
-        for operation in operations().unwrap().iter() {
-            let props = properties(operation_schema(operation));
-            if let Some(positional::First::Field(field)) = positional::first(&operation.operation) {
-                assert!(
-                    props.contains_key(field),
-                    "{}: first positional `{field}` is not an input field",
-                    operation.operation
-                );
+    fn all_43_protocol_operations_including_cli_only_credentials_appear_with_exact_summaries() {
+        let root = cli(ToolsetMask::FULL);
+        assert_eq!(operations().len(), 43);
+        for spec in operations() {
+            let mut node = &root;
+            for seg in spec.cli_path.split_whitespace() {
+                node = node
+                    .find_subcommand(seg)
+                    .unwrap_or_else(|| panic!("missing CLI command `{}`", spec.cli_path));
             }
-            if let Some(field) =
-                positional::second(&operation.operation, props.contains_key("module"))
-            {
+            assert_eq!(
+                node.get_about().map(|s| s.to_string()),
+                Some(spec.summary.to_owned()),
+                "{}",
+                spec.cli_path
+            );
+            let props = properties(&spec.input_schema());
+            for pos in spec.positional_args {
                 assert!(
-                    props.contains_key(field),
-                    "{}: second positional `{field}` is not an input field",
-                    operation.operation
+                    props.contains_key(*pos),
+                    "{}: positional `{pos}` missing from schema",
+                    spec.operation
                 );
             }
         }
     }
 
     #[test]
-    fn leaf_help_is_the_catalog_summary() {
-        let root = cli(Toolset::Full);
-        for operation in operations().unwrap().iter() {
-            let mut node = &root;
-            for name in operation.cli.split_whitespace().skip(1) {
-                node = node
-                    .find_subcommand(name)
-                    .unwrap_or_else(|| panic!("{} is missing from the CLI", operation.cli));
-            }
-            assert_eq!(
-                node.get_about().map(|s| s.to_string()),
-                Some(operation.summary.clone()),
-                "{}",
-                operation.cli
-            );
-        }
+    fn package_inspect_accepts_positional_args_and_version_flag_without_collision() {
+        let m = cli(ToolsetMask::BUILD)
+            .try_get_matches_from([
+                "nofy",
+                "--toolset",
+                "build",
+                "package",
+                "inspect",
+                "core",
+                "my-tool",
+                "--version",
+                "1.0.0",
+            ])
+            .unwrap();
+        let (op, leaf) = selected(&m);
+        assert_eq!(op, "package.inspect");
+        assert_eq!(
+            leaf.get_one::<String>("pos_0").map(String::as_str),
+            Some("core")
+        );
+        assert_eq!(
+            leaf.get_one::<String>("pos_1").map(String::as_str),
+            Some("my-tool")
+        );
+        assert_eq!(
+            leaf.get_one::<String>("version").map(String::as_str),
+            Some("1.0.0")
+        );
     }
 }

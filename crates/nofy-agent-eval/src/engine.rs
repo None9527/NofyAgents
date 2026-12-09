@@ -150,6 +150,7 @@ impl EvalEngine {
         let eval_id = request
             .eval_id
             .clone()
+            .or_else(|| request.idempotency_key.clone())
             .unwrap_or_else(|| format!("eval-{}", uuid::Uuid::new_v4()));
         let req_digest = content_digest(&request)?;
 
@@ -266,9 +267,15 @@ impl EvalEngine {
             load_release_for_system(ctx, &request.system, &request.candidate_release).await?;
 
         let active = current_active_release(ctx, &request.system).await?;
-        let expected_generation = match request.expected_generation {
-            Some(generation) => Some(generation),
-            None => active.as_ref().map(|a| a.generation),
+        let expected_generation = match (request.expected_revision, request.expected_generation) {
+            (Some(rev), Some(generation)) if rev.value() != generation => {
+                return Err(EvalError::Invalid(
+                    "conflicting expected_revision and expected_generation".into(),
+                ));
+            }
+            (Some(rev), _) => (rev.value() != 0).then_some(rev.value()),
+            (None, Some(generation)) => Some(generation),
+            (None, None) => active.as_ref().map(|a| a.generation),
         };
         let mut resolved_baseline = match &request.baseline_release {
             Some(base) => {
@@ -281,6 +288,7 @@ impl EvalEngine {
         let gate_id = request
             .gate_id
             .clone()
+            .or_else(|| request.idempotency_key.clone())
             .unwrap_or_else(|| format!("gate-{}", uuid::Uuid::new_v4()));
         let req_digest = content_digest(&request)?;
 

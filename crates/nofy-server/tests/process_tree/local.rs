@@ -47,24 +47,20 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
     );
     let built =
         nofy_agent_project::build(&source, &nofy_agent_project::FactoryKinds::new()).unwrap();
-    let mut package: Value =
-        serde_json::from_str(built["deployment_json"].as_str().unwrap()).unwrap();
-    assert_eq!(package["runtime_sources"], json!([]));
-    assert!(package.get("runtime_images").is_none());
-    let system = &mut package["system"];
+    let mut system = built["document"].clone();
     assert_eq!(system["programs"].as_object().unwrap().len(), 1);
-    let command = module(system, "command.command")["reference"].clone();
+    let command = module(&system, "command.command")["reference"].clone();
     system["programs"]["command-check"] = json!({"kind":"tool",
         "definition":{"name":"command-check","tool_packs":[command]},
         "call":{"id":"command","name":"run_command","arguments":{"argv":["/usr/bin/python3","-B","-c","print(42)"]}}});
-    let read = module(system, "files.file-read")["reference"].clone();
+    let read = module(&system, "files.file-read")["reference"].clone();
     system["programs"]["read-check"] = json!({"kind":"tool",
         "definition":{"name":"read-check","tool_packs":[read]},
         "call":{"id":"read","name":"read_file","arguments":{"path":"source/calc.py"}}});
     let reference = |id: &str| json!({"id":id,"version":"1"});
-    let runtime = module(system, "files.runtime")["reference"].clone();
+    let runtime = module(&system, "files.runtime")["reference"].clone();
     let code = "import os,sys,json,user_math\nassert json.load(sys.stdin)=={}\ntry:\n child=os.fork()\n if child==0: os._exit(0)\n os.waitpid(child,0)\n denied=False\nexcept PermissionError: denied=True\nprint(json.dumps({'total':user_math.total([12,20]),'fork_denied':denied}))\n";
-    let single_sandbox = module(system, "files.file-sandbox")["reference"].clone();
+    let single_sandbox = module(&system, "files.file-sandbox")["reference"].clone();
     system["modules"].as_array_mut().unwrap().extend([
         json!({"reference":reference("local-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":code}}}}),
         json!({"reference":reference("local-probe"),"factory":"tool.process","config":{"contract":{"name":"local_probe"},"entrypoint":"main.py"},
@@ -83,7 +79,7 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
         .unwrap()
         .last_mut()
         .unwrap()["execute"] = json!(true);
-    let tree = module(system, "command.process-tree")["reference"].clone();
+    let tree = module(&system, "command.process-tree")["reference"].clone();
     system["modules"].as_array_mut().unwrap().extend([
         json!({"reference":reference("venv-environment"),"factory":"resource.process_local","config":local_venv}),
         json!({"reference":reference("venv-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,
@@ -97,7 +93,7 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
         system["programs"][id] = json!({"kind":"tool","definition":{"name":id,"tool_packs":[reference(id)]},
             "call":{"id":"probe","name":"local_probe","arguments":{}}});
     }
-    package
+    system
 }
 
 async fn tool_run(base: &str, release: &Value, id: &str, program: &str) -> Value {
@@ -112,7 +108,7 @@ async fn tool_run(base: &str, release: &Value, id: &str, program: &str) -> Value
 
 async fn command(base: &str, release: &Value, id: &str, input: Value) -> Value {
     let paused = submit(base, release, id, input).await;
-    assert_eq!(paused["execution"]["status"], "paused", "{paused}");
+    assert_eq!(paused["status"], "paused", "{paused}");
     let record = approve(base, id).await;
     let value = output(&record);
     assert_eq!(value["ok"], true, "{value}");
@@ -191,11 +187,10 @@ async fn run(work: &Path, config: Config) {
     )
     .unwrap();
     let package = packed(work, &project, &dependency, &venv, &config);
-    let (status, preview) =
-        request(&base, reqwest::Method::POST, "/validate", package.clone()).await;
+    let (status, preview) = validate_as(&base, package.clone(), ADMIN).await;
     assert_eq!(status, 200, "{preview}");
     assert!(!dependency.exists());
-    let (status, refused) = request(&base, reqwest::Method::POST, "/import", package.clone()).await;
+    let (status, refused) = publish_as(&base, package.clone(), ADMIN).await;
     assert!(status >= 400, "{refused}");
     fs::create_dir(&dependency).unwrap();
     fs::write(
@@ -204,11 +199,12 @@ async fn run(work: &Path, config: Config) {
     )
     .unwrap();
     fs::copy("/usr/bin/true", dependency.join("noexec")).unwrap();
-    let imported = post(&base, "/import", package).await;
-    let release = imported["bundle"]["digest"].clone();
-    let apply = json!({"command_id":"local-activate","system":"omni","release":release,"expected_generation":null});
-    let activated = post(&base, "/apply", apply.clone()).await;
-    assert_eq!(post(&base, "/apply", apply).await, activated);
+    let (status, imported) = publish_as(&base, package, ADMIN).await;
+    assert_eq!(status, 200, "{imported}");
+    let release = imported["release"].clone();
+    let apply = json!({"mode":"activate","idempotency_key":"local-activate","system":"omni","source":{"release":release}});
+    let activated = post(&base, "/releases/deploy", apply.clone()).await;
+    assert_eq!(post(&base, "/releases/deploy", apply).await, activated);
     let mut records = BTreeMap::new();
     let single = tool_run(&base, &release, "local-single", "single-check").await;
     let value = output(&single);
@@ -310,19 +306,19 @@ print(json.dumps(checks))
         json!({"argv":["/usr/bin/python3","-B","-c",daemon]}),
     )
     .await;
-    assert_eq!(paused["execution"]["status"], "paused");
+    assert_eq!(paused["status"], "paused");
     let approving_base = base.clone();
     let approving = tokio::spawn(async move { approve(&approving_base, "local-cancel").await });
     wait_json(&project.join("local-ready.json")).await;
     let fds = witnesses(&only_group(&config.cgroup_root));
     post(
         &base,
-        "/runs/local-cancel/cancel",
-        json!({"command_id":"stop-local-tree"}),
+        "/runs/local-cancel/control",
+        json!({"action": "cancel", "idempotency_key": "stop-local-tree"}),
     )
     .await;
     let cancelled = approving.await.unwrap();
-    assert_eq!(cancelled["execution"]["status"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     records.insert("local-cancel", cancelled);
     idle(&host.loader().process_trees).await;
     all_dead(&fds).await;
@@ -343,7 +339,7 @@ print(json.dumps(checks))
         let (status, restored) = request(
             &base,
             reqwest::Method::GET,
-            &format!("/runs/{id}"),
+            &format!("/runs/{id}?view=result"),
             Value::Null,
         )
         .await;
@@ -381,7 +377,7 @@ print(json.dumps(checks))
         let (status, actual) = request(
             cli_base,
             reqwest::Method::GET,
-            &format!("/runs/{id}"),
+            &format!("/runs/{id}?view=result"),
             Value::Null,
         )
         .await;

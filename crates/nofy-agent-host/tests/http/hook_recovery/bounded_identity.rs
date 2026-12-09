@@ -43,18 +43,18 @@ async fn start(
         identity: profile.identity().into(),
     };
     let registry = compiled.registry().clone();
-    let release = post(server, "/api/v1/import", doc).await["bundle"]["digest"].clone();
+    let release = import_value(server, doc).await;
     post(server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"})).await;
     (registry, scope)
 }
 async fn resolve(host: &KernelHost, server: &Serving, ticket: Value) -> Value {
-    post(server, "/api/v1/actions", json!({"run_id":"root","command_id":"resolve-bounded","command":{"kind":"reconcile_hook","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}}})).await;
+    control(server, "root", json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"resolve-bounded","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(stopped, 2).await.unwrap() });
-    let result = action_result(server, "resolve-bounded").await;
+    let result = action_result(server, "root", "resolve-bounded").await;
     assert!(page(server).await["targets"].as_array().unwrap().is_empty());
     stop.cancel();
     worker.await.unwrap();

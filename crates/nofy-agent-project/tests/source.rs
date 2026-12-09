@@ -1,6 +1,10 @@
 use nofy_agent_project::*;
+use nofy_protocol::{FileEncodingDto, JsonAny, JsonObject, PatchOp};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+fn no_pkg(_: &str, _: &str, _: &str) -> Result<repository::PackageView> {
+    Err(Error::new("not_found", "no packages"))
+}
 fn kinds() -> FactoryKinds {
     [
         ("model.example".into(), "model".into()),
@@ -11,11 +15,23 @@ fn kinds() -> FactoryKinds {
     .into()
 }
 fn add(s: &mut Source, id: &str, factory: &str, slot: Option<&str>, config: Value) {
-    let mut input = json!({"agent":"coder","id":id,"factory":factory,"config":config});
-    if let Some(slot) = slot {
-        input["slot"] = json!(slot);
-    }
-    edit(s, "agent.module.add", &input, &kinds()).unwrap();
+    let cfg = config.as_object().cloned().unwrap_or_default();
+    patch(
+        s,
+        &[PatchOp::UpsertModule {
+            module_id: id.into(),
+            factory: factory.into(),
+            config: Some(JsonObject(cfg)),
+            dependencies: None,
+            agent: Some("coder".into()),
+            slot: slot.map(str::to_owned),
+            replace_slot: None,
+            when: None,
+        }],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
 }
 fn complete_source() -> Source {
     let mut s = Source::empty("coder", "coder").unwrap();
@@ -33,27 +49,30 @@ fn complete_source() -> Source {
 fn edits_preserve_literal_data_and_recompute_dependency_versions() {
     let mut source = complete_source();
     let literal = json!({"$file":"/must/not/be/read"});
-    add(
+    let mut deps = BTreeMap::new();
+    deps.insert("prompt".into(), JsonAny(json!("prompt")));
+    let worker_cfg = json!({"source":"args","literal":literal,"huge":18446744073709551615u64})
+        .as_object()
+        .cloned()
+        .unwrap();
+    patch(
         &mut source,
-        "worker",
-        "tool.rhai",
-        Some("tools"),
-        json!({"source":"args","literal":literal,"huge":18446744073709551615u64}),
-    );
-    edit(
-        &mut source,
-        "agent.module.bind",
-        &json!({"agent":"coder","module":"worker","dependencies":{"prompt":"prompt"}}),
+        &[PatchOp::UpsertModule {
+            module_id: "worker".into(),
+            factory: "tool.rhai".into(),
+            config: Some(JsonObject(worker_cfg)),
+            dependencies: Some(deps),
+            agent: Some("coder".into()),
+            slot: Some("tools".into()),
+            replace_slot: None,
+            when: None,
+        }],
         &kinds(),
+        no_pkg,
     )
     .unwrap();
-    let first: Value = serde_json::from_str(
-        build(&source, &kinds()).unwrap()["deployment_json"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let worker = first["system"]["modules"]
+    let first = build(&source, &kinds()).unwrap()["document"].clone();
+    let worker = first["modules"]
         .as_array()
         .unwrap()
         .iter()
@@ -62,20 +81,26 @@ fn edits_preserve_literal_data_and_recompute_dependency_versions() {
     assert_eq!(worker["config"]["literal"], literal);
     assert_eq!(worker["config"]["huge"], json!(u64::MAX));
     let old = worker["reference"].clone();
-    edit(
+    patch(
         &mut source,
-        "agent.module.set",
-        &json!({"agent":"coder","module":"prompt","set":{"/text":"updated"}}),
+        &[PatchOp::UpsertModule {
+            module_id: "prompt".into(),
+            factory: "prompt.static".into(),
+            config: Some(JsonObject(
+                json!({"text":"updated"}).as_object().cloned().unwrap(),
+            )),
+            dependencies: None,
+            agent: None,
+            slot: None,
+            replace_slot: None,
+            when: None,
+        }],
         &kinds(),
+        no_pkg,
     )
     .unwrap();
-    let second: Value = serde_json::from_str(
-        build(&source, &kinds()).unwrap()["deployment_json"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let worker = second["system"]["modules"]
+    let second = build(&source, &kinds()).unwrap()["document"].clone();
+    let worker = second["modules"]
         .as_array()
         .unwrap()
         .iter()
@@ -83,18 +108,22 @@ fn edits_preserve_literal_data_and_recompute_dependency_versions() {
         .unwrap();
     assert_ne!(worker["reference"], old);
     assert!(
-        second["system"]["programs"]["coder"]["definition"]["tool_packs"]
+        second["programs"]["coder"]["definition"]["tool_packs"]
             .as_array()
             .unwrap()
             .contains(&worker["reference"])
     );
     let before = source.digest().unwrap();
     assert_eq!(
-        edit(
+        patch(
             &mut source,
-            "agent.module.remove",
-            &json!({"agent":"coder","module":"prompt"}),
-            &kinds()
+            &[PatchOp::RemoveModule {
+                module_id: "prompt".into(),
+                agent: None,
+                detach_only: None,
+            }],
+            &kinds(),
+            no_pkg,
         )
         .unwrap_err()
         .code,
@@ -105,7 +134,34 @@ fn edits_preserve_literal_data_and_recompute_dependency_versions() {
 #[test]
 fn source_binding_and_session_slot_are_explicit_and_pack_does_not_require_a_model() {
     let mut source = Source::empty("coder", "coder").unwrap();
-    edit(&mut source,"agent.module.add",&json!({"agent":"coder","id":"session","factory":"session_policy.rules","slot":"session","config":{},"sources":{"modules/policy.rhai":{"encoding":"utf8","content":"#{decision: \"allow\"}"}},"source_bindings":{"/source":"modules/policy.rhai"}}),&kinds()).unwrap();
+    let cfg = json!({"$configure": {"base": {"$literal": {}}, "set": {}, "source_bindings": {"/source": "modules/policy.rhai"}}})
+        .as_object()
+        .cloned()
+        .unwrap();
+    patch(
+        &mut source,
+        &[
+            PatchOp::PutFile {
+                path: "modules/policy.rhai".into(),
+                content: Some("#{decision: \"allow\"}".into()),
+                encoding: Some(FileEncodingDto::Utf8),
+                executable: None,
+            },
+            PatchOp::UpsertModule {
+                module_id: "session".into(),
+                factory: "session_policy.rules".into(),
+                config: Some(JsonObject(cfg)),
+                dependencies: None,
+                agent: Some("coder".into()),
+                slot: Some("session".into()),
+                replace_slot: None,
+                when: None,
+            },
+        ],
+        &kinds(),
+        no_pkg,
+    )
+    .unwrap();
     let doc = source.json("preset.json").unwrap();
     assert_eq!(
         doc["system"]["programs"]["coder"]["definition"]["schema_version"],
@@ -309,25 +365,20 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         })
         .to_string(),
     );
-    let value: Value = serde_json::from_str(
-        build(&source, &FactoryKinds::new()).unwrap()["deployment_json"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let value = build(&source, &FactoryKinds::new()).unwrap()["document"].clone();
     assert_eq!(
-        value["system"]["programs"]["assistant"]["definition"]["name"],
+        value["programs"]["assistant"]["definition"]["name"],
         "assistant"
     );
     assert!(
-        !value["system"]["modules"]
+        !value["modules"]
             .as_array()
             .unwrap()
             .iter()
             .any(|m| m["reference"]["id"] == "command.command")
     );
     assert_eq!(
-        value["system"]["modules"]
+        value["modules"]
             .as_array()
             .unwrap()
             .iter()

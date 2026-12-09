@@ -7,7 +7,7 @@ pub(super) fn capabilities(host: &KernelHost) -> Value {
     let platform_supported = nofy_sandbox::platform_supported();
     let has_authoring = host.has_extension("authoring");
     json!({
-        "protocol": nofy_protocol::DEVELOPMENT_CAPABILITIES_PROTOCOL_V1,
+        "protocol": nofy_protocol::KERNEL_PROTOCOL_V2,
         "contract_revision": nofy_protocol::CONTRACT_REVISION,
         "platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH},
         "source_projects": has_authoring,
@@ -29,7 +29,7 @@ pub(super) fn capabilities(host: &KernelHost) -> Value {
         "outbound_mcp":{"transports":["streamable_http","stdio"],"stdio_resource":"resource.mcp_stdio","source":"tool_source.mcp"},
         "process_network":{"default":"denied","namespace_proxy":platform_supported,"configuration":"resource.process_sandbox.network_proxy","enforcement":"isolated loopback namespace and checked daemon broker"},
         "session_branches":{"fork":true,"rewind":true,"tree":true,"effects":"preserved","budget":"independent operator-created root"},
-        "child_agents":{"factory":"tool.skills","durable_child_recovery":true,"asynchronous":{"resource":"resource.agent_tasks","binding":"binding.agent_tasks","tool":"tool.agent_tasks","ownership":"parent invocation"},"messages":"tool.agent_messages"},
+        "child_agents":{"factory":"tool.skills","durable_child_recovery":true,"messages":"tool.agent_messages"},
         "model_resilience":{"retry":"governance.budget.retry","length":"stage.length","repeat":"stage.repeat","recipe":"runtime.recipe","image_fallback":"model.image_fallback","fallback":"model.fallback","router":"model.router","hosted_tools":"explicit provider protocol settings.hosted_tools"},
         "context":{"factory":"context.programmed","persistent_sampling":true,"manual":"context-compaction package /compact input","overflow":"model.context_fallback"},
         "credentials":{"injection":"private_cli","values_exposed":false},

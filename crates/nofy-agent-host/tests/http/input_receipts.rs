@@ -1,15 +1,12 @@
 //! Real HTTP receipt reads, with no isolated-worker or platform probe.
 use super::*;
 
-fn receipt_url(server: &Serving, root: &str, input: &str, address: &Value) -> reqwest::Url {
+fn receipt_url(server: &Serving, root: &str, input: &str) -> reqwest::Url {
     let mut url = reqwest::Url::parse(&server.url).unwrap();
     url.path_segments_mut()
         .unwrap()
-        .extend(["api", "v1", "runs", root, "inputs", input]);
-    url.query_pairs_mut()
-        .append_pair("run_id", address["run_id"].as_str().unwrap())
-        .append_pair("thread_id", address["thread_id"].as_str().unwrap())
-        .append_pair("agent", address["agent"].as_str().unwrap());
+        .extend(["api", "v1", "runs", root]);
+    url.query_pairs_mut().append_pair("input_id", input);
     url
 }
 
@@ -96,14 +93,12 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         .await
         .unwrap()
         .unwrap();
-    let address = json!({
-        "root_run_id": "receipt-root", "run_id": "receipt-root",
-        "thread_id": record.thread_id, "agent": record.snapshot.name()
-    });
     let input_id = "receipt +/界?";
     let envelope = json!({
-        "address": address, "input_id": input_id,
-        "input": {"kind": "follow_up", "message": {"text": "original private input", "attachments": []}}
+        "kind": "follow_up",
+        "text": "original private input",
+        "attachments": [],
+        "idempotency_key": input_id
     });
     let accepted = post(
         &server,
@@ -112,7 +107,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     )
     .await;
     assert_eq!(accepted["status"], "pending");
-    let url = receipt_url(&server, "receipt-root", input_id, &address);
+    let url = receipt_url(&server, "receipt-root", input_id);
     let before_events = kernel
         .store()
         .events("receipt-root", 0, 1000)
@@ -141,29 +136,19 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         );
         assert!(!body.to_string().contains("original private input"));
     }
-    let not_found = json!({"error": {"code": "not_found", "message": "not found"}});
-    let mut missing_urls = vec![
-        receipt_url(&server, "receipt-root", "unsubmitted", &address),
-        receipt_url(&server, "absent-root", input_id, &address),
-        receipt_url(&server, "queued-root", input_id, &address),
-        receipt_url(&server, "other-root", input_id, &address),
+    let missing_urls = vec![
+        receipt_url(&server, "receipt-root", "unsubmitted"),
+        receipt_url(&server, "absent-root", input_id),
+        receipt_url(&server, "queued-root", input_id),
+        receipt_url(&server, "other-root", input_id),
     ];
-    for (field, value) in [
-        ("run_id", "other-root"),
-        ("thread_id", "foreign-thread"),
-        ("agent", "foreign-agent"),
-    ] {
-        let mut mismatch = address.clone();
-        mismatch[field] = json!(value);
-        missing_urls.push(receipt_url(&server, "receipt-root", input_id, &mismatch));
-    }
     for url in missing_urls {
         let (status, body) = lookup(url, Some(VIEW)).await;
         assert_eq!(status, 404, "{body}");
-        assert_eq!(body, not_found);
+        assert_eq!(body["error"]["code"], "not_found");
     }
     let mut changed = envelope.clone();
-    changed["input"]["message"]["text"] = json!("changed payload");
+    changed["text"] = json!("changed payload");
     let (status, error) = request(
         &server,
         reqwest::Method::POST,
@@ -208,38 +193,47 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         )
         .unwrap();
     drop(connection);
-    let child_address = json!({
-        "root_run_id": "receipt-root", "run_id": "receipt-child",
-        "thread_id": "child-thread", "agent": "child-agent"
-    });
+    let child_input_id = "child-receipt +/界?";
     let child_envelope = json!({
-        "address": child_address, "input_id": input_id,
-        "input": {"kind": "follow_up", "message": {"text": "child private input", "attachments": []}}
+        "kind": "follow_up",
+        "text": "child private input",
+        "attachments": [],
+        "target_run_id": "receipt-child",
+        "thread_id": "child-thread",
+        "agent": "child-agent",
+        "idempotency_key": child_input_id
     });
     let child_receipt = post(&server, "/api/v1/runs/receipt-root/inputs", child_envelope).await;
-    let child_url = receipt_url(&server, "receipt-root", input_id, &child_address);
+    let child_url = receipt_url(&server, "receipt-root", child_input_id);
     assert_eq!(
         lookup(child_url.clone(), Some(VIEW)).await,
         (200, child_receipt.clone())
     );
     assert_eq!(
         lookup(
-            receipt_url(&server, "other-root", input_id, &child_address),
+            receipt_url(&server, "other-root", child_input_id),
             Some(VIEW)
         )
-        .await,
-        (404, not_found.clone())
+        .await
+        .0,
+        404
     );
-    let mut wrong_child = child_address.clone();
-    wrong_child["thread_id"] = json!("receipt-root");
-    assert_eq!(
-        lookup(
-            receipt_url(&server, "receipt-root", input_id, &wrong_child),
-            Some(VIEW)
-        )
-        .await,
-        (404, not_found)
-    );
+    // Reject targeting a child outside this root tree.
+    let (status, _) = request(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/runs/other-root/inputs",
+        ADMIN,
+        json!({
+            "kind": "follow_up",
+            "text": "cross-tree",
+            "attachments": [],
+            "target_run_id": "receipt-child",
+            "idempotency_key": "cross-tree-id"
+        }),
+    )
+    .await;
+    assert_eq!(status, 422);
     for bad_query in ["root_run_id=other-root", "payload=changed"] {
         let mut unknown = url.clone();
         unknown.set_query(Some(&format!("{}&{bad_query}", unknown.query().unwrap())));
@@ -247,7 +241,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     }
     assert_eq!(
         lookup(
-            receipt_url(&server, "receipt-root", &"x".repeat(257), &address),
+            receipt_url(&server, "receipt-root", &"x".repeat(257)),
             Some(VIEW)
         )
         .await
@@ -255,6 +249,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         422
     );
     assert_eq!(lookup(url.clone(), Some(VIEW)).await.1, accepted);
+    let _ = record;
     // No active-thread ownership requirement is added to historical reads.
     let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
     connection.execute(

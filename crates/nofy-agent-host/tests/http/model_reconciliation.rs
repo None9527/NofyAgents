@@ -72,10 +72,11 @@ async fn uncertain_model_process() {
         .registry()
         .clone();
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"].clone();
+    let release = import_value(&server, document).await;
     let mut run = json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"});
     if !child {
-        run["input"] = json!({"text":"continue","attachments":[]});
+        run["text"] = json!("continue");
+        run["attachments"] = json!([]);
     }
     post(&server, "/api/v1/runs", run).await;
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
@@ -107,20 +108,17 @@ async fn uncertain_model_process() {
     .unwrap();
     std::process::exit(97);
 }
-async fn targets(server: &Serving, target: &str) -> Value {
-    let mut url =
-        reqwest::Url::parse(&format!("{}/api/v1/runs/root/recovery/models", server.url)).unwrap();
-    url.query_pairs_mut().append_pair("target_run_id", target);
-    let response = reqwest::Client::new()
-        .get(url)
-        .bearer_auth(VIEW)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(status, 200, "{body}");
-    body
+async fn targets(server: &Serving) -> Value {
+    let (status, rec) = request(
+        server,
+        reqwest::Method::GET,
+        "/api/v1/runs/root?view=recovery",
+        VIEW,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{rec}");
+    rec["reconciliation"]["models"].clone()
 }
 #[tokio::test]
 async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_the_original_request()
@@ -247,21 +245,8 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
             let worker =
                 tokio::spawn(async move { worker_host.run_worker(worker_stop, 1).await.unwrap() });
             let paused = outcome(&server, "root").await;
-            assert_eq!(paused["execution"]["status"], "paused", "{paused}");
-            let target = if child {
-                paused["children"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|c| c["kind"] == "agent")
-                    .unwrap()["run_id"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            } else {
-                "root".into()
-            };
-            let page = targets(&server, &target).await;
+            assert_eq!(paused["status"], "paused", "{paused}");
+            let page = targets(&server).await;
             assert_eq!(page.as_array().unwrap().len(), 1, "{page}");
             assert_eq!(
                 page[0]
@@ -285,7 +270,7 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
                 },
                 ..Default::default()
             };
-            let command = json!({"command_id":"model-proof","run_id":"root","command":{"kind":"reconcile_model","receipt":{"ticket":page[0]["ticket"],"result":{"kind":"completed","response":response}}}});
+            let command = json!({"action":"reconcile","reconcile_kind":"model","idempotency_key":"model-proof","receipt":{"ticket":page[0]["ticket"],"result":{"kind":"completed","response":response}}});
             for (id, field, value) in [
                 ("wrong-generation", "generation", json!(1)),
                 (
@@ -297,10 +282,10 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
                 ("wrong-scope", "operation_scope", json!("other")),
             ] {
                 let mut bad = command.clone();
-                bad["command_id"] = json!(id);
-                bad["command"]["receipt"]["ticket"]["request"][field] = value;
-                post(&server, "/api/v1/actions", bad).await;
-                assert!(action_result(&server, id).await["error"].is_string());
+                bad["idempotency_key"] = json!(id);
+                bad["receipt"]["ticket"]["request"][field] = value;
+                control(&server, "root", bad).await;
+                assert!(action_result(&server, "root", id).await["error"].is_string());
                 assert_eq!(initial.load(Ordering::SeqCst), 1);
                 assert_eq!(effects.load(Ordering::SeqCst), 0);
             }
@@ -308,7 +293,7 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
                 request(
                     &server,
                     reqwest::Method::POST,
-                    "/api/v1/actions",
+                    "/api/v1/runs/root/control",
                     VIEW,
                     command.clone()
                 )
@@ -316,33 +301,24 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
                 .0,
                 403
             );
-            post(&server, "/api/v1/actions", command.clone()).await;
-            let settled = action_result(&server, "model-proof").await;
+            control(&server, "root", command.clone()).await;
+            let settled = action_result(&server, "root", "model-proof").await;
             assert!(settled["error"].is_null(), "{settled}");
+            assert_eq!(outcome(&server, "root").await["status"], "completed");
+            assert!(targets(&server).await.as_array().unwrap().is_empty());
             assert_eq!(
-                outcome(&server, "root").await["execution"]["status"],
-                "completed"
-            );
-            assert!(
-                targets(&server, &target)
-                    .await
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
-            assert_eq!(
-                post(&server, "/api/v1/actions", command.clone()).await,
+                control(&server, "root", command.clone()).await["record"],
                 settled
             );
             let mut bad = command.clone();
-            bad["command_id"] = json!("changed-response");
-            bad["command"]["receipt"]["result"]["response"]["output"] = json!("replacement");
-            post(&server, "/api/v1/actions", bad).await;
-            assert!(action_result(&server, "changed-response").await["error"].is_string());
+            bad["idempotency_key"] = json!("changed-response");
+            bad["receipt"]["result"]["response"]["output"] = json!("replacement");
+            control(&server, "root", bad).await;
+            assert!(action_result(&server, "root", "changed-response").await["error"].is_string());
             let mut same = command;
-            same["command_id"] = json!("same-response");
-            post(&server, "/api/v1/actions", same).await;
-            assert!(action_result(&server, "same-response").await["error"].is_null());
+            same["idempotency_key"] = json!("same-response");
+            control(&server, "root", same).await;
+            assert!(action_result(&server, "root", "same-response").await["error"].is_null());
             if let Some(scope) = &scope {
                 let summary = host.store().inspect(scope).await.unwrap().unwrap();
                 assert_eq!(summary.used.model_calls, if child { 1 } else { 2 });
@@ -371,4 +347,122 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
             worker.await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn retry_model_control_validates_short_ticket_id_and_completes_failed_root() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let provider = serve(Router::new().route(
+        "/v1/chat/completions",
+        route_post(move || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error":{"message":"transient overload"}})),
+                    )
+                        .into_response()
+                } else {
+                    Sse::new(futures::stream::iter(
+                        nofy_test_support::sse::chat_completion_events_exact(
+                            "recovered after retry",
+                            "test-model",
+                        )
+                        .into_iter()
+                        .map(Ok::<_, Infallible>),
+                    ))
+                    .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(kernel.router()).await;
+    let doc = source(&provider.url, false, true);
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_host = kernel.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
+    post(
+        &server,
+        "/api/v1/runs",
+        json!({
+            "run_id": "retry-root",
+            "thread_id": "retry-thread",
+            "system": "model-evidence",
+            "release": release,
+            "program": "execute",
+            "text": "hello",
+            "attachments": []
+        }),
+    )
+    .await;
+    let failed = outcome(&server, "retry-root").await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let rec = recovery(&server, "retry-root").await;
+    let ticket_id = rec["model_retry"]["ticket_id"]
+        .as_str()
+        .expect("model_retry ticket_id")
+        .to_owned();
+    assert!(
+        ticket_id.starts_with("rtk_") && ticket_id.len() == 20,
+        "{rec}"
+    );
+    // Forged and wrong-prefix short IDs return 404.
+    for bad in [
+        "rtk_0000000000000000",
+        "apr_0000000000000000",
+        "not-a-ticket",
+    ] {
+        assert_eq!(
+            request(
+                &server,
+                reqwest::Method::POST,
+                "/api/v1/runs/retry-root/control",
+                ADMIN,
+                json!({"action": "retry_model", "ticket_id": bad, "idempotency_key": "bad-retry"})
+            )
+            .await
+            .0,
+            404
+        );
+    }
+    let retry_cmd = json!({
+        "action": "retry_model",
+        "ticket_id": ticket_id,
+        "idempotency_key": "retry-1"
+    });
+    control(&server, "retry-root", retry_cmd.clone()).await;
+    let settled = action_result(&server, "retry-root", "retry-1").await;
+    assert!(settled["error"].is_null(), "{settled}");
+    let done = outcome(&server, "retry-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["outcome"]["output"], "recovered after retry");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    // Idempotent replay returns the original action record.
+    assert_eq!(
+        control(&server, "retry-root", retry_cmd).await["record"],
+        settled
+    );
+    // Stale ticket_id with a fresh idempotency_key returns 404.
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/runs/retry-root/control",
+            ADMIN,
+            json!({"action": "retry_model", "ticket_id": ticket_id, "idempotency_key": "retry-stale"})
+        )
+        .await
+        .0,
+        404
+    );
+    stop.cancel();
+    worker.await.unwrap();
 }

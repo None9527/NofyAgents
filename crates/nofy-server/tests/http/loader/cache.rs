@@ -2,15 +2,25 @@
 use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 fn command(view: &Value, id: &str) -> Value {
-    json!({"command_id":id,"expected_revision":view["revision"],"fingerprint":view["plan"]["fingerprint"],"after":view["plan"]["after"],"limit":view["plan"]["limit"]})
+    json!({
+        "kind": "loader",
+        "action": "collect",
+        "payload": {
+            "command_id": id,
+            "expected_revision": view["revision"],
+            "fingerprint": view["plan"]["fingerprint"],
+            "after": view["plan"]["after"],
+            "limit": view["plan"]["limit"]
+        }
+    })
 }
 async fn plan(server: &Serving) -> Value {
     let (status, value) = request(
         server,
-        reqwest::Method::GET,
-        "/api/v1/loader/cache",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "loader", "action": "cache"}),
     )
     .await;
     assert_eq!(status, 200, "{value}");
@@ -29,7 +39,7 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
     .unwrap()
     .digest()
     .unwrap();
-    let imported = post(&server, "/api/v1/import", source).await;
+    let imported = publish_doc(&server, source).await;
     let worker_host = kernel.clone();
     let stop = CancellationToken::new();
     let signal = stop.clone();
@@ -37,7 +47,7 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
     post(
         &server,
         "/api/v1/runs",
-        run(imported["bundle"]["digest"].as_str().unwrap(), "protected"),
+        run(imported["release"].as_str().unwrap(), "protected"),
     )
     .await;
     let pid = process::process_pid(&state).await;
@@ -46,21 +56,9 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/unload/plan",
+            "/api/v1/resources/inspect",
             VIEW,
-            json!({"objects":[{"kind":"artifact","digest":artifact_digest}]})
-        )
-        .await
-        .0,
-        503
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::GET,
-            "/api/v1/loader/cache",
-            VIEW,
-            Value::Null
+            json!({"kind": "unload", "action": "plan", "params": {"objects": [{"kind": "artifact", "digest": artifact_digest}]}})
         )
         .await
         .0,
@@ -70,7 +68,19 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/cache",
+            "/api/v1/resources/inspect",
+            VIEW,
+            json!({"kind": "loader", "action": "cache"})
+        )
+        .await
+        .0,
+        503
+    );
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/resources/apply",
             ADMIN,
             command(&view, "while-running")
         )
@@ -98,24 +108,21 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
         Duration::from_secs(2),
         post(
             &server,
-            "/api/v1/runs/protected/cancel",
-            json!({"command_id":"cancel-during-gc"}),
+            "/api/v1/runs/protected/control",
+            json!({"action": "cancel", "idempotency_key": "cancel-during-gc"}),
         ),
     )
     .await
     .unwrap();
-    assert_eq!(
-        outcome(&server, "protected").await["execution"]["status"],
-        "cancelled"
-    );
+    assert_eq!(outcome(&server, "protected").await["status"], "cancelled");
     let after = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let result = request(
                 &server,
-                reqwest::Method::GET,
-                "/api/v1/loader/cache",
+                reqwest::Method::POST,
+                "/api/v1/resources/inspect",
                 VIEW,
-                Value::Null,
+                json!({"kind": "loader", "action": "cache"}),
             )
             .await;
             if result.0 == 200 {
@@ -130,7 +137,7 @@ async fn live_original_process_blocks_eviction_but_not_queries_or_cancellation()
     assert_eq!(
         post(
             &server,
-            "/api/v1/loader/cache",
+            "/api/v1/resources/apply",
             command(&after, "after-cancel")
         )
         .await["state"],
@@ -148,14 +155,24 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
     let kernel = host(&state, Arc::new(AtomicUsize::new(0))).await;
     let server = serve(kernel.router()).await;
     let bundle = json!({"schema_version":1,"files":{"main.sh":"IFS= read -r line || :\nn=${line#'{\"n\":'}\nn=${n%'}'}\nprintf '{\"result\":%s,\"pid\":%s}' \"$((n*2))\" \"$$\"\n"}});
-    let artifact = post(&server, "/api/v1/artifacts", bundle.clone()).await;
+    let artifact = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": bundle.clone()}),
+    )
+    .await;
     let mut source = document(&Value::Null, json!({"digest":artifact["digest"]}));
     source["modules"][1]["factory"] = json!("resource.process_locked");
     source["modules"][1]["config"] = json!({"image":digest});
     source["modules"][2]["config"]["entrypoint"] = json!("main.sh");
-    post(&server, "/api/v1/runtime-images", json!(&image)).await;
-    let publication = post(&server, "/api/v1/import", v2(source)).await;
-    let release = publication["bundle"]["digest"].as_str().unwrap();
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "images", "payload": &image}),
+    )
+    .await;
+    let publication = publish_doc(&server, v2(source)).await;
+    let release = publication["release"].as_str().unwrap();
     let worker_host = kernel.clone();
     let stop = CancellationToken::new();
     let signal = stop.clone();
@@ -167,23 +184,20 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
     assert_eq!(view["plan"]["entries"].as_array().unwrap().len(), 2);
     let page = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/loader/cache?limit=1",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "loader", "action": "cache", "limit": 1}),
     )
     .await
     .1;
     assert!(page["plan"]["next"].is_string());
     let next = request(
         &server,
-        reqwest::Method::GET,
-        &format!(
-            "/api/v1/loader/cache?limit=1&after={}",
-            page["plan"]["next"].as_str().unwrap()
-        ),
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "loader", "action": "cache", "limit": 1, "after": page["plan"]["next"]}),
     )
     .await
     .1;
@@ -196,7 +210,7 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/cache",
+            "/api/v1/resources/apply",
             VIEW,
             request_body.clone()
         )
@@ -205,12 +219,12 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         403
     );
     let mut wrong = request_body.clone();
-    wrong["fingerprint"] = json!("0".repeat(64));
+    wrong["payload"]["fingerprint"] = json!("0".repeat(64));
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/cache",
+            "/api/v1/resources/apply",
             ADMIN,
             wrong
         )
@@ -218,7 +232,7 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         .0,
         409
     );
-    let receipt = post(&server, "/api/v1/loader/cache", request_body.clone()).await;
+    let receipt = post(&server, "/api/v1/resources/apply", request_body.clone()).await;
     assert_eq!(receipt["state"], "complete");
     assert!(
         plan(&server).await["plan"]["entries"]
@@ -252,7 +266,7 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         request(
             &server,
             reqwest::Method::GET,
-            &format!("/api/v1/releases/{release}"),
+            &format!("/api/v1/releases/{release}?view=bundle"),
             VIEW,
             Value::Null
         )
@@ -262,8 +276,8 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
     );
     post(&server, "/api/v1/runs", run(release, "before-gc")).await;
     assert_eq!(
-        outcome(&server, "before-gc").await["execution"]["outcome"],
-        before["execution"]["outcome"]
+        outcome(&server, "before-gc").await["outcome"],
+        before["outcome"]
     );
     assert!(
         plan(&server).await["plan"]["entries"]
@@ -281,7 +295,7 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         2
     );
     assert_eq!(
-        post(&server, "/api/v1/loader/cache", request_body).await,
+        post(&server, "/api/v1/resources/apply", request_body).await,
         receipt
     );
     assert_eq!(
@@ -294,10 +308,10 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/loader/cache/receipts/1",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null
+            json!({"kind": "loader", "action": "cache", "id": "1"})
         )
         .await
         .1,
@@ -416,10 +430,10 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/loader/cache",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null
+            json!({"kind": "loader", "action": "cache"})
         )
         .await
         .0,
@@ -429,7 +443,7 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/loader/cache",
+            "/api/v1/resources/apply",
             ADMIN,
             command(&before, "during-helper")
         )
@@ -441,7 +455,7 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/catalog",
+            "/api/v1/releases?view=publications",
             VIEW,
             Value::Null
         )
@@ -452,10 +466,10 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/loader/cache/receipts/1",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null
+            json!({"kind": "loader", "action": "cache", "id": "1"})
         )
         .await
         .0,
@@ -466,7 +480,7 @@ os.execv('/usr/bin/python3',['python3','-I','-c',f'import os,sys,json;os.fstat({
     let view = plan(&server).await;
     let receipt = post(
         &server,
-        "/api/v1/loader/cache",
+        "/api/v1/resources/apply",
         command(&view, "after-helper"),
     )
     .await;

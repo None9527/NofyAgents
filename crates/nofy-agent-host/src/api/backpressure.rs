@@ -1,8 +1,6 @@
+//! Bounded management concurrency admission and HTTP backpressure middleware.
+
 use super::*;
-use crate::loader::artifacts::ArtifactInfo;
-use nofy_agent_runtime::artifact::ArtifactBundle;
-#[derive(Clone)]
-pub(super) struct ManagementAdmission(pub std::sync::Arc<tokio::sync::OwnedSemaphorePermit>);
 
 pub(super) const MANAGEMENT_ADMISSION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
@@ -53,7 +51,7 @@ impl BackpressureState {
 
 pub(super) async fn resource_backpressure(
     State(state): State<BackpressureState>,
-    mut request: axum::extract::Request,
+    request: axum::extract::Request,
     next: Next,
 ) -> Result<Response> {
     let path = request
@@ -61,191 +59,22 @@ pub(super) async fn resource_backpressure(
         .get::<axum::extract::MatchedPath>()
         .map(|p| p.as_str())
         .unwrap_or_default();
-    let heavy = matches!(
-        path,
-        "/api/v1/validate"
-            | "/api/v1/import"
-            | "/api/v1/drafts/{name}"
-            | "/api/v1/runtime-images"
-            | "/api/v1/runtime-images/{digest}"
-            | "/api/v1/releases/{release}/deployment"
-            | "/api/v1/runtimes/probe"
-            | "/api/v1/loader/cache"
-            | "/api/v1/loader/references"
-            | "/api/v1/prompts/preview"
-    ) || state.extra_heavy_paths.contains(&path);
-    // Runs, cancellation, approvals, actions and event streams never wait here.
+    let heavy = matches!(path, "/api/v1/releases/check" | "/api/v1/releases/deploy")
+        || state.extra_heavy_paths.contains(&path);
+    // Runs, cancellation, approvals, control actions and event streams never wait here.
     // This layer executes after authentication and before JSON extraction.
     let _permit = if heavy {
-        Some(std::sync::Arc::new(
-            acquire_management_work(&state.host, "management work").await?,
-        ))
+        Some(acquire_management_work(&state.host, "management work").await?)
     } else {
         None
     };
-    if let Some(permit) = &_permit {
-        request
-            .extensions_mut()
-            .insert(ManagementAdmission(permit.clone()));
-    }
     Ok(next.run(request).await)
-}
-pub(super) fn router() -> Router<KernelHost> {
-    Router::new()
-        .route("/api/v1/artifacts", post(put_artifact).get(artifacts))
-        .route("/api/v1/artifacts/{digest}", get(artifact))
-        .route("/api/v1/runtimes/probe", post(probe))
-        .route("/api/v1/runtime-images", post(put_image).get(images))
-        .route("/api/v1/runtime-images/{digest}", get(image))
-        .route("/api/v1/releases/{release}/deployment", get(deployment))
-}
-async fn put_image(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(image): Json<crate::loader::images::RuntimeImage>,
-) -> Result<Json<crate::loader::images::ImageInfo>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    let store = host.loader.images.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.put(image))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-async fn image(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(digest): Path<String>,
-) -> Result<Json<crate::loader::images::RuntimeImage>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let store = host.loader.images.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.get(&digest))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-async fn images(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Query(page): Query<ImagePage>,
-) -> Result<Json<Vec<crate::loader::images::ImageInfo>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let store = host.loader.images.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.list(&page.after, page.limit))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImagePage {
-    #[serde(default)]
-    after: String,
-    #[serde(default = "image_page_limit")]
-    limit: usize,
-}
-fn image_page_limit() -> usize {
-    8
-}
-async fn deployment(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(release): Path<String>,
-    Query(_options): Query<ExportOptions>,
-) -> Result<Json<crate::loader::deployment::SourcedDeployment>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let bundle = host.control.export(&release).await?;
-    Ok(Json(host.loader.export_sourced_deployment(bundle).await?))
-}
-fn deserialize_sources_mode<'de, D>(deserializer: D) -> std::result::Result<(), D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = String::deserialize(deserializer)?;
-    if value == "sources" {
-        Ok(())
-    } else {
-        Err(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Str(&value),
-            &"sources",
-        ))
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExportOptions {
-    #[serde(
-        default,
-        rename = "mode",
-        deserialize_with = "deserialize_sources_mode"
-    )]
-    _mode: (),
-}
-async fn put_artifact(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(bundle): Json<ArtifactBundle>,
-) -> Result<Json<ArtifactInfo>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    let store = host.loader.artifacts.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.put(bundle))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    after: String,
-    #[serde(default = "limit")]
-    limit: usize,
-}
-fn limit() -> usize {
-    100
-}
-async fn artifacts(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Query(page): Query<Page>,
-) -> Result<Json<Vec<ArtifactInfo>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let store = host.loader.artifacts.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.list(&page.after, page.limit))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-async fn artifact(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(digest): Path<String>,
-) -> Result<Json<ArtifactBundle>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let store = host.loader.artifacts.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.get(&digest))
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
-}
-async fn probe(State(host): State<KernelHost>, headers: HeaderMap) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Resources)?;
-    let loader = host.loader.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || loader.probe())
-            .await
-            .map_err(|e| HostError::Unavailable(e.to_string()))??,
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn heavy_body_waits_for_admission_but_reads_and_cancel_remain_responsive() {
         use crate::{auth::Authorizer, native};
@@ -286,7 +115,7 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .post(format!("{url}/api/v1/validate"))
+                    .post(format!("{url}/api/v1/releases/check"))
                     .bearer_auth(token)
                     .header("content-type", "application/json")
                     .body("{")
@@ -301,23 +130,23 @@ mod tests {
                 .await
                 .is_err()
         );
-        let modules = tokio::time::timeout(
+        let protocol = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client
-                .get(format!("{url}/api/v1/modules"))
+                .get(format!("{url}/api/v1/protocol"))
                 .bearer_auth(token)
                 .send(),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(modules.status(), 200);
+        assert_eq!(protocol.status(), 200);
         let cancel = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             client
-                .post(format!("{url}/api/v1/runs/missing/cancel"))
+                .post(format!("{url}/api/v1/runs/missing/control"))
                 .bearer_auth(token)
-                .json(&json!({"command_id":"missing"}))
+                .json(&json!({"run_id":"missing","action":"cancel","idempotency_key":"missing"}))
                 .send(),
         )
         .await

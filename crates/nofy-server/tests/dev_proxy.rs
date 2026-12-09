@@ -143,6 +143,15 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
     let (server, _host, _) = start_server_and_proxy(&state, &dist, TOKEN_DEFAULT, None).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
+    // Local /healthz probe succeeds without session cookie.
+    let health = client
+        .get(format!("{}/healthz", server.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 200);
+    assert_eq!(health.json::<Value>().await.unwrap()["status"], "ok");
+
     // Index page must NOT inject any removed direct-development meta tag.
     let index = client
         .get(format!("{}/", server.origin))
@@ -155,7 +164,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
 
     // Unauthenticated API and session checks return 401.
     let unauth_api = client
-        .get(format!("{}/api/v1/access", server.origin))
+        .get(format!("{}/api/v1/protocol", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .send()
         .await
@@ -240,17 +249,18 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
     let session_body: Value = session.json().await.unwrap();
     assert_eq!(session_body["csrfToken"], csrf);
 
-    // GET /api/v1/access reflects upstream token scopes (read + execute).
-    let access = client
-        .get(format!("{}/api/v1/access", server.origin))
+    // GET /api/v1/protocol reflects upstream token scopes (read + execute).
+    let protocol = client
+        .get(format!("{}/api/v1/protocol", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(access.status().as_u16(), 200);
-    let access_body: Value = access.json().await.unwrap();
-    let scopes: BTreeSet<String> = access_body["scopes"]
+    assert_eq!(protocol.status().as_u16(), 200);
+    let protocol_body: Value = protocol.json().await.unwrap();
+    assert_eq!(protocol_body["protocol"], "nofy.kernel/v2");
+    let scopes: BTreeSet<String> = protocol_body["scopes"]
         .as_array()
         .unwrap()
         .iter()
@@ -263,7 +273,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
 
     // Write endpoints without X-Nofy-CSRF or with wrong X-Nofy-CSRF return 403.
     let missing_csrf = client
-        .post(format!("{}/api/v1/sessions/start", server.origin))
+        .post(format!("{}/api/v1/sessions/send", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
@@ -274,7 +284,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
     assert_eq!(missing_csrf.status().as_u16(), 403);
 
     let wrong_csrf = client
-        .post(format!("{}/api/v1/sessions/start", server.origin))
+        .post(format!("{}/api/v1/sessions/send", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
@@ -287,14 +297,14 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
 
     // Default read+execute upstream token denies edit/publish/sync routes on upstream nofyd.
     let denied_edit = client
-        .put(format!("{}/api/v1/module-repositories/demo", server.origin))
+        .post(format!("{}/api/v1/packages/repos/demo", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .header("X-Nofy-CSRF", &csrf)
         .json(&json!({
-            "origin": { "kind": "managed" },
-            "expected_revision": null
+            "action": "add",
+            "origin": { "kind": "managed" }
         }))
         .send()
         .await
@@ -303,7 +313,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
 
     let denied_publish = client
         .post(format!(
-            "{}/api/v1/module-repositories/demo/packages",
+            "{}/api/v1/packages/repos/demo/publish",
             server.origin
         ))
         .header("Origin", &server.origin)
@@ -320,15 +330,12 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
     assert_eq!(denied_publish.status().as_u16(), 403);
 
     let denied_sync = client
-        .post(format!(
-            "{}/api/v1/module-repositories/demo/sync",
-            server.origin
-        ))
+        .post(format!("{}/api/v1/packages/repos/demo", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .header("X-Nofy-CSRF", &csrf)
-        .json(&json!({ "expected_revision": "0" }))
+        .json(&json!({ "action": "sync", "expected_revision": "0" }))
         .send()
         .await
         .unwrap();
@@ -357,7 +364,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
     assert_eq!(logout_ok.status().as_u16(), 204);
 
     let after_logout = client
-        .get(format!("{}/api/v1/access", server.origin))
+        .get(format!("{}/api/v1/protocol", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .send()
@@ -401,15 +408,15 @@ async fn dev_proxy_elevated_upstream_token_unlocks_edit_publish_without_authoriz
         .unwrap()
         .to_owned();
 
-    let access = client
-        .get(format!("{}/api/v1/access", server.origin))
+    let protocol = client
+        .get(format!("{}/api/v1/protocol", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(access.status().as_u16(), 200);
-    let granted: BTreeSet<String> = access.json::<Value>().await.unwrap()["scopes"]
+    assert_eq!(protocol.status().as_u16(), 200);
+    let granted: BTreeSet<String> = protocol.json::<Value>().await.unwrap()["scopes"]
         .as_array()
         .unwrap()
         .iter()
@@ -426,14 +433,14 @@ async fn dev_proxy_elevated_upstream_token_unlocks_edit_publish_without_authoriz
     );
 
     let created = client
-        .put(format!("{}/api/v1/module-repositories/demo", server.origin))
+        .post(format!("{}/api/v1/packages/repos/demo", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .header("X-Nofy-CSRF", &csrf)
         .json(&json!({
-            "origin": { "kind": "managed" },
-            "expected_revision": null
+            "action": "add",
+            "origin": { "kind": "managed" }
         }))
         .send()
         .await
@@ -442,15 +449,12 @@ async fn dev_proxy_elevated_upstream_token_unlocks_edit_publish_without_authoriz
 
     // Sync route reaches upstream handler and rejects missing resources scope (403), not 404.
     let sync = client
-        .post(format!(
-            "{}/api/v1/module-repositories/missing/sync",
-            server.origin
-        ))
+        .post(format!("{}/api/v1/packages/repos/missing", server.origin))
         .header("Origin", &server.origin)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .header("X-Nofy-CSRF", &csrf)
-        .json(&json!({ "expected_revision": "0" }))
+        .json(&json!({ "action": "sync", "expected_revision": "0" }))
         .send()
         .await
         .unwrap();
@@ -492,7 +496,7 @@ async fn dev_proxy_refuses_non_loopback_without_origin_and_empty_token() {
 }
 
 #[tokio::test]
-async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_privileged_and_retired_routes()
+async fn dev_proxy_forwards_v2_releases_runs_sessions_and_live_sse_while_blocking_privileged_routes()
  {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
@@ -506,8 +510,8 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
         "modules": [
             {
                 "reference": { "id": "sdk", "version": "1" },
-                "factory": "tool.sdk_authoring",
-                "config": {}
+                "factory": "tool.kernel_sdk",
+                "config": { "allow_operations": ["schema"] }
             }
         ],
         "programs": {
@@ -519,7 +523,7 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
                 },
                 "call": {
                     "id": "inspect",
-                    "name": "sdk_schema",
+                    "name": "nofy_schema",
                     "arguments": { "operation": "describe" }
                 }
             }
@@ -532,13 +536,13 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
     let release = release.unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // Unauthenticated requests to systems and work routes must be rejected with 401.
+    // Unauthenticated requests to allowed v2 routes must be rejected with 401.
     for (method, path) in [
-        (reqwest::Method::GET, "/api/v1/systems"),
-        (reqwest::Method::GET, "/api/v1/systems/demo/active"),
-        (reqwest::Method::POST, "/api/v1/work/list"),
-        (reqwest::Method::POST, "/api/v1/sessions/fork"),
-        (reqwest::Method::GET, "/api/v1/sessions/s1/tree"),
+        (reqwest::Method::GET, "/api/v1/releases"),
+        (reqwest::Method::GET, "/api/v1/runs"),
+        (reqwest::Method::POST, "/api/v1/runs"),
+        (reqwest::Method::POST, "/api/v1/sessions/branch"),
+        (reqwest::Method::GET, "/api/v1/sessions/s1"),
     ] {
         let mut req = client
             .request(method.clone(), format!("{}{path}", server.origin))
@@ -579,22 +583,22 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
         .unwrap()
         .to_owned();
 
-    // GET /api/v1/systems discovers `demo` as default_system.
-    let systems_resp = client
-        .get(format!("{}/api/v1/systems", server.origin))
+    // GET /api/v1/releases discovers `demo` as default_system.
+    let releases_resp = client
+        .get(format!("{}/api/v1/releases", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(systems_resp.status().as_u16(), 200);
-    let systems_body: Value = systems_resp.json().await.unwrap();
-    assert_eq!(systems_body["default_system"], "demo");
-    assert_eq!(systems_body["systems"][0]["name"], "demo");
-    assert_eq!(systems_body["systems"][0]["release"], release);
+    assert_eq!(releases_resp.status().as_u16(), 200);
+    let releases_body: Value = releases_resp.json().await.unwrap();
+    assert_eq!(releases_body["default_system"], "demo");
+    assert_eq!(releases_body["systems"][0]["name"], "demo");
+    assert_eq!(releases_body["systems"][0]["release"], release);
 
     let active_resp = client
-        .get(format!("{}/api/v1/systems/demo/active", server.origin))
+        .get(format!("{}/api/v1/releases?system=demo", server.origin))
         .header("Sec-Fetch-Site", "same-origin")
         .header("Cookie", &cookie)
         .send()
@@ -602,13 +606,18 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
         .unwrap();
     assert_eq!(active_resp.status().as_u16(), 200);
     let active_body: Value = active_resp.json().await.unwrap();
-    assert_eq!(active_body["release"], release);
-    assert_eq!(active_body["generation"], 1);
+    assert_eq!(active_body["active"]["release"], release);
+    assert_eq!(active_body["active"]["generation"], 1);
 
-    // All 6 work.* routes enforce CSRF and reach WorkAndSdkExtension validation (422).
-    for op in ["list", "inspect", "targets", "start", "wait", "control"] {
+    // Mutating v2 routes enforce CSRF and reach upstream validation (422).
+    for path in [
+        "/api/v1/schema",
+        "/api/v1/sessions/branch",
+        "/api/v1/runs/missing/inputs",
+        "/api/v1/runs/missing/control",
+    ] {
         let no_csrf = client
-            .post(format!("{}/api/v1/work/{op}", server.origin))
+            .post(format!("{}{path}", server.origin))
             .header("Origin", &server.origin)
             .header("Sec-Fetch-Site", "same-origin")
             .header("Cookie", &cookie)
@@ -616,10 +625,10 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
             .send()
             .await
             .unwrap();
-        assert_eq!(no_csrf.status().as_u16(), 403);
+        assert_eq!(no_csrf.status().as_u16(), 403, "{path}");
 
         let with_csrf = client
-            .post(format!("{}/api/v1/work/{op}", server.origin))
+            .post(format!("{}{path}", server.origin))
             .header("Origin", &server.origin)
             .header("Sec-Fetch-Site", "same-origin")
             .header("Cookie", &cookie)
@@ -628,18 +637,24 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
             .send()
             .await
             .unwrap();
-        assert_eq!(with_csrf.status().as_u16(), 422);
+        assert_eq!(with_csrf.status().as_u16(), 422, "{path}");
         let body: Value = with_csrf.json().await.unwrap();
         assert_eq!(body["error"]["code"], "invalid");
     }
 
-    // Retired composer routes and privileged control routes stay blocked (404).
+    // Retired v1 routes and privileged v2 control routes stay blocked (404).
     for (method, path) in [
         (reqwest::Method::GET, "/api/v1/composer/models"),
         (reqwest::Method::POST, "/api/v1/composer/model"),
-        (reqwest::Method::POST, "/api/v1/work/unknown"),
         (reqwest::Method::GET, "/api/v1/catalog"),
         (reqwest::Method::POST, "/api/v1/import"),
+        (reqwest::Method::POST, "/api/v1/releases/deploy"),
+        (reqwest::Method::POST, "/api/v1/releases/check"),
+        (reqwest::Method::GET, "/api/v1/projects"),
+        (reqwest::Method::POST, "/api/v1/resources/inspect"),
+        (reqwest::Method::POST, "/api/v1/packages/admin"),
+        (reqwest::Method::GET, "/api/v1/credentials"),
+        (reqwest::Method::POST, "/api/v1/policy/inspect"),
     ] {
         let mut req = client
             .request(method.clone(), format!("{}{path}", server.origin))
@@ -682,16 +697,16 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
                 .unwrap_or(0)
         }
     };
-    assert_eq!(send_raw_get("/api/v1/systems").await, 200);
+    assert_eq!(send_raw_get("/api/v1/releases").await, 200);
     for traversal_path in [
-        "/api/v1/module-repositories/%2e%2e/packages/%2e%2e/catalog",
-        "/api/v1/module-repositories/%2E%2e/packages/%2e%2E/projects",
-        "/api/v1/module-repositories/.%2e/packages/%2e./presets",
-        "/api/v1/module-repositories/%2e%2e/packages/%2e%2e/runs",
-        "/api/v1/systems/%2e%2e/catalog",
-        "/api/v1/sessions/s1%2f..%2fcatalog/tree",
-        "/api/v1/sessions/s1%5c..%5ccatalog/tree",
-        "/api/v1/sessions/s1%00/tree",
+        "/api/v1/packages/%2e%2e/demo/%2e%2e",
+        "/api/v1/packages/%2E%2e/demo/%2e%2E",
+        "/api/v1/packages/.%2e/demo/%2e.",
+        "/api/v1/releases/%2e%2e",
+        "/api/v1/sessions/s1%2f..%2fprojects",
+        "/api/v1/sessions/s1%5c..%5cprojects",
+        "/api/v1/sessions/s1%00",
+        "/api/v1/runs/r1%2e%2e/wait",
     ] {
         assert_eq!(
             send_raw_get(traversal_path).await,
@@ -722,7 +737,7 @@ async fn dev_proxy_forwards_systems_work_sessions_and_live_sse_while_blocking_pr
 
     let sse_resp = client
         .get(format!(
-            "{}/api/v1/runs/sse-proxy-run/stream?encoding=exact&after=0&limit=1",
+            "{}/api/v1/runs/sse-proxy-run/stream?after=0&limit=1",
             server.origin
         ))
         .header("Sec-Fetch-Site", "same-origin")

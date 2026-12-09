@@ -1,191 +1,128 @@
-//! Shared operation visibility for SDK discovery and its transport adapters.
-use crate::{Error, Operation, Result, catalog, nearest, operations, set_field};
+//! Capability-mask visibility view driven directly by [`nofy_protocol::ToolsetMask`].
+
+use crate::{
+    Error, OperationSpec, Result, ToolsetMask, contract_document, lookup_operation, nearest,
+    operations_for_mask,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Toolset {
-    #[default]
-    Run,
-    Development,
-    Operations,
-    Full,
-}
-
-impl Toolset {
-    pub const NAMES: [&str; 4] = ["run", "development", "operations", "full"];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Run => "run",
-            Self::Development => "development",
-            Self::Operations => "operations",
-            Self::Full => "full",
-        }
-    }
-
-    pub fn sdk(self) -> OperationView {
-        OperationView {
-            toolset: self,
-            mcp: false,
-        }
-    }
-
-    pub fn mcp(self) -> OperationView {
-        OperationView {
-            toolset: self,
-            mcp: true,
-        }
-    }
-}
-
-impl std::str::FromStr for Toolset {
-    type Err = Error;
-
-    fn from_str(name: &str) -> Result<Self> {
-        match name {
-            "run" => Ok(Self::Run),
-            "development" => Ok(Self::Development),
-            "operations" => Ok(Self::Operations),
-            "full" => Ok(Self::Full),
-            _ => Err(Error::new(
-                "local_input",
-                "toolset must be run, development, operations or full",
-            )),
-        }
-    }
-}
-
-const RUN: &[&str] = &[
-    "describe",
-    "schema",
-    "session.start",
-    "session.turn",
-    "session.list",
-    "session.inspect",
-    "run.start",
-    "run.inspect",
-    "work.list",
-    "work.inspect",
-    "work.targets",
-    "work.start",
-    "work.wait",
-    "work.control",
-    "run.events",
-    "run.approvals",
-    "run.decide",
-    "run.cancel",
-    "run.recovery",
-    "run.control",
-    "action.inspect",
-];
-
+/// Operation visibility filter combining an orthogonal [`ToolsetMask`] and whether
+/// CLI-only secret operations (`mcp_tool == None`) are excluded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OperationView {
-    toolset: Toolset,
+    mask: ToolsetMask,
     mcp: bool,
 }
 
+impl Default for OperationView {
+    fn default() -> Self {
+        Self::sdk(ToolsetMask::default())
+    }
+}
+
 impl OperationView {
-    pub fn toolset(self) -> Toolset {
-        self.toolset
+    /// Construct an SDK/CLI operation view for `mask` (includes CLI-only operations when enabled by `mask`).
+    pub const fn sdk(mask: ToolsetMask) -> Self {
+        Self { mask, mcp: false }
     }
 
-    pub fn allows(self, operation: &Operation) -> bool {
-        if self.mcp && operation.mcp_tool.is_none() {
-            return false;
-        }
-        let name = operation.operation.as_str();
-        if RUN.contains(&name) {
-            return true;
-        }
-        let group = name.split('.').next().unwrap_or_default();
-        match self.toolset {
-            Toolset::Run => false,
-            Toolset::Development => {
-                matches!(group, "agent" | "project" | "draft" | "session" | "run")
-                    || matches!(
-                        name,
-                        "module.template"
-                            | "module.publish"
-                            | "module.list"
-                            | "module.inspect"
-                            | "module.export"
-                            | "repository.list"
-                            | "repository.inspect"
-                            | "system.validate"
-                            | "system.publish"
-                            | "system.plan"
-                            | "system.active"
-                            | "system.export"
-                            | "system.programs"
-                    )
-            }
-            Toolset::Operations => matches!(
-                group,
-                "session"
-                    | "run"
-                    | "system"
-                    | "repository"
-                    | "terminal"
-                    | "resource"
-                    | "permission"
-                    | "credential"
-                    | "budget"
-                    | "module"
-                    | "command"
-            ),
-            Toolset::Full => true,
-        }
+    /// Construct an MCP operation view for `mask` (excludes CLI-only operations where `mcp_tool == None`).
+    pub const fn mcp(mask: ToolsetMask) -> Self {
+        Self { mask, mcp: true }
     }
 
-    pub fn operations(self) -> impl Iterator<Item = &'static Operation> {
-        operations()
-            .unwrap_or(&[])
-            .iter()
-            .filter(move |operation| self.allows(operation))
+    /// Return the underlying orthogonal [`ToolsetMask`].
+    pub const fn mask(self) -> ToolsetMask {
+        self.mask
     }
 
-    pub fn require(self, name: &str) -> Result<()> {
-        let visible: Vec<&'static Operation> = operations()?
-            .iter()
-            .filter(|operation| self.allows(operation))
-            .collect();
-        if visible.iter().any(|operation| operation.operation == name) {
-            return Ok(());
+    /// Return `true` if this view restricts operations to MCP-exposed tools.
+    pub const fn is_mcp(self) -> bool {
+        self.mcp
+    }
+
+    /// Return `true` if `spec` is visible under this view.
+    pub const fn allows(self, spec: &OperationSpec) -> bool {
+        self.mask.allows_bit(spec.capability_bit) && (!self.mcp || spec.mcp_tool.is_some())
+    }
+
+    /// Iterate over all [`OperationSpec`] entries visible under this view.
+    pub fn operations(self) -> impl Iterator<Item = &'static OperationSpec> {
+        operations_for_mask(self.mask, self.mcp)
+    }
+
+    /// Look up `name` and verify it is allowed under this view.
+    pub fn require(self, name: &str) -> Result<&'static OperationSpec> {
+        if let Some(spec) = lookup_operation(name)
+            && self.allows(spec)
+        {
+            return Ok(spec);
         }
+        let suggestions = nearest(name, self.operations().map(|spec| spec.operation));
         let mut error = Error::new(
             "unsupported_operation",
             format!(
                 "operation `{name}` is unavailable in the `{}` toolset",
-                self.toolset.name()
+                self.mask.canonical_name()
             ),
         );
-        let suggestions = nearest(
-            name,
-            visible.iter().map(|operation| operation.operation.as_str()),
-        );
-        error.details =
-            json!({"toolset":self.toolset.name(),"operation":name,"suggestions":suggestions});
+        error.details = json!({
+            "origin": "adapter",
+            "toolset": self.mask.canonical_name(),
+            "operation": name,
+            "suggestions": suggestions,
+        });
         Err(error)
     }
 
-    pub fn catalog(self) -> Result<Value> {
-        let mut catalog = catalog()?.clone();
-        let visible: BTreeSet<_> = operations()?
-            .iter()
-            .filter(|operation| self.allows(operation))
-            .map(|operation| operation.operation.as_str())
-            .collect();
-        if let Some(entries) = catalog.get_mut("operations").and_then(Value::as_array_mut) {
-            entries.retain(|entry| {
-                entry
-                    .get("operation")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| visible.contains(name))
-            });
+    /// Export the filtered `nofy.kernel/v2` contract document for this view.
+    pub fn catalog(self) -> Value {
+        let mut doc = contract_document(self.mask, false);
+        if self.mcp
+            && let Some(ops) = doc.get_mut("operations").and_then(Value::as_array_mut)
+        {
+            ops.retain(|entry| entry.get("mcp_tool").is_some_and(Value::is_string));
         }
-        set_field(&mut catalog, "toolset", json!(self.toolset.name()));
-        Ok(catalog)
+        doc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_filter_sdk_and_mcp_operations_without_leaking_cli_only_credentials() {
+        let run_mcp: Vec<_> = OperationView::mcp(ToolsetMask::RUN).operations().collect();
+        assert_eq!(run_mcp.len(), 13);
+        assert!(run_mcp.iter().any(|op| op.operation == "session.send"));
+        assert!(run_mcp.iter().any(|op| op.operation == "run.control"));
+        assert!(!run_mcp.iter().any(|op| op.operation == "project.patch"));
+
+        let combo = ToolsetMask::parse("run,build").unwrap();
+        let combo_view = OperationView::sdk(combo);
+        assert!(combo_view.require("session.send").is_ok());
+        assert!(combo_view.require("project.patch").is_ok());
+        assert!(combo_view.require("eval.run").is_err());
+
+        let full_sdk: Vec<_> = OperationView::sdk(ToolsetMask::FULL).operations().collect();
+        let full_mcp: Vec<_> = OperationView::mcp(ToolsetMask::FULL).operations().collect();
+        assert_eq!(full_sdk.len(), 43);
+        assert_eq!(full_mcp.len(), 41);
+        assert!(
+            OperationView::sdk(ToolsetMask::OPS)
+                .require("credential.put")
+                .is_ok()
+        );
+        assert!(
+            OperationView::mcp(ToolsetMask::OPS)
+                .require("credential.put")
+                .is_err()
+        );
+        assert!(
+            OperationView::mcp(ToolsetMask::FULL)
+                .require("credential.delete")
+                .is_err()
+        );
     }
 }

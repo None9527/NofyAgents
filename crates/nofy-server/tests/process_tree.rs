@@ -1157,16 +1157,16 @@ fn delegated_hardening() {
         let run_doc = |base: String, doc: Value, id: String| async move {
             let client = reqwest::Client::new();
             let imported: Value = client
-                .post(format!("{base}/api/v1/import"))
+                .post(format!("{base}/api/v1/releases/deploy"))
                 .bearer_auth(TOKEN)
-                .json(&json!({"format": "nofy.deployment/v2", "system": doc, "runtime_sources": []}))
+                .json(&json!({"mode": "publish", "source": {"document": doc}}))
                 .send()
                 .await
                 .unwrap()
                 .json()
                 .await
                 .unwrap();
-            let release = imported["bundle"]["digest"].clone();
+            let release = imported["release"].clone();
             let submit = client
                 .post(format!("{base}/api/v1/runs"))
                 .bearer_auth(TOKEN)
@@ -1178,7 +1178,7 @@ fn delegated_hardening() {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let record: Value = client
-                        .get(format!("{base}/api/v1/runs/{id}"))
+                        .get(format!("{base}/api/v1/runs/{id}?view=result"))
                         .bearer_auth(TOKEN)
                         .send()
                         .await
@@ -1186,10 +1186,10 @@ fn delegated_hardening() {
                         .json()
                         .await
                         .unwrap();
-                    if record["execution"]["status"].as_str().is_some_and(|s| {
+                    if record["status"].as_str().is_some_and(|s| {
                         matches!(s, "completed" | "failed" | "cancelled" | "uncertain" | "paused")
                     }) && matches!(
-                        record["run"]["status"].as_str(),
+                        record["job_status"].as_str(),
                         Some("waiting" | "closed" | "cancelled" | "abandoned")
                     ) {
                         return record;
@@ -1286,9 +1286,9 @@ print(json.dumps({{"hardened": True}}))
         );
 
         let record = run_doc(base.clone(), build_doc(&project, &probe_code), "hardening-main".into()).await;
-        assert_eq!(record["execution"]["status"], "completed", "{record}");
+        assert_eq!(record["status"], "completed", "{record}");
         let raw_out: Value = serde_json::from_str(
-            record["execution"]["outcome"]["Completed"]["output"]
+            record["outcome"]["output"]
                 .as_str()
                 .unwrap(),
         )
@@ -1309,7 +1309,7 @@ print(json.dumps({{"hardened": True}}))
         let bad_code = "import os\nfrom pathlib import Path\nPath(os.environ['NOFY_DIRECTORY_PROJECT'], 'ran').write_text('bad')\nprint('{}')\n";
         let failed = run_doc(base.clone(), build_doc(&symlink_project, bad_code), "hardening-symlink".into()).await;
         assert!(
-            failed["execution"].to_string().contains("required tree confinement failed"),
+            failed.to_string().contains("required tree confinement failed"),
             "{failed}"
         );
         assert!(!symlink_project.join("ran").exists());

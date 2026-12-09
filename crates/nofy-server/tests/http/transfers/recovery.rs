@@ -8,7 +8,7 @@ async fn default_binary_recovers_a_prepared_physical_copy_and_replays_completed_
         .await
         .unwrap();
     let (server, mut child) = super::super::process::binary(dir.path(), &file).await;
-    let release = post(&server, "/api/v1/import", source()).await["bundle"]["digest"]
+    let release = publish_doc(&server, source()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -63,15 +63,16 @@ async fn default_binary_recovers_a_prepared_physical_copy_and_replays_completed_
     drop(server);
     let (server, mut child) = super::super::process::binary(dir.path(), &file).await;
     assert_eq!(
-        request(
+        post(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/memory/transfers/durable-move",
-            ADMIN,
-            Value::Null
+            "/api/v1/resources/inspect",
+            json!({
+                "kind": "memory_transfer",
+                "action": "status",
+                "id": "durable-move"
+            })
         )
-        .await
-        .1,
+        .await,
         ready
     );
     assert_eq!(
@@ -107,15 +108,16 @@ async fn default_binary_recovers_a_prepared_physical_copy_and_replays_completed_
     drop(server);
     let (server, mut child) = super::super::process::binary(dir.path(), &file).await;
     assert_eq!(
-        request(
+        post(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/memory/transfers/durable-move",
-            ADMIN,
-            Value::Null
+            "/api/v1/resources/inspect",
+            json!({
+                "kind": "memory_transfer",
+                "action": "status",
+                "id": "durable-move"
+            })
         )
-        .await
-        .1,
+        .await,
         completed
     );
     assert_eq!(apply(&server, "durable-move", &first).await, completed);
@@ -123,11 +125,11 @@ async fn default_binary_recovers_a_prepared_physical_copy_and_replays_completed_
     assert_eq!(notes["items"], json!([]));
     post(
         &server,
-        "/api/v1/actions",
-        json!({"command_id":"source-readback","run_id":"durable-keep","command":{"kind":"resume"}}),
+        "/api/v1/runs/durable-keep/control",
+        json!({"action": "resume", "idempotency_key": "source-readback"}),
     )
     .await;
-    let replay = action_result(&server, "source-readback").await;
+    let replay = action_result(&server, "durable-keep", "source-readback").await;
     assert!(replay["error"].is_null(), "{replay}");
     child.kill().await.unwrap();
     child.wait().await.unwrap();

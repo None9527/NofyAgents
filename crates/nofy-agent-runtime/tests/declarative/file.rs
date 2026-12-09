@@ -7,11 +7,7 @@ fn open(path: &std::path::Path) -> ControlPlane {
     )
 }
 async fn release(plane: &ControlPlane) -> Publication {
-    let d = plane
-        .save_draft("draft", None, document("first"))
-        .await
-        .unwrap();
-    plane.publish("draft", d.revision).await.unwrap()
+    plane.publish_document(document("first")).await.unwrap()
 }
 fn command(release: &str) -> ApplyCommand {
     ApplyCommand {

@@ -23,8 +23,13 @@ fn directory_source(
     source
 }
 async fn import_with_image(server: &Serving, image: &RuntimeImage, system: Value) -> Value {
-    post(server, "/api/v1/runtime-images", json!(image)).await;
-    post(server, "/api/v1/import", v2(system)).await
+    post(
+        server,
+        "/api/v1/resources/apply",
+        json!({"kind": "images", "payload": image}),
+    )
+    .await;
+    publish_doc(server, v2(system)).await
 }
 async fn execute(server: &Serving, release: &str, id: &str, parameters: Value) -> Value {
     let mut request = run(release, id);
@@ -33,11 +38,7 @@ async fn execute(server: &Serving, release: &str, id: &str, parameters: Value) -
     settled(server, id).await
 }
 fn assert_completed(record: &Value) {
-    assert_eq!(
-        record["execution"]["status"], "completed",
-        "{}",
-        record["execution"]["error"]
-    );
+    assert_eq!(record["status"], "completed", "{}", record["error"]);
 }
 fn directory_config(source: &mut Value) -> &mut Value {
     &mut source["modules"][4]["config"]
@@ -53,30 +54,8 @@ async fn directory_preview_is_pure_and_schema_bindings_and_persistent_preflight_
     kernel.loader().images.put(image.clone()).unwrap();
     let missing = project.path().join("missing");
     let source = directory_source(&image, &missing, "read_only", "print('{}')", true);
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            VIEW,
-            source.clone()
-        )
-        .await
-        .0,
-        200
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            ADMIN,
-            source.clone()
-        )
-        .await
-        .0,
-        422
-    );
+    assert_eq!(validate_as(&server, VIEW, source.clone()).await.0, 200);
+    assert_eq!(publish_as(&server, ADMIN, source.clone()).await.0, 422);
     assert!(!missing.exists());
     assert!(kernel.control().inspect().await.unwrap().is_none());
     let mut source = source;
@@ -106,53 +85,24 @@ async fn directory_preview_is_pure_and_schema_bindings_and_persistent_preflight_
             }
             _ => invalid["modules"][2]["config"]["directories"] = json!({"9ROOT":"workspace"}),
         }
-        let (status, error) = request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            VIEW,
-            invalid,
-        )
-        .await;
+        let (status, error) = validate_as(&server, VIEW, invalid).await;
         assert_eq!(status, 422, "mutation {mutation}: {error}");
     }
     let (status, required) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/modules/dependencies",
+        "/api/v1/schema",
         VIEW,
-        json!({"factory":"tool.process","config":source["modules"][2]["config"]}),
+        json!({"factory": "tool.process", "config": source["modules"][2]["config"]}),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(required["dependencies"]["workspace"], "resource");
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            source.clone()
-        )
-        .await
-        .0,
-        403
-    );
+    assert_eq!(status, 200, "{required}");
+    assert_eq!(required["required_dependencies"]["workspace"], "resource");
+    assert_eq!(publish_as(&server, PUBLISH, source.clone()).await.0, 403);
     let alias = project.path().join("alias");
     std::os::unix::fs::symlink(private.path(), &alias).unwrap();
     directory_config(&mut source)["path"] = json!(alias);
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            ADMIN,
-            source
-        )
-        .await
-        .0,
-        422
-    );
+    assert_eq!(publish_as(&server, ADMIN, source).await.0, 422);
     assert!(kernel.control().inspect().await.unwrap().is_none());
 }
 
@@ -280,7 +230,7 @@ async fn real_helper_enforces_per_tool_read_write_authority_without_ambient_proj
         let release = import_with_image(&server, &image, source).await;
         let record = execute(
             &server,
-            release["bundle"]["digest"].as_str().unwrap(),
+            release["release"].as_str().unwrap(),
             id,
             json!({"root":project.path(),"outside":secret}),
         )
@@ -334,7 +284,7 @@ async fn reserved_runtime_environment_cannot_forge_directory_authority() {
     let worker = tokio::spawn(async move { kernel.run_worker(signal, 1).await.unwrap() });
     let record = execute(
         &server,
-        release["bundle"]["digest"].as_str().unwrap(),
+        release["release"].as_str().unwrap(),
         "directory-forgery",
         json!({}),
     )
@@ -360,10 +310,22 @@ fn writer(version: &str) -> String {
         "import json, os, sys\njson.load(sys.stdin)\npath = os.environ['NOFY_DIRECTORY_WORKSPACE'] + '/effects.txt'\nwith open(path, 'a') as file:\n    file.write('{version}\\n')\n    file.flush()\n    os.fsync(file.fileno())\nprint(json.dumps({{'version':'{version}'}}))\n"
     )
 }
-async fn activate(server: &Serving, release: &str, generation: u64) {
-    let previous = generation.checked_sub(1).filter(|value| *value != 0);
-    let receipt = post(server, "/api/v1/apply",
-        json!({"command_id":format!("directory-generation-{generation}"),"system":"artifact-system", "release":release,"expected_generation":previous})).await;
+async fn activate(server: &Serving, release: &str, generation: u64, rollback: bool) {
+    let previous = generation
+        .checked_sub(1)
+        .filter(|value| *value != 0)
+        .map(|v| v.to_string());
+    let mut body = json!({
+        "mode": "activate",
+        "idempotency_key": format!("directory-generation-{generation}"),
+        "system": "artifact-system",
+        "source": {"release": release},
+        "rollback": rollback
+    });
+    if let Some(prev) = previous {
+        body["expected_revision"] = json!(prev);
+    }
+    let receipt = post(server, "/api/v1/releases/deploy", body).await;
     assert_eq!(
         receipt["active"],
         json!({"generation":generation,"release":release})
@@ -381,7 +343,7 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
     let pid = std::process::id();
     let original = directory_source(&image, project.path(), "read_write", &writer("one"), true);
     let publication = import_with_image(&server, &image, original.clone()).await;
-    let first = publication["bundle"]["digest"].as_str().unwrap().to_owned();
+    let first = publication["release"].as_str().unwrap().to_owned();
     let repository = crate::dependencies::Repository::new(kernel.loader()).await;
     kernel
         .loader()
@@ -391,7 +353,7 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
         )
         .await
         .unwrap();
-    activate(&server, &first, 1).await;
+    activate(&server, &first, 1, false).await;
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker_host = kernel.clone();
@@ -405,14 +367,14 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
     changed["modules"][2]["reference"]["version"] = json!("2");
     changed["modules"][2]["dependencies"]["artifact"]["version"] = json!("2");
     changed["programs"]["compute"]["definition"]["tool_packs"][0]["version"] = json!("2");
-    let publication = post(&server, "/api/v1/import", changed).await;
-    let second = publication["bundle"]["digest"].as_str().unwrap().to_owned();
+    let publication = publish_doc(&server, changed).await;
+    let second = publication["release"].as_str().unwrap().to_owned();
     assert_ne!(first, second);
-    activate(&server, &second, 2).await;
+    activate(&server, &second, 2, false).await;
     let record = execute(&server, &second, "directory-updated-write", json!({})).await;
     assert_completed(&record);
     assert_eq!(output(&record)["version"], "two");
-    activate(&server, &first, 3).await;
+    activate(&server, &first, 3, true).await;
     let record = execute(&server, &first, "directory-rollback-write", json!({})).await;
     assert_completed(&record);
     assert_eq!(output(&record)["version"], "one");
@@ -428,7 +390,7 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
     let (status, deployment) = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/releases/{first}/deployment"),
+        &format!("/api/v1/releases/{first}?view=deployment"),
         VIEW,
         Value::Null,
     )
@@ -459,14 +421,7 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
 
     let target = tempfile::tempdir().unwrap();
     let (migrated, server) = hosted(target.path()).await;
-    let refused = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/import",
-        ADMIN,
-        deployment.clone(),
-    )
-    .await;
+    let refused = publish_as(&server, ADMIN, deployment.clone()).await;
     assert_eq!(refused.0, 422, "{}", refused.1);
     assert!(
         refused.1["error"]["message"]
@@ -487,13 +442,13 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
         Err(nofy_agent_host::HostError::NotFound)
     ));
     repository.authorize(migrated.loader());
-    let imported = post(&server, "/api/v1/import", deployment).await;
+    let imported = publish_doc(&server, deployment).await;
     assert_eq!(
         repository.requests(),
         2,
         "independently authorized target must reconstruct its empty cache"
     );
-    assert_eq!(imported["bundle"]["digest"], first);
+    assert_eq!(imported["release"], first);
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker = tokio::spawn(async move { migrated.run_worker(signal, 1).await.unwrap() });
@@ -536,7 +491,7 @@ print(json.dumps({'committed': True}))
     let mut source = directory_source(&image, &root, "read_write", code, true);
     source["modules"][2]["config"]["contract"]["timeout_ms"] = json!(120000);
     let publication = import_with_image(&server, &image, source).await;
-    let release = publication["bundle"]["digest"].as_str().unwrap();
+    let release = publication["release"].as_str().unwrap();
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker_host = kernel.clone();

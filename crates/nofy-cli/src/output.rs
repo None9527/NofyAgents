@@ -1,7 +1,8 @@
-use crate::input::{Input, Local};
-use nofy_agent_client::{Engine, Envelope, Error, Result};
+use crate::input::Input;
+use nofy_agent_client::{
+    ERROR_CODES, Engine, Envelope, EnvelopeExt, Error, Result, envelope_failed,
+};
 use nofy_agent_project::Source;
-use nofy_protocol::ERROR_CODES;
 use serde_json::{Value, json};
 use std::{io::Write, path::Path, time::Duration};
 
@@ -9,14 +10,13 @@ pub fn emit(envelope: &Envelope, format: &str) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     if format == "text" {
-        writeln!(out, "{}: {}", envelope.operation, envelope.status)?;
+        let status = serde_json::to_value(envelope.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        writeln!(out, "{}: {status}", envelope.operation)?;
         if let Some(error) = &envelope.error {
-            writeln!(
-                out,
-                "{}: {}",
-                error.get("code").and_then(Value::as_str).unwrap_or("error"),
-                error.get("message").and_then(Value::as_str).unwrap_or("")
-            )?;
+            writeln!(out, "{}: {}", error.code, error.message)?;
         } else {
             writeln!(out, "{}", serde_json::to_string_pretty(&envelope.data)?)?;
         }
@@ -30,6 +30,7 @@ pub fn emit(envelope: &Envelope, format: &str) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+
 /// Validate the output file path and return its existing parent directory.
 fn prepare_output_parent(path: &Path) -> Result<&Path> {
     if path.as_os_str().is_empty() || path.file_name().is_none() {
@@ -126,29 +127,15 @@ fn save(
     write(file.as_file_mut())?;
     persist_temp_file(file, parent, path, replace)
 }
-pub fn persist_local(input: &Input, output: &mut Envelope) -> Result<()> {
-    if output.is_error() {
-        return Ok(());
-    }
-    if let Some(Local {
-        path,
-        expected_digest,
-    }) = &input.local
-    {
-        let source: Source =
-            serde_json::from_value(output.data.get("source").cloned().unwrap_or(Value::Null))?;
-        nofy_agent_project::write_directory(path, &source, expected_digest.as_deref())?;
-        output.refs.insert(
-            "local_project".into(),
-            Some(path.to_string_lossy().into_owned()),
-        );
-    }
-    Ok(())
-}
-/// `module init --directory`: put the new package on disk. The directory must not
-/// exist, so nothing already there is ever replaced.
-pub fn persist_template(op: &str, directory: Option<&String>, output: &mut Envelope) -> Result<()> {
-    let (true, Some(directory), false) = (op == "module.template", directory, output.is_error())
+
+/// `package init --directory`: write the generated starter package to disk
+/// (the target directory must not already exist).
+pub fn persist_package_init(
+    op: &str,
+    directory: Option<&String>,
+    output: &mut Envelope,
+) -> Result<()> {
+    let (true, Some(directory), false) = (op == "package.init", directory, output.is_error())
     else {
         return Ok(());
     };
@@ -162,6 +149,7 @@ pub fn persist_template(op: &str, directory: Option<&String>, output: &mut Envel
     );
     Ok(())
 }
+
 pub async fn persist_output(
     engine: &Engine,
     op: &str,
@@ -172,58 +160,42 @@ pub async fn persist_output(
 ) -> Result<()> {
     if output.is_error() {
         return save(path, replace, |f| {
-            serde_json::to_writer(f, output)?;
-            Ok(())
-        });
-    }
-    if op == "project.pack" {
-        if let Some(source) = input
-            .value
-            .get("source")
-            .or_else(|| input.value.pointer("/target/source"))
-        {
-            let source: Source = serde_json::from_value(source.clone())?;
-            return save(path, replace, |f| {
-                nofy_agent_project::pack_to(&source, f)?;
-                Ok(())
-            });
-        }
-        let digest = output
-            .data
-            .get("sha256")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("unsupported_protocol", "archive digest missing"))?;
-        return download(engine, digest, path, replace).await;
-    }
-    if matches!(op, "agent.export" | "module.export") {
-        let source: Source =
-            serde_json::from_value(output.data.get("source").cloned().unwrap_or(Value::Null))?;
-        return save(path, replace, |f| {
-            nofy_agent_project::pack_to(&source, f)?;
-            Ok(())
-        });
-    }
-    if let Some(text) = output
-        .data
-        .get("deployment_json")
-        .or_else(|| output.data.get("native_json"))
-        .and_then(Value::as_str)
-    {
-        save(path, replace, |f| {
-            f.write_all(text.as_bytes())?;
-            f.write_all(b"\n")?;
-            Ok(())
-        })
-    } else {
-        save(path, replace, |f| {
             serde_json::to_writer_pretty(f, output)?;
             Ok(())
-        })
+        });
     }
+    if op == "project.export"
+        && input.value.get("format").and_then(Value::as_str) == Some("archive")
+    {
+        let project_id = input
+            .value
+            .get("project_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new("local_input", "project_id missing for archive export"))?;
+        return download_project_archive(engine, project_id, &output.data, path, replace).await;
+    }
+    save(path, replace, |f| {
+        serde_json::to_writer_pretty(&mut *f, output)?;
+        writeln!(f)?;
+        Ok(())
+    })
 }
-async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> Result<()> {
+
+async fn download_project_archive(
+    engine: &Engine,
+    project_id: &str,
+    first_chunk: &Value,
+    path: &Path,
+    replace: bool,
+) -> Result<()> {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
+
+    let digest = first_chunk
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new("unsupported_protocol", "archive digest missing"))?
+        .to_owned();
     let parent = prepare_output_parent(path)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
         Error::new(
@@ -234,29 +206,19 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
             ),
         )
     })?;
+
     let mut offset = 0u64;
     let mut expected_total = None;
     let mut hash = Sha256::new();
+    let mut current = first_chunk.clone();
+
     loop {
-        let chunk = engine
-            .client
-            .request(
-                "GET",
-                &["api", "v1", "source-archives", digest, "chunks"],
-                &[
-                    ("offset".into(), offset.to_string()),
-                    ("limit".into(), "1048576".into()),
-                ],
-                None,
-            )
-            .await?
-            .value()?;
-        let total = number(&chunk, "total")?;
-        let start = number(&chunk, "offset")?;
-        let next = number(&chunk, "next_offset")?;
+        let total = parse_u64_field(&current, "total")?;
+        let start = parse_u64_field(&current, "offset")?;
+        let next = parse_u64_field(&current, "next_offset")?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(
-                chunk
+                current
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
@@ -268,7 +230,7 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
             || start.checked_add(bytes.len() as u64) != Some(next)
             || next > total
             || expected_total.is_some_and(|old| old != total)
-            || chunk.get("sha256").and_then(Value::as_str) != Some(digest)
+            || current.get("sha256").and_then(Value::as_str) != Some(digest.as_str())
         {
             return Err(Error::new(
                 "unsupported_protocol",
@@ -279,7 +241,7 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
         file.write_all(&bytes)?;
         hash.update(&bytes);
         offset = next;
-        if chunk.get("eof").and_then(Value::as_bool) == Some(true) {
+        if current.get("eof").and_then(Value::as_bool) == Some(true) {
             if offset != total {
                 return Err(Error::new(
                     "unsupported_protocol",
@@ -294,7 +256,22 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
                 "archive chunk made no progress",
             ));
         }
+        current = engine
+            .client
+            .request(
+                "GET",
+                &["api", "v1", "projects", project_id, "export"],
+                &[
+                    ("format".to_owned(), "archive".to_owned()),
+                    ("offset".to_owned(), offset.to_string()),
+                    ("limit".to_owned(), "1048576".to_owned()),
+                ],
+                None,
+            )
+            .await?
+            .value()?;
     }
+
     if format!("{:x}", hash.finalize()) != digest {
         return Err(Error::new(
             "unsupported_protocol",
@@ -303,34 +280,35 @@ async fn download(engine: &Engine, digest: &str, path: &Path, replace: bool) -> 
     }
     persist_temp_file(file, parent, path, replace)
 }
-fn number(v: &Value, key: &str) -> Result<u64> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| Error::new("unsupported_protocol", "archive offset/total is malformed"))
+
+fn parse_u64_field(value: &Value, key: &str) -> Result<u64> {
+    match value.get(key) {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::new("unsupported_protocol", "archive offset/total is malformed"))
 }
+
+/// Wait for a managed run to reach a terminal or human-attention state using
+/// native `run.inspect` JSON (`view: "status"`).
 pub async fn wait(engine: &Engine, id: &str, timeout: Duration) -> Result<(Envelope, i32)> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let envelope = engine.execute("run.inspect", json!({"run_id":id})).await;
+        let envelope = engine
+            .execute("run.inspect", json!({"run_id": id, "view": "status"}))
+            .await;
         if envelope.is_error() {
             let code = exit_code(&envelope);
             return Ok((envelope, code));
         }
-        let record: Value = serde_json::from_str(
-            envelope
-                .data
-                .get("native_json")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new("unsupported_protocol", "run inspection payload missing")
-                })?,
-        )?;
-        let status = record
+        let status = envelope
+            .data
             .pointer("/execution/status")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let job = record
+        let job = envelope
+            .data
             .pointer("/run/status")
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -348,51 +326,68 @@ pub async fn wait(engine: &Engine, id: &str, timeout: Duration) -> Result<(Envel
             return Ok((envelope, code));
         }
         if tokio::time::Instant::now() >= deadline {
-            let mut e = Error::new(
+            let mut err = Error::new(
                 "result_unconfirmed",
                 "wait deadline reached; kernel run continues under the original run ID",
             );
-            e.unconfirmed = true;
-            e.refs.insert("run_id".into(), Some(id.into()));
-            return Ok((Envelope::failed("run.inspect", e), 6));
+            err.unconfirmed = true;
+            err.refs.insert("run_id".into(), Some(id.into()));
+            return Ok((envelope_failed("run.inspect", err), 6));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
-pub async fn follow(engine: &Engine, input: Value, format: &str) -> Result<i32> {
-    let mut input = input;
-    crate::set_field(&mut input, "wait_seconds", json!(30));
-    loop {
-        let output = engine.execute("run.events", input.clone()).await;
-        if output.is_error() {
-            let code = exit_code(&output);
-            emit(&output, format)?;
-            return Ok(code);
-        }
-        let events: Value = serde_json::from_str(
-            output
-                .data
-                .get("native_json")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::new("unsupported_protocol", "event payload missing"))?,
-        )?;
-        if events
-            .get("events")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            emit(&output, format)?;
-        }
-        if let Some(cursor) = output.next_cursor {
-            crate::set_field(&mut input, "after", json!(cursor));
-        }
-    }
+
+pub async fn stream_run(
+    engine: &Engine,
+    run_id: &str,
+    after: Option<&str>,
+    last_event_id: Option<&str>,
+    format: &str,
+) -> Result<i32> {
+    let mut stream = engine
+        .client
+        .stream_run(run_id, after, last_event_id)
+        .await?;
+    emit_sse_frames(&mut stream, format).await
 }
-/// What each exit status means. Which error code gets which status lives in the
-/// contract (`error_codes`), so the command line, the manual and the kernel
-/// cannot drift apart; only the wording of the status is the CLI's own.
-/// 7 and 8 name no code: 7 is any error the contract does not list, 8 is `--wait`
-/// stopping at a state that needs a person.
+
+pub async fn stream_workspace_changes(
+    engine: &Engine,
+    topics: Option<&[String]>,
+    format: &str,
+) -> Result<i32> {
+    let mut stream = engine.client.stream_workspace_changes(topics).await?;
+    emit_sse_frames(&mut stream, format).await
+}
+
+async fn emit_sse_frames(stream: &mut nofy_agent_client::SseStream, format: &str) -> Result<i32> {
+    let stdout = std::io::stdout();
+    while let Some(frame) = stream.next_frame().await? {
+        let mut out = stdout.lock();
+        if format == "text" {
+            let event = frame.event.as_deref().unwrap_or("message");
+            if let Some(id) = &frame.id {
+                writeln!(out, "[{event} #{id}] {}", frame.data)?;
+            } else {
+                writeln!(out, "[{event}] {}", frame.data)?;
+            }
+        } else {
+            let data = serde_json::from_str::<Value>(&frame.data)
+                .unwrap_or_else(|_| Value::String(frame.data.clone()));
+            let line = json!({
+                "id": frame.id,
+                "event": frame.event,
+                "data": data,
+            });
+            serde_json::to_writer(&mut out, &line)?;
+            writeln!(out)?;
+        }
+        out.flush()?;
+    }
+    Ok(0)
+}
+
 const EXIT_MEANING: &[(i32, &str)] = &[
     (2, "invalid input"),
     (3, "not authorized"),
@@ -406,31 +401,24 @@ const EXIT_MEANING: &[(i32, &str)] = &[
     (10, "unsupported operation or protocol"),
     (130, "interrupted"),
 ];
+
 pub fn exit_code(output: &Envelope) -> i32 {
-    if !output.is_error() {
-        return 0;
-    }
-    let code = output
-        .error
-        .as_ref()
-        .and_then(|v| v.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("invalid");
-    ERROR_CODES
-        .iter()
-        .find(|entry| entry.code == code)
-        .map_or(7, |entry| entry.exit_code)
+    output.exit_code()
 }
-/// The text that closes `nofy --help`.
+
 pub fn root_help() -> String {
     let mut text = String::from(
-        "Quick start:\n  nofy describe                      what this kernel offers\n  nofy schema --operation run.start  the contract and a step-by-step guide for one operation\n  nofy <group> <command> --help      flags, and what each positional argument means\n\nEvery command prints one JSON envelope on stdout (status, data, error, refs). An error\ncarries error.code and error.details.recovery, which lists the next calls to make.\n\nExit codes:\n  0    ok\n",
+        "Quick start:\n  nofy describe                      discover kernel protocol, scopes, and visible operations\n  nofy schema --operation run.start  inspect full JSON Schema for an operation or factory\n  nofy contract export               export the offline nofy.kernel/v2 contract and MCP metrics\n  nofy mcp                           run the slim MCP server over stdio or Streamable HTTP\n  nofy stream run <RUN_ID>           stream live runtime events over SSE\n\nEvery operation prints one unified JSON envelope on stdout ({protocol, operation, status, data, error?, refs, next_cursor?}).\n\nExit codes:\n  0    ok\n",
     );
     let mut other_listed = false;
     for (status, meaning) in EXIT_MEANING {
         if *status > 7 && !other_listed {
-            text.push_str("  7    any other kernel error, or --wait ended failed, cancelled or out of budget\n");
-            text.push_str("  8    --wait stopped at a state that needs you: approval, human input, budget limit or reconciliation\n");
+            text.push_str(
+                "  7    any other kernel error, or --wait ended failed, cancelled or out of budget\n",
+            );
+            text.push_str(
+                "  8    --wait stopped at a state that needs you: approval, human input, or recovery\n",
+            );
             other_listed = true;
         }
         let codes: Vec<&str> = ERROR_CODES
@@ -441,24 +429,9 @@ pub fn root_help() -> String {
         text.push_str(&format!("  {status:<4} {meaning} ({})\n", codes.join(", ")));
     }
     text.push_str(
-        "\nAfter exit 6 with result_unconfirmed, inspect the original ids before retrying a write.",
+        "\nAfter exit 6 with result_unconfirmed, inspect the original refs (including idempotency_key) before retrying.",
     );
     text
-}
-pub fn offline_archive(op: &str, input: &Input) -> Result<Envelope> {
-    let source: Source = serde_json::from_value(
-        input
-            .value
-            .get("source")
-            .or_else(|| input.value.pointer("/target/source"))
-            .cloned()
-            .ok_or_else(|| Error::new("local_input", "source collection missing"))?,
-    )?;
-    nofy_agent_project::complete(&source)?;
-    Ok(Envelope::ok(
-        op,
-        json!({"format":"nofy.source-archive/v1","source_digest":source.digest()?,"files":source.files.len(),"output_required":true}),
-    ))
 }
 
 #[cfg(test)]
@@ -466,7 +439,7 @@ mod tests {
     use super::*;
 
     fn failed(code: &str) -> Envelope {
-        Envelope::failed("describe", Error::new(code, "x"))
+        envelope_failed("describe", Error::new(code, "x"))
     }
 
     #[test]
@@ -513,7 +486,6 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        // Noclobber fails with local_io (exit 9), keeps original content, leaves no temp file.
         let err = save(&target, false, |f| {
             f.write_all(b"second")?;
             Ok(())
@@ -524,7 +496,6 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        // Writer failure aborts atomically without touching the existing file or leaking temps.
         let aborted = save(&target, true, |f| {
             f.write_all(b"partial")?;
             Err(Error::new("local_io", "simulated write failure"))
@@ -534,7 +505,6 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        // Explicit replace atomically updates the file.
         save(&target, true, |f| {
             f.write_all(b"replaced")?;
             Ok(())
@@ -543,7 +513,6 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"replaced");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
-        // Empty path fails with local_input; missing parent fails with local_io.
         let empty_err = save(Path::new(""), false, |_| Ok(())).unwrap_err();
         assert_eq!(empty_err.code, "local_input");
         let missing_parent = dir.path().join("no-such-dir").join("out.json");
@@ -569,29 +538,5 @@ mod tests {
                 entry.code
             );
         }
-    }
-
-    #[test]
-    fn the_same_kind_of_mistake_exits_the_same_way_whoever_found_it() {
-        // Input the kernel refuses and input the client refuses are both bad input.
-        for code in [
-            "local_input",
-            "invalid",
-            "incomplete",
-            "policy_invalid",
-            "policy_rejected",
-        ] {
-            assert_eq!(exit_code(&failed(code)), 2, "{code}");
-        }
-        for code in [
-            "session_closed",
-            "session_archived",
-            "session_busy",
-            "conflict",
-        ] {
-            assert_eq!(exit_code(&failed(code)), 4, "{code}");
-        }
-        assert_eq!(exit_code(&failed("result_unconfirmed")), 6);
-        assert_eq!(exit_code(&failed("a code nobody listed")), 7);
     }
 }

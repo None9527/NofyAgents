@@ -507,68 +507,37 @@ pub(super) async fn submit(base: &str, release: &Value, id: &str, input: Value) 
 }
 
 pub(super) async fn approve(base: &str, id: &str) -> Value {
-    let (status, approvals) = request(
+    let (status, recovery) = request(
         base,
         reqwest::Method::GET,
-        &format!("/runs/{id}/approvals"),
+        &format!("/runs/{id}?view=recovery"),
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(approvals.as_array().unwrap().len(), 1, "{approvals}");
+    assert_eq!(status, 200, "{recovery}");
+    let approvals = recovery["approvals"].as_array().unwrap();
+    assert_eq!(approvals.len(), 1, "{recovery}");
     let approval = &approvals[0];
     assert_eq!(approval["call"]["name"], "run_command");
-    let mut forged = approval.clone();
-    forged["call"]["arguments"]["argv"] = json!(["/unapproved-forged-command"]);
+    let approval_id = approval["approval_id"].as_str().unwrap();
     assert_eq!(
         request(
             base,
             reqwest::Method::POST,
-            &format!("/runs/{id}/approvals"),
-            json!({"request":forged,"allow":true})
+            &format!("/runs/{id}/control"),
+            json!({"action": "approve", "approval_id": "apr_0000000000000000", "allow": true})
         )
         .await
         .0,
-        409
+        404
     );
-    assert_eq!(
-        request(
-            base,
-            reqwest::Method::POST,
-            &format!("/runs/{id}/approvals"),
-            json!({"request":approval,"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
-    let command = format!("resume-{id}");
     post(
         base,
-        "/actions",
-        json!({"command_id":command,"run_id":id,"command":{"kind":"resume"}}),
+        &format!("/runs/{id}/control"),
+        json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": true}),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let (status, receipt) = request(
-                base,
-                reqwest::Method::GET,
-                &format!("/actions/{command}"),
-                Value::Null,
-            )
-            .await;
-            assert_eq!(status, 200, "{receipt}");
-            if receipt["finished"] == true {
-                assert!(receipt["error"].is_null(), "{receipt}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("command resume did not settle");
-    settled(base, id).await
+    finished(base, id).await
 }
 
 pub(super) async fn run(
@@ -625,8 +594,7 @@ pub(super) async fn run(
             .iter()
             .all(|m| !absent.contains(&m["reference"]["id"].as_str().unwrap()))
     );
-    let (status, preview) =
-        request_as(base, reqwest::Method::POST, "/validate", disabled, VIEW).await;
+    let (status, preview) = validate_as(base, disabled, VIEW).await;
     assert_eq!(status, 200, "{preview}");
     let mut deployment = packed(&repository, work, &image, config, project, true, None, None);
     assert!(deployment.get("runtime_images").is_none());
@@ -646,25 +614,19 @@ pub(super) async fn run(
     );
     add_entry(source);
     let first_source = source.clone();
-    let (status, preview) = request_as(
-        base,
-        reqwest::Method::POST,
-        "/validate",
-        deployment.clone(),
-        VIEW,
-    )
-    .await;
+    let (status, preview) = validate_as(base, deployment.clone(), VIEW).await;
     assert_eq!(status, 200, "{preview}");
-    let imported = post(base, "/import", deployment).await;
+    let (status, imported) = publish_as(base, deployment, ADMIN).await;
+    assert_eq!(status, 200, "{imported}");
     assert_eq!(
         repository.requests(),
         1,
         "shared dependency must not be acquired twice"
     );
-    let release = &imported["bundle"]["digest"];
-    let activate = json!({"command_id":"command-activate","system":"omni","release":release,"expected_generation":null});
-    let applied = post(base, "/apply", activate.clone()).await;
-    assert_eq!(post(base, "/apply", activate).await, applied);
+    let release = &imported["release"];
+    let activate = json!({"mode":"activate","system":"omni","source":{"release":release},"idempotency_key":"command-activate"});
+    let applied = post(base, "/releases/deploy", activate.clone()).await;
+    assert_eq!(post(base, "/releases/deploy", activate).await, applied);
     // A real project compiles bytecode and runs its actual unit tests in guest.
     fs::create_dir(project.join("source")).unwrap();
     fs::write(
@@ -676,7 +638,7 @@ pub(super) async fn run(
     let code = "import compileall,subprocess,sys;from pathlib import Path;p=Path('command-count');p.write_text(str(int(p.read_text())+1) if p.exists() else '1');assert compileall.compile_dir('.',quiet=1);raise SystemExit(subprocess.call([sys.executable,'-S','-s','-B','-m','unittest','discover','-v']))";
     let input = json!({"argv":["/bin/python","-S","-s","-B","-c",code],"cwd":"source","max_output_bytes":65536});
     let paused = submit(base, release, "command-project-check", input.clone()).await;
-    assert_eq!(paused["execution"]["status"], "paused", "{paused}");
+    assert_eq!(paused["status"], "paused", "{paused}");
     assert!(!project.join("source/__pycache__").exists());
     let complete = approve(base, "command-project-check").await;
     let result = output(&complete);
@@ -710,7 +672,7 @@ pub(super) async fn run(
     );
     let duplex = json!({"argv":["/bin/python","-c","import os,sys;os.write(2,b'e'*60000);data=sys.stdin.buffer.read();os.write(1,data);os.write(2,b'done')"],"stdin":"x".repeat(65536),"max_output_bytes":131072});
     assert_eq!(
-        submit(base, release, "command-duplex", duplex).await["execution"]["status"],
+        submit(base, release, "command-duplex", duplex).await["status"],
         "paused"
     );
     let duplex = output(&approve(base, "command-duplex").await);
@@ -741,10 +703,7 @@ pub(super) async fn run(
             "output_limit",
         ),
     ] {
-        assert_eq!(
-            submit(base, release, id, input).await["execution"]["status"],
-            "paused"
-        );
+        assert_eq!(submit(base, release, id, input).await["status"], "paused");
         let result = output(&approve(base, id).await);
         assert_eq!(result["ok"], false, "{result}");
         assert_eq!(result["error"]["code"], error, "{result}");
@@ -761,39 +720,34 @@ pub(super) async fn run(
             "command-cancel",
             json!({"argv":["/bin/python","-c",daemon]})
         )
-        .await["execution"]["status"],
+        .await["status"],
         "paused"
     );
     // Resume asynchronously, since cancellation deliberately prevents completion.
-    let (_, approvals) = request(
+    let (_, recovery) = request(
         base,
         reqwest::Method::GET,
-        "/runs/command-cancel/approvals",
+        "/runs/command-cancel?view=recovery",
         Value::Null,
     )
     .await;
-    assert_eq!(
-        request(
-            base,
-            reqwest::Method::POST,
-            "/runs/command-cancel/approvals",
-            json!({"request":approvals[0],"allow":true})
-        )
-        .await
-        .0,
-        204
-    );
-    post(base, "/actions", json!({"command_id":"resume-command-cancel","run_id":"command-cancel","command":{"kind":"resume"}})).await;
+    let approval_id = recovery["approvals"][0]["approval_id"].as_str().unwrap();
+    post(
+        base,
+        "/runs/command-cancel/control",
+        json!({"action": "approve", "approval_id": approval_id, "allow": true, "continue_run": true}),
+    )
+    .await;
     wait_json(&project.join("command-daemon-ready")).await;
     let fds = witnesses(&only_group(&config.cgroup_root));
     post(
         base,
-        "/runs/command-cancel/cancel",
-        json!({"command_id":"cancel-command"}),
+        "/runs/command-cancel/control",
+        json!({"action": "cancel", "idempotency_key": "cancel-command"}),
     )
     .await;
-    let cancelled = settled(base, "command-cancel").await;
-    assert_eq!(cancelled["execution"]["status"], "cancelled", "{cancelled}");
+    let cancelled = finished(base, "command-cancel").await;
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     idle(&host.loader().process_trees).await;
     all_dead(&fds).await;
     // The pending run must keep its original external code across publication.
@@ -804,7 +758,7 @@ pub(super) async fn run(
             "command-pending-v1",
             json!({"argv":["/bin/probe"]})
         )
-        .await["execution"]["status"],
+        .await["status"],
         "paused"
     );
     let source_root = work.join("workspace-next");
@@ -861,21 +815,25 @@ pub(super) async fn run(
         );
     }
     add_entry(&mut next["system"]);
-    let next = post(base, "/import", next).await;
+    let (status, next) = publish_as(base, next, ADMIN).await;
+    assert_eq!(status, 200, "{next}");
     assert_eq!(
         repository.requests(),
         2,
         "only the separately locked command dependency is new"
     );
-    let next_release = &next["bundle"]["digest"];
+    let next_release = &next["release"];
     let plan = post(
         base,
-        "/plan",
-        json!({"system":"omni","release":next_release}),
+        "/releases/check",
+        json!({"mode": "plan", "system": "omni", "source": {"release": next_release}}),
     )
     .await;
-    assert!(!plan["changes"].as_array().unwrap().is_empty(), "{plan}");
-    post(base,"/apply",json!({"command_id":"command-next","system":"omni","release":next_release,"expected_generation":1})).await;
+    assert!(
+        !plan["diff"]["changes"].as_array().unwrap().is_empty(),
+        "{plan}"
+    );
+    post(base,"/releases/deploy",json!({"mode":"activate","idempotency_key":"command-next","system":"omni","source":{"release":next_release},"expected_revision":"1"})).await;
     let pinned = output(&approve(base, "command-pending-v1").await);
     assert_eq!(pinned["ok"], true, "{pinned}");
     assert!(pinned["result"]["edition"].is_null(), "{pinned}");
@@ -886,7 +844,7 @@ pub(super) async fn run(
             "command-next-code",
             json!({"argv":["/bin/probe"]})
         )
-        .await["execution"]["status"],
+        .await["status"],
         "paused"
     );
     let changed = output(&approve(base, "command-next-code").await);
@@ -896,7 +854,7 @@ pub(super) async fn run(
         serde_json::from_str(changed["result"]["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(native["pipe_nonblocking"], true, "{native}");
     assert_eq!(native["ioctl_denials"], true, "{native}");
-    post(base,"/apply",json!({"command_id":"command-rollback","system":"omni","release":release,"expected_generation":2})).await;
+    post(base,"/releases/deploy",json!({"mode":"activate","rollback":true,"idempotency_key":"command-rollback","system":"omni","source":{"release":release},"expected_revision":"2"})).await;
     assert_eq!(
         submit(
             base,
@@ -904,7 +862,7 @@ pub(super) async fn run(
             "command-old-code",
             json!({"argv":["/bin/probe"]})
         )
-        .await["execution"]["status"],
+        .await["status"],
         "paused"
     );
     let rolled_back = output(&approve(base, "command-old-code").await);
@@ -915,7 +873,7 @@ pub(super) async fn run(
         request(
             base,
             reqwest::Method::GET,
-            "/runs/command-project-check",
+            "/runs/command-project-check?view=result",
             Value::Null
         )
         .await
@@ -989,7 +947,7 @@ fn delegated_commands() {
             let line = tokio::time::timeout(crate::KERNEL_START,errors.next_line()).await.unwrap().unwrap().unwrap();
             let base = line.strip_prefix("Nofy kernel listening on ").unwrap();
             let saved: Value = serde_json::from_slice(&fs::read(work.join("command-completed-record.json")).unwrap()).unwrap();
-            let (status,restored)=request(base,reqwest::Method::GET,"/runs/command-project-check",Value::Null).await;
+            let (status,restored)=request(base,reqwest::Method::GET,"/runs/command-project-check?view=result",Value::Null).await;
             assert_eq!(status,200);assert_eq!(restored,saved);
             assert_eq!(fs::read(project.join("failed-effect")).unwrap(),b"once");
             unsafe { assert_eq!(libc::kill(cli.id().unwrap() as i32,libc::SIGINT),0); }

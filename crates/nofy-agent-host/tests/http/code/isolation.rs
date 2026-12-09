@@ -141,10 +141,10 @@ async fn code_status_requires_read_and_never_runs_code_or_reads_credentials() {
     let server = serve(host.router()).await;
     let (status, body) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/code/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind":"code"}),
     )
     .await;
     assert_eq!(status, 200);
@@ -166,10 +166,10 @@ async fn code_status_requires_read_and_never_runs_code_or_reads_credentials() {
     assert_eq!(
         request(
             &limited,
-            reqwest::Method::GET,
-            "/api/v1/code/status",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             ADMIN,
-            Value::Null
+            json!({"kind":"code"})
         )
         .await
         .0,
@@ -284,7 +284,7 @@ async fn explicit_wall_clock_deadline_and_memory_faults_leave_host_responsive() 
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/modules",
+            "/api/v1/protocol?include_details=true",
             VIEW,
             Value::Null
         )

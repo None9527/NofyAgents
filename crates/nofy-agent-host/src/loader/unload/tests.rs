@@ -167,33 +167,79 @@ async fn reference_drift_and_physical_drift_reject_without_deletion_or_revision_
         }],
     };
     let plan = host.plan_unload(request.clone()).await.unwrap();
-    host.control().save_draft("pins", None, serde_json::from_value(json!({"schema_version":1,"name":"pins","modules":[{"reference":{"id":"code","version":"1"},"factory":"resource.artifact","config":{"bundle":artifact}}],"programs":{}})).unwrap()).await.unwrap();
+    host.control()
+        .publish_document(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "name": "pins",
+                "modules": [
+                    {
+                        "reference": {"id": "code", "version": "1"},
+                        "factory": "resource.artifact",
+                        "config": {"bundle": artifact}
+                    },
+                    {
+                        "reference": {"id": "noop", "version": "1"},
+                        "factory": "tool.rhai",
+                        "config": {
+                            "contract": {"name": "noop", "input_schema": {"type": "object"}},
+                            "source": "#{ok: true}"
+                        }
+                    }
+                ],
+                "programs": {
+                    "run": {
+                        "kind": "tool",
+                        "definition": {"name": "run", "tool_packs": [{"id": "noop", "version": "1"}]},
+                        "call": {"id": "c1", "name": "noop", "arguments": {}}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     assert!(
         host.unload_objects(command(&plan, "stale-reference"))
             .await
             .is_err()
     );
-    let pinned = host.plan_unload(request.clone()).await.unwrap();
+    let pinned = host.plan_unload(request).await.unwrap();
     assert!(!pinned.eligible);
-    assert_eq!(pinned.references.references[0].counts["draft"], 1);
+    assert_eq!(pinned.references.references[0].counts["publication"], 1);
     assert!(
         host.unload_objects(command(&pinned, "pinned"))
             .await
             .is_err()
     );
-    host.control().delete_draft("pins", 1).await.unwrap();
-    let changed = host.plan_unload(request).await.unwrap();
+    let mut drift_artifact = bundle();
+    drift_artifact
+        .files
+        .insert("drift.txt".into(), "physical-drift-check".into());
+    let drift_digest = host
+        .loader
+        .artifacts
+        .put(drift_artifact.clone())
+        .unwrap()
+        .digest;
+    let drift_request = UnloadRequest {
+        objects: vec![ObjectKey::Artifact {
+            digest: drift_digest.clone(),
+        }],
+    };
+    let changed = host.plan_unload(drift_request).await.unwrap();
     let path = dir
         .path()
         .join("loader/artifacts/objects")
-        .join(format!("{digest}.json"));
-    std::fs::write(path, serde_json::to_vec(&artifact).unwrap()).unwrap();
+        .join(format!("{drift_digest}.json"));
+    std::fs::write(path, serde_json::to_vec(&drift_artifact).unwrap()).unwrap();
     assert!(
         host.unload_objects(command(&changed, "stale-file"))
             .await
             .is_err()
     );
     assert!(host.loader.artifacts.get(&digest).is_ok());
+    assert!(host.loader.artifacts.get(&drift_digest).is_ok());
     assert_eq!(host.loader.unload.status().unwrap().revision, 0);
 }
 

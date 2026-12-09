@@ -20,7 +20,7 @@ pub(crate) async fn run(
     }
     let mut tasks = JoinSet::new();
     let mut active = BTreeSet::new();
-    let mut retry = BTreeMap::new();
+    let mut retry: BTreeMap<(String, Option<String>), Instant> = BTreeMap::new();
     let mut changes = host.store.observe_workspace();
     let mut seen_runs = changes.borrow_and_update().runs;
     let mut tick = tokio::time::interval(FALLBACK_POLL_INTERVAL);
@@ -40,14 +40,18 @@ pub(crate) async fn run(
             _ = shutdown.cancelled() => break,
             _ = host.stop.cancelled() => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                let (run, result) =
+                let (run, action_id, result) =
                     result.map_err(|e| HostError::Unavailable(format!("worker task failed: {e}")))?;
                 active.remove(&run);
                 if let Err(error) = result {
                     // Unknown intents and missing resources remain recorded by
-                    // the original runtime. Back off; never create a new run.
+                    // the original runtime. Back off only the failing work item
+                    // so explicit operator control actions (retry_model, abandon,
+                    // reconcile) are never stalled behind a failed queue head.
                     eprintln!("managed run {run}: {error}");
-                    retry.insert(run, Instant::now() + Duration::from_secs(30));
+                    retry.insert((run, action_id), Instant::now() + Duration::from_secs(30));
+                } else if action_id.is_some() {
+                    retry.remove(&(run, None));
                 }
             }
             _ = host.wake.notified() => {}
@@ -70,7 +74,8 @@ pub(crate) async fn run(
                 if tasks.len() >= concurrency {
                     break;
                 }
-                if active.contains(&run) || retry.contains_key(&run) {
+                let retry_key = (run.clone(), Some(command.clone()));
+                if active.contains(&run) || retry.contains_key(&retry_key) {
                     continue;
                 }
                 active.insert(run.clone());
@@ -92,7 +97,7 @@ pub(crate) async fn run(
                             .map_err(HostError::from)
                     }
                     .await;
-                    (run, result)
+                    (run, Some(command), result)
                 });
             }
         }
@@ -107,7 +112,8 @@ pub(crate) async fn run(
                 if tasks.len() >= concurrency {
                     break;
                 }
-                if active.contains(&id) || retry.contains_key(&id) {
+                let retry_key = (id.clone(), None);
+                if active.contains(&id) || retry.contains_key(&retry_key) {
                     continue;
                 }
                 active.insert(id.clone());
@@ -129,7 +135,7 @@ pub(crate) async fn run(
                             .map_err(HostError::from)
                     }
                     .await;
-                    (id, result)
+                    (id, None, result)
                 });
             }
         }
@@ -141,7 +147,10 @@ pub(crate) async fn run(
     drain_tasks(&mut tasks, SHUTDOWN_DRAIN_TIMEOUT).await
 }
 
-async fn drain_tasks(tasks: &mut JoinSet<(String, Result<()>)>, timeout: Duration) -> Result<()> {
+async fn drain_tasks(
+    tasks: &mut JoinSet<(String, Option<String>, Result<()>)>,
+    timeout: Duration,
+) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -162,7 +171,8 @@ async fn drain_tasks(tasks: &mut JoinSet<(String, Result<()>)>, timeout: Duratio
         }
         match tokio::time::timeout(remaining, tasks.join_next()).await {
             Ok(Some(result)) => {
-                let (run, result) = result.map_err(|e| HostError::Unavailable(e.to_string()))?;
+                let (run, _action_id, result) =
+                    result.map_err(|e| HostError::Unavailable(e.to_string()))?;
                 if let Err(error) = result {
                     eprintln!("managed run {run} during shutdown: {error}");
                 }
@@ -193,7 +203,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         tasks.spawn(async {
             std::future::pending::<()>().await;
-            ("stuck-run".to_string(), Ok(()))
+            ("stuck-run".to_string(), None, Ok(()))
         });
         let error = drain_tasks(&mut tasks, Duration::from_millis(50))
             .await

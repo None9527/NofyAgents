@@ -394,6 +394,49 @@ impl SqliteStore {
         .await
     }
 
+    /// List all recorded approval requests for `run_id` (pending or decided) along with
+    /// their persisted decision, scope name, and continuation root, for idempotent replay
+    /// and conflict detection.
+    pub async fn recorded_approvals(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<bool>, String, Option<String>)>, Error> {
+        let id = run_id.to_string();
+        self.read_transaction(move |tx| {
+            let mut statement = tx
+                .prepare(
+                    "SELECT payload, decision
+                     FROM agent_runtime_approvals
+                     WHERE run_id = ?1
+                     ORDER BY key",
+                )
+                .map_err(db_error)?;
+            statement
+                .query_map([id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?))
+                })
+                .map_err(db_error)?
+                .map(|row| {
+                    let (raw, decision) = row.map_err(db_error)?;
+                    let value: serde_json::Value = serde_json::from_str(&raw).map_err(db_error)?;
+                    let scope = value
+                        .get("_decision_scope")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("once")
+                        .to_owned();
+                    let continue_root = value
+                        .get("_continue_root")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    let request: ApprovalRequest =
+                        serde_json::from_value(value).map_err(db_error)?;
+                    Ok((request, decision, scope, continue_root))
+                })
+                .collect()
+        })
+        .await
+    }
+
     /// Decisions are idempotent but cannot be changed or applied to a different
     /// tool name/argument/step. Access control belongs to the management host.
     pub async fn decide(&self, request: &ApprovalRequest, allow: bool) -> Result<(), Error> {

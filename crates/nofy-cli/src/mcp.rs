@@ -1,35 +1,53 @@
+//! Slim `nofy.kernel/v2` MCP bridge (stdio + Streamable HTTP) integrated into `nofy-cli`.
+//!
+//! Payload budget enforcement:
+//! 1. Zero per-tool `outputSchema` inlining — unified envelope schema is exposed
+//!    once as MCP Resource `nofy://schemas/envelope` and summarized in server instructions.
+//! 2. Zero repeated tail prose — each tool description is `spec.summary` verbatim.
+//! 3. Zero inlined `Source` trees — input schemas come directly from `spec.input_schema()`.
+//! 4. Flat top-level parameters and `ToolAnnotations` driven directly by `spec.read_only`
+//!    and `spec.idempotent`.
+
 use nofy_agent_client::{
-    Engine, Envelope, Error, Operation, SCHEMA_JSON, Toolset, nearest, refs_from_input, schema,
-    schemas,
+    Engine, EnvelopeExt, Error, OperationView, ToolsetMask, envelope_failed, envelope_schema,
+    nearest, refs_from_input,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{borrow::Cow, net::SocketAddr, sync::Arc};
 use tokio_util::sync::CancellationToken;
+
+pub const ENVELOPE_SCHEMA_URI: &str = "nofy://schemas/envelope";
+pub const OPERATIONS_CATALOG_URI: &str = "nofy://schemas/operations";
+
+const SERVER_INSTRUCTIONS: &str = "All Nofy tools return a unified JSON envelope {protocol, operation, status, data, error?, refs, next_cursor?}; read resource nofy://schemas/envelope for its schema. Call nofy_describe to discover scopes, presets, and visible operations, and nofy_schema for full variant contracts (such as project.patch ops). Idempotent writes auto-issue a UUIDv7 idempotency_key echoed in refs; on result_unconfirmed or cancellation, inspect original refs before retrying.";
 
 #[derive(Clone)]
 pub struct NofyServer {
     engine: Engine,
     http_identity: bool,
 }
+
 impl NofyServer {
     pub fn stdio(engine: Engine) -> Self {
-        let visibility = engine.operation_view().toolset().mcp();
+        let visibility = OperationView::mcp(engine.toolset());
         Self {
             engine: engine.with_operation_view(visibility),
             http_identity: false,
         }
     }
+
     pub fn http(mut engine: Engine) -> Self {
         engine.client = engine.client.without_token();
-        let visibility = engine.operation_view().toolset().mcp();
+        let visibility = OperationView::mcp(engine.toolset());
         Self {
             engine: engine.with_operation_view(visibility),
             http_identity: true,
         }
     }
+
     fn engine(&self, context: &RequestContext<RoleServer>) -> Result<Engine, McpError> {
         if !self.http_identity {
             return Ok(self.engine.clone());
@@ -37,13 +55,63 @@ impl NofyServer {
         let token = context
             .extensions
             .get::<axum::http::request::Parts>()
-            .and_then(|p| bearer(&p.headers))
+            .and_then(|parts| bearer(&parts.headers))
             .ok_or_else(|| {
                 McpError::invalid_request("request Bearer identity is required", None)
             })?;
         Ok(self.engine.for_token(token))
     }
 }
+
+/// Build the authoritative `rmcp::model::ListToolsResult` for `mask` directly
+/// from `nofy_protocol::OPERATIONS`.
+pub fn build_list_tools_result(mask: ToolsetMask) -> nofy_agent_client::Result<ListToolsResult> {
+    let view = OperationView::mcp(mask);
+    let mut tools = Vec::new();
+    for spec in view.operations() {
+        let Some(tool_name) = spec.mcp_tool else {
+            continue;
+        };
+        let input = spec.input_schema().as_object().cloned().ok_or_else(|| {
+            Error::new("unsupported_protocol", "tool input schema must be object")
+        })?;
+        tools.push(
+            Tool::new_with_raw(tool_name, Some(Cow::Borrowed(spec.summary)), input)
+                .with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(spec.read_only)
+                        .destructive(!spec.read_only)
+                        .idempotent(spec.idempotent),
+                ),
+        );
+    }
+    Ok(ListToolsResult::with_all_items(tools))
+}
+
+/// Compute real serialized `ListToolsResult` tool count and byte size for each
+/// canonical profile (`run`, `build`, `eval`, `ops`, `full`).
+pub fn mcp_metrics() -> nofy_agent_client::Result<Value> {
+    let mut metrics = Map::new();
+    for (name, mask) in [
+        ("run", ToolsetMask::RUN),
+        ("build", ToolsetMask::BUILD),
+        ("eval", ToolsetMask::EVAL),
+        ("ops", ToolsetMask::OPS),
+        ("full", ToolsetMask::FULL),
+    ] {
+        let result = build_list_tools_result(mask)?;
+        let bytes = serde_json::to_vec(&result)?.len();
+        metrics.insert(
+            name.to_owned(),
+            json!({
+                "tools": result.tools.len(),
+                "bytes": bytes,
+            }),
+        );
+    }
+    Ok(Value::Object(metrics))
+}
+
 fn no_cursor(request: Option<PaginatedRequestParams>) -> Result<(), McpError> {
     if request.and_then(|r| r.cursor).is_some() {
         Err(McpError::invalid_params(
@@ -54,19 +122,31 @@ fn no_cursor(request: Option<PaginatedRequestParams>) -> Result<(), McpError> {
         Ok(())
     }
 }
-fn protocol_error(e: Error) -> McpError {
-    McpError::invalid_request(e.message, Some(json!({"code":e.code,"details":e.details})))
+
+fn protocol_error(error: Error) -> McpError {
+    McpError::invalid_request(
+        error.message,
+        Some(json!({"code": error.code, "details": error.details})),
+    )
 }
+
 impl ServerHandler for NofyServer {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
     }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_protocol_version(ProtocolVersion::V_2025_11_25)
-            .with_server_info(Implementation::new("nofy-agent-mcp",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Start with nofy_describe to see this connection's toolset and nofy_schema for an operation's exact contract. Check business state and receipts separately from request acceptance. Cancelling an MCP request stops waiting; inspect its original business IDs before retrying.")
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .with_server_info(Implementation::new("nofy", env!("CARGO_PKG_VERSION")))
+        .with_instructions(SERVER_INSTRUCTIONS)
     }
+
     async fn initialize(
         &self,
         request: InitializeRequestParams,
@@ -80,6 +160,7 @@ impl ServerHandler for NofyServer {
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
+
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -87,36 +168,9 @@ impl ServerHandler for NofyServer {
     ) -> Result<ListToolsResult, McpError> {
         no_cursor(request)?;
         let engine = self.engine(&context)?;
-        let mut tools = vec![];
-        for operation in engine.operation_view().operations() {
-            let input = schema(&operation.input_schema)
-                .map_err(protocol_error)?
-                .as_object()
-                .cloned()
-                .ok_or_else(|| McpError::internal_error("tool input Schema missing", None))?;
-            let output = schema(&operation.output_schema)
-                .map_err(protocol_error)?
-                .as_object()
-                .cloned()
-                .ok_or_else(|| McpError::internal_error("tool output Schema missing", None))?;
-            let read_only = readonly(&operation.operation);
-            tools.push(
-                Tool::new_with_raw(
-                    operation.mcp_tool.clone().unwrap_or_default(),
-                    Some(tool_description(operation).into()),
-                    input,
-                )
-                .with_raw_output_schema(Arc::new(output))
-                .with_annotations(
-                    ToolAnnotations::new()
-                        .read_only(read_only)
-                        .destructive(!read_only)
-                        .idempotent(idempotent(operation)),
-                ),
-            );
-        }
-        Ok(ListToolsResult::with_all_items(tools))
+        build_list_tools_result(engine.toolset()).map_err(protocol_error)
     }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -124,19 +178,19 @@ impl ServerHandler for NofyServer {
     ) -> Result<CallToolResponse, McpError> {
         let engine = self.engine(&context)?;
         let view = engine.operation_view();
-        let operation = view
+        let spec = view
             .operations()
-            .find(|o| o.mcp_tool.as_deref() == Some(request.name.as_ref()))
+            .find(|spec| spec.mcp_tool == Some(request.name.as_ref()))
             .ok_or_else(|| {
                 let suggestions = nearest(
                     request.name.as_ref(),
-                    view.operations().filter_map(|o| o.mcp_tool.as_deref()),
+                    view.operations().filter_map(|spec| spec.mcp_tool),
                 );
+                let toolset_name = view.mask().canonical_name();
                 let message = if suggestions.is_empty() {
                     format!(
-                        "Nofy tool `{}` is unavailable in the `{}` toolset",
-                        request.name,
-                        view.toolset().name()
+                        "Nofy tool `{}` is unavailable in the `{toolset_name}` toolset",
+                        request.name
                     )
                 } else {
                     format!(
@@ -147,58 +201,45 @@ impl ServerHandler for NofyServer {
                 };
                 McpError::invalid_params(
                     message,
-                    Some(json!({"toolset":view.toolset().name(),"suggestions":suggestions})),
+                    Some(json!({"toolset": toolset_name, "suggestions": suggestions})),
                 )
             })?;
+
         let input = Value::Object(request.arguments.unwrap_or_default());
-        let output = tokio::select! {biased;
+        let output = tokio::select! {
+            biased;
             _ = context.ct.cancelled() => {
-                let read_only = readonly(&operation.operation);
-                let mut e = Error::new(
-                    if read_only { "cancelled" } else { "result_unconfirmed" },
-                    "request wait cancelled; inspect the original business IDs before retrying",
+                let mut err = Error::new(
+                    if spec.read_only { "cancelled" } else { "result_unconfirmed" },
+                    "request wait cancelled; inspect the original refs before retrying",
                 );
-                e.unconfirmed = !read_only;
-                e.refs = refs_from_input(&input);
-                Envelope::failed(&operation.operation, e)
-            },
-            output=engine.execute(&operation.operation,input.clone())=>output,
+                err.unconfirmed = !spec.read_only;
+                err.refs = refs_from_input(&input);
+                envelope_failed(spec.operation, err)
+            }
+            output = engine.execute(spec.operation, input.clone()) => output,
         };
-        let error = output.is_error();
+
+        let is_err = output.is_error();
         let value = serde_json::to_value(output)
             .map_err(|_| McpError::internal_error("result serialization failed", None))?;
-        Ok(if error {
+        Ok(if is_err {
             CallToolResult::structured_error(value)
         } else {
             CallToolResult::structured(value)
         }
         .into())
     }
+
     async fn list_resources(
         &self,
         request: Option<PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         no_cursor(request)?;
-        let engine = self.engine(&context)?;
-        let mut resources = vec![
-            Resource::new("nofy://schemas/operations", "Nofy operation catalog")
-                .with_mime_type("application/json"),
-        ];
-        if engine.operation_view().toolset() == Toolset::Full {
-            resources.push(
-                Resource::new("nofy://schemas/contracts", "Nofy operation contracts")
-                    .with_mime_type("application/schema+json"),
-            );
-        }
-        if engine.require_operation("project.template").is_ok() {
-            resources.push(
-                Resource::new("nofy://presets/index", "Registered source presets")
-                    .with_mime_type("application/json"),
-            );
-        }
-        Ok(ListResourcesResult::with_all_items(resources))
+        Ok(ListResourcesResult::with_all_items(list_static_resources()))
     }
+
     async fn list_resource_templates(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -206,42 +247,44 @@ impl ServerHandler for NofyServer {
     ) -> Result<ListResourceTemplatesResult, McpError> {
         no_cursor(request)?;
         let engine = self.engine(&context)?;
-        let mut templates = vec![];
-        if engine.require_operation("agent.export").is_ok() {
+        let mut templates = Vec::new();
+        if engine.require_operation("project.export").is_ok() {
             templates.push(
                 ResourceTemplate::new(
-                    "nofy://projects/{project_id}/source",
-                    "Managed source project",
-                )
-                .with_mime_type("application/json"),
-            );
-        }
-        if engine.require_operation("project.pack").is_ok() {
-            templates.push(
-                ResourceTemplate::new(
-                    "nofy://source-archives/{digest}{?offset,limit}",
-                    "Source archive chunk (base64 with offset, total, eof)",
+                    "nofy://projects/{project_id}/export{?format,offset,limit}",
+                    "Managed project source JSON or chunked archive export",
                 )
                 .with_mime_type("application/json"),
             );
         }
         Ok(ListResourceTemplatesResult::with_all_items(templates))
     }
+
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let engine = self.engine(&context)?;
-        let text = read_resource(&engine, &request.uri)
+        let (mime, text) = read_resource_contents(&engine, &request.uri)
             .await
             .map_err(protocol_error)?;
         Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(text, request.uri).with_mime_type("application/json"),
+            ResourceContents::text(text, request.uri).with_mime_type(mime),
         ])
         .into())
     }
 }
+
+fn list_static_resources() -> Vec<Resource> {
+    vec![
+        Resource::new(ENVELOPE_SCHEMA_URI, "Nofy unified response envelope schema")
+            .with_mime_type("application/schema+json"),
+        Resource::new(OPERATIONS_CATALOG_URI, "Nofy visible operation catalog")
+            .with_mime_type("application/json"),
+    ]
+}
+
 fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)?
@@ -251,13 +294,14 @@ fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
         .map(str::to_owned)
 }
-fn decode_uri_segment(s: &str) -> nofy_agent_client::Result<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+
+fn decode_uri_segment(raw: &str) -> nofy_agent_client::Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while let Some(&byte) = b.get(i) {
+    while let Some(&byte) = bytes.get(i) {
         if byte == b'%' {
-            let digit = |at: usize| b.get(at).and_then(|d| char::from(*d).to_digit(16));
+            let digit = |at: usize| bytes.get(at).and_then(|d| char::from(*d).to_digit(16));
             let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) else {
                 return Err(Error::new("local_input", "invalid resource URI escaping"));
             };
@@ -272,21 +316,26 @@ fn decode_uri_segment(s: &str) -> nofy_agent_client::Result<String> {
         .map_err(|_| Error::new("local_input", "resource URI segment must be UTF-8"))
 }
 
-async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<String> {
+pub(crate) async fn read_resource_contents(
+    engine: &Engine,
+    uri: &str,
+) -> nofy_agent_client::Result<(&'static str, String)> {
     match uri {
-        "nofy://schemas/contracts" if engine.operation_view().toolset() == Toolset::Full => {
-            return Ok(SCHEMA_JSON.into());
+        ENVELOPE_SCHEMA_URI => {
+            return Ok((
+                "application/schema+json",
+                serde_json::to_string(&envelope_schema())?,
+            ));
         }
-        "nofy://schemas/operations" => return Ok(engine.operation_view().catalog()?.to_string()),
-        "nofy://presets/index" => {
-            engine.require_operation("project.template")?;
-            return Ok(match &engine.templates {
-                Some(r) => r.list()?.to_string(),
-                None => engine.client.get(&["api", "v1", "presets"]).await?.text,
-            });
+        OPERATIONS_CATALOG_URI => {
+            return Ok((
+                "application/json",
+                serde_json::to_string(&engine.operation_view().catalog())?,
+            ));
         }
         _ => {}
     }
+
     let url =
         url::Url::parse(uri).map_err(|_| Error::new("local_input", "invalid Nofy resource URI"))?;
     if url.scheme() != "nofy"
@@ -298,49 +347,49 @@ async fn read_resource(engine: &Engine, uri: &str) -> nofy_agent_client::Result<
     }
     let parts: Vec<_> = url.path_segments().into_iter().flatten().collect();
     match (url.host_str(), parts.as_slice()) {
-        (Some("projects"), [project_segment, "source"]) if url.query().is_none() => {
-            engine.require_operation("agent.export")?;
+        (Some("projects"), [project_segment, "export"]) => {
+            engine.require_operation("project.export")?;
             let project_id = decode_uri_segment(project_segment)?;
-            Ok(engine
-                .client
-                .get(&["api", "v1", "projects", &project_id, "source"])
-                .await?
-                .text)
-        }
-        (Some("source-archives"), [archive_segment]) => {
-            engine.require_operation("project.pack")?;
-            let archive_id = decode_uri_segment(archive_segment)?;
-            let mut query = vec![];
+            let mut query = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for (k, v) in url.query_pairs() {
-                if !matches!(k.as_ref(), "offset" | "limit")
-                    || !seen.insert(k.to_string())
-                    || v.parse::<u64>().is_err()
-                {
+                if !seen.insert(k.to_string()) {
                     return Err(Error::new(
                         "local_input",
-                        "archive resource accepts unique numeric offset and limit",
+                        "duplicate resource query parameter",
                     ));
+                }
+                match k.as_ref() {
+                    "format" if matches!(v.as_ref(), "source" | "archive") => {}
+                    "offset" | "limit" if v.parse::<u64>().is_ok() => {}
+                    _ => {
+                        return Err(Error::new(
+                            "local_input",
+                            "project export resource accepts format=source|archive and numeric offset/limit",
+                        ));
+                    }
                 }
                 query.push((k.into_owned(), v.into_owned()));
             }
-            Ok(engine
+            let text = engine
                 .client
                 .request(
                     "GET",
-                    &["api", "v1", "source-archives", &archive_id, "chunks"],
+                    &["api", "v1", "projects", &project_id, "export"],
                     &query,
                     None,
                 )
                 .await?
-                .text)
+                .text;
+            Ok(("application/json", text))
         }
         _ => Err(Error::new(
             "local_input",
-            "resource URI is outside registered schemas, projects and archives",
+            "resource URI is outside registered schemas and project exports",
         )),
     }
 }
+
 pub async fn serve_stdio(engine: Engine) -> anyhow::Result<()> {
     engine.client.authorize().await?;
     let running = NofyServer::stdio(engine)
@@ -349,10 +398,12 @@ pub async fn serve_stdio(engine: Engine) -> anyhow::Result<()> {
     running.waiting().await?;
     Ok(())
 }
+
 #[derive(Clone)]
 struct HttpAuth {
     engine: Engine,
 }
+
 async fn authenticate(
     axum::extract::State(state): axum::extract::State<HttpAuth>,
     request: axum::extract::Request,
@@ -363,28 +414,29 @@ async fn authenticate(
         return (
             axum::http::StatusCode::UNAUTHORIZED,
             [("www-authenticate", "Bearer")],
-            axum::Json(json!({"error":"Bearer token required"})),
+            axum::Json(json!({"error": "Bearer token required"})),
         )
             .into_response();
     };
     match state.engine.for_token(token).client.authorize().await {
         Ok(_) => next.run(request).await,
-        Err(e) => {
-            let status = if e.code == "unauthorized" {
+        Err(error) => {
+            let status = if error.code == "unauthorized" {
                 axum::http::StatusCode::UNAUTHORIZED
-            } else if e.code == "forbidden" {
+            } else if error.code == "forbidden" {
                 axum::http::StatusCode::FORBIDDEN
             } else {
                 axum::http::StatusCode::SERVICE_UNAVAILABLE
             };
             (
                 status,
-                axum::Json(json!({"error":{"code":e.code,"message":e.message}})),
+                axum::Json(json!({"error": {"code": error.code, "message": error.message}})),
             )
                 .into_response()
         }
     }
 }
+
 fn is_loopback_host_header(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -420,7 +472,7 @@ async fn require_loopback_host(
     if !allowed {
         return (
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(json!({"error":"untrusted Host header"})),
+            axum::Json(json!({"error": "untrusted Host header"})),
         )
             .into_response();
     }
@@ -462,6 +514,7 @@ pub fn http_router(
         router
     }
 }
+
 pub fn check_listen(address: SocketAddr, allow_non_loopback: bool) -> Result<(), String> {
     if address.ip().is_loopback() {
         return Ok(());
@@ -521,266 +574,131 @@ pub async fn serve_http(
         .await?;
     Ok(())
 }
-/// What a client sees for a tool: the operation's own one-sentence summary, then
-/// the shared reading instructions. The summary comes from the catalog, so every
-/// tool is described by what it does and not by a generic note.
-fn tool_description(operation: &Operation) -> String {
-    format!(
-        "{} Operation: {}. Query nofy_schema first for the contract and assembly guide: it gives dependencies, slots, prerequisites, examples, next steps and recovery. Read the result status and the business execution state separately; the native DTO is in data.native_json and exact control identifiers are in refs.",
-        operation.summary, operation.operation
-    )
-}
-/// Whether repeating the exact call changes nothing more: reads, and writes that
-/// carry a caller-chosen `command_id`. The kernel replays the recorded outcome of
-/// a command it has already seen instead of executing it again.
-fn idempotent(operation: &Operation) -> bool {
-    fn carries_command_id(
-        defs: Option<&serde_json::Map<String, Value>>,
-        node: &Value,
-        depth: usize,
-    ) -> bool {
-        let Some(map) = node.as_object() else {
-            return false;
-        };
-        if map
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_some_and(|p| p.contains_key("command_id"))
-        {
-            return true;
-        }
-        if depth > 4 {
-            return false;
-        }
-        if let Some(target) = map
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|r| r.strip_prefix("#/$defs/"))
-            && let Some(resolved) = defs.and_then(|d| d.get(target))
-            && carries_command_id(defs, resolved, depth + 1)
-        {
-            return true;
-        }
-        ["allOf", "oneOf", "anyOf"].iter().any(|key| {
-            map.get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| carries_command_id(defs, item, depth + 1))
-                })
-        })
-    }
-    let defs = schemas()
-        .ok()
-        .and_then(|s| s.get("$defs"))
-        .and_then(Value::as_object);
-    readonly(&operation.operation)
-        || schema(&operation.input_schema).is_ok_and(|s| carries_command_id(defs, &s, 0))
-}
-/// Whether the operation only reads. The catalog's read-only scope hint
-/// (`scope_hint == ["read"]`) must imply membership here; a test enforces it, so
-/// a new read operation cannot silently be advertised as destructive.
-const READ_ONLY: &[&str] = &[
-    "describe",
-    "schema",
-    "project.template",
-    "project.inspect",
-    "project.build",
-    "agent.list",
-    "agent.inspect",
-    "agent.export",
-    "agent.build",
-    "agent.plan",
-    "agent.module.list",
-    "agent.module.inspect",
-    "repository.list",
-    "repository.inspect",
-    "module.list",
-    "module.inspect",
-    "module.export",
-    "draft.get",
-    "system.validate",
-    "system.plan",
-    "system.active",
-    "system.history",
-    "system.export",
-    "system.programs",
-    "run.list",
-    "run.inspect",
-    "work.list",
-    "work.inspect",
-    "work.targets",
-    "work.wait",
-    "run.events",
-    "run.approvals",
-    "run.recovery",
-    "action.inspect",
-    "session.list",
-    "session.inspect",
-    "session.turns",
-    "session.route",
-    "session.plan",
-    "session.policy",
-    "session.command",
-    "session.binding",
-    "resource.list",
-    "resource.inspect",
-    "budget.list",
-    "credential.list",
-    "command.analyze",
-    "permission.grants",
-    "session.tree",
-];
-fn readonly(op: &str) -> bool {
-    READ_ONLY.contains(&op)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nofy_agent_client::operations;
-    use std::collections::BTreeSet;
-
-    fn tools() -> impl Iterator<Item = &'static Operation> {
-        operations()
-            .unwrap()
-            .iter()
-            .filter(|o| o.mcp_tool.is_some())
-    }
+    use nofy_agent_client::{KernelClient, lookup_mcp_tool, operations};
+    use std::{collections::BTreeSet, time::Duration};
 
     #[test]
-    fn read_only_annotation_follows_the_catalog_scopes() {
-        for operation in operations().unwrap().iter() {
-            let needs_only_read = operation.scope_hint == ["read"];
-            if needs_only_read {
-                assert!(
-                    readonly(&operation.operation),
-                    "{} needs only the read scope, so it must be advertised as read-only",
-                    operation.operation
-                );
-            }
-            if readonly(&operation.operation) {
-                assert!(
-                    !operation
-                        .scope_hint
-                        .iter()
-                        .any(|s| matches!(s.as_str(), "edit" | "publish" | "execute")),
-                    "{} is advertised as read-only but needs {:?}",
-                    operation.operation,
-                    operation.scope_hint
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn read_only_list_names_only_real_operations() {
-        let known: BTreeSet<_> = operations()
-            .unwrap()
-            .iter()
-            .map(|o| o.operation.as_str())
-            .collect();
-        for name in READ_ONLY {
-            assert!(
-                known.contains(name),
-                "READ_ONLY lists unknown operation {name}"
-            );
-        }
-        assert_eq!(
-            READ_ONLY.iter().collect::<BTreeSet<_>>().len(),
-            READ_ONLY.len(),
-            "READ_ONLY lists an operation twice"
-        );
-    }
-
-    #[test]
-    fn every_tool_is_described_by_its_own_english_summary() {
-        let mut seen = BTreeSet::new();
-        for operation in tools() {
-            let description = tool_description(operation);
-            assert!(
-                !operation.summary.trim().is_empty(),
-                "{} has no summary",
-                operation.operation
-            );
-            assert!(
-                seen.insert(operation.summary.as_str()),
-                "{} shares its summary with another operation",
-                operation.operation
-            );
-            assert!(
-                !description
-                    .chars()
-                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                "{} description is not English",
-                operation.operation
-            );
-        }
-    }
-
-    #[test]
-    fn replayed_commands_are_idempotent_and_other_writes_are_not() {
-        let mut replayable = Vec::new();
-        for operation in tools() {
-            let carries = operation
-                .input_schema
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| {
-                    schemas().unwrap()["$defs"][name]
-                        .to_string()
-                        .contains("\"command_id\"")
-                });
-            if idempotent(operation) {
-                assert!(
-                    readonly(&operation.operation) || carries,
-                    "{} is advertised as idempotent but is neither a read nor takes a command_id",
-                    operation.operation
-                );
-            }
-            if !readonly(&operation.operation) && carries && operation.scope_hint != ["read"] {
-                replayable.push(operation.operation.as_str());
-                assert!(
-                    idempotent(operation),
-                    "{} takes a command_id",
-                    operation.operation
-                );
-            }
-        }
+    fn mcp_tools_list_meets_hard_byte_and_count_budgets_across_all_profiles() {
+        let run = build_list_tools_result(ToolsetMask::RUN).unwrap();
+        let run_bytes = serde_json::to_vec(&run).unwrap().len();
         assert!(
-            replayable.contains(&"run.cancel") && replayable.contains(&"session.start"),
-            "{replayable:?}"
+            run.tools.len() <= 15,
+            "run profile exceeded tool budget: {}",
+            run.tools.len()
         );
-        assert!(!idempotent(
-            operations()
-                .unwrap()
-                .iter()
-                .find(|o| o.operation == "agent.module.set")
-                .unwrap()
-        ));
+        assert!(
+            run_bytes <= 16 * 1024,
+            "run profile exceeded 16 KB byte budget: {run_bytes} bytes"
+        );
+
+        let build = build_list_tools_result(ToolsetMask::BUILD).unwrap();
+        let build_bytes = serde_json::to_vec(&build).unwrap().len();
+        assert!(
+            build.tools.len() <= 20,
+            "build profile exceeded tool budget: {}",
+            build.tools.len()
+        );
+        assert!(
+            build_bytes <= 24 * 1024,
+            "build profile exceeded 24 KB byte budget: {build_bytes} bytes"
+        );
+
+        let full = build_list_tools_result(ToolsetMask::FULL).unwrap();
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        assert!(
+            full.tools.len() <= 42,
+            "full profile exceeded tool budget: {}",
+            full.tools.len()
+        );
+        assert!(
+            full_bytes <= 48 * 1024,
+            "full profile exceeded 48 KB byte budget: {full_bytes} bytes"
+        );
+
+        // Verify metrics report identical counts and exact serialized byte sizes.
+        let metrics = mcp_metrics().unwrap();
+        assert_eq!(
+            metrics["run"]["tools"].as_u64(),
+            Some(run.tools.len() as u64)
+        );
+        assert_eq!(metrics["run"]["bytes"].as_u64(), Some(run_bytes as u64));
+        assert_eq!(
+            metrics["build"]["tools"].as_u64(),
+            Some(build.tools.len() as u64)
+        );
+        assert_eq!(metrics["build"]["bytes"].as_u64(), Some(build_bytes as u64));
+        assert_eq!(
+            metrics["full"]["tools"].as_u64(),
+            Some(full.tools.len() as u64)
+        );
+        assert_eq!(metrics["full"]["bytes"].as_u64(), Some(full_bytes as u64));
+        assert!(metrics["eval"]["tools"].as_u64().is_some());
+        assert!(metrics["ops"]["tools"].as_u64().is_some());
     }
 
     #[test]
-    fn only_secret_writes_are_missing_from_mcp() {
-        let missing: Vec<_> = operations()
-            .unwrap()
-            .iter()
-            .filter(|o| o.mcp_tool.is_none())
-            .map(|o| o.operation.as_str())
-            .collect();
-        assert_eq!(missing, ["credential.put", "credential.delete"]);
-    }
+    fn mcp_tools_enforce_four_slimming_rules_and_exclude_cli_only_credentials() {
+        let full = build_list_tools_result(ToolsetMask::FULL).unwrap();
+        assert_eq!(full.tools.len(), 41);
 
-    #[test]
-    fn every_tool_publishes_resolvable_input_and_output_schemas() {
-        for operation in tools() {
-            for reference in [&operation.input_schema, &operation.output_schema] {
-                let schema = schema(reference)
-                    .unwrap_or_else(|e| panic!("{}: {reference}: {e}", operation.operation));
-                assert!(schema.is_object(), "{}: {reference}", operation.operation);
-            }
+        let mut seen = BTreeSet::new();
+        for tool in &full.tools {
+            let name = tool.name.as_ref();
+            assert!(seen.insert(name.to_owned()), "duplicate tool {name}");
+            assert_ne!(name, "nofy_credential_put");
+            assert_ne!(name, "nofy_credential_delete");
+
+            let spec = lookup_mcp_tool(name).expect("registered protocol spec");
+            // Rule 1: no per-tool outputSchema inlining.
+            assert!(
+                tool.output_schema.is_none(),
+                "{name} must not inline outputSchema"
+            );
+            // Rule 2: description is spec.summary verbatim (no repeated tail).
+            assert_eq!(tool.description.as_deref(), Some(spec.summary));
+            // Rule 4: annotations driven directly from spec.read_only / spec.idempotent.
+            let ann = tool.annotations.as_ref().expect("annotations");
+            assert_eq!(ann.read_only_hint, Some(spec.read_only));
+            assert_eq!(ann.destructive_hint, Some(!spec.read_only));
+            assert_eq!(ann.idempotent_hint, Some(spec.idempotent));
         }
+
+        // Only credential.put and credential.delete are omitted from MCP.
+        let cli_only: Vec<_> = operations()
+            .iter()
+            .filter(|spec| spec.mcp_tool.is_none())
+            .map(|spec| spec.operation)
+            .collect();
+        assert_eq!(cli_only, ["credential.put", "credential.delete"]);
+    }
+
+    #[tokio::test]
+    async fn envelope_schema_resource_is_listed_and_readable() {
+        let resources = list_static_resources();
+        assert!(
+            resources.iter().any(|r| r.uri == ENVELOPE_SCHEMA_URI),
+            "nofy://schemas/envelope must be listed"
+        );
+        let client = KernelClient::new("http://127.0.0.1:1", None, Duration::from_secs(1)).unwrap();
+        let engine = Engine::new(client).with_operation_view(OperationView::mcp(ToolsetMask::RUN));
+        let (mime, text) = read_resource_contents(&engine, ENVELOPE_SCHEMA_URI)
+            .await
+            .unwrap();
+        assert_eq!(mime, "application/schema+json");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, envelope_schema());
+        assert!(parsed["properties"]["protocol"].is_object());
+        assert!(parsed["properties"]["status"].is_object());
+        assert!(
+            parsed["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("data")
+        );
     }
 
     #[test]
@@ -825,18 +743,15 @@ mod tests {
         let auth_app = axum::Router::new().fallback(|| async {
             (
                 axum::http::StatusCode::OK,
-                axum::Json(json!({"scopes":["read"]})),
+                axum::Json(json!({"protocol": nofy_agent_client::PROTOCOL, "scopes": ["read"]})),
             )
         });
         let auth_server = tokio::spawn(async move {
             axum::serve(auth_listener, auth_app).await.unwrap();
         });
-        let client = nofy_agent_client::KernelClient::new(
-            &format!("http://{auth_addr}"),
-            None,
-            std::time::Duration::from_secs(5),
-        )
-        .unwrap();
+        let client =
+            KernelClient::new(&format!("http://{auth_addr}"), None, Duration::from_secs(5))
+                .unwrap();
         let engine = Engine::new(client);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -850,7 +765,7 @@ mod tests {
 
         let http = reqwest::Client::new();
         let url = format!("http://{bound}/mcp");
-        let rebount = http
+        let rebind = http
             .post(&url)
             .bearer_auth("test-token")
             .header(reqwest::header::HOST, "attacker.example")
@@ -858,7 +773,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(rebount.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(rebind.status(), reqwest::StatusCode::FORBIDDEN);
 
         let wrong_port = http
             .post(&url)

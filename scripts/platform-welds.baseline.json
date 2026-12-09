@@ -14,9 +14,7 @@
     "nofy-sqlite-journal": 1
   },
   "proc_sys": {},
-  "unix_path_literal": {
-    "nofy-agent-client": 3
-  },
+  "unix_path_literal": {},
   "slash_absolute": {},
   "inode_identity": {},
   "unix_ipc": {},

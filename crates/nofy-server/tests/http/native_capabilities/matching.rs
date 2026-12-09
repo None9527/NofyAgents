@@ -144,10 +144,10 @@ async fn scope_preflight_bounds_unbound_host_and_status_evaluate_in_process() {
     let server = serve(host.router()).await;
     let (status, metadata) = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/scopes/status",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "scopes"}),
     )
     .await;
     assert_eq!(status, 200);
@@ -165,14 +165,7 @@ async fn scope_preflight_bounds_unbound_host_and_status_evaluate_in_process() {
     prompt["factory"] = json!("prompt.static");
     prompt["config"] = json!({"text":"literal"});
     super::programs::attach(&mut source, super::programs::text());
-    let (status, result) = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        source,
-    )
-    .await;
+    let (status, result) = validate_as(&server, VIEW, source).await;
     assert_eq!(status, 200, "{result}");
 
     let target = tempfile::tempdir().unwrap();
@@ -341,10 +334,10 @@ async fn dropped_callers_keep_both_work_permits_until_cancellation_and_shutdown_
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/scopes/status",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null
+            json!({"kind": "scopes"})
         )
         .await
         .0,

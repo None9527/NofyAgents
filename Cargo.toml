@@ -10,7 +10,6 @@ members = [
     "crates/nofy-agent-eval",
     "crates/nofy-agent-project",
     "crates/nofy-agent-client",
-    "crates/nofy-agent-mcp",
     "crates/nofy-server",
     "crates/nofy-cli",
     "crates/nofy-agent-modules",
@@ -61,7 +60,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 url = "2"
-uuid = { version = "1", features = ["serde", "v4", "v5"] }
+uuid = { version = "1", features = ["serde", "v4", "v5", "v7"] }
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects"] }
 nofy-protocol = { path = "crates/nofy-protocol" }
 nofy-fs = { path = "crates/nofy-fs" }

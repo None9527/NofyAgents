@@ -1,24 +1,13 @@
-use super::{MemoryRouteState, ResourceSelector, backend};
+use super::{ResourceSelector, backend};
 use crate::assembly::memory_error;
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::HeaderMap,
-    routing::{get, post},
+use axum::http::HeaderMap;
+use nofy_agent_host::{HostError, Result, auth::Scope, extension::KernelContext};
+use nofy_memory::managed::{
+    ManagedMemory,
+    transfer::{TransferPlan, TransferReceipt},
 };
-use nofy_agent_host::{HostError, Result, auth::Scope};
-use nofy_memory::managed::transfer::{TransferPlan, TransferReceipt};
 use serde::Deserialize;
-use serde_json::Value;
-
-pub(super) fn router() -> Router<MemoryRouteState> {
-    Router::new()
-        .route("/api/v1/memory/transfers/plan", post(plan))
-        .route("/api/v1/memory/transfers/prepare", post(prepare))
-        .route("/api/v1/memory/transfers/apply", post(apply))
-        .route("/api/v1/memory/transfers/abort", post(abort))
-        .route("/api/v1/memory/transfers/{command}", get(status))
-}
+use serde_json::{Map, Value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,16 +44,134 @@ fn scope(value: &str) -> Result<()> {
     }
 }
 
+fn merge_fields(base: Option<&Value>, extra: Option<&Value>) -> Map<String, Value> {
+    let mut merged = Map::new();
+    if let Some(obj) = base.and_then(Value::as_object) {
+        for (k, v) in obj {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(obj) = extra.and_then(Value::as_object) {
+        for (k, v) in obj {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+pub(super) async fn handle_transfer(
+    ctx: &KernelContext,
+    managed: &ManagedMemory,
+    headers: &HeaderMap,
+    apply: bool,
+    request: &Value,
+) -> Result<Value> {
+    let action = request.get("action").and_then(Value::as_str);
+    if !apply {
+        ctx.auth().require(headers, Scope::Read)?;
+        ctx.auth().require(headers, Scope::Resources)?;
+        match action {
+            Some("plan") => {
+                let fields = merge_fields(request.get("selector"), request.get("params"));
+                let selection: Selection = serde_json::from_value(Value::Object(fields))
+                    .map_err(|err| HostError::Invalid(format!("invalid transfer plan: {err}")))?;
+                let planned = plan(ctx, managed, selection).await?;
+                serde_json::to_value(planned)
+                    .map_err(|_| HostError::Unavailable("transfer plan cannot encode".into()))
+            }
+            Some("status") | None => {
+                let command_id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        request
+                            .get("params")
+                            .and_then(|p| p.get("command_id"))
+                            .and_then(Value::as_str)
+                    })
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| HostError::Invalid("memory_transfer status requires id".into()))?
+                    .to_owned();
+                let receipt = status(managed, command_id).await?;
+                serde_json::to_value(receipt)
+                    .map_err(|_| HostError::Unavailable("transfer status cannot encode".into()))
+            }
+            Some(other) => Err(HostError::Invalid(format!(
+                "unsupported memory_transfer inspect action `{other}`"
+            ))),
+        }
+    } else {
+        ctx.auth().require(headers, Scope::Resources)?;
+        match action {
+            Some("prepare") => {
+                let mut fields = merge_fields(request.get("selector"), request.get("payload"));
+                if !fields.contains_key("command_id")
+                    && let Some(id) = request
+                        .get("id")
+                        .or_else(|| request.get("idempotency_key"))
+                        .and_then(Value::as_str)
+                {
+                    fields.insert("command_id".into(), Value::String(id.to_owned()));
+                }
+                let cmd: Prepare =
+                    serde_json::from_value(Value::Object(fields)).map_err(|err| {
+                        HostError::Invalid(format!("invalid transfer prepare payload: {err}"))
+                    })?;
+                let receipt = prepare(ctx, managed, cmd).await?;
+                serde_json::to_value(receipt)
+                    .map_err(|_| HostError::Unavailable("transfer receipt cannot encode".into()))
+            }
+            Some("apply") => {
+                let mut fields = merge_fields(request.get("selector"), request.get("payload"));
+                if !fields.contains_key("command_id")
+                    && let Some(id) = request
+                        .get("id")
+                        .or_else(|| request.get("idempotency_key"))
+                        .and_then(Value::as_str)
+                {
+                    fields.insert("command_id".into(), Value::String(id.to_owned()));
+                }
+                let cmd: Command =
+                    serde_json::from_value(Value::Object(fields)).map_err(|err| {
+                        HostError::Invalid(format!("invalid transfer apply payload: {err}"))
+                    })?;
+                let receipt = apply_transfer(ctx, managed, cmd).await?;
+                serde_json::to_value(receipt)
+                    .map_err(|_| HostError::Unavailable("transfer receipt cannot encode".into()))
+            }
+            Some("abort") => {
+                let mut fields = merge_fields(request.get("selector"), request.get("payload"));
+                if !fields.contains_key("command_id")
+                    && let Some(id) = request
+                        .get("id")
+                        .or_else(|| request.get("idempotency_key"))
+                        .and_then(Value::as_str)
+                {
+                    fields.insert("command_id".into(), Value::String(id.to_owned()));
+                }
+                let cmd: Command =
+                    serde_json::from_value(Value::Object(fields)).map_err(|err| {
+                        HostError::Invalid(format!("invalid transfer abort payload: {err}"))
+                    })?;
+                let receipt = abort(ctx, managed, cmd).await?;
+                serde_json::to_value(receipt)
+                    .map_err(|_| HostError::Unavailable("transfer receipt cannot encode".into()))
+            }
+            _ => Err(HostError::Invalid(
+                "memory_transfer apply requires action: prepare, apply, or abort".into(),
+            )),
+        }
+    }
+}
+
 async fn plan(
-    State(state): State<MemoryRouteState>,
-    headers: HeaderMap,
-    Json(selection): Json<Selection>,
-) -> Result<Json<TransferPlan>> {
-    state.ctx.auth().require(&headers, Scope::Read)?;
-    state.ctx.auth().require(&headers, Scope::Resources)?;
+    ctx: &KernelContext,
+    managed: &ManagedMemory,
+    selection: Selection,
+) -> Result<TransferPlan> {
     scope(&selection.scope)?;
-    let source = backend(&state.ctx, selection.source).await?;
-    let target = backend(&state.ctx, selection.target).await?;
+    let source = backend(ctx, selection.source).await?;
+    let target = backend(ctx, selection.target).await?;
     let names = [
         source
             .get("namespace")
@@ -77,37 +184,31 @@ async fn plan(
             .ok_or(HostError::NotFound)?
             .into(),
     ];
-    let provider = state.managed.provider.clone();
+    let provider = managed.provider.clone();
     provider
-        .ensure_quiescent(state.ctx.store(), &names)
+        .ensure_quiescent(ctx.store(), &names)
         .await
         .map_err(memory_error)?;
-    let permit = state
-        .ctx
-        .acquire_management_permit("memory management")
-        .await?;
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            provider
-                .plan_transfer(&source, &target)
-                .map_err(memory_error)
-        })
-        .await
-        .map_err(|_| HostError::Unavailable("memory transfer planner failed".into()))??,
-    ))
+    let permit = ctx.acquire_management_permit("memory management").await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        provider
+            .plan_transfer(&source, &target)
+            .map_err(memory_error)
+    })
+    .await
+    .map_err(|_| HostError::Unavailable("memory transfer planner failed".into()))?
 }
 
 async fn prepare(
-    State(state): State<MemoryRouteState>,
-    headers: HeaderMap,
-    Json(command): Json<Prepare>,
-) -> Result<Json<TransferReceipt>> {
-    state.ctx.auth().require(&headers, Scope::Resources)?;
+    ctx: &KernelContext,
+    managed: &ManagedMemory,
+    command: Prepare,
+) -> Result<TransferReceipt> {
     scope(&command.scope)?;
-    let source = backend(&state.ctx, command.source).await?;
-    let target = backend(&state.ctx, command.target).await?;
-    let provider = state.managed.provider.clone();
+    let source = backend(ctx, command.source).await?;
+    let target = backend(ctx, command.target).await?;
+    let provider = managed.provider.clone();
     let id = command.command_id.clone();
     let read = provider.clone();
     let lookup = id.clone();
@@ -121,7 +222,7 @@ async fn prepare(
     {
         provider
             .ensure_quiescent(
-                state.ctx.store(),
+                ctx.store(),
                 &[
                     source
                         .get("namespace")
@@ -138,10 +239,7 @@ async fn prepare(
             .await
             .map_err(memory_error)?;
     }
-    let permit = state
-        .ctx
-        .acquire_management_permit("memory management")
-        .await?;
+    let permit = ctx.acquire_management_permit("memory management").await?;
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         provider
@@ -153,26 +251,23 @@ async fn prepare(
     // Keep physical leases through the final observed boundary. Dropping an
     // HTTP caller keeps the durable preparing fence, never reopens a source.
     drop(prepared);
-    let provider = state.managed.provider.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            provider
-                .transfer(&command.command_id)
-                .map_err(memory_error)?
-                .ok_or(HostError::NotFound)
-        })
-        .await
-        .map_err(|_| HostError::Unavailable("memory transfer read failed".into()))??,
-    ))
+    let provider = managed.provider.clone();
+    tokio::task::spawn_blocking(move || {
+        provider
+            .transfer(&command.command_id)
+            .map_err(memory_error)?
+            .ok_or(HostError::NotFound)
+    })
+    .await
+    .map_err(|_| HostError::Unavailable("memory transfer read failed".into()))?
 }
 
-async fn apply(
-    State(state): State<MemoryRouteState>,
-    headers: HeaderMap,
-    Json(command): Json<Command>,
-) -> Result<Json<TransferReceipt>> {
-    state.ctx.auth().require(&headers, Scope::Resources)?;
-    let provider = state.managed.provider.clone();
+async fn apply_transfer(
+    ctx: &KernelContext,
+    managed: &ManagedMemory,
+    command: Command,
+) -> Result<TransferReceipt> {
+    let provider = managed.provider.clone();
     let read = provider.clone();
     let id = command.command_id.clone();
     let status = tokio::task::spawn_blocking(move || {
@@ -186,14 +281,11 @@ async fn apply(
     let names = [status.plan.source.clone(), status.plan.target.clone()];
     if !terminal {
         provider
-            .ensure_quiescent(state.ctx.store(), &names)
+            .ensure_quiescent(ctx.store(), &names)
             .await
             .map_err(memory_error)?;
     }
-    let permit = state
-        .ctx
-        .acquire_management_permit("memory management")
-        .await?;
+    let permit = ctx.acquire_management_permit("memory management").await?;
     let resume = provider.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -205,58 +297,40 @@ async fn apply(
     .map_err(|_| HostError::Unavailable("memory transfer recovery failed".into()))??;
     if !terminal {
         provider
-            .ensure_quiescent(state.ctx.store(), &names)
+            .ensure_quiescent(ctx.store(), &names)
             .await
             .map_err(memory_error)?;
     }
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            provider.publish_transfer(prepared).map_err(memory_error)
-        })
+    tokio::task::spawn_blocking(move || provider.publish_transfer(prepared).map_err(memory_error))
         .await
-        .map_err(|_| HostError::Unavailable("memory transfer commit failed".into()))??,
-    ))
+        .map_err(|_| HostError::Unavailable("memory transfer commit failed".into()))?
 }
 
 async fn abort(
-    State(state): State<MemoryRouteState>,
-    headers: HeaderMap,
-    Json(command): Json<Command>,
-) -> Result<Json<TransferReceipt>> {
-    state.ctx.auth().require(&headers, Scope::Resources)?;
-    let permit = state
-        .ctx
-        .acquire_management_permit("memory management")
-        .await?;
-    let provider = state.managed.provider.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            provider
-                .abort_transfer(&command.command_id, &command.fingerprint)
-                .map_err(memory_error)
-        })
-        .await
-        .map_err(|_| HostError::Unavailable("memory transfer abort failed".into()))??,
-    ))
+    ctx: &KernelContext,
+    managed: &ManagedMemory,
+    command: Command,
+) -> Result<TransferReceipt> {
+    let permit = ctx.acquire_management_permit("memory management").await?;
+    let provider = managed.provider.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        provider
+            .abort_transfer(&command.command_id, &command.fingerprint)
+            .map_err(memory_error)
+    })
+    .await
+    .map_err(|_| HostError::Unavailable("memory transfer abort failed".into()))?
 }
 
-async fn status(
-    State(state): State<MemoryRouteState>,
-    headers: HeaderMap,
-    Path(command): Path<String>,
-) -> Result<Json<TransferReceipt>> {
-    state.ctx.auth().require(&headers, Scope::Read)?;
-    state.ctx.auth().require(&headers, Scope::Resources)?;
-    let provider = state.managed.provider.clone();
-    Ok(Json(
-        tokio::task::spawn_blocking(move || {
-            provider
-                .transfer(&command)
-                .map_err(memory_error)?
-                .ok_or(HostError::NotFound)
-        })
-        .await
-        .map_err(|_| HostError::Unavailable("memory transfer read failed".into()))??,
-    ))
+async fn status(managed: &ManagedMemory, command: String) -> Result<TransferReceipt> {
+    let provider = managed.provider.clone();
+    tokio::task::spawn_blocking(move || {
+        provider
+            .transfer(&command)
+            .map_err(memory_error)?
+            .ok_or(HostError::NotFound)
+    })
+    .await
+    .map_err(|_| HostError::Unavailable("memory transfer read failed".into()))?
 }

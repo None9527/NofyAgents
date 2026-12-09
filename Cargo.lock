@@ -1651,6 +1651,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -1739,23 +1740,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "nofy-agent-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "nofy-agent-client",
- "nofy-tty-utils",
- "reqwest 0.12.24",
- "rmcp",
- "serde_json",
- "tokio",
- "tokio-util",
- "url",
 ]
 
 [[package]]
@@ -1789,6 +1775,7 @@ dependencies = [
  "fs2",
  "jsonschema",
  "nofy-fs",
+ "nofy-protocol",
  "rustix",
  "serde",
  "serde_json",
@@ -1825,6 +1812,7 @@ dependencies = [
 name = "nofy-cli"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -1835,7 +1823,6 @@ dependencies = [
  "libc",
  "nofy-agent-client",
  "nofy-agent-host",
- "nofy-agent-mcp",
  "nofy-agent-project",
  "nofy-agent-runtime",
  "nofy-fs",
@@ -1853,6 +1840,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "url",
  "uuid",
  "zeroize",
 ]
@@ -1950,8 +1938,8 @@ dependencies = [
  "flate2",
  "fs2",
  "futures",
+ "jsonschema",
  "libc",
- "nofy-agent-client",
  "nofy-agent-eval",
  "nofy-agent-host",
  "nofy-agent-modules",

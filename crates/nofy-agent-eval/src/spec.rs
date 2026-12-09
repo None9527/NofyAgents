@@ -554,6 +554,8 @@ pub struct EvalRunRequest {
     pub use_baseline_cache: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl EvalRunRequest {
@@ -569,6 +571,9 @@ impl EvalRunRequest {
         }
         if let Some(id) = &self.eval_id {
             bounded_identifier(id, "eval_id")?;
+        }
+        if let Some(key) = &self.idempotency_key {
+            bounded_identifier(key, "idempotency_key")?;
         }
         bounded_identifier(&self.system, "system")?;
         bounded_identifier(&self.program, "program")?;
@@ -605,6 +610,8 @@ pub struct GatePromoteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<nofy_protocol::ExactU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<EvalRunRequest>,
@@ -614,6 +621,8 @@ pub struct GatePromoteRequest {
     pub guard_program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_thresholds: Option<EvalThresholds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl GatePromoteRequest {
@@ -633,6 +642,16 @@ impl GatePromoteRequest {
         }
         if let Some(id) = &self.gate_id {
             bounded_identifier(id, "gate_id")?;
+        }
+        if let Some(key) = &self.idempotency_key {
+            bounded_identifier(key, "idempotency_key")?;
+        }
+        if let (Some(rev), Some(generation)) = (self.expected_revision, self.expected_generation)
+            && rev.value() != generation
+        {
+            return Err(EvalError::Invalid(
+                "conflicting expected_revision and expected_generation".into(),
+            ));
         }
         bounded_identifier(&self.system, "system")?;
         validate_release_digest(&self.candidate_release, "candidate_release")?;

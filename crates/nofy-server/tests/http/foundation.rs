@@ -99,32 +99,38 @@ fn package_system(root: &std::path::Path, service: &str) -> Value {
         .put_json(&source.declaration.clone(), &declaration)
         .unwrap();
     let built = build(&store.hydrate(&source).unwrap(), &kinds).unwrap();
-    serde_json::from_str::<Value>(built["deployment_json"].as_str().unwrap()).unwrap()["system"]
-        .clone()
+    built["document"].clone()
 }
 async fn answer(server: &Serving, root: &str, value: Value) -> Value {
     let recovery = read_humans(server, root).await;
-    assert_eq!(
-        recovery["targets"].as_array().unwrap().len(),
-        1,
-        "{recovery}"
-    );
-    let target = &recovery["targets"][0];
-    let mut command = target["command"].clone();
-    assert_eq!(command["kind"], "human");
-    assert_eq!(command["workflow_path"].as_array().unwrap().len(), 1);
-    assert!(!command["expected_request"].is_null());
+    let gates = recovery["human_gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 1, "{recovery}");
+    let target = &gates[0];
+    let gate_id = target["gate_id"].as_str().unwrap().to_owned();
+    assert!(!target["expected_request"].is_null());
     let validator = jsonschema_for_answer(&target["response_schema"], &value);
     assert!(validator);
-    command["value"] = value;
     let id = format!("answer-{root}");
-    let action = json!({"run_id":root,"command_id":id,"command":command});
-    post(server, "/api/v1/actions", action.clone()).await;
-    let receipt = action_result(server, &id).await;
+    let action = json!({
+        "action": "human",
+        "gate_id": gate_id,
+        "value": value,
+        "idempotency_key": id
+    });
+    post(
+        server,
+        &format!("/api/v1/runs/{root}/control"),
+        action.clone(),
+    )
+    .await;
+    let receipt = action_result(server, root, &id).await;
     assert!(receipt["error"].is_null(), "{receipt}");
-    assert_eq!(post(server, "/api/v1/actions", action).await, receipt);
+    assert_eq!(
+        post(server, &format!("/api/v1/runs/{root}/control"), action).await["record"],
+        receipt
+    );
     assert!(
-        read_humans(server, root).await["targets"]
+        read_humans(server, root).await["human_gates"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -135,7 +141,7 @@ async fn read_humans(server: &Serving, root: &str) -> Value {
     let (status, body) = request(
         server,
         reqwest::Method::GET,
-        &format!("/api/v1/runs/{root}/recovery/humans"),
+        &format!("/api/v1/runs/{root}?view=recovery"),
         VIEW,
         Value::Null,
     )
@@ -185,7 +191,7 @@ async fn shipped_human_and_escalation_packages_resume_only_remaining_real_effect
     let host = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
     let document = package_system(directory.path(), &service.url);
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"]
+    let release = publish_doc(&server, document).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -201,7 +207,7 @@ async fn shipped_human_and_escalation_packages_resume_only_remaining_real_effect
         post(&server, "/api/v1/runs", json!({"run_id":id,"thread_id":id,"system":"foundation-system","release":release,"program":program})).await;
         let state = outcome(&server, id).await;
         assert_eq!(
-            state["execution"]["status"],
+            state["status"],
             if id == "plain" { "completed" } else { "paused" },
             "{state}"
         );
@@ -220,7 +226,7 @@ async fn shipped_human_and_escalation_packages_resume_only_remaining_real_effect
         ),
     ] {
         let state = answer(&server, root, reply).await;
-        assert_eq!(state["execution"]["status"], "completed", "{state}");
+        assert_eq!(state["status"], "completed", "{state}");
     }
     assert_eq!(
         narrow.load(Ordering::SeqCst),
@@ -253,48 +259,42 @@ async fn human_recovery_discovers_direct_and_nested_frozen_paths_without_client_
     let directory = tempfile::tempdir().unwrap();
     let host = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", document).await["bundle"]["digest"]
+    let release = publish_doc(&server, document).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 3).await.unwrap() });
-    for (program, path_length) in [("direct", 0), ("module", 1), ("nested", 2)] {
+    for program in ["direct", "module", "nested"] {
         post(
             &server,
             "/api/v1/runs",
             human::run(&release, program, program),
         )
         .await;
-        assert_eq!(
-            outcome(&server, program).await["execution"]["status"],
-            "paused"
-        );
+        assert_eq!(outcome(&server, program).await["status"], "paused");
         let page = read_humans(&server, program).await;
-        let target = &page["targets"][0];
-        assert_eq!(page["targets"].as_array().unwrap().len(), 1, "{page}");
+        let gates = page["human_gates"].as_array().unwrap();
+        assert_eq!(gates.len(), 1, "{page}");
+        let target = &gates[0];
         assert_eq!(target["response_schema"], json!({"type":"boolean"}));
-        let mut command = target["command"].clone();
-        assert_eq!(
-            command["workflow_path"].as_array().unwrap().len(),
-            path_length,
-            "{page}"
-        );
-        assert_eq!(command["expected_request"], json!({"question":"continue"}));
-        command["value"] = json!(true);
+        assert_eq!(target["expected_request"], json!({"question":"continue"}));
+        let gate_id = target["gate_id"].as_str().unwrap();
         let id = format!("template-{program}");
         post(
             &server,
-            "/api/v1/actions",
-            json!({"run_id":program,"command_id":id,"command":command}),
+            &format!("/api/v1/runs/{program}/control"),
+            json!({
+                "action": "human",
+                "gate_id": gate_id,
+                "value": true,
+                "idempotency_key": id
+            }),
         )
         .await;
-        assert!(action_result(&server, &id).await["error"].is_null());
-        assert_eq!(
-            outcome(&server, program).await["execution"]["status"],
-            "completed"
-        );
+        assert!(action_result(&server, program, &id).await["error"].is_null());
+        assert_eq!(outcome(&server, program).await["status"], "completed");
     }
     assert_eq!(effects.load(Ordering::SeqCst), 6);
     stop.cancel();

@@ -89,11 +89,11 @@ async fn cancellation_and_timeout_reap_real_confined_processes_and_scratch() {
     let signal = stop.clone();
     let worker = tokio::spawn(async move { kernel.run_worker(signal, 1).await.unwrap() });
     for (name, timeout) in [("cancel", 60000), ("timeout", 8000)] {
-        let imported = post(&server, "/api/v1/import", sleeping(&installed, timeout)).await;
+        let imported = publish_doc(&server, sleeping(&installed, timeout)).await;
         post(
             &server,
             "/api/v1/runs",
-            run(imported["bundle"]["digest"].as_str().unwrap(), name),
+            run(imported["release"].as_str().unwrap(), name),
         )
         .await;
         let pid = process_pid(dir.path()).await;
@@ -101,14 +101,14 @@ async fn cancellation_and_timeout_reap_real_confined_processes_and_scratch() {
         if name == "cancel" {
             post(
                 &server,
-                &format!("/api/v1/runs/{name}/cancel"),
-                json!({"command_id":"cancel-loader"}),
+                &format!("/api/v1/runs/{name}/control"),
+                json!({"action": "cancel", "idempotency_key": "cancel-loader"}),
             )
             .await;
         }
         let result = outcome(&server, name).await;
         if name == "cancel" {
-            assert_eq!(result["execution"]["status"], "cancelled", "{result}");
+            assert_eq!(result["status"], "cancelled", "{result}");
         } else {
             assert!(
                 output(&result)["error"]
@@ -147,8 +147,8 @@ async fn parent_exit_fixture() {
         .control()
         .prepare(serde_json::from_value(source.clone()).unwrap())
         .unwrap();
-    let imported = post(&server, "/api/v1/import", source).await;
-    let release = imported["bundle"]["digest"].as_str().unwrap();
+    let imported = publish_doc(&server, source).await;
+    let release = imported["release"].as_str().unwrap();
     tokio::fs::write(directory.join("fixture-release"), release)
         .await
         .unwrap();
@@ -197,23 +197,36 @@ async fn parent_death_kills_helper_and_recovery_requires_evidence_without_redisp
     let stop = CancellationToken::new();
     let signal = stop.clone();
     let worker = tokio::spawn(async move { kernel.run_worker(signal, 1).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "root").await["execution"]["status"],
-        "paused"
-    );
+    assert_eq!(outcome(&server, "root").await["status"], "paused");
     let pending = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/root/recovery/root",
+        "/api/v1/runs/root?view=recovery",
         VIEW,
         Value::Null,
     )
     .await
-    .1;
+    .1["reconciliation"]["root_tool"]
+        .clone();
     assert_eq!(pending["call"]["name"], "compute");
     let evidence = json!({"error":"confined process terminated after its parent exited","pid":pid});
-    post(&server,"/api/v1/actions",json!({"command_id":"process-exit-proof","run_id":"root","command":{"kind":"reconcile_root_tool","receipt":{"model_sequence":pending["model_sequence"],"call":pending["call"],"result":evidence,"is_error":true}}})).await;
-    let settled = action_result(&server, "process-exit-proof").await;
+    post(
+        &server,
+        "/api/v1/runs/root/control",
+        json!({
+            "action": "reconcile",
+            "reconcile_kind": "root_tool",
+            "idempotency_key": "process-exit-proof",
+            "receipt": {
+                "model_sequence": pending["model_sequence"],
+                "call": pending["call"],
+                "result": evidence,
+                "is_error": true
+            }
+        }),
+    )
+    .await;
+    let settled = action_result(&server, "root", "process-exit-proof").await;
     assert!(settled["error"].is_null(), "{settled}");
     let finished = outcome(&server, "root").await;
     assert_eq!(
@@ -222,10 +235,7 @@ async fn parent_death_kills_helper_and_recovery_requires_evidence_without_redisp
     );
     let release = std::fs::read_to_string(dir.path().join("fixture-release")).unwrap();
     post(&server, "/api/v1/runs", run(&release, "root")).await;
-    assert_eq!(
-        finished["execution"],
-        outcome(&server, "root").await["execution"]
-    );
+    assert_eq!(finished, outcome(&server, "root").await);
     assert_eq!(process_pid(dir.path()).await, pid);
     assert_eq!(
         std::fs::read_dir(dir.path().join("loader/scratch"))
@@ -251,12 +261,22 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
     let pid = child.id().unwrap();
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
     let hash = Sha256::digest(std::fs::read(&exe).unwrap());
-    post(&server, "/api/v1/runtimes/probe", json!({})).await;
+    post(
+        &server,
+        "/api/v1/resources/inspect",
+        json!({"kind": "runtimes"}),
+    )
+    .await;
     let installed = local_runtime();
     let mut releases = Vec::new();
     let mut final_source = Value::Null;
     for (version, factor) in [("one", 2), ("two", 3)] {
-        let tool = post(&server, "/api/v1/artifacts", package(factor)).await;
+        let tool = post(
+            &server,
+            "/api/v1/resources/apply",
+            json!({"kind": "artifacts", "payload": package(factor)}),
+        )
+        .await;
         let mut source = document(&installed, json!({"digest":tool["digest"]}));
         let mut chat = serde_json::to_value(super::super::document(&provider.url)).unwrap();
         source["modules"]
@@ -275,8 +295,8 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
         ]);
         chat["programs"]["chat"]["definition"]["hooks"] = json!([r("before-model")]);
         source["programs"]["chat"] = chat["programs"]["chat"].clone();
-        let imported = post(&server, "/api/v1/import", source.clone()).await;
-        let release = imported["bundle"]["digest"].as_str().unwrap().to_owned();
+        let imported = publish_doc(&server, source.clone()).await;
+        let release = imported["release"].as_str().unwrap().to_owned();
         post(
             &server,
             "/api/v1/runs",
@@ -291,8 +311,7 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
         chat_run["system"] = json!("artifact-system");
         post(&server, "/api/v1/runs", chat_run).await;
         assert_eq!(
-            outcome(&server, &format!("hook-{version}")).await["execution"]["outcome"]["Completed"]
-                ["output"],
+            completed_output(&outcome(&server, &format!("hook-{version}")).await),
             format!("external hook {version}")
         );
         assert_eq!(child.id(), Some(pid));
@@ -313,10 +332,7 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
     drop(server);
     let (server, mut child) = binary(dir.path(), Some(&source)).await;
     post(&server, "/api/v1/runs", run(&releases[0], "binary-old")).await;
-    assert_eq!(
-        original["execution"],
-        outcome(&server, "binary-old").await["execution"]
-    );
+    assert_eq!(original, outcome(&server, "binary-old").await);
     post(&server, "/api/v1/runs", run(&releases[1], "file-entry")).await;
     assert_eq!(output(&outcome(&server, "file-entry").await)["result"], 21);
     assert_eq!(requests.lock().unwrap().len(), 2);

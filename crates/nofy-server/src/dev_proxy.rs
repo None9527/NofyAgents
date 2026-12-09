@@ -400,6 +400,7 @@ pub async fn bind(
     });
 
     let local_routes = Router::new()
+        .route("/healthz", get(healthz))
         .route("/local/bootstrap", post(local_bootstrap))
         .route("/local/session", get(local_session))
         .route("/local/logout", post(local_logout))
@@ -450,6 +451,14 @@ impl DevProxy {
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
     }
+}
+
+async fn healthz() -> Response {
+    let mut response = Json(json!({ "status": "ok" })).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn local_bootstrap(
@@ -728,40 +737,22 @@ fn conversation_route(method: &Method, path: &str) -> bool {
         (method, segments.as_slice()),
         (
             &Method::GET,
-            ["access"
-                | "protocol"
-                | "systems"
-                | "sessions"
-                | "modules"
-                | "module-repositories"
-                | "module-packages"]
+            ["protocol" | "sessions" | "runs" | "releases" | "packages"]
                 | ["workspace", "changes"]
-                | ["systems", _, "active"]
-                | ["releases", _, "programs"]
-                | ["sessions" | "actions" | "runs", _]
-                | ["sessions", _, "turns" | "tree"]
-                | ["sessions", _, "commands" | "turns", _]
-                | ["runs", _, "approvals" | "events" | "stream"]
-                | ["runs", _, "recovery", "humans"]
-                | ["runs", _, "inputs", _]
-                | ["module-repositories", _]
-                | ["module-packages", _]
-                | ["module-repositories", _, "packages", _, _]
+                | ["sessions" | "runs" | "releases", _]
+                | ["runs", _, "wait" | "stream"]
+                | ["packages", "repos"]
+                | ["packages", _, _, _]
         ) | (
             &Method::POST,
-            ["sessions", "start" | "fork"]
-                | ["sessions", _, "turns" | "archive" | "unarchive"]
-                | ["runs", _, "inputs" | "cancel" | "approvals"]
-                | [
-                    "work",
-                    "list" | "inspect" | "targets" | "start" | "wait" | "control"
-                ]
-                | ["actions"]
-                | ["modules", "dependencies"]
-                | ["module-repositories", _, "packages" | "sync"]
-                | ["module-repositories", _, "packages", _, _, "yank"]
-        ) | (&Method::PATCH, ["sessions", _, "metadata"])
-            | (&Method::PUT | &Method::DELETE, ["module-repositories", _])
+            ["schema" | "runs"]
+                | ["sessions", "send" | "branch"]
+                | ["sessions", _, "mutate"]
+                | ["runs", _, "inputs" | "control"]
+                | ["packages", "init"]
+                | ["packages", "repos", _]
+                | ["packages", "repos", _, "publish"]
+        )
     )
 }
 
@@ -863,36 +854,40 @@ mod tests {
     }
 
     #[test]
-    fn conversation_route_allows_repository_sync_and_blocks_traversal_and_retired_composer() {
+    fn conversation_route_allows_v2_packages_and_blocks_traversal_and_retired_routes() {
         assert!(conversation_route(
             &Method::POST,
-            "/api/v1/module-repositories/nofy/sync"
+            "/api/v1/packages/repos/nofy"
+        ));
+        assert!(conversation_route(
+            &Method::POST,
+            "/api/v1/packages/repos/nofy/publish"
         ));
         assert!(!conversation_route(
             &Method::POST,
-            "/api/v1/module-repositories/../sync"
+            "/api/v1/packages/repos/../publish"
         ));
         assert!(!conversation_route(
             &Method::GET,
-            "/api/v1/module-repositories//sync"
+            "/api/v1/packages/repos//publish"
         ));
         // Percent-encoded dot-segments, separators, null/control bytes, and malformed escapes
         // must be rejected before WHATWG URL parsing can collapse them onto forbidden routes.
         for bad in [
-            "/api/v1/module-repositories/%2e%2e/packages/%2e%2e/catalog",
-            "/api/v1/module-repositories/%2E%2e/packages/%2e%2E/projects",
-            "/api/v1/module-repositories/.%2e/packages/%2e./presets",
-            "/api/v1/systems/%2e%2e/active",
-            "/api/v1/systems/%2e/active",
-            "/api/v1/sessions/sess%2f1/tree",
-            "/api/v1/sessions/sess%2F1/tree",
-            "/api/v1/sessions/sess%5c1/tree",
-            "/api/v1/sessions/sess%5C1/tree",
-            "/api/v1/sessions/sess%00/tree",
-            "/api/v1/sessions/sess%0a/tree",
-            "/api/v1/sessions/sess%2/tree",
-            "/api/v1/sessions/sess%zz/tree",
-            "/api/v1/runs/run%2e%2e/events",
+            "/api/v1/packages/%2e%2e/demo/%2e%2e",
+            "/api/v1/packages/%2E%2e/demo/%2e%2E",
+            "/api/v1/packages/.%2e/demo/%2e.",
+            "/api/v1/releases/%2e%2e",
+            "/api/v1/releases/%2e",
+            "/api/v1/sessions/sess%2f1",
+            "/api/v1/sessions/sess%2F1",
+            "/api/v1/sessions/sess%5c1",
+            "/api/v1/sessions/sess%5C1",
+            "/api/v1/sessions/sess%00",
+            "/api/v1/sessions/sess%0a",
+            "/api/v1/sessions/sess%2",
+            "/api/v1/sessions/sess%zz",
+            "/api/v1/runs/run%2e%2e/wait",
         ] {
             assert!(
                 !conversation_route(&Method::GET, bad),
@@ -910,65 +905,73 @@ mod tests {
         // Literal dots inside package versions or dotted identifiers remain allowed.
         assert!(conversation_route(
             &Method::GET,
-            "/api/v1/module-repositories/demo.repo/packages/demo.pkg/1.2.3"
+            "/api/v1/packages/demo.repo/demo.pkg/1.2.3"
         ));
-        let valid_uri: Uri = "/api/v1/module-repositories/demo.repo/packages/demo.pkg/1.2.3?raw=1"
+        let valid_uri: Uri = "/api/v1/packages/demo.repo/demo.pkg/1.2.3?include_source=true"
             .parse()
             .unwrap();
         let built = build_upstream_url("http://127.0.0.1:7331", &Method::GET, &valid_uri).unwrap();
         assert_eq!(
             built.as_str(),
-            "http://127.0.0.1:7331/api/v1/module-repositories/demo.repo/packages/demo.pkg/1.2.3?raw=1"
+            "http://127.0.0.1:7331/api/v1/packages/demo.repo/demo.pkg/1.2.3?include_source=true"
         );
-        // Retired composer routes must not be forwarded.
+        // Retired v1 routes must not be forwarded.
         assert!(!conversation_route(&Method::GET, "/api/v1/composer/models"));
         assert!(!conversation_route(&Method::POST, "/api/v1/composer/model"));
+        assert!(!conversation_route(&Method::GET, "/api/v1/access"));
+        assert!(!conversation_route(&Method::GET, "/api/v1/systems"));
+        assert!(!conversation_route(
+            &Method::GET,
+            "/api/v1/module-repositories"
+        ));
     }
 
     #[test]
-    fn conversation_route_allows_systems_work_and_session_branches_and_blocks_privileged_routes() {
-        assert!(conversation_route(&Method::GET, "/api/v1/systems"));
+    fn conversation_route_allows_v2_runs_and_sessions_and_blocks_privileged_routes() {
+        assert!(conversation_route(&Method::GET, "/api/v1/protocol"));
+        assert!(conversation_route(&Method::POST, "/api/v1/schema"));
+        assert!(conversation_route(&Method::GET, "/api/v1/releases"));
+        assert!(conversation_route(&Method::GET, "/api/v1/releases/rel-1"));
         assert!(conversation_route(
             &Method::GET,
-            "/api/v1/systems/demo/active"
+            "/api/v1/workspace/changes"
         ));
-        assert!(!conversation_route(
-            &Method::GET,
-            "/api/v1/systems/../active"
-        ));
-        assert!(!conversation_route(
-            &Method::GET,
-            "/api/v1/systems/demo/history"
-        ));
-
-        for op in ["list", "inspect", "targets", "start", "wait", "control"] {
-            assert!(
-                conversation_route(&Method::POST, &format!("/api/v1/work/{op}")),
-                "expected work.{op} to be allowed"
-            );
-            assert!(
-                !conversation_route(&Method::GET, &format!("/api/v1/work/{op}")),
-                "work.{op} must require POST"
-            );
-        }
-        assert!(!conversation_route(&Method::POST, "/api/v1/work/unknown"));
-
-        assert!(conversation_route(&Method::POST, "/api/v1/sessions/fork"));
+        assert!(conversation_route(&Method::POST, "/api/v1/sessions/send"));
+        assert!(conversation_route(&Method::POST, "/api/v1/sessions/branch"));
         assert!(conversation_route(
-            &Method::GET,
-            "/api/v1/sessions/sess-1/tree"
+            &Method::POST,
+            "/api/v1/sessions/sess-1/mutate"
         ));
+        assert!(conversation_route(&Method::GET, "/api/v1/sessions/sess-1"));
+        assert!(conversation_route(&Method::POST, "/api/v1/runs"));
+        assert!(conversation_route(&Method::GET, "/api/v1/runs"));
+        assert!(conversation_route(&Method::GET, "/api/v1/runs/r1"));
+        assert!(conversation_route(&Method::GET, "/api/v1/runs/r1/wait"));
+        assert!(conversation_route(&Method::GET, "/api/v1/runs/_/wait"));
+        assert!(conversation_route(&Method::GET, "/api/v1/runs/r1/stream"));
+        assert!(conversation_route(&Method::POST, "/api/v1/runs/r1/inputs"));
+        assert!(conversation_route(&Method::POST, "/api/v1/runs/r1/control"));
         assert!(!conversation_route(
             &Method::GET,
-            "/api/v1/sessions/../tree"
+            "/api/v1/sessions/../mutate"
         ));
 
         for (method, path) in [
-            (Method::GET, "/api/v1/catalog"),
-            (Method::POST, "/api/v1/import"),
-            (Method::POST, "/api/v1/publish"),
-            (Method::POST, "/api/v1/apply"),
-            (Method::PUT, "/api/v1/drafts/demo"),
+            (Method::POST, "/api/v1/releases/deploy"),
+            (Method::POST, "/api/v1/releases/check"),
+            (Method::GET, "/api/v1/projects"),
+            (Method::POST, "/api/v1/projects"),
+            (Method::POST, "/api/v1/resources/inspect"),
+            (Method::POST, "/api/v1/resources/apply"),
+            (Method::POST, "/api/v1/policy/inspect"),
+            (Method::POST, "/api/v1/policy/grants/g1/revoke"),
+            (Method::GET, "/api/v1/credentials"),
+            (Method::PUT, "/api/v1/credentials/k1"),
+            (Method::DELETE, "/api/v1/credentials/k1"),
+            (Method::POST, "/api/v1/packages/admin"),
+            (Method::POST, "/api/v1/terminal"),
+            (Method::POST, "/api/v1/evals"),
+            (Method::POST, "/api/v1/gates"),
         ] {
             assert!(
                 !conversation_route(&method, path),

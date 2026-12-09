@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn idle_preflight_observes_failure_committed_while_waiting_for_task_journal() {
     let context = RunContext::new("parent-thread", "root");
-    let (scope, owner) = Scope::open(&context, None, "fixture").await.unwrap();
+    let (scope, owner) = Scope::open(&context, None, "fixture", None).await.unwrap();
     let mut journal = scope.shared.journal.lock().await;
     let idle = scope.has_running();
     tokio::pin!(idle);

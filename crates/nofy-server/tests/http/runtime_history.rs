@@ -20,7 +20,7 @@ async fn closed(server: &Serving, id: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let view = outcome(server, id).await;
-            if view["run"]["status"] == "closed" {
+            if view["job_status"] == "closed" {
                 return view;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -38,9 +38,13 @@ async fn plan(server: &Serving, release: &str, reverse: bool) -> Value {
             let (status, value) = request(
                 server,
                 reqwest::Method::POST,
-                "/api/v1/runtime/storage/plan",
+                "/api/v1/resources/inspect",
                 ADMIN,
-                selection(release, reverse),
+                json!({
+                    "kind": "runtime_storage",
+                    "action": "plan",
+                    "params": selection(release, reverse)
+                }),
             )
             .await;
             if status == 200 {
@@ -55,15 +59,20 @@ async fn plan(server: &Serving, release: &str, reverse: bool) -> Value {
     .unwrap()
 }
 async fn prepare(server: &Serving, release: &str, reverse: bool, id: &str, plan: &Value) -> Value {
-    let mut body = selection(release, reverse);
-    body["command_id"] = json!(id);
-    body["fingerprint"] = plan["fingerprint"].clone();
+    let mut payload = selection(release, reverse);
+    payload["command_id"] = json!(id);
+    payload["fingerprint"] = plan["fingerprint"].clone();
+    let body = json!({
+        "kind": "runtime_storage",
+        "action": "prepare",
+        "payload": payload
+    });
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let (status, value) = request(
                 server,
                 reqwest::Method::POST,
-                "/api/v1/runtime/storage/prepare",
+                "/api/v1/resources/apply",
                 ADMIN,
                 body.clone(),
             )
@@ -82,10 +91,10 @@ async fn prepare(server: &Serving, release: &str, reverse: bool, id: &str, plan:
 async fn current(server: &Serving) -> Value {
     let (status, value) = request(
         server,
-        reqwest::Method::GET,
-        "/api/v1/runtime/storage",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({"kind": "runtime_storage", "action": "status"}),
     )
     .await;
     assert_eq!(status, 200, "{value}");
@@ -107,7 +116,7 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     let other = host.store().clone();
     let server = serve(host.router()).await;
     let doc = source(&dir.path().join("external"));
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"]
+    let release = publish_doc(&server, doc).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -138,8 +147,12 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     assert!(host.store().managed_run("blocked").await.unwrap().is_none());
     let moved = post(
         &server,
-        "/api/v1/runtime/storage/apply",
-        command("move", &first),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "runtime_storage",
+            "action": "apply",
+            "payload": command("move", &first)
+        }),
     )
     .await;
     assert_eq!(moved["phase"], "completed");
@@ -150,7 +163,7 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     assert_eq!(inspect_snapshot(&external).unwrap(), original);
     let (stop, worker) = start(&host);
     let finished = closed(&server, "queued-original").await;
-    assert_eq!(finished["execution"]["status"], "completed");
+    assert_eq!(finished["status"], "completed");
     let budget = rusqlite::Connection::open(&external)
         .unwrap()
         .query_row("SELECT COUNT(*) FROM agent_runtime_budget_roots", [], |r| {
@@ -162,8 +175,12 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     prepare(&server, &release, true, "reverse", &latest).await;
     post(
         &server,
-        "/api/v1/runtime/storage/apply",
-        command("reverse", &latest),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "runtime_storage",
+            "action": "apply",
+            "payload": command("reverse", &latest)
+        }),
     )
     .await;
     let returned = host.store().path().unwrap();
@@ -177,7 +194,7 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/queued-original",
+            "/api/v1/runs/queued-original?view=result",
             ADMIN,
             Value::Null
         )
@@ -192,14 +209,18 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     )
     .await;
     assert_eq!(
-        outcome(&server, "after-reverse").await["execution"]["status"],
+        outcome(&server, "after-reverse").await["status"],
         "completed"
     );
     assert_eq!(
         post(
             &server,
-            "/api/v1/runtime/storage/apply",
-            command("move", &first)
+            "/api/v1/resources/apply",
+            json!({
+                "kind": "runtime_storage",
+                "action": "apply",
+                "payload": command("move", &first)
+            })
         )
         .await,
         moved
@@ -222,22 +243,17 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let host = unbound_host(&dir.path().join("host"), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(
-        &server,
-        "/api/v1/import",
-        source(&dir.path().join("external")),
-    )
-    .await["bundle"]["digest"]
+    let release = publish_doc(&server, source(&dir.path().join("external"))).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
     assert_eq!(
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/runtime/storage",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null
+            json!({"kind": "runtime_storage", "action": "status"})
         )
         .await
         .0,
@@ -247,9 +263,13 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runtime/storage/plan",
+            "/api/v1/resources/inspect",
             VIEW,
-            selection(&release, false)
+            json!({
+                "kind": "runtime_storage",
+                "action": "plan",
+                "params": selection(&release, false)
+            })
         )
         .await
         .0,
@@ -261,9 +281,13 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runtime/storage/plan",
+            "/api/v1/resources/inspect",
             ADMIN,
-            wrong
+            json!({
+                "kind": "runtime_storage",
+                "action": "plan",
+                "params": wrong
+            })
         )
         .await
         .0,
@@ -282,21 +306,28 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     let (status, rejected) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime/storage/prepare",
+        "/api/v1/resources/apply",
         ADMIN,
-        stale.clone(),
+        json!({
+            "kind": "runtime_storage",
+            "action": "prepare",
+            "payload": stale.clone()
+        }),
     )
     .await;
     assert_eq!(status, 409, "{rejected}");
     assert_eq!(rejected["error"]["code"], "conflict");
     assert_eq!(rejected["error"]["details"]["reason"], "stale_plan");
-    let receipt_path = "/api/v1/runtime/storage/transfers/stale";
     let (status, _) = request(
         &server,
-        reqwest::Method::GET,
-        receipt_path,
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         ADMIN,
-        Value::Null,
+        json!({
+            "kind": "runtime_storage",
+            "action": "transfer",
+            "id": "stale"
+        }),
     )
     .await;
     assert_eq!(status, 404);
@@ -307,9 +338,13 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     let (status, reused) = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime/storage/prepare",
+        "/api/v1/resources/apply",
         ADMIN,
-        stale,
+        json!({
+            "kind": "runtime_storage",
+            "action": "prepare",
+            "payload": stale
+        }),
     )
     .await;
     assert_eq!(status, 409, "{reused}");
@@ -317,16 +352,24 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     assert!(reused["error"]["details"].is_null());
     let receipt = post(
         &server,
-        "/api/v1/runtime/storage/abort",
-        command("stale", &fresh),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "runtime_storage",
+            "action": "abort",
+            "payload": command("stale", &fresh)
+        }),
     )
     .await;
     assert_eq!(receipt["phase"], "aborted");
     assert_eq!(
         post(
             &server,
-            "/api/v1/runtime/storage/apply",
-            command("stale", &fresh)
+            "/api/v1/resources/apply",
+            json!({
+                "kind": "runtime_storage",
+                "action": "apply",
+                "payload": command("stale", &fresh)
+            })
         )
         .await,
         receipt
@@ -346,7 +389,7 @@ async fn conflicting_existing_grants_are_rejected_before_source_or_protection_ch
     let server = serve(host.router()).await;
     let mut doc = source(&external);
     doc["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"files","version":"1"},"factory":"resource.directory","config":{"path":external,"access":"read_only"}}));
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"]
+    let release = publish_doc(&server, doc).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -354,9 +397,13 @@ async fn conflicting_existing_grants_are_rejected_before_source_or_protection_ch
     let rejected = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime/storage/plan",
+        "/api/v1/resources/inspect",
         ADMIN,
-        selection(&release, false),
+        json!({
+            "kind": "runtime_storage",
+            "action": "plan",
+            "params": selection(&release, false)
+        }),
     )
     .await;
     assert_eq!(rejected.0, 422, "{}", rejected.1);
@@ -370,12 +417,12 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
     let file = dir.path().join("system.json");
     std::fs::write(&file, serde_json::to_vec(&v2(doc.clone())).unwrap()).unwrap();
     let (server, mut child) = super::process::binary(dir.path(), &file).await;
-    let release = post(&server, "/api/v1/import", doc).await["bundle"]["digest"]
+    let release = publish_doc(&server, doc).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
     post(&server, "/api/v1/runs", submission(&release, "before-exit")).await;
-    let old = outcome(&server, "before-exit").await;
+    let old = closed(&server, "before-exit").await;
     let first = plan(&server, &release, false).await;
     let ready = prepare(&server, &release, false, "durable", &first).await;
     child.kill().await.unwrap();
@@ -383,22 +430,23 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
     drop(server);
     let (server, mut child) = super::process::binary(dir.path(), &file).await;
     assert_eq!(
-        request(
+        post(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/runtime/storage/transfers/durable",
-            ADMIN,
-            Value::Null
+            "/api/v1/resources/inspect",
+            json!({
+                "kind": "runtime_storage",
+                "action": "transfer",
+                "id": "durable"
+            })
         )
-        .await
-        .1,
+        .await,
         ready
     );
     assert_eq!(
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/before-exit",
+            "/api/v1/runs/before-exit?view=result",
             ADMIN,
             Value::Null
         )
@@ -408,15 +456,16 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
     );
     let moved = post(
         &server,
-        "/api/v1/runtime/storage/apply",
-        command("durable", &first),
+        "/api/v1/resources/apply",
+        json!({
+            "kind": "runtime_storage",
+            "action": "apply",
+            "payload": command("durable", &first)
+        }),
     )
     .await;
     post(&server, "/api/v1/runs", submission(&release, "after-exit")).await;
-    assert_eq!(
-        outcome(&server, "after-exit").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "after-exit").await["status"], "completed");
     child.kill().await.unwrap();
     child.wait().await.unwrap();
     drop(server);
@@ -424,8 +473,12 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
     assert_eq!(
         post(
             &server,
-            "/api/v1/runtime/storage/apply",
-            command("durable", &first)
+            "/api/v1/resources/apply",
+            json!({
+                "kind": "runtime_storage",
+                "action": "apply",
+                "payload": command("durable", &first)
+            })
         )
         .await,
         moved
@@ -434,7 +487,7 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/runs/before-exit",
+            "/api/v1/runs/before-exit?view=result",
             ADMIN,
             Value::Null
         )

@@ -10,7 +10,7 @@ async fn source_transfer_child() {
     let policy: SourcePolicy =
         serde_json::from_slice(&std::fs::read(directory.join("policy.json")).unwrap()).unwrap();
     grant(&server, &policy).await;
-    credential(&server, Value::Null, "source-token-one").await;
+    credential(&server, None, "source-token-one").await;
     let command: AcquireImage =
         serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap()).unwrap();
     kernel
@@ -57,21 +57,31 @@ async fn hard_exit_during_source_transfer_resumes_same_durable_command_without_f
     let (kernel, server) = hosted(dir.path()).await;
     let before = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/runtime-acquisitions/crashed",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "acquisitions", "id": "crashed"}),
     )
     .await;
     assert_eq!(before.1["status"]["state"], "pending");
     assert_eq!(before.1["attempt"], 1);
     state.gate.cancel();
-    let completed = post(&server, "/api/v1/runtime-acquisitions", json!(&command)).await;
+    let completed = post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "acquisitions", "payload": &command}),
+    )
+    .await;
     assert_eq!(completed["status"]["state"], "complete");
     assert_eq!(completed["attempt"], 2);
     assert_eq!(state.requests.load(Ordering::SeqCst), 2);
     assert_eq!(
-        post(&server, "/api/v1/runtime-acquisitions", json!(&command)).await,
+        post(
+            &server,
+            "/api/v1/resources/apply",
+            json!({"kind": "acquisitions", "payload": &command}),
+        )
+        .await,
         completed
     );
     assert_eq!(state.requests.load(Ordering::SeqCst), 2);
@@ -87,7 +97,7 @@ async fn source_transfer_admission_is_bounded_cancellable_and_shutdown_preserves
     let dir = tempfile::tempdir().unwrap();
     let (kernel, server) = hosted(dir.path()).await;
     grant(&server, &policy).await;
-    credential(&server, Value::Null, "source-token-one").await;
+    credential(&server, None, "source-token-one").await;
     let mut tasks = Vec::new();
     for id in ["occupied-one", "occupied-two"] {
         let loader = kernel.loader().clone();
@@ -117,10 +127,10 @@ async fn source_transfer_admission_is_bounded_cancellable_and_shutdown_preserves
         Duration::from_secs(2),
         request(
             &server,
-            reqwest::Method::GET,
-            "/api/v1/runtime-acquisitions",
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null,
+            json!({"kind": "acquisitions"}),
         ),
     )
     .await
@@ -243,20 +253,20 @@ async fn signing_cli_and_shipped_bootstrap_use_independent_trust_and_replay_offl
         let active = request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/systems/artifact-system/active",
+            "/api/v1/releases?system=artifact-system",
             ADMIN,
             Value::Null,
         )
         .await
         .1;
-        let release = active["release"].as_str().unwrap();
+        let release = active["active"]["release"].as_str().unwrap();
         post(&server, "/api/v1/runs", run(release, "bootstrap-run")).await;
         let result = outcome(&server, "bootstrap-run").await;
         assert_eq!(output(&result)["result"], 14, "{result}");
         if turn == 0 {
-            previous = result["execution"].clone();
+            previous = result.clone();
         } else {
-            assert_eq!(result["execution"], previous);
+            assert_eq!(result, previous);
         }
         assert_eq!(state.requests.load(Ordering::SeqCst), 1);
         child.kill().await.unwrap();
@@ -443,21 +453,25 @@ async fn hosted(path: &Path) -> (KernelHost, Serving) {
 async fn grant(server: &Serving, policy: &SourcePolicy) -> Value {
     request(
         server,
-        reqwest::Method::PUT,
-        "/api/v1/runtime-sources/repository",
+        reqwest::Method::POST,
+        "/api/v1/resources/apply",
         ADMIN,
-        json!({"expected_revision":null,"policy":policy}),
+        json!({"kind": "sources", "action": "put", "id": "repository", "payload": {"policy": policy}}),
     )
     .await
     .1
 }
-async fn credential(server: &Serving, expected: Value, value: &str) {
+async fn credential(server: &Serving, expected: Option<u64>, value: &str) {
+    let mut body = json!({"value": value});
+    if let Some(rev) = expected {
+        body["expected_revision"] = json!(rev.to_string());
+    }
     let result = request(
         server,
         reqwest::Method::PUT,
         "/api/v1/credentials/REPO",
         ADMIN,
-        json!({"expected_revision":expected,"value":value}),
+        body,
     )
     .await;
     assert_eq!(result.0, 200, "{}", result.1);
@@ -482,13 +496,13 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
     let dir = tempfile::tempdir().unwrap();
     let (kernel, server) = hosted(dir.path()).await;
     grant(&server, &policy).await;
-    credential(&server, Value::Null, "source-token-one").await;
+    credential(&server, None, "source-token-one").await;
     let mut file = deployment(&image, &command);
     let mut modules = file["system"]["modules"].take();
     let artifact = post(
         &server,
-        "/api/v1/artifacts",
-        modules[0]["config"]["bundle"].clone(),
+        "/api/v1/resources/apply",
+        json!({"kind": "artifacts", "payload": modules[0]["config"]["bundle"].clone()}),
     )
     .await;
     modules[0]["config"] = json!({"digest":artifact["digest"]});
@@ -508,7 +522,7 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
             "output_schema":true,"nodes":[{"id":"child","input":{"from":"object","fields":{"input":{"from":"input"}}},"action":{"kind":"tool","runtime":r("tools"),"tool":"nested_compute"}}],
             "output":{"from":"node","node":"child"}}]
     }});
-    let imported = post(&server, "/api/v1/import", file).await;
+    let imported = publish_doc(&server, file).await;
     let release = imported["bundle"]["digest"].as_str().unwrap();
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
     // The existing compiler hoists inline modules into the locked system scope.
@@ -517,8 +531,8 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
     assert!(nested[1]["config"]["manifest"].is_object(), "{imported}");
     let code: nofy_agent_runtime::artifact::ArtifactBundle =
         serde_json::from_value(nested[0]["config"]["bundle"].clone()).unwrap();
-    let references=request(&server,reqwest::Method::POST,"/api/v1/loader/references",VIEW,
-        json!({"objects":[{"kind":"image","digest":image.manifest.digest().unwrap()},{"kind":"artifact","digest":code.digest().unwrap()}]})).await;
+    let references=request(&server,reqwest::Method::POST,"/api/v1/resources/inspect",VIEW,
+        json!({"kind":"loader","action":"references","params":{"objects":[{"kind":"image","digest":image.manifest.digest().unwrap()},{"kind":"artifact","digest":code.digest().unwrap()}]}})).await;
     assert_eq!(references.0, 200, "{}", references.1);
     for object in references.1["references"].as_array().unwrap() {
         assert_eq!(object["counts"]["publication"], 1);
@@ -531,25 +545,18 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
     post(&server, "/api/v1/runs", run(release, "nested-source")).await;
     let completed = outcome(&server, "nested-source").await;
     assert_eq!(output(&completed)["result"], 14, "{completed}");
-    let endpoint = format!("/api/v1/releases/{release}/deployment");
+    let endpoint = format!("/api/v1/releases/{release}?view=deployment");
     let (status, exported) =
         request(&server, reqwest::Method::GET, &endpoint, VIEW, Value::Null).await;
     assert_eq!(status, 200, "{exported}");
     assert_eq!(exported["format"], "nofy.deployment/v2");
     assert!(exported.get("runtime_images").is_none());
     assert_eq!(exported["runtime_sources"].as_array().unwrap().len(), 1);
-    let explicit = request(
-        &server,
-        reqwest::Method::GET,
-        &format!("{endpoint}?mode=sources"),
-        VIEW,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(explicit.0, 200);
-    assert_eq!(explicit.1, exported);
     let rejected = reqwest::Client::new()
-        .get(format!("{}{endpoint}?mode=full", server.url))
+        .get(format!(
+            "{}/api/v1/releases/{release}?view=full",
+            server.url
+        ))
         .bearer_auth(VIEW)
         .send()
         .await
@@ -558,8 +565,8 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
     let fresh = tempfile::tempdir().unwrap();
     let (other, remote) = hosted(fresh.path()).await;
     grant(&remote, &policy).await;
-    credential(&remote, Value::Null, "source-token-one").await;
-    let migrated = post(&remote, "/api/v1/import", exported).await;
+    credential(&remote, None, "source-token-one").await;
+    let migrated = publish_doc(&remote, exported).await;
     assert_eq!(migrated["bundle"]["digest"], release);
     let other_stop = CancellationToken::new();
     let signal = other_stop.clone();
@@ -585,10 +592,10 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     assert_eq!(
         request(
             &server,
-            reqwest::Method::PUT,
-            "/api/v1/runtime-sources/repository",
+            reqwest::Method::POST,
+            "/api/v1/resources/apply",
             VIEW,
-            json!({"expected_revision":null,"policy":policy})
+            json!({"kind": "sources", "action": "put", "id": "repository", "payload": {"policy": policy}})
         )
         .await
         .0,
@@ -600,58 +607,22 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     );
     let command = command(&policy, attestation, "initial", "image.json");
     let file = deployment(&image, &command);
-    let preview = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        ADMIN,
-        file.clone(),
-    )
-    .await;
+    let preview = validate_as(&server, ADMIN, file.clone()).await;
     assert_eq!(preview.0, 404, "{}", preview.1);
     assert_eq!(state.requests.load(Ordering::SeqCst), 0);
     // A digest alone cannot supply metadata offline. A complete manifest plus
     // a trusted exact source lock is enough for a plan, never an installation.
     let mut described = file.clone();
     described["system"]["modules"][1]["config"] = json!({"manifest":image.manifest});
-    let preview = request(
-        &server,
-        reqwest::Method::POST,
-        "/api/v1/validate",
-        VIEW,
-        described.clone(),
-    )
-    .await;
+    let preview = validate_as(&server, VIEW, described.clone()).await;
     assert_eq!(preview.0, 200, "{}", preview.1);
     assert_eq!(state.requests.load(Ordering::SeqCst), 0);
     let mut unsigned = described.clone();
     unsigned["runtime_sources"][0]["attestation"]["payload_digest"] = json!("0".repeat(64));
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            VIEW,
-            unsigned,
-        )
-        .await
-        .0,
-        422
-    );
+    assert_eq!(validate_as(&server, VIEW, unsigned).await.0, 422);
     let mut missing = described;
     missing["runtime_sources"] = json!([]);
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            VIEW,
-            missing,
-        )
-        .await
-        .0,
-        404
-    );
+    assert_eq!(validate_as(&server, VIEW, missing).await.0, 404);
     assert_eq!(state.requests.load(Ordering::SeqCst), 0);
     assert!(!dir.path().join("source-credentials.json.lock").exists());
     assert_eq!(
@@ -660,24 +631,13 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
             .count(),
         0
     );
-    credential(&server, Value::Null, "source-token-one").await;
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/import",
-            PUBLISH,
-            file.clone()
-        )
-        .await
-        .0,
-        403
-    );
-    let imported = post(&server, "/api/v1/import", file.clone()).await;
+    credential(&server, None, "source-token-one").await;
+    assert_eq!(publish_as(&server, PUBLISH, file.clone()).await.0, 403);
+    let imported = publish_doc(&server, file.clone()).await;
     let release = imported["bundle"]["digest"].as_str().unwrap();
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
     assert_eq!(
-        post(&server, "/api/v1/import", file).await["bundle"]["digest"],
+        publish_doc(&server, file).await["bundle"]["digest"],
         release
     );
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
@@ -691,7 +651,7 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     let exported = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/releases/{release}/deployment?mode=sources"),
+        &format!("/api/v1/releases/{release}?view=deployment"),
         VIEW,
         Value::Null,
     )
@@ -701,10 +661,15 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     assert!(!exported.1.to_string().contains("source-token"));
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
     *state.expected.lock().unwrap() = "source-token-two".into();
-    credential(&server, json!(1), "source-token-two").await;
+    credential(&server, Some(1), "source-token-two").await;
     let mut rotated = command.clone();
     rotated.command_id = "rotated".into();
-    post(&server, "/api/v1/runtime-acquisitions", json!(&rotated)).await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "acquisitions", "payload": &rotated}),
+    )
+    .await;
     assert_eq!(
         state.seen.lock().unwrap().as_slice(),
         ["Bearer source-token-one", "Bearer source-token-two"]
@@ -712,8 +677,8 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     let fresh = tempfile::tempdir().unwrap();
     let (other, remote) = hosted(fresh.path()).await;
     grant(&remote, &policy).await;
-    credential(&remote, Value::Null, "source-token-two").await;
-    let migrated = post(&remote, "/api/v1/import", exported.1).await;
+    credential(&remote, None, "source-token-two").await;
+    let migrated = publish_doc(&remote, exported.1).await;
     assert_eq!(migrated["bundle"]["digest"], release);
     let other_stop = CancellationToken::new();
     let signal = other_stop.clone();
@@ -725,10 +690,10 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     );
     let metadata = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/runtime-acquisitions",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "acquisitions"}),
     )
     .await;
     assert_eq!(metadata.0, 200);
@@ -753,9 +718,9 @@ async fn reference_inspection_retains_unfinished_acquisition_but_not_completed_p
     let before = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/loader/references",
+        "/api/v1/resources/inspect",
         VIEW,
-        query.clone(),
+        json!({"kind": "loader", "action": "references", "params": query.clone()}),
     )
     .await;
     assert_eq!(before.0, 200, "{}", before.1);
@@ -764,9 +729,9 @@ async fn reference_inspection_retains_unfinished_acquisition_but_not_completed_p
     let blocked = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime-acquisitions",
+        "/api/v1/resources/apply",
         ADMIN,
-        json!(&command),
+        json!({"kind": "acquisitions", "payload": &command}),
     )
     .await;
     assert_eq!(blocked.0, 503);
@@ -775,9 +740,9 @@ async fn reference_inspection_retains_unfinished_acquisition_but_not_completed_p
     let failed = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/runtime-acquisitions",
+        "/api/v1/resources/apply",
         ADMIN,
-        json!(&command),
+        json!({"kind": "acquisitions", "payload": &command}),
     )
     .await;
     assert_eq!(failed.0, 422);
@@ -785,22 +750,27 @@ async fn reference_inspection_retains_unfinished_acquisition_but_not_completed_p
     let pending = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/loader/references",
+        "/api/v1/resources/inspect",
         VIEW,
-        query.clone(),
+        json!({"kind": "loader", "action": "references", "params": query.clone()}),
     )
     .await;
     assert_eq!(pending.0, 200, "{}", pending.1);
     assert_eq!(pending.1["references"][0]["counts"]["acquisition"], 1);
     assert_eq!(pending.1["deletion_authorized"], false);
-    credential(&server, Value::Null, "source-token-one").await;
-    post(&server, "/api/v1/runtime-acquisitions", json!(&command)).await;
+    credential(&server, None, "source-token-one").await;
+    post(
+        &server,
+        "/api/v1/resources/apply",
+        json!({"kind": "acquisitions", "payload": &command}),
+    )
+    .await;
     let complete = request(
         &server,
         reqwest::Method::POST,
-        "/api/v1/loader/references",
+        "/api/v1/resources/inspect",
         VIEW,
-        query,
+        json!({"kind": "loader", "action": "references", "params": query}),
     )
     .await;
     assert_eq!(complete.0, 200, "{}", complete.1);
@@ -818,16 +788,16 @@ async fn source_integrity_failures_and_revocation_never_admit_unverified_bytes_o
     let dir = tempfile::tempdir().unwrap();
     let (_, server) = hosted(dir.path()).await;
     let granted = grant(&server, &policy).await;
-    credential(&server, Value::Null, "source-token-one").await;
+    credential(&server, None, "source-token-one").await;
     let mut forged = command(&policy, attestation.clone(), "forged", "image.json");
     forged.attestation.payload_digest = "0".repeat(64);
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runtime-acquisitions",
+            "/api/v1/resources/apply",
             ADMIN,
-            json!(forged)
+            json!({"kind": "acquisitions", "payload": forged})
         )
         .await
         .0,
@@ -845,19 +815,19 @@ async fn source_integrity_failures_and_revocation_never_admit_unverified_bytes_o
         let (status, error) = request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/runtime-acquisitions",
+            "/api/v1/resources/apply",
             ADMIN,
-            json!(request_body),
+            json!({"kind": "acquisitions", "payload": request_body}),
         )
         .await;
         assert_eq!(status, 422, "{error}");
         assert!(!error.to_string().contains("private-response"));
         let record = request(
             &server,
-            reqwest::Method::GET,
-            &format!("/api/v1/runtime-acquisitions/{id}"),
+            reqwest::Method::POST,
+            "/api/v1/resources/inspect",
             VIEW,
-            Value::Null,
+            json!({"kind": "acquisitions", "id": id}),
         )
         .await
         .1;
@@ -868,9 +838,9 @@ async fn source_integrity_failures_and_revocation_never_admit_unverified_bytes_o
     let url = server.url.clone();
     let pending = tokio::spawn(async move {
         reqwest::Client::new()
-            .post(format!("{url}/api/v1/runtime-acquisitions"))
+            .post(format!("{url}/api/v1/resources/apply"))
             .bearer_auth(ADMIN)
-            .json(&slow)
+            .json(&json!({"kind": "acquisitions", "payload": slow}))
             .send()
             .await
             .unwrap()
@@ -880,10 +850,15 @@ async fn source_integrity_failures_and_revocation_never_admit_unverified_bytes_o
         .unwrap();
     let revoked = request(
         &server,
-        reqwest::Method::DELETE,
-        "/api/v1/runtime-sources/repository",
+        reqwest::Method::POST,
+        "/api/v1/resources/apply",
         ADMIN,
-        json!({"expected_revision":granted["revision"]}),
+        json!({
+            "kind": "sources",
+            "action": "delete",
+            "id": "repository",
+            "expected_revision": granted["revision"].as_u64().unwrap().to_string(),
+        }),
     )
     .await;
     assert_eq!(revoked.0, 200);

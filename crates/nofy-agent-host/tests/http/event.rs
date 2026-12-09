@@ -6,12 +6,7 @@ fn run(release: &str, id: &str) -> Value {
     json!({"run_id":id,"thread_id":id,"system":"portable-business-event","release":release,"program":"received"})
 }
 fn result(record: &Value) -> Value {
-    serde_json::from_str(
-        record["execution"]["outcome"]["Completed"]["output"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    serde_json::from_str(record["outcome"]["output"].as_str().unwrap()).unwrap()
 }
 #[tokio::test]
 async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock_without_native_registration()
@@ -21,12 +16,9 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
     let source = source();
-    let bundle = post(&server, "/api/v1/validate", source.clone()).await;
+    let bundle = validate_doc(&server, source.clone()).await["bundle"].clone();
     assert_eq!(reads.load(Ordering::SeqCst), 0);
-    let release = post(&server, "/api/v1/import", bundle.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, bundle.clone()).await;
     let mut wrong = source.clone();
     wrong["modules"][0]["config"]["events"][0]["name"] = json!("before_model");
     let mut owner = source.clone();
@@ -48,9 +40,9 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
             request(
                 &server,
                 reqwest::Method::POST,
-                "/api/v1/import",
+                "/api/v1/releases/deploy",
                 ADMIN,
-                invalid
+                json!({"mode":"publish","source":{"document":v2(invalid)}})
             )
             .await
             .0,
@@ -77,16 +69,20 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     post(&server, "/api/v1/runs", request_body.clone()).await;
     let first = outcome(&server, "event-data").await;
     assert_eq!(result(&first)["payload"], json!({"value":18}));
-    assert_eq!(
-        first["execution"]["outcome"]["Completed"]["state"]["messages"],
-        json!([])
-    );
-    let state: nofy_agent_runtime::RunState =
-        serde_json::from_value(first["execution"]["outcome"]["Completed"]["state"].clone())
-            .unwrap();
+    assert_eq!(first["outcome"]["message_count"], 0);
+    let record = host
+        .store()
+        .execution_record("event-data")
+        .await
+        .unwrap()
+        .unwrap();
+    let Some(nofy_agent_runtime::RunOutcome::Completed { state, .. }) = &record.outcome else {
+        panic!("expected completed outcome");
+    };
     assert_eq!(state.model_sequence, 0);
+    let record_json = serde_json::to_value(&record).unwrap();
     assert_eq!(
-        first["execution"]["snapshot"]["program"]["snapshot"]["declaration"]["owner"],
+        record_json["snapshot"]["program"]["snapshot"]["declaration"]["owner"],
         json!({"id":"business-events","version":"1"})
     );
     let events = host
@@ -131,10 +127,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     let second_dir = tempfile::tempdir().unwrap();
     let second = super::host(second_dir.path(), reads.clone()).await;
     let second_server = serve(second.router()).await;
-    assert_eq!(
-        post(&second_server, "/api/v1/import", bundle).await["bundle"]["digest"],
-        release
-    );
+    assert_eq!(import_value(&second_server, bundle).await, release);
     post(
         &second_server,
         "/api/v1/runs",
@@ -167,33 +160,32 @@ async fn business_event_workflow_human_response_keeps_original_owned_source_and_
     let dir = tempfile::tempdir().unwrap();
     let host = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let release = post(&server, "/api/v1/import", source).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release = import_value(&server, source).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
     post(&server, "/api/v1/runs", run(&release, "human-event")).await;
-    let target = human::target(&server, "human-event").await;
-    let mut command = human::command(
+    let gate = human::gate_id(&server, "human-event").await;
+    let command = human::human_control(
         "event-answer",
-        "human-event",
-        &target,
-        json!([{"id":"event-review","version":"1"}]),
+        &gate,
+        json!({"decision":"patch","payload":{"value":17}}),
     );
-    command["command"]["value"] = json!({"decision":"patch","payload":{"value":17}});
-    post(&server, "/api/v1/actions", command.clone()).await;
-    let receipt = action_result(&server, "event-answer").await;
+    control(&server, "human-event", command.clone()).await;
+    let receipt = action_result(&server, "human-event", "event-answer").await;
     assert!(receipt["error"].is_null(), "{receipt}");
     let completed = outcome(&server, "human-event").await;
-    assert!(
-        completed["execution"]["outcome"]["Completed"].is_object(),
+    assert_eq!(
+        completed["outcome"]["kind"],
+        "completed",
         "business human event did not complete: receipt={receipt}; state={}",
         run_diagnostics(&completed)
     );
     assert_eq!(result(&completed)["payload"], json!({"value":17}));
-    assert_eq!(post(&server, "/api/v1/actions", command).await, receipt);
+    assert_eq!(
+        control(&server, "human-event", command).await["record"],
+        receipt
+    );
     stop.cancel();
     worker.await.unwrap();
 }

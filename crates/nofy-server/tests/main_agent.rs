@@ -5,8 +5,9 @@ use nofy_agent_host::{
     auth::{Authorizer, Scope},
     native,
 };
-use nofy_agent_project::{FactoryKinds, Source, TemplateRegistry, build, edit, inspect};
+use nofy_agent_project::{FactoryKinds, Source, TemplateRegistry, build, inspect, patch};
 use nofy_agent_runtime::{registry::*, supervisor::RunSupervisor, *};
+use nofy_protocol::PatchOp;
 use nofy_server::ServerBuilder;
 use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
@@ -239,9 +240,7 @@ fn templates() -> TemplateRegistry {
         .unwrap()
 }
 fn system(source: &Source, registry: &ModuleRegistry) -> Value {
-    let built = build(source, &kinds(registry)).unwrap();
-    serde_json::from_str::<Value>(built["deployment_json"].as_str().unwrap()).unwrap()["system"]
-        .clone()
+    build(source, &kinds(registry)).unwrap()["document"].clone()
 }
 fn auth() -> Authorizer {
     Authorizer::new(vec![(
@@ -307,12 +306,12 @@ async fn submit(server: &Server, document: Value, id: &str) {
     let name = document["name"].clone();
     let release = post(
         server,
-        "/api/v1/import",
-        json!({"format": "nofy.deployment/v2", "system": document, "runtime_sources": []}),
+        "/api/v1/releases/deploy",
+        json!({"mode": "publish", "source": {"document": document}}),
     )
-    .await["bundle"]["digest"]
+    .await["release"]
         .clone();
-    post(server,"/api/v1/runs",json!({"run_id":id,"thread_id":id,"system":name,"release":release,"program":"main","input":{"text":"delegate then ask me","attachments":[]}})).await;
+    post(server,"/api/v1/runs",json!({"run_id":id,"thread_id":id,"system":name,"release":release,"program":"main","text":"delegate then ask me","attachments":[]})).await;
 }
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -366,11 +365,20 @@ fn omni_source(
         build(&source, &kinds).is_err(),
         "provider must be configured explicitly"
     );
-    edit(
+    let op = |v: Value| serde_json::from_value::<PatchOp>(v).unwrap();
+    patch(
         &mut source,
-        "agent.module.add",
-        &json!({"agent":"main","id":"model","factory":"host.main_fixture_model","config":{},"slot":"model","replace_slot":true}),
+        &[op(json!({
+            "op": "upsert_module",
+            "module_id": "model",
+            "factory": "host.main_fixture_model",
+            "config": {},
+            "agent": "main",
+            "slot": "model",
+            "replace_slot": true
+        }))],
         &kinds,
+        |r, n, v| store.package(r, n, v),
     )
     .unwrap();
     for (alias, package, version, bindings) in [
@@ -411,27 +419,6 @@ fn omni_source(
         unuse_package(&mut source, alias).unwrap();
     }
     if effect {
-        edit(
-            &mut source,
-            "agent.module.add",
-            &json!({"agent":"main","id":"effect","factory":"host.main_fixture_effect","config":{}}),
-            &kinds,
-        )
-        .unwrap();
-        edit(
-            &mut source,
-            "agent.module.bind",
-            &json!({"agent":"main","module":"child-tools","dependencies":{"effect":"effect"}}),
-            &kinds,
-        )
-        .unwrap();
-        edit(
-            &mut source,
-            "agent.module.set",
-            &json!({"agent":"main","module":"child-tools","set":{"/packs":["messages","effect"]}}),
-            &kinds,
-        )
-        .unwrap();
         let mut allowed_tools = vec![
             "task",
             "agent_messages",
@@ -450,11 +437,34 @@ fn omni_source(
         if let Some(limit) = budget {
             settings["budget"] = json!({"max_model_calls": limit});
         }
-        edit(
+        patch(
             &mut source,
-            "agent.configure",
-            &json!({"agent":"main","settings":settings}),
+            &[
+                op(json!({
+                    "op": "upsert_module",
+                    "module_id": "effect",
+                    "factory": "host.main_fixture_effect",
+                    "config": {},
+                    "agent": "main"
+                })),
+                op(json!({
+                    "op": "upsert_module",
+                    "module_id": "child-tools",
+                    "factory": "tool.compose",
+                    "config": {"packs": ["messages", "effect"]},
+                    "dependencies": {
+                        "messages": {"$module": "coordination.messages"},
+                        "effect": {"$module": "effect"}
+                    }
+                })),
+                op(json!({
+                    "op": "configure",
+                    "agent": "main",
+                    "settings": settings
+                })),
+            ],
             &kinds,
+            |r, n, v| store.package(r, n, v),
         )
         .unwrap();
     }
@@ -469,11 +479,11 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
     let registry = registry(Arc::new(Evidence::default()));
     let kinds = kinds(&registry);
     let source = omni_source(&registry, false, false, None);
-    let before = build(&source, &kinds).unwrap()["deployment_json"].clone();
+    let before = build(&source, &kinds).unwrap()["document"].clone();
     let dir = tempfile::tempdir().unwrap();
     nofy_agent_project::write_directory(&dir.path().join("export"), &source, None).unwrap();
     let restored = nofy_agent_project::load_directory(&dir.path().join("export")).unwrap();
-    assert_eq!(build(&restored, &kinds).unwrap()["deployment_json"], before);
+    assert_eq!(build(&restored, &kinds).unwrap()["document"], before);
     assert_eq!(
         nofy_agent_project::pack(&source).unwrap(),
         nofy_agent_project::pack(&restored).unwrap()
@@ -488,7 +498,25 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
     let mut provider = templates()
         .get("omni", Some("0.1.0"), Some("assistant"))
         .unwrap();
-    edit(&mut provider,"agent.configure",&json!({"agent":"assistant","settings":{"model":"fixture","connection":{"base_url":"https://example.invalid/v1/","models":["fixture"],"header_credentials":{"authorization":{"reference":"MODEL_KEY","prefix":"Bearer "}}}}}),&kinds).unwrap();
+    let configure_op: PatchOp = serde_json::from_value(json!({
+        "op": "configure",
+        "agent": "assistant",
+        "settings": {
+            "model": "fixture",
+            "connection": {
+                "base_url": "https://example.invalid/v1/",
+                "models": ["fixture"],
+                "header_credentials": {
+                    "authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}
+                }
+            }
+        }
+    }))
+    .unwrap();
+    patch(&mut provider, &[configure_op], &kinds, |_, _, _| {
+        unreachable!("no package resolution needed")
+    })
+    .unwrap();
     let document = system(&provider, &registry);
     assert!(document["programs"].get("assistant").is_some());
     assert!(document["programs"].get("main").is_none());
@@ -599,7 +627,7 @@ fn omni_root_floor_blocks_child_effect_and_budget_is_shared() {
             )
             .await
             .unwrap();
-            let state = get(&server, &format!("/api/v1/runs/{id}")).await;
+            let state = get(&server, &format!("/api/v1/runs/{id}?view=result")).await;
             if budget.is_some() {
                 assert!(
                     evidence.models.load(Ordering::SeqCst) <= 2,
@@ -806,16 +834,20 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
                 "{error}"
             );
         }
-        let recovery = get(&server, "/api/v1/runs/omni-human/recovery/humans").await;
-        assert_eq!(recovery["targets"].as_array().unwrap().len(), 1);
-        let mut command = recovery["targets"][0]["command"].clone();
-        assert_eq!(command["kind"], "human");
+        let recovery = get(&server, "/api/v1/runs/omni-human?view=recovery").await;
+        let gates = recovery["human_gates"].as_array().unwrap();
+        assert_eq!(gates.len(), 1, "{recovery}");
+        let gate_id = gates[0]["gate_id"].as_str().unwrap().to_owned();
         assert_eq!(
-            command["expected_request"]["question"],
+            gates[0]["expected_request"]["question"],
             "Accept the child result?"
         );
-        command["value"] = json!({"answer":"yes"});
-        let action = json!({"run_id":"omni-human","command_id":"answer-omni","command":command});
+        let action = json!({
+            "action": "human",
+            "gate_id": gate_id,
+            "value": {"answer": "yes"},
+            "idempotency_key": "answer-omni"
+        });
         drop(supervisor);
         drop(execution_registry);
         drop(server);
@@ -823,10 +855,10 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
         let host = open_host(&state, registry).await;
         let server = serve(&host).await;
         assert_eq!(
-            get(&server, "/api/v1/runs/omni-human/recovery/humans").await,
+            get(&server, "/api/v1/runs/omni-human?view=recovery").await,
             recovery
         );
-        post(&server, "/api/v1/actions", action.clone()).await;
+        post(&server, "/api/v1/runs/omni-human/control", action.clone()).await;
         let registry = prepared_registry(&host, &document);
         let supervisor = RunSupervisor::new(host.store().clone());
         let receipt = tokio::time::timeout(
@@ -844,7 +876,8 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
         );
         assert_eq!(evidence.effects.load(Ordering::SeqCst), 1);
         let before = evidence.models.load(Ordering::SeqCst);
-        assert_eq!(post(&server, "/api/v1/actions", action).await, receipt);
+        let replayed = post(&server, "/api/v1/runs/omni-human/control", action).await;
+        assert_eq!(replayed["record"], receipt);
         supervisor
             .execute_submitted(&registry, "omni-human")
             .await

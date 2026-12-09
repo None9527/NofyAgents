@@ -58,9 +58,9 @@ async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_n
     let dir = tempfile::tempdir().unwrap();
     let host = resident(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    post(&server, "/api/v1/validate", source.clone()).await;
+    validate_doc(&server, source.clone()).await;
     assert_eq!(host.loader().scope_status().started, 0);
-    let release = post(&server, "/api/v1/import", source.clone()).await;
+    let release = publish_doc(&server, source.clone()).await;
     assert_eq!(host.loader().scope_status().started, 0);
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
@@ -70,14 +70,14 @@ async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_n
         &server,
         "/api/v1/runs",
         launch(
-            release["bundle"]["digest"].as_str().unwrap(),
+            release["release"].as_str().unwrap(),
             "scope-overflow",
             "chat",
         ),
     )
     .await;
     let failed = outcome(&server, "scope-overflow").await;
-    assert_eq!(failed["execution"]["status"], "failed", "{failed}");
+    assert_eq!(failed["status"], "failed", "{failed}");
     assert!(failed.to_string().contains("scope program"), "{failed}");
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert_eq!(effects.load(Ordering::SeqCst), 0);
@@ -86,7 +86,7 @@ async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_n
         request(
             &server,
             reqwest::Method::GET,
-            "/api/v1/modules",
+            "/api/v1/protocol",
             VIEW,
             Value::Null
         )
@@ -98,19 +98,15 @@ async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_n
     config(&mut source, "scope-code")["bundle"]["files"]["scope.rhai"] =
         json!(super::super::programs::text());
     config(&mut source, "skills")["skills"][0]["allowed_tools"] = json!(["workspace-read"]);
-    let release = post(&server, "/api/v1/import", source).await;
+    let release = publish_doc(&server, source).await;
     post(
         &server,
         "/api/v1/runs",
-        launch(
-            release["bundle"]["digest"].as_str().unwrap(),
-            "scope-normal",
-            "chat",
-        ),
+        launch(release["release"].as_str().unwrap(), "scope-normal", "chat"),
     )
     .await;
     let normal = outcome(&server, "scope-normal").await;
-    assert_eq!(normal["execution"]["status"], "completed", "{normal}");
+    assert_eq!(normal["status"], "completed", "{normal}");
     assert_eq!(requests.lock().unwrap().len(), 6);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     stop.cancel();

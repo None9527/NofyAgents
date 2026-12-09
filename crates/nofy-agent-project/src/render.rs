@@ -255,21 +255,30 @@ impl<'a> Renderer<'a> {
                     ));
                 }
                 "$lookup" => {
-                    let value = self.data(
-                        arg.get("value")
-                            .ok_or_else(|| Error::new("local_input", "lookup value missing"))?,
-                        depth,
-                    )?;
                     let key = self.data(
                         arg.get("key")
                             .ok_or_else(|| Error::new("local_input", "lookup key missing"))?,
                         depth,
                     )?;
+                    let key = key
+                        .as_str()
+                        .ok_or_else(|| Error::new("local_input", "lookup key must be a string"))?;
+                    let table_expr = arg
+                        .get("value")
+                        .ok_or_else(|| Error::new("local_input", "lookup value missing"))?;
+                    let is_expr_object = table_expr.as_object().is_some_and(|m| {
+                        m.len() == 1 && m.keys().next().is_some_and(|k| k.starts_with('$'))
+                    });
+                    if let Some(table) = table_expr.as_object().filter(|_| !is_expr_object) {
+                        let entry = table
+                            .get(key)
+                            .ok_or_else(|| Error::incomplete("lookup entry missing"))?;
+                        return self.expand(entry, depth + 1);
+                    }
+                    let value = self.data(table_expr, depth)?;
                     return Ok(Node::Data(
                         value
-                            .get(key.as_str().ok_or_else(|| {
-                                Error::new("local_input", "lookup key must be a string")
-                            })?)
+                            .get(key)
                             .cloned()
                             .ok_or_else(|| Error::incomplete("lookup entry missing"))?,
                     ));
@@ -952,7 +961,7 @@ pub fn inspect(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
         json!({"source_digest":source.digest()?,"agents":agents,"missing_slots":missing,"missing_settings":missing_settings,"missing_settings_complete":missing_settings_complete,"status":if missing.is_empty()&&issue.is_none(){"complete"}else{"incomplete"},"issue":issue}),
     )
 }
-pub fn build(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
+pub fn build_document(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
     let readiness = inspect(source, kinds)?;
     if !readiness
         .get("missing_slots")
@@ -963,17 +972,22 @@ pub fn build(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
         e.details = readiness;
         return Err(e);
     }
-    let system = render(source, kinds)?;
+    render(source, kinds)
+}
+pub fn build(source: &Source, kinds: &crate::FactoryKinds) -> Result<Value> {
+    let system = build_document(source, kinds)?;
     let system_name = system.get("name").cloned().unwrap_or(Value::Null);
     let programs = system
         .get("programs")
         .and_then(Value::as_object)
         .map(|m| m.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
-    let value = json!({"format":"nofy.deployment/v2","system":system,"runtime_sources":[]});
-    Ok(
-        json!({"deployment_json":serde_json::to_string_pretty(&value)?,"source_digest":source.digest()?,"system":system_name,"programs":programs}),
-    )
+    Ok(json!({
+        "document": system,
+        "source_digest": source.digest()?,
+        "system": system_name,
+        "programs": programs
+    }))
 }
 pub(crate) fn module_dependencies(value: &Value) -> BTreeSet<String> {
     fn walk(v: &Value, out: &mut BTreeSet<String>) {

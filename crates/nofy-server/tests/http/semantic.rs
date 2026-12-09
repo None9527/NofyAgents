@@ -135,15 +135,13 @@ fn source(url: &str, unmetered: bool, tool_mode: bool) -> Value {
 fn submission(release: &str, id: &str, program: &str) -> Value {
     let mut value = json!({"system":"semantic-memory","release":release,"run_id":id,"thread_id":id,"program":program});
     if program == "chat" {
-        value["input"] = json!({"text":"orbital transport","attachments":[]});
+        value["text"] = json!("orbital transport");
+        value["attachments"] = json!([]);
     }
     value
 }
 fn output(record: &Value) -> &str {
-    assert_eq!(record["execution"]["status"], "completed", "{record}");
-    record["execution"]["outcome"]["Completed"]["output"]
-        .as_str()
-        .unwrap()
+    completed_output(record)
 }
 fn start(host: &KernelHost) -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let stop = CancellationToken::new();
@@ -201,8 +199,8 @@ async fn declared_semantic_memory_is_pure_then_retrieves_caches_forgets_and_rebu
         artifact["bundle"]["files"]["parameters.schema.json"],
         include_str!("../../../../modules/embedding/parameters.schema.json")
     );
-    post(&server, "/api/v1/validate", doc.clone()).await;
-    let release = post(&server, "/api/v1/import", doc.clone()).await["bundle"]["digest"]
+    validate_doc(&server, doc.clone()).await;
+    let release = publish_doc(&server, doc.clone()).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -211,18 +209,7 @@ async fn declared_semantic_memory_is_pure_then_retrieves_caches_forgets_and_rebu
     assert!(wire.embeddings.lock().unwrap().is_empty());
     let mut bad = doc.clone();
     config(&mut bad, "semantic")["read"] = json!(["personal"]);
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/validate",
-            ADMIN,
-            bad
-        )
-        .await
-        .0,
-        422
-    );
+    assert_eq!(validate_as(&server, ADMIN, bad).await.0, 422);
     let (stop, worker) = start(&host);
     let created = write(
         &server,
@@ -259,10 +246,10 @@ async fn declared_semantic_memory_is_pure_then_retrieves_caches_forgets_and_rebu
     assert_eq!(embedding[2]["input"], json!(["orbital transport"]));
     let page = request(
         &server,
-        reqwest::Method::GET,
-        "/api/v1/budgets",
+        reqwest::Method::POST,
+        "/api/v1/resources/inspect",
         VIEW,
-        Value::Null,
+        json!({"kind": "budgets"}),
     )
     .await
     .1;
@@ -319,7 +306,10 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
         .unwrap()
         .agent
         .with_checkpointer(Arc::new(host.store().clone()));
-    let release=post(&server,"/api/v1/import",source(&remote.url,false,false)).await["bundle"]["digest"].as_str().unwrap().to_owned();
+    let release = publish_doc(&server, source(&remote.url, false, false)).await["release"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (stop, worker) = start(&host);
     write(
         &server,
@@ -336,7 +326,7 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
     )
     .await;
     let result = outcome(&server, "malformed").await;
-    assert_ne!(result["execution"]["status"], "completed");
+    assert_ne!(result["status"], "completed");
     assert_eq!(wire.embeddings.lock().unwrap().len(), 1);
     assert!(wire.chats.lock().unwrap().is_empty());
     let ticket = inspector
@@ -351,13 +341,30 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
             .unwrap()
             .starts_with("context-source:")
     );
+    let recovery = request(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/runs/malformed?view=recovery",
+        VIEW,
+        Value::Null,
+    )
+    .await
+    .1;
+    let ticket_id = recovery["model_retry"]["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     wire.malformed.store(false, Ordering::SeqCst);
-    let command = json!({"command_id":"retry-original-embedding","run_id":"malformed","command":{"kind":"control","control":{"kind":"retry_model","command":{"command_id":"retry-original-embedding","ticket":ticket}}}});
+    let command = json!({
+        "action": "retry_model",
+        "ticket_id": ticket_id,
+        "idempotency_key": "retry-original-embedding"
+    });
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/actions",
+            "/api/v1/runs/malformed/control",
             VIEW,
             command.clone()
         )
@@ -365,11 +372,16 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
         .0,
         403
     );
-    post(&server, "/api/v1/actions", command.clone()).await;
+    post(&server, "/api/v1/runs/malformed/control", command.clone()).await;
     // The existing Worker backs off a failed owner for 30 s.
     // Observe that owner without changing the production retry policy.
-    let recovered =
-        action_result_within(&server, "retry-original-embedding", Duration::from_secs(60)).await;
+    let recovered = action_result_within(
+        &server,
+        "malformed",
+        "retry-original-embedding",
+        Duration::from_secs(60),
+    )
+    .await;
     assert!(recovered["error"].is_null(), "{recovered}");
     assert_eq!(
         recovered["outcome"]["Completed"]["output"], "SATURN-RETRIEVED",
@@ -377,15 +389,15 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
     );
     assert_eq!(wire.embeddings.lock().unwrap().len(), 3);
     assert_eq!(wire.chats.lock().unwrap().len(), 1);
-    post(&server, "/api/v1/actions", command).await;
+    post(&server, "/api/v1/runs/malformed/control", command).await;
     assert_eq!(
-        action_result(&server, "retry-original-embedding").await,
+        action_result(&server, "malformed", "retry-original-embedding").await,
         recovered
     );
     assert_eq!(wire.embeddings.lock().unwrap().len(), 3);
     let mut unsafe_source = source(&remote.url, true, false);
     unsafe_source["programs"]["chat"]["definition"]["bindings"] = json!([]);
-    let unsafe_release = post(&server, "/api/v1/import", unsafe_source).await["bundle"]["digest"]
+    let unsafe_release = publish_doc(&server, unsafe_source).await["release"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -397,7 +409,7 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
     )
     .await;
     let result = outcome(&server, "unlogged").await;
-    assert_ne!(result["execution"]["status"], "completed");
+    assert_ne!(result["status"], "completed");
     assert_eq!(wire.embeddings.lock().unwrap().len(), count);
     assert_eq!(wire.chats.lock().unwrap().len(), 1);
     stop.cancel();

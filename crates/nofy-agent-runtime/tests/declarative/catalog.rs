@@ -1,8 +1,6 @@
 use super::*;
 async fn publish(plane: &ControlPlane, text: &str) -> Publication {
-    let name = format!("draft-{text}");
-    let d = plane.save_draft(&name, None, document(text)).await.unwrap();
-    plane.publish(&name, d.revision).await.unwrap()
+    plane.publish_document(document(text)).await.unwrap()
 }
 fn command(id: &str, release: &str, generation: Option<u64>) -> ApplyCommand {
     ApplyCommand {
@@ -75,40 +73,6 @@ async fn publish_apply_update_and_rollback_keep_old_program_and_exact_receipts()
     ));
 }
 #[tokio::test]
-async fn draft_cas_prevents_lost_updates_and_aba_after_delete() {
-    let (registry, _) = factories("1");
-    let plane = ControlPlane::new(Arc::new(InMemoryCatalogStore::default()), registry);
-    let a = plane
-        .save_draft("draft", None, document("first"))
-        .await
-        .unwrap();
-    assert!(matches!(
-        plane.save_draft("draft", None, document("bad")).await,
-        Err(ControlError::Conflict { .. })
-    ));
-    plane.delete_draft("draft", a.revision).await.unwrap();
-    let b = plane
-        .save_draft("draft", None, document("second"))
-        .await
-        .unwrap();
-    assert!(b.revision > a.revision);
-    assert!(matches!(
-        plane
-            .save_draft("draft", Some(a.revision), document("bad"))
-            .await,
-        Err(ControlError::Conflict { .. })
-    ));
-    assert!(matches!(
-        plane.publish("draft", a.revision).await,
-        Err(ControlError::Conflict { .. })
-    ));
-    let (x, y) = tokio::join!(
-        plane.save_draft("draft", Some(b.revision), document("x")),
-        plane.save_draft("draft", Some(b.revision), document("y"))
-    );
-    assert_ne!(x.is_ok(), y.is_ok());
-}
-#[tokio::test]
 async fn invalid_publish_import_and_activate_preserve_the_previous_system() {
     let (registry, calls) = factories("1");
     let plane = ControlPlane::new(Arc::new(InMemoryCatalogStore::default()), registry);
@@ -121,8 +85,7 @@ async fn invalid_publish_import_and_activate_preserve_the_previous_system() {
     if let Some(ProgramDefinition::Agent { definition }) = invalid.programs.get_mut("chat") {
         definition.model = r("missing");
     }
-    let bad = plane.save_draft("invalid", None, invalid).await.unwrap();
-    assert!(plane.publish("invalid", bad.revision).await.is_err());
+    assert!(plane.publish_document(invalid).await.is_err());
     let mut changed = a.bundle.clone();
     changed.document.name = "another".into();
     assert!(plane.import(changed).await.is_err());

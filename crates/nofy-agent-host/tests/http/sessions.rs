@@ -14,11 +14,18 @@ fn source(url: &str) -> SystemDocument {
     value["required_governance"] = json!([{"id":"quota","version":"1"}]);
     serde_json::from_value(value).unwrap()
 }
-fn turn(release: &str, id: &str) -> Value {
-    let mut value = run(release, id);
-    value["thread_id"] = json!("stable-thread");
-    value["input"]["text"] = json!(id);
-    value
+fn send_turn(session_id: &str, release: &str, id: &str, key: &str) -> Value {
+    json!({
+        "session_id": session_id,
+        "run_id": id,
+        "thread_id": "stable-thread",
+        "system": "portable-assistant",
+        "release": release,
+        "program": "chat",
+        "text": id,
+        "attachments": [],
+        "idempotency_key": key,
+    })
 }
 fn scope(host: &KernelHost, source: &SystemDocument) -> BudgetScope {
     let prepared = host.control().prepare(source.clone()).unwrap();
@@ -51,48 +58,34 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     let source = source(&provider.url);
     let scope = scope(&original, &source);
     let release = import(&server, &source).await;
-    for id in ["first", "second", "third"] {
-        post(&server, "/api/v1/runs", turn(&release, id)).await;
-    }
-    let admission = json!({"session_id":"conversation","root_run_id":"first"});
+    let start_cmd = send_turn("conversation", &release, "first", "start-conv");
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions",
+            "/api/v1/sessions/send",
             VIEW,
-            admission.clone()
+            start_cmd.clone()
         )
         .await
         .0,
         403
     );
-    let receipt = post(&server, "/api/v1/sessions", admission.clone()).await;
-    assert_eq!(session_origin(&receipt)["protocol"], "nofy.session/v2");
-    assert_eq!(session_origin(&receipt)["budget_root_run_id"], "first");
-    assert_eq!(
-        receipt,
-        post(&server, "/api/v1/sessions", admission.clone()).await
-    );
-    assert_eq!(
-        request(
-            &server,
-            reqwest::Method::POST,
-            "/api/v1/sessions",
-            ADMIN,
-            json!({"session_id":"conversation","root_run_id":"second"})
-        )
-        .await
-        .0,
-        409
-    );
+    let receipt = post(&server, "/api/v1/sessions/send", start_cmd.clone()).await;
+    assert_eq!(receipt["session"]["budget_root_run_id"], "first");
+    assert!(receipt["session"].get("native_view_json").is_none());
+    let replay = post(&server, "/api/v1/sessions/send", start_cmd.clone()).await;
+    assert_eq!(replay["session"], receipt["session"]);
+    assert_eq!(replay["created"], false);
+    let mut conflicting = start_cmd.clone();
+    conflicting["text"] = json!("different-payload");
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
-            "/api/v1/sessions",
+            "/api/v1/sessions/send",
             ADMIN,
-            json!({"session_id":"other","root_run_id":"first"})
+            conflicting
         )
         .await
         .0,
@@ -138,21 +131,39 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     drop(original);
     let reopened = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(reopened.router()).await;
-    let readback = post(&server, "/api/v1/sessions", admission).await;
-    assert_eq!(session_origin(&readback), session_origin(&receipt));
-    assert_eq!(readback["active_run_id"], "first");
+    let readback = post(&server, "/api/v1/sessions/send", start_cmd).await;
+    assert_eq!(readback["session"]["budget_root_run_id"], "first");
+    assert_eq!(readback["created"], false);
+    let live_after_reopen = request(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/sessions/conversation",
+        VIEW,
+        Value::Null,
+    )
+    .await
+    .1;
+    assert_eq!(live_after_reopen["active_run_id"], "first");
+    for (id, key) in [("second", "turn-2"), ("third", "turn-3")] {
+        post(
+            &server,
+            "/api/v1/sessions/send",
+            json!({
+                "session_id": "conversation",
+                "run_id": id,
+                "text": id,
+                "attachments": [],
+                "idempotency_key": key
+            }),
+        )
+        .await;
+    }
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_host = reopened.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "second").await["execution"]["status"],
-        "completed"
-    );
-    assert_eq!(
-        outcome(&server, "third").await["execution"]["status"],
-        "budget_exceeded"
-    );
+    assert_eq!(outcome(&server, "second").await["status"], "completed");
+    assert_eq!(outcome(&server, "third").await["status"], "budget_exceeded");
     assert_eq!(requests.lock().unwrap().len(), 2);
     let second_request = requests.lock().unwrap()[1].clone();
     let transcript = second_request["messages"].to_string();
@@ -181,31 +192,31 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     .await;
     assert_eq!(status, 200);
     assert_eq!(session["active_run_id"], "third");
-    let (status, turns) = request(
+    assert!(session.get("native_view_json").is_none());
+    let (status, turns_page) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/sessions/conversation/turns?limit=2",
+        "/api/v1/sessions/conversation?view=turns&limit=2",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200);
-    let turns = session_turn_items(&turns);
-    assert_eq!(turns.as_array().unwrap().len(), 2);
+    assert_eq!(status, 200, "{turns_page}");
+    let turns = turns_page["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
     assert_eq!(turns[0]["run_id"], "first");
     assert_eq!(turns[1]["run_id"], "second");
-    let after_cursor = turns[1]["sequence"].as_u64().unwrap();
-    let (status, tail) = request(
+    let after_cursor = turns_page["next_cursor"].as_str().unwrap();
+    let (status, tail_page) = request(
         &server,
         reqwest::Method::GET,
-        &format!("/api/v1/sessions/conversation/turns?after={after_cursor}"),
+        &format!("/api/v1/sessions/conversation?view=turns&after={after_cursor}"),
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200);
-    let tail = session_turn_items(&tail);
-    assert_eq!(tail[0]["run_id"], "third");
+    assert_eq!(status, 200, "{tail_page}");
+    assert_eq!(tail_page["turns"][0]["run_id"], "third");
     assert_eq!(
         request(
             &server,
@@ -215,10 +226,10 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
             Value::Null
         )
         .await
-        .1
-        .as_array()
-        .unwrap()
-        .len(),
+        .1["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
         1
     );
     stop.cancel();
@@ -241,15 +252,26 @@ async fn session_host_process() {
         .clone();
     let server = serve(host.router()).await;
     let release = import(&server, &source).await;
-    for id in ["first", "second", "third"] {
-        post(&server, "/api/v1/runs", turn(&release, id)).await;
-    }
     post(
         &server,
-        "/api/v1/sessions",
-        json!({"session_id":"conversation","root_run_id":"first"}),
+        "/api/v1/sessions/send",
+        send_turn("conversation", &release, "first", "start-conv"),
     )
     .await;
+    for (id, key) in [("second", "turn-2"), ("third", "turn-3")] {
+        post(
+            &server,
+            "/api/v1/sessions/send",
+            json!({
+                "session_id": "conversation",
+                "run_id": id,
+                "text": id,
+                "attachments": [],
+                "idempotency_key": key
+            }),
+        )
+        .await;
+    }
     let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
         .with_lease_ttl(Duration::from_secs(2))
         .unwrap();
@@ -360,19 +382,17 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
     let worker_stop = stop.clone();
     let worker_host = reopened.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "second").await["execution"]["status"],
-        "paused"
-    );
-    let (status, targets) = request(
+    assert_eq!(outcome(&server, "second").await["status"], "paused");
+    let (status, rec) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/runs/second/recovery/models",
+        "/api/v1/runs/second?view=recovery",
         VIEW,
         Value::Null,
     )
     .await;
-    assert_eq!(status, 200, "{targets}");
+    assert_eq!(status, 200, "{rec}");
+    let targets = &rec["reconciliation"]["models"];
     assert_eq!(targets.as_array().unwrap().len(), 1);
     assert_eq!(targets[0]["ticket"]["request"]["run_id"], "second");
     let response = nofy_agent_runtime::ModelResponse {
@@ -381,14 +401,20 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
         output_tokens: 2,
         ..Default::default()
     };
-    post(&server,"/api/v1/actions",json!({"command_id":"proof","run_id":"second","command":{"kind":"reconcile_model","receipt":{"ticket":targets[0]["ticket"],"result":{"kind":"completed","response":response}}}})).await;
-    let action = action_result(&server, "proof").await;
+    let proof_cmd = json!({
+        "action": "reconcile",
+        "reconcile_kind": "model",
+        "idempotency_key": "proof",
+        "receipt": {
+            "ticket": targets[0]["ticket"],
+            "result": {"kind": "completed", "response": response}
+        }
+    });
+    control(&server, "second", proof_cmd.clone()).await;
+    let action = action_result(&server, "second", "proof").await;
     assert!(action["error"].is_null(), "{action}");
     assert_eq!(action["outcome"]["Completed"]["output"], "recovered answer");
-    assert_eq!(
-        outcome(&server, "third").await["execution"]["status"],
-        "budget_exceeded"
-    );
+    assert_eq!(outcome(&server, "third").await["status"], "budget_exceeded");
     assert_eq!(count.load(Ordering::SeqCst), 2);
     let after = reopened.store().inspect(&scope).await.unwrap().unwrap();
     assert_eq!(after.used.model_calls, 2);
@@ -407,7 +433,10 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
         .1["active_run_id"],
         "third"
     );
-    assert_eq!(post(&server,"/api/v1/actions",json!({"command_id":"proof","run_id":"second","command":{"kind":"reconcile_model","receipt":{"ticket":targets[0]["ticket"],"result":{"kind":"completed","response":response}}}})).await,action);
+    assert_eq!(
+        control(&server, "second", proof_cmd).await["record"],
+        action
+    );
     assert_eq!(count.load(Ordering::SeqCst), 2);
     stop.cancel();
     worker.await.unwrap();
@@ -415,8 +444,6 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
 
 #[tokio::test]
 async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
-    use nofy_agent_runtime::supervisor::jobs::{SessionChange, SessionCommand, SessionPinMode};
-
     let v1_requests = Arc::new(Mutex::new(vec![]));
     let v2_requests = Arc::new(Mutex::new(vec![]));
     let provider_v1 = serve(
@@ -439,19 +466,13 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     let doc1 = document(&provider_v1.url);
     let system_name = doc1.name.clone();
     let rel1 = import(&server, &doc1).await;
-    post(
+    activate(&server, &system_name, &rel1, "apply-v1", None).await;
+    let started = post(
         &server,
-        "/api/v1/apply",
-        json!({"command_id": "apply-v1", "system": system_name, "release": rel1}),
+        "/api/v1/sessions/send",
+        send_turn("pin-http", &rel1, "r1", "start-1"),
     )
     .await;
-    let start_req = json!({
-        "session_id": "pin-http",
-        "command_id": "start-1",
-        "expected_session_revision": null,
-        "request_json": serde_json::to_string(&turn(&rel1, "r1")).unwrap()
-    });
-    let started = post(&server, "/api/v1/sessions/start", start_req).await;
     let rev = started["session_revision"].as_str().unwrap().to_string();
 
     // Run Turn 1 on rel1.
@@ -459,10 +480,7 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     let worker_stop = stop.clone();
     let worker_host = original.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "r1").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "r1").await["status"], "completed");
     assert_eq!(v1_requests.lock().unwrap().len(), 1);
     assert_eq!(v2_requests.lock().unwrap().len(), 0);
     stop.cancel();
@@ -475,35 +493,18 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     let server = serve(reopened.router()).await;
     let rel2 = import(&server, &document(&provider_v2.url)).await;
     assert_ne!(rel1, rel2);
-    post(
-        &server,
-        "/api/v1/apply",
-        json!({
-            "command_id": "apply-v2",
-            "system": system_name,
-            "release": rel2,
-            "expected_generation": 1
-        }),
-    )
-    .await;
+    activate(&server, &system_name, &rel2, "apply-v2", Some("1")).await;
     for (cmd_id, run_id, text) in [("t2", "r2", "second"), ("t3", "r3", "third")] {
-        let req_json = serde_json::to_string(&json!({
-            "command_id": cmd_id,
-            "expected_source_revision": 0,
-            "turn": {
-                "kind": "new",
-                "run_id": run_id,
-                "input": {"text": text, "attachments": []}
-            }
-        }))
-        .unwrap();
         post(
             &server,
-            "/api/v1/sessions/pin-http/turns",
+            "/api/v1/sessions/send",
             json!({
                 "session_id": "pin-http",
-                "expected_session_revision": rev,
-                "request_json": req_json
+                "run_id": run_id,
+                "text": text,
+                "attachments": [],
+                "expected_revision": rev,
+                "idempotency_key": cmd_id
             }),
         )
         .await;
@@ -514,59 +515,38 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     let worker_stop = stop.clone();
     let worker_host = reopened.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
-    assert_eq!(
-        outcome(&server, "r2").await["execution"]["status"],
-        "completed"
-    );
-    assert_eq!(
-        outcome(&server, "r3").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "r2").await["status"], "completed");
+    assert_eq!(outcome(&server, "r3").await["status"], "completed");
     assert_eq!(v1_requests.lock().unwrap().len(), 1);
     assert_eq!(v2_requests.lock().unwrap().len(), 2);
 
-    // Pin back to rel1 -> next HTTP turn MUST compile & execute rel1 (provider_v1), not rel2!
-    let pinned = nofy_agent_runtime::supervisor::RunSupervisor::new(reopened.store().clone())
-        .session_command(
-            SessionCommand {
-                session_id: "pin-http".into(),
-                command_id: "pin-back-r1".into(),
-                expected_session_revision: rev,
-                change: SessionChange::SetPinMode {
-                    pin_mode: SessionPinMode::Pinned {
-                        release: rel1.clone(),
-                    },
-                },
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    let pin_rev = pinned.session_revision.expect("pin rev");
-    let req4 = serde_json::to_string(&json!({
-        "command_id": "t4",
-        "expected_source_revision": 0,
-        "turn": {
-            "kind": "new",
-            "run_id": "r4",
-            "input": {"text": "back-to-v1", "attachments": []}
-        }
-    }))
-    .unwrap();
-    post(
+    // Pin back to rel1 via v2 session.mutate -> next HTTP turn MUST execute rel1!
+    let pinned = post(
         &server,
-        "/api/v1/sessions/pin-http/turns",
+        "/api/v1/sessions/pin-http/mutate",
         json!({
-            "session_id": "pin-http",
-            "expected_session_revision": pin_rev,
-            "request_json": req4
+            "action": "pin_release",
+            "pin_mode": {"mode": "pinned", "release": rel1},
+            "expected_revision": rev,
+            "idempotency_key": "pin-back-r1"
         }),
     )
     .await;
-    assert_eq!(
-        outcome(&server, "r4").await["execution"]["status"],
-        "completed"
-    );
+    let pin_rev = pinned["session_revision"].as_str().unwrap().to_owned();
+    post(
+        &server,
+        "/api/v1/sessions/send",
+        json!({
+            "session_id": "pin-http",
+            "run_id": "r4",
+            "text": "back-to-v1",
+            "attachments": [],
+            "expected_revision": pin_rev,
+            "idempotency_key": "t4"
+        }),
+    )
+    .await;
+    assert_eq!(outcome(&server, "r4").await["status"], "completed");
     assert_eq!(v1_requests.lock().unwrap().len(), 2);
     assert_eq!(v2_requests.lock().unwrap().len(), 2);
     assert_eq!(

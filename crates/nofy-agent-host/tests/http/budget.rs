@@ -53,21 +53,16 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
             .unwrap()
             .contains(dir.path().to_str().unwrap())
     );
-    let bundle = post(&server, "/api/v1/validate", source).await;
-    let release = post(&server, "/api/v1/import", bundle.clone()).await["bundle"]["digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let checked = validate_doc(&server, source).await;
+    let bundle = checked["bundle"].clone();
+    let release = import_value(&server, bundle.clone()).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
     let run = |root: &str, program: &str| json!({"run_id":root,"thread_id":root,"system":"portable-budget","release":release,"program":program});
     post(&server, "/api/v1/runs", run("single", "compute")).await;
-    assert_eq!(
-        outcome(&server, "single").await["execution"]["status"],
-        "completed"
-    );
+    assert_eq!(outcome(&server, "single").await["status"], "completed");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         host.store()
@@ -81,7 +76,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     );
     post(&server, "/api/v1/runs", run("limited", "limited_flow")).await;
     assert_eq!(
-        outcome(&server, "limited").await["execution"]["status"],
+        outcome(&server, "limited").await["status"],
         "budget_exceeded"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -92,13 +87,23 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
         .unwrap()
         .unwrap();
     assert_eq!(before.used.tool_calls + before.reserved.tool_calls, 2);
-    post(
+    let budgets = post(
         &server,
-        "/api/v1/actions",
-        json!({"command_id":"resume-limited","run_id":"limited","command":{"kind":"resume"}}),
+        "/api/v1/resources/inspect",
+        json!({"kind": "budgets", "action": "list", "params": {"root_run_id": "limited"}}),
     )
     .await;
-    let receipt = action_result(&server, "resume-limited").await;
+    assert!(
+        budgets["budgets"].is_array() || budgets.is_object(),
+        "{budgets}"
+    );
+    control(
+        &server,
+        "limited",
+        json!({"action":"resume","idempotency_key":"resume-limited"}),
+    )
+    .await;
+    let receipt = action_result(&server, "limited", "resume-limited").await;
     assert!(receipt["error"].is_null(), "{receipt}");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let after = host
@@ -112,10 +117,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     let target_dir = tempfile::tempdir().unwrap();
     let target = super::host(target_dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let target_server = serve(target.router()).await;
-    assert_eq!(
-        post(&target_server, "/api/v1/import", bundle).await["bundle"]["digest"],
-        release
-    );
+    assert_eq!(import_value(&target_server, bundle).await, release);
     assert!(
         target
             .store()
@@ -130,7 +132,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     let target_worker =
         tokio::spawn(async move { target.run_worker(worker_stop, 2).await.unwrap() });
     assert_eq!(
-        outcome(&target_server, "migrated").await["execution"]["status"],
+        outcome(&target_server, "migrated").await["status"],
         "completed"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3);

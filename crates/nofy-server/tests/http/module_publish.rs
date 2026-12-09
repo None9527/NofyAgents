@@ -30,7 +30,7 @@ async fn publish(server: &Serving, source: Value) -> (u16, Value) {
     let (_, repository) = request(
         server,
         reqwest::Method::GET,
-        "/api/v1/module-repositories/lib",
+        "/api/v1/packages/repos?repository=lib",
         ADMIN,
         Value::Null,
     )
@@ -38,7 +38,7 @@ async fn publish(server: &Serving, source: Value) -> (u16, Value) {
     request(
         server,
         reqwest::Method::POST,
-        "/api/v1/module-repositories/lib/packages",
+        "/api/v1/packages/repos/lib/publish",
         ADMIN,
         json!({"expected_revision": repository["revision"], "source": source}),
     )
@@ -50,10 +50,10 @@ async fn kernel() -> (tempfile::TempDir, Serving) {
     let server = serve(host.router()).await;
     let (status, _) = request(
         &server,
-        reqwest::Method::PUT,
-        "/api/v1/module-repositories/lib",
+        reqwest::Method::POST,
+        "/api/v1/packages/repos/lib",
         ADMIN,
-        json!({"origin": {"kind": "managed"}, "expected_revision": null}),
+        json!({"action": "add", "origin": {"kind": "managed"}}),
     )
     .await;
     assert_eq!(status, 200);
@@ -223,7 +223,7 @@ async fn a_refused_package_leaves_the_repository_untouched() {
     let (_, repository) = request(
         &server,
         reqwest::Method::GET,
-        "/api/v1/module-repositories/lib",
+        "/api/v1/packages/repos?repository=lib",
         ADMIN,
         Value::Null,
     )

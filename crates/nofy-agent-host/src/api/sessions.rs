@@ -1,7 +1,22 @@
+//! Session lifecycle routes (`session.{send,list,inspect,branch,mutate}`) and
+//! workspace invalidation SSE stream (`GET /api/v1/workspace/changes`).
+
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use nofy_agent_runtime::{session_policy::Frozen, supervisor::jobs::*};
+use nofy_agent_runtime::{
+    InputPart,
+    control::ControlError,
+    interjection::PendingInterjection,
+    registry::ModuleRef,
+    session_policy::Frozen,
+    supervisor::{ApprovalMode, jobs::*},
+};
+use nofy_protocol::{
+    ExactU64, JsonAny, PinModeDto, PolicySelectionDto, SessionBranchInput, SessionInspectView,
+    SessionMutateAction, SessionSendInput,
+};
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     sync::{
         Arc,
@@ -9,8 +24,6 @@ use std::{
     },
     time::Duration,
 };
-mod lifecycle;
-use lifecycle::*;
 
 const MAX_WORKSPACE_STREAMS: usize = 64;
 const MAX_WORKSPACE_STREAM_LIFETIME: Duration = Duration::from_secs(3600);
@@ -71,28 +84,13 @@ pub(super) fn router() -> Router<KernelHost> {
             "/api/v1/workspace/changes",
             get(changes).layer(axum::Extension(changes_limiter)),
         )
-        .route("/api/v1/sessions", post(create).get(list))
-        .route("/api/v1/sessions/capabilities", get(capabilities))
-        .route("/api/v1/sessions/start", post(start))
-        .route("/api/v1/sessions/fork", post(fork))
-        .route("/api/v1/sessions/route", post(route))
+        .route("/api/v1/sessions/send", post(send))
+        .route("/api/v1/sessions", get(list))
         .route("/api/v1/sessions/{id}", get(inspect))
-        .route("/api/v1/sessions/{id}/tree", get(tree))
-        .route("/api/v1/sessions/{id}/turns", get(turns).post(submit_turn))
-        .route("/api/v1/sessions/{id}/turns/{run}", get(turn_binding))
-        .route("/api/v1/sessions/{id}/policy", get(policy))
-        .route("/api/v1/sessions/{id}/plan", post(lifecycle::plan))
-        .route(
-            "/api/v1/sessions/{id}/metadata",
-            axum::routing::patch(metadata),
-        )
-        .route("/api/v1/sessions/{id}/close", post(close))
-        .route("/api/v1/sessions/{id}/reopen", post(reopen))
-        .route("/api/v1/sessions/{id}/archive", post(archive))
-        .route("/api/v1/sessions/{id}/unarchive", post(unarchive))
-        .route("/api/v1/sessions/{id}/reconfigure", post(reconfigure))
-        .route("/api/v1/sessions/{id}/commands/{command_id}", get(command))
+        .route("/api/v1/sessions/branch", post(branch))
+        .route("/api/v1/sessions/{id}/mutate", post(mutate))
 }
+
 async fn changes(
     State(host): State<KernelHost>,
     axum::Extension(limiter): axum::Extension<Arc<WorkspaceStreamLimiter>>,
@@ -162,7 +160,8 @@ fn build_workspace_stream(
     };
     Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
 }
-async fn system(
+
+pub(super) async fn load_system(
     host: &KernelHost,
     release: &str,
 ) -> Result<nofy_agent_runtime::system::CompiledSystem> {
@@ -174,144 +173,56 @@ async fn system(
             .map_err(|e| HostError::Unavailable(e.to_string()))??,
     )
 }
-async fn state(host: &KernelHost, id: &str) -> Result<SessionState> {
+
+pub(super) async fn session_state(host: &KernelHost, id: &str) -> Result<SessionState> {
     host.store
         .session_state(id)
         .await?
         .ok_or(HostError::NotFound)
 }
-fn same_id(route: &str, body: &str) -> Result<()> {
+
+pub(super) fn same_id(route: &str, body: &str) -> Result<()> {
     if route != body {
         return Err(HostError::Invalid(
-            "session path and request identity differ".into(),
+            "path and request body identity differ".into(),
         ));
     }
     Ok(())
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Create {
-    session_id: String,
-    root_run_id: String,
-}
-async fn create(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(request): Json<Create>,
-) -> Result<Json<SessionState>> {
-    host.auth.require(&headers, Scope::Execute)?;
-    let id = request.session_id;
-    host.supervisor
-        .create_session(SessionRequest {
-            id: id.clone(),
-            root_run_id: request.root_run_id,
-        })
-        .await?;
-    host.wake.notify_one();
-    Ok(Json(state(&host, &id).await?))
-}
-async fn start(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(request): Json<SessionStart>,
-) -> Result<Json<SessionReceipt>> {
-    host.auth.require(&headers, Scope::Execute)?;
-    if let Some(receipt) = host.supervisor.replay_session_start(&request).await? {
-        return Ok(Json(receipt));
+
+pub(super) fn parse_message(
+    text: Option<String>,
+    attachments: Option<Vec<JsonAny>>,
+) -> Result<Option<PendingInterjection<InputPart>>> {
+    if text.is_none() && attachments.is_none() {
+        return Ok(None);
     }
-    let root: ManagedRunRequest = serde_json::from_str(&request.request_json)
-        .map_err(|e| HostError::Invalid(e.to_string()))?;
-    let compiled = system(&host, &root.release).await?;
-    let _admitted = host
-        .admit(extension::AdmissionTarget::Program(
-            compiled.program(&root.program)?,
-        ))
-        .await?;
-    let receipt = host.supervisor.start_session(request, &compiled).await?;
-    host.wake.notify_one();
-    Ok(Json(receipt))
+    let parts = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| item.0)
+        .collect::<Vec<_>>();
+    let payload = json!({
+        "text": text.unwrap_or_default(),
+        "attachments": parts,
+    });
+    let parsed: PendingInterjection<InputPart> =
+        serde_json::from_value(payload).map_err(|e| HostError::Invalid(e.to_string()))?;
+    Ok(Some(parsed))
 }
-async fn fork(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(request): Json<SessionFork>,
-) -> Result<Json<SessionReceipt>> {
-    host.auth.require(&headers, Scope::Execute)?;
-    if let Some(receipt) = host.supervisor.replay_session_fork(&request).await? {
-        return Ok(Json(receipt));
+
+pub(super) fn parse_approval_mode(raw: Option<String>) -> Result<Option<ApprovalMode>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => serde_json::from_value(Value::String(value))
+            .map(Some)
+            .map_err(|_| HostError::Invalid("invalid approval_mode".into())),
     }
-    let root: ManagedRunRequest = serde_json::from_str(&request.start.request_json)
-        .map_err(|e| HostError::Invalid(e.to_string()))?;
-    let compiled = system(&host, &root.release).await?;
-    let _admitted = host
-        .admit(extension::AdmissionTarget::Program(
-            compiled.program(&root.program)?,
-        ))
-        .await?;
-    let receipt = host.supervisor.fork_session(request, &compiled).await?;
-    host.wake.notify_one();
-    Ok(Json(receipt))
 }
-async fn tree(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    // An unknown session is "not found" here as it is everywhere else; the store
-    // would report it as a checkpoint conflict.
-    state(&host, &id).await?;
-    Ok(Json(host.store.session_tree(&id).await?))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    after: String,
-    #[serde(default = "limit")]
-    limit: usize,
-    #[serde(default)]
-    include_archived: bool,
-}
-fn limit() -> usize {
-    100
-}
-async fn list(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Query(page): Query<Page>,
-) -> Result<Json<Vec<SessionState>>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let rows = host
-        .store
-        .session_states(&page.after, page.limit, page.include_archived)
-        .await?;
-    Ok(Json(host.store.project_session_titles(rows).await?))
-}
-async fn inspect(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<SessionState>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let session = state(&host, &id).await?;
-    let mut projected = host.store.project_session_titles(vec![session]).await?;
-    projected.pop().map(Json).ok_or(HostError::NotFound)
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TurnPage {
-    #[serde(default = "zero")]
-    after: String,
-    #[serde(default = "limit")]
-    limit: usize,
-}
-fn zero() -> String {
-    "0".into()
-}
-fn exact(value: &str) -> Result<u64> {
-    nofy_protocol::ExactU64::parse_canonical(value)
-        .map(nofy_protocol::ExactU64::value)
+
+fn exact_u64(value: &str) -> Result<u64> {
+    ExactU64::parse_canonical(value)
+        .map(ExactU64::value)
         .map_err(|err| match err {
             nofy_protocol::ExactU64Error::NonCanonical => {
                 HostError::Invalid("noncanonical session version/cursor".into())
@@ -319,94 +230,379 @@ fn exact(value: &str) -> Result<u64> {
             _ => HostError::Invalid("invalid exact session version/cursor".into()),
         })
 }
-async fn turns(
+
+fn project_session_state(state: SessionState) -> Result<Value> {
+    let native: SessionView = serde_json::from_str(&state.native_view_json)
+        .map_err(|e| HostError::Unavailable(format!("invalid session view: {e}")))?;
+    Ok(json!({
+        "session_id": state.session_id,
+        "revision": state.session_revision,
+        "session_revision": state.session_revision,
+        "policy_revision": state.policy_revision,
+        "display_name": state.display_name,
+        "labels": state.labels,
+        "lifecycle": state.lifecycle,
+        "archived": state.archived,
+        "busy": state.busy,
+        "has_queued_input": state.has_queued_input,
+        "root_run_id": state.root_run_id,
+        "budget_root_run_id": state.budget_root_run_id,
+        "thread_id": state.thread_id,
+        "system": state.system,
+        "program": state.program,
+        "release": state.release,
+        "agent_name": native.session.agent_name,
+        "pin_mode": native.session.pin_mode,
+        "created_at_ms": native.session.created_at_ms,
+        "active_run_id": state.active_run_id,
+        "policy": state.policy,
+    }))
+}
+
+fn project_session_receipt(receipt: SessionReceipt) -> Result<Value> {
+    let session = receipt.session.map(project_session_state).transpose()?;
+    Ok(json!({
+        "session_id": receipt.session_id,
+        "command_id": receipt.command_id,
+        "operation": receipt.operation,
+        "request_digest": receipt.request_digest,
+        "phase": receipt.phase,
+        "revision": receipt.session_revision,
+        "session_revision": receipt.session_revision,
+        "policy_revision": receipt.policy_revision,
+        "session": session,
+        "run_id": receipt.run_id,
+        "error": receipt.error,
+    }))
+}
+
+async fn send(
     State(host): State<KernelHost>,
     headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(page): Query<TurnPage>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    state(&host, &id).await?;
-    let items = host
-        .store
-        .session_turns(&id, exact(&page.after)?, page.limit)
-        .await?;
-    let texts = items
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| HostError::Invalid(e.to_string()))?;
-    Ok(Json(json!({"turns_json":texts})))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Turn {
-    session_id: String,
-    expected_session_revision: String,
-    request_json: String,
-}
-async fn submit_turn(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(request): Json<Turn>,
+    Json(input): Json<SessionSendInput>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Execute)?;
-    same_id(&id, &request.session_id)?;
-    let command: SessionTurnRequest = serde_json::from_str(&request.request_json)
-        .map_err(|e| HostError::Invalid(e.to_string()))?;
-    let run = match &command.turn {
-        SessionTurnInput::New { run_id, .. } => run_id.clone(),
+    let command_id = input
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| format!("send-{}", uuid::Uuid::now_v7()));
+    let session_id = match &input.session_id {
+        Some(id) => id.clone(),
+        None => match &input.idempotency_key {
+            Some(key) => deterministic_id("sess", "nofy.session.send.id/v2", key)?,
+            None => format!("sess-{}", uuid::Uuid::now_v7()),
+        },
     };
-    let mut target_system = None;
-    let mut _admitted_guard = None;
-    if let Some(view) = host.store.session(&id).await? {
-        let desired_release = match &view.session.pin_mode {
-            SessionPinMode::FollowActive => host
-                .control
-                .inspect()
-                .await?
-                .and_then(|catalog| catalog.data.active.get(&view.session.system).cloned())
-                .map(|active| active.release),
-            SessionPinMode::Pinned { release } => Some(release.clone()),
-        };
-        let latest_release = host
-            .store
-            .session_latest_release(&id)
+
+    // If this idempotency key already belongs to a prior session start, route to
+    // the start path so idempotent retry replays (or detects payload conflicts)
+    // instead of attempting to append a second turn.
+    let prior_op = if input.idempotency_key.is_some() {
+        host.store
+            .session_command_receipt(&session_id, &command_id)
             .await?
-            .unwrap_or_else(|| view.session.release.clone());
-        if let Some(release) = desired_release
-            && release != latest_release
+            .map(|r| r.operation)
+    } else {
+        None
+    };
+
+    let existing = if prior_op.as_deref() == Some("session.start") {
+        None
+    } else {
+        host.store.session_state(&session_id).await?
+    };
+
+    if let Some(current) = existing {
+        let message = parse_message(input.text, input.attachments)?.ok_or_else(|| {
+            HostError::Invalid("continuing a session requires text or attachments".into())
+        })?;
+        let run_id = match input.run_id {
+            Some(id) => id,
+            None => match &input.idempotency_key {
+                Some(key) => deterministic_id("run", "nofy.session.turn.run/v2", key)?,
+                None => format!("run-{}", uuid::Uuid::now_v7()),
+            },
+        };
+        let command = SessionTurnRequest {
+            command_id: command_id.clone(),
+            source_run_id: None,
+            expected_source_revision: 0,
+            turn: SessionTurnInput::New {
+                run_id: run_id.clone(),
+                input: message,
+            },
+        };
+        if let Some(expected_rev) = input.expected_revision
+            && prior_op.is_none()
         {
-            let compiled = system(&host, &release).await?;
-            if let Ok(program) = compiled.program(&view.session.program) {
-                _admitted_guard = Some(
-                    host.admit(extension::AdmissionTarget::Program(program))
-                        .await?,
-                );
+            let actual = exact_u64(&current.session_revision)?;
+            if expected_rev.value() != actual {
+                return Err(HostError::Control(ControlError::Conflict {
+                    expected: Some(expected_rev.value()),
+                    actual: Some(actual),
+                }));
             }
-            target_system = Some(compiled);
+        }
+
+        let mut target_system = None;
+        let mut _admitted_guard = None;
+        if let Some(view) = host.store.session(&session_id).await? {
+            let desired_release = match &view.session.pin_mode {
+                SessionPinMode::FollowActive => host
+                    .control
+                    .inspect()
+                    .await?
+                    .and_then(|catalog| catalog.data.active.get(&view.session.system).cloned())
+                    .map(|active| active.release),
+                SessionPinMode::Pinned { release } => Some(release.clone()),
+            };
+            let latest_release = host
+                .store
+                .session_latest_release(&session_id)
+                .await?
+                .unwrap_or_else(|| view.session.release.clone());
+            if let Some(release) = desired_release
+                && release != latest_release
+            {
+                let compiled = load_system(&host, &release).await?;
+                if let Ok(program) = compiled.program(&view.session.program) {
+                    _admitted_guard = Some(
+                        host.admit(extension::AdmissionTarget::Program(program))
+                            .await?,
+                    );
+                }
+                target_system = Some(compiled);
+            }
+        }
+
+        let receipt = host
+            .supervisor
+            .submit_session_turn(
+                &session_id,
+                command,
+                input.expected_revision.map(ExactU64::value),
+                target_system.as_ref(),
+            )
+            .await?;
+        host.wake.notify_one();
+        let mut out = project_session_receipt(receipt)?;
+        let turn_binding = binding_native(&host, &session_id, &run_id).await?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("created".into(), json!(false));
+            obj.insert("binding".into(), turn_binding);
+        }
+        return Ok(Json(out));
+    }
+
+    // Start a brand-new session.
+    if let Some(expected_rev) = input.expected_revision
+        && expected_rev.value() != 0
+        && prior_op.is_none()
+    {
+        return Err(HostError::Control(ControlError::Conflict {
+            expected: Some(expected_rev.value()),
+            actual: None,
+        }));
+    }
+    let (system_name, release, program, compiled) =
+        releases::resolve_run_target(&host, input.system, input.release, input.program).await?;
+    let run_id = match input.run_id {
+        Some(id) => id,
+        None => match &input.idempotency_key {
+            Some(key) => deterministic_id("run", "nofy.session.start.run/v2", key)?,
+            None => format!("run-{}", uuid::Uuid::now_v7()),
+        },
+    };
+    let thread_id = input
+        .thread_id
+        .unwrap_or_else(|| format!("thread-{session_id}"));
+    let message = parse_message(input.text, input.attachments)?;
+    let approval_mode = parse_approval_mode(input.approval_mode)?;
+    let root = ManagedRunRequest {
+        approval_mode,
+        run_id,
+        thread_id,
+        system: system_name,
+        release,
+        program: program.clone(),
+        input: message,
+        parameters: input.parameters.map(|v| v.0),
+    };
+    let request_json =
+        serde_json::to_string(&root).map_err(|e| HostError::Invalid(e.to_string()))?;
+    let start_req = SessionStart {
+        session_id,
+        command_id,
+        expected_session_revision: (),
+        request_json,
+        labels: input.labels.unwrap_or_default(),
+    };
+    if let Some(receipt) = host.supervisor.replay_session_start(&start_req).await? {
+        let mut out = project_session_receipt(receipt)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("created".into(), json!(false));
+        }
+        return Ok(Json(out));
+    }
+    let _admitted = host
+        .admit(extension::AdmissionTarget::Program(
+            compiled.program(&program)?,
+        ))
+        .await?;
+    let receipt = host.supervisor.start_session(start_req, &compiled).await?;
+    host.wake.notify_one();
+    let mut out = project_session_receipt(receipt)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("created".into(), json!(true));
+    }
+    Ok(Json(out))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionListQuery {
+    after: String,
+    #[serde(deserialize_with = "empty_str_as_none_usize")]
+    limit: Option<usize>,
+    #[serde(deserialize_with = "empty_str_as_none_bool")]
+    include_archived: Option<bool>,
+}
+
+async fn list(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Query(query): Query<SessionListQuery>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Read)?;
+    let limit = query.limit.unwrap_or(100);
+    let include_archived = query.include_archived.unwrap_or(false);
+    let rows = host
+        .store
+        .session_states(&query.after, limit, include_archived)
+        .await?;
+    let projected = host.store.project_session_titles(rows).await?;
+    let next_cursor = (projected.len() == limit)
+        .then(|| projected.last().map(|s| s.session_id.clone()))
+        .flatten();
+    let sessions = projected
+        .into_iter()
+        .map(project_session_state)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Json(json!({
+        "sessions": sessions,
+        "next_cursor": next_cursor,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionInspectQuery {
+    #[serde(deserialize_with = "empty_str_as_none")]
+    view: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    after: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none_usize")]
+    limit: Option<usize>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    run_id: Option<String>,
+    #[serde(deserialize_with = "empty_str_as_none")]
+    command_id: Option<String>,
+}
+
+fn parse_session_view(raw: Option<&str>) -> Result<SessionInspectView> {
+    match raw {
+        None => Ok(SessionInspectView::Summary),
+        Some(value) => serde_json::from_value(Value::String(value.to_owned()))
+            .map_err(|_| HostError::Invalid(format!("invalid session inspect view: {value}"))),
+    }
+}
+
+async fn inspect(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<SessionInspectQuery>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Read)?;
+    let view = parse_session_view(query.view.as_deref())?;
+    match view {
+        SessionInspectView::Summary => {
+            let session = session_state(&host, &id).await?;
+            let mut projected = host.store.project_session_titles(vec![session]).await?;
+            let item = projected.pop().ok_or(HostError::NotFound)?;
+            Ok(Json(project_session_state(item)?))
+        }
+        SessionInspectView::Turns => {
+            session_state(&host, &id).await?;
+            let after = match query.after.as_deref() {
+                Some(raw) => exact_u64(raw)?,
+                None => 0,
+            };
+            let limit = query.limit.unwrap_or(100);
+            let turns = host.store.session_turns(&id, after, limit).await?;
+            let next_cursor = (turns.len() == limit)
+                .then(|| turns.last().map(|t| ExactU64::new(t.sequence)))
+                .flatten();
+            Ok(Json(json!({
+                "session_id": id,
+                "turns": turns,
+                "next_cursor": next_cursor,
+            })))
+        }
+        SessionInspectView::Tree => {
+            session_state(&host, &id).await?;
+            Ok(Json(host.store.session_tree(&id).await?))
+        }
+        SessionInspectView::Policy => {
+            let mut view = host
+                .store
+                .session_policy_view(&id)
+                .await?
+                .ok_or(HostError::NotFound)?;
+            if let Some(obj) = view.as_object_mut()
+                && let Some(raw) = obj
+                    .remove("runtime_store_json")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+            {
+                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                    HostError::Unavailable(format!("invalid runtime store metadata: {e}"))
+                })?;
+                obj.insert("runtime_store".into(), parsed);
+            }
+            Ok(Json(view))
+        }
+        SessionInspectView::Binding => {
+            let run_id = query.run_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("session.inspect view=binding requires run_id".into())
+            })?;
+            Ok(Json(binding_native(&host, &id, run_id).await?))
+        }
+        SessionInspectView::Command => {
+            let command_id = query.command_id.as_deref().ok_or_else(|| {
+                HostError::Invalid("session.inspect view=command requires command_id".into())
+            })?;
+            let receipt = host
+                .store
+                .session_command_receipt(&id, command_id)
+                .await?
+                .ok_or(HostError::NotFound)?;
+            Ok(Json(project_session_receipt(receipt)?))
         }
     }
-    host.supervisor
-        .submit_session_turn(
-            &id,
-            command,
-            Some(exact(&request.expected_session_revision)?),
-            target_system.as_ref(),
-        )
-        .await?;
-    host.wake.notify_one();
-    Ok(Json(binding(&host, &id, &run).await?))
 }
-async fn binding(host: &KernelHost, id: &str, run: &str) -> Result<Value> {
-    state(host, id).await?;
-    let native = host.store.session_turn_receipt(id, run).await?;
+
+async fn binding_native(host: &KernelHost, id: &str, run: &str) -> Result<Value> {
+    session_state(host, id).await?;
+    let native = host
+        .store
+        .session_turn_receipt(id, run)
+        .await?
+        .map(project_session_receipt)
+        .transpose()?;
     let admission = host.store.session_policy_admission(id, run).await?;
     if native.is_none() && admission.is_none() {
         return Err(HostError::NotFound);
     }
-    let text = |v: &Value| serde_json::to_string(v).map_err(|e| HostError::Invalid(e.to_string()));
     Ok(json!({
         "session_id": id,
         "run_id": run,
@@ -420,53 +616,171 @@ async fn binding(host: &KernelHost, id: &str, run: &str) -> Result<Value> {
             .and_then(|a| a.get("policy_revision"))
             .and_then(Value::as_str)
             .unwrap_or("0"),
-        "native_admission_json": native
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| HostError::Invalid(e.to_string()))?
-            .as_ref()
-            .map(text)
-            .transpose()?,
-        "seed_json": Value::Null,
-        "policy_admission_json": admission.as_ref().map(text).transpose()?,
+        "native_admission": native,
+        "policy_admission": admission,
     }))
 }
-async fn turn_binding(
+
+async fn branch(
     State(host): State<KernelHost>,
     headers: HeaderMap,
-    Path((id, run)): Path<(String, String)>,
+    Json(input): Json<SessionBranchInput>,
 ) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(binding(&host, &id, &run).await?))
-}
-async fn policy(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(
+    host.auth.require(&headers, Scope::Execute)?;
+    let command_id = input
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| format!("branch-{}", uuid::Uuid::now_v7()));
+    let new_session_id = match &input.session_id {
+        Some(id) => id.clone(),
+        None => match &input.idempotency_key {
+            Some(key) => deterministic_id("sess", "nofy.session.branch.id/v2", key)?,
+            None => format!("sess-{}", uuid::Uuid::now_v7()),
+        },
+    };
+    let new_run_id = match &input.run_id {
+        Some(id) => id.clone(),
+        None => match &input.idempotency_key {
+            Some(key) => deterministic_id("run", "nofy.session.branch.run/v2", key)?,
+            None => format!("run-{}", uuid::Uuid::now_v7()),
+        },
+    };
+    let new_thread_id = input
+        .thread_id
+        .unwrap_or_else(|| format!("thread-{new_session_id}"));
+
+    let source_state = session_state(&host, &input.source_session_id).await?;
+    let prior_receipt = if input.idempotency_key.is_some() {
         host.store
-            .session_policy_view(&id)
+            .session_command_receipt(&new_session_id, &command_id)
             .await?
-            .ok_or(HostError::NotFound)?,
-    ))
+    } else {
+        None
+    };
+
+    let expected_source_session_revision = match input.expected_revision {
+        Some(rev) => {
+            if prior_receipt.is_none() {
+                let actual = exact_u64(&source_state.session_revision)?;
+                if rev.value() != actual {
+                    return Err(HostError::Control(ControlError::Conflict {
+                        expected: Some(rev.value()),
+                        actual: Some(actual),
+                    }));
+                }
+            }
+            rev.as_canonical_string()
+        }
+        None => source_state.session_revision.clone(),
+    };
+
+    let source_run_id = match input.source_run_id {
+        Some(id) => id,
+        None => match source_state.active_run_id.clone() {
+            Some(active) => active,
+            None => {
+                let turns = host
+                    .store
+                    .session_turns(&input.source_session_id, 0, 256)
+                    .await?;
+                turns
+                    .last()
+                    .map(|t| t.run_id.clone())
+                    .unwrap_or_else(|| source_state.root_run_id.clone())
+            }
+        },
+    };
+    let through_message = input
+        .through_message
+        .map(|v| {
+            usize::try_from(v)
+                .map_err(|_| HostError::Invalid("through_message out of range".into()))
+        })
+        .transpose()?;
+
+    let target_system = input.system.unwrap_or_else(|| source_state.system.clone());
+    let target_release = input
+        .release
+        .unwrap_or_else(|| source_state.release.clone());
+    let target_program = input
+        .program
+        .unwrap_or_else(|| source_state.program.clone());
+    let message = parse_message(input.text, input.attachments)?;
+
+    let root = ManagedRunRequest {
+        approval_mode: None,
+        run_id: new_run_id,
+        thread_id: new_thread_id,
+        system: target_system,
+        release: target_release.clone(),
+        program: target_program.clone(),
+        input: message,
+        parameters: None,
+    };
+    let request_json =
+        serde_json::to_string(&root).map_err(|e| HostError::Invalid(e.to_string()))?;
+
+    let fork_req = SessionFork {
+        start: SessionStart {
+            session_id: new_session_id,
+            command_id,
+            expected_session_revision: (),
+            request_json,
+            labels: input.labels.unwrap_or_default(),
+        },
+        source: ForkSource {
+            source_session_id: input.source_session_id,
+            expected_source_session_revision,
+            source_run_id,
+            expected_source_revision: 0,
+            through_message,
+        },
+    };
+
+    if let Some(receipt) = host.supervisor.replay_session_fork(&fork_req).await? {
+        return Ok(Json(project_session_receipt(receipt)?));
+    }
+    let compiled = load_system(&host, &target_release).await?;
+    let _admitted = host
+        .admit(extension::AdmissionTarget::Program(
+            compiled.program(&target_program)?,
+        ))
+        .await?;
+    let receipt = host.supervisor.fork_session(fork_req, &compiled).await?;
+    host.wake.notify_one();
+    Ok(Json(project_session_receipt(receipt)?))
 }
-async fn route(
-    State(host): State<KernelHost>,
-    headers: HeaderMap,
-    Json(request): Json<SessionRoute>,
-) -> Result<Json<SessionRouteView>> {
-    host.auth.require(&headers, Scope::Read)?;
-    let compiled = system(&host, &request.release).await?;
-    Ok(Json(
-        host.supervisor.route_session(request, &compiled).await?,
-    ))
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionMutateWire {
+    #[serde(default)]
+    session_id: Option<String>,
+    action: SessionMutateAction,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    clear_display_name: Option<bool>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    source_run_id: Option<String>,
+    #[serde(default)]
+    policy: Option<PolicySelectionDto>,
+    #[serde(default)]
+    pin_mode: Option<PinModeDto>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<ExactU64>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
-async fn selected(host: &KernelHost, change: &SessionChange) -> Result<Option<Frozen>> {
+
+async fn selected_policy(host: &KernelHost, change: &SessionChange) -> Result<Option<Frozen>> {
     match change {
         SessionChange::Reconfigure { policy, .. } => {
-            let source = system(host, &policy.release).await?;
+            let source = load_system(host, &policy.release).await?;
             Ok(Some(Frozen::select(
                 &source.bundle.lock.modules,
                 &policy.module,
@@ -476,15 +790,143 @@ async fn selected(host: &KernelHost, change: &SessionChange) -> Result<Option<Fr
         _ => Ok(None),
     }
 }
-async fn capabilities(State(host): State<KernelHost>, headers: HeaderMap) -> Result<Json<Value>> {
-    host.auth.require(&headers, Scope::Read)?;
-    Ok(Json(
-        json!({"protocol":"nofy.session-control/v1","policy_protocol":"nofy.session-policy/v1",
-        "agent_schema_versions":[1,2],"policy_update_boundary":"between_quiescent_turns",
-        "policy_input_schema":nofy_agent_runtime::session_policy::input_schema(),
-        "policy_output_schema":nofy_agent_runtime::session_policy::proposal_schema(),
-        "operations":["start","create","fork","rewind","tree","list","inspect","turn","turns","binding","route","policy","plan","metadata","close","reopen","archive","unarchive","reconfigure","command"]}),
-    ))
+
+async fn mutate(
+    State(host): State<KernelHost>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(wire): Json<SessionMutateWire>,
+) -> Result<Json<Value>> {
+    host.auth.require(&headers, Scope::Execute)?;
+    if let Some(body_id) = &wire.session_id {
+        same_id(&id, body_id)?;
+    }
+    let current = session_state(&host, &id).await?;
+    let change = match wire.action {
+        SessionMutateAction::Metadata => {
+            let display_name = if wire.clear_display_name.unwrap_or(false) {
+                Some(None)
+            } else {
+                wire.display_name.map(Some)
+            };
+            SessionChange::Metadata {
+                display_name,
+                labels: wire.labels,
+            }
+        }
+        SessionMutateAction::Close => SessionChange::Close,
+        SessionMutateAction::Reopen => SessionChange::Reopen,
+        SessionMutateAction::Archive => SessionChange::Archive,
+        SessionMutateAction::Unarchive => SessionChange::Unarchive,
+        SessionMutateAction::Reconfigure => {
+            host.auth.require(&headers, Scope::Read)?;
+            let policy = wire.policy.ok_or_else(|| {
+                HostError::Invalid("session.mutate action=reconfigure requires policy".into())
+            })?;
+            let source_run_id = wire
+                .source_run_id
+                .or_else(|| current.active_run_id.clone())
+                .unwrap_or_else(|| current.root_run_id.clone());
+            SessionChange::Reconfigure {
+                source_run_id,
+                expected_source_revision: "0".into(),
+                policy: SessionPolicySelection {
+                    release: policy.release,
+                    module: ModuleRef {
+                        id: policy.module.id,
+                        version: policy.module.version,
+                    },
+                },
+            }
+        }
+        SessionMutateAction::PinRelease => {
+            let pin_mode = match wire.pin_mode.ok_or_else(|| {
+                HostError::Invalid("session.mutate action=pin_release requires pin_mode".into())
+            })? {
+                PinModeDto::FollowActive => SessionPinMode::FollowActive,
+                PinModeDto::Pinned { release } => SessionPinMode::Pinned { release },
+            };
+            SessionChange::SetPinMode { pin_mode }
+        }
+    };
+
+    let command_id = wire
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| format!("mut-{}", uuid::Uuid::now_v7()));
+
+    let prior = if wire.idempotency_key.is_some() {
+        host.store.session_command_receipt(&id, &command_id).await?
+    } else {
+        None
+    };
+
+    if !wire.dry_run.unwrap_or(false)
+        && wire.expected_revision.is_none()
+        && let Some(prev) = &prior
+        && let Some(prev_rev_str) = &prev.session_revision
+        && let Ok(prev_rev) = exact_u64(prev_rev_str)
+    {
+        for candidate in [prev_rev.saturating_sub(1), prev_rev] {
+            let probe = SessionCommand {
+                session_id: id.clone(),
+                command_id: command_id.clone(),
+                expected_session_revision: candidate.to_string(),
+                change: change.clone(),
+            };
+            if let Ok(Some(old)) = host.supervisor.replay_session_command(&probe).await {
+                return Ok(Json(project_session_receipt(old)?));
+            }
+        }
+    }
+
+    let expected_session_revision = match wire.expected_revision {
+        Some(rev) => rev.as_canonical_string(),
+        None => current.session_revision.clone(),
+    };
+
+    if wire.dry_run.unwrap_or(false) {
+        let frozen = selected_policy(&host, &change).await?;
+        let plan = host
+            .supervisor
+            .plan_session(
+                SessionPlan {
+                    session_id: id,
+                    expected_session_revision,
+                    change,
+                },
+                frozen,
+            )
+            .await?;
+        return serde_json::to_value(plan)
+            .map(Json)
+            .map_err(|e| HostError::Unavailable(e.to_string()));
+    }
+
+    let request = SessionCommand {
+        session_id: id.clone(),
+        command_id,
+        expected_session_revision,
+        change,
+    };
+    if let Some(old) = host.supervisor.replay_session_command(&request).await? {
+        return Ok(Json(project_session_receipt(old)?));
+    }
+    if let Some(expected_rev) = wire.expected_revision
+        && prior.is_none()
+    {
+        let actual = exact_u64(&current.session_revision)?;
+        if expected_rev.value() != actual {
+            return Err(HostError::Control(ControlError::Conflict {
+                expected: Some(expected_rev.value()),
+                actual: Some(actual),
+            }));
+        }
+    }
+    let frozen = selected_policy(&host, &request.change).await?;
+    let receipt = host.supervisor.session_command(request, frozen).await?;
+    host.wake.notify_one();
+    Ok(Json(project_session_receipt(receipt)?))
 }
 
 #[cfg(test)]
@@ -599,7 +1041,6 @@ mod tests {
         .into_response();
         let mut body = response.into_body().into_data_stream();
 
-        // First frame is emitted immediately on subscribe.
         let initial = tokio::time::timeout(Duration::from_secs(2), body.next())
             .await
             .unwrap()
@@ -611,7 +1052,6 @@ mod tests {
             String::from_utf8_lossy(&initial)
         );
 
-        // Submit 6 rapid runs within the coalesce window; they must merge into 1 frame.
         for idx in 0..6 {
             let request = ManagedRunRequest {
                 approval_mode: None,
