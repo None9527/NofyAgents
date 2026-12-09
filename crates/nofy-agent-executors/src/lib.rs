@@ -1,5 +1,6 @@
-//! Optional executable adapters. Factories only bind host-installed resources;
-//! compilation never connects, resolves credentials or launches a process.
+//! Optional executable adapters and bounded model protocol programs.
+//! Factories only bind host-installed resources; compilation never connects,
+//! resolves credentials or launches a process.
 #[cfg(feature = "rhai")]
 pub mod code;
 pub mod config;
@@ -7,11 +8,13 @@ pub mod declarative;
 pub mod hooks;
 pub mod http;
 pub mod mcp;
+pub mod models;
 pub mod process;
 pub mod resources;
+pub(crate) mod transport;
 
 use nofy_agent_runtime::{Error, ToolCatalog, ToolEntry};
-use nofy_tool_runtime::{ToolDispatch, ToolError};
+use nofy_tool::runtime::{ToolDispatch, ToolError};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -28,7 +31,7 @@ pub(crate) fn catalog(
     contract.validate()?;
     let mut catalog = ToolCatalog::new();
     catalog.insert(ToolEntry {
-        definition: nofy_tool_types::ToolDefinition::function(
+        definition: nofy_tool::types::ToolDefinition::function(
             &contract.name,
             Some(&contract.description),
             contract.input_schema.clone(),

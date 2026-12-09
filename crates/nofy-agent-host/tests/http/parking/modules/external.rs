@@ -1,6 +1,6 @@
 use super::*;
 use nofy_agent_runtime::{ModelResponse, RunOutcome};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 
 fn program(sample: bool) -> String {
     let update = r#"let messages=[args.state.messages[0],#{role:"assistant",content:args.parameters.tag,tool_calls:[]}];

@@ -21,7 +21,9 @@ async fn arrange(
     let mut registry = native::registry(credentials).unwrap();
     registry
         .register_factory(Arc::new(
-            nofy_agent_models::declarative::ProtocolFactory::new(Arc::new(host.loader().clone())),
+            nofy_agent_executors::models::declarative::ProtocolFactory::new(Arc::new(
+                host.loader().clone(),
+            )),
         ))
         .unwrap();
     registry

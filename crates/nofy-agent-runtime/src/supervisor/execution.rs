@@ -106,7 +106,7 @@ impl RunSupervisor {
             ));
         }
         let key = compiled.agent.checkpoint_key(&context.thread_id);
-        let owner = nofy_tool_protocol::ToolCallId::new_v7().to_string();
+        let owner = nofy_tool::protocol::ToolCallId::new_v7().to_string();
         let lease = self.store.acquire(key, owner, self.ttl).await?;
         let result = self
             .invoke_plan_leased(compiled, input, context, &lease)

@@ -6,7 +6,7 @@ use nofy_agent_executors::{
 };
 use nofy_agent_runtime::artifact::ArtifactBundle;
 use nofy_agent_runtime::{Error, registry::*, system::content_digest};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
@@ -239,7 +239,7 @@ impl ModuleFactory for ProcessArtifactFactory {
         }
         let mut tools = nofy_agent_runtime::ToolCatalog::new();
         tools.insert(nofy_agent_runtime::ToolEntry {
-            definition: nofy_tool_types::ToolDefinition::function(
+            definition: nofy_tool::types::ToolDefinition::function(
                 &config.contract.name,
                 Some(&config.contract.description),
                 config.contract.input_schema.clone(),
@@ -320,9 +320,9 @@ impl EnvironmentGuard for Guard {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for Dispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         use nofy_agent_executors::config::EffectSemantics;
-        use nofy_tool_runtime::dispatch::ApprovalEffect;
+        use nofy_tool::runtime::dispatch::ApprovalEffect;
 
         match self.config.contract.effect {
             EffectSemantics::ReadOnly => ApprovalEffect::ReadOnly,
@@ -332,12 +332,12 @@ impl ToolDispatch for Dispatch {
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let cancel = ctx
-            .get::<nofy_tool_runtime::Cancellation>()
+            .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let operation =
@@ -477,7 +477,7 @@ impl ToolDispatch for Dispatch {
         };
         match result {
             Ok(stream) => stream,
-            Err(e) => nofy_tool_runtime::terminal_only(Err(e)),
+            Err(e) => nofy_tool::runtime::terminal_only(Err(e)),
         }
     }
 }
@@ -523,12 +523,12 @@ mod tests {
             .unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut context = ToolCallContext::default();
-        context.insert(nofy_tool_runtime::Cancellation(cancel.clone()));
+        context.insert(nofy_tool::runtime::Cancellation(cancel.clone()));
         let dispatch = tools.get("compute").unwrap().dispatch.clone();
         let mut pending = tokio::spawn(async move {
             dispatch
                 .call_terminal(
-                    nofy_tool_protocol::ToolId::new("compute").unwrap(),
+                    nofy_tool::protocol::ToolId::new("compute").unwrap(),
                     json!({}),
                     context,
                 )

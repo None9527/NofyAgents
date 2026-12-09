@@ -23,9 +23,9 @@ use crate::{
     *,
 };
 use futures::{StreamExt, future::BoxFuture};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::protocol::ToolId;
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::types::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -170,13 +170,13 @@ impl ToolDispatch for GraphDispatch {
                     };
                     *control.0.lock().expect("workflow control lock") = Some(outcome);
                 }
-                Err(nofy_tool_runtime::ToolError::custom(
+                Err(nofy_tool::runtime::ToolError::custom(
                     "workflow_control",
                     "workflow did not complete; inspect its control outcome",
                 ))
             }
         };
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 struct Frame {

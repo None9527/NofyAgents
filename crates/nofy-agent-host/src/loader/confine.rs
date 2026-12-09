@@ -397,7 +397,7 @@ pub(crate) mod seatbelt {
         let text = path.to_str().ok_or_else(|| {
             nofy_isolation::Error::Failed(format!("seatbelt {role} path is not valid UTF-8"))
         })?;
-        nofy_host_path::Syntax::Posix
+        nofy_fs::path::Syntax::Posix
             .check_normalized_absolute(text, 4096)
             .map_err(|err| {
                 nofy_isolation::Error::Failed(format!(
@@ -920,7 +920,7 @@ pub(crate) mod windows_t1 {
         let text = path.to_str().ok_or_else(|| {
             nofy_isolation::Error::Failed(format!("windows-t1 {role} path is not valid UTF-8"))
         })?;
-        nofy_host_path::Syntax::Windows
+        nofy_fs::path::Syntax::Windows
             .check_normalized_absolute(text, 4096)
             .map_err(|err| {
                 nofy_isolation::Error::Failed(format!(
@@ -988,7 +988,7 @@ pub(crate) mod windows_t1 {
             for root in &write_grants {
                 for rel in MANDATORY_PROTECTED {
                     let candidate = join_windows_subpath(root, rel);
-                    nofy_host_path::Syntax::Windows
+                    nofy_fs::path::Syntax::Windows
                         .check_normalized_absolute(&candidate, 4096)
                         .map_err(|err| {
                             nofy_isolation::Error::Failed(format!(

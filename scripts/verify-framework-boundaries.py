@@ -15,11 +15,9 @@ FORBIDDEN_MEMORY = {
     "nofy-compaction", "nofy-token-estimation", "nofy-interjection-core", "nofy-packcore",
 }
 MODULE_INTERNALS = {
-    "nofy-agent-modules", "nofy-agent-runtime",
-    "nofy-tool-protocol", "nofy-tool-runtime", "nofy-tool-types",
-    # A leaf the runtime itself needs to make a commit durable (tempfile, and the
-    # Windows API on Windows). It knows nothing of products, hosts or modules.
-    "nofy-durable-fs",
+    "nofy-agent-modules", "nofy-agent-runtime", "nofy-tool",
+    # Platform filesystem primitives needed by runtime durability and path checks.
+    "nofy-fs",
 }
 
 
@@ -50,11 +48,10 @@ def main():
         memory_closure(features)
     for package, forbidden in [
         ("nofy-test-support", FORBIDDEN_MEMORY),
-        ("nofy-tool-protocol", FORBIDDEN_MEMORY),
-        ("nofy-tool-runtime", FORBIDDEN_MEMORY),
-        ("nofy-agent-executors", FORBIDDEN_MEMORY),
+        ("nofy-tool", FORBIDDEN_MEMORY),
+        ("nofy-fs", FORBIDDEN_MEMORY),
+        ("nofy-agent-executors", FORBIDDEN_MEMORY | {"nofy-sampler", "nofy-sampling-types"}),
         ("nofy-agent-modules", FORBIDDEN_MEMORY),
-        ("nofy-agent-models", FORBIDDEN_MEMORY | {"nofy-sampler", "nofy-sampling-types"}),
         ("nofy-agent-host", FORBIDDEN_MEMORY | {"nofy-sampler", "nofy-sampling-types", "nofy-circuitbreaker", "nofy-compaction"}),
     ]:
         result = subprocess.run(
@@ -66,18 +63,17 @@ def main():
         unexpected = sorted(names & forbidden)
         if package == "nofy-agent-modules":
             unexpected += sorted(names & {"tree-sitter-bash"})
-        if package in {"nofy-test-support", "nofy-tool-protocol", "nofy-tool-runtime"}:
+        if package in {"nofy-test-support", "nofy-tool", "nofy-fs"}:
             # nofy-isolation is a platform-neutral leaf (serde and thiserror only): the
             # vocabulary a test uses to skip itself, out loud, when the machine's
             # probe says it cannot provide a capability.
             allowed = ({package, "nofy-isolation"} if package == "nofy-test-support"
-                       else {package} if package == "nofy-tool-protocol"
-                       else {"nofy-tool-runtime", "nofy-tool-protocol", "nofy-tool-types"})
+                       else {package})
             unexpected += sorted(name for name in names
                                  if name.startswith("nofy-") and name not in allowed)
-        if package in {"nofy-agent-modules", "nofy-agent-models"}:
+        if package in {"nofy-agent-modules", "nofy-agent-executors"}:
             allowed = (MODULE_INTERNALS if package == "nofy-agent-modules"
-                       else (MODULE_INTERNALS - {"nofy-agent-modules"}) | {"nofy-agent-models"})
+                       else (MODULE_INTERNALS - {"nofy-agent-modules"}) | {"nofy-agent-executors", "nofy-tty-utils"})
             unexpected += sorted(name for name in names
                                  if name.startswith("nofy-") and name not in allowed)
         if unexpected:
@@ -89,7 +85,7 @@ def main():
             cwd=ROOT, text=True, capture_output=True, check=True,
         )
         built_names = {line.split()[0] for line in built.stdout.splitlines() if line.strip()}
-        if package in {"nofy-test-support", "nofy-tool-protocol", "nofy-tool-runtime"}:
+        if package in {"nofy-test-support", "nofy-tool", "nofy-fs"}:
             unexpected_build = sorted(name for name in built_names
                                       if name.startswith("nofy-") and name not in allowed)
             if unexpected_build:

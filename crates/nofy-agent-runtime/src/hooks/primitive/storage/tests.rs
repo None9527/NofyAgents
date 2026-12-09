@@ -172,7 +172,7 @@ async fn receipt(f: &Fixture, resolution: HookResolution) -> HookReconciliation 
 }
 fn continue_result() -> Value {
     serde_json::to_value(Ok::<_, ToolError>(TypedToolOutput::from_value(
-        nofy_tool_protocol::ToolId::new("effect").unwrap(),
+        nofy_tool::protocol::ToolId::new("effect").unwrap(),
         json!({"decision":"continue"}),
     )))
     .unwrap()

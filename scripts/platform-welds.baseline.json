@@ -6,8 +6,6 @@
   },
   "libc_call": {
     "nofy-agent-host": 7,
-    "nofy-agent-project": 2,
-    "nofy-memory": 3,
     "nofy-sqlite-journal": 5
   },
   "unix_fork": {
@@ -15,7 +13,7 @@
     "nofy-agent-host": 7,
     "nofy-agent-project": 6,
     "nofy-agent-runtime": 5,
-    "nofy-memory": 5,
+    "nofy-memory": 4,
     "nofy-sqlite-journal": 1
   },
   "proc_sys": {

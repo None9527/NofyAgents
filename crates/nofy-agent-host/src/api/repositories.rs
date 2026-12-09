@@ -80,7 +80,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| HostError::Unavailable("module repository worker failed".into()))?
 }
 fn same_host_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    nofy_host_path::starts_with(a, b) && nofy_host_path::starts_with(b, a)
+    nofy_fs::path::starts_with(a, b) && nofy_fs::path::starts_with(b, a)
 }
 
 fn admit(origin: &RepositoryOrigin, library: &ModuleStore) -> Result<()> {
@@ -99,8 +99,8 @@ fn admit(origin: &RepositoryOrigin, library: &ModuleStore) -> Result<()> {
                 .map_err(|_| HostError::Unavailable("host state is unavailable".into()))?;
             if !same_host_path(&canonical, host_path)
                 || !canonical.is_dir()
-                || nofy_host_path::starts_with(&canonical, &private)
-                || nofy_host_path::starts_with(&private, &canonical)
+                || nofy_fs::path::starts_with(&canonical, &private)
+                || nofy_fs::path::starts_with(&private, &canonical)
             {
                 return Err(HostError::Invalid(
                     "module source requires a canonical directory outside private host state"
@@ -313,7 +313,7 @@ async fn source(
 mod path_prefix_tests {
     #[test]
     fn windows_verbatim_and_plain_directory_sources_enforce_canonical_and_private_boundaries() {
-        let win = nofy_host_path::Syntax::Windows;
+        let win = nofy_fs::path::Syntax::Windows;
         let same = |a: &str, b: &str| win.starts_with(a, b) && win.starts_with(b, a);
         let overlap = |a: &str, b: &str| win.starts_with(a, b) || win.starts_with(b, a);
 

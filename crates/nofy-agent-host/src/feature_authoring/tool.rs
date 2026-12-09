@@ -3,10 +3,10 @@ use nofy_agent_runtime::{
     Error, RunContext, ToolCatalog, ToolEntry,
     registry::{ModuleDescriptor, ModuleFactory, ModuleInstance, ModuleKind},
 };
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput, terminal_only,
 };
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 use std::{collections::BTreeMap, sync::Weak};
 
 pub(crate) struct Factory(pub(crate) Weak<Authoring>);
@@ -109,7 +109,7 @@ struct Dispatch(Weak<Authoring>);
 impl ToolDispatch for Dispatch {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {

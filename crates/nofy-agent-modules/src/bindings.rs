@@ -15,7 +15,7 @@ impl ContextBinding for Binding {
     fn bind(&self, context: &mut nofy_agent_runtime::RunContext) -> Result<(), Error> {
         if context
             .capabilities
-            .get::<nofy_tool_runtime::Cwd>()
+            .get::<nofy_tool::runtime::Cwd>()
             .is_some_and(|cwd| cwd.0 != self.0)
         {
             return Err(Error::Composition(
@@ -24,7 +24,7 @@ impl ContextBinding for Binding {
         }
         context
             .capabilities
-            .insert(nofy_tool_runtime::Cwd(self.0.clone()));
+            .insert(nofy_tool::runtime::Cwd(self.0.clone()));
         Ok(())
     }
 }

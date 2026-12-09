@@ -86,17 +86,17 @@ struct UpdatedTool {
 impl Tool for UpdatedTool {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("updated").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("updated").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("updated", "Versioned external effect")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)

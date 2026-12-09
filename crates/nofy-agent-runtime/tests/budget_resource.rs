@@ -130,23 +130,23 @@ mod sqlite {
     };
     use serde_json::Value;
     struct Effect(std::path::PathBuf);
-    impl nofy_tool_runtime::Tool for Effect {
+    impl nofy_tool::runtime::Tool for Effect {
         type Args = Value;
         type Output = Value;
-        fn id(&self) -> nofy_tool_protocol::ToolId {
-            nofy_tool_protocol::ToolId::new("effect").unwrap()
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("effect").unwrap()
         }
         fn description(
             &self,
-            _: &nofy_tool_runtime::ListToolsContext,
-        ) -> nofy_tool_types::ToolDescription {
-            nofy_tool_types::ToolDescription::new("effect", "Write a real effect")
+            _: &nofy_tool::runtime::ListToolsContext,
+        ) -> nofy_tool::types::ToolDescription {
+            nofy_tool::types::ToolDescription::new("effect", "Write a real effect")
         }
         async fn run(
             &self,
-            _: nofy_tool_runtime::ToolCallContext,
+            _: nofy_tool::runtime::ToolCallContext,
             _: Value,
-        ) -> Result<Value, nofy_tool_runtime::ToolError> {
+        ) -> Result<Value, nofy_tool::runtime::ToolError> {
             std::fs::write(&self.0, b"effect").unwrap();
             Ok(json!({"written":true}))
         }

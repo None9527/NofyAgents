@@ -28,7 +28,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    nofy_durable_fs::persist_file(temp, path)?;
+    nofy_fs::durable::persist_file(temp, path)?;
     sync_directory(parent)?;
     Ok(())
 }

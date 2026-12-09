@@ -1,5 +1,5 @@
 use super::*;
-use nofy_agent_models::worker::{self as abi, Operation, Reply, Request};
+use nofy_agent_executors::models::worker::{self as abi, Operation, Reply, Request};
 use std::{collections::BTreeSet, io, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

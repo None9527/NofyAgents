@@ -1,4 +1,4 @@
-use nofy_tool_runtime::{ToolCallContext, ToolError};
+use nofy_tool::runtime::{ToolCallContext, ToolError};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

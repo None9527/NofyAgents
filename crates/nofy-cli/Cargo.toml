@@ -13,9 +13,7 @@ path = "src/main.rs"
 nofy-agent-client = { path = "../nofy-agent-client" }
 nofy-agent-project = { path = "../nofy-agent-project" }
 nofy-agent-mcp = { path = "../nofy-agent-mcp" }
-nofy-durable-fs = { workspace = true }
-nofy-host-path = { workspace = true }
-nofy-private-fs = { workspace = true }
+nofy-fs = { workspace = true }
 nofy-tty-utils = { workspace = true }
 clap = { workspace = true, features = ["string"] }
 serde = { workspace = true }

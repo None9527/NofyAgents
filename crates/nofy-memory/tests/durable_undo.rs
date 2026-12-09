@@ -1,8 +1,8 @@
+use nofy_memory::types::*;
 use nofy_memory::{
     model::ProjectId,
     service::{DurableUndoOptions, NofyMemoryService, NofyMemoryServiceConfig},
 };
-use nofy_memory_types::*;
 use std::sync::{Arc, Barrier};
 
 fn config(root: &std::path::Path) -> NofyMemoryServiceConfig {

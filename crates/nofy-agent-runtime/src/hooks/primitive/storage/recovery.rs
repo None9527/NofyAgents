@@ -173,7 +173,7 @@ fn result_value(intent: &Intent, resolution: &HookResolution) -> Result<Value, E
         HookResolution::Decision { decision } => {
             check_decision(&intent.declaration, decision)?;
             Ok(TypedToolOutput::from_value(
-                nofy_tool_protocol::ToolId::new(&intent.tool).map_err(checkpoint)?,
+                nofy_tool::protocol::ToolId::new(&intent.tool).map_err(checkpoint)?,
                 serde_json::to_value(decision).map_err(db_error)?,
             ))
         }

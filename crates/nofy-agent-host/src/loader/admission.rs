@@ -60,7 +60,7 @@ pub(super) fn resource_lease(root: &Path) -> Result<Option<CommitLease>> {
 fn acquire(path: &Path, exclusive: bool) -> Result<CommitLease> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(exclusive);
-    let file = nofy_host_path::open_no_follow(&options, path).map_err(storage::unavailable)?;
+    let file = nofy_fs::path::open_no_follow(&options, path).map_err(storage::unavailable)?;
     if !file.metadata().map_err(storage::unavailable)?.is_file() {
         return Err(HostError::Unavailable("invalid commit fence".into()));
     }

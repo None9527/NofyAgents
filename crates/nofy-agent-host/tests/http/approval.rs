@@ -1,8 +1,4 @@
 use super::*;
-use nofy_agent_executors::{
-    http::{HttpConnection, HttpToolFactory, Method},
-    resources::NoCredentials,
-};
 #[tokio::test]
 async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_original_supervisor()
 {
@@ -20,27 +16,14 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     ))
     .await;
     let directory = tempfile::tempdir().unwrap();
-    let mut registry =
-        native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
-    let connection = HttpConnection::install(
-        &format!("{}/service/", service.url),
-        "1",
-        [Method::Post].into(),
-        Default::default(),
-        Arc::new(NoCredentials),
-    )
-    .unwrap();
-    registry
-        .register_factory(Arc::new(
-            HttpToolFactory::new("1", [("service".into(), Arc::new(connection))].into()).unwrap(),
-        ))
-        .unwrap();
+    let registry = native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
     let host = KernelHost::open(&directory.path().join("state"), registry, auth())
         .await
         .unwrap();
     let server = serve(host.router()).await;
     let document=serde_json::from_value(json!({"schema_version":1,"name":"managed-http-tool","required_policies":[{"id":"approval","version":"1"}],"modules":[
-        {"reference":{"id":"tools","version":"1"},"factory":"tool.http","config":{"contract":{"name":"effect"},"connection":"service","path":"execute","method":"POST"}},
+        {"reference":{"id":"service","version":"1"},"factory":"resource.http","config":{"base_url":format!("{}/service/", service.url),"methods":["POST"]}},
+        {"reference":{"id":"tools","version":"1"},"factory":"tool.http_connected","dependencies":{"connection":{"id":"service","version":"1"}},"config":{"contract":{"name":"effect"},"path":"execute","method":"POST"}},
         {"reference":{"id":"approval","version":"1"},"factory":"policy.approval","config":{}}
     ],"programs":{"execute":{"kind":"tool","definition":{"name":"effect-program","tool_packs":[{"id":"tools","version":"1"}]},"call":{"id":"one-effect","name":"effect","arguments":{}}}}})).unwrap();
     let release = import(&server, &document).await;
@@ -261,7 +244,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     }
     assert_eq!(calls.load(Ordering::SeqCst), 10);
     let mut read_document = serde_json::to_value(&document).unwrap();
-    read_document["modules"][0]["config"]["contract"]["effect"] = json!("read_only");
+    read_document["modules"][1]["config"]["contract"]["effect"] = json!("read_only");
     let release = import(&server, &serde_json::from_value(read_document).unwrap()).await;
     post(
         &server,

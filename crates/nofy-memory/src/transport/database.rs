@@ -258,6 +258,6 @@ pub(super) fn copy(
     // A new snapshot must not transport deleted plaintext in free pages.
     target.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
     drop(target);
-    nofy_durable_fs::sync_file(&output)?;
+    nofy_fs::durable::sync_file(&output)?;
     Ok(())
 }

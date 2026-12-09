@@ -179,7 +179,7 @@ impl Program {
         }
         if context
             .capabilities
-            .get::<nofy_tool_runtime::Cwd>()
+            .get::<nofy_tool::runtime::Cwd>()
             .is_some_and(|cwd| cwd.0 != self.cwd)
         {
             return Err(invalid(
@@ -197,7 +197,7 @@ fn validate_operation(operation: &Operation) -> Result<(), Error> {
             }
             let mut seen = BTreeSet::new();
             for name in names {
-                nofy_tool_protocol::ToolId::new(name)
+                nofy_tool::protocol::ToolId::new(name)
                     .map_err(|_| invalid("invalid scope tool name"))?;
                 if !seen.insert(name) {
                     return Err(invalid("duplicate scope tool name"));
@@ -205,7 +205,7 @@ fn validate_operation(operation: &Operation) -> Result<(), Error> {
             }
         }
         Operation::Admit { call } => {
-            nofy_tool_protocol::ToolId::new(&call.name)
+            nofy_tool::protocol::ToolId::new(&call.name)
                 .map_err(|_| invalid("invalid scope call name"))?;
             bounded(call, 65536)?;
         }

@@ -5,7 +5,7 @@ use nofy_memory::{
     runtime::declarative::*,
     service::{NofyMemoryService, NofyMemoryServiceConfig},
 };
-use nofy_tool_runtime::{ToolCallContext, ToolId, ToolStreamItem};
+use nofy_tool::runtime::{ToolCallContext, ToolId, ToolStreamItem};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

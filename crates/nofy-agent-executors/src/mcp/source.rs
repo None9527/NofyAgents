@@ -1,9 +1,9 @@
 use super::*;
 use crate::config::ToolContract;
 use nofy_agent_runtime::{RunContext, ToolCatalog, ToolEntry, ToolSnapshot, ToolSource};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::protocol::ToolId;
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::types::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -236,7 +236,7 @@ impl ToolDispatch for Dispatch {
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let cancel = context
-            .get::<nofy_tool_runtime::Cancellation>()
+            .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let operation = async {
@@ -279,7 +279,7 @@ impl ToolDispatch for Dispatch {
             _ = cancel.cancelled() => Err(crate::tool_error("cancelled", "MCP tool cancelled")),
             result = tokio::time::timeout(Duration::from_millis(self.config.timeout_ms), operation) => result.unwrap_or_else(|_| Err(crate::tool_error("timeout", "MCP tool timed out"))),
         };
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 fn validate_result(value: &Value, schema: Option<&Value>) -> Result<(), ToolError> {

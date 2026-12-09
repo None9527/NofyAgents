@@ -98,9 +98,9 @@ fn inject(
 }
 
 fn replace_path(source: &Path, destination: &Path) -> io::Result<()> {
-    nofy_durable_fs::replace_file(source, destination)
+    nofy_fs::durable::replace_file(source, destination)
 }
 
 pub(crate) fn sync_parent_directory(parent: &Path) -> io::Result<()> {
-    nofy_durable_fs::sync_directory(parent)
+    nofy_fs::durable::sync_directory(parent)
 }

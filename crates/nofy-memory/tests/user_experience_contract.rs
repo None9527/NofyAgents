@@ -7,7 +7,7 @@ use nofy_memory::model::{
 };
 use nofy_memory::observation_store::ObservationStore;
 use nofy_memory::service::{NofyMemoryService, NofyMemoryServiceConfig};
-use nofy_memory_types::{
+use nofy_memory::types::{
     ConsolidateRequest, ConsolidationMode, ForgetRequest, MemoryArea, MemoryService,
     MemoryServiceError, MemoryTarget, RememberRequest, ReviseTopicRequest, SearchRequest,
 };

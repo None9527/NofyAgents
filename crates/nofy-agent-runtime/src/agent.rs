@@ -379,7 +379,7 @@ impl Agent {
         type View = (
             String,
             String,
-            Vec<nofy_tool_types::ToolDefinition>,
+            Vec<nofy_tool::types::ToolDefinition>,
             BTreeMap<String, (bool, Option<String>)>,
         );
         let views: Vec<View> = serde_json::from_str(revision)

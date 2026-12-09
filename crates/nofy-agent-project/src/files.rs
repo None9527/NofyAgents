@@ -141,9 +141,9 @@ fn lock(path: &Path) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
     }
-    let file = options.open(p)?;
+    let file = nofy_fs::path::open_no_follow(&options, &p)?;
     file.lock_exclusive()?;
     Ok(file)
 }
@@ -157,7 +157,7 @@ fn private_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     crate::executables::record_executable(file.as_file(), executable)?;
     file.as_file().sync_all()?;
     let temp_path = file.into_temp_path();
-    nofy_durable_fs::replace_file(&temp_path, path)?;
+    nofy_fs::durable::replace_file(&temp_path, path)?;
     sync_directory(parent)?;
     Ok(())
 }
@@ -188,7 +188,7 @@ fn publish_new_directory(temp: &Path, path: &Path, parent: &Path) -> Result<()> 
                 move_tree(&from, &to)?;
                 sync_directory(&to)?;
             } else {
-                nofy_durable_fs::replace_file(&from, &to)?;
+                nofy_fs::durable::replace_file(&from, &to)?;
             }
         }
         Ok(())

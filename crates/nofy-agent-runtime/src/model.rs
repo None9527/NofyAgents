@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::{Error, RunContext};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 
 const MAX_RAW_EXCERPT_BYTES: usize = 2048;
 

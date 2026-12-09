@@ -135,7 +135,7 @@ impl MailEnvelope {
                         "host tool call IDs are issued by the runtime".into(),
                     ));
                 }
-                nofy_tool_protocol::ToolId::new(&call.name)
+                nofy_tool::protocol::ToolId::new(&call.name)
                     .map_err(|e| Error::Composition(e.to_string()))?;
             }
         }
@@ -358,8 +358,8 @@ impl UserToolInvocation {
     }
     pub fn admits(
         &self,
-        context: &nofy_tool_runtime::ToolCallContext,
-        tool: &nofy_tool_protocol::ToolId,
+        context: &nofy_tool::runtime::ToolCallContext,
+        tool: &nofy_tool::protocol::ToolId,
         arguments: &serde_json::Value,
     ) -> bool {
         context.call_id.as_str() == self.call.id

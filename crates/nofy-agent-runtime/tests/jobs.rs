@@ -1011,9 +1011,9 @@ fn restart_between_run_record_and_initial_checkpoint_never_duplicates_user_input
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lease_loss_cancels_and_waits_for_bounded_async_cleanup_before_returning_error() {
     use nofy_agent_runtime::tasks::declarative::*;
-    use nofy_tool_protocol::ToolId;
-    use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
-    use nofy_tool_types::ToolDefinition;
+    use nofy_tool::protocol::ToolId;
+    use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+    use nofy_tool::types::ToolDefinition;
 
     struct ParentSpawner {
         parent_waiting: Arc<Notify>,
@@ -1077,7 +1077,7 @@ async fn lease_loss_cancels_and_waits_for_bounded_async_cleanup_before_returning
             let _guard = BlockingCleanupGuard(self.cleanup_finished.clone());
             self.child_started.notify_one();
             std::future::pending::<()>().await;
-            nofy_tool_runtime::terminal_only(Ok(TypedToolOutput::from_value(id, json!({}))))
+            nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(id, json!({}))))
         }
     }
 

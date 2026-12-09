@@ -1,6 +1,6 @@
 //! Message transport is separate from the shared JSON-RPC session validator.
 use super::*;
-use nofy_tool_runtime::ToolCallContext;
+use nofy_tool::runtime::ToolCallContext;
 use std::sync::Arc;
 
 #[async_trait::async_trait]

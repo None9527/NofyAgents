@@ -1,6 +1,6 @@
 use nofy_memory::model::ProjectId;
 use nofy_memory::service::{NofyMemoryService, NofyMemoryServiceConfig};
-use nofy_memory_types::{MemoryArea, MemoryService, RememberRequest, SnapshotRequest};
+use nofy_memory::types::{MemoryArea, MemoryService, RememberRequest, SnapshotRequest};
 
 fn service() -> (tempfile::TempDir, NofyMemoryService) {
     let temp = tempfile::tempdir().unwrap();

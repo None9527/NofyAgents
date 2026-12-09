@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use nofy_agent_runtime::agent::Middleware;
 use nofy_agent_runtime::*;
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -17,10 +17,10 @@ struct Lookup(Arc<AtomicUsize>);
 impl Tool for Lookup {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("lookup").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("lookup").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut description = ToolDescription::new("lookup", "Look up one customer");
         description.arguments_schema = Some(
             json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}),
@@ -31,7 +31,7 @@ impl Tool for Lookup {
         &self,
         context: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let tenant = context.get::<String>().expect("tenant capability");
         Ok(json!({"tenant":*tenant,"key":args["key"]}))

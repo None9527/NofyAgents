@@ -4,8 +4,8 @@ use nofy_agent_runtime::durable::{Clock, SqliteStore};
 use nofy_agent_runtime::registry::*;
 use nofy_agent_runtime::supervisor::{ChildReconciliation, DurableApprovalPolicy, RunSupervisor};
 use nofy_agent_runtime::*;
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -109,10 +109,10 @@ struct Effect(PathBuf);
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("effect", "Persist one external effect");
         d.arguments_schema = Some(json!({"type":"object","additionalProperties":false}));
         d
@@ -121,7 +121,7 @@ impl Tool for Effect {
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         if std::env::var("NOFY_CLOSURE_WORKER_MODE").as_deref() == Ok("crash") {
             std::process::exit(93);
         }
@@ -412,10 +412,10 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
     impl Tool for PendingEffect {
         type Args = Value;
         type Output = Value;
-        fn id(&self) -> nofy_tool_protocol::ToolId {
-            nofy_tool_protocol::ToolId::new("effect").unwrap()
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("effect").unwrap()
         }
-        fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
             let mut d = ToolDescription::new("effect", "unknown effect");
             d.arguments_schema = Some(json!({"type":"object","additionalProperties":false}));
             d
@@ -424,7 +424,7 @@ async fn child_reconciliation_settles_the_primitive_budget_before_the_child_cont
             &self,
             _: ToolCallContext,
             _: Value,
-        ) -> Result<Value, nofy_tool_runtime::ToolError> {
+        ) -> Result<Value, nofy_tool::runtime::ToolError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
             std::future::pending().await

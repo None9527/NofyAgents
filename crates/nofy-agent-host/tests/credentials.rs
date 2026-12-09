@@ -20,7 +20,7 @@ impl CredentialProvider for Initial {
 fn private_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
-    let _guard = nofy_private_fs::ensure_private_dir(&state).unwrap();
+    let _guard = nofy_fs::private::ensure_private_dir(&state).unwrap();
     (root, state)
 }
 #[tokio::test]

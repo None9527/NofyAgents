@@ -1661,11 +1661,10 @@ dependencies = [
  "async-trait",
  "axum",
  "futures",
+ "httpdate",
  "nofy-agent-runtime",
  "nofy-test-support",
- "nofy-tool-protocol",
- "nofy-tool-runtime",
- "nofy-tool-types",
+ "nofy-tool",
  "nofy-tty-utils",
  "reqwest 0.12.24",
  "rhai",
@@ -1695,21 +1694,15 @@ dependencies = [
  "minijinja",
  "nofy-agent-client",
  "nofy-agent-executors",
- "nofy-agent-models",
  "nofy-agent-modules",
  "nofy-agent-project",
  "nofy-agent-runtime",
- "nofy-durable-fs",
- "nofy-host-path",
+ "nofy-fs",
  "nofy-isolation",
  "nofy-memory",
- "nofy-memory-types",
- "nofy-private-fs",
  "nofy-sqlite-journal",
  "nofy-test-support",
- "nofy-tool-protocol",
- "nofy-tool-runtime",
- "nofy-tool-types",
+ "nofy-tool",
  "nofy-tty-utils",
  "reqwest 0.12.24",
  "rusqlite",
@@ -1741,23 +1734,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nofy-agent-models"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "futures",
- "httpdate",
- "nofy-agent-runtime",
- "reqwest 0.12.24",
- "rhai",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "nofy-agent-modules"
 version = "0.1.0"
 dependencies = [
@@ -1767,9 +1743,7 @@ dependencies = [
  "minijinja",
  "nofy-agent-runtime",
  "nofy-test-support",
- "nofy-tool-protocol",
- "nofy-tool-runtime",
- "nofy-tool-types",
+ "nofy-tool",
  "regex",
  "rhai",
  "serde",
@@ -1789,9 +1763,7 @@ dependencies = [
  "flate2",
  "fs2",
  "jsonschema",
- "libc",
- "nofy-durable-fs",
- "nofy-host-path",
+ "nofy-fs",
  "rustix",
  "serde",
  "serde_json",
@@ -1809,11 +1781,9 @@ dependencies = [
  "fs2",
  "futures",
  "jsonschema",
- "nofy-durable-fs",
+ "nofy-fs",
  "nofy-sqlite-journal",
- "nofy-tool-protocol",
- "nofy-tool-runtime",
- "nofy-tool-types",
+ "nofy-tool",
  "regex",
  "rusqlite",
  "serde",
@@ -1842,9 +1812,7 @@ dependencies = [
  "nofy-agent-mcp",
  "nofy-agent-project",
  "nofy-agent-runtime",
- "nofy-durable-fs",
- "nofy-host-path",
- "nofy-private-fs",
+ "nofy-fs",
  "nofy-test-support",
  "nofy-tty-utils",
  "reqwest 0.12.24",
@@ -1862,18 +1830,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "nofy-durable-fs"
+name = "nofy-fs"
 version = "0.1.0"
 dependencies = [
  "fs2",
- "tempfile",
- "windows 0.61.3",
-]
-
-[[package]]
-name = "nofy-host-path"
-version = "0.1.0"
-dependencies = [
  "libc",
  "tempfile",
  "windows-sys 0.59.0",
@@ -1899,14 +1859,10 @@ dependencies = [
  "filetime",
  "futures",
  "git2",
- "nix 0.30.1",
  "nofy-agent-runtime",
- "nofy-durable-fs",
- "nofy-memory-types",
+ "nofy-fs",
  "nofy-sqlite-journal",
- "nofy-tool-protocol",
- "nofy-tool-runtime",
- "nofy-tool-types",
+ "nofy-tool",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1916,23 +1872,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "nofy-memory-types"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "nofy-private-fs"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1959,37 +1898,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "nofy-tool-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "nofy-tool-runtime"
+name = "nofy-tool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "futures",
- "nofy-tool-protocol",
- "nofy-tool-types",
  "schemars",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "nofy-tool-types"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -5,8 +5,8 @@ use nofy_agent_executors::{
     resources::CredentialProvider,
 };
 use nofy_agent_runtime::{registry::*, *};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_runtime::{ToolCallContext, ToolError};
+use nofy_tool::protocol::ToolId;
+use nofy_tool::runtime::{ToolCallContext, ToolError};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -74,7 +74,7 @@ async fn invoke(
     snapshot: &ToolSnapshot,
     value: Value,
     context: ToolCallContext,
-) -> Result<nofy_tool_runtime::TypedToolOutput, ToolError> {
+) -> Result<nofy_tool::runtime::TypedToolOutput, ToolError> {
     snapshot
         .catalog
         .get("project_read")
@@ -300,7 +300,7 @@ async fn cancellation_and_timeout_never_repeat_failed_call_or_poison_future_call
         server.state.mode("wait");
         let token = CancellationToken::new();
         let mut context = ToolCallContext::default();
-        context.insert(nofy_tool_runtime::Cancellation(token.clone()));
+        context.insert(nofy_tool::runtime::Cancellation(token.clone()));
         let entry = snap.catalog.get("project_read").unwrap().clone();
         let task = tokio::spawn(async move {
             entry
@@ -319,7 +319,7 @@ async fn cancellation_and_timeout_never_repeat_failed_call_or_poison_future_call
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         let mut waiting = ToolCallContext::default();
-        waiting.insert(nofy_tool_runtime::Cancellation(cancelled));
+        waiting.insert(nofy_tool::runtime::Cancellation(cancelled));
         assert!(invoke(&snap, json!({"value":2}), waiting).await.is_err());
         if !timeout {
             token.cancel();

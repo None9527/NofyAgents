@@ -6,7 +6,7 @@ use nofy_agent_runtime::{
     Error,
     registry::{ModuleDescriptor, ModuleFactory, ModuleInstance},
 };
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
@@ -222,20 +222,20 @@ fn exit_error(
 }
 #[async_trait::async_trait]
 impl ToolDispatch for ProcessDispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         if matches!(
             self.config.contract.effect,
             crate::config::EffectSemantics::ReadOnly
         ) {
-            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+            nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
         } else {
-            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+            nofy_tool::runtime::dispatch::ApprovalEffect::Unknown
         }
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -321,14 +321,14 @@ impl ToolDispatch for ProcessDispatch {
                 .map(|value| TypedToolOutput::from_value(id, value))
         };
         let cancel = ctx
-            .get::<nofy_tool_runtime::Cancellation>()
+            .get::<nofy_tool::runtime::Cancellation>()
             .map(|cancel| cancel.0.clone())
             .unwrap_or_default();
         let result = tokio::select! {biased;
             _=cancel.cancelled()=>Err(crate::tool_error("cancelled","process tool cancelled")),
             result=tokio::time::timeout(Duration::from_millis(self.config.contract.timeout_ms),operation)=>result.unwrap_or_else(|_|Err(crate::tool_error("timeout","process tool timed out"))),
         };
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 

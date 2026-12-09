@@ -100,7 +100,7 @@ impl PromptRequest {
             ));
         }
         for name in &self.tools {
-            nofy_tool_protocol::ToolId::new(name)
+            nofy_tool::protocol::ToolId::new(name)
                 .map_err(|_| Error::Composition("invalid prompt tool name".into()))?;
             if !names.insert(name) {
                 return Err(Error::Composition("duplicate prompt tool name".into()));

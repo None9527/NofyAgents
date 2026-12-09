@@ -6,8 +6,8 @@ use crate::{
     supervisor::{RunSupervisor, jobs::ProgramSubmission},
     tool_program::*,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "tests/admission.rs"]
@@ -16,24 +16,24 @@ struct Plus(Arc<AtomicUsize>);
 impl Tool for Plus {
     type Args = serde_json::Value;
     type Output = serde_json::Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("plus").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("plus").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("plus", "Add one")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         value: serde_json::Value,
-    ) -> Result<serde_json::Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<serde_json::Value, nofy_tool::runtime::ToolError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let result = value
             .get("n")
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| {
-                nofy_tool_runtime::ToolError::custom(
+                nofy_tool::runtime::ToolError::custom(
                     "input",
                     "n must be an incrementable unsigned integer",
                 )

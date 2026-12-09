@@ -44,9 +44,9 @@ impl ScopeWriteGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+            options.mode(0o600);
         }
-        let file = Arc::new(options.open(&lock_path)?);
+        let file = Arc::new(nofy_fs::path::open_no_follow(&options, &lock_path)?);
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

@@ -1,5 +1,5 @@
 use nofy_agent_runtime::{registry::*, *};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -46,12 +46,12 @@ struct Effect(Arc<AtomicUsize>);
 impl ToolDispatch for Effect {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         _: Value,
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        nofy_tool_runtime::terminal_only(Ok(TypedToolOutput::from_value(
+        nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
             id,
             json!({"executed":true}),
         )))
@@ -93,7 +93,7 @@ fn agent(name: &str, tool: &'static str, entry: ToolEntry) -> Agent {
 }
 fn effect(counter: Arc<AtomicUsize>) -> ToolEntry {
     ToolEntry {
-        definition: nofy_tool_types::ToolDefinition::function(
+        definition: nofy_tool::types::ToolDefinition::function(
             "effect",
             Some("Effect"),
             json!({"type":"object"}),

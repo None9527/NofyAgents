@@ -6,12 +6,13 @@ use axum::{
     routing::post,
 };
 use nofy_agent_executors::{
-    http::{HttpConnection, HttpToolFactory, Method},
+    declarative::{ConnectedHttpToolFactory, HttpResourceFactory},
+    http::{HttpConnection, Method},
     process::ProcessToolFactory,
     resources::*,
 };
 use nofy_agent_runtime::{registry::*, *};
-use nofy_tool_runtime::{ToolCallContext, ToolError};
+use nofy_tool::runtime::{ToolCallContext, ToolError};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -93,23 +94,41 @@ async fn server() -> Server {
     });
     Server { url, calls, task }
 }
-fn http_factory(server: &Server, secret: Arc<Secret>) -> HttpToolFactory {
-    let connection = HttpConnection::install(
-        &server.url,
-        "connection-v1",
-        BTreeSet::from([Method::Post]),
-        BTreeSet::from(["token".into(), "revoked".into()]),
-        secret,
-    )
-    .unwrap();
-    HttpToolFactory::new(
-        "v1",
-        BTreeMap::from([("service".into(), Arc::new(connection))]),
-    )
-    .unwrap()
+fn http_resource_config(server: &Server) -> Value {
+    json!({
+        "base_url": server.url,
+        "methods": ["POST"],
+        "credential_refs": ["token", "revoked"],
+    })
+}
+fn http_resource(server: &Server, secret: Arc<Secret>) -> ModuleInstance {
+    let factory = HttpResourceFactory::new("v1", secret).unwrap();
+    let config = http_resource_config(server);
+    nofy_agent_runtime::settings::validate_json_schema(&factory.descriptor().config_schema)
+        .unwrap();
+    nofy_agent_runtime::settings::validate_json_value(&factory.descriptor().config_schema, &config)
+        .unwrap();
+    factory.build(&config, &BTreeMap::new()).unwrap()
 }
 fn http_config() -> Value {
-    json!({"contract":{"name":"lookup","input_schema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"}}},"output_schema":{"type":"object"}},"connection":"service","path":"tool","method":"POST","credential_ref":"token"})
+    json!({"contract":{"name":"lookup","input_schema":{"type":"object","required":["action"],"properties":{"action":{"type":"string"}}},"output_schema":{"type":"object"}},"path":"tool","method":"POST","credential_ref":"token"})
+}
+fn build_http(resource: &ModuleInstance, config: Value) -> ToolEntry {
+    let factory = ConnectedHttpToolFactory;
+    nofy_agent_runtime::settings::validate_json_schema(&factory.descriptor().config_schema)
+        .unwrap();
+    nofy_agent_runtime::settings::validate_json_value(&factory.descriptor().config_schema, &config)
+        .unwrap();
+    let ModuleInstance::ToolPack(catalog) = factory
+        .build(
+            &config,
+            &BTreeMap::from([("connection".into(), resource.clone())]),
+        )
+        .unwrap()
+    else {
+        panic!("tool pack required")
+    };
+    catalog.get(&catalog.names()[0]).unwrap().clone()
 }
 fn build(factory: &dyn ModuleFactory, config: Value) -> ToolEntry {
     // Exercise the same descriptor validation as a JSON configuration client.
@@ -133,7 +152,7 @@ async fn call(
     entry
         .dispatch
         .call_terminal(
-            nofy_tool_protocol::ToolId::new(&entry.definition.function.name).unwrap(),
+            nofy_tool::protocol::ToolId::new(&entry.definition.function.name).unwrap(),
             args,
             context,
         )
@@ -145,15 +164,15 @@ async fn call(
 async fn http_configuration_is_pure_then_executes_mapping_schema_and_live_credentials() {
     let server = server().await;
     let secret = Arc::new(Secret(AtomicUsize::new(0)));
-    let factory = http_factory(&server, secret.clone());
+    let resource = http_resource(&server, secret.clone());
     let mut config = http_config();
     config["input"] = json!({"kind":"object","fields":{"action":{"kind":"input","pointer":"/action"},"fixed":{"kind":"literal","value":7}}});
     config["contract"]["output_pointer"] = json!("/data");
-    let entry = build(&factory, config.clone());
+    let entry = build_http(&resource, config.clone());
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
     assert_eq!(secret.0.load(Ordering::SeqCst), 0);
     assert!(
-        !serde_json::to_string(&factory.descriptor())
+        !serde_json::to_string(&ConnectedHttpToolFactory.descriptor())
             .unwrap()
             .contains("test-secret")
     );
@@ -169,7 +188,7 @@ async fn http_configuration_is_pure_then_executes_mapping_schema_and_live_creden
     revoked["credential_ref"] = json!("revoked");
     assert!(
         call(
-            &build(&factory, revoked),
+            &build_http(&resource, revoked),
             json!({"action":"ok"}),
             Default::default()
         )
@@ -184,24 +203,29 @@ async fn http_configuration_is_pure_then_executes_mapping_schema_and_live_creden
 #[tokio::test]
 async fn http_admission_escape_unknown_options_and_output_failures_are_explicit() {
     let server = server().await;
-    let factory = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let deps = BTreeMap::from([("connection".into(), resource.clone())]);
+    assert!(
+        ConnectedHttpToolFactory
+            .build(&http_config(), &BTreeMap::new())
+            .is_err()
+    );
     for (field, value) in [
         ("path", json!("../outside")),
         ("path", json!("https://elsewhere.invalid/")),
         ("path", json!("%2e%2e/outside")),
         ("method", json!("GET")),
         ("credential_ref", json!("unadmitted")),
-        ("connection", json!("other")),
         ("unexpected", json!(true)),
     ] {
         let mut config = http_config();
         config[field] = value;
         assert!(
-            factory.build(&config, &BTreeMap::new()).is_err(),
+            ConnectedHttpToolFactory.build(&config, &deps).is_err(),
             "{config}"
         );
     }
-    let entry = build(&factory, http_config());
+    let entry = build_http(&resource, http_config());
     for action in ["redirect", "status"] {
         let error = call(&entry, json!({"action":action}), Default::default())
             .await
@@ -214,7 +238,7 @@ async fn http_admission_escape_unknown_options_and_output_failures_are_explicit(
     config["contract"]["max_output_bytes"] = json!(100);
     assert!(
         call(
-            &build(&factory, config),
+            &build_http(&resource, config),
             json!({"action":"large"}),
             Default::default()
         )
@@ -227,7 +251,7 @@ async fn http_admission_escape_unknown_options_and_output_failures_are_explicit(
     config["contract"]["output_schema"] = json!({"type":"integer"});
     assert!(
         call(
-            &build(&factory, config),
+            &build_http(&resource, config),
             json!({"action":"ok"}),
             Default::default()
         )
@@ -239,12 +263,12 @@ async fn http_admission_escape_unknown_options_and_output_failures_are_explicit(
 #[tokio::test]
 async fn http_timeout_and_cancellation_are_bounded_without_retry() {
     let server = server().await;
-    let factory = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
     let mut config = http_config();
     config["contract"]["timeout_ms"] = json!(40);
     assert!(
         call(
-            &build(&factory, config),
+            &build_http(&resource, config),
             json!({"action":"slow"}),
             Default::default()
         )
@@ -253,10 +277,10 @@ async fn http_timeout_and_cancellation_are_bounded_without_retry() {
         .to_string()
         .contains("timed out")
     );
-    let entry = build(&factory, http_config());
+    let entry = build_http(&resource, http_config());
     let token = tokio_util::sync::CancellationToken::new();
     let mut ctx = ToolCallContext::default();
-    ctx.insert(nofy_tool_runtime::Cancellation(token.clone()));
+    ctx.insert(nofy_tool::runtime::Cancellation(token.clone()));
     let run = tokio::spawn(async move { call(&entry, json!({"action":"slow"}), ctx).await });
     tokio::time::sleep(Duration::from_millis(30)).await;
     token.cancel();
@@ -477,7 +501,7 @@ async fn process_timeout_cancel_and_dropped_future_kill_descendants() {
         let entry = build(&factory, config);
         let token = tokio_util::sync::CancellationToken::new();
         let mut ctx = ToolCallContext::default();
-        ctx.insert(nofy_tool_runtime::Cancellation(token.clone()));
+        ctx.insert(nofy_tool::runtime::Cancellation(token.clone()));
         let task = tokio::spawn(async move { call(&entry, json!({}), ctx).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while !root.path().join(format!("started-{mode}")).exists() {
@@ -575,9 +599,13 @@ impl Model for ToolModel {
 #[tokio::test]
 async fn json_document_builds_an_agent_that_executes_http_without_kernel_changes() {
     let server = server().await;
-    let factory = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
     let mut host = ModuleRegistry::default();
-    host.register_factory(Arc::new(factory)).unwrap();
+    host.register_factory(Arc::new(
+        HttpResourceFactory::new("v1", Arc::new(Secret(AtomicUsize::new(0)))).unwrap(),
+    ))
+    .unwrap();
+    host.register_factory(Arc::new(ConnectedHttpToolFactory))
+        .unwrap();
     host.register_factory(Arc::new(StaticPromptFactory))
         .unwrap();
     host.register_factory(Arc::new(InstanceFactory::new(
@@ -589,7 +617,8 @@ async fn json_document_builds_an_agent_that_executes_http_without_kernel_changes
     let document=serde_json::from_value(json!({"modules":[
         {"reference":{"id":"model","version":"1"},"factory":"model.test","config":{}},
         {"reference":{"id":"prompt","version":"1"},"factory":"prompt.static","config":{"text":"Use the configured tool"}},
-        {"reference":{"id":"http","version":"1"},"factory":"tool.http","config":http_config()}
+        {"reference":{"id":"service","version":"1"},"factory":"resource.http","config":http_resource_config(&server)},
+        {"reference":{"id":"http","version":"1"},"factory":"tool.http_connected","dependencies":{"connection":{"id":"service","version":"1"}},"config":http_config()}
     ],"agent":{"name":"configured","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"tool_packs":[{"id":"http","version":"1"}]}})).unwrap();
     let compiled = nofy_agent_runtime::compile::compile_document(document, &host).unwrap();
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
@@ -607,10 +636,10 @@ async fn configured_http_and_process_executors_are_real_typed_hook_handlers() {
     use nofy_agent_executors::hooks::ExecutorHookFactory;
     use nofy_agent_runtime::hooks::*;
     let server = server().await;
-    let http = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
     let mut config = http_config();
     config["contract"]["input_schema"] = json!({"type":"object"});
-    let http_entry = build(&http, config);
+    let http_entry = build_http(&resource, config);
     let root = tempfile::tempdir().unwrap();
     let Some(process) = process_factory(root.path(), Arc::new(AtomicUsize::new(0))) else {
         return;
@@ -678,10 +707,10 @@ async fn executor_hooks_obey_host_policy_and_budget_even_when_failure_is_open() 
     use nofy_agent_runtime::{governance::*, hooks::*};
     for (limit, deny_policy, expected) in [(0, false, 0), (1, true, 0), (1, false, 1)] {
         let server = server().await;
-        let factory = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
+        let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
         let mut config = http_config();
         config["contract"]["input_schema"] = json!({"type":"object"});
-        let entry = build(&factory, config);
+        let entry = build_http(&resource, config);
         let name = entry.definition.function.name.clone();
         let mut catalog = ToolCatalog::new();
         catalog.insert(entry).unwrap();
@@ -804,10 +833,10 @@ async fn executor_hook_without_durable_budget_receipts_never_replays_an_unknown_
     use nofy_agent_runtime::{governance::*, hooks::*};
     for governed in [false, true] {
         let server = server().await;
-        let factory = http_factory(&server, Arc::new(Secret(AtomicUsize::new(0))));
+        let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
         let mut config = http_config();
         config["contract"]["input_schema"] = json!({"type":"object"});
-        let entry = build(&factory, config);
+        let entry = build_http(&resource, config);
         let name = entry.definition.function.name.clone();
         let mut tools = ToolCatalog::new();
         tools.insert(entry).unwrap();

@@ -1,11 +1,11 @@
 use super::*;
+use crate::types::*;
 use crate::{
     layout::UnifiedMemoryLayout,
     model::{OperationId, ProjectId},
     service::{DurableUndoOptions, NofyMemoryService, NofyMemoryServiceConfig},
     state::UnifiedState,
 };
-use nofy_memory_types::*;
 fn service(root: &Path, project: ProjectId) -> NofyMemoryService {
     let mut config = NofyMemoryServiceConfig::default_for_tests();
     config.root = root.into();

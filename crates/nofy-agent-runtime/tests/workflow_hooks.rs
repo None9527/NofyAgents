@@ -5,8 +5,8 @@ use nofy_agent_runtime::{
     workflow::{compile::*, graph::*, modules::*},
     *,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -40,17 +40,17 @@ struct Effect {
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "One hook effect")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         self.count.fetch_add(1, Ordering::SeqCst);
         if let Some(started) = &self.started {
             started.notify_one();

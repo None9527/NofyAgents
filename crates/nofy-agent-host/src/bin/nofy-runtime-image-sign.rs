@@ -41,8 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    let key_file = nofy_host_path::open_no_follow(&options, &args.key_file)?;
-    nofy_private_fs::verify_private_open_file(&key_file, &args.key_file)?;
+    let key_file = nofy_fs::path::open_no_follow(&options, &args.key_file)?;
+    nofy_fs::private::verify_private_open_file(&key_file, &args.key_file)?;
     let metadata = key_file.metadata()?;
     if !metadata.is_file() || metadata.len() > 1024 {
         return Err("invalid signing seed file".into());
@@ -73,8 +73,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     serde_json::to_writer(temp.as_file_mut(), &attestation)?;
     temp.flush()?;
     temp.as_file().sync_all()?;
-    nofy_durable_fs::persist_new_file(temp, &output)?;
-    nofy_durable_fs::sync_directory(parent)?;
+    nofy_fs::durable::persist_new_file(temp, &output)?;
+    nofy_fs::durable::sync_directory(parent)?;
     println!(
         "{}",
         serde_json::json!({"key_id":args.key_id,"public_key":public_key})

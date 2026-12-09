@@ -3,7 +3,6 @@
 mod http;
 mod session;
 mod source;
-mod sse;
 mod transport;
 
 pub use http::HttpResourceFactory;
@@ -11,7 +10,7 @@ pub use source::ToolSourceFactory;
 pub use transport::{Connection, StdioChannel, StdioProvider};
 
 use nofy_agent_runtime::{Error, registry::*};
-use nofy_tool_runtime::ToolError;
+use nofy_tool::runtime::ToolError;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

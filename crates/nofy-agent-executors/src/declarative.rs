@@ -1,13 +1,14 @@
 //! Stable declarative HTTP factories. Building validates only; native clients
-//! are initialized at execution and all IO uses the existing HTTP dispatch.
+//! are initialized at execution and all IO shares the underlying `HttpDispatch`.
 mod source;
 use crate::{
     config::{self, JsonBinding, ToolContract},
-    http::{HttpConnection, HttpToolConfig, HttpToolFactory, Method},
+    http::{HttpConnection, HttpDispatch, Method},
     resources::CredentialProvider,
+    transport::http::{PolicyError, join_endpoint, parse_directory_base, validate_network_policy},
 };
 use nofy_agent_runtime::{Error, registry::*};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use source::HttpToolSourceFactory;
@@ -123,13 +124,14 @@ impl ModuleFactory for HttpResourceFactory {
         nofy_agent_runtime::settings::validate_json_value(&self.descriptor().config_schema, value)?;
         let config: ResourceConfig = serde_json::from_value(value.clone())
             .map_err(|_| crate::composition("invalid HTTP resource"))?;
-        let base = crate::http::connection::base(&config.base_url)?;
-        crate::http::connection::validate_network_policy(
+        let base = parse_directory_base(&config.base_url)?;
+        validate_network_policy(
             &base,
             !config.credential_refs.is_empty(),
             config.allow_insecure_http,
             config.allow_private_networks,
-        )?;
+        )
+        .map_err(PolicyError::into_composition)?;
         let identity = serde_json::to_string(&(
             "http-resource-v1",
             nofy_agent_runtime::system::content_digest(value)?,
@@ -188,7 +190,7 @@ impl ModuleFactory for ConnectedHttpToolFactory {
         let resource = resource
             .get::<HttpResource>()
             .ok_or_else(|| crate::composition("HTTP connection resource has another type"))?;
-        crate::http::connection::endpoint(&resource.base, &config.path)?;
+        let endpoint = join_endpoint(&resource.base, &config.path)?;
         if !resource.config.methods.contains(&config.method)
             || config
                 .credential_ref
@@ -202,55 +204,38 @@ impl ModuleFactory for ConnectedHttpToolFactory {
         let contract = config.contract.clone();
         Ok(ModuleInstance::ToolPack(crate::catalog(
             &contract,
-            Arc::new(ConnectedDispatch {
-                resource,
-                config,
-                bound: Default::default(),
-            }),
+            Arc::new(ConnectedDispatch::new(resource, config, endpoint)),
         )?))
     }
 }
 struct ConnectedDispatch {
     resource: Arc<HttpResource>,
     config: ToolConfig,
-    bound: tokio::sync::OnceCell<Arc<dyn ToolDispatch>>,
+    endpoint: reqwest::Url,
+    bound: tokio::sync::OnceCell<Arc<HttpDispatch>>,
 }
 impl ConnectedDispatch {
-    async fn dispatch(&self) -> Result<Arc<dyn ToolDispatch>, ToolError> {
+    fn new(resource: Arc<HttpResource>, config: ToolConfig, endpoint: reqwest::Url) -> Self {
+        Self {
+            resource,
+            config,
+            endpoint,
+            bound: Default::default(),
+        }
+    }
+
+    async fn dispatch(&self) -> Result<Arc<HttpDispatch>, ToolError> {
         self.bound
             .get_or_try_init(|| async {
                 let connection = self.resource.client().await?;
-                let factory = HttpToolFactory::new(
-                    "declarative-v1",
-                    BTreeMap::from([("bound".into(), connection)]),
-                )
-                .map_err(|_| crate::tool_error("http_connection", "HTTP connection cannot bind"))?;
-                let config = HttpToolConfig {
-                    contract: self.config.contract.clone(),
-                    connection: "bound".into(),
-                    path: self.config.path.clone(),
-                    method: self.config.method.clone(),
-                    input: self.config.input.clone(),
-                    credential_ref: self.config.credential_ref.clone(),
-                };
-                let config = serde_json::to_value(config).map_err(|_| {
-                    crate::tool_error("http_connection", "HTTP configuration cannot serialize")
-                })?;
-                let ModuleInstance::ToolPack(catalog) = factory
-                    .build(&config, &Default::default())
-                    .map_err(|_| crate::tool_error("http_connection", "HTTP tool cannot bind"))?
-                else {
-                    return Err(crate::tool_error(
-                        "http_connection",
-                        "HTTP tool binding type changed",
-                    ));
-                };
-                catalog
-                    .get(&self.config.contract.name)
-                    .ok_or_else(|| {
-                        crate::tool_error("http_connection", "HTTP tool binding missing")
-                    })
-                    .map(|entry| entry.dispatch.clone())
+                Ok(Arc::new(HttpDispatch::new(
+                    connection,
+                    self.config.contract.clone(),
+                    self.endpoint.clone(),
+                    self.config.method.clone(),
+                    self.config.input.clone(),
+                    self.config.credential_ref.clone(),
+                )))
             })
             .await
             .cloned()
@@ -258,37 +243,38 @@ impl ConnectedDispatch {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for ConnectedDispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         if matches!(
             self.config.contract.effect,
             crate::config::EffectSemantics::ReadOnly
         ) {
-            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+            nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
         } else {
-            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+            nofy_tool::runtime::dispatch::ApprovalEffect::Unknown
         }
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let cancel = context
-            .get::<nofy_tool_runtime::Cancellation>()
+            .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let operation = async {
             let dispatch = self.dispatch().await?;
-            Ok::<_, ToolError>(dispatch.call(id, args, context).await)
+            dispatch.execute(id, args, &context).await
         };
-        match tokio::select! {biased;
-            _=cancel.cancelled()=>Err(crate::tool_error("cancelled","HTTP tool cancelled")),
-            result=tokio::time::timeout(Duration::from_millis(self.config.contract.timeout_ms),operation)=>result.unwrap_or_else(|_|Err(crate::tool_error("timeout","HTTP tool timed out"))),
-        } {
-            Ok(stream) => stream,
-            Err(error) => nofy_tool_runtime::terminal_only(Err(error)),
-        }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(crate::tool_error("cancelled", "HTTP tool cancelled")),
+            result = tokio::time::timeout(Duration::from_millis(self.config.contract.timeout_ms), operation) => {
+                result.unwrap_or_else(|_| Err(crate::tool_error("timeout", "HTTP tool timed out")))
+            }
+        };
+        nofy_tool::runtime::terminal_only(result)
     }
 }

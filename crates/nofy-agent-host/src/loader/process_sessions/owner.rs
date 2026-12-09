@@ -199,7 +199,7 @@ impl Manager {
         sandbox: process_tree::sandbox::Sandbox,
         limits: Limits,
     ) -> Result<process_tree::Output> {
-        let id = nofy_tool_protocol::ToolCallId::new_v7().to_string();
+        let id = nofy_tool::protocol::ToolCallId::new_v7().to_string();
         let owner = format!("one-shot:{id}");
         let launch = Launch {
             helper,

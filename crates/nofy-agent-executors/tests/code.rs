@@ -1,7 +1,7 @@
 #![cfg(feature = "rhai")]
 use nofy_agent_executors::code::RhaiToolFactory;
 use nofy_agent_runtime::{ToolEntry, registry::*};
-use nofy_tool_runtime::{ToolCallContext, ToolError};
+use nofy_tool::runtime::{ToolCallContext, ToolError};
 use serde_json::{Value, json};
 fn config(source: &str) -> Value {
     json!({"contract":{"name":"method"},"source":source})
@@ -35,7 +35,7 @@ async fn call(
     entry
         .dispatch
         .call_terminal(
-            nofy_tool_protocol::ToolId::new("method").unwrap(),
+            nofy_tool::protocol::ToolId::new("method").unwrap(),
             args,
             context,
         )
@@ -175,7 +175,7 @@ fn cancelled_and_dropped_calls_release_the_blocking_worker() {
         let entry = build(source).unwrap();
         let token = tokio_util::sync::CancellationToken::new();
         let mut context = ToolCallContext::default();
-        context.insert(nofy_tool_runtime::Cancellation(token.clone()));
+        context.insert(nofy_tool::runtime::Cancellation(token.clone()));
         token.cancel();
         assert!(call(&entry, json!({}), context).await.is_err());
         let pending =

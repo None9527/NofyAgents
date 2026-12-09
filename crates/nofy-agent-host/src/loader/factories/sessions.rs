@@ -358,7 +358,7 @@ impl ModuleFactory for TerminalFactory {
             .ok_or_else(|| error("incompatible terminal resource"))?;
         let name = value["name"].as_str().unwrap_or("terminal");
         let mut catalog = ToolCatalog::new();
-        catalog.insert(ToolEntry{definition:nofy_tool_types::ToolDefinition::function(name,Some(value["description"].as_str().unwrap_or("Start, poll, write, resize or close a declared interactive process. Reuse start_id/command_id when querying an uncertain receipt.")),terminal_schema()),dispatch:Arc::new(TerminalDispatch(session))})?;
+        catalog.insert(ToolEntry{definition:nofy_tool::types::ToolDefinition::function(name,Some(value["description"].as_str().unwrap_or("Start, poll, write, resize or close a declared interactive process. Reuse start_id/command_id when querying an uncertain receipt.")),terminal_schema()),dispatch:Arc::new(TerminalDispatch(session))})?;
         Ok(ModuleInstance::ToolPack(catalog))
     }
 }
@@ -367,7 +367,7 @@ struct TerminalDispatch(Arc<ProcessSession>);
 impl ToolDispatch for TerminalDispatch {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -385,7 +385,7 @@ impl ToolDispatch for TerminalDispatch {
             Ok(TypedToolOutput::from_value(id, value))
         }
         .await;
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 impl ModuleFactory for StdioFactory {
@@ -426,7 +426,7 @@ impl StdioProvider for Provider {
         &self,
         _: &ToolCallContext,
     ) -> std::result::Result<Arc<dyn StdioChannel>, ToolError> {
-        let start_id = nofy_tool_protocol::ToolCallId::new_v7().to_string();
+        let start_id = nofy_tool::protocol::ToolCallId::new_v7().to_string();
         let owner = format!("mcp:{start_id}");
         let started = self.0.start(&owner, &start_id).await.map_err(tool_error)?;
         let id = started["session_id"]
@@ -464,7 +464,7 @@ impl StdioChannel for Channel {
                 &self.id,
                 &self.owner,
                 self.resource.identity(),
-                nofy_tool_protocol::ToolCallId::new_v7().as_ref(),
+                nofy_tool::protocol::ToolCallId::new_v7().as_ref(),
                 bytes,
                 false,
             )

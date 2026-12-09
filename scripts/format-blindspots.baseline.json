@@ -5,7 +5,6 @@
   "crates/nofy-agent-host/src/loader/evaluation.rs": 1,
   "crates/nofy-agent-host/src/loader/process_sessions/network.rs": 5,
   "crates/nofy-agent-host/src/loader/sources/fetch.rs": 1,
-  "crates/nofy-agent-models/src/driver.rs": 2,
   "crates/nofy-agent-modules/src/skills/execution.rs": 4,
   "crates/nofy-agent-project/src/render.rs": 1,
   "crates/nofy-agent-runtime/src/composition.rs": 15,

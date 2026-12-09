@@ -5,8 +5,8 @@ use nofy_agent_runtime::{
     workflow::{compile::*, graph::*, spec::*},
     *,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -77,20 +77,20 @@ struct Effect {
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "Return supplied JSON")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         let n = self.count.fetch_add(1, Ordering::SeqCst);
         if n < self.fail {
-            return Err(nofy_tool_runtime::ToolError::custom(
+            return Err(nofy_tool::runtime::ToolError::custom(
                 "known_failure",
                 "temporary",
             ));
@@ -813,17 +813,17 @@ struct FileEffect(std::path::PathBuf);
 impl Tool for FileEffect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "Persist one effect")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -1475,10 +1475,10 @@ struct CoordinatedSibling {
 impl Tool for CoordinatedSibling {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("sibling").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("sibling").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new(
             "sibling",
             "Wait until released without being cancelled by peer pause",
@@ -1488,7 +1488,7 @@ impl Tool for CoordinatedSibling {
         &self,
         _: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         struct DropGuard {
             aborted: Arc<std::sync::atomic::AtomicBool>,
             completed: bool,

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{MemoryIndexConfig, MemorySearchConfig};
+use crate::types::*;
 use chrono::Utc;
-use nofy_memory_types::*;
 use uuid::Uuid;
 
 use crate::access::MemoryAccess;
@@ -860,15 +860,13 @@ impl MemoryService for NofyMemoryService {
         let processed = observations.len();
         if observations.is_empty()
             && oversized_notes != 0
-            && request.mode != nofy_memory_types::ConsolidationMode::RecordOnly
+            && request.mode != crate::types::ConsolidationMode::RecordOnly
         {
             return Err(MemoryServiceError::InvalidRequest(format!(
                 "有 {oversized_notes} 条待整理记忆超过单条 16 KiB 上限；请先手动缩短或拆分内容，再重试整理。原始记忆仍保留，未归档。"
             )));
         }
-        if request.mode == nofy_memory_types::ConsolidationMode::RecordOnly
-            || observations.is_empty()
-        {
+        if request.mode == crate::types::ConsolidationMode::RecordOnly || observations.is_empty() {
             return Ok(OperationReceipt {
                 operation_id: operation_id.as_uuid().to_string(),
                 accepted: false,
@@ -895,9 +893,9 @@ impl MemoryService for NofyMemoryService {
             actions,
         };
         let mode = match request.mode {
-            nofy_memory_types::ConsolidationMode::RecordOnly => EngineMode::RecordOnly,
-            nofy_memory_types::ConsolidationMode::Shadow => EngineMode::Shadow,
-            nofy_memory_types::ConsolidationMode::Active => EngineMode::Active,
+            crate::types::ConsolidationMode::RecordOnly => EngineMode::RecordOnly,
+            crate::types::ConsolidationMode::Shadow => EngineMode::Shadow,
+            crate::types::ConsolidationMode::Active => EngineMode::Active,
         };
         let engine = ConsolidationEngine::new(
             self.config.root.clone(),
@@ -1473,7 +1471,7 @@ impl NofyMemoryService {
                 let scanned =
                     crate::threat_scan::block_if_threat(&item.summary, item.area.user_label());
                 content.push_str(&format!("- [{}] {scanned}\n", item.area.user_label()));
-                references.push(nofy_memory_types::MemoryReference {
+                references.push(crate::types::MemoryReference {
                     area_label: item.area.user_label().to_owned(),
                     area: item.area,
                     summary: scanned,

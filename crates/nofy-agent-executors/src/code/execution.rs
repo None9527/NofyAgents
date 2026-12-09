@@ -1,5 +1,5 @@
 //! Portable computation data and an explicitly chosen physical executor.
-use nofy_tool_runtime::ToolError;
+use nofy_tool::runtime::ToolError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;

@@ -29,7 +29,7 @@ pub(super) fn directory(path: &Path) -> Result<PathBuf> {
 pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
-    let file = nofy_host_path::open_no_follow(&options, path).map_err(unavailable)?;
+    let file = nofy_fs::path::open_no_follow(&options, path).map_err(unavailable)?;
     let meta = file.metadata().map_err(unavailable)?;
     if !meta.is_file() || meta.len() > max {
         return Err(HostError::Unavailable(
@@ -78,7 +78,7 @@ pub(super) fn lock(root: &Path) -> Result<StoreLock> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = nofy_host_path::open_no_follow(&options, &path).map_err(unavailable)?;
+    let file = nofy_fs::path::open_no_follow(&options, &path).map_err(unavailable)?;
     if !file.metadata().map_err(unavailable)?.is_file() {
         return Err(HostError::Unavailable("invalid loader lock".into()));
     }
@@ -93,7 +93,7 @@ pub(super) fn lock(root: &Path) -> Result<StoreLock> {
                 });
             }
             Err(e)
-                if nofy_durable_fs::lock_contended(&e)
+                if nofy_fs::durable::lock_contended(&e)
                     && start.elapsed() < std::time::Duration::from_secs(2) =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(5))
@@ -119,9 +119,9 @@ pub(super) fn atomic(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Res
     tmp.write_all(bytes).map_err(unavailable)?;
     tmp.as_file().sync_all().map_err(unavailable)?;
     if replace {
-        nofy_durable_fs::persist_file(tmp, path).map_err(unavailable)?;
+        nofy_fs::durable::persist_file(tmp, path).map_err(unavailable)?;
     } else {
-        match nofy_durable_fs::persist_new_file(tmp, path) {
+        match nofy_fs::durable::persist_new_file(tmp, path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if read(path, bytes.len() as u64)? != bytes {
@@ -133,7 +133,7 @@ pub(super) fn atomic(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Res
             Err(e) => return Err(unavailable(e)),
         }
     }
-    nofy_durable_fs::sync_directory(parent).map_err(|_| {
+    nofy_fs::durable::sync_directory(parent).map_err(|_| {
         HostError::Control(nofy_agent_runtime::control::ControlError::CommitUncertain(
             "loader write may have committed; read the exact digest before retrying".into(),
         ))

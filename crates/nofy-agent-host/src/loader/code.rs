@@ -2,7 +2,7 @@
 //! and Prompt. Network, tool governance and Hook orchestration stay outside.
 use super::*;
 use nofy_agent_executors::code::{Executor, Request};
-use nofy_tool_runtime::ToolError;
+use nofy_tool::runtime::ToolError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;

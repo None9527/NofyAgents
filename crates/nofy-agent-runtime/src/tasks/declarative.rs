@@ -2,8 +2,8 @@ use super::*;
 use crate::registry::{
     ModuleDescriptor, ModuleFactory, ModuleInstance, ModuleKind, ResourceHandle,
 };
-use nofy_tool_runtime::{ToolDispatch, ToolStream, TypedToolOutput};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::runtime::{ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::types::ToolDefinition;
 
 pub struct TasksResourceFactory;
 pub struct TasksBindingFactory;
@@ -213,7 +213,7 @@ fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, Error> {
         .ok_or_else(|| Error::Tool(format!("{key} is required")))
 }
 fn output(
-    id: nofy_tool_protocol::ToolId,
+    id: nofy_tool::protocol::ToolId,
     result: Result<Value, Error>,
 ) -> ToolStream<TypedToolOutput> {
     let result = match result {
@@ -222,10 +222,12 @@ fn output(
         }
         result => result,
     };
-    nofy_tool_runtime::terminal_only(
+    nofy_tool::runtime::terminal_only(
         result
             .map(|value| TypedToolOutput::from_value(id, value))
-            .map_err(|e| nofy_tool_runtime::ToolError::custom("agent_coordination", e.to_string())),
+            .map_err(|e| {
+                nofy_tool::runtime::ToolError::custom("agent_coordination", e.to_string())
+            }),
     )
 }
 #[async_trait::async_trait]
@@ -238,7 +240,7 @@ impl ToolDispatch for TasksDispatch {
     }
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -287,13 +289,13 @@ impl ToolDispatch for TasksDispatch {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for TargetsDispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
-        nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
+        nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         _: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -328,7 +330,7 @@ impl ToolDispatch for MessagesDispatch {
     }
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {

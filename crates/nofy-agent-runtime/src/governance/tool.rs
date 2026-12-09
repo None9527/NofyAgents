@@ -1,7 +1,7 @@
 use super::*;
 use crate::{RunContext, ToolCall};
 use futures::StreamExt;
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     ToolCallContext, ToolDispatch, ToolError, ToolStreamItem, TypedToolOutput,
     dispatch::ToolOperation,
 };
@@ -78,7 +78,7 @@ fn reconciled_result(
         Err(ToolError::custom("reconciled", value.to_string()))
     } else {
         Ok(TypedToolOutput::from_value(
-            nofy_tool_protocol::ToolId::new(&call.name).map_err(|e| Error::Tool(e.to_string()))?,
+            nofy_tool::protocol::ToolId::new(&call.name).map_err(|e| Error::Tool(e.to_string()))?,
             value.clone(),
         ))
     })
@@ -148,7 +148,7 @@ pub async fn dispatch_tool<F, Fut>(
     mut progress: F,
 ) -> Result<Result<TypedToolOutput, ToolError>, Error>
 where
-    F: FnMut(nofy_tool_runtime::ToolProgress) -> Fut,
+    F: FnMut(nofy_tool::runtime::ToolProgress) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
     let run = context
@@ -162,7 +162,8 @@ where
         && reconciliation.is_none()
         && dispatch.supports_committed_receipt(&call.arguments);
     context.insert(ToolOperation(operation_id.to_owned()));
-    let id = nofy_tool_protocol::ToolId::new(&call.name).map_err(|e| Error::Tool(e.to_string()))?;
+    let id =
+        nofy_tool::protocol::ToolId::new(&call.name).map_err(|e| Error::Tool(e.to_string()))?;
     let committed = if lookup {
         tokio::select! { biased;
             _ = run.cancel.cancelled() => return Err(runtime::cancellation(&run)),
@@ -284,17 +285,17 @@ mod recovery_tests {
         atomic::{AtomicUsize, Ordering},
     };
     struct Effect(Arc<AtomicUsize>);
-    impl nofy_tool_runtime::Tool for Effect {
+    impl nofy_tool::runtime::Tool for Effect {
         type Args = Value;
         type Output = Value;
-        fn id(&self) -> nofy_tool_protocol::ToolId {
-            nofy_tool_protocol::ToolId::new("effect").unwrap()
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("effect").unwrap()
         }
         fn description(
             &self,
-            _: &nofy_tool_runtime::ListToolsContext,
-        ) -> nofy_tool_types::ToolDescription {
-            nofy_tool_types::ToolDescription::new("effect", "effect")
+            _: &nofy_tool::runtime::ListToolsContext,
+        ) -> nofy_tool::types::ToolDescription {
+            nofy_tool::types::ToolDescription::new("effect", "effect")
         }
         async fn run(&self, _: ToolCallContext, _: Value) -> Result<Value, ToolError> {
             Ok(serde_json::json!({"actual":self.0.fetch_add(1,Ordering::SeqCst)+1}))

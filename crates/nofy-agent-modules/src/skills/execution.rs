@@ -445,7 +445,7 @@ impl ToolDispatch for ScopedSkills {
     }
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -499,7 +499,7 @@ impl ToolDispatch for ScopedSkills {
         let (child, skill, prompt) = match prepare {
             Ok(value) => value,
             Err(error) => {
-                return nofy_tool_runtime::terminal_only(Ok(TypedToolOutput::from_value(
+                return nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
                     id,
                     json!({"success":false,"error":error.to_string()}),
                 )));
@@ -508,12 +508,12 @@ impl ToolDispatch for ScopedSkills {
         let entry = child.as_tool(id.as_str(), "scoped skill");
         let stream = entry.dispatch.call(id, json!({"prompt":prompt}), ctx).await;
         Box::pin(stream.map(move |item| match item {
-            nofy_tool_runtime::ToolStreamItem::Terminal(Ok(output)) => {
+            nofy_tool::runtime::ToolStreamItem::Terminal(Ok(output)) => {
                 let info=output.value.get("info");
                 let refused=info.and_then(|info|info.get("refusal")).is_some_and(|refusal|!refusal.is_null());
                 let truncated=info.and_then(|info|info.get("stop_reason")).and_then(Value::as_str).is_some_and(|reason|matches!(reason,"length"|"max_tokens"|"max_output_tokens"));
                 let value = json!({"success":!refused && !truncated,"skill_name":skill,"execution":output.value});
-                nofy_tool_runtime::ToolStreamItem::Terminal(Ok(TypedToolOutput::from_value(output.tool_id, value)))
+                nofy_tool::runtime::ToolStreamItem::Terminal(Ok(TypedToolOutput::from_value(output.tool_id, value)))
             }
             item => item,
         }))

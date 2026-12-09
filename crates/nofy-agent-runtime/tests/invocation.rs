@@ -8,23 +8,23 @@ fn schema() -> Value {
     json!({"type":["integer","null"]})
 }
 struct Persist(std::path::PathBuf);
-impl nofy_tool_runtime::Tool for Persist {
+impl nofy_tool::runtime::Tool for Persist {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("persist").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("persist").unwrap()
     }
     fn description(
         &self,
-        _: &nofy_tool_runtime::ListToolsContext,
-    ) -> nofy_tool_types::ToolDescription {
-        nofy_tool_types::ToolDescription::new("persist", "Persist invocation data")
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new("persist", "Persist invocation data")
     }
     async fn run(
         &self,
-        _: nofy_tool_runtime::ToolCallContext,
+        _: nofy_tool::runtime::ToolCallContext,
         value: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         std::fs::write(&self.0, serde_json::to_vec(&value).unwrap()).unwrap();
         Ok(value)
     }

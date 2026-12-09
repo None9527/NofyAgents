@@ -1,7 +1,7 @@
 use nofy_agent_modules::skills::SkillsFactory;
 use nofy_agent_runtime::{governance::*, registry::*, *};
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -95,10 +95,10 @@ struct Counter {
 impl Tool for Counter {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new(self.name).unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new(self.name).unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new(self.name, self.name);
         d.arguments_schema = Some(json!({"type":"object","additionalProperties":false}));
         d
@@ -107,7 +107,7 @@ impl Tool for Counter {
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         Ok(json!({"count":self.count.fetch_add(1,Ordering::SeqCst)+1}))
     }
 }
@@ -628,10 +628,10 @@ struct FileRead(std::path::PathBuf);
 impl Tool for FileRead {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("read").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("read").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("read", "read");
         d.arguments_schema = Some(json!({"type":"object"}));
         d
@@ -640,7 +640,7 @@ impl Tool for FileRead {
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         append(&self.0, "read");
         Ok(json!({"read":true}))
     }

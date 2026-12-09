@@ -92,7 +92,7 @@ pub(super) fn maintenance_file(path: &Path) -> Result<File> {
 fn lease(path: &Path, exclusive: bool) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(exclusive);
-    let file = nofy_host_path::open_no_follow(&options, path).map_err(storage::unavailable)?;
+    let file = nofy_fs::path::open_no_follow(&options, path).map_err(storage::unavailable)?;
     if !file.metadata().map_err(storage::unavailable)?.is_file() {
         return Err(invalid("invalid cache lease file"));
     }
@@ -112,7 +112,7 @@ fn lease(path: &Path, exclusive: bool) -> Result<File> {
         };
         match result {
             Ok(()) => return Ok(file),
-            Err(e) if nofy_durable_fs::lock_contended(&e) => {
+            Err(e) if nofy_fs::durable::lock_contended(&e) => {
                 if attempt < ATTEMPTS {
                     std::thread::sleep(PAUSE);
                 }

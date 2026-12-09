@@ -60,7 +60,7 @@ impl DeploymentFile {
         let mut options = OpenOptions::new();
         options.read(true);
         // A FIFO named here must not block the open; the regular-file check follows.
-        let file = nofy_host_path::open_no_follow_nonblocking(&options, &path)
+        let file = nofy_fs::path::open_no_follow_nonblocking(&options, &path)
             .map_err(storage::unavailable)?;
         if !file.metadata().map_err(storage::unavailable)?.is_file() {
             return Err(HostError::Invalid(

@@ -58,10 +58,8 @@ BASELINE = ROOT / "scripts" / "platform-welds.baseline.json"
 # the crate directory name; files by a substring of their path.
 PLATFORM_LAYER_CRATES = (
     "nofy-tty-utils",
-    "nofy-durable-fs",
-    "nofy-private-fs",
+    "nofy-fs",
     "nofy-isolation",
-    "nofy-host-path",
 )
 PLATFORM_LAYER_FILES = (
     "nofy-agent-host/src/loader/process_tree",
@@ -88,12 +86,12 @@ CLASSES = collections.OrderedDict(
 )
 ADVICE = {
     "linux_gate": "decide by a capability probe (nofy-isolation) or by cfg(unix), not by the operating system's name",
-    "libc_call": "put the call behind the platform layer (nofy-host-path, nofy-durable-fs, nofy-tty-utils, ...)",
+    "libc_call": "put the call behind the platform layer (nofy-fs, nofy-tty-utils, ...)",
     "unix_fork": "give the non-Unix branch the same observable behaviour, or make it refuse and say why",
     "proc_sys": "read the fact through the platform layer, not a Linux path",
     "unix_path_literal": "build the path from the platform (temp dir, shell lookup), not a literal",
     "slash_absolute": "ask the platform layer whether a path is absolute",
-    "inode_identity": "use FileIdentity from nofy-host-path",
+    "inode_identity": "use FileIdentity from nofy-fs",
     "unix_ipc": "belongs in the platform layer",
     "process_signal": "belongs in the platform layer (nofy-tty-utils)",
     "linux_only_tests": "gate on a capability with require_capability so the skip is visible, or make it run everywhere",

@@ -384,7 +384,7 @@ async fn read_scope_archives_stay_in_memory_without_writing_to_disk_and_serve_ch
 async fn credentials_shared_reads_and_no_follow_and_private_parent_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let private_dir = dir.path().join("private");
-    let _guard = nofy_private_fs::ensure_private_dir(&private_dir).unwrap();
+    let _guard = nofy_fs::private::ensure_private_dir(&private_dir).unwrap();
     let path = private_dir.join("credentials.json");
     let store = FileCredentials::open(&path, "sec-cred", None).unwrap();
     store

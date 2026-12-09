@@ -190,7 +190,7 @@ impl Loader {
             nofy_agent_executors::code::SessionPolicyFactory::new(Arc::new(self.clone())),
         ))?;
         registry.register_factory(Arc::new(
-            nofy_agent_models::declarative::ProtocolFactory::new(Arc::new(self.clone())),
+            nofy_agent_executors::models::declarative::ProtocolFactory::new(Arc::new(self.clone())),
         ))?;
         registry.register_factory(Arc::new(prompts::PromptFactory(self.clone())))?;
         registry.register_factory(Arc::new(self.memory.clone()))?;

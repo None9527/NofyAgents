@@ -7,7 +7,7 @@ use nofy_agent_host::{
 };
 use nofy_agent_project::{FactoryKinds, Source, TemplateRegistry, build, edit, inspect};
 use nofy_agent_runtime::{registry::*, supervisor::RunSupervisor, *};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -71,7 +71,7 @@ impl ModuleFactory for FixtureFactory {
         } else {
             let mut tools = ToolCatalog::new();
             tools.insert(ToolEntry {
-                definition: nofy_tool_types::ToolDefinition::function(
+                definition: nofy_tool::types::ToolDefinition::function(
                     "count_effect",
                     Some("Count one test effect"),
                     json!({"type":"object","additionalProperties":false}),
@@ -93,12 +93,12 @@ impl ToolDispatch for Effect {
     }
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         _: Value,
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let count = self.0.effects.fetch_add(1, Ordering::SeqCst) + 1;
-        nofy_tool_runtime::terminal_only(Ok(TypedToolOutput::from_value(
+        nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
             id,
             json!({"count":count}),
         )))
@@ -124,7 +124,7 @@ fn result<'a>(request: &'a ModelRequest, id: &str) -> Option<&'a Value> {
     })
 }
 fn assembled_child_spec(
-    assembly: &nofy_tool_types::ToolDefinition,
+    assembly: &nofy_tool::types::ToolDefinition,
     prompt_text: &str,
 ) -> (Value, Value) {
     let description = assembly.function.description.as_ref().unwrap();

@@ -57,7 +57,7 @@ impl ModuleFactory for OnToolsFactory {
         };
         let mut names = BTreeSet::new();
         for name in config.tools {
-            nofy_tool_protocol::ToolId::new(&name)
+            nofy_tool::protocol::ToolId::new(&name)
                 .map_err(|e| Error::Composition(e.to_string()))?;
             if !names.insert(name) {
                 return Err(Error::Composition("duplicate policy tool selection".into()));

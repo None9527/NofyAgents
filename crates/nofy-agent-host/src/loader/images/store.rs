@@ -8,11 +8,11 @@ pub struct ImageStore {
 /// A stored object as last read: the same file with the same size and times, or
 /// it is read again.
 #[derive(Clone, PartialEq, Eq)]
-struct FileStamp(nofy_host_path::FileIdentity);
+struct FileStamp(nofy_fs::path::FileIdentity);
 impl FileStamp {
     fn read(path: &Path) -> Result<Self> {
-        let identity = nofy_host_path::FileIdentity::of_path(path).map_err(storage::unavailable)?;
-        if identity.kind() != nofy_host_path::FileKind::File || identity.len() > MAX_WIRE {
+        let identity = nofy_fs::path::FileIdentity::of_path(path).map_err(storage::unavailable)?;
+        if identity.kind() != nofy_fs::path::FileKind::File || identity.len() > MAX_WIRE {
             return Err(invalid("invalid runtime image object"));
         }
         Ok(Self(identity))
@@ -254,7 +254,7 @@ impl ImageStore {
             }
             match std::fs::rename(tmp.path(), &target) {
                 Ok(()) => {
-                    nofy_durable_fs::sync_directory(&self.trees).map_err(storage::unavailable)?
+                    nofy_fs::durable::sync_directory(&self.trees).map_err(storage::unavailable)?
                 }
                 Err(_) if target.exists() => {}
                 Err(e) => return Err(storage::unavailable(e)),

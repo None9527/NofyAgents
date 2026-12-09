@@ -3,8 +3,8 @@ use crate::{
     AgentBuilder, Components, InMemoryCheckpointer, Message, Model, ModelRequest, ModelResponse,
     StaticPrompt, ToolCall, ToolEntry,
 };
-use nofy_tool_runtime::{ListToolsContext, Tool};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{ListToolsContext, Tool};
+use nofy_tool::types::ToolDescription;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -175,8 +175,8 @@ impl Model for EffectDriver {
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
     fn description(&self, _: &ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "Count a real effect after concurrent admission")
@@ -185,7 +185,7 @@ impl Tool for Effect {
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         self.barrier.wait().await;
         Ok(json!({"count":self.count.fetch_add(1, Ordering::SeqCst) + 1}))
     }

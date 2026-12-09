@@ -1,5 +1,5 @@
 use nofy_agent_runtime::{compile::*, hooks::*, registry::*, *};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -39,17 +39,17 @@ struct Effect(Arc<Mutex<Vec<Value>>>);
 impl ToolDispatch for Effect {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         input: Value,
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         self.0.lock().unwrap().push(input.clone());
-        nofy_tool_runtime::terminal_only(Ok(TypedToolOutput::from_value(id, input)))
+        nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(id, input)))
     }
 }
 fn tools(effects: Arc<Mutex<Vec<Value>>>) -> ToolCatalog {
     let mut tools = ToolCatalog::new();
-    tools.insert(ToolEntry{definition:nofy_tool_types::ToolDefinition::function("effect",Some("Effect"),json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false})),dispatch:Arc::new(Effect(effects))}).unwrap();
+    tools.insert(ToolEntry{definition:nofy_tool::types::ToolDefinition::function("effect",Some("Effect"),json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false})),dispatch:Arc::new(Effect(effects))}).unwrap();
     tools
 }
 fn agent(effects: Arc<Mutex<Vec<Value>>>, store: Arc<dyn Checkpointer>) -> Agent {

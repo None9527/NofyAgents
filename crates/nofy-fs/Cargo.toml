@@ -1,0 +1,28 @@
+[package]
+name = "nofy-fs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Platform filesystem primitives: crash-durable file commits, host path grammar/identity/no-follow opens, and owner-private boundaries"
+
+[dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+fs2 = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 use super::*;
 use nofy_agent_runtime::system::content_digest;
-use nofy_host_path::{FileIdentity, FileKind};
+use nofy_fs::path::{FileIdentity, FileKind};
 /// One node of a cache tree as it was read. The fingerprint of a plan is the
 /// digest of these, so a plan applies only to the tree it was made from.
 #[derive(Serialize)]

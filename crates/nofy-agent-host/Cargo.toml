@@ -13,18 +13,13 @@ feature-authoring = []
 nofy-agent-client = { path = "../nofy-agent-client" }
 nofy-agent-project = { path = "../nofy-agent-project" }
 nofy-agent-modules = { path = "../nofy-agent-modules" }
-nofy-agent-models = { path = "../nofy-agent-models" }
 nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
 minijinja = { version = "=2.18.0", features = ["custom_syntax", "fuel", "unstable_machinery"] }
 nofy-agent-executors = { path = "../nofy-agent-executors", features=["rhai"] }
-nofy-tool-runtime = { path = "../nofy-tool-runtime" }
-nofy-tool-types = { path = "../nofy-tool-types" }
-nofy-tool-protocol = { path = "../nofy-tool-protocol" }
+nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
-nofy-durable-fs = { workspace = true }
-nofy-host-path = { workspace = true }
+nofy-fs = { workspace = true }
 nofy-isolation = { path = "../nofy-isolation" }
-nofy-private-fs = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = "=2.2.0"
@@ -58,7 +53,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 nofy-test-support = { workspace = true }
-nofy-memory-types = { path = "../nofy-memory-types" }
 
 [lints]
 workspace = true

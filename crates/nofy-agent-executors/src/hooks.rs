@@ -5,7 +5,7 @@ use nofy_agent_runtime::{
     registry::*,
     *,
 };
-use nofy_tool_runtime::ToolDispatch;
+use nofy_tool::runtime::ToolDispatch;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -58,7 +58,7 @@ impl ModuleFactory for ExecutorHookFactory {
 struct ExecutorHandler {
     tool: String,
     dispatch: Arc<dyn ToolDispatch>,
-    definition: nofy_tool_types::ToolDefinition,
+    definition: nofy_tool::types::ToolDefinition,
 }
 #[async_trait::async_trait]
 impl HookHandler for ExecutorHandler {
@@ -119,7 +119,7 @@ impl ToolCallContextForHook {
     fn build(
         event: &HookEvent,
         context: &RunContext,
-    ) -> Result<nofy_tool_runtime::ToolCallContext, Error> {
+    ) -> Result<nofy_tool::runtime::ToolCallContext, Error> {
         use sha2::{Digest, Sha256};
         let invocation = context
             .capabilities

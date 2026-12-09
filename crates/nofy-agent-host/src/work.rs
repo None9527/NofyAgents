@@ -17,11 +17,11 @@ use nofy_agent_runtime::{
     supervisor::{RunSupervisor, WorkCaller, WorkCommand, jobs::ManagedRunRequest},
     system::{ProgramDefinition, SystemBundle},
 };
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput,
     dispatch::ApprovalEffect, terminal_only,
 };
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -123,7 +123,7 @@ impl ToolDispatch for Dispatch {
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {

@@ -2,23 +2,23 @@ use super::*;
 use crate::{ToolCatalog, ToolEntry, system::*};
 use serde_json::{Value, json};
 struct Append(std::path::PathBuf);
-impl nofy_tool_runtime::Tool for Append {
+impl nofy_tool::runtime::Tool for Append {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("append").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("append").unwrap()
     }
     fn description(
         &self,
-        _: &nofy_tool_runtime::ListToolsContext,
-    ) -> nofy_tool_types::ToolDescription {
-        nofy_tool_types::ToolDescription::new("append", "Persist one real effect")
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new("append", "Persist one real effect")
     }
     async fn run(
         &self,
-        _: nofy_tool_runtime::ToolCallContext,
+        _: nofy_tool::runtime::ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)

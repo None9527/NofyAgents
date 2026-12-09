@@ -64,7 +64,7 @@ pub struct KernelHost {
     pub(crate) loader: loader::Loader,
     pub(crate) runtime_history: Arc<loader::runtime_history::Control>,
     /// Keeps the checked state directory in place for the life of the host.
-    pub(crate) _state_guard: Arc<nofy_private_fs::PrivateDirGuard>,
+    pub(crate) _state_guard: Arc<nofy_fs::private::PrivateDirGuard>,
     pub(crate) projects: nofy_agent_project::ProjectStore,
     pub(crate) module_library: nofy_agent_project::repository::ModuleStore,
     pub(crate) templates: Option<nofy_agent_project::TemplateRegistry>,
@@ -92,9 +92,13 @@ impl KernelHost {
             tokio::task::spawn_blocking(move || -> Result<_> {
                 // The state directory holds credentials, releases and run history.
                 // It is created owner-only, or an existing one must already be.
-                let state_guard = nofy_private_fs::ensure_private_dir(&directory).map_err(|e| {
-                    HostError::Unavailable(format!("state directory {}: {e}", directory.display()))
-                })?;
+                let state_guard =
+                    nofy_fs::private::ensure_private_dir(&directory).map_err(|e| {
+                        HostError::Unavailable(format!(
+                            "state directory {}: {e}",
+                            directory.display()
+                        ))
+                    })?;
                 let loader = loader::Loader::open(&directory)?;
                 let admission = Arc::new(loader::admission::LoaderAdmission(loader.clone()));
                 let runtime_history = Arc::new(loader::runtime_history::Control::open(

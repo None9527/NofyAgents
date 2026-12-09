@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // test fixture processes are killed or waited on by the test that spawns them
 use super::*;
-use nofy_agent_models::{
+use nofy_agent_executors::models::{
     declarative::{Protocol, ProtocolLimits},
     execution::Executor,
 };
@@ -71,7 +71,7 @@ async fn step(
     source: Arc<Protocol>,
     input: Value,
     spent: u64,
-) -> nofy_agent_models::execution::Evaluation {
+) -> nofy_agent_executors::models::execution::Evaluation {
     loader
         .evaluate(
             source,
@@ -242,7 +242,10 @@ async fn model_status_is_read_only_metadata_without_work_or_private_configuratio
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(metadata["protocol"], nofy_agent_models::worker::PROTOCOL);
+    assert_eq!(
+        metadata["protocol"],
+        nofy_agent_executors::models::worker::PROTOCOL
+    );
     assert_eq!(metadata["slots"], 2);
     assert_eq!(metadata["started"], 0);
     assert_eq!(metadata["in_flight"], 0);

@@ -1,8 +1,8 @@
 //! Read-only discovery plus revision-pinned calls over an admitted connection.
 use super::*;
 use nofy_agent_runtime::{RunContext, ToolCatalog, ToolEntry, ToolSource, tools::ToolSnapshot};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::protocol::ToolId;
+use nofy_tool::types::ToolDefinition;
 
 pub struct HttpToolSourceFactory;
 fn timeout() -> u64 {
@@ -92,8 +92,8 @@ impl ModuleFactory for HttpToolSourceFactory {
                 "HTTP source credential reference is not admitted",
             ));
         }
-        crate::http::connection::endpoint(&resource.base, &config.catalog_path)?;
-        crate::http::connection::endpoint(&resource.base, &config.invoke_path)?;
+        let catalog_endpoint = join_endpoint(&resource.base, &config.catalog_path)?;
+        let invoke_endpoint = join_endpoint(&resource.base, &config.invoke_path)?;
         let identity = nofy_agent_runtime::system::content_digest(&(
             "http-source/v1",
             &config,
@@ -102,6 +102,8 @@ impl ModuleFactory for HttpToolSourceFactory {
         Ok(ModuleInstance::ToolSource(Arc::new(HttpSource {
             config,
             resource,
+            catalog_endpoint,
+            invoke_endpoint,
             identity,
         })))
     }
@@ -109,6 +111,8 @@ impl ModuleFactory for HttpToolSourceFactory {
 struct HttpSource {
     config: Config,
     resource: Arc<HttpResource>,
+    catalog_endpoint: reqwest::Url,
+    invoke_endpoint: reqwest::Url,
     identity: String,
 }
 #[derive(Deserialize)]
@@ -122,9 +126,9 @@ impl ToolSource for HttpSource {
     async fn snapshot(&self, context: &RunContext) -> Result<ToolSnapshot, Error> {
         let mut contract = self.config.contract("catalog_list");
         contract.effect = config::EffectSemantics::ReadOnly;
-        let query = ConnectedDispatch {
-            resource: self.resource.clone(),
-            config: ToolConfig {
+        let query = ConnectedDispatch::new(
+            self.resource.clone(),
+            ToolConfig {
                 contract,
                 path: self.config.catalog_path.clone(),
                 method: Method::Get,
@@ -133,8 +137,8 @@ impl ToolSource for HttpSource {
                 },
                 credential_ref: self.config.credential_ref.clone(),
             },
-            bound: Default::default(),
-        };
+            self.catalog_endpoint.clone(),
+        );
         let call_context = nofy_agent_runtime::tools::call_context(
             &format!("catalog_{}", self.identity),
             context,
@@ -184,17 +188,17 @@ impl ToolSource for HttpSource {
                 definition,
                 dispatch: Arc::new(PinnedDispatch {
                     name,
-                    inner: ConnectedDispatch {
-                        resource: self.resource.clone(),
-                        config: ToolConfig {
+                    inner: ConnectedDispatch::new(
+                        self.resource.clone(),
+                        ToolConfig {
                             contract,
                             path: self.config.invoke_path.clone(),
                             method: Method::Post,
                             input: JsonBinding::Object { fields },
                             credential_ref: self.config.credential_ref.clone(),
                         },
-                        bound: Default::default(),
-                    },
+                        self.invoke_endpoint.clone(),
+                    ),
                 }),
             })?;
         }
@@ -207,7 +211,7 @@ struct PinnedDispatch {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for PinnedDispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         self.inner.approval_effect()
     }
 
@@ -237,6 +241,6 @@ impl ToolDispatch for PinnedDispatch {
                         })
                 })
         };
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }

@@ -97,9 +97,9 @@ pub fn safe_path(path: &str) -> Result<()> {
             first.eq_ignore_ascii_case(".nofy-source.lock")
                 || first.eq_ignore_ascii_case(".nofy-source-transaction")
         })
-        || path.split('/').any(|p| {
-            p.is_empty() || p == "." || p == ".." || nofy_host_path::windows_cannot_hold(p)
-        })
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == ".." || nofy_fs::path::windows_cannot_hold(p))
     {
         return Err(Error::new(
             "local_input",
@@ -111,7 +111,7 @@ pub fn safe_path(path: &str) -> Result<()> {
 /// An ID becomes a file name, and state must move between platforms, so an ID
 /// that Windows cannot hold is refused everywhere: its reserved device names
 /// (with or without an extension) and a trailing dot, which Windows drops. The
-/// rule itself lives in `nofy-host-path`, the one place that knows host names.
+/// rule itself lives in `nofy-fs`, the one place that knows host names.
 pub fn safe_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 128
@@ -120,7 +120,7 @@ pub fn safe_id(id: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         || id == "."
         || id == ".."
-        || nofy_host_path::windows_cannot_hold(id)
+        || nofy_fs::path::windows_cannot_hold(id)
     {
         return Err(Error::new(
             "local_input",
@@ -170,7 +170,7 @@ impl Source {
         let mut folded_paths = std::collections::BTreeSet::new();
         for (path, file) in &self.files {
             safe_path(path)?;
-            let folded = nofy_host_path::fold(path);
+            let folded = nofy_fs::path::fold(path);
             if !folded_paths.insert(folded) {
                 return Err(Error::new(
                     "local_input",

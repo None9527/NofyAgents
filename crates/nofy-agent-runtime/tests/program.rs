@@ -3,8 +3,8 @@ use nofy_agent_runtime::{
     compile::*, context::ContextBinding, durable::*, governance::*, mailbox::*, program::*,
     registry::*, supervisor::*, tool_program::*, *,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -47,17 +47,17 @@ struct Effect {
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "Commit once")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         self.count.fetch_add(1, Ordering::SeqCst);
         use std::io::Write;
         std::fs::OpenOptions::new()
@@ -65,7 +65,7 @@ impl Tool for Effect {
             .append(true)
             .open(&self.path)
             .and_then(|mut file| file.write_all(b"effect\n"))
-            .map_err(|e| nofy_tool_runtime::ToolError::custom("effect_log", e.to_string()))?;
+            .map_err(|e| nofy_tool::runtime::ToolError::custom("effect_log", e.to_string()))?;
         self.started.notify_one();
         if self.wait {
             std::future::pending::<()>().await;

@@ -109,7 +109,7 @@ impl crate::registry::ModuleFactory for ToolAllowListFactory {
             .map_err(|e| Error::Composition(format!("policy.tool_scope: {e}")))?;
         let mut allowed = std::collections::BTreeSet::new();
         for name in config.allowed {
-            nofy_tool_protocol::ToolId::new(&name)
+            nofy_tool::protocol::ToolId::new(&name)
                 .map_err(|e| Error::Composition(e.to_string()))?;
             if !allowed.insert(name) {
                 return Err(Error::Composition(

@@ -289,7 +289,7 @@ impl WorkflowSpec {
             match &node.action {
                 NodeKind::Tool { runtime, tool } => {
                     check_reference(runtime)?;
-                    nofy_tool_protocol::ToolId::new(tool).map_err(|e| invalid(e.to_string()))?;
+                    nofy_tool::protocol::ToolId::new(tool).map_err(|e| invalid(e.to_string()))?;
                 }
                 NodeKind::Agent { agent } => check_reference(agent)?,
                 NodeKind::Prompt { prompt } => check_reference(prompt)?,

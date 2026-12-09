@@ -3,8 +3,8 @@ use nofy_agent_runtime::{
     compile::*, durable::*, events::RunEvent, hooks::*, mailbox::*, registry::*,
     supervisor::RunSupervisor, *,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -387,10 +387,10 @@ struct Effect {
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("effect", "record effect");
         d.arguments_schema =
             Some(json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}));
@@ -400,7 +400,7 @@ impl Tool for Effect {
         &self,
         _: ToolCallContext,
         arguments: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         if self.count.fetch_add(1, Ordering::SeqCst) == 0 {
             self.started.notify_one();
             self.gate.notified().await;
@@ -1084,10 +1084,10 @@ struct ProofTool(Arc<Mutex<Vec<bool>>>);
 impl Tool for ProofTool {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("effect", "proof test");
         d.arguments_schema = Some(json!({"type":"object"}));
         d
@@ -1096,7 +1096,7 @@ impl Tool for ProofTool {
         &self,
         ctx: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         let authorized = ctx
             .get::<UserToolInvocation>()
             .is_some_and(|proof| proof.admits(&ctx, &self.id(), &args));

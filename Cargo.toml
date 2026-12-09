@@ -10,20 +10,14 @@ members = [
     "crates/nofy-agent-client",
     "crates/nofy-agent-mcp",
     "crates/nofy-cli",
-    "crates/nofy-agent-models",
     "crates/nofy-agent-modules",
     "crates/nofy-agent-runtime",
-    "crates/nofy-host-path",
-    "crates/nofy-durable-fs",
+    "crates/nofy-fs",
     "crates/nofy-isolation",
     "crates/nofy-memory",
-    "crates/nofy-memory-types",
-    "crates/nofy-private-fs",
     "crates/nofy-sqlite-journal",
     "crates/nofy-test-support",
-    "crates/nofy-tool-protocol",
-    "crates/nofy-tool-runtime",
-    "crates/nofy-tool-types",
+    "crates/nofy-tool",
     "crates/nofy-tty-utils",
 ]
 
@@ -65,13 +59,10 @@ tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects"] }
-nofy-durable-fs = { path = "crates/nofy-durable-fs" }
-nofy-host-path = { path = "crates/nofy-host-path" }
-nofy-private-fs = { path = "crates/nofy-private-fs" }
+nofy-fs = { path = "crates/nofy-fs" }
 nofy-test-support = { path = "crates/nofy-test-support" }
 nofy-sqlite-journal = { path = "crates/nofy-sqlite-journal" }
-nofy-tool-protocol = { path = "crates/nofy-tool-protocol" }
-nofy-tool-types = { path = "crates/nofy-tool-types" }
+nofy-tool = { path = "crates/nofy-tool" }
 nofy-tty-utils = { path = "crates/nofy-tty-utils" }
 
 # Fail-stop policy: a panic aborts the whole process instead of unwinding.

@@ -12,7 +12,7 @@ struct Protected {
     roots: BTreeSet<PathBuf>,
 }
 fn overlap(a: &Path, b: &Path) -> bool {
-    nofy_host_path::starts_with(a, b) || nofy_host_path::starts_with(b, a)
+    nofy_fs::path::starts_with(a, b) || nofy_fs::path::starts_with(b, a)
 }
 fn registry(root: &Path) -> Result<Option<Protected>> {
     let file = root.join("protected-roots.json");
@@ -175,7 +175,7 @@ mod path_prefix_tests {
         assert!(overlap(Path::new("/a/b"), Path::new("/a/b/c")));
         assert!(!overlap(Path::new("/a/bc"), Path::new("/a/b")));
 
-        let win = nofy_host_path::Syntax::Windows;
+        let win = nofy_fs::path::Syntax::Windows;
         let win_overlap = |a: &str, b: &str| win.starts_with(a, b) || win.starts_with(b, a);
         assert!(win_overlap(
             r"\\?\C:\history\.nofy-runtime-history\abc",

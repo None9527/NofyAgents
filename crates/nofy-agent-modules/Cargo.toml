@@ -7,9 +7,7 @@ description = "Product-independent declarative prompt, skill and permission modu
 
 [dependencies]
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["workflow"] }
-nofy-tool-runtime = { path = "../nofy-tool-runtime" }
-nofy-tool-types = { path = "../nofy-tool-types" }
-nofy-tool-protocol = { path = "../nofy-tool-protocol" }
+nofy-tool = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

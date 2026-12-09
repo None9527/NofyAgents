@@ -50,7 +50,8 @@ impl RepeatStage {
             ));
         }
         for name in names {
-            nofy_tool_protocol::ToolId::new(name).map_err(|e| Error::Composition(e.to_string()))?;
+            nofy_tool::protocol::ToolId::new(name)
+                .map_err(|e| Error::Composition(e.to_string()))?;
         }
         Ok(Self { config })
     }

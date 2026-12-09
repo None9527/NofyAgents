@@ -1,5 +1,5 @@
 use super::*;
-use nofy_memory_types::{ForgetRequest, MemoryArea, MemoryService, RememberRequest};
+use nofy_memory::types::{ForgetRequest, MemoryArea, MemoryService, RememberRequest};
 fn backends() -> (Value, Value) {
     let a = json!({"namespace":"source-notes","project_id":"37a9b2ac-9dca-4aae-9235-aed6ac68d141","embedding_dimensions":4});
     let mut b = a.clone();
@@ -14,7 +14,7 @@ fn provider(root: &Path) -> Provider {
         Arc::new(control::MemoryControl::open(&loader).unwrap()),
     )
 }
-async fn remember(service: &NofyMemoryService, text: &str) -> nofy_memory_types::RememberReceipt {
+async fn remember(service: &NofyMemoryService, text: &str) -> nofy_memory::types::RememberReceipt {
     service
         .remember(RememberRequest {
             area: MemoryArea::Project,

@@ -1,10 +1,10 @@
 #![cfg(feature = "agent-runtime")]
 use nofy_agent_runtime::{hooks::*, memory::ContextSource, registry::*, *};
+use nofy_memory::types::*;
 use nofy_memory::{
     runtime::*,
     service::{NofyMemoryService, NofyMemoryServiceConfig},
 };
-use nofy_memory_types::*;
 use serde_json::json;
 use std::{
     collections::BTreeMap,

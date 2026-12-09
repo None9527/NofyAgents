@@ -1,6 +1,6 @@
 //! One immutable bootstrap executable, cached only after a complete byte check.
 use super::*;
-use nofy_host_path::{FileIdentity, FileKind};
+use nofy_fs::path::{FileIdentity, FileKind};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -91,7 +91,7 @@ fn hash_file(file: &mut File) -> Result<(String, Stamp)> {
 fn open_and_hash(path: &Path) -> Result<(File, String, Stamp)> {
     let mut options = OpenOptions::new();
     options.read(true);
-    let mut file: File = nofy_host_path::open_no_follow(&options, path).map_err(|_| changed())?;
+    let mut file: File = nofy_fs::path::open_no_follow(&options, path).map_err(|_| changed())?;
     let (digest, stamp) = hash_file(&mut file)?;
     if stamp != Stamp::of_path(path)? {
         return Err(changed());
@@ -103,7 +103,7 @@ impl Helper {
     pub(super) fn install(&self, path: &Path) -> Result<()> {
         let path = std::fs::canonicalize(path).map_err(storage::unavailable)?;
         let (file, digest, stamp) = open_and_hash(&path)?;
-        let binding = match nofy_host_path::pinned_executable_path(&file) {
+        let binding = match nofy_fs::path::pinned_executable_path(&file) {
             Some(exec_path) => Binding::Pinned(Mutex::new(Pinned {
                 file,
                 exec_path,

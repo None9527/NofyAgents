@@ -33,7 +33,7 @@ impl TodoStage {
                 "todo continuation cap exceeds 16".into(),
             ));
         }
-        nofy_tool_protocol::ToolId::new(&config.plan_tool)
+        nofy_tool::protocol::ToolId::new(&config.plan_tool)
             .map_err(|e| Error::Composition(e.to_string()))?;
         Ok(Self(config))
     }

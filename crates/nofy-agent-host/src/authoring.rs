@@ -6,11 +6,11 @@ use nofy_agent_runtime::{
     Error, ToolCatalog, ToolEntry,
     registry::{ModuleDescriptor, ModuleFactory, ModuleInstance, ModuleKind},
 };
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput,
     dispatch::ApprovalEffect, terminal_only,
 };
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -78,7 +78,7 @@ impl ToolDispatch for AuthoringTools {
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {

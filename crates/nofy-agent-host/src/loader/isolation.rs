@@ -235,7 +235,7 @@ pub fn worker_entry() -> Option<i32> {
         }
         if program == "--evaluate-model" {
             failure_code = nofy_isolation::RUNNER_FAILURE_EXIT_CODE;
-            return nofy_agent_models::worker::run();
+            return nofy_agent_executors::models::worker::run();
         }
         if program == "--evaluate-code" {
             return super::code::worker_evaluate();

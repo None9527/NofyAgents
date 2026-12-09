@@ -92,7 +92,7 @@ impl ModuleFactory for TreeArtifactFactory {
             .map_err(error)?;
         let mut catalog = nofy_agent_runtime::ToolCatalog::new();
         catalog.insert(nofy_agent_runtime::ToolEntry {
-            definition: nofy_tool_types::ToolDefinition::function(
+            definition: nofy_tool::types::ToolDefinition::function(
                 &config.contract.name,
                 Some(&config.contract.description),
                 config.contract.input_schema.clone(),
@@ -125,25 +125,25 @@ enum ExecutionLimits {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for TreeDispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         if matches!(
             self.config.contract.effect,
             nofy_agent_executors::config::EffectSemantics::ReadOnly
         ) {
-            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+            nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
         } else {
-            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+            nofy_tool::runtime::dispatch::ApprovalEffect::Unknown
         }
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let cancel = ctx
-            .get::<nofy_tool_runtime::Cancellation>()
+            .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
         let result = async {
@@ -269,6 +269,6 @@ impl ToolDispatch for TreeDispatch {
             Ok(TypedToolOutput::from_value(id, value))
         }
         .await;
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }

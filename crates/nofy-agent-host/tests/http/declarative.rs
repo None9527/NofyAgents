@@ -102,7 +102,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
     // resident execution below uses the Loader's isolated binding instead.
     portable_registry
         .register_factory(Arc::new(
-            nofy_agent_models::declarative::ProtocolFactory::trusted(),
+            nofy_agent_executors::models::declarative::ProtocolFactory::trusted(),
         ))
         .unwrap();
     portable_registry

@@ -56,7 +56,7 @@ impl SkillScopeCompiler for ExactSkillScopeCompiler {
         }
         let mut names = BTreeSet::new();
         for name in rules {
-            nofy_tool_protocol::ToolId::new(name).map_err(|e|Error::Composition(format!("exact skill tool scope: {e}; declare a scope program resource for rule expressions")))?;
+            nofy_tool::protocol::ToolId::new(name).map_err(|e|Error::Composition(format!("exact skill tool scope: {e}; declare a scope program resource for rule expressions")))?;
             if !names.insert(name.clone()) {
                 return Err(Error::Composition("duplicate allowed tool in skill".into()));
             }

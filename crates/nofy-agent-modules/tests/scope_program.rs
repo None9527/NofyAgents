@@ -3,7 +3,7 @@ use nofy_agent_modules::{
     skills::{SkillScopeCompiler, SkillsFactory},
 };
 use nofy_agent_runtime::{artifact::ArtifactFactory, registry::*, *};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -31,11 +31,11 @@ struct Never;
 impl ToolDispatch for Never {
     async fn call(
         &self,
-        _: nofy_tool_protocol::ToolId,
+        _: nofy_tool::protocol::ToolId,
         _: Value,
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
-        nofy_tool_runtime::terminal_only(Err(nofy_tool_runtime::ToolError::not_implemented(
+        nofy_tool::runtime::terminal_only(Err(nofy_tool::runtime::ToolError::not_implemented(
             "scope metadata must not dispatch business tools",
         )))
     }
@@ -118,7 +118,7 @@ fn catalog() -> ToolCatalog {
     for name in ["read_file", "write_file", "run_process"] {
         catalog
             .insert(ToolEntry {
-                definition: nofy_tool_types::ToolDefinition::function(
+                definition: nofy_tool::types::ToolDefinition::function(
                     name,
                     None::<&str>,
                     json!({"type":"object"}),
@@ -256,7 +256,7 @@ async fn numeric_arguments_are_lossless_and_cwd_or_cancellation_cannot_be_reboun
     ));
     context
         .capabilities
-        .insert(nofy_tool_runtime::Cwd("/different".into()));
+        .insert(nofy_tool::runtime::Cwd("/different".into()));
     assert!(
         scope
             .admit(&request, &RunState::default(), &context)

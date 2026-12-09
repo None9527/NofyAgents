@@ -2,8 +2,8 @@
 //! No provider key, filesystem, terminal, Nofy home or product preset needed.
 use async_trait::async_trait;
 use nofy_agent_runtime::*;
-use nofy_tool_runtime::{ListToolsContext, Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{ListToolsContext, Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ struct Lookup;
 impl Tool for Lookup {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("lookup").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("lookup").unwrap()
     }
     fn description(&self, _: &ListToolsContext) -> ToolDescription {
         let mut description = ToolDescription::new("lookup", "Look up an application record");
@@ -23,7 +23,7 @@ impl Tool for Lookup {
         &self,
         context: ToolCallContext,
         _args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         let customer = context
             .get::<String>()
             .expect("application customer context");

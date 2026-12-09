@@ -1,4 +1,4 @@
-use nofy_tool_runtime::ToolError;
+use nofy_tool::runtime::ToolError;
 use rhai::packages::{
     ArithmeticPackage, BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage,
     BasicMathPackage, BasicStringPackage, LogicPackage, MoreStringPackage, Package,

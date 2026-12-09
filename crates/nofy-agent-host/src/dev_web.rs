@@ -597,7 +597,7 @@ async fn static_file(dist: PathBuf, uri: Uri) -> Result<Response, HostError> {
     let file = tokio::fs::canonicalize(dist.join(relative))
         .await
         .map_err(|_| HostError::NotFound)?;
-    if !nofy_host_path::starts_with(&file, &dist) {
+    if !nofy_fs::path::starts_with(&file, &dist) {
         return Err(HostError::NotFound);
     }
     let bytes = tokio::fs::read(file)
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn static_file_containment_handles_windows_verbatim_and_plain_prefixes() {
-        let win = nofy_host_path::Syntax::Windows;
+        let win = nofy_fs::path::Syntax::Windows;
         assert!(win.starts_with(r"\\?\C:\app\dist\assets\main.js", r"C:\app\dist"));
         assert!(win.starts_with(r"C:\app\dist\index.html", r"\\?\c:\APP\DIST"));
         assert!(!win.starts_with(r"\\?\C:\app\dist-secret\index.html", r"C:\app\dist"));

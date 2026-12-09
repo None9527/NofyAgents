@@ -92,12 +92,7 @@ fn wal_path(path: &Path) -> bool {
 fn regular(path: &Path) -> TransportResult<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
+    let file = nofy_fs::path::open_no_follow_nonblocking(&options, path)?;
     if !file.metadata()?.is_file() {
         return Err(invalid("snapshot requires regular files"));
     }
@@ -311,7 +306,7 @@ pub fn copy_snapshot(
     directories.sort();
     directories.dedup();
     for path in directories.into_iter().rev() {
-        nofy_durable_fs::sync_directory(&path)?;
+        nofy_fs::durable::sync_directory(&path)?;
     }
     Ok(copied)
 }

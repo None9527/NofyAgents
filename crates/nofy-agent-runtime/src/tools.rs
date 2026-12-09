@@ -1,10 +1,10 @@
 //! Instance-scoped catalog over the existing tool dispatch contract.
 pub mod compose;
 use crate::{Error, RunContext};
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     Tool, ToolCallContext, ToolDispatch, ToolDyn, ToolStream, TypedToolOutput,
 };
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::types::ToolDefinition;
 use std::{collections::BTreeMap, sync::Arc};
 
 struct TypedDispatch<T>(T);
@@ -13,7 +13,7 @@ struct TypedDispatch<T>(T);
 impl<T: Tool + 'static> ToolDispatch for TypedDispatch<T> {
     async fn call(
         &self,
-        _id: nofy_tool_protocol::ToolId,
+        _id: nofy_tool::protocol::ToolId,
         args: serde_json::Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -64,7 +64,7 @@ impl ToolCatalog {
                 "resumable dispatch requires an immutable recovery identity".into(),
             ));
         }
-        nofy_tool_protocol::ToolId::new(entry.definition.function.name.clone())
+        nofy_tool::protocol::ToolId::new(entry.definition.function.name.clone())
             .map_err(|e| Error::Composition(format!("invalid tool name: {e}")))?;
         validate_schema(&entry.definition.function.parameters)?;
         let name = entry.definition.function.name.clone();
@@ -127,12 +127,14 @@ pub fn call_context(id: &str, context: &RunContext) -> Result<ToolCallContext, E
     clean
         .capabilities
         .remove::<crate::mailbox::UserToolInvocation>();
-    let call_id = nofy_tool_protocol::ToolCallId::new(id.to_string())
+    let call_id = nofy_tool::protocol::ToolCallId::new(id.to_string())
         .map_err(|e| Error::Tool(e.to_string()))?;
     let mut ctx = ToolCallContext::new(call_id);
     ctx.extensions = clean.capabilities.clone();
-    ctx.insert(nofy_tool_runtime::Cancellation(context.cancel.clone()));
-    ctx.insert(nofy_tool_runtime::SessionContext(context.thread_id.clone()));
+    ctx.insert(nofy_tool::runtime::Cancellation(context.cancel.clone()));
+    ctx.insert(nofy_tool::runtime::SessionContext(
+        context.thread_id.clone(),
+    ));
     ctx.insert(clean);
     Ok(ctx)
 }

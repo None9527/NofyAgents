@@ -60,7 +60,7 @@ fn prepare_output_parent(path: &Path) -> Result<&Path> {
 }
 
 /// Flush, fsync, and atomically persist a completed temporary file to `path`
-/// through `nofy-durable-fs`.
+/// through `nofy-fs`.
 fn persist_temp_file(
     mut file: tempfile::NamedTempFile,
     parent: &Path,
@@ -83,9 +83,9 @@ fn persist_temp_file(
         )
     })?;
     let persisted = if replace {
-        nofy_durable_fs::persist_file(file, path)
+        nofy_fs::durable::persist_file(file, path)
     } else {
-        nofy_durable_fs::persist_new_file(file, path)
+        nofy_fs::durable::persist_new_file(file, path)
     };
     if let Err(io_err) = persisted {
         let detail = if !replace && io_err.kind() == std::io::ErrorKind::AlreadyExists {
@@ -98,7 +98,7 @@ fn persist_temp_file(
         };
         return Err(Error::new("local_io", detail));
     }
-    nofy_durable_fs::sync_directory(parent).map_err(|e| {
+    nofy_fs::durable::sync_directory(parent).map_err(|e| {
         Error::new(
             "local_io",
             format!("cannot sync output directory `{}`: {e}", parent.display()),

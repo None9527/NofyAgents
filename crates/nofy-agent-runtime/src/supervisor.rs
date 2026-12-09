@@ -304,7 +304,7 @@ pub(crate) struct ToolApprovalState {
     pub composition: String,
     pub approved: std::sync::atomic::AtomicBool,
     pub session_control: bool,
-    pub effect: nofy_tool_runtime::dispatch::ApprovalEffect,
+    pub effect: nofy_tool::runtime::dispatch::ApprovalEffect,
 }
 
 #[async_trait::async_trait]
@@ -326,7 +326,7 @@ impl Policy for TurnApprovalPolicy {
             return Ok(Admission::Allow);
         }
         let policy = DurableApprovalPolicy::new(self.store.clone());
-        use nofy_tool_runtime::dispatch::ApprovalEffect;
+        use nofy_tool::runtime::dispatch::ApprovalEffect;
         match self.mode {
             ApprovalMode::Yolo => Ok(Admission::Allow),
             ApprovalMode::Guarded => {

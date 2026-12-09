@@ -26,5 +26,7 @@ pub mod service;
 pub mod state;
 pub mod threat_scan;
 pub mod transport;
+pub mod types;
 
 pub use index::MemoryIndex;
+pub use types::*;

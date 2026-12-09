@@ -12,7 +12,7 @@ use crate::{Checkpointer, Error, RunContext, RunState, ToolCatalog};
 use futures::StreamExt;
 use journal::Journal;
 pub(crate) use messages::Board;
-use nofy_tool_runtime::{ToolCallContext, ToolStreamItem};
+use nofy_tool::runtime::{ToolCallContext, ToolStreamItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -56,7 +56,7 @@ struct Shared {
 }
 struct PreparedLaunch {
     task_id: String,
-    tool_id: nofy_tool_protocol::ToolId,
+    tool_id: nofy_tool::protocol::ToolId,
     entry: crate::ToolEntry,
     arguments: Value,
     token: CancellationToken,
@@ -228,14 +228,14 @@ impl Scope {
         if entry.dispatch.recovery_identity().as_deref() != Some(task.identity.as_str()) {
             return Err(Error::Checkpoint("task driver changed on recovery".into()));
         }
-        let tool_id = nofy_tool_protocol::ToolId::new(task.tool)
+        let tool_id = nofy_tool::protocol::ToolId::new(task.tool)
             .map_err(|e| Error::Checkpoint(format!("invalid task tool name on recovery: {e}")))?;
         let token = self.context.cancel.child_token();
         let mut context = self.context.clone();
         context.cancel = token.clone();
         let mut ctx = crate::tools::call_context(&task.call_id, &context)?;
         ctx.insert(crate::context::ToolInvocationState(Arc::new(task.state)));
-        ctx.insert(nofy_tool_runtime::ResumeInvocation(resume));
+        ctx.insert(nofy_tool::runtime::ResumeInvocation(resume));
         if let Some(store) = &self.store {
             ctx.insert(ParentCheckpointer(store.clone()));
         }

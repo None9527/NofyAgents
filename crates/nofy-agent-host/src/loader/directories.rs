@@ -24,7 +24,7 @@ pub(super) struct Grant {
     pub access: Access,
 }
 fn same_host_path(a: &Path, b: &Path) -> bool {
-    nofy_host_path::starts_with(a, b) && nofy_host_path::starts_with(b, a)
+    nofy_fs::path::starts_with(a, b) && nofy_fs::path::starts_with(b, a)
 }
 
 impl Grant {
@@ -39,17 +39,17 @@ impl Grant {
             || self.path.components().any(|part| match part {
                 Component::RootDir | Component::Normal(_) => false,
                 Component::Prefix(_) => self.path.to_str().is_none_or(|path| {
-                    nofy_host_path::Syntax::Windows
+                    nofy_fs::path::Syntax::Windows
                         .check_normalized_absolute(path, 4096)
                         .is_err()
                 }),
                 _ => true,
             })
-            || nofy_host_path::starts_with(&self.path, private_root)
-            || nofy_host_path::starts_with(private_root, &self.path)
+            || nofy_fs::path::starts_with(&self.path, private_root)
+            || nofy_fs::path::starts_with(private_root, &self.path)
             || ["/proc", "/sys", "/dev", "/run"]
                 .iter()
-                .any(|root| nofy_host_path::starts_with(&self.path, Path::new(root)))
+                .any(|root| nofy_fs::path::starts_with(&self.path, Path::new(root)))
         {
             return Err(HostError::Invalid(
                 "directory grant has an unsafe root".into(),
@@ -171,17 +171,17 @@ pub(super) fn preflight_config(value: &Value, private_root: &Path) -> Result<()>
 
 #[cfg(test)]
 mod path_prefix_tests {
-    fn paths_overlap_with(syntax: nofy_host_path::Syntax, a: &str, b: &str) -> bool {
+    fn paths_overlap_with(syntax: nofy_fs::path::Syntax, a: &str, b: &str) -> bool {
         syntax.starts_with(a, b) || syntax.starts_with(b, a)
     }
 
-    fn same_path_with(syntax: nofy_host_path::Syntax, a: &str, b: &str) -> bool {
+    fn same_path_with(syntax: nofy_fs::path::Syntax, a: &str, b: &str) -> bool {
         syntax.starts_with(a, b) && syntax.starts_with(b, a)
     }
 
     #[test]
     fn windows_verbatim_and_plain_paths_agree_on_prefix_and_canonical_identity() {
-        let win = nofy_host_path::Syntax::Windows;
+        let win = nofy_fs::path::Syntax::Windows;
         assert!(paths_overlap_with(
             win,
             r"C:\nofy\state\sub",

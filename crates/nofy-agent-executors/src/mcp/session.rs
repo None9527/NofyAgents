@@ -1,5 +1,5 @@
 use super::*;
-use nofy_tool_runtime::ToolCallContext;
+use nofy_tool::runtime::ToolCallContext;
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct Session {
@@ -394,7 +394,7 @@ impl Session {
             }
         };
         let mut bytes = Vec::new();
-        let mut decoder = sse::Decoder::default();
+        let mut decoder = crate::transport::sse::Decoder::unbounded();
         let mut received = 0usize;
         while let Some(chunk) = match response.chunk().await {
             Ok(chunk) => chunk,
@@ -419,7 +419,7 @@ impl Session {
                 ));
             }
             if sse {
-                let messages = match decoder.push(&chunk) {
+                let messages = match parse_mcp_sse_chunk(&mut decoder, &chunk) {
                     Ok(messages) => messages,
                     Err(error) => {
                         guard.pending = false;
@@ -576,4 +576,23 @@ impl Drop for RequestGuard {
                 .cancel(self.id, self.session.take(), self.context.clone());
         }
     }
+}
+
+fn parse_mcp_sse_chunk(
+    decoder: &mut crate::transport::sse::Decoder,
+    chunk: &[u8],
+) -> Result<Vec<Value>, ToolError> {
+    let frames = decoder
+        .push(chunk)
+        .map_err(|_| protocol("MCP SSE is not UTF-8"))?;
+    let mut messages = Vec::new();
+    for frame in frames {
+        if frame.data.is_empty() || !(frame.event.is_empty() || frame.event == "message") {
+            continue;
+        }
+        let message = serde_json::from_str(&frame.data)
+            .map_err(|_| protocol("MCP SSE data is not a JSON-RPC message"))?;
+        messages.push(message);
+    }
+    Ok(messages)
 }

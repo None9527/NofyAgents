@@ -47,7 +47,7 @@ fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(&serde_json::to_vec(value)?)?;
     temp.as_file().sync_all()?;
-    nofy_durable_fs::persist_file(temp, path)?;
+    nofy_fs::durable::persist_file(temp, path)?;
     sync_directory(parent)?;
     Ok(())
 }
@@ -105,9 +105,9 @@ impl ModuleStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            options.mode(0o600);
         }
-        let f = options.open(path)?;
+        let f = nofy_fs::path::open_no_follow(&options, &path)?;
         f.lock_exclusive()?;
         Ok(f)
     }

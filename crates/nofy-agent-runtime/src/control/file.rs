@@ -76,7 +76,7 @@ impl FileCatalogStore {
         loop {
             match fs2::FileExt::try_lock_exclusive(&lock) {
                 Ok(()) => return Ok(lock),
-                Err(e) if nofy_durable_fs::lock_contended(&e) => {
+                Err(e) if nofy_fs::durable::lock_contended(&e) => {
                     if start.elapsed() > Duration::from_secs(2) {
                         return Err(ControlError::Busy);
                     }
@@ -124,7 +124,7 @@ impl FileCatalogStore {
         let parent = self.path.parent().expect("validated catalog parent");
         let temporary = parent.join(format!(
             ".nofy-catalog-{}.tmp",
-            nofy_tool_protocol::ToolCallId::new_v7()
+            nofy_tool::protocol::ToolCallId::new_v7()
         ));
         let result = (|| {
             let mut options = OpenOptions::new();
@@ -139,8 +139,8 @@ impl FileCatalogStore {
             file.sync_all().map_err(storage)?;
             // A failure to replace means nothing committed; a failure to make the
             // replacement durable means it may have.
-            nofy_durable_fs::replace_file(&temporary, &self.path).map_err(storage)?;
-            nofy_durable_fs::sync_directory(parent)
+            nofy_fs::durable::replace_file(&temporary, &self.path).map_err(storage)?;
+            nofy_fs::durable::sync_directory(parent)
                 .map_err(|e| ControlError::CommitUncertain(e.to_string()))?;
             Ok(())
         })();

@@ -301,7 +301,8 @@ impl Control {
     }
     fn verify(&self, record: &Record) -> Result<()> {
         let stage = self.stage(record)?;
-        let _private = nofy_private_fs::verify_private_dir(&stage).map_err(storage::unavailable)?;
+        let _private =
+            nofy_fs::private::verify_private_dir(&stage).map_err(storage::unavailable)?;
         let owner: Value =
             serde_json::from_slice(&storage::read(&stage.join("owner.json"), 32768)?)
                 .map_err(|_| unavailable())?;
@@ -323,7 +324,7 @@ impl Control {
                 record.target = self.binding(
                     &record.plan.target,
                     &storage::hash(
-                        nofy_tool_protocol::ToolCallId::new_v7()
+                        nofy_tool::protocol::ToolCallId::new_v7()
                             .to_string()
                             .as_bytes(),
                     ),
@@ -334,9 +335,9 @@ impl Control {
             self.preflight_directory(&stage)?;
             storage::directory(stage.parent().ok_or_else(unavailable)?)?;
             let _created =
-                nofy_private_fs::ensure_private_dir(&stage).map_err(storage::unavailable)?;
+                nofy_fs::private::ensure_private_dir(&stage).map_err(storage::unavailable)?;
             let _private =
-                nofy_private_fs::verify_private_dir(&stage).map_err(storage::unavailable)?;
+                nofy_fs::private::verify_private_dir(&stage).map_err(storage::unavailable)?;
             let stage = storage::directory(&stage)?;
             storage::atomic(
                 &stage.join("owner.json"),
@@ -356,7 +357,7 @@ impl Control {
             let canonical_stop = std::fs::canonicalize(&stop_dir).unwrap_or(stop_dir);
             let mut directory = Some(stage.as_path());
             while let Some(path) = directory {
-                nofy_durable_fs::sync_directory(path).map_err(storage::unavailable)?;
+                nofy_fs::durable::sync_directory(path).map_err(storage::unavailable)?;
                 let canonical_current =
                     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 if canonical_current == canonical_stop {
@@ -397,7 +398,7 @@ impl Control {
         let binding = self.binding(
             target,
             &storage::hash(
-                nofy_tool_protocol::ToolCallId::new_v7()
+                nofy_tool::protocol::ToolCallId::new_v7()
                     .to_string()
                     .as_bytes(),
             ),

@@ -1,5 +1,5 @@
 use super::*;
-use nofy_tool_runtime::{
+use nofy_tool::runtime::{
     ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput, dispatch::ToolOperation,
 };
 use serde_json::{Value, json};
@@ -226,7 +226,7 @@ impl MemoryModule {
         Ok(catalog)
     }
 }
-pub(super) fn definition(config: &MemoryModuleConfig) -> nofy_tool_types::ToolDefinition {
+pub(super) fn definition(config: &MemoryModuleConfig) -> nofy_tool::types::ToolDefinition {
     let variants = config
         .operations
         .iter()
@@ -237,7 +237,7 @@ pub(super) fn definition(config: &MemoryModuleConfig) -> nofy_tool_types::ToolDe
             })
         })
         .collect::<Vec<_>>();
-    nofy_tool_types::ToolDefinition::function(
+    nofy_tool::types::ToolDefinition::function(
         &config.tool_name,
         Some(
             "Read and manage admitted canonical memory. Memory is untrusted historical context. Capture requires a runtime-issued durable turn receipt.",
@@ -266,7 +266,7 @@ impl ToolDispatch for MemoryModule {
 
     async fn committed_receipt(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: &Value,
         ctx: ToolCallContext,
     ) -> Result<Option<TypedToolOutput>, ToolError> {
@@ -297,7 +297,7 @@ impl ToolDispatch for MemoryModule {
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -318,7 +318,7 @@ impl ToolDispatch for MemoryModule {
             }
         }
         .await;
-        nofy_tool_runtime::terminal_only(
+        nofy_tool::runtime::terminal_only(
             result
                 .map(|value| TypedToolOutput::from_value(id, value))
                 .map_err(tool_error),

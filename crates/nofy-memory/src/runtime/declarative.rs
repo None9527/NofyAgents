@@ -2,7 +2,7 @@
 //! the host owns backend opening and the lifetime of actual work.
 use super::*;
 use nofy_agent_runtime::{ToolCatalog, ToolEntry, memory::ContextSource, registry::*};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -429,12 +429,12 @@ impl ToolDispatch for Connected {
 
     async fn committed_receipt(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: &Value,
         context: ToolCallContext,
-    ) -> Result<Option<TypedToolOutput>, nofy_tool_runtime::ToolError> {
+    ) -> Result<Option<TypedToolOutput>, nofy_tool::runtime::ToolError> {
         let run = context.get::<RunContext>().ok_or_else(|| {
-            nofy_tool_runtime::ToolError::custom("memory_operation", "missing run context")
+            nofy_tool::runtime::ToolError::custom("memory_operation", "missing run context")
         })?;
         let args = args.clone();
         self.resource
@@ -442,12 +442,12 @@ impl ToolDispatch for Connected {
                 Ok(module.committed_receipt(id, &args, context).await)
             })
             .await
-            .map_err(|e| nofy_tool_runtime::ToolError::custom("memory_operation", e.to_string()))?
+            .map_err(|e| nofy_tool::runtime::ToolError::custom("memory_operation", e.to_string()))?
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -467,8 +467,8 @@ impl ToolDispatch for Connected {
         .await;
         match result {
             Ok(stream) => stream,
-            Err(error) => nofy_tool_runtime::terminal_only(Err(
-                nofy_tool_runtime::ToolError::custom("memory_operation", error.to_string()),
+            Err(error) => nofy_tool::runtime::terminal_only(Err(
+                nofy_tool::runtime::ToolError::custom("memory_operation", error.to_string()),
             )),
         }
     }

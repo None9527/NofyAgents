@@ -2,7 +2,7 @@ use std::sync::{Arc, Barrier};
 
 use nofy_memory::layout::UnifiedMemoryLayout;
 use nofy_memory::service::{NofyMemoryService, NofyMemoryServiceConfig};
-use nofy_memory_types::{
+use nofy_memory::types::{
     ForgetRequest, MemoryArea, MemoryService, MemoryServiceError, RememberRequest,
     ReviseTopicRequest,
 };

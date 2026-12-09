@@ -132,7 +132,7 @@ impl FileCredentials {
             options.mode(0o600);
         }
         let file =
-            nofy_host_path::open_no_follow(&options, &lock_path).map_err(|_| unavailable())?;
+            nofy_fs::path::open_no_follow(&options, &lock_path).map_err(|_| unavailable())?;
         if !file.metadata().map_err(|_| unavailable())?.is_file() {
             return Err(unavailable());
         }
@@ -146,7 +146,7 @@ impl FileCredentials {
             match result {
                 Ok(()) => return Ok(file),
                 Err(error)
-                    if nofy_durable_fs::lock_contended(&error)
+                    if nofy_fs::durable::lock_contended(&error)
                         && start.elapsed() < Duration::from_secs(2) =>
                 {
                     std::thread::sleep(Duration::from_millis(5))
@@ -170,7 +170,7 @@ impl FileCredentials {
         };
         let mut options = OpenOptions::new();
         options.read(true);
-        let file = match nofy_host_path::open_no_follow(&options, &self.path) {
+        let file = match nofy_fs::path::open_no_follow(&options, &self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(data),
             Err(_) => return Err(unavailable()),
@@ -181,7 +181,7 @@ impl FileCredentials {
         }
         // Owner-only, verified directly on the opened handle on Unix and by ACL on
         // Windows. A store that others can open is not trusted with secrets.
-        nofy_private_fs::verify_private_open_file(&file, &self.path).map_err(|_| unavailable())?;
+        nofy_fs::private::verify_private_open_file(&file, &self.path).map_err(|_| unavailable())?;
         let mut bytes = Zeroizing::new(Vec::new());
         file.take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -215,7 +215,7 @@ impl FileCredentials {
         let parent = self.path.parent().ok_or_else(unavailable)?;
         // Verify parent directory ownership and privacy on all platforms before
         // creating temporary files or replacing the credential store.
-        nofy_private_fs::verify_private_dir(parent).map_err(|_| {
+        nofy_fs::private::verify_private_dir(parent).map_err(|_| {
             HostError::Unavailable(
                 "the credential store's directory is not private to the current user".into(),
             )
@@ -223,8 +223,8 @@ impl FileCredentials {
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| unavailable())?;
         temp.write_all(&bytes).map_err(|_| unavailable())?;
         temp.as_file().sync_all().map_err(|_| unavailable())?;
-        nofy_durable_fs::persist_file(temp, &self.path).map_err(|_| unavailable())?;
-        nofy_durable_fs::sync_directory(parent).map_err(|_| {
+        nofy_fs::durable::persist_file(temp, &self.path).map_err(|_| unavailable())?;
+        nofy_fs::durable::sync_directory(parent).map_err(|_| {
             HostError::Control(ControlError::CommitUncertain(
                 "credential update may have committed; read metadata before retrying".into(),
             ))

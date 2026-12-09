@@ -10,9 +10,9 @@ use nofy_agent_executors::{
     resources::CredentialProvider,
 };
 use nofy_agent_runtime::{registry::*, *};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_runtime::{ToolCallContext, ToolError};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::protocol::ToolId;
+use nofy_tool::runtime::{ToolCallContext, ToolError};
+use nofy_tool::types::ToolDefinition;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

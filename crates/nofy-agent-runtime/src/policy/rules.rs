@@ -83,7 +83,7 @@ fn parse(value: &Value) -> Result<Config, Error> {
             if pattern.is_empty()
                 || pattern.len() > 128
                 || prefix.contains('*')
-                || (!prefix.is_empty() && nofy_tool_protocol::ToolId::new(prefix).is_err())
+                || (!prefix.is_empty() && nofy_tool::protocol::ToolId::new(prefix).is_err())
             {
                 return Err(error(
                     "tool patterns support exact names or a trailing star",

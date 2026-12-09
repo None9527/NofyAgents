@@ -356,7 +356,7 @@ impl Provider {
                 }));
             }
             let generation = storage::hash(
-                nofy_tool_protocol::ToolCallId::new_v7()
+                nofy_tool::protocol::ToolCallId::new_v7()
                     .to_string()
                     .as_bytes(),
             );
@@ -431,7 +431,7 @@ impl Provider {
         if record.intent.staged.is_none() && stage.try_exists().map_err(storage::unavailable)? {
             // Never overwrite or erase an incomplete previous generation.
             record.intent.generation = storage::hash(
-                nofy_tool_protocol::ToolCallId::new_v7()
+                nofy_tool::protocol::ToolCallId::new_v7()
                     .to_string()
                     .as_bytes(),
             );

@@ -256,7 +256,7 @@ pub(crate) mod marker {
         let parent = storage.parent().ok_or_else(failure)?;
         let temporary = parent.join(format!(
             ".nofy-admission-{}.tmp",
-            nofy_tool_protocol::ToolCallId::new_v7()
+            nofy_tool::protocol::ToolCallId::new_v7()
         ));
         let result = (|| {
             let mut options = OpenOptions::new();
@@ -276,7 +276,7 @@ pub(crate) mod marker {
                 }
                 Err(_) => return Err(failure()),
             }
-            nofy_durable_fs::sync_directory(parent).map_err(|_| failure())?;
+            nofy_fs::durable::sync_directory(parent).map_err(|_| failure())?;
             check_full(storage, Some(policy))?;
             Ok(())
         })();

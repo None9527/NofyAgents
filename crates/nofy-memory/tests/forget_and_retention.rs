@@ -4,7 +4,7 @@ use nofy_memory::model::ProjectId;
 use nofy_memory::retention::gc_scope;
 use nofy_memory::service::{NofyMemoryService, NofyMemoryServiceConfig};
 use nofy_memory::state::UnifiedState;
-use nofy_memory_types::{
+use nofy_memory::types::{
     ForgetRequest, MemoryArea, MemoryService, RememberRequest, SnapshotRequest,
 };
 use rusqlite::{Connection, params};

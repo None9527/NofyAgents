@@ -199,11 +199,11 @@ impl MemoryIndex {
 impl UnifiedMemoryIndex {
     pub(crate) fn semantic_index_mut(
         &mut self,
-        area: &nofy_memory_types::MemoryArea,
+        area: &crate::types::MemoryArea,
     ) -> &mut MemoryIndex {
         match area {
-            nofy_memory_types::MemoryArea::Personal => &mut self.personal,
-            nofy_memory_types::MemoryArea::Project => &mut self.project,
+            crate::types::MemoryArea::Personal => &mut self.personal,
+            crate::types::MemoryArea::Project => &mut self.project,
         }
     }
 }

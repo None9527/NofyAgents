@@ -52,7 +52,7 @@ pub fn gc_scope(
         if modified <= cutoff {
             std::fs::remove_file(&path)?;
             if let Some(parent) = path.parent() {
-                nofy_durable_fs::sync_directory(parent)?;
+                nofy_fs::durable::sync_directory(parent)?;
             }
             archives_deleted += 1;
         }

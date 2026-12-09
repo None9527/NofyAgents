@@ -45,14 +45,14 @@ pub fn private_text(path: &Path) -> Result<Zeroizing<String>> {
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    let mut file = nofy_host_path::open_no_follow_nonblocking(&options, path)?;
+    let mut file = nofy_fs::path::open_no_follow_nonblocking(&options, path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::new(
             "local_input",
             "secret input must be a regular file",
         ));
     }
-    nofy_private_fs::verify_private_open_file(&file, path).map_err(|error| {
+    nofy_fs::private::verify_private_open_file(&file, path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             Error::new(
                 "local_input",
@@ -290,7 +290,7 @@ mod tests {
     fn private_text_reads_private_file_and_rejects_directories_and_links() {
         let dir = tempfile::tempdir().unwrap();
         let private_dir = dir.path().join("private");
-        let _guard = nofy_private_fs::ensure_private_dir(&private_dir).unwrap();
+        let _guard = nofy_fs::private::ensure_private_dir(&private_dir).unwrap();
         let secret = private_dir.join("token.txt");
         std::fs::write(&secret, "super-secret\r\n").unwrap();
         #[cfg(unix)]

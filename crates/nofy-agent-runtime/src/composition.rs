@@ -1,8 +1,8 @@
 //! Agents can be dispatched as tools or composed in application workflows.
 use crate::{Agent, Error, RunContext, RunInput, RunOutcome, ToolEntry};
-use nofy_tool_protocol::ToolId;
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::protocol::ToolId;
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::types::ToolDefinition;
 use std::sync::Arc;
 
 /// A per-invocation control rail, separate from model-facing tool errors.
@@ -103,13 +103,13 @@ async fn child_hook(
     name: &str,
     payload: serde_json::Value,
     context: &ToolCallContext,
-) -> Result<(), nofy_tool_runtime::ToolError> {
+) -> Result<(), nofy_tool::runtime::ToolError> {
     let Some(bus) = parent.capabilities.get::<crate::hooks::HookBusBinding>() else {
         return Ok(());
     };
     let epoch = crate::controllers::epoch(child)
         .await
-        .map_err(|e| nofy_tool_runtime::ToolError::custom("child_control", e.to_string()))?;
+        .map_err(|e| nofy_tool::runtime::ToolError::custom("child_control", e.to_string()))?;
     let operation = if epoch == 0 {
         format!("child:{}:{name}", child.run_id)
     } else {
@@ -137,16 +137,16 @@ async fn child_hook(
             parent,
         )
         .await
-        .map_err(|e| nofy_tool_runtime::ToolError::custom("child_hook", e.to_string()))?;
+        .map_err(|e| nofy_tool::runtime::ToolError::custom("child_hook", e.to_string()))?;
     if let crate::hooks::HookDecision::Pause { reason } = result.control {
         let control = context.get::<ChildControl>().ok_or_else(|| {
-            nofy_tool_runtime::ToolError::custom(
+            nofy_tool::runtime::ToolError::custom(
                 "missing_control",
                 "child hook suspension requires a control rail",
             )
         })?;
         *control.0.lock().expect("control lock") = Some(ChildOutcome::Paused(reason));
-        return Err(nofy_tool_runtime::ToolError::custom(
+        return Err(nofy_tool::runtime::ToolError::custom(
             "child_control",
             "child hook paused",
         ));
@@ -156,9 +156,9 @@ async fn child_hook(
 
 #[async_trait::async_trait]
 impl ToolDispatch for ChildAgent {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         // The delegate's concrete tool calls inherit the parent's approval mode.
-        nofy_tool_runtime::dispatch::ApprovalEffect::SessionControl
+        nofy_tool::runtime::dispatch::ApprovalEffect::SessionControl
     }
 
     fn is_resumable(&self) -> bool {
@@ -175,21 +175,21 @@ impl ToolDispatch for ChildAgent {
     ) -> ToolStream<TypedToolOutput> {
         let result = async {
             let parent = context.get::<RunContext>().ok_or_else(|| {
-                nofy_tool_runtime::ToolError::custom(
+                nofy_tool::runtime::ToolError::custom(
                     "missing_context",
                     "child agent requires RunContext",
                 )
             })?;
             let mut child_context = (*parent).clone();
             crate::identity::bind(&mut child_context, self.0.spec().settings.scope_identity)
-                .map_err(|error| nofy_tool_runtime::ToolError::custom("child_identity", error.to_string()))?;
+                .map_err(|error| nofy_tool::runtime::ToolError::custom("child_identity", error.to_string()))?;
             let identity = crate::identity::child_id(&child_context, &parent.thread_id, &parent.run_id,
                 context.get::<crate::context::ToolInvocationState>().map(|view|view.state().model_sequence), context.call_id.as_str());
             child_context.thread_id = identity.clone();
             child_context.run_id = identity;
             if let Some(control) = parent.capabilities.get::<crate::governance::BudgetControl>() {
                 let mut control = (*control).clone();
-                control.depth = control.depth.checked_add(1).ok_or_else(|| nofy_tool_runtime::ToolError::custom("child_depth", "child depth overflow"))?;
+                control.depth = control.depth.checked_add(1).ok_or_else(|| nofy_tool::runtime::ToolError::custom("child_depth", "child depth overflow"))?;
                 child_context.capabilities.insert(control);
             }
             let lineage=parent.capabilities.get::<crate::events::RunLineage>();
@@ -198,7 +198,7 @@ impl ToolDispatch for ChildAgent {
                 parent_run_id:Some(parent.run_id.clone()),node_id:Some(context.call_id.as_str().to_string()),
             });
             let input = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| {
-                nofy_tool_runtime::ToolError::invalid_arguments("prompt must be a string")
+                nofy_tool::runtime::ToolError::invalid_arguments("prompt must be a string")
             })?;
             let mut child=self.0.clone();
             // One root owns the execution tree's transactional fence. A child
@@ -206,35 +206,35 @@ impl ToolDispatch for ChildAgent {
             if let Some(store)=context.get::<ParentCheckpointer>() {
                 child=child.with_checkpointer(store.0.clone());
             }
-            let resume=context.get::<nofy_tool_runtime::ResumeInvocation>().is_some_and(|flag| flag.0);
+            let resume=context.get::<nofy_tool::runtime::ResumeInvocation>().is_some_and(|flag| flag.0);
             let has_state=if resume {
                 if let Some(store)=child.checkpoint_store() {
                     store.load(&child.checkpoint_key(&child_context.thread_id)).await
-                        .map_err(|e| nofy_tool_runtime::ToolError::custom("child_checkpoint",e.to_string()))?.is_some()
+                        .map_err(|e| nofy_tool::runtime::ToolError::custom("child_checkpoint",e.to_string()))?.is_some()
                 } else { false }
             } else { false };
             let controller=child_context.capabilities.get::<crate::controllers::ControllerBinding>();
-            let cancelled=if let Some(controller)=&controller {controller.cancel(&child_context.run_id).await.map_err(|e|nofy_tool_runtime::ToolError::custom("child_control",e.to_string()))?}else{None};
-            let retry=if let Some(controller)=&controller {controller.input(&child_context.run_id).await.map_err(|e|nofy_tool_runtime::ToolError::custom("child_control",e.to_string()))?}else{None};
-            let epoch=if let Some(controller)=&controller {controller.group_epoch(&child_context.run_id).await.map_err(|e|nofy_tool_runtime::ToolError::custom("child_control",e.to_string()))?}else{0};
+            let cancelled=if let Some(controller)=&controller {controller.cancel(&child_context.run_id).await.map_err(|e|nofy_tool::runtime::ToolError::custom("child_control",e.to_string()))?}else{None};
+            let retry=if let Some(controller)=&controller {controller.input(&child_context.run_id).await.map_err(|e|nofy_tool::runtime::ToolError::custom("child_control",e.to_string()))?}else{None};
+            let epoch=if let Some(controller)=&controller {controller.group_epoch(&child_context.run_id).await.map_err(|e|nofy_tool::runtime::ToolError::custom("child_control",e.to_string()))?}else{0};
             let invocation=if let Some(cancelled)=cancelled {
                 let root=child_context.capabilities.get::<crate::events::RunLineage>().map(|lineage|lineage.root_run_id.clone());
                 if cancelled.address.run_id!=child_context.run_id || cancelled.address.thread_id!=child_context.thread_id || cancelled.address.agent!=child.spec().name || root.as_deref()!=Some(&cancelled.address.root_run_id) {
-                    return Err(nofy_tool_runtime::ToolError::custom("child_control","cancel resume recipient changed"));
+                    return Err(nofy_tool::runtime::ToolError::custom("child_control","cancel resume recipient changed"));
                 }
                 if has_state {RunInput::resume_after_cancel(cancelled.through)} else {RunInput::new(input)}
             }else if let Some(command)=retry {
-                if !has_state {return Err(nofy_tool_runtime::ToolError::custom("child_control","retry target has no checkpoint"));}
+                if !has_state {return Err(nofy_tool::runtime::ToolError::custom("child_control","retry target has no checkpoint"));}
                 RunInput::retry_model(command)
             }else if has_state {RunInput::resume()} else {RunInput::new(input)};
             child_hook(&parent,&child_context,"subagent_start",serde_json::json!({"id":child_context.run_id,"agent":child.spec().name}),&context).await?;
             let observer=parent.capabilities.get::<ChildObserverBinding>();
             if let Some(observer)=&observer {
                 observer.0.started(&parent,&child_context,&child).await
-                    .map_err(|e| nofy_tool_runtime::ToolError::custom("child_receipt",e.to_string()))?;
+                    .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt",e.to_string()))?;
                 if has_state
                     && let Some(receipt) = observer.0.reconciliation(&child_context, &child).await
-                        .map_err(|e| nofy_tool_runtime::ToolError::custom("child_reconciliation",e.to_string()))? {
+                        .map_err(|e| nofy_tool::runtime::ToolError::custom("child_reconciliation",e.to_string()))? {
                         child_context.capabilities.insert(receipt);
                     }
             }
@@ -245,14 +245,14 @@ impl ToolDispatch for ChildAgent {
                 crate::governance::BudgetActivity::Child, false, resume).await;
             let outcome = match admission {
                 Ok(crate::governance::GroupAdmission::Replay(receipt)) => serde_json::from_value::<Result<RunOutcome,String>>(receipt.value)
-                    .map_err(|e| nofy_tool_runtime::ToolError::custom("child_receipt", e.to_string()))?
+                    .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))?
                     .map_err(replay_child_failure),
                 Ok(crate::governance::GroupAdmission::Ready(held)) => {
                     let outcome = invoke_child(child.clone(), invocation, child_context.clone()).await;
                     if matches!(&outcome, Ok(RunOutcome::Completed {..})) || (outcome.is_err() && !matches!(&outcome, Err(Error::Checkpoint(_)))) {
                         let receipt = outcome.as_ref().map(Clone::clone).map_err(ToString::to_string);
                         let receipt = crate::governance::BudgetReceipt { used: cost,
-                            value: serde_json::to_value(receipt).map_err(|e| nofy_tool_runtime::ToolError::custom("child_receipt", e.to_string()))? };
+                            value: serde_json::to_value(receipt).map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))? };
                         match crate::governance::settle(&held, receipt).await { Ok(()) => outcome, Err(error) => Err(error) }
                     } else { outcome }
                 }
@@ -267,13 +267,13 @@ impl ToolDispatch for ChildAgent {
             if outcome.is_err() && !matches!(&outcome,Err(Error::Checkpoint(_)))
                 && let Some(controller)=&controller
                     && let Err(error)=controller.record_failure(&child_context.run_id,epoch,child.composition_identity()).await {
-                        let control=context.get::<ChildControl>().ok_or_else(||nofy_tool_runtime::ToolError::custom("missing_control","child journal requires a runtime control rail"))?;
-                        *control.0.lock().map_err(|_|nofy_tool_runtime::ToolError::custom("control_poisoned","child control poisoned"))?=Some(ChildOutcome::Checkpoint(error.to_string()));
-                        return Err(nofy_tool_runtime::ToolError::custom("child_retry_journal",error.to_string()));
+                        let control=context.get::<ChildControl>().ok_or_else(||nofy_tool::runtime::ToolError::custom("missing_control","child journal requires a runtime control rail"))?;
+                        *control.0.lock().map_err(|_|nofy_tool::runtime::ToolError::custom("control_poisoned","child control poisoned"))?=Some(ChildOutcome::Checkpoint(error.to_string()));
+                        return Err(nofy_tool::runtime::ToolError::custom("child_retry_journal",error.to_string()));
                     }
             if let Some(observer)=&observer {
                 observer.0.finished(&child_context,&outcome).await
-                    .map_err(|e| nofy_tool_runtime::ToolError::custom("child_receipt",e.to_string()))?;
+                    .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt",e.to_string()))?;
             }
             if !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
                 let status=match &outcome {Ok(RunOutcome::Completed{..})=>"completed",Ok(RunOutcome::Cancelled{..})=>"cancelled",Ok(RunOutcome::BudgetExceeded{..})=>"budget_exceeded",Err(_)=>"failed",_=>"paused"};
@@ -285,7 +285,7 @@ impl ToolDispatch for ChildAgent {
                     serde_json::json!({"output":output,"info":state.completion_info}),
                 )),
                 result => {
-                    let control=context.get::<ChildControl>().ok_or_else(|| nofy_tool_runtime::ToolError::custom("missing_control","child suspension requires a runtime control rail"))?;
+                    let control=context.get::<ChildControl>().ok_or_else(|| nofy_tool::runtime::ToolError::custom("missing_control","child suspension requires a runtime control rail"))?;
                     let result=match result {
                         Ok(RunOutcome::Paused {reason,..})=>ChildOutcome::Paused(serde_json::json!({"kind":"child_paused","thread_id":child_context.thread_id,"run_id":child_context.run_id,"reason":reason})),
                         Ok(RunOutcome::Cancelled {..})=>ChildOutcome::Cancelled,
@@ -294,13 +294,13 @@ impl ToolDispatch for ChildAgent {
                         Err(error)=>ChildOutcome::Failed(error.to_string()),
                         Ok(RunOutcome::Completed {..})=>unreachable!(),
                     };
-                    *control.0.lock().map_err(|_| nofy_tool_runtime::ToolError::custom("control_poisoned","child control poisoned"))?=Some(result);
-                    Err(nofy_tool_runtime::ToolError::custom("child_control","child returned a nonterminal control outcome"))
+                    *control.0.lock().map_err(|_| nofy_tool::runtime::ToolError::custom("control_poisoned","child control poisoned"))?=Some(result);
+                    Err(nofy_tool::runtime::ToolError::custom("child_control","child returned a nonterminal control outcome"))
                 }
             }
         }
         .await;
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }
 

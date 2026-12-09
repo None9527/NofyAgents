@@ -60,10 +60,10 @@ pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegist
         ),
         Arc::new(nofy_agent_modules::bindings::DeclaredCwdFactory),
         Arc::new(nofy_agent_runtime::model_journal::ModelJournalFactory),
-        Arc::new(nofy_agent_models::declarative::ConnectionFactory::new(
-            credentials.clone(),
-        )?),
-        Arc::new(nofy_agent_models::declarative::ProgrammedModelFactory::default()),
+        Arc::new(
+            nofy_agent_executors::models::declarative::ConnectionFactory::new(credentials.clone())?,
+        ),
+        Arc::new(nofy_agent_executors::models::declarative::ProgrammedModelFactory::default()),
         Arc::new(nofy_agent_runtime::model::image_fallback::ImageFallbackFactory),
         Arc::new(nofy_agent_runtime::model::image_fallback::ContextFallbackFactory),
         Arc::new(nofy_agent_runtime::model::supply::FallbackModelFactory),
@@ -114,20 +114,20 @@ impl nofy_agent_executors::resources::CredentialProvider for HttpCredentials {
     async fn resolve(
         &self,
         reference: &str,
-        _: &nofy_tool_runtime::ToolCallContext,
-    ) -> std::result::Result<String, nofy_tool_runtime::ToolError> {
+        _: &nofy_tool::runtime::ToolCallContext,
+    ) -> std::result::Result<String, nofy_tool::runtime::ToolError> {
         self.0
             .resolve(reference)
             .await
             .map_err(|_| {
-                nofy_tool_runtime::ToolError::custom(
+                nofy_tool::runtime::ToolError::custom(
                     "credential_unavailable",
                     "HTTP credential resolution failed",
                 )
             })?
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| {
-                nofy_tool_runtime::ToolError::custom(
+                nofy_tool::runtime::ToolError::custom(
                     "credential_unavailable",
                     format!("HTTP credential reference unavailable: {reference}"),
                 )

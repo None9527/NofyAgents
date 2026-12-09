@@ -123,30 +123,30 @@ async fn event_program_uses_the_same_system_lock_and_no_model() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 struct FileTool(std::path::PathBuf);
-impl nofy_tool_runtime::Tool for FileTool {
+impl nofy_tool::runtime::Tool for FileTool {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("persist").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("persist").unwrap()
     }
     fn description(
         &self,
-        _: &nofy_tool_runtime::ListToolsContext,
-    ) -> nofy_tool_types::ToolDescription {
-        nofy_tool_types::ToolDescription::new("persist", "Append a real effect")
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new("persist", "Append a real effect")
     }
     async fn run(
         &self,
-        _: nofy_tool_runtime::ToolCallContext,
+        _: nofy_tool::runtime::ToolCallContext,
         value: Value,
-    ) -> std::result::Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> std::result::Result<Value, nofy_tool::runtime::ToolError> {
         use std::io::Write;
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.0)
             .and_then(|mut f| f.write_all(b"effect\n"))
-            .map_err(|e| nofy_tool_runtime::ToolError::custom("filesystem", e.to_string()))?;
+            .map_err(|e| nofy_tool::runtime::ToolError::custom("filesystem", e.to_string()))?;
         Ok(value)
     }
 }

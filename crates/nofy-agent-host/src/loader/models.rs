@@ -1,7 +1,7 @@
 //! Physical model evaluators are shared by all protocol bindings. A slot is
 //! held only for an actual step, never while waiting for a provider or Hook.
 use super::*;
-use nofy_agent_models::{
+use nofy_agent_executors::models::{
     declarative::Protocol,
     execution::{Evaluation, Executor, StreamExecutor},
 };
@@ -197,7 +197,7 @@ impl Pool {
         slot: &Slot,
         guard: &mut Option<Worker>,
         mut result: std::result::Result<
-            std::result::Result<T, nofy_agent_models::worker::Failure>,
+            std::result::Result<T, nofy_agent_executors::models::worker::Failure>,
             Error,
         >,
         phase: Option<String>,
@@ -229,7 +229,7 @@ impl Pool {
                 slot.pid.store(0, Ordering::SeqCst);
             }
         }
-        result?.map_err(nofy_agent_models::worker::Failure::into_runtime)
+        result?.map_err(nofy_agent_executors::models::worker::Failure::into_runtime)
     }
     async fn evaluate(
         &self,
@@ -575,7 +575,7 @@ impl StreamExecutor for HostStream {
 impl Loader {
     pub fn model_status(&self) -> ModelStatus {
         ModelStatus {
-            protocol: nofy_agent_models::worker::PROTOCOL,
+            protocol: nofy_agent_executors::models::worker::PROTOCOL,
             slots: SLOTS,
             in_flight: SLOTS - self.models.work.available_permits(),
             started: self.models.started.load(Ordering::SeqCst),

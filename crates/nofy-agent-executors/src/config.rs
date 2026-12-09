@@ -51,7 +51,7 @@ pub struct ToolContract {
 }
 impl ToolContract {
     pub fn validate(&self) -> Result<(), Error> {
-        nofy_tool_protocol::ToolId::new(&self.name)
+        nofy_tool::protocol::ToolId::new(&self.name)
             .map_err(|e| crate::composition(e.to_string()))?;
         nofy_agent_runtime::settings::validate_json_schema(&self.input_schema)?;
         nofy_agent_runtime::settings::validate_json_schema(&self.output_schema)?;
@@ -112,7 +112,7 @@ impl JsonBinding {
             Self::Array { items } => items.iter().try_for_each(|v| v.validate_depth(depth + 1)),
         }
     }
-    pub fn render(&self, input: &Value) -> Result<Value, nofy_tool_runtime::ToolError> {
+    pub fn render(&self, input: &Value) -> Result<Value, nofy_tool::runtime::ToolError> {
         match self {
             Self::Input { pointer } => input
                 .pointer(pointer)

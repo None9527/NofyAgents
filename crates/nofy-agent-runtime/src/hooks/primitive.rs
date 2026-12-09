@@ -5,7 +5,7 @@ use super::{HookBus, HookDecision, HookEvent, HookRegistration};
 #[cfg(any(feature = "sqlite", feature = "workflow"))]
 use crate::RunState;
 use crate::{Error, RunContext, ToolCall};
-use nofy_tool_runtime::{ToolDispatch, ToolError, TypedToolOutput};
+use nofy_tool::runtime::{ToolDispatch, ToolError, TypedToolOutput};
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "sqlite", feature = "workflow"))]
 use sha2::{Digest, Sha256};

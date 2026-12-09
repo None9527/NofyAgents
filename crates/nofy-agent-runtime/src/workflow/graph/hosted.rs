@@ -168,7 +168,7 @@ impl ToolDispatch for HostedGraphDispatch {
                 });
                 value
                     .ok_or_else(|| {
-                        nofy_tool_runtime::ToolError::custom(
+                        nofy_tool::runtime::ToolError::custom(
                             "workflow_result",
                             "workflow host completed without its result",
                         )
@@ -193,12 +193,12 @@ impl ToolDispatch for HostedGraphDispatch {
                     };
                     *control.0.lock().expect("workflow host control") = Some(outcome);
                 }
-                Err(nofy_tool_runtime::ToolError::custom(
+                Err(nofy_tool::runtime::ToolError::custom(
                     "workflow_control",
                     "workflow host returned a control outcome",
                 ))
             }
         };
-        nofy_tool_runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(result)
     }
 }

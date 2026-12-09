@@ -261,7 +261,7 @@ impl RunSupervisor {
             .store
             .acquire(
                 p.submission.thread_key(),
-                nofy_tool_protocol::ToolCallId::new_v7().to_string(),
+                nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
             )
             .await?;

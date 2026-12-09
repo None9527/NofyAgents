@@ -1,8 +1,8 @@
 //! Configurable adapters over the canonical self-developed memory engine.
 //! Resources are installed explicitly; factories only bind immutable handles.
 use crate::service::NofyMemoryService;
+use crate::types::*;
 use nofy_agent_runtime::{Error, RunContext, events::RunLineage};
-use nofy_memory_types::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -188,7 +188,7 @@ fn validate_module(grants: &MemoryGrants, config: &MemoryModuleConfig) -> Result
             "memory operations require matching write/capture/consolidate grants",
         ));
     }
-    nofy_tool_protocol::ToolId::new(&config.tool_name).map_err(|e| composition(e.to_string()))?;
+    nofy_tool::protocol::ToolId::new(&config.tool_name).map_err(|e| composition(e.to_string()))?;
     Ok(())
 }
 fn areas<'a>(

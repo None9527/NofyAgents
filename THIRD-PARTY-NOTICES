@@ -5487,13 +5487,13 @@ License text: see Part II — Apache-2.0
 
 Additional requirements / notices:
   Windows private-directory access-list handling under:
-    crates/nofy-private-fs/src/windows.rs
+    crates/nofy-fs/src/private/windows.rs
   Derived from codex-rs/uds/src/windows_security.rs and
   windows_socket_validation.rs at commit ba057e43758cb19beead2af9df19d10756cc4100.
   Changed to serve any directory or file rather than a socket rendezvous
   directory, to accept the access lists Windows gives a user's own folders
   instead of exactly one entry, and to check files without holding them. The
-  detailed list of changes is in crates/nofy-private-fs/THIRD_PARTY.md.
+  detailed list of changes is in crates/nofy-fs/THIRD_PARTY.md.
 
 
 ================================================================================

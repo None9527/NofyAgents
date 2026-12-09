@@ -1,7 +1,7 @@
 //! Explicit frozen skills, conditional activation and bounded invocation.
 //! Filesystem imports and asset management belong to the host.
 use nofy_agent_runtime::{memory::ContextSource, registry::*, *};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -74,7 +74,7 @@ impl FrozenSkills {
                 "invalid or oversized frozen skill bundle".into(),
             ));
         }
-        nofy_tool_protocol::ToolId::new(&self.skill_tool_name)
+        nofy_tool::protocol::ToolId::new(&self.skill_tool_name)
             .map_err(|e| Error::Composition(e.to_string()))?;
         if let Some(execution) = &self.execution {
             execution.dependencies()?;
@@ -294,8 +294,8 @@ impl FrozenSkills {
             error: None,
         })
     }
-    fn tool_definition(&self, description: &str) -> nofy_tool_types::ToolDefinition {
-        nofy_tool_types::ToolDefinition::function(
+    fn tool_definition(&self, description: &str) -> nofy_tool::types::ToolDefinition {
+        nofy_tool::types::ToolDefinition::function(
             &self.skill_tool_name,
             Some(description),
             json!({"type":"object","additionalProperties":false,"required":["skill"],"properties":{"skill":{"type":"string","maxLength":65536},"args":{"type":["string","null"],"maxLength":65536}}}),
@@ -349,7 +349,7 @@ impl ContextSource for FrozenSkills {
 impl ToolDispatch for FrozenSkills {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -364,7 +364,7 @@ struct BoundedSkills {
 impl ToolDispatch for BoundedSkills {
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -376,7 +376,7 @@ impl ToolDispatch for BoundedSkills {
 impl FrozenSkills {
     async fn call_with_limits(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
         limits: Option<SubstitutionLimits>,
@@ -415,11 +415,11 @@ impl FrozenSkills {
             let output = self.render_with_limits(skill, input.args.as_deref(), &context, limits)?;
             serde_json::to_value(output).map_err(|e| Error::Tool(e.to_string()))
         })();
-        nofy_tool_runtime::terminal_only(
+        nofy_tool::runtime::terminal_only(
             result
                 .map(|value| TypedToolOutput::from_value(id, value))
                 .map_err(|e| {
-                    nofy_tool_runtime::ToolError::custom("skill_invocation", e.to_string())
+                    nofy_tool::runtime::ToolError::custom("skill_invocation", e.to_string())
                 }),
         )
     }

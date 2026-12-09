@@ -238,8 +238,8 @@ pub fn copy_snapshot(
         .map_err(db_error)?;
     drop(target_db);
     drop(source_db);
-    nofy_durable_fs::sync_file(target).map_err(db_error)?;
-    nofy_durable_fs::sync_directory(
+    nofy_fs::durable::sync_file(target).map_err(db_error)?;
+    nofy_fs::durable::sync_directory(
         target
             .parent()
             .ok_or_else(|| failure("runtime snapshot target has no parent"))?,

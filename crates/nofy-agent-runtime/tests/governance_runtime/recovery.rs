@@ -257,13 +257,13 @@ struct LostTool {
     started: Arc<Notify>,
 }
 #[async_trait::async_trait]
-impl nofy_tool_runtime::ToolDispatch for LostTool {
+impl nofy_tool::runtime::ToolDispatch for LostTool {
     async fn call(
         &self,
-        _: nofy_tool_protocol::ToolId,
+        _: nofy_tool::protocol::ToolId,
         _: Value,
         _: ToolCallContext,
-    ) -> nofy_tool_runtime::ToolStream<nofy_tool_runtime::TypedToolOutput> {
+    ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         std::future::pending().await
@@ -284,7 +284,7 @@ async fn uncertain_primitive_requires_explicit_reconciliation_and_releases_its_s
         0,
     );
     let entry = ToolEntry {
-        definition: nofy_tool_types::ToolDefinition::function(
+        definition: nofy_tool::types::ToolDefinition::function(
             "effect",
             Some("effect"),
             json!({"type":"object"}),

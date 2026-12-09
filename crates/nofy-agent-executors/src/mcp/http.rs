@@ -1,6 +1,11 @@
 use super::*;
-use crate::resources::CredentialProvider;
-use nofy_tool_runtime::ToolCallContext;
+use crate::{
+    resources::CredentialProvider,
+    transport::http::{
+        ClientOptions, PolicyError, build_client, parse_endpoint, validate_network_policy,
+    },
+};
+use nofy_tool::runtime::ToolCallContext;
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
@@ -60,25 +65,17 @@ impl ModuleFactory for HttpResourceFactory {
         nofy_agent_runtime::settings::validate_json_value(&self.descriptor().config_schema, value)?;
         let config: Config = serde_json::from_value(value.clone())
             .map_err(|_| crate::composition("invalid MCP HTTP resource"))?;
-        let endpoint = reqwest::Url::parse(&config.endpoint)
-            .map_err(|_| crate::composition("invalid MCP endpoint"))?;
-        if !matches!(endpoint.scheme(), "http" | "https")
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(crate::composition(
-                "MCP endpoint requires http(s) without URL credentials, query or fragment",
-            ));
-        }
-        crate::http::connection::validate_network_policy(
+        let endpoint = parse_endpoint(
+            &config.endpoint,
+            "MCP endpoint requires http(s) without URL credentials, query or fragment",
+        )?;
+        validate_network_policy(
             &endpoint,
             config.credential_ref.is_some(),
             config.allow_insecure_http,
             config.allow_private_networks,
-        )?;
+        )
+        .map_err(PolicyError::into_composition)?;
         let identity =
             nofy_agent_runtime::system::content_digest(&(REVISION, &self.authority, value))?;
         Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
@@ -101,12 +98,13 @@ impl Connection {
         session: Option<&str>,
         context: &ToolCallContext,
     ) -> Result<reqwest::RequestBuilder, ToolError> {
-        crate::http::connection::validate_runtime_request(
+        validate_network_policy(
             &self.endpoint,
             self.credential_ref.is_some(),
             self.allow_insecure_http,
             self.allow_private_networks,
-        )?;
+        )
+        .map_err(PolicyError::into_tool_error)?;
         let client = self
             .client
             .get_or_try_init(|| async {
@@ -114,7 +112,11 @@ impl Connection {
                 let allow_private_networks = self.allow_private_networks;
                 // Construction stays out of factory compilation and blocking IO.
                 tokio::task::spawn_blocking(move || {
-                    crate::http::connection::build_client(&endpoint, allow_private_networks, true)
+                    build_client(&ClientOptions::standard(
+                        &endpoint,
+                        allow_private_networks,
+                        true,
+                    ))
                 })
                 .await
                 .map_err(|_| protocol("MCP client initialization failed"))?

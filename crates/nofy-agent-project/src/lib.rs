@@ -12,6 +12,6 @@ pub use executables::{
     EXECUTABLE_DECLARATION, ExecutableOrigin, host_records_executable_bit, observed_executable,
 };
 pub use files::{archive_info, complete, load_directory, pack, pack_to, write_directory};
-use nofy_durable_fs::sync_directory;
+use nofy_fs::durable::sync_directory;
 pub use render::{build, inspect};
 pub use store::{ProjectStore, ProjectView, TemplateRegistry};

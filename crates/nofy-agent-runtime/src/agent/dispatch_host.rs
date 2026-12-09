@@ -216,7 +216,7 @@ impl AgentHost<'_> {
         ctx.insert(crate::context::ToolInvocationState(Arc::new(
             self.state.clone(),
         )));
-        ctx.insert(nofy_tool_runtime::ResumeInvocation(resume && resumable));
+        ctx.insert(nofy_tool::runtime::ResumeInvocation(resume && resumable));
         let control = crate::composition::ChildControl::default();
         ctx.insert(control.clone());
         if let Some(store) = self.agent.checkpoint_store() {

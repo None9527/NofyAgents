@@ -128,7 +128,7 @@ pub enum RunEvent {
     },
     ToolProgress {
         call_id: String,
-        progress: nofy_tool_runtime::ToolProgress,
+        progress: nofy_tool::runtime::ToolProgress,
     },
     ToolCompleted {
         call_id: String,

@@ -9,21 +9,21 @@ use nofy_agent_runtime::{
     },
     registry::ModuleFactory,
 };
-use nofy_tool_runtime::{Tool, ToolCallContext, ToolError};
+use nofy_tool::runtime::{Tool, ToolCallContext, ToolError};
 use std::collections::BTreeMap;
 
 struct Effect(String);
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("probe").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("probe").unwrap()
     }
     fn description(
         &self,
-        _: &nofy_tool_runtime::ListToolsContext,
-    ) -> nofy_tool_types::ToolDescription {
-        nofy_tool_types::ToolDescription::new("probe", "Recorded HTTP effect")
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new("probe", "Recorded HTTP effect")
     }
     async fn run(&self, _: ToolCallContext, input: Value) -> Result<Value, ToolError> {
         reqwest::Client::new()

@@ -1,6 +1,6 @@
 use nofy_agent_runtime::{governance::*, hooks::*, registry::*, tool_program::*, *};
-use nofy_tool_runtime::{Tool, ToolCallContext};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -14,10 +14,10 @@ struct Effect(Arc<AtomicUsize>);
 impl Tool for Effect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("effect", "One effect");
         d.arguments_schema = Some(
             json!({"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}),
@@ -28,7 +28,7 @@ impl Tool for Effect {
         &self,
         context: ToolCallContext,
         args: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         assert!(context.get::<mailbox::UserToolInvocation>().is_none());
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(args)
@@ -365,17 +365,17 @@ struct BlockedEffect {
 impl Tool for BlockedEffect {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("effect").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         ToolDescription::new("effect", "Unknown external effect")
     }
     async fn run(
         &self,
         _: ToolCallContext,
         _: Value,
-    ) -> Result<Value, nofy_tool_runtime::ToolError> {
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
         self.effects.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         std::future::pending().await

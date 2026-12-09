@@ -9,7 +9,7 @@ use crate::config::{self, JsonBinding, ToolContract};
 pub use context::ContextPolicyFactory;
 pub use execution::{Executor, Request, Trusted};
 use nofy_agent_runtime::{Error, registry::*};
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -89,20 +89,20 @@ impl Drop for CancelOnDrop {
 }
 #[async_trait::async_trait]
 impl ToolDispatch for Dispatch {
-    fn approval_effect(&self) -> nofy_tool_runtime::dispatch::ApprovalEffect {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
         if matches!(
             self.config.contract.effect,
             crate::config::EffectSemantics::ReadOnly
         ) {
-            nofy_tool_runtime::dispatch::ApprovalEffect::ReadOnly
+            nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
         } else {
-            nofy_tool_runtime::dispatch::ApprovalEffect::Unknown
+            nofy_tool::runtime::dispatch::ApprovalEffect::Unknown
         }
     }
 
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
@@ -121,7 +121,7 @@ impl ToolDispatch for Dispatch {
                 ));
             }
             let cancel = context
-                .get::<nofy_tool_runtime::Cancellation>()
+                .get::<nofy_tool::runtime::Cancellation>()
                 .map(|c| c.0.child_token())
                 .unwrap_or_default();
             let _guard = CancelOnDrop(cancel.clone());
@@ -152,6 +152,6 @@ impl ToolDispatch for Dispatch {
             crate::output(&config.contract, result)
                 .map(|value| TypedToolOutput::from_value(id, value))
         };
-        nofy_tool_runtime::terminal_only(operation.await)
+        nofy_tool::runtime::terminal_only(operation.await)
     }
 }

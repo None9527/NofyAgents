@@ -199,7 +199,7 @@ impl Control {
                 authority: format!(
                     "nofy.kernel.history/{}",
                     storage::hash(
-                        nofy_tool_protocol::ToolCallId::new_v7()
+                        nofy_tool::protocol::ToolCallId::new_v7()
                             .to_string()
                             .as_bytes()
                     )
@@ -335,7 +335,7 @@ impl Control {
     fn file_lease(path: &Path, exclusive: bool) -> Result<HistoryLease> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(exclusive);
-        let file = nofy_host_path::open_no_follow(&options, path).map_err(storage::unavailable)?;
+        let file = nofy_fs::path::open_no_follow(&options, path).map_err(storage::unavailable)?;
         if !file.metadata().map_err(storage::unavailable)?.is_file() {
             return Err(unavailable());
         }
@@ -345,7 +345,7 @@ impl Control {
             fs2::FileExt::try_lock_shared(&file)
         };
         result.map_err(|error| {
-            if nofy_durable_fs::lock_contended(&error) {
+            if nofy_fs::durable::lock_contended(&error) {
                 HostError::Control(nofy_agent_runtime::control::ControlError::Busy)
             } else {
                 storage::unavailable(error)

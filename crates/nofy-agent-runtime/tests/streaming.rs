@@ -1,8 +1,8 @@
 use nofy_agent_runtime::agent::RunEvent;
 use nofy_agent_runtime::events::{EventScope, EventSink, EventSinkBinding, RunStatus};
 use nofy_agent_runtime::*;
-use nofy_tool_runtime::{Tool, ToolCallContext, ToolProgress, ToolStreamItem};
-use nofy_tool_types::ToolDescription;
+use nofy_tool::runtime::{Tool, ToolCallContext, ToolProgress, ToolStreamItem};
+use nofy_tool::types::ToolDescription;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -140,15 +140,15 @@ struct Progress(Arc<AtomicUsize>);
 impl Tool for Progress {
     type Args = Value;
     type Output = Value;
-    fn id(&self) -> nofy_tool_protocol::ToolId {
-        nofy_tool_protocol::ToolId::new("progress").unwrap()
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("progress").unwrap()
     }
-    fn description(&self, _: &nofy_tool_runtime::ListToolsContext) -> ToolDescription {
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
         let mut d = ToolDescription::new("progress", "Report progress before the result");
         d.arguments_schema = Some(json!({"type":"object"}));
         d
     }
-    async fn execute(&self, _: ToolCallContext, _: Value) -> nofy_tool_runtime::ToolStream<Value> {
+    async fn execute(&self, _: ToolCallContext, _: Value) -> nofy_tool::runtime::ToolStream<Value> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(futures::stream::iter([
             ToolStreamItem::Progress(ToolProgress::Text {

@@ -3,31 +3,31 @@ name = "nofy-agent-executors"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Explicit HTTP and process adapters for configurable agent tools"
+description = "Explicit HTTP, MCP, process, code, and model protocol adapters for configurable agents"
 
 [features]
 default = []
-rhai = ["dep:rhai"]
+rhai = []
 
 [dependencies]
-rhai = { workspace = true, optional = true }
 nofy-agent-runtime = { path = "../nofy-agent-runtime" }
-nofy-tool-runtime = { path = "../nofy-tool-runtime" }
-nofy-tool-protocol = { path = "../nofy-tool-protocol" }
-nofy-tool-types = { path = "../nofy-tool-types" }
+nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
+httpdate = "=1.0.3"
+reqwest = { workspace = true }
+rhai = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-reqwest = { workspace = true }
-tokio = { workspace = true, features = ["process", "io-util", "time", "fs"] }
-tokio-util = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util", "time", "fs", "sync", "rt"] }
+tokio-util = { workspace = true }
 
 [dev-dependencies]
-futures = { workspace = true }
 tempfile = { workspace = true }
 axum = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 nofy-test-support = { workspace = true }
 
 [lints]

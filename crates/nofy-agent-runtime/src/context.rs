@@ -1,4 +1,4 @@
-use nofy_tool_runtime::TypedExtensions;
+use nofy_tool::runtime::TypedExtensions;
 use tokio_util::sync::CancellationToken;
 
 /// Live capabilities are explicitly bound per run and are never checkpointed.

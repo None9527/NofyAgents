@@ -11,8 +11,8 @@ use nofy_agent_runtime::{
         spec::{FailureAction, NodeKind},
     },
 };
-use nofy_tool_runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
-use nofy_tool_types::ToolDefinition;
+use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput};
+use nofy_tool::types::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -84,7 +84,7 @@ impl ModuleFactory for DynamicAssemblyFactory {
         context: &ModuleBuildContext<'_>,
     ) -> Result<ModuleInstance, Error> {
         let config = config(value)?;
-        nofy_tool_protocol::ToolId::new(&config.name).map_err(|e| invalid(e.to_string()))?;
+        nofy_tool::protocol::ToolId::new(&config.name).map_err(|e| invalid(e.to_string()))?;
         let allowed = config
             .bindings
             .iter()
@@ -465,19 +465,19 @@ impl ToolDispatch for Assembly {
     }
     async fn call(
         &self,
-        id: nofy_tool_protocol::ToolId,
+        id: nofy_tool::protocol::ToolId,
         args: Value,
         context: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         if id.as_str() != self.config.name {
-            return nofy_tool_runtime::terminal_only(Err(
-                nofy_tool_runtime::ToolError::invalid_arguments("dynamic tool identity mismatch"),
+            return nofy_tool::runtime::terminal_only(Err(
+                nofy_tool::runtime::ToolError::invalid_arguments("dynamic tool identity mismatch"),
             ));
         }
         match self.prepare(args) {
             Ok((entry, args)) => entry.dispatch.call(id, args, context).await,
-            Err(error) => nofy_tool_runtime::terminal_only(Err(
-                nofy_tool_runtime::ToolError::invalid_arguments(error.to_string()),
+            Err(error) => nofy_tool::runtime::terminal_only(Err(
+                nofy_tool::runtime::ToolError::invalid_arguments(error.to_string()),
             )),
         }
     }

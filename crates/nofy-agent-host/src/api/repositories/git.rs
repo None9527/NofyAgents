@@ -68,8 +68,8 @@ pub(super) fn admit_url(value: &str, library: &ModuleStore) -> Result<()> {
             .ok_or_else(|| invalid("module store parent missing"))?
             .canonicalize()
             .map_err(|_| invalid("host state is unavailable"))?;
-        if nofy_host_path::starts_with(&path, &private)
-            || nofy_host_path::starts_with(&private, &path)
+        if nofy_fs::path::starts_with(&path, &private)
+            || nofy_fs::path::starts_with(&private, &path)
         {
             return Err(invalid("private host state cannot be a module source"));
         }
@@ -250,7 +250,7 @@ fn git_path(path: &Path) -> Result<String> {
     {
         // Git for Windows can interpret the verbatim drive prefix as an SSH host.
         // Only convert canonical paths with an equivalent ordinary Windows form.
-        let syntax = nofy_host_path::Syntax::Windows;
+        let syntax = nofy_fs::path::Syntax::Windows;
         syntax
             .check_normalized_absolute(path, path.len())
             .map_err(|_| invalid("unsupported canonical Windows Git path"))?;
