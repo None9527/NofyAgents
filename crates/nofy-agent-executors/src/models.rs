@@ -9,7 +9,6 @@ pub mod execution;
 mod json;
 mod json_resilience;
 mod program;
-pub mod worker;
 use nofy_agent_runtime::{Error, model::ModelFailure};
 
 fn invalid(message: impl Into<String>) -> Error {

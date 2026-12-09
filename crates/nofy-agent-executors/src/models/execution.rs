@@ -162,18 +162,12 @@ impl Executor for Trusted {
         cap: usize,
         cancel: CancellationToken,
     ) -> Result<Evaluation, Error> {
-        thread_local! {
-            static CACHE: std::cell::RefCell<crate::models::worker::Cache> = Default::default();
-        }
         let cancel = cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
+        let worker_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                let id = nofy_agent_runtime::system::content_digest(&*program)?;
-                cache.prepare(id.clone(), program)?;
-                cache.evaluate(&id, input, spent, cap, cancel)
-            })
+            let compiled = crate::models::program::Compiled::new(program)?;
+            compiled.evaluate(input, spent, cap, worker_cancel)
         })
         .await
         .map_err(|_| failure("worker_closed"))?

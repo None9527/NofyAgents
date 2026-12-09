@@ -1,8 +1,12 @@
 use crate::models::{count_encoded, encoded, failure, invalid};
-use nofy_agent_runtime::{Error, ModelCapabilities, model::ModelFailure, system::content_digest};
-use rhai::packages::{
-    ArithmeticPackage, BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage,
-    BasicMathPackage, BasicStringPackage, LogicPackage, MoreStringPackage, Package,
+use nofy_agent_runtime::{
+    Error, ModelCapabilities,
+    model::ModelFailure,
+    rhai_guard::{
+        self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES,
+        MemoryGuard,
+    },
+    system::content_digest,
 };
 use rhai::{Dynamic, Engine, OptimizationLevel};
 use serde::{Deserialize, Serialize};
@@ -20,23 +24,18 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const AST_CACHE_CAPACITY: usize = 128;
+const MAX_ARRAY_SIZE: usize = 16384;
+const MAX_MAP_SIZE: usize = 4096;
 
-rhai::def_package! {
-    PureCorePackage(lib) :
-        ArithmeticPackage,
-        BasicMathPackage,
-        LogicPackage,
-        BasicStringPackage,
-        MoreStringPackage,
-        BasicIteratorPackage,
-        BasicArrayPackage,
-        BasicMapPackage,
-        BasicFnPackage
-    {}
+#[derive(Clone, Copy)]
+enum Terminal {
+    Cancelled,
+    Timeout,
+    OperationLimit,
+    MemoryLimit,
 }
 
 thread_local! {
-    static PURE_CORE_PACKAGE: PureCorePackage = PureCorePackage::new();
     static AST_CACHE: RefCell<VecDeque<(String, Rc<rhai::AST>)>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -106,23 +105,25 @@ pub struct Protocol {
 }
 
 fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> Engine {
-    // Raw engine + pure core whitelist: excludes blocking sleep (LanguageCorePackage)
-    // and ambient wall clock timestamp() (BasicTimePackage).
+    // Raw engine + shared pure core whitelist (excludes sleep & ambient wall clock).
     let mut engine = Engine::new_raw();
-    PURE_CORE_PACKAGE.with(|package| {
-        package.register_into_engine(&mut engine);
-    });
+    rhai_guard::register_pure_core(&mut engine);
     engine
         .set_optimization_level(OptimizationLevel::None)
         .set_max_operations(limits.max_step_operations)
-        .set_max_call_levels(32)
+        .set_max_call_levels(MAX_CALL_LEVELS)
         .set_max_expr_depths(64, 32)
-        .set_max_string_size(limits.max_state_bytes)
-        .set_max_array_size(16384)
-        .set_max_map_size(4096)
         .set_max_variables(256)
         .set_max_functions(128)
         .set_max_modules(0);
+    let guard = MemoryGuard::new(MAX_EVAL_MEMORY_BYTES);
+    rhai_guard::install(
+        &mut engine,
+        limits.max_state_bytes,
+        MAX_ARRAY_SIZE,
+        MAX_MAP_SIZE,
+        guard.clone(),
+    );
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.disable_symbol("eval");
     engine.on_print(|_| {});
@@ -130,32 +131,60 @@ fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> 
     let previous = AtomicU64::new(0);
     let cap = limits.max_operations;
     let deadline = Instant::now() + Duration::from_millis(limits.step_timeout_ms);
+    let progress_guard = guard.clone();
     engine.on_progress(move |operations| {
         let last = previous.swap(operations, Ordering::Relaxed);
         let delta = operations.saturating_sub(last);
         let total = spent
             .fetch_add(delta, Ordering::Relaxed)
             .saturating_add(delta);
-        (cancel.is_cancelled() || total > cap || Instant::now() >= deadline)
-            .then(|| Dynamic::from("model_program_limit"))
+        if cancel.is_cancelled() {
+            Some(Dynamic::from(Terminal::Cancelled))
+        } else if progress_guard.is_exceeded() {
+            Some(Dynamic::from(Terminal::MemoryLimit))
+        } else if total > cap {
+            Some(Dynamic::from(Terminal::OperationLimit))
+        } else if Instant::now() >= deadline {
+            Some(Dynamic::from(Terminal::Timeout))
+        } else {
+            None
+        }
     });
-    let max_json_bytes = limits.max_state_bytes.max(limits.max_frame_bytes);
+    let max_json_bytes = limits
+        .max_state_bytes
+        .max(limits.max_frame_bytes)
+        .min(MAX_SINGLE_STRING_BYTES);
+    let parse_guard = guard.clone();
     engine.register_fn(
         "json_parse",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            if text.len() > max_json_bytes {
-                return Err("JSON byte limit".into());
-            }
-            let value: Value = serde_json::from_str(text).map_err(|_| "invalid JSON")?;
+            let value = rhai_guard::parse_bounded_json(
+                text,
+                max_json_bytes,
+                MAX_JSON_NODES,
+                Some(&parse_guard),
+            )
+            .map_err(|err| {
+                if err.is_limit {
+                    parse_guard.trip()
+                } else {
+                    "invalid JSON".into()
+                }
+            })?;
             crate::models::json::dynamic(&value, max_json_bytes)
         },
     );
+    let detailed_guard = guard.clone();
     engine.register_fn(
         "json_parse_detailed",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            let outcome = match crate::models::json_resilience::parse_detailed(text, max_json_bytes)
-            {
+            let outcome = match crate::models::json_resilience::parse_detailed_guarded(
+                text,
+                max_json_bytes,
+                Some(&detailed_guard),
+            ) {
                 Ok(value) => json!({"ok": true, "value": value}),
+                Err(detail) if detail.is_limit => return Err(detailed_guard.trip()),
                 Err(detail) => json!({
                     "ok": false,
                     "error": detail.message,
@@ -166,17 +195,29 @@ fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> 
             crate::models::json::dynamic(&outcome, max_json_bytes.saturating_add(4096))
         },
     );
+    let repair_guard = guard.clone();
     engine.register_fn(
         "json_repair_lexical",
         move |text: &str| -> Result<String, Box<rhai::EvalAltResult>> {
-            crate::models::json_resilience::repair_lexical(text, max_json_bytes).map_err(Into::into)
+            let repaired = crate::models::json_resilience::repair_lexical(text, max_json_bytes)
+                .map_err(Into::<Box<rhai::EvalAltResult>>::into)?;
+            repair_guard.charge_alloc(repaired.len())?;
+            Ok(repaired)
         },
     );
+    let split_guard = guard.clone();
     engine.register_fn(
         "json_split_concatenated",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            let items =
-                crate::models::json_resilience::split_concatenated(text, max_json_bytes, 16);
+            let items = crate::models::json_resilience::split_concatenated_guarded(
+                text,
+                max_json_bytes,
+                16,
+                Some(&split_guard),
+            );
+            if split_guard.is_exceeded() {
+                return Err(split_guard.trip());
+            }
             let ok = items.len() >= 2;
             crate::models::json::dynamic(
                 &json!({"ok": ok, "items": items}),
@@ -184,14 +225,22 @@ fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> 
             )
         },
     );
-    engine.register_fn("json_strip_fence", |text: &str| -> String {
-        crate::models::json_resilience::strip_fence(text).to_string()
-    });
+    let fence_guard = guard.clone();
+    engine.register_fn(
+        "json_strip_fence",
+        move |text: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+            let stripped = crate::models::json_resilience::strip_fence(text);
+            fence_guard.charge_alloc(stripped.len())?;
+            Ok(stripped.to_string())
+        },
+    );
+    let stringify_guard = guard.clone();
     engine.register_fn(
         "json_stringify",
         move |value: Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
             let value = crate::models::json::value(&value, max_json_bytes)?;
             let bytes = encoded(&value, max_json_bytes).map_err(|_| "JSON byte limit")?;
+            stringify_guard.charge_alloc(bytes.len())?;
             String::from_utf8(bytes).map_err(|_| "invalid JSON".into())
         },
     );
@@ -327,6 +376,55 @@ fn map_eval_error(error: &rhai::EvalAltResult, phase: &str) -> Error {
     | rhai::EvalAltResult::ErrorInModule(_, inner, _) = root
     {
         root = inner;
+    }
+    if let rhai::EvalAltResult::ErrorTerminated(value, _) = root
+        && let Some(terminal) = value.clone().try_cast::<Terminal>()
+    {
+        return match terminal {
+            Terminal::Cancelled => Error::Cancelled,
+            Terminal::Timeout => ModelFailure {
+                category: "model_protocol".into(),
+                message: "model protocol step timed out".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("timeout".into()),
+                details: serde_json::json!({"phase": phase}),
+            }
+            .into(),
+            Terminal::MemoryLimit => ModelFailure {
+                category: "model_protocol".into(),
+                message: "model protocol evaluation exceeded 16 MiB memory limit".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("memory_limit".into()),
+                details: serde_json::json!({"phase": phase}),
+            }
+            .into(),
+            Terminal::OperationLimit => ModelFailure {
+                category: "model_protocol".into(),
+                message: "model protocol operation failed: program".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("program".into()),
+                details: serde_json::json!({"phase": phase, "position": root.position().to_string()}),
+            }
+            .into(),
+        };
+    }
+    if matches!(root, rhai::EvalAltResult::ErrorDataTooLarge(..)) {
+        return ModelFailure {
+            category: "model_protocol".into(),
+            message: "model protocol evaluation exceeded 16 MiB memory limit".into(),
+            status: None,
+            retryable: false,
+            retry_after_ms: None,
+            code: Some("memory_limit".into()),
+            details: serde_json::json!({"phase": phase}),
+        }
+        .into();
     }
     if let rhai::EvalAltResult::ErrorRuntime(value, _) = root
         && let Ok(value) = crate::models::json::value(value, 65536)
@@ -648,5 +746,81 @@ mod tests {
             ..rejected
         };
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn wall_clock_timeout_and_compound_16_mib_memory_cap_reject_hostile_protocols() {
+        let timeout_protocol = Protocol {
+            source: "try { loop {} } catch (e) { true }".into(),
+            capabilities: Default::default(),
+            limits: Limits {
+                max_operations: 100_000_000,
+                max_step_operations: 10_000_000,
+                step_timeout_ms: 25,
+                ..Default::default()
+            },
+        };
+        let started = Instant::now();
+        let err = timeout_protocol
+            .pure(serde_json::json!({"phase": "request"}))
+            .unwrap_err();
+        let Error::ModelFailure(failure) = err else {
+            panic!("expected model failure timeout: {err}");
+        };
+        assert_eq!(failure.code.as_deref(), Some("timeout"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut multi_var = "let seed = \"x\"; for n in 0..21 { seed += seed; }\n".to_string();
+        for n in 0..24 {
+            multi_var.push_str(&format!("let v{n} = seed + \"{n}\";\n"));
+        }
+        multi_var.push_str("true");
+
+        for (label, source) in [
+            ("multi_var", multi_var.as_str()),
+            (
+                "nested_array_x_string",
+                "let s = \"x\"; for i in 0..16 { s += s; } let a = []; for i in 0..1024 { a.push(s + i); } a",
+            ),
+            (
+                "map_key_amplification",
+                "let k = \"x\"; for i in 0..16 { k += k; } let m = #{}; for i in 0..512 { m[k + i] = 1; } m",
+            ),
+            (
+                "replace_bomb",
+                "let a = \"a\"; for i in 0..15 { a += a; } let b = \"x\"; for i in 0..15 { b += b; } a.replace(\"a\", b); true",
+            ),
+            (
+                "chars_stream_pad",
+                "let s = \"x\"; for i in 0..20 { s += s; } let a = []; a.pad(4096, s.chars()); true",
+            ),
+            (
+                "json_parse_dom_node_bomb",
+                "let s = \"0,\"; for i in 0..17 { s += s; } json_parse(\"[\" + s + \"0]\")",
+            ),
+        ] {
+            let protocol = Protocol {
+                source: source.into(),
+                capabilities: Default::default(),
+                limits: Limits {
+                    max_state_bytes: 16 * 1024 * 1024,
+                    max_operations: 100_000_000,
+                    max_step_operations: 10_000_000,
+                    step_timeout_ms: 5_000,
+                    ..Default::default()
+                },
+            };
+            let err = protocol
+                .pure(serde_json::json!({"phase": "event"}))
+                .unwrap_err();
+            let Error::ModelFailure(failure) = err else {
+                panic!("{label}: expected model failure memory_limit: {err}");
+            };
+            assert_eq!(
+                failure.code.as_deref(),
+                Some("memory_limit"),
+                "{label}: {failure:?}"
+            );
+        }
     }
 }

@@ -36,6 +36,8 @@ pub mod prompt;
 pub mod recipe;
 mod reconciliation;
 pub mod registry;
+#[cfg(feature = "rhai-guard")]
+pub mod rhai_guard;
 mod schema;
 pub mod session_policy;
 pub mod settings;

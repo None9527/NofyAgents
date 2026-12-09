@@ -14,7 +14,6 @@ nofy-agent-client = { path = "../nofy-agent-client" }
 nofy-agent-project = { path = "../nofy-agent-project" }
 nofy-agent-modules = { path = "../nofy-agent-modules" }
 nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
-minijinja = { version = "=2.18.0", features = ["custom_syntax", "fuel", "unstable_machinery"] }
 nofy-agent-executors = { path = "../nofy-agent-executors", features=["rhai"] }
 nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }

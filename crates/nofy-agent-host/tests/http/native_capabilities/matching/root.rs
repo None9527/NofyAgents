@@ -1,11 +1,8 @@
 use super::*;
 
 #[tokio::test]
-async fn actual_model_admission_overflow_fails_only_the_scope_worker_and_a_new_definition_runs_normally()
+async fn actual_model_admission_overflow_fails_only_the_scope_evaluation_and_a_new_definition_runs_normally()
  {
-    if !workers_confined() {
-        return;
-    }
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let observed = requests.clone();
     let hostile = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -85,7 +82,6 @@ async fn actual_model_admission_overflow_fails_only_the_scope_worker_and_a_new_d
     assert_eq!(requests.lock().unwrap().len(), 2);
     assert_eq!(effects.load(Ordering::SeqCst), 0);
     assert_eq!(host.loader().scope_status().in_flight, 0);
-    assert!(pids(dir.path()).is_empty());
     assert_eq!(
         request(
             &server,

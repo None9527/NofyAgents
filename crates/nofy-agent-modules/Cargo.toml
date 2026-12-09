@@ -6,7 +6,7 @@ license.workspace = true
 description = "Product-independent declarative prompt, skill and permission modules"
 
 [dependencies]
-nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["workflow"] }
+nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["workflow", "rhai-guard"] }
 nofy-tool = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
@@ -14,7 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-minijinja = { version = "=2.18.0", features = ["custom_syntax", "fuel"] }
+minijinja = { version = "=2.18.0", features = ["custom_syntax", "fuel", "unstable_machinery"] }
 globset = { workspace = true }
 regex = { workspace = true }
 rhai = { workspace = true }

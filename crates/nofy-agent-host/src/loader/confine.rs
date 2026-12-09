@@ -1,16 +1,12 @@
-//! The one door a kernel-owned worker passes through before it starts.
+//! The one door an OS-confined helper or tool process passes through before it starts.
 //!
-//! The scope, prompt, code and model workers and the tool launcher used to build
-//! the helper's command line by hand and to gate on `cfg!(target_os = "linux")`.
-//! A platform without the Linux helper then failed with the same generic message
-//! as any other fault, and nothing could say what was missing. The command now
-//! goes through [`nofy_isolation::launch_plan`]: what the worker needs is stated
-//! as a [`Confinement`], the backend reports what it enforces on this machine,
-//! and a launch the platform cannot honour is refused with the reason.
+//! Process probes and confined process tools route through
+//! [`nofy_isolation::launch_plan`]: what the helper needs is stated as a
+//! [`Confinement`], the backend reports what it enforces on this machine, and a
+//! launch the platform cannot honour is refused with the reason.
 //!
-//! `Command::program` is what the helper is asked to run: a worker mode such as
-//! `--evaluate-model`, or a tool's program path. The wrapped command's own
-//! program is the helper.
+//! `Command::program` is what the helper is asked to run: `--probe` or a tool's
+//! program path. The wrapped command's own program is the helper.
 use super::*;
 use nofy_isolation::{
     Backend, Capabilities, Capability, Command, ConfinedCommand, Confinement, Filesystem, Level,
@@ -1330,7 +1326,7 @@ mod tests {
     #[test]
     fn a_platform_without_a_backend_refuses_a_worker_by_name() {
         let command = Command {
-            program: "--evaluate-model".into(),
+            program: "--probe".into(),
             args: vec![],
             env: Default::default(),
             cwd: None,
@@ -1382,7 +1378,7 @@ mod tests {
         let confined = launch_plan(
             &backend,
             Command {
-                program: "--evaluate-model".into(),
+                program: "--probe".into(),
                 args: vec![],
                 env: Default::default(),
                 cwd: None,
@@ -1399,7 +1395,7 @@ mod tests {
             vec![
                 OsString::from(isolation::WORKER_ARG),
                 OsString::from(serde_json::to_string(&profile).unwrap()),
-                OsString::from("--evaluate-model"),
+                OsString::from("--probe"),
             ]
         );
         assert!(confined.env.is_empty() && confined.cwd.is_none());
@@ -1416,7 +1412,7 @@ mod tests {
         let refusal = launch_plan(
             &backend,
             Command {
-                program: "--evaluate-model".into(),
+                program: "--probe".into(),
                 args: vec![],
                 env: Default::default(),
                 cwd: None,
@@ -1441,7 +1437,7 @@ mod tests {
         let confined = launch_plan(
             &backend,
             Command {
-                program: "--evaluate-model".into(),
+                program: "--probe".into(),
                 args: vec![],
                 env: Default::default(),
                 cwd: None,
@@ -1459,7 +1455,7 @@ mod tests {
         assert!(args[1].starts_with("fd:"), "{args:?}");
         let fd: i32 = args[1].strip_prefix("fd:").unwrap().parse().unwrap();
         assert!(fd >= 3);
-        assert_eq!(args[2], "--evaluate-model");
+        assert_eq!(args[2], "--probe");
         let joined = args.join(" ");
         assert!(!joined.contains("API_SECRET_TOKEN"));
         assert!(!joined.contains("super-sensitive-value"));

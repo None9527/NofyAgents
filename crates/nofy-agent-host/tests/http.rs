@@ -263,11 +263,6 @@ const WORKER_NEEDS: [nofy_isolation::Capability; 6] = [
 fn workers_confined() -> bool {
     nofy_test_support::capability::require_capability(worker_probe(), &WORKER_NEEDS)
 }
-/// [`workers_confined`], for a test that also reads the workers' processes from
-/// `/proc`, which only some machines have.
-fn workers_confined_and_observable() -> bool {
-    workers_confined() && nofy_test_support::capability::require_program("/proc/self/status")
-}
 fn make_test_state_dir_private(path: &std::path::Path) {
     let _ = path;
     #[cfg(unix)]

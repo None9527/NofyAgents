@@ -1,11 +1,11 @@
 {
   "linux_gate": {
-    "nofy-agent-host": 44,
+    "nofy-agent-host": 40,
     "nofy-agent-project": 2,
     "nofy-sqlite-journal": 3
   },
   "libc_call": {
-    "nofy-agent-host": 7,
+    "nofy-agent-host": 3,
     "nofy-sqlite-journal": 5
   },
   "unix_fork": {

@@ -194,51 +194,19 @@ pub fn worker_entry() -> Option<i32> {
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return None;
     }
-    let mut failure_code = nofy_isolation::RUNNER_FAILURE_EXIT_CODE;
+    let failure_code = nofy_isolation::RUNNER_FAILURE_EXIT_CODE;
     let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
         let profile_arg = args.next().ok_or("missing isolation profile")?;
         let profile = read_profile_arg(&profile_arg)?;
         let program = args.next().ok_or("missing program")?;
         let arguments = args.collect::<Vec<_>>();
-        if program == "--evaluate-model" {
-            failure_code = super::models::STARTUP_EXIT_CODE;
-        }
-        let stack_bytes = if program == "--evaluate-scope" {
-            Some(2 * 1024 * 1024)
-        } else if program == "--evaluate-model" || program == "--evaluate-code" {
-            Some(16 * 1024 * 1024)
-        } else {
-            None
-        };
-        let pin_scratch_cwd = matches!(
-            program.to_str(),
-            Some(
-                "--probe"
-                    | "--render-prompt"
-                    | "--evaluate-scope"
-                    | "--evaluate-model"
-                    | "--evaluate-code"
-            )
-        );
-        let _lease = apply(&profile, stack_bytes, pin_scratch_cwd)?;
+        let pin_scratch_cwd = program == "--probe";
+        let _lease = apply(&profile, pin_scratch_cwd)?;
         if program == "--probe" {
             println!(
                 "{{\"protocol\":\"nofy.isolation/v1\",\"filesystem\":\"landlock-abi3\",\"network\":\"denied\",\"processes\":\"denied\",\"enforced\":true}}"
             );
             return Ok(());
-        }
-        if program == "--render-prompt" {
-            return super::prompts::worker_render();
-        }
-        if program == "--evaluate-scope" {
-            return super::scopes::worker_evaluate();
-        }
-        if program == "--evaluate-model" {
-            failure_code = nofy_isolation::RUNNER_FAILURE_EXIT_CODE;
-            return nofy_agent_executors::models::worker::run();
-        }
-        if program == "--evaluate-code" {
-            return super::code::worker_evaluate();
         }
         #[cfg(target_os = "linux")]
         {
@@ -299,7 +267,6 @@ pub(crate) fn landlock_abi() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn apply(
     _profile: &Profile,
-    _stack_bytes: Option<u64>,
     _pin_scratch_cwd: bool,
 ) -> std::result::Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
     Err("Linux confinement required".into())
@@ -308,7 +275,6 @@ fn apply(
 #[cfg(target_os = "linux")]
 fn apply(
     profile: &Profile,
-    stack_bytes: Option<u64>,
     pin_scratch_cwd: bool,
 ) -> std::result::Result<Option<std::fs::File>, Box<dyn std::error::Error>> {
     use landlock::{
@@ -453,7 +419,7 @@ fn apply(
         return Err("filesystem isolation not fully enforced".into());
     }
     drop_capabilities()?;
-    let mut limits = vec![
+    let limits = [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_MSGQUEUE, 0),
         (libc::RLIMIT_AS, 512 * 1024 * 1024),
@@ -461,9 +427,6 @@ fn apply(
         (libc::RLIMIT_NOFILE, 64),
         (libc::RLIMIT_CPU, profile.cpu_seconds),
     ];
-    if let Some(bytes) = stack_bytes {
-        limits.push((libc::RLIMIT_STACK, bytes));
-    }
     for (resource, value) in limits {
         let limit = libc::rlimit {
             rlim_cur: value as libc::rlim_t,

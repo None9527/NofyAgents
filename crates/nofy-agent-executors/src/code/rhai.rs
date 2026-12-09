@@ -1,8 +1,7 @@
-use nofy_tool::runtime::ToolError;
-use rhai::packages::{
-    ArithmeticPackage, BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage,
-    BasicMathPackage, BasicStringPackage, LogicPackage, MoreStringPackage, Package,
+use nofy_agent_runtime::rhai_guard::{
+    self, MAX_EVAL_MEMORY_BYTES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
 };
+use nofy_tool::runtime::ToolError;
 use rhai::{Dynamic, Engine, EvalAltResult, OptimizationLevel, Position};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
@@ -18,26 +17,13 @@ const AST_CACHE_CAPACITY: usize = 128;
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_JSON_NODES: usize = 65_536;
 const MIN_STRING_LIMIT: usize = 1024 * 1024;
-const MAX_STRING_LIMIT: usize = 4 * 1024 * 1024;
-
-rhai::def_package! {
-    PureCorePackage(lib) :
-        ArithmeticPackage,
-        BasicMathPackage,
-        LogicPackage,
-        BasicStringPackage,
-        MoreStringPackage,
-        BasicIteratorPackage,
-        BasicArrayPackage,
-        BasicMapPackage,
-        BasicFnPackage
-    {}
-}
+const MAX_STRING_LIMIT: usize = MAX_SINGLE_STRING_BYTES;
+const MAX_ARRAY_SIZE: usize = 4096;
+const MAX_MAP_SIZE: usize = 4096;
 
 type AstCacheEntry = (([u8; 32], u64), Rc<rhai::AST>);
 
 thread_local! {
-    static PURE_CORE_PACKAGE: PureCorePackage = PureCorePackage::new();
     static AST_CACHE: RefCell<VecDeque<AstCacheEntry>> =
         const { RefCell::new(VecDeque::new()) };
 }
@@ -48,6 +34,7 @@ enum Terminal {
     OutputLimit,
     Cancelled,
     Timeout,
+    MemoryLimit,
 }
 
 enum JsonError {
@@ -256,23 +243,25 @@ fn engine(
     max_output_bytes: usize,
     cancel: CancellationToken,
 ) -> Engine {
-    // Raw engine + pure core whitelist: excludes blocking sleep (LanguageCorePackage)
-    // and ambient wall clock (BasicTimePackage).
+    // Raw engine + shared pure core whitelist (excludes sleep & ambient wall clock).
     let mut engine = Engine::new_raw();
-    PURE_CORE_PACKAGE.with(|package| {
-        package.register_into_engine(&mut engine);
-    });
+    rhai_guard::register_pure_core(&mut engine);
     engine
         .set_optimization_level(OptimizationLevel::None)
         .set_max_operations(operations)
         .set_max_call_levels(16)
         .set_max_expr_depths(64, 32)
-        .set_max_string_size(max_string_bytes)
-        .set_max_array_size(4096)
-        .set_max_map_size(4096)
         .set_max_variables(128)
         .set_max_functions(128)
         .set_max_modules(0);
+    let guard = MemoryGuard::new(MAX_EVAL_MEMORY_BYTES);
+    rhai_guard::install(
+        &mut engine,
+        max_string_bytes,
+        MAX_ARRAY_SIZE,
+        MAX_MAP_SIZE,
+        guard.clone(),
+    );
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.disable_symbol("eval");
     // Explicit refusal keeps direct and Fn("timestamp") calls diagnostic without
@@ -289,6 +278,8 @@ fn engine(
     engine.on_progress(move |_| {
         if cancel.is_cancelled() {
             Some(Dynamic::from(Terminal::Cancelled))
+        } else if guard.is_exceeded() {
+            Some(Dynamic::from(Terminal::MemoryLimit))
         } else if Instant::now() >= deadline {
             Some(Dynamic::from(Terminal::Timeout))
         } else {
@@ -416,10 +407,16 @@ pub(super) fn run(
                     Terminal::Timeout => {
                         Err(crate::tool_error("timeout", "script method timed out"))
                     }
+                    Terminal::MemoryLimit => Err(crate::tool_error(
+                        "memory_limit",
+                        "script method exceeded 16 MiB memory limit",
+                    )),
                 };
             }
             let code = if matches!(root, EvalAltResult::ErrorTooManyOperations(_)) {
                 "operation_limit"
+            } else if matches!(root, EvalAltResult::ErrorDataTooLarge(..)) {
+                "memory_limit"
             } else {
                 "script_error"
             };
@@ -485,5 +482,105 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn infinite_loop_hits_wall_clock_timeout_even_inside_try_catch() {
+        let start = Instant::now();
+        let err = run(
+            "try { loop {} } catch (e) { 42 }",
+            Value::Null,
+            10_000_000,
+            25,
+            1024,
+            1024,
+            CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.details.as_ref().unwrap()["code"], "timeout");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn compound_memory_amplification_attacks_are_blocked_within_16_mib() {
+        let mut multi_var = "let seed = \"x\"; for n in 0..21 { seed += seed; }\n".to_string();
+        for n in 0..24 {
+            multi_var.push_str(&format!("let v{n} = seed + \"{n}\";\n"));
+        }
+        multi_var.push_str("true");
+
+        let cases = [
+            ("multi_var", multi_var.as_str()),
+            (
+                "nested_array_x_string",
+                "let s = \"x\"; for i in 0..16 { s += s; } let a = []; for i in 0..1024 { a.push(s + i); } a",
+            ),
+            (
+                "map_key_amplification",
+                "let k = \"x\"; for i in 0..16 { k += k; } let m = #{}; for i in 0..512 { m[k + i] = 1; } m",
+            ),
+            (
+                "replace_bomb",
+                "let a = \"a\"; for i in 0..15 { a += a; } let b = \"x\"; for i in 0..15 { b += b; } a.replace(\"a\", b); true",
+            ),
+            (
+                "pad_utf8_bomb",
+                "let s = \"a\"; s.pad(2_000_000, \"😀\"); true",
+            ),
+            (
+                "array_pad_overflow",
+                "let a = [1, 2]; a.pad(9_000_000_000, [1, 2]); true",
+            ),
+            (
+                "split_chars_bomb",
+                "let s = \"a\"; for i in 0..16 { s += s; } s.to_chars()",
+            ),
+            (
+                "recursive_frames",
+                "fn boom(n) { let s = \"x\"; for i in 0..21 { s += s; } if n > 0 { boom(n - 1); } s.len() } boom(12)",
+            ),
+            (
+                "uncatchable_try_memory",
+                "try { let s = \"x\"; for i in 0..16 { s += s; } let m = #{}; for i in 0..512 { m[s + i] = 1; } } catch (e) { 42 }",
+            ),
+            (
+                "chars_stream_pad_bypass",
+                "let s = \"x\"; for i in 0..20 { s += s; } let a = []; a.pad(4096, s.chars()); a",
+            ),
+            (
+                "replace_char_char_4x",
+                "let s = \"a\"; for i in 0..20 { s += s; } s.replace('a', '😀'); s",
+            ),
+            (
+                "to_upper_3x_expansion",
+                "let s = \"ΐ\"; for i in 0..19 { s += s; } s.to_upper()",
+            ),
+            (
+                "to_debug_6x_expansion",
+                "let s = \"\\x7f\"; for i in 0..19 { s += s; } s.to_debug()",
+            ),
+            (
+                "arg_stack_temporaries",
+                "fn big() { let s = \"x\"; for i in 0..20 { s += s; } s } fn sink(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q) { 1 } sink(big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big(),big())",
+            ),
+        ];
+
+        for (label, source) in cases {
+            let err = run(
+                source,
+                Value::Null,
+                10_000_000,
+                5_000,
+                1024 * 1024,
+                1024 * 1024,
+                CancellationToken::new(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.details.as_ref().unwrap()["code"],
+                "memory_limit",
+                "{label}: {err}"
+            );
+        }
     }
 }

@@ -244,15 +244,13 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
             .stream(original.clone(), &RunContext::default())
             .await
             .unwrap();
-        // Request state is already in the Rust session while the provider
-        // waits. A lost idle evaluator must not resend that physical request.
+        // Request state stays in the Rust session while the provider waits;
+        // evaluator slots are released during upstream HTTP wait.
         isolation::until(|| {
             captured.lock().unwrap().len() == 1 && kernel.loader().model_status().in_flight == 0
         })
         .await;
-        let old = isolation::pidfd(kernel.loader().model_status().worker_pids[0]);
-        isolation::signal(&old, libc::SIGKILL);
-        isolation::until(|| isolation::dead(&old)).await;
+        assert!(kernel.loader().model_status().worker_pids.is_empty());
         release.cancel();
         let (mut deltas, mut completed) = (vec![], vec![]);
         while let Some(chunk) = stream.next().await {
@@ -310,16 +308,10 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
             assert!(text.contains("sealed"), "{profile}");
         }
         let loader = kernel.loader().clone();
-        assert_eq!(loader.model_status().started, 2);
+        assert!(loader.model_status().started >= 2);
         assert_eq!(loader.model_status().in_flight, 0);
+        assert!(loader.model_status().worker_pids.is_empty());
         kernel.shutdown();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !loader.model_status().worker_pids.is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 }
 
@@ -434,14 +426,8 @@ async fn isolated_helper_reduces_long_sse_stream_incrementally_with_exact_output
         "2,500-frame isolated SSE stream took too long: {elapsed:?}"
     );
     let loader = kernel.loader().clone();
-    assert_eq!(loader.model_status().started, 1);
+    assert!(loader.model_status().started >= 1);
     assert_eq!(loader.model_status().in_flight, 0);
+    assert!(loader.model_status().worker_pids.is_empty());
     kernel.shutdown();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !loader.model_status().worker_pids.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
 }

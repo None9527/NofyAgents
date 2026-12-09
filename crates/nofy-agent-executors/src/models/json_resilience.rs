@@ -3,6 +3,7 @@
 //! lexical repair, strict tool schemas, or fallback retries) live in protocol
 //! modules, never hardcoded in the Rust transport.
 use crate::models::count_encoded;
+use nofy_agent_runtime::rhai_guard::{self, MAX_JSON_NODES, MemoryGuard};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -13,21 +14,27 @@ pub(crate) struct ParseDetail {
     pub message: String,
     pub line: u64,
     pub column: u64,
+    pub is_limit: bool,
 }
 
-pub(crate) fn parse_detailed(text: &str, max_bytes: usize) -> Result<Value, ParseDetail> {
-    if text.len() > max_bytes {
-        return Err(ParseDetail {
-            message: "JSON byte limit exceeded".into(),
-            line: 1,
-            column: 1,
-        });
-    }
-    serde_json::from_str::<Value>(text).map_err(|err| ParseDetail {
-        message: err.to_string(),
-        line: err.line() as u64,
-        column: err.column() as u64,
+pub(crate) fn parse_detailed_guarded(
+    text: &str,
+    max_bytes: usize,
+    guard: Option<&MemoryGuard>,
+) -> Result<Value, ParseDetail> {
+    rhai_guard::parse_bounded_json(text, max_bytes, MAX_JSON_NODES, guard).map_err(|err| {
+        ParseDetail {
+            message: err.message,
+            line: err.line,
+            column: err.column,
+            is_limit: err.is_limit,
+        }
     })
+}
+
+#[cfg(test)]
+pub(crate) fn parse_detailed(text: &str, max_bytes: usize) -> Result<Value, ParseDetail> {
+    parse_detailed_guarded(text, max_bytes, None)
 }
 
 /// Deterministic lexical-only JSON repair inside string literals:
@@ -137,29 +144,18 @@ pub(crate) fn repair_lexical(text: &str, max_bytes: usize) -> Result<String, &'s
 /// Detects when a model concatenated two or more complete JSON objects in a single
 /// arguments payload (e.g. `{"a":1}{"b":2}`). Returns the objects only when `>= 2`
 /// complete JSON objects consume the entire trimmed input without trailing garbage.
+pub(crate) fn split_concatenated_guarded(
+    text: &str,
+    max_bytes: usize,
+    max_items: usize,
+    guard: Option<&MemoryGuard>,
+) -> Vec<Value> {
+    rhai_guard::parse_bounded_json_objects(text, max_bytes, MAX_JSON_NODES, max_items, guard)
+}
+
+#[cfg(test)]
 pub(crate) fn split_concatenated(text: &str, max_bytes: usize, max_items: usize) -> Vec<Value> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > max_bytes || !trimmed.starts_with('{') {
-        return Vec::new();
-    }
-    let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
-    let mut objects = Vec::new();
-    for item in &mut stream {
-        match item {
-            Ok(Value::Object(map)) => {
-                if objects.len() >= max_items {
-                    return Vec::new();
-                }
-                objects.push(Value::Object(map));
-            }
-            _ => return Vec::new(),
-        }
-    }
-    if objects.len() >= 2 && trimmed[stream.byte_offset()..].trim().is_empty() {
-        objects
-    } else {
-        Vec::new()
-    }
+    split_concatenated_guarded(text, max_bytes, max_items, None)
 }
 
 /// Strips a single outer markdown code fence (e.g. ```` ```json\n...\n``` ````)

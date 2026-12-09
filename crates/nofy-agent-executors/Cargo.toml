@@ -10,7 +10,7 @@ default = []
 rhai = []
 
 [dependencies]
-nofy-agent-runtime = { path = "../nofy-agent-runtime" }
+nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["rhai-guard"] }
 nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
 async-trait = { workspace = true }

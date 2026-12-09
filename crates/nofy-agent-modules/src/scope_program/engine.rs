@@ -1,10 +1,9 @@
 use super::{Program, invalid};
-use nofy_agent_runtime::{Error, RunContext};
-use rhai::packages::{
-    ArithmeticPackage, BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage,
-    BasicMathPackage, BasicStringPackage, LogicPackage, MoreStringPackage, Package,
+use nofy_agent_runtime::{
+    Error, RunContext,
+    rhai_guard::{self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES, MemoryGuard},
 };
-use rhai::{Dynamic, Engine, OptimizationLevel};
+use rhai::{Dynamic, Engine, EvalAltResult, OptimizationLevel};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,79 +14,94 @@ use std::{
 };
 
 const AST_CACHE_CAPACITY: usize = 128;
+const MAX_ARRAY_SIZE: usize = 4096;
+const MAX_MAP_SIZE: usize = 4096;
 
-rhai::def_package! {
-    PureCorePackage(lib) :
-        ArithmeticPackage,
-        BasicMathPackage,
-        LogicPackage,
-        BasicStringPackage,
-        MoreStringPackage,
-        BasicIteratorPackage,
-        BasicArrayPackage,
-        BasicMapPackage,
-        BasicFnPackage
-    {}
+#[derive(Clone, Copy)]
+enum Terminal {
+    Cancelled,
+    Timeout,
+    MemoryLimit,
 }
 
 type AstCacheEntry = (([u8; 32], u64), Rc<rhai::AST>);
 
 thread_local! {
-    static PURE_CORE_PACKAGE: PureCorePackage = PureCorePackage::new();
     static AST_CACHE: RefCell<VecDeque<AstCacheEntry>> =
         const { RefCell::new(VecDeque::new()) };
 }
 
 fn engine(program: &Program, context: &RunContext) -> Engine {
-    // Standard/LanguageCore packages include blocking sleep; the time package
-    // exposes an ambient clock. Install only the explicit pure capability set.
+    // Raw engine + shared pure core whitelist (excludes sleep & ambient wall clock).
     let mut engine = Engine::new_raw();
-    PURE_CORE_PACKAGE.with(|package| {
-        package.register_into_engine(&mut engine);
-    });
+    rhai_guard::register_pure_core(&mut engine);
     engine
         .set_optimization_level(OptimizationLevel::None)
         .set_max_operations(program.limits.max_operations)
-        .set_max_call_levels(32)
+        .set_max_call_levels(MAX_CALL_LEVELS)
         .set_max_expr_depths(64, 32)
-        .set_max_string_size(
-            program
-                .limits
-                .max_input_bytes
-                .max(program.limits.max_output_bytes),
-        )
-        .set_max_array_size(4096)
-        .set_max_map_size(4096)
         .set_max_variables(256)
         .set_max_functions(128)
         .set_max_modules(0);
+    let guard = MemoryGuard::new(MAX_EVAL_MEMORY_BYTES);
+    rhai_guard::install(
+        &mut engine,
+        program
+            .limits
+            .max_input_bytes
+            .max(program.limits.max_output_bytes),
+        MAX_ARRAY_SIZE,
+        MAX_MAP_SIZE,
+        guard.clone(),
+    );
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine.disable_symbol("eval");
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
     let cancel = context.cancel.clone();
     let deadline = Instant::now() + Duration::from_millis(program.limits.timeout_ms);
+    let progress_guard = guard.clone();
     engine.on_progress(move |_| {
-        (cancel.is_cancelled() || Instant::now() >= deadline)
-            .then(|| Dynamic::from("scope_program_stopped"))
+        if cancel.is_cancelled() {
+            Some(Dynamic::from(Terminal::Cancelled))
+        } else if progress_guard.is_exceeded() {
+            Some(Dynamic::from(Terminal::MemoryLimit))
+        } else if Instant::now() >= deadline {
+            Some(Dynamic::from(Terminal::Timeout))
+        } else {
+            None
+        }
     });
     let parse_limit = program.limits.max_input_bytes;
+    let parse_guard = guard.clone();
     engine.register_fn(
         "json_parse",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            if text.len() > parse_limit {
-                return Err("scope JSON byte limit".into());
-            }
-            let value: Value = serde_json::from_str(text).map_err(|_| "invalid JSON")?;
+            let value = rhai_guard::parse_bounded_json(
+                text,
+                parse_limit,
+                MAX_JSON_NODES,
+                Some(&parse_guard),
+            )
+            .map_err(|err| {
+                if err.is_limit {
+                    parse_guard.trip()
+                } else {
+                    "invalid JSON".into()
+                }
+            })?;
             super::json::dynamic(&value, parse_limit)
         },
     );
     let json_limit = program.limits.max_input_bytes;
+    let string_guard = guard.clone();
     engine.register_fn(
         "json_string",
         move |value: Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
-            serde_json::to_string(&super::json::value(&value, json_limit)?)
-                .map_err(|_| "invalid JSON value".into())
+            let out = serde_json::to_string(&super::json::value(&value, json_limit)?)
+                .map_err(|_| "invalid JSON value")?;
+            string_guard.charge_alloc(out.len())?;
+            Ok(out)
         },
     );
     engine.register_fn(
@@ -283,7 +297,27 @@ pub(super) fn evaluate(
     if context.cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let result = result.map_err(|_| invalid("scope program failed or exceeded its limits"))?;
+    let result = result.map_err(|error| {
+        let mut root = &*error;
+        while let EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
+        | EvalAltResult::ErrorInModule(_, inner, _) = root
+        {
+            root = inner;
+        }
+        if let EvalAltResult::ErrorTerminated(value, _) = root
+            && let Some(terminal) = value.clone().try_cast::<Terminal>()
+        {
+            return match terminal {
+                Terminal::Cancelled => Error::Cancelled,
+                Terminal::Timeout => invalid("scope program timed out"),
+                Terminal::MemoryLimit => invalid("scope program exceeded 16 MiB memory limit"),
+            };
+        }
+        if matches!(root, EvalAltResult::ErrorDataTooLarge(..)) {
+            return invalid("scope program exceeded 16 MiB memory limit");
+        }
+        invalid("scope program failed or exceeded its limits")
+    })?;
     super::json::value(&result, program.limits.max_output_bytes)
         .map_err(|_| invalid("scope result is not bounded JSON"))
 }
@@ -329,6 +363,61 @@ mod tests {
         );
         let result = evaluate(&bomb, serde_json::json!({}), &RunContext::default());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn wall_clock_timeout_and_compound_16_mib_memory_cap_reject_hostile_scope_programs() {
+        let mut looping = sample_program(
+            "fn scope(input) { try { loop {} } catch (e) { #{kind: \"admit\", allowed: true} } }",
+        );
+        looping.limits.max_operations = 10_000_000;
+        looping.limits.timeout_ms = 25;
+        let started = Instant::now();
+        let err = evaluate(&looping, serde_json::json!({}), &RunContext::default()).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut multi_var =
+            String::from("fn scope(input) { let seed = \"x\"; for n in 0..20 { seed += seed; }\n");
+        for n in 0..24 {
+            multi_var.push_str(&format!("let v{n} = seed + \"{n}\";\n"));
+        }
+        multi_var.push_str("#{kind: \"admit\", allowed: true} }");
+
+        for (label, source) in [
+            ("multi_var", multi_var.as_str()),
+            (
+                "nested_array_x_string",
+                "fn scope(input) { let s = \"x\"; for i in 0..16 { s += s; } let a = []; for i in 0..1024 { a.push(s + i); } #{kind: \"admit\", allowed: true} }",
+            ),
+            (
+                "map_key_amplification",
+                "fn scope(input) { let k = \"x\"; for i in 0..16 { k += k; } let m = #{}; for i in 0..512 { m[k + i] = 1; } #{kind: \"admit\", allowed: true} }",
+            ),
+            (
+                "replace_bomb",
+                "fn scope(input) { let a = \"a\"; for i in 0..15 { a += a; } let b = \"x\"; for i in 0..15 { b += b; } a.replace(\"a\", b); #{kind: \"admit\", allowed: true} }",
+            ),
+            (
+                "chars_stream_pad",
+                "fn scope(input) { let s = \"x\"; for i in 0..20 { s += s; } let a = []; a.pad(4096, s.chars()); #{kind: \"admit\", allowed: true} }",
+            ),
+            (
+                "json_parse_dom_node_bomb",
+                "fn scope(input) { let s = \"0,\"; for i in 0..17 { s += s; } json_parse(\"[\" + s + \"0]\"); #{kind: \"admit\", allowed: true} }",
+            ),
+            (
+                "replace_char_char_4x",
+                "fn scope(input) { let s = \"a\"; for i in 0..20 { s += s; } s.replace('a', '😀'); #{kind: \"admit\", allowed: true} }",
+            ),
+        ] {
+            let mut program = sample_program(source);
+            program.limits.max_operations = 10_000_000;
+            program.limits.timeout_ms = 5_000;
+            let err =
+                evaluate(&program, serde_json::json!({}), &RunContext::default()).unwrap_err();
+            assert!(err.to_string().contains("memory limit"), "{label}: {err}");
+        }
     }
 
     #[test]

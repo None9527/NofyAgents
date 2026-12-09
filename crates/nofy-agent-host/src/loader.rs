@@ -6,7 +6,6 @@ pub mod code;
 pub(crate) mod confine;
 pub mod deployment;
 mod directories;
-mod evaluation;
 pub(crate) mod factories;
 mod helper;
 pub mod images;
@@ -58,7 +57,6 @@ pub struct Loader {
     pub(crate) memory_provider: Arc<memory::Provider>,
     pub memory_control: Arc<memory::control::MemoryControl>,
     scratch: PathBuf,
-    prompt_root: PathBuf,
     helper: helper::Helper,
     pub(crate) management_work: Arc<tokio::sync::Semaphore>,
     preparation_work: Arc<tokio::sync::Semaphore>,
@@ -101,7 +99,6 @@ impl Loader {
             #[cfg(target_os = "linux")]
             process_sessions: process_sessions::Manager::open(&root.join("process-sessions"))?,
             scratch: storage::directory(&root.join("scratch"))?,
-            prompt_root: storage::directory(&root.join("render"))?,
             memory,
             memory_provider,
             memory_control,
