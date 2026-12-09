@@ -26,8 +26,8 @@ pub use extension::EvalGateExtension;
 pub use policy::{PolicyPreflightReport, check_change_policy};
 pub use spec::{
     CaseAssertions, ChangePolicy, DIAGNOSIS_MAX_BYTES, EVAL_REPORT_PROTOCOL, EVAL_SPEC_PROTOCOL,
-    EvalCaseSpec, EvalRunRequest, EvalThresholds, GateAbortRequest, GatePromoteRequest,
-    HardRedlines, PromotionGateState, RelativeCostBounds, STDERR_TAIL_MAX_BYTES,
-    SandboxVerifierSpec, WorkspaceFixture,
+    EvalApprovalPolicy, EvalCaseSpec, EvalRunRequest, EvalThresholds, GateAbortRequest,
+    GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS, PromotionGateState,
+    RelativeCostBounds, STDERR_TAIL_MAX_BYTES, SandboxVerifierSpec, WorkspaceFixture,
 };
 pub use store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord};

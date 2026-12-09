@@ -74,9 +74,24 @@ pub trait EventSink: Send + Sync {
     ) -> Result<(), Error> {
         self.record(scope, event).await
     }
+    /// Flush any buffered streaming events to durable storage before a barrier
+    /// (stream end, checkpoint, cancellation, or run finish).
+    async fn flush(&self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub struct EventSinkBinding(pub Arc<dyn EventSink>);
+
+pub(crate) async fn flush_event_sink(context: &RunContext) -> Result<(), Error> {
+    if let Some(sink) = context
+        .capabilities
+        .get::<crate::events::EventSinkBinding>()
+    {
+        sink.0.flush().await?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

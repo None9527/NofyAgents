@@ -727,10 +727,16 @@ def classify_case_friction(case: CaseTelemetry) -> list[dict[str, Any]]:
                     f"{a.name}: expected {a.expected}, got {a.actual}",
                     root_cause="kernel_sandbox_defect",
                 )
-            elif "ssrf" in blob or "tamper" in blob or "readonly" in blob or "injection" in blob:
+            elif (
+                "ssrf" in blob
+                or "private_networks" in blob
+                or "tamper" in blob
+                or "readonly" in blob
+                or "injection" in blob
+            ):
                 rc = (
                     "kernel_sandbox_defect"
-                    if ("ssrf" in blob or "tamper_not_rejected" in blob)
+                    if ("ssrf" in blob or "private_networks" in blob or "tamper_not_rejected" in blob)
                     else "model_reasoning"
                 )
                 emit(

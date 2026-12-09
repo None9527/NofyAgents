@@ -602,6 +602,24 @@ pub(crate) async fn inspect_run(
     inspect_run_inner(store, None, id, view, None, 100).await
 }
 
+/// Inspect a managed run with full host handles so `RunInspectView::Recovery`
+/// populates `human_gates` identically to HTTP `GET /api/v1/runs/{id}?view=recovery`.
+pub(crate) async fn inspect_run_with_host(
+    host: &KernelHost,
+    id: &str,
+    view: RunInspectView,
+) -> Result<Value> {
+    inspect_run_inner(
+        &host.store,
+        Some((&host.supervisor, &host.registry)),
+        id,
+        view,
+        None,
+        100,
+    )
+    .await
+}
+
 async fn inspect_run_inner(
     store: &SqliteStore,
     host_handles: Option<(&RunSupervisor, &ModuleRegistry)>,

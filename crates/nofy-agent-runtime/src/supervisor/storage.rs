@@ -23,12 +23,43 @@ pub(in crate::supervisor) fn append_event(
     let cursor = u64::try_from(next_id).map_err(db_error)?;
     envelope.cursor = cursor;
     let payload = serde_json::to_string(&envelope).map_err(db_error)?;
-    tx.execute(
-        "INSERT INTO agent_runtime_events(id, root_id, payload) VALUES(?1, ?2, ?3)",
-        params![next_id, root_id, payload],
-    )
-    .map_err(db_error)?;
+    let mut statement = tx
+        .prepare_cached("INSERT INTO agent_runtime_events(id, root_id, payload) VALUES(?1, ?2, ?3)")
+        .map_err(db_error)?;
+    statement
+        .execute(params![next_id, root_id, payload])
+        .map_err(db_error)?;
     Ok(cursor)
+}
+
+pub(in crate::supervisor) fn append_events_batch(
+    tx: &rusqlite::Transaction<'_>,
+    root_id: &str,
+    envelopes: Vec<crate::events::EventEnvelope>,
+) -> Result<Vec<u64>, Error> {
+    if envelopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut next_id: i64 = tx
+        .query_row(NEXT_EVENT_ID_SQL, [], |row| row.get(0))
+        .map_err(db_error)?;
+    let mut cursors = Vec::with_capacity(envelopes.len());
+    let mut statement = tx
+        .prepare_cached("INSERT INTO agent_runtime_events(id, root_id, payload) VALUES(?1, ?2, ?3)")
+        .map_err(db_error)?;
+    for mut envelope in envelopes {
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| Error::Checkpoint("event cursor exhausted".into()))?;
+        let cursor = u64::try_from(next_id).map_err(db_error)?;
+        envelope.cursor = cursor;
+        let payload = serde_json::to_string(&envelope).map_err(db_error)?;
+        statement
+            .execute(params![next_id, root_id, payload])
+            .map_err(db_error)?;
+        cursors.push(cursor);
+    }
+    Ok(cursors)
 }
 
 pub(in crate::supervisor) fn append_unique_event(
@@ -91,6 +122,36 @@ pub(super) fn approval_is_open(tx: &rusqlite::Transaction<'_>, run: &str) -> Res
 mod status;
 
 impl SqliteStore {
+    /// Atomically persist an ordered batch of runtime events under the active lease
+    /// fence in a single SQLite write transaction.
+    pub(in crate::supervisor) async fn record_events_batch(
+        &self,
+        identity: &SupervisedIdentity,
+        events: Vec<(crate::events::EventScope, crate::agent::RunEvent, u64)>,
+    ) -> Result<Vec<u64>, Error> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let identity = identity.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &identity.lease, clock.now_ms())?;
+            let mut envelopes = Vec::with_capacity(events.len());
+            for (mut scope, event, timestamp_ms) in events {
+                scope.root_run_id = identity.run_id.clone();
+                envelopes.push(crate::events::EventEnvelope {
+                    version: 1,
+                    cursor: 0,
+                    timestamp_ms,
+                    scope,
+                    event,
+                });
+            }
+            append_events_batch(tx, &identity.run_id, envelopes)
+        })
+        .await
+    }
+
     /// Ordered, durable replay for an authorized root run. Tokens and controls
     /// use the same cursor; a disconnected live receiver cannot lose them.
     pub async fn events(

@@ -126,6 +126,33 @@
           "max_depth": 4
         },
         "description": "Shared root ledger limits. The child does not receive a fresh independent budget."
+      },
+      "retry": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "max_attempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "base_delay_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          },
+          "max_delay_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60000
+          }
+        },
+        "default": {
+          "max_attempts": 3,
+          "base_delay_ms": 500,
+          "max_delay_ms": 10000
+        },
+        "description": "Bounded exponential backoff retry policy for retryable model transport and service errors. Never retries non-retryable errors or exceeds budget ceilings."
       }
     }
   },
@@ -157,6 +184,9 @@
       "config": {
         "limits": {
           "$parameter": "/budget"
+        },
+        "retry": {
+          "$parameter": "/retry"
         }
       },
       "dependencies": {

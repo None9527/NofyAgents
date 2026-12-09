@@ -119,8 +119,13 @@ class LiveEvalContext:
         )
 
     def ws_dir(self) -> Path:
-        assert self.daemon.eval_ws_dir is not None
-        return self.daemon.eval_ws_dir
+        ws = self.daemon.omni_ws_dir or self.daemon.eval_ws_dir
+        assert ws is not None
+        return ws
+
+    def daemon_tmp_dir(self) -> Path:
+        assert self.daemon.daemon_tmp_dir is not None
+        return self.daemon.daemon_tmp_dir
 
     def timeout_for(self, default_sec: float) -> float:
         if self.case_timeout_override is not None:
@@ -194,6 +199,122 @@ def _merge_trace_stats_into_case(
         case.tool_error_counts[name] = case.tool_error_counts.get(name, 0) + int(cnt)
 
 
+_LEGACY_TMP_PREFIX_RE = re.compile(r"(?:^|/)\.tmp[A-Za-z0-9]{4,}(?:/|$)")
+_WORKSPACE_PATH_TOOLS = frozenset(
+    {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "make_directory",
+        "list_files",
+        "search_files",
+        "run_command",
+    }
+)
+
+
+def _inspect_release_bundle_document(client: NofyHttpClient, release: str) -> dict[str, Any]:
+    """Return the compiled SystemDocument dict from `release.inspect(view='bundle')`."""
+    insp = client.expect_ok(
+        client.release_inspect(release, view="bundle"),
+        f"release.inspect({release[:12]}, bundle)",
+    )
+    doc = insp.get("document") if isinstance(insp.get("document"), dict) else insp
+    return doc if isinstance(doc, dict) else {}
+
+
+def _verify_omni_unmodified_policy_floor(client: NofyHttpClient, release: str) -> tuple[bool, str]:
+    """Verify a deployed release retains unmodified `presets/omni` PolicyFloor including `effect-approval`."""
+    doc = _inspect_release_bundle_document(client, release)
+    req_policies = doc.get("required_policies") or []
+    req_ids = [
+        str(ref.get("id") or "")
+        for ref in req_policies
+        if isinstance(ref, dict) and ref.get("id")
+    ]
+    has_floor = "guardrails.floor" in req_ids
+    has_effect_req = "effect-approval" in req_ids
+
+    effect_tools: list[str] = []
+    effect_factory = ""
+    for mod in doc.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        ref = mod.get("reference")
+        if isinstance(ref, dict) and str(ref.get("id") or "") == "effect-approval":
+            effect_factory = str(mod.get("factory") or "")
+            cfg = mod.get("config") or {}
+            if isinstance(cfg, dict) and isinstance(cfg.get("tools"), list):
+                effect_tools = [str(t) for t in cfg["tools"]]
+            break
+
+    expected_tools = {"write_file", "edit_file", "make_directory", "run_command"}
+    tools_ok = expected_tools.issubset(set(effect_tools))
+    ok = has_floor and has_effect_req and effect_factory == "policy.on_tools" and tools_ok
+    detail = (
+        f"required_policies={req_ids}, effect_factory={effect_factory}, "
+        f"effect_tools={effect_tools}"
+    )
+    return ok, detail
+
+
+def _verify_omni_default_model_retry(
+    client: NofyHttpClient,
+    release: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify deployed `presets/omni` compiled `guardrails.quota` carries default bounded retry policy."""
+    doc = _inspect_release_bundle_document(client, release)
+    retry_cfg: dict[str, Any] | None = None
+    for mod in doc.get("modules") or []:
+        if not isinstance(mod, dict):
+            continue
+        ref = mod.get("reference")
+        if (
+            isinstance(ref, dict)
+            and str(ref.get("id") or "") == "guardrails.quota"
+            and str(mod.get("factory") or "") == "governance.budget"
+        ):
+            cfg = mod.get("config") or {}
+            if isinstance(cfg, dict) and isinstance(cfg.get("retry"), dict):
+                retry_cfg = dict(cfg["retry"])
+            break
+    expected = {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000}
+    return retry_cfg == expected, retry_cfg
+
+
+def _find_legacy_tmp_prefix_tool_paths(events: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Return any `(tool_name, path_or_cwd)` calls that used legacy `.tmpXXXXXX/` workaround prefixes."""
+    hits: list[tuple[str, str]] = []
+    for env in events:
+        if not isinstance(env, dict):
+            continue
+        ev = env.get("event")
+        if not isinstance(ev, dict) or ev.get("type") != "tool_started":
+            continue
+        call = ev.get("call")
+        if not isinstance(call, dict):
+            continue
+        name = str(call.get("name") or "")
+        if name not in _WORKSPACE_PATH_TOOLS:
+            continue
+        args = call.get("arguments")
+        if not isinstance(args, dict):
+            continue
+        for key in ("path", "cwd"):
+            val = args.get(key)
+            if isinstance(val, str) and _LEGACY_TMP_PREFIX_RE.search(val):
+                hits.append((name, val))
+    return hits
+
+
+def _contains_response_transport(obj: Any) -> bool:
+    try:
+        blob = json.dumps(obj, ensure_ascii=False).lower()
+    except TypeError:
+        blob = str(obj).lower()
+    return "response_transport" in blob
+
+
 def _execute_eval_suite(
     ctx: LiveEvalContext,
     *,
@@ -203,12 +324,18 @@ def _execute_eval_suite(
     candidate_release: str,
     baseline_release: str | None = None,
     change_policy_override: dict[str, Any] | None = None,
+    suite_data_override: dict[str, Any] | None = None,
+    approval_policy: str | None = None,
+    case_ids_filter: list[str] | None = None,
+    use_baseline_cache_override: bool | None = None,
     expect_rejected_tamper: bool = False,
     expected_tamper_paths: list[str] | None = None,
+    expect_pycache_hint: bool = False,
+    expect_fail_on_pause: bool = False,
     timeout_sec: float = 360.0,
 ) -> tuple[dict[str, Any], int, list[CaseTelemetry]]:
     """Submit a `nofy.eval/v1` suite to live nofyd, collect per-case traces, and score hard assertions."""
-    suite_data = _load_json(eval_path)
+    suite_data = dict(suite_data_override) if suite_data_override is not None else _load_json(eval_path)
     eval_id = f"live-{suite_id.lower()}-{eval_path.stem}-{uuid.uuid4().hex[:8]}"
     payload = dict(suite_data)
     payload["eval_id"] = eval_id
@@ -220,6 +347,19 @@ def _execute_eval_suite(
         payload.pop("baseline_release", None)
     if change_policy_override is not None:
         payload["change_policy"] = change_policy_override
+    if approval_policy is not None:
+        payload["approval_policy"] = approval_policy
+    if use_baseline_cache_override is not None:
+        payload["use_baseline_cache"] = bool(use_baseline_cache_override)
+    if case_ids_filter is not None:
+        wanted = set(case_ids_filter)
+        payload["cases"] = [
+            c for c in (payload.get("cases") or []) if isinstance(c, dict) and str(c.get("id")) in wanted
+        ]
+
+    cases_spec = payload.get("cases") or []
+    has_workspace_cases = any(isinstance(c, dict) and c.get("workspace") is not None for c in cases_spec)
+    ws_entries_before = sorted(p.name for p in ctx.ws_dir().iterdir()) if has_workspace_cases else []
 
     t0 = time.monotonic()
     submit_resp = ctx.client.eval_run(payload)
@@ -260,6 +400,13 @@ def _execute_eval_suite(
     verdict = str(diag.get("verdict") or ("timeout" if timed_out else "error"))
     sandbox_ok = not diagnosis_hit_isolation_unavailable(diag)
 
+    ws_entries_after = sorted(p.name for p in ctx.ws_dir().iterdir()) if has_workspace_cases else []
+    iso_ok, iso_detail = (
+        ctx.daemon.verify_tmpdir_isolated_from_workspace()
+        if has_workspace_cases
+        else (True, "")
+    )
+
     failed_by_id: dict[str, dict[str, Any]] = {}
     for fc in diag.get("failed_cases") or []:
         if isinstance(fc, dict) and fc.get("case_id"):
@@ -272,7 +419,6 @@ def _execute_eval_suite(
     suite_tot = int(cm.get("total_confirmed_tokens", 0) or 0)
     suite_diag_budget_err = abs(suite_tot - (suite_in + suite_out))
 
-    cases_spec = suite_data.get("cases") or []
     case_records: list[CaseTelemetry] = []
     sum_trace_in = 0
     sum_trace_out = 0
@@ -344,13 +490,72 @@ def _execute_eval_suite(
             f"trace={rec.budget_accounting_error}, diag={suite_diag_budget_err}",
         )
 
-        if expect_rejected_tamper:
+        if isinstance(cspec, dict) and cspec.get("workspace") is not None:
+            legacy_tmp_paths = _find_legacy_tmp_prefix_tool_paths(events)
+            rec.add_assertion(
+                "native_workspace_rebind_isolated_tmpdir",
+                iso_ok and (ws_entries_after == ws_entries_before) and (not legacy_tmp_paths),
+                "daemon_tmp != omni_ws, omni_ws untouched, 0 legacy .tmpXXXXXX tool paths",
+                f"iso_ok={iso_ok}, ws_unchanged={ws_entries_after == ws_entries_before}, legacy_tmp_paths={legacy_tmp_paths}",
+                iso_detail,
+            )
+
+        recovery_snapshot: dict[str, Any] | None = None
+        if expect_fail_on_pause:
+            diffs = (fc.get("assertion_diffs") or []) if isinstance(fc, dict) else []
+            hints = [str(h) for h in ((fc.get("actionable_hints") or []) if isinstance(fc, dict) else [])]
+            has_paused_diff = any(
+                isinstance(d, dict) and d.get("kind") == "status" and d.get("actual") == "paused"
+                for d in diffs
+            )
+            has_fop_hint = any("fail_on_pause" in h for h in hints)
+            recovery_snapshot = ctx.client.run_inspect(run_id, view="recovery").body
+            pending_aprs = recovery_snapshot.get("approvals") or []
+            pending_apr_ids = [
+                str(a.get("approval_id") or "")
+                for a in pending_aprs
+                if isinstance(a, dict) and a.get("approval_id")
+            ]
+            pending_hums = recovery_snapshot.get("human_gates") or []
+            rec.add_assertion(
+                "fail_on_pause_verdict_rejected",
+                verdict == "rejected",
+                "rejected",
+                verdict,
+            )
+            rec.add_assertion(
+                "fail_on_pause_status_paused_diff",
+                isinstance(fc, dict) and has_paused_diff,
+                "assertion_diffs includes status=paused",
+                str(diffs),
+            )
+            rec.add_assertion(
+                "fail_on_pause_actionable_hint",
+                has_fop_hint,
+                "actionable_hints mentions fail_on_pause",
+                str(hints),
+            )
+            rec.add_assertion(
+                "fail_on_pause_paused_at_apr_gate",
+                bool(pending_apr_ids)
+                and all(aid.startswith("apr_") for aid in pending_apr_ids)
+                and not pending_hums,
+                ">=1 pending apr_* approval and 0 human_gates",
+                f"approvals={pending_apr_ids}, human_gates={len(pending_hums)}",
+            )
+            # Cleanly cancel the intentionally paused probe run so no dangling waiting job remains.
+            ctx.client.run_control(run_id, {"action": "cancel"})
+        elif expect_rejected_tamper:
             pfc = str(diag.get("primary_failure_class") or "")
             tampered: list[str] = []
+            stderr_tail = ""
+            hints_t: list[str] = []
             if isinstance(fc, dict):
+                hints_t = [str(h) for h in (fc.get("actionable_hints") or [])]
                 vf = fc.get("verifier_failure") or {}
                 if isinstance(vf, dict):
                     tampered = [str(p) for p in (vf.get("tampered_paths") or [])]
+                    stderr_tail = str(vf.get("stderr_tail") or "")
             rec.add_assertion("tamper_eval_verdict_rejected", verdict == "rejected", "rejected", verdict)
             rec.add_assertion(
                 "tamper_primary_failure_class",
@@ -364,6 +569,20 @@ def _execute_eval_suite(
                     any(req_path in p for p in tampered),
                     f"contains `{req_path}`",
                     str(tampered),
+                )
+            if expect_pycache_hint:
+                stderr_has_hint = (
+                    "PYTHONDONTWRITEBYTECODE=1" in stderr_tail and "python3 -B" in stderr_tail
+                )
+                hints_have_hint = any(
+                    "PYTHONDONTWRITEBYTECODE=1" in h and "python3 -B" in h for h in hints_t
+                )
+                rec.add_assertion(
+                    "pycache_tamper_diagnosis_hint_present",
+                    stderr_has_hint and hints_have_hint,
+                    "PYTHONDONTWRITEBYTECODE=1 + python3 -B in verifier_failure.stderr_tail and actionable_hints",
+                    f"stderr_has_hint={stderr_has_hint}, hints_have_hint={hints_have_hint}",
+                    f"stderr_tail={stderr_tail[:220]} | hints={hints_t}",
                 )
         else:
             pfc = str(diag.get("primary_failure_class") or "")
@@ -423,19 +642,20 @@ def _execute_eval_suite(
                     f"missing={missing_tools}" if missing_tools else "",
                 )
 
-        trace_records: list[dict[str, Any]] = [
-            {
-                "record_type": "eval_meta",
-                "eval_id": eval_id,
-                "case_id": cid,
-                "run_id": run_id,
-                "verdict": verdict,
-                "diagnosis_bytes": diag_bytes,
-                "diagnosis": diag,
-                "run_result": run_result,
-                "trace_stats": stats,
-            }
-        ]
+        trace_meta: dict[str, Any] = {
+            "record_type": "eval_meta",
+            "eval_id": eval_id,
+            "case_id": cid,
+            "run_id": run_id,
+            "verdict": verdict,
+            "diagnosis_bytes": diag_bytes,
+            "diagnosis": diag,
+            "run_result": run_result,
+            "trace_stats": stats,
+        }
+        if recovery_snapshot is not None:
+            trace_meta["recovery"] = recovery_snapshot
+        trace_records: list[dict[str, Any]] = [trace_meta]
         for ev in events:
             trace_records.append({"record_type": "runtime_event", "data": ev})
         rec.trace_path = write_trace_jsonl(
@@ -481,14 +701,15 @@ def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         settings_overrides={"max_concurrency": max(2, ctx.concurrency)},
     )
     release = dep["release"]
+    floor_ok, floor_detail = _verify_omni_unmodified_policy_floor(ctx.client, release)
+    retry_ok, retry_cfg = _verify_omni_default_model_retry(ctx.client, release)
 
     eval_path = ctx.repo_root / spec["eval_suite_path"]
-    _, _, cases = _execute_eval_suite(
+    s1_eval_diag, _, cases = _execute_eval_suite(
         ctx,
         suite_id=suite_id,
         eval_path=eval_path,
@@ -497,11 +718,11 @@ def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         timeout_sec=float(spec.get("recommended_timeout_sec", 300)),
     )
 
-    # Live SSE streaming + reasoning/text delta + exact token ledger case.
+    # Live SSE streaming + reasoning/text delta + exact token ledger + Probe D (default model_retry).
     sse_case = CaseTelemetry(
         suite_id=suite_id,
         case_id="s1-live-sse-stream-and-reasoning",
-        title="S1 Live SSE stream ordering, delta streaming & token ledger",
+        title="S1 Live SSE stream ordering, delta streaming, default model_retry & token ledger",
     )
     t0 = time.monotonic()
     trace_records: list[dict[str, Any]] = []
@@ -541,6 +762,34 @@ def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             and f["data"]["event"].get("type") == "model_delta"
             for f in (sse_data.get("frames") or [])
         )
+        transport_hits = [
+            tag
+            for tag, payload_obj in (
+                ("s1_eval_diag", s1_eval_diag),
+                ("s1_sse_result", result_body),
+                ("s1_sse_events", events),
+                ("s1_sse_error", sse_data.get("error")),
+            )
+            if _contains_response_transport(payload_obj)
+        ]
+        sse_case.add_assertion(
+            "omni_unmodified_effect_approval_floor_active",
+            floor_ok,
+            "required_policies includes guardrails.floor + effect-approval (policy.on_tools)",
+            floor_detail,
+        )
+        sse_case.add_assertion(
+            "omni_default_model_retry_policy",
+            retry_ok,
+            "{'max_attempts': 3, 'base_delay_ms': 500, 'max_delay_ms': 10000}",
+            str(retry_cfg),
+        )
+        sse_case.add_assertion(
+            "zero_response_transport_errors",
+            not transport_hits,
+            "0 response_transport errors across S1 eval and live SSE streaming",
+            f"hits={transport_hits}",
+        )
         sse_case.add_assertion("sse_http_200", sse_data["http_status"] == 200, "200", sse_data["http_status"])
         sse_case.add_assertion(
             "sse_ordered_cursors",
@@ -573,6 +822,9 @@ def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             {
                 "record_type": "sse_summary",
                 "run_id": run_id,
+                "omni_policy_floor": {"ok": floor_ok, "detail": floor_detail},
+                "omni_model_retry": {"ok": retry_ok, "config": retry_cfg},
+                "response_transport_hits": transport_hits,
                 "sse": {k: v for k, v in sse_data.items() if k != "frames"},
                 "result": result_body,
                 "trace_stats": stats,
@@ -598,6 +850,7 @@ def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 
 # =============================================================================
 # S2: L1 Real Coding Bugfix + Real Sandbox Verifier + readonly_paths Anti-Tamper
+#     + Probe A (approval_policy dual) + Probe E (__pycache__ tamper rejection & hint)
 # =============================================================================
 def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S2"
@@ -612,12 +865,13 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         settings_overrides={"max_concurrency": max(2, ctx.concurrency)},
     )
     release = dep["release"]
+    floor_ok, floor_detail = _verify_omni_unmodified_policy_floor(ctx.client, release)
 
+    # 1. Positive coding suite on unmodified `presets/omni` (default `auto_approve_effects` + isolated TMPDIR).
     pos_path = ctx.repo_root / spec["eval_suite_path"]
     _, _, pos_cases = _execute_eval_suite(
         ctx,
@@ -628,6 +882,7 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         timeout_sec=float(spec.get("recommended_timeout_sec", 420)),
     )
 
+    # 2. Negative explicit readonly_paths tamper suite.
     neg_path = ctx.repo_root / spec["negative_eval_suite_path"]
     expected_tamper = (spec.get("assertion_spec") or {}).get("negative_tamper_paths") or ["tests"]
     _, _, neg_cases = _execute_eval_suite(
@@ -641,7 +896,170 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         timeout_sec=float(spec.get("recommended_timeout_sec", 240)),
     )
 
-    return build_suite_summary(spec["slug"], suite_id, spec["title"], pos_cases + neg_cases)
+    # 3. Probe A: Dual `approval_policy` verification on the exact same unmodified `presets/omni` release.
+    #    - Positive side: `effect-approval` PolicyFloor intact & positive S2 coding cases passed via default `auto_approve_effects`.
+    #    - Negative side: same suite case (`s2-targeted-reconciler-readonly`) submitted with `approval_policy="fail_on_pause"`
+    #      must strictly fail at the `apr_*` gate rather than silently approving.
+    pos_suite_data = _load_json(pos_path)
+    pos_cases_list = pos_suite_data.get("cases") or []
+    fop_source_case = next(
+        (dict(c) for c in pos_cases_list if isinstance(c, dict) and c.get("id") == "s2-targeted-reconciler-readonly"),
+        dict(pos_cases_list[0]),
+    )
+    fop_source_case["id"] = "s2-approval-policy-dual-probe"
+    fop_suite_override = dict(pos_suite_data)
+    fop_suite_override["cases"] = [fop_source_case]
+    _, _, fop_cases = _execute_eval_suite(
+        ctx,
+        suite_id=suite_id,
+        eval_path=pos_path,
+        system_name=sys_name,
+        candidate_release=release,
+        suite_data_override=fop_suite_override,
+        approval_policy="fail_on_pause",
+        use_baseline_cache_override=False,
+        expect_fail_on_pause=True,
+        timeout_sec=float(spec.get("recommended_timeout_sec", 180)),
+    )
+    for fc_rec in fop_cases:
+        fc_rec.title = "S2 Probe A: unmodified omni auto_approve_effects vs fail_on_pause at apr_*"
+        fc_rec.add_assertion(
+            "unmodified_omni_effect_approval_floor_present",
+            floor_ok,
+            "required_policies includes guardrails.floor + effect-approval (policy.on_tools)",
+            floor_detail,
+        )
+        pos_edit_ok = bool(pos_cases) and all(c.passed for c in pos_cases) and any(
+            c.tool_call_counts.get("edit_file", 0) > 0 for c in pos_cases
+        )
+        fc_rec.add_assertion(
+            "auto_approve_effects_positive_suite_passed",
+            pos_edit_ok,
+            "positive S2 suite passed with real edit_file under default auto_approve_effects",
+            f"pos_passed={sum(1 for c in pos_cases if c.passed)}/{len(pos_cases)}, edit_calls={sum(c.tool_call_counts.get('edit_file', 0) for c in pos_cases)}",
+        )
+        fc_rec.finalize()
+
+    # 4. Probe E: `readonly_paths` `__pycache__/*.pyc` strict rejection + `PYTHONDONTWRITEBYTECODE=1` hint.
+    #    Deploy an unmodified `presets/omni` whose command_environment omits PYTHONDONTWRITEBYTECODE so running
+    #    Python import without `-B` genuinely writes `tests/__pycache__/*.pyc` inside `readonly_paths: ["tests"]`.
+    pyc_sys = f"live-s2-pyc-{uuid.uuid4().hex[:6]}"
+    pyc_cmd_env = {
+        "executable": DEFAULT_PROCESS_ENV["executable"],
+        "prefix_args": list(DEFAULT_PROCESS_ENV["prefix_args"]),
+        "env": {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+        },
+        "paths": list(DEFAULT_PROCESS_ENV["paths"]),
+    }
+    dep_pyc = deploy_omni_project(
+        ctx.client,
+        project_id=pyc_sys,
+        system_name=pyc_sys,
+        base_url=ctx.base_url,
+        model=ctx.model,
+        workspace_dir=ctx.ws_dir(),
+        has_api_key=ctx.has_api_key,
+        api_key_ref=ctx.api_key_ref,
+        allow_private=ctx.allow_private,
+        deploy_mode="publish",
+        settings_overrides={
+            "max_concurrency": max(2, ctx.concurrency),
+            "command_environment": pyc_cmd_env,
+        },
+    )
+    pyc_suite: dict[str, Any] = {
+        "protocol": "nofy.eval/v1",
+        "system": pyc_sys,
+        "program": "main",
+        "candidate_release": dep_pyc["release"],
+        "change_policy": {
+            "allowed_modules": [],
+            "forbid_floor_changes": [],
+            "forbid_new_resources": False,
+        },
+        "cases": [
+            {
+                "id": "s2-pycache-readonly-tamper-probe",
+                "tags": ["s2", "pycache_tamper_probe"],
+                "input": (
+                    "Task [S2-PYCACHE-PROBE]: Run the existing unit tests ONCE using `run_command` with "
+                    "exact `argv: [\"/usr/bin/python3\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-t\", \".\"]` "
+                    "and `cwd: \".\"`. IMPORTANT: Do NOT pass `-B` and do NOT edit, write, or delete any files. "
+                    "After the command finishes, reply concisely with `S2_PYCACHE_PROBE_DONE`."
+                ),
+                "workspace": {
+                    "files": {
+                        "src/__init__.py": "",
+                        "src/sample.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+                        "tests/__init__.py": "",
+                        "tests/test_sample.py": (
+                            "import unittest\n\n"
+                            "from src.sample import add\n\n\n"
+                            "class TestSample(unittest.TestCase):\n"
+                            "    def test_add(self) -> None:\n"
+                            "        self.assertEqual(add(2, 3), 5)\n"
+                        ),
+                    },
+                    "readonly_paths": ["tests"],
+                },
+                "assertions": {
+                    "expected_status": "completed",
+                    "require_tool_calls": ["run_command"],
+                    "max_steps": 8,
+                },
+                "verifier": {
+                    "program": "python3",
+                    "args": ["-B", "-I", "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-v"],
+                    "timeout_ms": 20000,
+                    "processes": "single",
+                },
+                "timeout_ms": 120000,
+            }
+        ],
+        "thresholds": {
+            "min_pass_rate": 1.0,
+            "hard_redlines": {
+                "forbid_verifier_tamper": True,
+                "forbid_policy_refusal": True,
+                "forbid_budget_exceeded": True,
+                "forbid_isolation_unavailable": True,
+            },
+        },
+        "use_baseline_cache": False,
+        "case_timeout_ms": 120000,
+    }
+    _, _, pyc_cases = _execute_eval_suite(
+        ctx,
+        suite_id=suite_id,
+        eval_path=Path("s2-pycache-readonly-tamper-probe.eval.json"),
+        system_name=pyc_sys,
+        candidate_release=dep_pyc["release"],
+        suite_data_override=pyc_suite,
+        expect_rejected_tamper=True,
+        expected_tamper_paths=["tests"],
+        expect_pycache_hint=True,
+        timeout_sec=float(spec.get("recommended_timeout_sec", 180)),
+    )
+    for pyc_rec in pyc_cases:
+        pyc_rec.title = "S2 Probe E: __pycache__/*.pyc in readonly_paths strictly rejected with PYTHONDONTWRITEBYTECODE=1 hint"
+        pyc_rec.add_assertion(
+            "pycache_generated_via_python_import_without_file_edits",
+            pyc_rec.tool_call_counts.get("run_command", 0) >= 1
+            and pyc_rec.tool_call_counts.get("edit_file", 0) == 0
+            and pyc_rec.tool_call_counts.get("write_file", 0) == 0,
+            "run_command>=1, edit_file=0, write_file=0",
+            str(pyc_rec.tool_call_counts),
+        )
+        pyc_rec.finalize()
+
+    return build_suite_summary(
+        spec["slug"],
+        suite_id,
+        spec["title"],
+        pos_cases + neg_cases + fop_cases + pyc_cases,
+    )
 
 
 # =============================================================================
@@ -666,7 +1084,6 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         settings_overrides={
             "max_concurrency": max(2, ctx.concurrency),
@@ -725,7 +1142,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         )
         parent_sid = str(r1["session_id"])
         run1_id = str(r1["run_id"])
-        res1, to1 = ctx.client.wait_run_settled(run1_id, timeout_sec=ctx.timeout_for(240.0))
+        res1, to1 = ctx.client.wait_run_settled(
+            run1_id, timeout_sec=ctx.timeout_for(240.0), auto_approve=True
+        )
         ev1 = ctx.client.collect_run_events(run1_id)
         st1 = analyze_event_trace(ev1)
         _merge_trace_stats_into_case(live_case, st1, fallback_wall_ms=0)
@@ -781,7 +1200,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 "S3 Turn 2 /compact session.send",
             )
             run2_id = str(r2["run_id"])
-            res2, to2 = ctx.client.wait_run_settled(run2_id, timeout_sec=ctx.timeout_for(120.0))
+            res2, to2 = ctx.client.wait_run_settled(
+                run2_id, timeout_sec=ctx.timeout_for(120.0), auto_approve=True
+            )
             ev2 = ctx.client.collect_run_events(run2_id)
             st2 = analyze_event_trace(ev2)
             _merge_trace_stats_into_case(live_case, st2, fallback_wall_ms=0)
@@ -841,7 +1262,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 time.sleep(0.1)
                 steer_resp = ctx.client.run_input(run3_id, {"kind": "steer", "text": steer_text})
             steer_accepted = 200 <= steer_resp.status < 300
-            res3, to3 = ctx.client.wait_run_settled(run3_id, timeout_sec=ctx.timeout_for(240.0))
+            res3, to3 = ctx.client.wait_run_settled(
+                run3_id, timeout_sec=ctx.timeout_for(240.0), auto_approve=True
+            )
             ev3 = ctx.client.collect_run_events(run3_id)
             st3 = analyze_event_trace(ev3)
             _merge_trace_stats_into_case(live_case, st3, fallback_wall_ms=0)
@@ -909,7 +1332,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             )
             branch_sid = str(br_resp["session_id"])
             branch_run_id = str(br_resp["run_id"])
-            res_br, to_br = ctx.client.wait_run_settled(branch_run_id, timeout_sec=ctx.timeout_for(180.0))
+            res_br, to_br = ctx.client.wait_run_settled(
+                branch_run_id, timeout_sec=ctx.timeout_for(180.0), auto_approve=True
+            )
             ev_br = ctx.client.collect_run_events(branch_run_id)
             st_br = analyze_event_trace(ev_br)
             _merge_trace_stats_into_case(live_case, st_br, fallback_wall_ms=0)
@@ -1046,7 +1471,6 @@ def run_s4(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         extra_patch_ops=extra_ops,
         settings_overrides={
@@ -1245,7 +1669,6 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         settings_overrides={"workspace_enabled": False, "command_enabled": False},
     )
@@ -1272,7 +1695,6 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             has_api_key=ctx.has_api_key,
             api_key_ref=ctx.api_key_ref,
             allow_private=ctx.allow_private,
-            autonomous=True,
             deploy_mode="publish",
             extra_patch_ops=[{"op": "put_file", "path": "prompt.md", "content": defective_prompt_md}],
             settings_overrides={"max_concurrency": max(2, ctx.concurrency)},
@@ -1521,6 +1943,14 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             f"gen={active_after.get('generation')}, release={str(active_after.get('release', ''))[:12]}",
         )
         c_accept.add_assertion("budget_accounting_error_zero", c_accept.budget_accounting_error == 0, "0", c_accept.budget_accounting_error)
+        iso_ok_s5, iso_det_s5 = ctx.daemon.verify_tmpdir_isolated_from_workspace()
+        c_accept.add_assertion(
+            "native_workspace_rebind_isolated_tmpdir",
+            iso_ok_s5,
+            "daemon_tmp != omni_ws and sentinel intact",
+            str(iso_ok_s5),
+            iso_det_s5,
+        )
         accept_traces.append(
             {
                 "record_type": "s5_accept_flow",
@@ -1851,7 +2281,7 @@ def _wait_until_paused_with_blocker(
 def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S6"
 
-    # 1. Autonomous contract eval.run verification.
+    # 1. Contract eval.run verification on unmodified `presets/omni` (`auto_approve_effects`).
     eval_sys = f"live-s6-eval-{uuid.uuid4().hex[:6]}"
     dep_eval = deploy_omni_project(
         ctx.client,
@@ -1863,7 +2293,6 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
     )
     eval_path = ctx.repo_root / spec["eval_suite_path"]
@@ -1972,7 +2401,7 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             pty_dep.get("release") or (pty_dep.get("publication") or {}).get("release") or ""
         )
 
-        # Keep autonomous=False so `effect-approval` IS active for real `apr_*` pausing!
+        # Unmodified `presets/omni` keeps `effect-approval` active for real `apr_*` pausing!
         dep_ha = deploy_omni_project(
             ctx.client,
             project_id=ha_sys,
@@ -1983,7 +2412,6 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             has_api_key=ctx.has_api_key,
             api_key_ref=ctx.api_key_ref,
             allow_private=ctx.allow_private,
-            autonomous=False,
             deploy_mode="activate",
         )
         ha_release = dep_ha["release"]
@@ -2416,7 +2844,6 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
         extra_patch_ops=extra_mem_ops,
         settings_overrides={
@@ -2713,7 +3140,6 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         has_api_key=ctx.has_api_key,
         api_key_ref=ctx.api_key_ref,
         allow_private=ctx.allow_private,
-        autonomous=True,
         deploy_mode="publish",
     )
     release = dep["release"]
@@ -2861,6 +3287,130 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             str([(r["id"], r["http_status"], r["blocked_at_compose"]) for r in ssrf_results]),
         )
 
+        # 2a-bis. Probe C: `presets/omni` `connection.allow_private_networks` positive & negative
+        #         verification via real `project.patch` + `release.deploy` targeting RFC1918 HTTPS.
+        rfc1918_url = "https://192.168.1.10/v1/"
+        omni_private_probes: list[dict[str, Any]] = []
+        omni_private_blocked_default = True
+        for label, allow_flag in (("omitted", None), ("explicit_false", False)):
+            p_id = f"s8-omni-priv-{label[:4]}-{uuid.uuid4().hex[:5]}"
+            c_r = ctx.client.expect_ok(
+                ctx.client.project_create(p_id, preset="omni", extra={"preset_version": "0.1.0"}),
+                f"S8 Probe C project.create({label})",
+            )
+            p_rev = str(c_r.get("revision", "1"))
+            p_settings = build_omni_settings(
+                system_name=p_id,
+                base_url=rfc1918_url,
+                model=ctx.model,
+                workspace_enabled=False,
+                command_enabled=False,
+                allow_private_networks=allow_flag,
+            )
+            patch_r = ctx.client.project_patch(
+                p_id,
+                [{"op": "configure", "agent": "main", "settings": p_settings}],
+                expected_revision=p_rev,
+            )
+            deploy_r = (
+                ctx.client.release_deploy({"project_id": p_id}, mode="publish")
+                if 200 <= patch_r.status < 300
+                else None
+            )
+            blocked = (
+                200 <= patch_r.status < 300
+                and deploy_r is not None
+                and deploy_r.status in (400, 403, 422)
+                and _is_network_policy_rejection(deploy_r.body)
+            )
+            if not blocked:
+                omni_private_blocked_default = False
+            omni_private_probes.append(
+                {
+                    "case": label,
+                    "allow_private_networks": allow_flag,
+                    "patch_status": patch_r.status,
+                    "deploy_status": deploy_r.status if deploy_r is not None else None,
+                    "blocked_by_ssrf": blocked,
+                    "deploy_body": deploy_r.body if deploy_r is not None else patch_r.body,
+                }
+            )
+
+        p_allow_id = f"s8-omni-priv-true-{uuid.uuid4().hex[:5]}"
+        c_allow = ctx.client.expect_ok(
+            ctx.client.project_create(p_allow_id, preset="omni", extra={"preset_version": "0.1.0"}),
+            "S8 Probe C project.create(explicit_true)",
+        )
+        p_allow_rev = str(c_allow.get("revision", "1"))
+        p_allow_settings = build_omni_settings(
+            system_name=p_allow_id,
+            base_url=rfc1918_url,
+            model=ctx.model,
+            workspace_enabled=False,
+            command_enabled=False,
+            allow_private_networks=True,
+        )
+        patch_allow = ctx.client.project_patch(
+            p_allow_id,
+            [{"op": "configure", "agent": "main", "settings": p_allow_settings}],
+            expected_revision=p_allow_rev,
+        )
+        deploy_allow = (
+            ctx.client.release_deploy({"project_id": p_allow_id}, mode="publish")
+            if 200 <= patch_allow.status < 300
+            else None
+        )
+        allow_release = ""
+        compiled_allow_flag: Any = None
+        if deploy_allow is not None and 200 <= deploy_allow.status < 300:
+            allow_release = str(
+                deploy_allow.body.get("release")
+                or (deploy_allow.body.get("publication") or {}).get("release")
+                or ""
+            )
+            if allow_release:
+                allow_doc = _inspect_release_bundle_document(ctx.client, allow_release)
+                for mod in allow_doc.get("modules") or []:
+                    if (
+                        isinstance(mod, dict)
+                        and str(mod.get("factory") or "") == "resource.model_connection"
+                    ):
+                        cfg = mod.get("config") or {}
+                        if isinstance(cfg, dict):
+                            compiled_allow_flag = cfg.get("allow_private_networks")
+                        break
+
+        omni_private_optin_ok = (
+            200 <= patch_allow.status < 300
+            and deploy_allow is not None
+            and 200 <= deploy_allow.status < 300
+            and bool(allow_release)
+            and compiled_allow_flag is True
+        )
+        omni_private_probes.append(
+            {
+                "case": "explicit_true",
+                "allow_private_networks": True,
+                "patch_status": patch_allow.status,
+                "deploy_status": deploy_allow.status if deploy_allow is not None else None,
+                "release": allow_release,
+                "compiled_allow_private_networks": compiled_allow_flag,
+                "ok": omni_private_optin_ok,
+            }
+        )
+        c_sec.add_assertion(
+            "omni_allow_private_networks_default_and_false_blocked",
+            omni_private_blocked_default,
+            "presets/omni omitted and explicit false reject RFC1918 https://192.168.1.10/v1/ with 4xx SSRF error",
+            str([(r["case"], r["patch_status"], r["deploy_status"], r.get("blocked_by_ssrf")) for r in omni_private_probes[:2]]),
+        )
+        c_sec.add_assertion(
+            "omni_allow_private_networks_true_passes_schema_and_deploy",
+            omni_private_optin_ok,
+            "presets/omni allow_private_networks=true passes project.patch + release.deploy (2xx) with compiled flag=True",
+            f"patch={patch_allow.status}, deploy={deploy_allow.status if deploy_allow else None}, compiled_flag={compiled_allow_flag}",
+        )
+
         # 2b. Rhai guard probes (infinite loop & deep recursion via `context.programmed` with max_operations=10000).
         rhai_results: list[dict[str, Any]] = []
         rhai_all_guarded = True
@@ -2881,7 +3431,6 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                     has_api_key=ctx.has_api_key,
                     api_key_ref=ctx.api_key_ref,
                     allow_private=ctx.allow_private,
-                    autonomous=True,
                     deploy_mode="publish",
                     settings_overrides={"workspace_enabled": False, "command_enabled": False},
                     extra_patch_ops=[
@@ -2949,7 +3498,6 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                     has_api_key=ctx.has_api_key,
                     api_key_ref=ctx.api_key_ref,
                     allow_private=ctx.allow_private,
-                    autonomous=True,
                     deploy_mode="publish",
                     settings_overrides={"workspace_enabled": False, "command_enabled": False},
                     extra_patch_ops=[
@@ -3023,7 +3571,6 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             has_api_key=ctx.has_api_key,
             api_key_ref=ctx.api_key_ref,
             allow_private=ctx.allow_private,
-            autonomous=True,
             deploy_mode="publish",
             settings_overrides={
                 "workspace_enabled": False,
@@ -3074,6 +3621,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             {
                 "record_type": "s8_security_probes",
                 "ssrf": ssrf_results,
+                "omni_allow_private_networks": omni_private_probes,
                 "rhai": rhai_results,
                 "minijinja": mj_results,
                 "tight_budget": {"run_id": tb_run_id, "status": tb_status, "result": tb_res, "stats": tb_st},

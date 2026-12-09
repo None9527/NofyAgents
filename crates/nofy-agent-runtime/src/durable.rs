@@ -40,6 +40,8 @@ pub struct SqliteStore {
     admission: Option<Arc<dyn crate::admission::CommitAdmission>>,
     require_admission_marker: bool,
     observer: Arc<observe::Observer>,
+    #[cfg(test)]
+    committed_writes: Arc<std::sync::atomic::AtomicU64>,
 }
 mod observe;
 pub use observe::WorkspaceChanges;
@@ -431,6 +433,8 @@ impl SqliteStore {
             retention_work: Arc::new(tokio::sync::Semaphore::new(2)),
             admission,
             require_admission_marker,
+            #[cfg(test)]
+            committed_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
     /// Current physical path snapshot, distinct from the durable identity.
@@ -629,6 +633,12 @@ impl SqliteStore {
             )?;
             let event_roots = store.observer.resolve_event_roots(&tx)?;
             tx.commit().map_err(db_error)?;
+            #[cfg(test)]
+            if location.writable {
+                store
+                    .committed_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             placed.schema = schema;
             store.observer.committed(event_roots)?;
             Ok(result)
@@ -643,6 +653,11 @@ impl SqliteStore {
     /// Event stream invalidations scoped to a single root run.
     pub fn watch_run(&self, run_id: &str) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
         self.observer.watch_run(run_id)
+    }
+    #[cfg(test)]
+    pub(crate) fn committed_write_transactions(&self) -> u64 {
+        self.committed_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     pub async fn acquire(
         &self,

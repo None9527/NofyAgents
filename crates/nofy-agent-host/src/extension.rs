@@ -145,7 +145,7 @@ impl KernelContext {
         id: &str,
         view: nofy_protocol::RunInspectView,
     ) -> Result<Value> {
-        inspect_run(&self.host.store, id, view).await
+        crate::api::inspect_run_with_host(&self.host, id, view).await
     }
 
     /// Resolve a managed project identifier into a [`SystemDocument`] via mounted extensions.

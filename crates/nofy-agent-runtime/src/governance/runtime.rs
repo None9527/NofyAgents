@@ -49,7 +49,8 @@ pub(crate) async fn prepare(
         .unwrap_or_else(|| BudgetControl {
             retry: ModelRetryPolicy {
                 max_attempts: 5,
-                ..Default::default()
+                base_delay_ms: 0,
+                max_delay_ms: 60_000,
             },
             ..Default::default()
         });
@@ -125,6 +126,7 @@ pub(crate) async fn prepare(
         control.retry.max_attempts = control.retry.max_attempts.min(profile.retry.max_attempts);
         control.retry.base_delay_ms = control.retry.base_delay_ms.max(profile.retry.base_delay_ms);
         control.retry.max_delay_ms = control.retry.max_delay_ms.min(profile.retry.max_delay_ms);
+        control.retry.base_delay_ms = control.retry.base_delay_ms.min(control.retry.max_delay_ms);
     }
     control
         .entries

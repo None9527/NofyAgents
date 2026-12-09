@@ -133,6 +133,9 @@
               "allow_insecure_http": {
                 "type": "boolean"
               },
+              "allow_private_networks": {
+                "type": "boolean"
+              },
               "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,

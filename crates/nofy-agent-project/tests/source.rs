@@ -728,3 +728,256 @@ fn omni_compaction_model_settings_defaults_inherits_compatible_fields_and_respec
         })
     );
 }
+
+#[test]
+fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explicit_opt_in() {
+    let schema = fresh_omni_preset().json("settings.schema.json").unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+
+    let render_doc = |settings: Value| -> Value {
+        assert!(
+            validator.is_valid(&settings),
+            "settings failed omni settings.schema.json: {:?}",
+            validator
+                .iter_errors(&settings)
+                .map(|e| format!("{}: {e}", e.instance_path))
+                .collect::<Vec<_>>()
+        );
+        let mut source = fresh_omni_preset();
+        source.settings_json = Some(settings.to_string());
+        build(&source, &FactoryKinds::new()).unwrap()["document"].clone()
+    };
+    let find_module = |doc: &Value, id: &str| -> Value {
+        doc["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["reference"]["id"] == id)
+            .unwrap_or_else(|| panic!("missing module {id}"))
+            .clone()
+    };
+
+    // 1. Omitted by default: preserves strict SSRF default without injecting the field.
+    let default_doc = render_doc(json!({
+        "model": "m",
+        "connection": {
+            "base_url": "https://api.example.invalid/v1/",
+            "models": ["m"],
+            "header_credentials": {}
+        }
+    }));
+    let default_conn = find_module(&default_doc, "provider.connection");
+    assert_eq!(default_conn["factory"], "resource.model_connection");
+    assert!(
+        default_conn["config"]
+            .get("allow_private_networks")
+            .is_none(),
+        "unset allow_private_networks must remain absent: {}",
+        default_conn["config"]
+    );
+
+    // 2. Explicit false validates and passes through cleanly.
+    let explicit_false_doc = render_doc(json!({
+        "model": "m",
+        "connection": {
+            "base_url": "https://api.example.invalid/v1/",
+            "models": ["m"],
+            "header_credentials": {},
+            "allow_private_networks": false
+        }
+    }));
+    assert_eq!(
+        find_module(&explicit_false_doc, "provider.connection")["config"]["allow_private_networks"],
+        json!(false)
+    );
+
+    // 3. Explicit true passes through for every wire protocol package.
+    for (protocol, module_id) in [
+        ("chat_completions", "provider.connection"),
+        ("responses", "provider-responses.connection"),
+        ("messages", "provider-messages.connection"),
+    ] {
+        let doc = render_doc(json!({
+            "model_protocol": protocol,
+            "model": "lan-model",
+            "connection": {
+                "base_url": "http://192.168.1.50:8000/v1/",
+                "models": ["lan-model"],
+                "header_credentials": {},
+                "allow_insecure_http": true,
+                "allow_private_networks": true
+            }
+        }));
+        let conn = find_module(&doc, module_id);
+        assert_eq!(conn["factory"], "resource.model_connection");
+        assert_eq!(conn["config"]["allow_private_networks"], json!(true));
+        assert_eq!(conn["config"]["base_url"], "http://192.168.1.50:8000/v1/");
+    }
+
+    // 4. Explicit true passes through for model_supply.backup_connection as well.
+    let supply_doc = render_doc(json!({
+        "model": "primary-model",
+        "connection": {
+            "base_url": "https://api.example.invalid/v1/",
+            "models": ["primary-model"],
+            "header_credentials": {}
+        },
+        "model_supply": {
+            "enabled": true,
+            "backup_enabled": true,
+            "backup_model": "lan-backup",
+            "backup_connection_enabled": true,
+            "backup_connection": {
+                "base_url": "http://10.0.0.8:8000/v1/",
+                "models": ["lan-backup"],
+                "header_credentials": {},
+                "allow_insecure_http": true,
+                "allow_private_networks": true
+            }
+        }
+    }));
+    let backup_conn = find_module(&supply_doc, "supply.backup-connection");
+    assert_eq!(backup_conn["factory"], "resource.model_connection");
+    assert_eq!(backup_conn["config"]["allow_private_networks"], json!(true));
+
+    // 5. Invalid non-boolean type is rejected by both settings.schema.json and package validation.
+    let invalid = json!({
+        "model": "m",
+        "connection": {
+            "base_url": "http://192.168.1.50:8000/v1/",
+            "models": ["m"],
+            "allow_insecure_http": true,
+            "allow_private_networks": "true"
+        }
+    });
+    assert!(!validator.is_valid(&invalid));
+    let mut bad_source = fresh_omni_preset();
+    bad_source.settings_json = Some(invalid.to_string());
+    assert!(build(&bad_source, &FactoryKinds::new()).is_err());
+}
+
+#[test]
+fn omni_guardrails_retry_renders_bounded_defaults_and_respects_overrides() {
+    let schema = fresh_omni_preset().json("settings.schema.json").unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+
+    let render_quota_config = |extra: Value| -> Value {
+        let mut settings = json!({
+            "model": "m",
+            "connection": {
+                "base_url": "http://127.0.0.1:9000/v1/",
+                "models": ["m"],
+                "header_credentials": {},
+                "allow_insecure_http": true
+            }
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            settings[k] = v.clone();
+        }
+        assert!(
+            validator.is_valid(&settings),
+            "settings failed omni settings.schema.json: {:?}",
+            validator
+                .iter_errors(&settings)
+                .map(|e| format!("{}: {e}", e.instance_path))
+                .collect::<Vec<_>>()
+        );
+        let mut source = fresh_omni_preset();
+        source.settings_json = Some(settings.to_string());
+        let doc = build(&source, &FactoryKinds::new()).unwrap()["document"].clone();
+        doc["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["reference"]["id"] == "guardrails.quota")
+            .expect("guardrails.quota module")["config"]
+            .clone()
+    };
+
+    // 1. Default guardrails retry policy is bounded and preserves budget hard limits.
+    let default_quota = render_quota_config(json!({}));
+    assert_eq!(
+        default_quota["retry"],
+        json!({
+            "max_attempts": 3,
+            "base_delay_ms": 500,
+            "max_delay_ms": 10000
+        })
+    );
+    assert_eq!(default_quota["limits"]["max_model_calls"], json!(64));
+    assert_eq!(default_quota["limits"]["max_tool_calls"], json!(128));
+
+    // 2. Partial override (e.g. disabling retry with max_attempts: 1) merges onto defaults.
+    let disabled_retry = render_quota_config(json!({
+        "model_retry": {"max_attempts": 1}
+    }));
+    assert_eq!(
+        disabled_retry["retry"],
+        json!({
+            "max_attempts": 1,
+            "base_delay_ms": 500,
+            "max_delay_ms": 10000
+        })
+    );
+
+    // 3. Full custom override across allowed governance.budget bounds (0..=60000, 1..=5).
+    let custom_retry = render_quota_config(json!({
+        "model_retry": {
+            "max_attempts": 5,
+            "base_delay_ms": 0,
+            "max_delay_ms": 60000
+        }
+    }));
+    assert_eq!(
+        custom_retry["retry"],
+        json!({
+            "max_attempts": 5,
+            "base_delay_ms": 0,
+            "max_delay_ms": 60000
+        })
+    );
+
+    // 4. Out-of-bounds or unknown fields fail both Omni schema and guardrails package schema.
+    for invalid_retry in [
+        json!({"max_attempts": 0}),
+        json!({"max_attempts": 6}),
+        json!({"base_delay_ms": 60001}),
+        json!({"max_delay_ms": 60001}),
+        json!({"unknown_field": true}),
+    ] {
+        let settings = json!({
+            "model": "m",
+            "connection": {
+                "base_url": "http://127.0.0.1:9000/v1/",
+                "models": ["m"],
+                "header_credentials": {},
+                "allow_insecure_http": true
+            },
+            "model_retry": invalid_retry
+        });
+        assert!(
+            !validator.is_valid(&settings),
+            "expected invalid retry to fail schema: {settings}"
+        );
+        let mut source = fresh_omni_preset();
+        source.settings_json = Some(settings.to_string());
+        assert!(
+            build(&source, &FactoryKinds::new()).is_err(),
+            "expected invalid retry to fail guardrails package validation: {settings}"
+        );
+    }
+
+    // 5. Standalone main-agent/guardrails package exposes matching retry default schema.
+    let guardrails_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../modules/main-agent/guardrails");
+    let pkg = repository::load_package_directory(&guardrails_dir).unwrap();
+    let manifest = repository::PackageManifest::from_source(&pkg).unwrap();
+    assert_eq!(
+        manifest.parameters_schema["properties"]["retry"]["default"],
+        json!({
+            "max_attempts": 3,
+            "base_delay_ms": 500,
+            "max_delay_ms": 10000
+        })
+    );
+}

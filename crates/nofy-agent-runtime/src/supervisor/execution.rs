@@ -346,14 +346,10 @@ impl RunSupervisor {
                 thread_id: context.thread_id.clone(),
                 run_id: context.run_id.clone(),
             });
+            let event_sink = Arc::new(DurableEventSink::new(self.store.clone(), identity.clone()));
             context
                 .capabilities
-                .insert(crate::events::EventSinkBinding(Arc::new(
-                    DurableEventSink {
-                        store: self.store.clone(),
-                        identity: identity.clone(),
-                    },
-                )));
+                .insert(crate::events::EventSinkBinding(event_sink.clone()));
             let observer = Arc::new(TreeObserver {
                 store: self.store.clone(),
                 identity,
@@ -373,23 +369,25 @@ impl RunSupervisor {
                 previous_record,
                 record,
                 ledger_root_run_id,
+                event_sink,
             )))
         }
         .await;
-        let (cancel_request, previous_record, mut record, ledger_root_run_id) = match setup {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(closed_outcome)) => {
-                return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
-                    closed_outcome,
-                ))));
-            }
-            Err(error) => {
-                if lease_lost.load(Ordering::SeqCst) {
-                    return Err(Error::Checkpoint("lease fence lost or expired".into()));
+        let (cancel_request, previous_record, mut record, ledger_root_run_id, event_sink) =
+            match setup {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(closed_outcome)) => {
+                    return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
+                        closed_outcome,
+                    ))));
                 }
-                return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
-            }
-        };
+                Err(error) => {
+                    if lease_lost.load(Ordering::SeqCst) {
+                        return Err(Error::Checkpoint("lease fence lost or expired".into()));
+                    }
+                    return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
+                }
+            };
         context.cancel = context.cancel.child_token();
         let guarded = Arc::new(self.store.guarded(lease));
         context
@@ -482,9 +480,15 @@ impl RunSupervisor {
             .with_checkpointer(guarded)
             .invoke(input, context)
             .await;
+        let flush_result = crate::events::EventSink::flush(event_sink.as_ref()).await;
         if lease_lost.load(Ordering::SeqCst) {
             return Err(Error::Checkpoint("lease fence lost or expired".into()));
         }
+        let result = match (result, flush_result) {
+            (Ok(outcome), Ok(())) => Ok(outcome),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        };
         match &result {
             Ok(outcome) => {
                 record.status = outcome_status(outcome).into();

@@ -538,6 +538,10 @@ fn connection_schema() -> Value {
                 "type": "boolean",
                 "description": "Explicit opt-in for non-HTTPS endpoints (e.g. loopback local models)."
             },
+            "allow_private_networks": {
+                "type": "boolean",
+                "description": "Explicit opt-in to allow private/link-local (RFC1918/LAN) endpoints and proxies; disabled by default to enforce SSRF protection."
+            },
             "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
@@ -799,6 +803,21 @@ fn base_settings_schema() -> Value {
             "max_nodes": {"type": "integer", "minimum": 1, "maximum": 128, "default": 64},
             "max_steps": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 32},
             "model": {"type": "string", "minLength": 1, "description": "A model admitted by connection.models."},
+            "model_retry": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Bounded exponential backoff retry policy for retryable model transport/service failures (e.g. response_transport, HTTP 429/5xx). Never retries non-retryable errors or exceeds budget ceilings.",
+                "default": {
+                    "max_attempts": 3,
+                    "base_delay_ms": 500,
+                    "max_delay_ms": 10000
+                },
+                "properties": {
+                    "max_attempts": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "base_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+                    "max_delay_ms": {"type": "integer", "minimum": 0, "maximum": 60000}
+                }
+            },
             "model_settings": {"type": "object", "default": {}},
             "system_name": {"type": "string", "minLength": 1, "default": "omni"}
         }
@@ -939,7 +958,11 @@ fn main() -> Result<()> {
         &modules_dir,
         "main-agent/guardrails",
         "guardrails",
-        json!({"allowed_tools": {"$parameter": "/allowed_tools"}, "budget": {"$parameter": "/budget"}}),
+        json!({
+            "allowed_tools": {"$parameter": "/allowed_tools"},
+            "budget": {"$parameter": "/budget"},
+            "retry": {"$parameter": "/model_retry"}
+        }),
         json!({}),
     )?;
     import_package(

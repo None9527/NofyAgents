@@ -2,6 +2,7 @@
 
 use crate::error::{EvalError, Result};
 use nofy_agent_runtime::{InputPart, interjection::PendingInterjection};
+pub use nofy_protocol::EvalApprovalPolicy;
 use nofy_sandbox::SandboxProcesses;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ pub const MAX_PARAMETERS_BYTES: usize = 1024 * 1024;
 pub const MAX_ASSERTION_ITEMS: usize = 32;
 pub const MAX_ASSERTION_TEXT_BYTES: usize = 4096;
 pub const MAX_ASSERTION_EQ_BYTES: usize = 16 * 1024;
+pub const MAX_AUTO_APPROVAL_STEPS: usize = 64;
 
 fn default_protocol() -> String {
     EVAL_SPEC_PROTOCOL.to_owned()
@@ -362,6 +364,8 @@ pub struct EvalCaseSpec {
     pub verifier: Option<SandboxVerifierSpec>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<EvalApprovalPolicy>,
 }
 
 impl EvalCaseSpec {
@@ -555,10 +559,18 @@ pub struct EvalRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<EvalApprovalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 }
 
 impl EvalRunRequest {
+    pub fn effective_approval_policy(&self, case: &EvalCaseSpec) -> EvalApprovalPolicy {
+        case.approval_policy
+            .or(self.approval_policy)
+            .unwrap_or_default()
+    }
+
     pub fn has_any_verifier(&self) -> bool {
         self.cases.iter().any(|c| c.verifier.is_some())
     }

@@ -239,7 +239,9 @@ fn observe_event(
         }
         RunEvent::Terminated { status, reason } => {
             trace.status = run_status_str(status).to_owned();
-            if let Some(val) = reason
+            if *status == RunStatus::Completed {
+                trace.error_message = None;
+            } else if let Some(val) = reason
                 && !val.is_null()
                 && trace.error_message.is_none()
             {
@@ -452,6 +454,12 @@ pub fn score_case_execution(
                 "candidate modified readonly paths: {}",
                 vf.tampered_paths.join(", ")
             ));
+            if vf.pycache_only_tamper {
+                hints.push(
+                    "only __pycache__/.pyc files changed in readonly_paths; set PYTHONDONTWRITEBYTECODE=1 or run python3 -B"
+                        .into(),
+                );
+            }
         } else if vf.isolation_unavailable {
             failure_class = Some(FailureClass::IsolationUnavailable);
             hints.push("sandbox verifier requires supported Linux isolation".into());
@@ -1081,6 +1089,7 @@ mod tests {
             assertions: CaseAssertions::default(),
             verifier: None,
             timeout_ms: None,
+            approval_policy: None,
         }];
         let base_res = BTreeMap::from([(
             "c1".into(),
@@ -1369,12 +1378,78 @@ mod tests {
             },
             verifier: None,
             timeout_ms: None,
+            approval_policy: None,
         };
         let scored = score_case_execution(&case, "fb-run".into(), trace, None, false);
         assert!(
             scored.passed,
             "expected max_steps=1 to pass: {:?}",
             scored.assertion_diffs
+        );
+    }
+
+    #[test]
+    fn pycache_only_tamper_stays_rejected_and_attaches_actionable_hint() {
+        let case = EvalCaseSpec {
+            id: "pyc-case".into(),
+            tags: vec!["core".into()],
+            input: None,
+            parameters: None,
+            workspace: None,
+            assertions: CaseAssertions::default(),
+            verifier: None,
+            timeout_ms: None,
+            approval_policy: None,
+        };
+        let trace = ExtractedTrace {
+            status: "completed".into(),
+            output: "ok".into(),
+            ..Default::default()
+        };
+        let vf = VerifierOutcome {
+            passed: false,
+            tampered_paths: vec!["tests".into()],
+            pycache_only_tamper: true,
+            stderr_tail: "verifier_tamper_rejected: readonly_paths modified: tests (only __pycache__/.pyc files changed; set PYTHONDONTWRITEBYTECODE=1 or run python3 -B)".into(),
+            ..Default::default()
+        };
+        let scored = score_case_execution(&case, "run-pyc".into(), trace.clone(), Some(vf), false);
+        assert!(!scored.passed);
+        assert_eq!(
+            scored.failure_class,
+            Some(FailureClass::VerifierTamperRejected)
+        );
+        assert!(
+            scored
+                .actionable_hints
+                .iter()
+                .any(|h| { h.contains("PYTHONDONTWRITEBYTECODE=1") && h.contains("python3 -B") }),
+            "expected pycache hint in actionable_hints: {:?}",
+            scored.actionable_hints
+        );
+
+        // Real tamper (pycache_only_tamper == false) must NOT attach the pycache hint.
+        let vf_real = VerifierOutcome {
+            passed: false,
+            tampered_paths: vec!["tests".into()],
+            pycache_only_tamper: false,
+            stderr_tail: "verifier_tamper_rejected: readonly_paths modified: tests".into(),
+            ..Default::default()
+        };
+        let scored_real =
+            score_case_execution(&case, "run-real".into(), trace, Some(vf_real), false);
+        assert!(!scored_real.passed);
+        assert_eq!(
+            scored_real.failure_class,
+            Some(FailureClass::VerifierTamperRejected)
+        );
+        assert!(
+            !scored_real
+                .actionable_hints
+                .iter()
+                .any(|h| h.contains("PYTHONDONTWRITEBYTECODE=1")),
+            "unexpected pycache hint for real tamper: {:?}",
+            scored_real.actionable_hints
         );
     }
 }

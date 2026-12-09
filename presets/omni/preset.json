@@ -266,7 +266,7 @@
       },
       "guardrails": {
         "bindings": {},
-        "digest": "157c80ffaf4d932bf3ba4d7dd714c0d735d6a586d8a764bbbf151621a07bf232",
+        "digest": "630fc67622cc7c9cb359705216b186327de212411c689698e261baba0bd495dc",
         "exports": {
           "floor": "floor",
           "quota": "quota"
@@ -283,6 +283,9 @@
           },
           "budget": {
             "$parameter": "/budget"
+          },
+          "retry": {
+            "$parameter": "/model_retry"
           }
         },
         "repository": "nofy",
@@ -305,7 +308,7 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "3957b19068e6a80fdc19b01ab900197513b2b9aa054db7ccd134fdca187323c6",
+        "digest": "cd20e9cabce740cad12cfd5b4b2798bc2eae25e4012555ef4d2efe3d5c3944d8",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -334,7 +337,7 @@
       },
       "provider-messages": {
         "bindings": {},
-        "digest": "f98c99f9c9c9ac553e995251f8336b819e776278b2e13348b71cdda69858446a",
+        "digest": "9aee50805b24cd010d4cd68980681b74a1873d92d6895b18344114507ea2f65a",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -363,7 +366,7 @@
       },
       "provider-responses": {
         "bindings": {},
-        "digest": "751395f7460d129c8f08deef74679905a7d9cb95a9ddff746e299f0514fd5367",
+        "digest": "42ea667ec930c2a83695a81098ef34e4537b28bea3743214f65d39f9b64b068a",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -470,7 +473,7 @@
             }
           }
         },
-        "digest": "5dc100626b4934571cdd24db3a07f2dcd078c5ba137d701e770f69c9499d41d6",
+        "digest": "1cbe2618caf966d379da31af8866d8e5cfc72c8428fd5068a85d293d8d2672cd",
         "exports": {
           "compaction": "compaction",
           "compaction_fallback": "compaction_fallback",

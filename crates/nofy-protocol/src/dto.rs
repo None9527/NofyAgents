@@ -899,6 +899,19 @@ pub struct PackagePublishInput {
 // Group 4: eval — eval (2) + gate (3) = 5
 // ---------------------------------------------------------------------------
 
+/// Approval handling policy for isolated evaluation runs when a system's
+/// `PolicyFloor` pauses execution for tool effect approval (`apr_*`).
+///
+/// `Human` gates (`hum_*`), budget exhaustion, and reconciliation pauses are
+/// never auto-approved under any policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalApprovalPolicy {
+    #[default]
+    AutoApproveEffects,
+    FailOnPause,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvalRunInput {
@@ -920,6 +933,8 @@ pub struct EvalRunInput {
     pub use_baseline_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<EvalApprovalPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 }

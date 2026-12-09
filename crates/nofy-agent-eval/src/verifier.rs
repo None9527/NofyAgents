@@ -42,12 +42,47 @@ const MAX_READONLY_ENTRIES: usize = 4096;
 const MAX_READONLY_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Result of re-hashing every declared `readonly_paths` entry after agent execution.
+///
+/// Full byte-level SHA-256 verification is NEVER weakened: `pycache_only` is a
+/// strictly diagnostic flag set only when `tampered_paths` is non-empty and the
+/// sole difference across every tampered entry consists of `__pycache__`
+/// directories and/or `.pyc` bytecode files (with zero symlinks or source edits).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadonlyIntegrityReport {
+    pub tampered_paths: Vec<String>,
+    pub pycache_only: bool,
+}
+
+/// Build the canonical `VerifierOutcome` for a `readonly_paths` tamper rejection.
+pub fn build_tamper_verifier_outcome(report: ReadonlyIntegrityReport) -> VerifierOutcome {
+    let message = if report.pycache_only {
+        format!(
+            "verifier_tamper_rejected: readonly_paths modified: {} (only __pycache__/.pyc files changed; set PYTHONDONTWRITEBYTECODE=1 or run python3 -B)",
+            report.tampered_paths.join(", ")
+        )
+    } else {
+        format!(
+            "verifier_tamper_rejected: readonly_paths modified: {}",
+            report.tampered_paths.join(", ")
+        )
+    };
+    VerifierOutcome {
+        passed: false,
+        tampered_paths: report.tampered_paths,
+        pycache_only_tamper: report.pycache_only,
+        stderr_tail: truncate_utf8_tail(&message, STDERR_TAIL_MAX_BYTES),
+        ..VerifierOutcome::default()
+    }
+}
+
 /// Materialized temporary copy of a case workspace paired with pre-execution
 /// SHA-256 digests of every declared `readonly_paths` entry.
 pub struct PreparedWorkspace {
     _temp: TempDir,
     root: PathBuf,
     readonly_digests: BTreeMap<String, String>,
+    readonly_non_pycache_digests: BTreeMap<String, String>,
 }
 
 impl PreparedWorkspace {
@@ -78,15 +113,19 @@ impl PreparedWorkspace {
         }
 
         let mut readonly_digests = BTreeMap::new();
+        let mut readonly_non_pycache_digests = BTreeMap::new();
         for rel in &fixture.readonly_paths {
             let digest = hash_readonly_entry(&root, rel)?;
+            let non_pycache_digest = hash_readonly_entry_excluding_pycache(&root, rel)?;
             readonly_digests.insert(rel.clone(), digest);
+            readonly_non_pycache_digests.insert(rel.clone(), non_pycache_digest);
         }
 
         Ok(Self {
             _temp: temp,
             root,
             readonly_digests,
+            readonly_non_pycache_digests,
         })
     }
 
@@ -97,34 +136,65 @@ impl PreparedWorkspace {
     /// Re-hash every declared `readonly_paths` entry after the Agent finishes.
     /// Returns the list of tampered/missing/unexpectedly-created paths (empty iff intact).
     pub fn verify_readonly_integrity(&self) -> Result<Vec<String>> {
-        verify_readonly_integrity_at(&self.root, &self.readonly_digests)
+        Ok(self.check_readonly_integrity()?.tampered_paths)
+    }
+
+    /// Full byte-level `readonly_paths` verification plus strictly diagnostic
+    /// `__pycache__`/`.pyc`-only classification (never skips or downgrades tamper checks).
+    pub fn check_readonly_integrity(&self) -> Result<ReadonlyIntegrityReport> {
+        check_readonly_integrity_at(
+            &self.root,
+            &self.readonly_digests,
+            &self.readonly_non_pycache_digests,
+        )
     }
 
     /// Offload readonly integrity hashing to a blocking thread so async workers
     /// never stall on workspace file I/O.
     pub async fn verify_readonly_integrity_async(&self) -> Result<Vec<String>> {
+        Ok(self.check_readonly_integrity_async().await?.tampered_paths)
+    }
+
+    /// Async variant of [`Self::check_readonly_integrity`].
+    pub async fn check_readonly_integrity_async(&self) -> Result<ReadonlyIntegrityReport> {
         let root = self.root.clone();
         let digests = self.readonly_digests.clone();
-        tokio::task::spawn_blocking(move || verify_readonly_integrity_at(&root, &digests))
-            .await
-            .map_err(|e| {
-                EvalError::Unavailable(format!("readonly integrity check task failed: {e}"))
-            })?
+        let non_pycache_digests = self.readonly_non_pycache_digests.clone();
+        tokio::task::spawn_blocking(move || {
+            check_readonly_integrity_at(&root, &digests, &non_pycache_digests)
+        })
+        .await
+        .map_err(|e| EvalError::Unavailable(format!("readonly integrity check task failed: {e}")))?
     }
 }
 
-fn verify_readonly_integrity_at(
+fn check_readonly_integrity_at(
     root: &Path,
     readonly_digests: &BTreeMap<String, String>,
-) -> Result<Vec<String>> {
-    let mut tampered = Vec::new();
+    readonly_non_pycache_digests: &BTreeMap<String, String>,
+) -> Result<ReadonlyIntegrityReport> {
+    let mut tampered_paths = Vec::new();
     for (rel, expected) in readonly_digests {
         match hash_readonly_entry(root, rel) {
             Ok(actual) if actual == *expected => {}
-            Ok(_) | Err(_) => tampered.push(rel.clone()),
+            Ok(_) | Err(_) => tampered_paths.push(rel.clone()),
         }
     }
-    Ok(tampered)
+    let pycache_only = !tampered_paths.is_empty()
+        && tampered_paths.iter().all(|rel| {
+            readonly_non_pycache_digests
+                .get(rel)
+                .is_some_and(|expected_non_pycache| {
+                    matches!(
+                        hash_readonly_entry_excluding_pycache(root, rel),
+                        Ok(actual) if actual == *expected_non_pycache
+                    )
+                })
+        });
+    Ok(ReadonlyIntegrityReport {
+        tampered_paths,
+        pycache_only,
+    })
 }
 
 /// Validate a base64 `.tar.gz` fixture archive without writing to disk.
@@ -207,20 +277,9 @@ pub async fn run_sandbox_verifier(
     spec.validate()?;
 
     if let Some(ws) = workspace {
-        let tampered = ws.verify_readonly_integrity_async().await?;
-        if !tampered.is_empty() {
-            return Ok(VerifierOutcome {
-                passed: false,
-                tampered_paths: tampered.clone(),
-                stderr_tail: truncate_utf8_tail(
-                    &format!(
-                        "verifier_tamper_rejected: readonly_paths modified: {}",
-                        tampered.join(", ")
-                    ),
-                    STDERR_TAIL_MAX_BYTES,
-                ),
-                ..VerifierOutcome::default()
-            });
+        let report = ws.check_readonly_integrity_async().await?;
+        if !report.tampered_paths.is_empty() {
+            return Ok(build_tamper_verifier_outcome(report));
         }
     }
 
@@ -738,6 +797,7 @@ pub fn parse_exec_output(
         score,
         stderr_tail,
         tampered_paths: Vec::new(),
+        pycache_only_tamper: false,
         isolation_unavailable: false,
     }
 }
@@ -990,7 +1050,23 @@ enum DirItem {
     File(PathBuf),
 }
 
+fn is_pycache_dir_rel(rel: &str) -> bool {
+    rel.rsplit('/').next() == Some("__pycache__")
+}
+
+fn is_pyc_file_rel(rel: &str) -> bool {
+    rel.ends_with(".pyc")
+}
+
 fn hash_readonly_entry(root: &Path, rel: &str) -> Result<String> {
+    hash_readonly_entry_mode(root, rel, false)
+}
+
+fn hash_readonly_entry_excluding_pycache(root: &Path, rel: &str) -> Result<String> {
+    hash_readonly_entry_mode(root, rel, true)
+}
+
+fn hash_readonly_entry_mode(root: &Path, rel: &str, exclude_pycache: bool) -> Result<String> {
     validate_relative_path(rel)?;
     // Walk every ancestor segment with `symlink_metadata` so an intermediate directory
     // swapped for a symlink is ALWAYS detected as tampering.
@@ -1042,16 +1118,34 @@ fn hash_readonly_entry(root: &Path, rel: &str) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
     if meta.is_file() {
+        if exclude_pycache && is_pyc_file_rel(rel) {
+            return Ok(MISSING_SENTINEL.to_owned());
+        }
         hash_single_file(&mut hasher, rel, &cursor, &mut total_bytes)?;
         return Ok(format!("{:x}", hasher.finalize()));
     }
     if meta.is_dir() {
+        let mut entries: BTreeMap<String, DirItem> = BTreeMap::new();
+        collect_dir_entries(root, &cursor, rel, 0, &mut entries)?;
+        let filtered: Vec<(String, DirItem)> = entries
+            .into_iter()
+            .filter(|(sub_rel, item)| {
+                if !exclude_pycache {
+                    return true;
+                }
+                match item {
+                    DirItem::Dir => !is_pycache_dir_rel(sub_rel),
+                    DirItem::File(_) => !is_pyc_file_rel(sub_rel),
+                }
+            })
+            .collect();
+        if exclude_pycache && is_pycache_dir_rel(rel) && filtered.is_empty() {
+            return Ok(MISSING_SENTINEL.to_owned());
+        }
         hasher.update(b"D\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
-        let mut entries: BTreeMap<String, DirItem> = BTreeMap::new();
-        collect_dir_entries(root, &cursor, rel, 0, &mut entries)?;
-        for (sub_rel, item) in entries {
+        for (sub_rel, item) in filtered {
             match item {
                 DirItem::Dir => {
                     hasher.update(b"D\0");
@@ -1361,5 +1455,74 @@ mod tests {
         assert!(!parsed_raw.stderr_tail.contains("SUPER_SECRET_XYZ"));
         assert!(parsed_raw.stderr_tail.contains("[redacted]"));
         assert!(parsed_raw.stderr_tail.ends_with("完成"));
+    }
+
+    #[test]
+    fn readonly_paths_pycache_only_is_still_rejected_with_clear_hint() {
+        let fixture = WorkspaceFixture {
+            files: BTreeMap::from([
+                ("src/lib.py".into(), "VALUE = 1\n".into()),
+                ("tests/test_lib.py".into(), "assert True\n".into()),
+            ]),
+            archive_tar_gz_base64: None,
+            readonly_paths: vec!["tests".into()],
+        };
+        let ws = PreparedWorkspace::materialize(&fixture).unwrap();
+        let intact = ws.check_readonly_integrity().unwrap();
+        assert!(intact.tampered_paths.is_empty());
+        assert!(!intact.pycache_only);
+
+        // 1. Only __pycache__/*.pyc added inside readonly dir -> STILL strictly rejected,
+        //    with pycache_only=true and clear PYTHONDONTWRITEBYTECODE=1 / python3 -B hint.
+        let pycache_dir = ws.root().join("tests/__pycache__");
+        std::fs::create_dir(&pycache_dir).unwrap();
+        std::fs::write(pycache_dir.join("test_lib.cpython-312.pyc"), b"\x00\x01pyc").unwrap();
+
+        let pycache_report = ws.check_readonly_integrity().unwrap();
+        assert_eq!(pycache_report.tampered_paths, vec!["tests".to_string()]);
+        assert!(pycache_report.pycache_only);
+
+        let outcome = build_tamper_verifier_outcome(pycache_report);
+        assert!(!outcome.passed);
+        assert!(outcome.pycache_only_tamper);
+        assert_eq!(outcome.tampered_paths, vec!["tests".to_string()]);
+        assert!(
+            outcome.stderr_tail.contains("verifier_tamper_rejected")
+                && outcome.stderr_tail.contains("PYTHONDONTWRITEBYTECODE=1")
+                && outcome.stderr_tail.contains("python3 -B"),
+            "unexpected stderr_tail: {}",
+            outcome.stderr_tail
+        );
+
+        // 2. Non-.pyc file placed inside __pycache__ MUST NOT be classified as pycache_only.
+        std::fs::write(pycache_dir.join("sneaky.py"), "assert True\n").unwrap();
+        let sneaky_report = ws.check_readonly_integrity().unwrap();
+        assert_eq!(sneaky_report.tampered_paths, vec!["tests".to_string()]);
+        assert!(!sneaky_report.pycache_only);
+        std::fs::remove_file(pycache_dir.join("sneaky.py")).unwrap();
+
+        // 3. Modifying tests/test_lib.py alongside __pycache__ MUST NOT be pycache_only.
+        std::fs::write(ws.root().join("tests/test_lib.py"), "assert False\n").unwrap();
+        let real_tamper = ws.check_readonly_integrity().unwrap();
+        assert_eq!(real_tamper.tampered_paths, vec!["tests".to_string()]);
+        assert!(!real_tamper.pycache_only);
+        let real_outcome = build_tamper_verifier_outcome(real_tamper);
+        assert!(!real_outcome.pycache_only_tamper);
+        assert!(!real_outcome.stderr_tail.contains("PYTHONDONTWRITEBYTECODE"));
+
+        // 4. Symlink disguised as .pyc inside __pycache__ MUST NOT be pycache_only.
+        #[cfg(unix)]
+        {
+            std::fs::write(ws.root().join("tests/test_lib.py"), "assert True\n").unwrap();
+            std::fs::remove_file(pycache_dir.join("test_lib.cpython-312.pyc")).unwrap();
+            std::os::unix::fs::symlink(
+                ws.root().join("src/lib.py"),
+                pycache_dir.join("evil.cpython-312.pyc"),
+            )
+            .unwrap();
+            let symlink_report = ws.check_readonly_integrity().unwrap();
+            assert_eq!(symlink_report.tampered_paths, vec!["tests".to_string()]);
+            assert!(!symlink_report.pycache_only);
+        }
     }
 }

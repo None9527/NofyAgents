@@ -257,45 +257,7 @@ pub(crate) struct SupervisedIdentity {
     lease: Lease,
 }
 
-struct DurableEventSink {
-    store: SqliteStore,
-    identity: SupervisedIdentity,
-}
-#[async_trait::async_trait]
-impl crate::events::EventSink for DurableEventSink {
-    async fn record_once(
-        &self,
-        scope: crate::events::EventScope,
-        event: crate::agent::RunEvent,
-        key: &str,
-    ) -> Result<(), Error> {
-        self.record_unique(scope, event, key).await
-    }
-
-    async fn record(
-        &self,
-        mut scope: crate::events::EventScope,
-        event: crate::agent::RunEvent,
-    ) -> Result<(), Error> {
-        let identity = self.identity.clone();
-        let clock = self.store.clock.clone();
-        self.store
-            .transaction(move |tx| {
-                check_lease(tx, &identity.lease, clock.now_ms())?;
-                scope.root_run_id = identity.run_id.clone();
-                let envelope = crate::events::EventEnvelope {
-                    version: 1,
-                    cursor: 0,
-                    timestamp_ms: clock.now_ms(),
-                    scope,
-                    event,
-                };
-                storage::append_event(tx, &identity.run_id, envelope)?;
-                Ok(())
-            })
-            .await
-    }
-}
+use durable_events::DurableEventSink;
 
 pub struct DurableApprovalPolicy {
     store: SqliteStore,

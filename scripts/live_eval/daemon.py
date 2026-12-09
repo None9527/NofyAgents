@@ -208,7 +208,10 @@ class NofyDaemonManager:
 
         self.work_dir: Path | None = None
         self.state_dir: Path | None = None
+        self.daemon_tmp_dir: Path | None = None
+        self.omni_ws_dir: Path | None = None
         self.eval_ws_dir: Path | None = None
+        self.omni_ws_sentinel: Path | None = None
         self.xdg_config_home: Path | None = None
         self.access_file: Path | None = None
         self.empty_cli_config: Path | None = None
@@ -241,9 +244,17 @@ class NofyDaemonManager:
         self.state_dir.mkdir(mode=0o700, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
 
-        self.eval_ws_dir = self.work_dir / "ws"
-        self.eval_ws_dir.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(self.eval_ws_dir, 0o700)
+        self.daemon_tmp_dir = (self.work_dir / "daemon_tmp").resolve()
+        self.daemon_tmp_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.daemon_tmp_dir, 0o700)
+
+        self.omni_ws_dir = (self.work_dir / "omni_ws").resolve()
+        self.omni_ws_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.omni_ws_dir, 0o700)
+        # Alias maintained for callers referencing the configured Omni host workspace.
+        self.eval_ws_dir = self.omni_ws_dir
+        self.omni_ws_sentinel = self.omni_ws_dir / ".omni_host_ws_sentinel"
+        _write_private_file(self.omni_ws_sentinel, "OMNI_HOST_WS_UNTOUCHED\n")
 
         self.xdg_config_home = self.work_dir / "xdg"
         self.xdg_config_home.mkdir(mode=0o700, exist_ok=True)
@@ -273,13 +284,59 @@ class NofyDaemonManager:
         env = os.environ.copy()
         env[ACCESS_TOKEN_ENV] = self.token
         env["NOFY_REQUIRE_SANDBOX"] = "1"
-        if self.eval_ws_dir is not None:
-            env["TMPDIR"] = str(self.eval_ws_dir)
+        # Assign nofyd a TMPDIR completely isolated from omni_ws_dir so `eval.run`'s
+        # native case.workspace rebinding is verified with zero shared-TMPDIR hacks.
+        if self.daemon_tmp_dir is not None:
+            env["TMPDIR"] = str(self.daemon_tmp_dir)
         if self.api_key_value is not None:
             env[f"NOFY_SECRET_{self.api_key_ref}"] = self.api_key_value
         for k, v in self.extra_env.items():
             env[k] = v
         return env
+
+    def read_live_daemon_tmpdir(self) -> str | None:
+        """Read the live nofyd process's TMPDIR from /proc/<pid>/environ when running."""
+        if self.proc is not None and self.proc.poll() is None:
+            env_path = Path(f"/proc/{self.proc.pid}/environ")
+            try:
+                raw = env_path.read_bytes()
+                for entry in raw.split(b"\x00"):
+                    if entry.startswith(b"TMPDIR="):
+                        return entry[len(b"TMPDIR="):].decode("utf-8", errors="replace")
+            except OSError:
+                pass
+        return self._build_daemon_env().get("TMPDIR")
+
+    def verify_tmpdir_isolated_from_workspace(self) -> tuple[bool, str]:
+        """Verify daemon_tmp_dir and omni_ws_dir are strictly disjoint and sentinel is intact."""
+        if self.daemon_tmp_dir is None or self.omni_ws_dir is None:
+            return False, "daemon_tmp_dir or omni_ws_dir not prepared"
+        dtmp = self.daemon_tmp_dir.resolve()
+        ows = self.omni_ws_dir.resolve()
+        disjoint = (
+            dtmp.is_dir()
+            and ows.is_dir()
+            and dtmp != ows
+            and dtmp not in ows.parents
+            and ows not in dtmp.parents
+        )
+        live_tmpdir = self.read_live_daemon_tmpdir()
+        tmpdir_matches = (
+            live_tmpdir is not None
+            and Path(live_tmpdir).resolve() == dtmp
+            and Path(live_tmpdir).resolve() != ows
+        )
+        sentinel_ok = (
+            self.omni_ws_sentinel is not None
+            and self.omni_ws_sentinel.is_file()
+            and self.omni_ws_sentinel.read_text(encoding="utf-8") == "OMNI_HOST_WS_UNTOUCHED\n"
+        )
+        ok = disjoint and tmpdir_matches and sentinel_ok
+        detail = (
+            f"daemon_tmp={dtmp}, omni_ws={ows}, live_TMPDIR={live_tmpdir}, "
+            f"disjoint={disjoint}, tmpdir_matches={tmpdir_matches}, sentinel_ok={sentinel_ok}"
+        )
+        return ok, detail
 
     def start(self, *, startup_timeout_sec: float = 30.0) -> str:
         """Start nofyd bound to 127.0.0.1:0 on the isolated 0700 state_dir and wait until ready."""

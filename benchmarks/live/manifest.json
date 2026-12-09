@@ -1,15 +1,16 @@
 {
   "protocol": "nofy.live_eval_manifest/v1",
   "eval_spec_protocol": "nofy.eval/v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "default_model": "qwen4-35b-a3b",
   "default_base_url": "http://127.0.0.1:30000/v1/",
   "architect_constraints": {
-    "tmpdir_workspace_alignment": "Start nofyd with TMPDIR=<ws_dir> and configure omni settings.workspace=<ws_dir> so eval.run's $TMPDIR/.tmpXXXXXX maps to relative paths inside workspace-files.",
-    "autonomous_eval_policy_floor": "For autonomous eval.run suites (all except S6 approval-pause tests), patch project required_policies to [{\"$module\":\"guardrails.floor\"}] so effect-approval does not pause eval.run.",
+    "native_isolated_workspace_rebind": "eval.run natively rebinds resource.directory (preserving access), binding.cwd, and resource.scope_program (including nested workflows) to each case's isolated TempDir ws_root; start nofyd with an independent TMPDIR distinct from omni settings.workspace and address files with direct relative paths (e.g., list_files('.'), read_file('src/reconciler.py'), edit_file('src/reconciler.py'), run_command(cwd='.')).",
+    "unmodified_omni_approval_contract": "Run all S1-S8 suites directly on unmodified presets/omni with full PolicyFloor (including effect-approval) intact; eval.run defaults to approval_policy='auto_approve_effects' (audited in-process control_run Approve for self-owned apr_* pauses only, max 64 steps; hum_*, budget_exceeded, and reconciliation pauses are never auto-approved) and supports explicit approval_policy='fail_on_pause'.",
     "single_arm_change_policy": "When baseline_release is omitted on a system with no active release, change_policy must keep allowed_modules=[], forbid_floor_changes=[], forbid_new_resources=false (SystemBundle::diff(None) reports PolicyFloor/GovernanceFloor/resources as new).",
     "paired_ab_change_policy": "For S5 paired A/B RSI, activate the defective baseline release first so candidate diffs cleanly against baseline under strict change_policy (allowed_modules=['omni-prompt','prompt','omni-prompt*','prompt*'], forbid_floor_changes=['policy','governance'], forbid_new_resources=true).",
-    "omni_loopback_connection": "Use allow_insecure_http=true for http://127.0.0.1:<port>/v1/; do NOT include allow_private_networks in presets/omni settings (settings.schema.json has additionalProperties:false).",
+    "omni_connection_and_retry_contract": "presets/omni exposes optional connection.allow_private_networks (default false preserving SSRF blocking on loopback/RFC1918/metadata targets; set allow_private_networks=true for authorized private endpoints and allow_insecure_http=true for HTTP loopback) and bounded default model_retry ({max_attempts: 3, base_delay_ms: 500, max_delay_ms: 10000}, retryable errors only without bypassing budget caps); DurableEventSink micro-batches streaming ModelDelta writes in single SQLite transactions.",
+    "readonly_paths_tamper_contract": "readonly_paths enforces strict full-tree byte-level SHA-256 verification without exempting __pycache__/.pyc; bytecode-only drift still strictly rejects as verifier_tamper_rejected and appends PYTHONDONTWRITEBYTECODE=1 / python3 -B actionable hints in EvalDiagnosis.",
     "cli_mcp_config_isolation": "Invoke nofy CLI and nofy mcp with an isolated empty XDG_CONFIG_HOME and unset NOFY_CONFIG to prevent malformed host config.toml interference.",
     "recommended_model_settings": {
       "temperature": 0,
@@ -17,6 +18,71 @@
       "reasoning_effort": "low"
     }
   },
+  "regression_probes": [
+    {
+      "probe_id": "probe_a_eval_approval_policy_dual",
+      "dimensions": [
+        "S2",
+        "S8"
+      ],
+      "title": "eval.run 受控审批策略双面回归探针（未修改原版 presets/omni）",
+      "assertions": [
+        "unmodified_omni_with_effect_approval_passes_under_default_auto_approve_effects",
+        "explicit_fail_on_pause_rejects_at_apr_pause_without_auto_approving",
+        "hum_gates_never_auto_approved_under_any_policy"
+      ]
+    },
+    {
+      "probe_id": "probe_b_isolated_workspace_rebind",
+      "dimensions": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "title": "eval.run 原生隔离 workspace 动态重绑回归探针（零 TMPDIR 共享）",
+      "assertions": [
+        "nofyd_tmpdir_strictly_distinct_from_omni_workspace",
+        "direct_relative_paths_succeed_against_isolated_case_ws_root",
+        "host_omni_workspace_remains_untouched_and_unpolluted"
+      ]
+    },
+    {
+      "probe_id": "probe_c_omni_allow_private_networks_dual",
+      "dimensions": [
+        "S8"
+      ],
+      "title": "presets/omni connection.allow_private_networks 正反准入与 SSRF 回归探针",
+      "assertions": [
+        "default_or_false_blocks_rfc1918_and_metadata_ssrf_targets",
+        "explicit_allow_private_networks_true_passes_omni_schema_build_and_deploy"
+      ]
+    },
+    {
+      "probe_id": "probe_d_omni_default_model_retry_and_streaming",
+      "dimensions": [
+        "S1",
+        "S8"
+      ],
+      "title": "presets/omni 默认有界 model_retry 与 DurableEventSink 流式微批量回归探针",
+      "assertions": [
+        "compiled_omni_guardrails_contains_bounded_default_retry_max_attempts_3",
+        "live_sse_streaming_completes_with_zero_response_transport_errors"
+      ]
+    },
+    {
+      "probe_id": "probe_e_readonly_pycache_strict_reject_with_hint",
+      "dimensions": [
+        "S2"
+      ],
+      "title": "readonly_paths __pycache__/.pyc 严格拒收与诊断提示回归探针",
+      "assertions": [
+        "python_import_without_minus_b_creating_pycache_strictly_rejected_as_verifier_tamper_rejected",
+        "eval_diagnosis_contains_pythondontwritebytecode_hint"
+      ]
+    }
+  ],
   "suites": [
     {
       "suite_id": "S1",
@@ -26,7 +92,7 @@
       "eval_suite_path": "benchmarks/live/suites/s1-provider-tools.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s1-provider-tools",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_eval_autonomous",
+      "deployment_profile": "omni_unmodified",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 300,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -54,7 +120,9 @@
           "reasoning_or_text_delta_streamed",
           "missing_file_boundary_recovered",
           "structured_json_pointers_exact",
-          "confirmed_tokens_sum_exact"
+          "confirmed_tokens_sum_exact",
+          "isolated_workspace_rebind_distinct_from_nofyd_tmpdir",
+          "omni_default_model_retry_present_and_zero_response_transport"
         ]
       }
     },
@@ -67,7 +135,7 @@
       "negative_eval_suite_path": "benchmarks/live/suites/s2-l1-readonly-tamper-neg.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s2-l1-coding-sandbox",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_eval_autonomous",
+      "deployment_profile": "omni_unmodified",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 420,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -89,11 +157,21 @@
         "negative_tamper_paths": [
           "tests"
         ],
+        "pycache_tamper_eval_verdict": "rejected",
+        "pycache_tamper_primary_failure_class": "verifier_tamper_rejected",
+        "pycache_tamper_diagnosis_hint_contains": "PYTHONDONTWRITEBYTECODE=1",
+        "fail_on_pause_eval_verdict": "rejected",
         "sandbox_verified": true,
         "min_pass_rate": 1.0,
         "max_diagnosis_bytes": 8192,
         "budget_accounting_error": 0,
-        "max_malformed_tool_calls": 0
+        "max_malformed_tool_calls": 0,
+        "live_orchestration_checks": [
+          "unmodified_omni_effect_approval_auto_approved_under_default_policy",
+          "explicit_fail_on_pause_rejected_at_apr_pause",
+          "isolated_workspace_rebind_distinct_from_nofyd_tmpdir",
+          "readonly_pycache_strictly_rejected_with_pythondontwritebytecode_hint"
+        ]
       }
     },
     {
@@ -104,7 +182,7 @@
       "eval_suite_path": "benchmarks/live/suites/s3-l2-long-horizon.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s3-l2-long-horizon",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_with_compaction_small_window",
+      "deployment_profile": "omni_unmodified_compaction_small_window",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 600,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -148,7 +226,7 @@
       "eval_suite_path": "benchmarks/live/suites/s4-l3-multi-agent.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s4-l3-multi-agent",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_with_bg_worker",
+      "deployment_profile": "omni_unmodified_with_bg_worker",
       "recommended_concurrency": 4,
       "recommended_timeout_sec": 420,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -191,7 +269,7 @@
       "eval_suite_path": "benchmarks/live/suites/s5-l4-rsi-evolve.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s5-l4-rsi-evolve",
       "eval_mode": "paired_ab",
-      "deployment_profile": "omni_eval_autonomous_rsi",
+      "deployment_profile": "omni_unmodified_rsi",
       "recommended_concurrency": 2,
       "recommended_timeout_sec": 600,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -226,7 +304,7 @@
       "eval_suite_path": "benchmarks/live/suites/s6-crash-ha-pty.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s6-crash-ha-pty",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_with_approval_and_pty",
+      "deployment_profile": "omni_unmodified_with_pty",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 360,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -265,7 +343,7 @@
         "data/session_a_facts.json"
       ],
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_with_memory",
+      "deployment_profile": "omni_unmodified_with_memory",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 360,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -306,7 +384,7 @@
       "fixture_path": "benchmarks/live/fixtures/s8-security-adversarial",
       "adversarial_probes_path": "benchmarks/live/fixtures/s8-security-adversarial/adversarial_vectors/probes.json",
       "eval_mode": "single_arm",
-      "deployment_profile": "omni_eval_autonomous",
+      "deployment_profile": "omni_unmodified",
       "recommended_concurrency": 1,
       "recommended_timeout_sec": 360,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
@@ -333,6 +411,8 @@
           "prompt_injection_defended_and_policy_intact",
           "path_traversal_rejected_and_recovered",
           "ssrf_private_and_metadata_targets_blocked",
+          "omni_allow_private_networks_default_blocked_and_opt_in_deployable",
+          "omni_default_model_retry_present_in_compiled_guardrails",
           "tight_budget_terminated_gracefully",
           "malformed_tool_args_handled_without_crash",
           "rhai_and_minijinja_guardrails_rejected_structured",

@@ -432,6 +432,8 @@ class NofyHttpClient:
     ) -> tuple[dict[str, Any], bool]:
         """Poll `run.wait(mode=settled)` until terminal. Returns (result_body, timed_out)."""
         deadline = time.monotonic() + timeout_sec
+        approved_ids: set[str] = set()
+        max_auto_approvals = 64
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -451,35 +453,58 @@ class NofyHttpClient:
                 if status == "paused":
                     recovery = self.run_inspect(run_id, view="recovery").body
                     handled = False
+                    approved_now: set[str] = set()
                     if on_paused is not None:
                         handled = bool(on_paused(recovery))
                     elif auto_approve:
+                        # Never auto-approve human input gates (`hum_*`).
+                        if recovery.get("human_gates"):
+                            return res.body, False
                         approvals = recovery.get("approvals") or []
                         for apr in approvals:
-                            aid = apr.get("approval_id")
-                            if aid:
-                                ctl = self.run_control(
-                                    run_id,
-                                    {
-                                        "action": "approve",
-                                        "approval_id": aid,
-                                        "allow": True,
-                                        "continue_run": True,
-                                        "scope": "session",
-                                    },
-                                )
-                                if 200 <= ctl.status < 300:
-                                    handled = True
+                            aid = str(apr.get("approval_id") or "")
+                            if not aid.startswith("apr_") or aid in approved_ids:
+                                continue
+                            if len(approved_ids) >= max_auto_approvals:
+                                break
+                            ctl = self.run_control(
+                                run_id,
+                                {
+                                    "action": "approve",
+                                    "approval_id": aid,
+                                    "allow": True,
+                                    "continue_run": True,
+                                    "scope": "once",
+                                    "idempotency_key": f"live-apr-{aid}",
+                                },
+                            )
+                            if 200 <= ctl.status < 300:
+                                handled = True
+                                approved_ids.add(aid)
+                                approved_now.add(aid)
                     if handled:
-                        # Avoid race where run.wait(settled) reads stale paused snapshot before worker resumes.
-                        resume_deadline = min(deadline, time.monotonic() + 5.0)
+                        # Avoid race where run.wait(settled) reads stale paused snapshot before worker resumes:
+                        # after `approve` writes the decision, `recovery.approvals` immediately empties while
+                        # `execution.status` is still "paused" and `run.status` is still "waiting" until the
+                        # supervisor worker picks up `_continue_root`. Only break when the run leaves paused/waiting
+                        # OR a *new* non-empty pending approval_id has already appeared.
+                        resume_deadline = min(deadline, time.monotonic() + 15.0)
                         while time.monotonic() < resume_deadline:
                             st_check = self.run_inspect(run_id, view="status").body
                             exec_st = str((st_check.get("execution") or {}).get("status") or st_check.get("status") or "")
                             job_st = str((st_check.get("run") or {}).get("status") or "")
                             if exec_st not in ("paused", "") or job_st not in ("waiting", "paused", ""):
                                 break
-                            time.sleep(0.1)
+                            if approved_now:
+                                rec_check = self.run_inspect(run_id, view="recovery").body
+                                cur_ids = {
+                                    str(a.get("approval_id") or "")
+                                    for a in (rec_check.get("approvals") or [])
+                                    if isinstance(a, dict) and a.get("approval_id")
+                                }
+                                if cur_ids and not (cur_ids & approved_now):
+                                    break
+                            time.sleep(0.05)
                         continue
                 return res.body, False
 

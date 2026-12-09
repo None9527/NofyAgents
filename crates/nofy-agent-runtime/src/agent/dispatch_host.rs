@@ -2,6 +2,7 @@ use super::*;
 
 impl AgentHost<'_> {
     pub(super) async fn commit(&mut self) -> Result<(), Error> {
+        crate::events::flush_event_sink(&self.context).await?;
         if let Some(store) = &self.agent.checkpoint {
             let next = self
                 .revision

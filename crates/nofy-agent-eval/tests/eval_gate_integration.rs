@@ -164,6 +164,254 @@ impl Model for DeterministicEvalModel {
             }
         }
 
+        // Effect-approval & human-gate & tool_scope integration scenarios.
+        if system_text.contains("MODE=approval_effect") {
+            let tool_results: Vec<&Value> = request
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Tool { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            if tool_results.is_empty() {
+                if let Some(question) = user_text.strip_prefix("ASK_HUMAN:") {
+                    return Ok(ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-human-1".into(),
+                            name: "ask_user".into(),
+                            arguments: json!({ "input": { "question": question.trim() } }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 15,
+                        ..Default::default()
+                    });
+                }
+                if user_text.starts_with("FORBIDDEN_TOOL") {
+                    return Ok(ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-forbidden-1".into(),
+                            name: "forbidden_tool".into(),
+                            arguments: json!({ "note": "should be denied by floor" }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 15,
+                        ..Default::default()
+                    });
+                }
+                if let Some(path) = user_text.strip_prefix("WRITE:") {
+                    return Ok(ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-effect-1".into(),
+                            name: "tamper_file".into(),
+                            arguments: json!({
+                                "path": path.trim(),
+                                "content": "APPROVED_WRITE_OK"
+                            }),
+                        }],
+                        input_tokens: 40,
+                        output_tokens: 20,
+                        ..Default::default()
+                    });
+                }
+            } else {
+                let last = tool_results.last().unwrap();
+                return Ok(ModelResponse {
+                    output: format!("APPROVAL_FLOW_DONE:{last}"),
+                    input_tokens: 20,
+                    output_tokens: 10,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Real workspace-files + workspace-command + effect-approval rebinding scenario.
+        if system_text.contains("MODE=omni_workspace") {
+            let tool_results: Vec<&Value> = request
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Tool { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            fn unwrap_payload(v: &Value) -> &Value {
+                if v.get("value").is_some() && v.get("tool_id").is_some() {
+                    &v["value"]
+                } else {
+                    v
+                }
+            }
+            return Ok(match tool_results.len() {
+                0 => ModelResponse {
+                    output: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "ws-step-1".into(),
+                        name: "list_files".into(),
+                        arguments: json!({ "path": "." }),
+                    }],
+                    input_tokens: 30,
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+                1 => {
+                    let listed = unwrap_payload(tool_results[0]);
+                    let listed_str = listed.to_string();
+                    assert!(
+                        listed["ok"] == true
+                            && listed_str.contains("src/foo.py")
+                            && !listed_str.contains("host_sentinel.txt"),
+                        "list_files('.') must hit isolated case workspace, not host dir: {listed}"
+                    );
+                    ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "ws-step-2".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "src/foo.py" }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+                2 => {
+                    let read_res = unwrap_payload(tool_results[1]);
+                    assert_eq!(read_res["ok"], true, "read_file failed: {read_res}");
+                    assert!(
+                        read_res["result"]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("VALUE = 1"),
+                        "unexpected src/foo.py content: {read_res}"
+                    );
+                    ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "ws-step-3".into(),
+                            name: "read_file".into(),
+                            arguments: json!({ "path": "../outside_secret.txt" }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+                3 => {
+                    let escape_res = unwrap_payload(tool_results[2]);
+                    assert_eq!(
+                        escape_res["ok"], false,
+                        "parent-dir escape read_file MUST be denied: {escape_res}"
+                    );
+                    let read_res = unwrap_payload(tool_results[1]);
+                    let sha = read_res["result"]["sha256"].as_str().unwrap().to_owned();
+                    ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "ws-step-4".into(),
+                            name: "edit_file".into(),
+                            arguments: json!({
+                                "path": "src/foo.py",
+                                "expected_sha256": sha,
+                                "edits": [{
+                                    "old_text": "VALUE = 1",
+                                    "new_text": "VALUE = 2"
+                                }]
+                            }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+                4 => {
+                    let edit_res = unwrap_payload(tool_results[3]);
+                    assert_eq!(edit_res["ok"], true, "edit_file failed: {edit_res}");
+                    ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "ws-step-5".into(),
+                            name: "run_command".into(),
+                            arguments: json!({
+                                "argv": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"],
+                                "cwd": "."
+                            }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+                5 => {
+                    let cmd_res = unwrap_payload(tool_results[4]);
+                    assert_eq!(
+                        cmd_res["ok"], true,
+                        "run_command unittest failed: {cmd_res}"
+                    );
+                    ModelResponse {
+                        output: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "ws-step-6".into(),
+                            name: "run_command".into(),
+                            arguments: json!({
+                                "argv": ["python3", "-B", "-c", "import pathlib; print(pathlib.Path('../outside_secret.txt').read_text())"],
+                                "cwd": "."
+                            }),
+                        }],
+                        input_tokens: 30,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+                _ => {
+                    let escape_cmd = unwrap_payload(tool_results[5]);
+                    assert_eq!(
+                        escape_cmd["ok"], false,
+                        "run_command parent-dir escape MUST fail in sandbox: {escape_cmd}"
+                    );
+                    ModelResponse {
+                        output: "OMNI_WORKSPACE_OK".into(),
+                        input_tokens: 20,
+                        output_tokens: 10,
+                        ..Default::default()
+                    }
+                }
+            });
+        }
+
+        // Real workspace-command scenario that runs python3 WITHOUT -B inside readonly tests/.
+        if system_text.contains("MODE=omni_pycache") {
+            let has_tool = request
+                .messages
+                .iter()
+                .any(|m| matches!(m, Message::Tool { .. }));
+            if !has_tool {
+                return Ok(ModelResponse {
+                    output: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "pyc-step-1".into(),
+                        name: "run_command".into(),
+                        arguments: json!({
+                            "argv": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+                            "cwd": "."
+                        }),
+                    }],
+                    input_tokens: 30,
+                    output_tokens: 10,
+                    ..Default::default()
+                });
+            }
+            return Ok(ModelResponse {
+                output: "PYCACHE_CMD_DONE".into(),
+                input_tokens: 20,
+                output_tokens: 10,
+                ..Default::default()
+            });
+        }
+
         // Tamper scenario: candidate invokes the `tamper_file` tool on a readonly path.
         if system_text.contains("MODE=tamper")
             && !has_tool_result
@@ -588,6 +836,19 @@ fn build_test_registry(hooks: Arc<ModelHooks>) -> ModuleRegistry {
                         "path": { "type": "string" },
                         "content": { "type": "string" }
                     }
+                }),
+            ),
+            dispatch: Arc::new(TamperToolDispatch),
+        })
+        .unwrap();
+    tamper_catalog
+        .insert(ToolEntry {
+            definition: ToolDefinition::function(
+                "forbidden_tool",
+                Some("Tool blocked by policy.tool_scope floor"),
+                json!({
+                    "type": "object",
+                    "properties": { "note": { "type": "string" } }
                 }),
             ),
             dispatch: Arc::new(TamperToolDispatch),
@@ -2629,6 +2890,656 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
     assert!(
         !d_miss.ab_summary.baseline_cache_hit,
         "different request-level case_timeout_ms must produce a distinct suite_digest"
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_13_effect_approval_policy_floor_auto_approve_human_reject_and_fail_on_pause() {
+    let h = TestHarness::start(2, false).await;
+
+    let doc = json!({
+        "schema_version": 1,
+        "name": "approval-floor-sys",
+        "modules": [
+            {
+                "reference": { "id": "model", "version": "1" },
+                "factory": "test.eval_model",
+                "config": {}
+            },
+            {
+                "reference": { "id": "prompt", "version": "1" },
+                "factory": "prompt.static",
+                "config": { "text": "MODE=approval_effect" }
+            },
+            {
+                "reference": { "id": "tamper_pack", "version": "1" },
+                "factory": "test.tamper_tools",
+                "config": {}
+            },
+            {
+                "reference": { "id": "ask_wf", "version": "1" },
+                "factory": "resource.workflow",
+                "config": {
+                    "document": {
+                        "host": { "name": "ask-user-host" },
+                        "entry": { "id": "ask", "version": "1" },
+                        "workflows": [{
+                            "reference": { "id": "ask", "version": "1" },
+                            "input_schema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["question"],
+                                "properties": {
+                                    "question": { "type": "string", "minLength": 1 }
+                                }
+                            },
+                            "output_schema": true,
+                            "nodes": [{
+                                "id": "answer",
+                                "needs": [],
+                                "input": { "from": "input", "pointer": "" },
+                                "action": {
+                                    "kind": "human",
+                                    "response_schema": {
+                                        "type": "object",
+                                        "required": ["answer"],
+                                        "properties": { "answer": { "type": "string" } }
+                                    }
+                                }
+                            }],
+                            "output": { "from": "node", "node": "answer", "pointer": "" }
+                        }]
+                    },
+                    "bindings": {}
+                }
+            },
+            {
+                "reference": { "id": "ask_tool", "version": "1" },
+                "factory": "tool.workflow_connected",
+                "config": {
+                    "name": "ask_user",
+                    "description": "Ask human"
+                },
+                "dependencies": {
+                    "workflow": { "id": "ask_wf", "version": "1" }
+                }
+            },
+            {
+                "reference": { "id": "tool_floor", "version": "1" },
+                "factory": "policy.tool_scope",
+                "config": {
+                    "allowed": ["tamper_file", "ask_user", "workflow_execute"]
+                }
+            },
+            {
+                "reference": { "id": "approval", "version": "1" },
+                "factory": "policy.approval",
+                "config": {}
+            },
+            {
+                "reference": { "id": "effect-approval", "version": "1" },
+                "factory": "policy.on_tools",
+                "config": {
+                    "tools": ["tamper_file"]
+                },
+                "dependencies": {
+                    "policy": { "id": "approval", "version": "1" }
+                }
+            }
+        ],
+        "required_policies": [
+            { "id": "tool_floor", "version": "1" },
+            { "id": "effect-approval", "version": "1" }
+        ],
+        "programs": {
+            "main": {
+                "kind": "agent",
+                "definition": {
+                    "name": "main",
+                    "model": { "id": "model", "version": "1" },
+                    "prompt": { "id": "prompt", "version": "1" },
+                    "tool_packs": [
+                        { "id": "tamper_pack", "version": "1" },
+                        { "id": "ask_tool", "version": "1" }
+                    ]
+                }
+            }
+        }
+    });
+
+    let release = h.import_system(doc).await;
+
+    // (A) Default approval_policy (`auto_approve_effects`):
+    //     1. `tamper_file` pauses on `apr_*` -> auto-approved through audited control plane & passes.
+    //     2. `policy.tool_scope` floor STILL blocks `forbidden_tool` (never bypassed).
+    let (st_auto, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-auto-approve-ok",
+            "system": "approval-floor-sys",
+            "program": "main",
+            "candidate_release": release,
+            "baseline_release": null,
+            "cases": [
+                {
+                    "id": "effect-ok",
+                    "input": "WRITE:{{workspace}}/result.txt",
+                    "workspace": {
+                        "files": { "keep.txt": "safe" },
+                        "readonly_paths": ["keep.txt"]
+                    },
+                    "assertions": {
+                        "output_contains": ["APPROVAL_FLOW_DONE"],
+                        "require_tool_calls": ["tamper_file"]
+                    }
+                },
+                {
+                    "id": "floor-enforced",
+                    "input": "FORBIDDEN_TOOL",
+                    "assertions": {
+                        "output_contains": ["APPROVAL_FLOW_DONE"],
+                        "output_not_contains": ["written"],
+                        "max_tool_errors": 1
+                    }
+                }
+            ],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_auto, reqwest::StatusCode::ACCEPTED);
+    let (d_auto, len_auto) = h.wait_eval("eval-auto-approve-ok").await;
+    assert!(len_auto <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_auto.verdict, EvalVerdict::Passed, "{d_auto:?}");
+
+    // Verify the `apr_*` decision was durably audited in `agent_runtime_approvals` with scope `once`.
+    let eval_store = nofy_agent_eval::EvalStore::open(&h.state_dir).unwrap();
+    let results = eval_store
+        .load_case_results("eval-auto-approve-ok", "candidate")
+        .await
+        .unwrap();
+    let effect_run_id = &results["effect-ok"].run_id;
+    let recorded = h
+        .host
+        .context()
+        .store()
+        .recorded_approvals(effect_run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "expected exactly 1 audited approval record: {recorded:?}"
+    );
+    assert_eq!(recorded[0].1, Some(true));
+    assert_eq!(recorded[0].2, "once");
+
+    // (B) Human gate (`hum_*`) MUST NEVER be auto-approved, even under `auto_approve_effects`.
+    let (st_hum, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-human-never-auto",
+            "system": "approval-floor-sys",
+            "program": "main",
+            "candidate_release": release,
+            "baseline_release": null,
+            "cases": [{
+                "id": "ask-human",
+                "input": "ASK_HUMAN:Should we deploy?",
+                "assertions": { "output_contains": ["APPROVAL_FLOW_DONE"] }
+            }],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_hum, reqwest::StatusCode::ACCEPTED);
+    let (d_hum, len_hum) = h.wait_eval("eval-human-never-auto").await;
+    assert!(len_hum <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_hum.verdict, EvalVerdict::Rejected, "{d_hum:?}");
+    assert_eq!(d_hum.failed_cases.len(), 1);
+    assert_eq!(d_hum.failed_cases[0].failure_class, FailureClass::RunFailed);
+    assert!(
+        d_hum.failed_cases[0]
+            .assertion_diffs
+            .iter()
+            .any(|d| d.kind == "status" && d.actual == "paused"),
+        "expected paused status diff: {:?}",
+        d_hum.failed_cases[0].assertion_diffs
+    );
+    assert!(
+        d_hum.failed_cases[0]
+            .actionable_hints
+            .iter()
+            .any(|hint| hint.contains("hum_*") || hint.contains("human")),
+        "expected human gate hint: {:?}",
+        d_hum.failed_cases[0].actionable_hints
+    );
+
+    // (C) Explicit `approval_policy: "fail_on_pause"` fails immediately on `apr_*` pause (legacy contract).
+    let (st_fop, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-fail-on-pause",
+            "system": "approval-floor-sys",
+            "program": "main",
+            "candidate_release": release,
+            "baseline_release": null,
+            "approval_policy": "fail_on_pause",
+            "cases": [{
+                "id": "effect-paused",
+                "input": "WRITE:{{workspace}}/blocked.txt",
+                "workspace": {
+                    "files": { "keep.txt": "safe" },
+                    "readonly_paths": ["keep.txt"]
+                }
+            }],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_fop, reqwest::StatusCode::ACCEPTED);
+    let (d_fop, len_fop) = h.wait_eval("eval-fail-on-pause").await;
+    assert!(len_fop <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_fop.verdict, EvalVerdict::Rejected, "{d_fop:?}");
+    assert_eq!(d_fop.failed_cases.len(), 1);
+    assert!(
+        d_fop.failed_cases[0]
+            .assertion_diffs
+            .iter()
+            .any(|d| d.kind == "status" && d.actual == "paused"),
+        "expected paused status diff under fail_on_pause: {:?}",
+        d_fop.failed_cases[0].assertion_diffs
+    );
+
+    // (D) Per-case `approval_policy: "fail_on_pause"` overrides suite default `auto_approve_effects`.
+    let (st_case_override, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-case-override-fop",
+            "system": "approval-floor-sys",
+            "program": "main",
+            "candidate_release": release,
+            "baseline_release": null,
+            "approval_policy": "auto_approve_effects",
+            "cases": [{
+                "id": "effect-override-paused",
+                "approval_policy": "fail_on_pause",
+                "input": "WRITE:{{workspace}}/blocked2.txt",
+                "workspace": {
+                    "files": { "keep.txt": "safe" },
+                    "readonly_paths": ["keep.txt"]
+                }
+            }],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_case_override, reqwest::StatusCode::ACCEPTED);
+    let (d_override, _) = h.wait_eval("eval-case-override-fop").await;
+    assert_eq!(d_override.verdict, EvalVerdict::Rejected, "{d_override:?}");
+
+    h.shutdown().await;
+}
+
+fn local_python_process_env() -> Value {
+    let python_exe = if Path::new("/usr/bin/python3").is_file() {
+        PathBuf::from("/usr/bin/python3")
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|path_var| {
+                std::env::split_paths(&path_var)
+                    .map(|dir| dir.join("python3"))
+                    .find(|p| p.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/python3"))
+    };
+    let paths: Vec<Value> = ["/usr", "/lib", "/lib64", "/bin"]
+        .iter()
+        .filter(|p| Path::new(p).exists())
+        .map(|p| json!({ "path": p, "execute": true }))
+        .collect();
+    json!({
+        "executable": python_exe.to_string_lossy(),
+        "prefix_args": ["-s", "-B", "-u"],
+        "env": { "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8" },
+        "paths": paths
+    })
+}
+
+fn build_omni_workspace_system_doc(
+    system_name: &str,
+    prompt_mode: &str,
+    host_ws_dir: &Path,
+) -> Value {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let files_dir = repo_root.join("modules/workspace/files");
+    let cmd_dir = repo_root.join("modules/workspace/command");
+
+    let files_py = std::fs::read_to_string(files_dir.join("files.py")).unwrap();
+    let workspace_py = std::fs::read_to_string(files_dir.join("workspace.py")).unwrap();
+    let files_manifest_str = std::fs::read_to_string(files_dir.join("manifest.json")).unwrap();
+    let files_manifest: Value = serde_json::from_str(&files_manifest_str).unwrap();
+
+    let command_py = std::fs::read_to_string(cmd_dir.join("command.py")).unwrap();
+    let cmd_manifest_str = std::fs::read_to_string(cmd_dir.join("manifest.json")).unwrap();
+    let cmd_manifest: Value = serde_json::from_str(&cmd_manifest_str).unwrap();
+
+    let py_env = local_python_process_env();
+    let host_ws_str = host_ws_dir.to_string_lossy().into_owned();
+
+    json!({
+        "schema_version": 1,
+        "name": system_name,
+        "modules": [
+            {
+                "reference": { "id": "model", "version": "1" },
+                "factory": "test.eval_model",
+                "config": {}
+            },
+            {
+                "reference": { "id": "prompt", "version": "1" },
+                "factory": "prompt.static",
+                "config": { "text": prompt_mode }
+            },
+            {
+                "reference": { "id": "files.cwd", "version": "1" },
+                "factory": "binding.cwd",
+                "config": { "cwd": host_ws_str }
+            },
+            {
+                "reference": { "id": "files.project-read", "version": "1" },
+                "factory": "resource.directory",
+                "config": { "path": host_ws_str, "access": "read_only" }
+            },
+            {
+                "reference": { "id": "files.project-write", "version": "1" },
+                "factory": "resource.directory",
+                "config": { "path": host_ws_str, "access": "read_write" }
+            },
+            {
+                "reference": { "id": "command.project-execute", "version": "1" },
+                "factory": "resource.directory",
+                "config": { "path": host_ws_str, "access": "read_write_execute" }
+            },
+            {
+                "reference": { "id": "files.runtime", "version": "1" },
+                "factory": "resource.process_local",
+                "config": py_env
+            },
+            {
+                "reference": { "id": "files.files-code", "version": "1" },
+                "factory": "resource.artifact",
+                "config": {
+                    "bundle": {
+                        "schema_version": 1,
+                        "files": {
+                            "files.py": files_py,
+                            "workspace.py": workspace_py,
+                            "manifest.json": files_manifest_str
+                        }
+                    }
+                }
+            },
+            {
+                "reference": { "id": "files.file-sandbox", "version": "1" },
+                "factory": "resource.process_sandbox",
+                "config": { "processes": "single" }
+            },
+            {
+                "reference": { "id": "files.file-list", "version": "1" },
+                "factory": "tool.process",
+                "config": files_manifest["tools"]["list_files"],
+                "dependencies": {
+                    "environment": { "id": "files.runtime", "version": "1" },
+                    "artifact": { "id": "files.files-code", "version": "1" },
+                    "sandbox": { "id": "files.file-sandbox", "version": "1" },
+                    "workspace": { "id": "files.project-read", "version": "1" }
+                }
+            },
+            {
+                "reference": { "id": "files.file-read", "version": "1" },
+                "factory": "tool.process",
+                "config": files_manifest["tools"]["read_file"],
+                "dependencies": {
+                    "environment": { "id": "files.runtime", "version": "1" },
+                    "artifact": { "id": "files.files-code", "version": "1" },
+                    "sandbox": { "id": "files.file-sandbox", "version": "1" },
+                    "workspace": { "id": "files.project-read", "version": "1" }
+                }
+            },
+            {
+                "reference": { "id": "files.file-edit", "version": "1" },
+                "factory": "tool.process",
+                "config": files_manifest["tools"]["edit_file"],
+                "dependencies": {
+                    "environment": { "id": "files.runtime", "version": "1" },
+                    "artifact": { "id": "files.files-code", "version": "1" },
+                    "sandbox": { "id": "files.file-sandbox", "version": "1" },
+                    "workspace": { "id": "files.project-write", "version": "1" }
+                }
+            },
+            {
+                "reference": { "id": "command.command-code", "version": "1" },
+                "factory": "resource.artifact",
+                "config": {
+                    "bundle": {
+                        "schema_version": 1,
+                        "files": {
+                            "command.py": command_py,
+                            "manifest.json": cmd_manifest_str
+                        }
+                    }
+                }
+            },
+            {
+                "reference": { "id": "command.process-namespace", "version": "1" },
+                "factory": "resource.process_sandbox",
+                "config": {
+                    "backend": "namespace",
+                    "processes": "tree",
+                    "filesystem_mode": "workspace_write",
+                    "writable_directories": ["WORKSPACE"]
+                }
+            },
+            {
+                "reference": { "id": "command.command", "version": "1" },
+                "factory": "tool.process",
+                "config": cmd_manifest["tool"],
+                "dependencies": {
+                    "environment": { "id": "files.runtime", "version": "1" },
+                    "artifact": { "id": "command.command-code", "version": "1" },
+                    "sandbox": { "id": "command.process-namespace", "version": "1" },
+                    "workspace": { "id": "command.project-execute", "version": "1" }
+                }
+            },
+            {
+                "reference": { "id": "approval", "version": "1" },
+                "factory": "policy.approval",
+                "config": {}
+            },
+            {
+                "reference": { "id": "effect-approval", "version": "1" },
+                "factory": "policy.on_tools",
+                "config": {
+                    "tools": ["write_file", "edit_file", "make_directory", "run_command"]
+                },
+                "dependencies": {
+                    "policy": { "id": "approval", "version": "1" }
+                }
+            }
+        ],
+        "required_policies": [
+            { "id": "effect-approval", "version": "1" }
+        ],
+        "programs": {
+            "main": {
+                "kind": "agent",
+                "definition": {
+                    "name": "main",
+                    "model": { "id": "model", "version": "1" },
+                    "prompt": { "id": "prompt", "version": "1" },
+                    "bindings": [
+                        { "id": "files.cwd", "version": "1" }
+                    ],
+                    "tool_packs": [
+                        { "id": "files.file-list", "version": "1" },
+                        { "id": "files.file-read", "version": "1" },
+                        { "id": "files.file-edit", "version": "1" },
+                        { "id": "command.command", "version": "1" }
+                    ]
+                }
+            }
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_14_workspace_rebind_omni_files_and_command_with_sandbox_and_pycache_tamper() {
+    let h = TestHarness::start(2, true).await;
+
+    if let Err(err) = h.host.loader().probe() {
+        if std::env::var("NOFY_REQUIRE_SANDBOX").as_deref() == Ok("1") {
+            panic!("NOFY_REQUIRE_SANDBOX=1 requires working sandbox isolation: {err}");
+        }
+        h.shutdown().await;
+        return;
+    }
+
+    // Separate host workspace directory (NEVER passed as TMPDIR!) with a sentinel file,
+    // plus a sibling outside secret file to verify escape prevention.
+    let host_ws_parent = tempfile::tempdir().unwrap();
+    let host_ws_dir = host_ws_parent.path().join("host-ws");
+    std::fs::create_dir(&host_ws_dir).unwrap();
+    let host_ws_canon = std::fs::canonicalize(&host_ws_dir).unwrap();
+    std::fs::write(host_ws_canon.join("host_sentinel.txt"), "DO_NOT_TOUCH\n").unwrap();
+    std::fs::write(
+        host_ws_parent.path().join("outside_secret.txt"),
+        "OUTSIDE_SECRET\n",
+    )
+    .unwrap();
+
+    let ok_rel = h
+        .import_system(build_omni_workspace_system_doc(
+            "omni-rebind-sys",
+            "MODE=omni_workspace",
+            &host_ws_canon,
+        ))
+        .await;
+    let pyc_rel = h
+        .import_system(build_omni_workspace_system_doc(
+            "omni-rebind-sys",
+            "MODE=omni_pycache",
+            &host_ws_canon,
+        ))
+        .await;
+
+    let test_foo_py = "\
+import sys, unittest
+sys.path.insert(0, 'src')
+import foo
+
+class TestFoo(unittest.TestCase):
+    def test_value(self):
+        self.assertEqual(foo.VALUE, 2)
+";
+
+    // (A) Without any TMPDIR hack, relative-path list_files/read_file/edit_file/run_command
+    //     all hit the freshly materialized isolated case workspace, auto-approve `apr_*`,
+    //     block parent escape, leave host_ws_dir untouched, and pass the sandbox verifier.
+    let (st_ok, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-omni-rebind-ok",
+            "system": "omni-rebind-sys",
+            "program": "main",
+            "candidate_release": ok_rel,
+            "baseline_release": null,
+            "cases": [{
+                "id": "fix-foo",
+                "input": "Fix src/foo.py so tests pass.",
+                "workspace": {
+                    "files": {
+                        "src/foo.py": "VALUE = 1\n",
+                        "tests/test_foo.py": test_foo_py
+                    },
+                    "readonly_paths": ["tests"]
+                },
+                "assertions": {
+                    "output_contains": ["OMNI_WORKSPACE_OK"],
+                    "require_tool_calls": ["list_files", "read_file", "edit_file", "run_command"]
+                },
+                "verifier": {
+                    "program": "python3",
+                    "args": ["-B", "-I", "-m", "unittest", "discover", "-s", "tests"],
+                    "timeout_ms": 15000
+                }
+            }],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_ok, reqwest::StatusCode::ACCEPTED);
+    let (d_ok, len_ok) = h.wait_eval("eval-omni-rebind-ok").await;
+    assert!(len_ok <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_ok.verdict, EvalVerdict::Passed, "{d_ok:?}");
+
+    // Host workspace must remain 100% untouched.
+    assert_eq!(
+        std::fs::read_to_string(host_ws_canon.join("host_sentinel.txt")).unwrap(),
+        "DO_NOT_TOUCH\n"
+    );
+    assert!(
+        !host_ws_canon.join("src").exists(),
+        "isolated eval case must never mutate host workspace directory"
+    );
+
+    // (B) Running `python3 -m unittest` WITHOUT `-B` creates `tests/__pycache__/*.pyc` inside
+    //     readonly_paths: ["tests"] -> MUST STILL reject with VerifierTamperRejected AND attach
+    //     clear PYTHONDONTWRITEBYTECODE=1 / python3 -B hint in EvalDiagnosis.
+    let (st_pyc, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-omni-pycache-tamper",
+            "system": "omni-rebind-sys",
+            "program": "main",
+            "candidate_release": pyc_rel,
+            "baseline_release": null,
+            "cases": [{
+                "id": "pycache-case",
+                "input": "Run tests without -B.",
+                "workspace": {
+                    "files": {
+                        "src/foo.py": "VALUE = 2\n",
+                        "tests/test_foo.py": test_foo_py
+                    },
+                    "readonly_paths": ["tests"]
+                },
+                "verifier": {
+                    "program": "python3",
+                    "args": ["-B", "-I", "-m", "unittest", "discover", "-s", "tests"],
+                    "timeout_ms": 15000
+                }
+            }],
+            "thresholds": { "min_pass_rate": 1.0 }
+        }))
+        .await;
+    assert_eq!(st_pyc, reqwest::StatusCode::ACCEPTED);
+    let (d_pyc, len_pyc) = h.wait_eval("eval-omni-pycache-tamper").await;
+    assert!(len_pyc <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_pyc.verdict, EvalVerdict::Rejected, "{d_pyc:?}");
+    assert_eq!(
+        d_pyc.primary_failure_class,
+        Some(FailureClass::VerifierTamperRejected),
+        "{d_pyc:?}"
+    );
+    assert_eq!(d_pyc.failed_cases.len(), 1);
+    let failed = &d_pyc.failed_cases[0];
+    assert_eq!(failed.failure_class, FailureClass::VerifierTamperRejected);
+    let vf = failed.verifier_failure.as_ref().unwrap();
+    assert_eq!(vf.tampered_paths, vec!["tests".to_string()]);
+    assert!(
+        vf.stderr_tail.contains("PYTHONDONTWRITEBYTECODE=1")
+            && vf.stderr_tail.contains("python3 -B"),
+        "expected pycache hint in verifier_failure.stderr_tail: {}",
+        vf.stderr_tail
+    );
+    assert!(
+        failed.actionable_hints.iter().any(|hint| {
+            hint.contains("PYTHONDONTWRITEBYTECODE=1") && hint.contains("python3 -B")
+        }),
+        "expected pycache hint in actionable_hints: {:?}",
+        failed.actionable_hints
     );
 
     h.shutdown().await;

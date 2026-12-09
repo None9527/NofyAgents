@@ -492,3 +492,433 @@ async fn deadline_includes_waiting_for_context_resources() {
 
 #[path = "governance_runtime/recovery.rs"]
 mod recovery;
+
+struct StreamingTransportModel {
+    calls: Arc<AtomicUsize>,
+    fail_attempts: usize,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+    tool: Option<&'static str>,
+}
+#[async_trait::async_trait]
+impl Model for StreamingTransportModel {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            streaming: true,
+            ..Default::default()
+        }
+    }
+    async fn request_bound(
+        &self,
+        _: &ModelRequest,
+        _: &RunContext,
+    ) -> Result<model::ModelRequestBound, Error> {
+        Ok(model::ModelRequestBound {
+            max_calls: 1,
+            max_input_tokens: None,
+            max_output_tokens: None,
+        })
+    }
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        unreachable!("streaming transport model must use stream")
+    }
+    async fn stream(&self, request: ModelRequest, _: &RunContext) -> Result<ModelStream, Error> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.fail_attempts {
+            let failure = model::ModelFailure {
+                category: "transport".into(),
+                message: "model transport failed: response_transport".into(),
+                status: None,
+                retryable: self.retryable,
+                retry_after_ms: self.retry_after_ms,
+                code: Some("response_transport".into()),
+                details: Value::Null,
+            };
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(ModelChunk::Delta(ModelDelta::Text {
+                    text: format!("partial-{attempt}"),
+                })),
+                Err(Error::ModelFailure(failure)),
+            ])));
+        }
+        let has_tool_result = request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Tool { .. }));
+        let tool_calls = if has_tool_result {
+            vec![]
+        } else {
+            self.tool
+                .map(|name| ToolCall {
+                    id: "call-after-retry".into(),
+                    name: name.into(),
+                    arguments: json!({}),
+                })
+                .into_iter()
+                .collect()
+        };
+        let output = if has_tool_result {
+            "final"
+        } else {
+            "recovered"
+        };
+        Ok(Box::pin(futures::stream::iter([
+            Ok(ModelChunk::Delta(ModelDelta::Text {
+                text: output.into(),
+            })),
+            Ok(ModelChunk::Completed(ModelResponse {
+                output: output.into(),
+                tool_calls,
+                input_tokens: 4,
+                output_tokens: 3,
+                ..Default::default()
+            })),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn response_transport_retries_with_declarative_backoff_respects_budget_and_no_double_charge()
+{
+    use governance::declarative::{BudgetResourceFactory, ConnectedBudgetFactory};
+    use registry::*;
+    use std::collections::BTreeMap;
+
+    let ledger = Arc::new(InMemoryBudgetStore::default());
+    let mut reg = ModuleRegistry::default();
+    reg.register_factory(Arc::new(
+        BudgetResourceFactory::new(ledger.clone(), "retry-host", BudgetLimits::default(), 5)
+            .unwrap(),
+    ))
+    .unwrap();
+    reg.register_factory(Arc::new(ConnectedBudgetFactory))
+        .unwrap();
+    reg.define(ModuleDefinition {
+        reference: ModuleRef::new("ledger", "1"),
+        factory: "resource.budget".into(),
+        config: json!({}),
+        dependencies: BTreeMap::new(),
+    })
+    .unwrap();
+    reg.define(ModuleDefinition {
+        reference: ModuleRef::new("quota", "1"),
+        factory: "governance.budget".into(),
+        config: json!({
+            "limits": { "max_model_calls": 6, "max_tool_calls": 2 },
+            "retry": { "max_attempts": 3, "base_delay_ms": 15, "max_delay_ms": 60 }
+        }),
+        dependencies: BTreeMap::from([("budget".into(), ModuleRef::new("ledger", "1"))]),
+    })
+    .unwrap();
+    let resolved = reg.resolve(&[ModuleRef::new("quota", "1")]).unwrap();
+    let ModuleInstance::Governance(gov_profile) =
+        &resolved.instances[&ModuleRef::new("quota", "1")]
+    else {
+        panic!("expected governance profile");
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(StreamingTransportModel {
+        calls: calls.clone(),
+        fail_attempts: 2,
+        retryable: true,
+        retry_after_ms: None,
+        tool: Some("effect"),
+    });
+    let agent = build(model, vec![ToolEntry::typed(Effect(effects.clone()))])
+        .with_governance(gov_profile.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(async move { agent.stream(RunInput::new("go"), context(), tx).await });
+    let mut retry_statuses = Vec::new();
+    while let Some(event) = rx.recv().await {
+        if let events::RunEvent::ModelDelta {
+            delta: ModelDelta::Status { name, data },
+        } = event
+            && name == "governance_retry"
+        {
+            retry_statuses.push(data);
+        }
+    }
+    let outcome = task.await.unwrap().unwrap();
+    let elapsed = started.elapsed();
+    let RunOutcome::Completed { output, state } = outcome else {
+        panic!("expected completed outcome, got {outcome:?}");
+    };
+    assert_eq!(output, "final");
+    // Step 1 took 3 model attempts (2 response_transport failures + 1 success); step 2 took 1.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(retry_statuses.len(), 2);
+    assert_eq!(retry_statuses[0]["attempt"], 2);
+    assert_eq!(retry_statuses[0]["maximum"], 3);
+    assert!(
+        retry_statuses[0]["delay_ms"].as_u64().unwrap() <= 15,
+        "base_delay_ms=15 must not be silently clamped up to 100: {:?}",
+        retry_statuses[0]
+    );
+    assert_eq!(retry_statuses[1]["attempt"], 3);
+    assert_eq!(retry_statuses[1]["maximum"], 3);
+    assert!(
+        retry_statuses[1]["delay_ms"].as_u64().unwrap() <= 30,
+        "attempt 2 exponential backoff must be <= 30ms: {:?}",
+        retry_statuses[1]
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "exponential backoff 15ms+30ms should finish quickly, elapsed={elapsed:?}"
+    );
+    assert_eq!(state.steps, 2);
+
+    let summary = ledger.inspect(&scope(gov_profile)).await.unwrap().unwrap();
+    // Retries share a single logical step (never double-charge steps) while charging each call.
+    assert_eq!(summary.used.steps, 2);
+    assert_eq!(summary.used.model_calls, 4);
+    assert_eq!(summary.used.tool_calls, 1);
+    assert_eq!(summary.used.input_tokens, 8);
+    assert_eq!(summary.used.output_tokens, 6);
+    assert_eq!(summary.reserved, BudgetCost::default());
+    assert_eq!(summary.active_operations, 0);
+}
+
+#[tokio::test]
+async fn response_transport_retry_respects_budget_cap_non_retryable_and_high_max_delay() {
+    // 1. Hard max_model_calls ceiling stops retries with BudgetExceeded.
+    let ledger = Arc::new(InMemoryBudgetStore::default());
+    let p = profile(
+        ledger.clone(),
+        BudgetLimits {
+            max_model_calls: Some(1),
+            ..Default::default()
+        },
+        3,
+        0,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(StreamingTransportModel {
+        calls: calls.clone(),
+        fail_attempts: 2,
+        retryable: true,
+        retry_after_ms: None,
+        tool: None,
+    });
+    let outcome = build(model, vec![])
+        .with_governance(p.clone())
+        .invoke(RunInput::new("go"), context())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, RunOutcome::BudgetExceeded { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let summary = ledger.inspect(&scope(&p)).await.unwrap().unwrap();
+    assert_eq!(summary.used.model_calls, 1);
+    assert_eq!(summary.used.steps, 1);
+    assert_eq!(summary.reserved, BudgetCost::default());
+
+    // 2. Non-retryable failure stops immediately even when max_attempts = 3.
+    let ledger = Arc::new(InMemoryBudgetStore::default());
+    let p = profile(
+        ledger.clone(),
+        BudgetLimits {
+            max_model_calls: Some(5),
+            ..Default::default()
+        },
+        3,
+        0,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(StreamingTransportModel {
+        calls: calls.clone(),
+        fail_attempts: 3,
+        retryable: false,
+        retry_after_ms: None,
+        tool: None,
+    });
+    let err = build(model, vec![])
+        .with_governance(p.clone())
+        .invoke(RunInput::new("go"), context())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::ModelFailure(ref f) if !f.retryable));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ledger
+            .inspect(&scope(&p))
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+
+    // 3. Configured max_delay_ms > 30_000 (up to 60_000) is honored without silent clamping,
+    //    and cancellation during backoff stops cleanly without issuing another attempt.
+    let ledger = Arc::new(InMemoryBudgetStore::default());
+    let high_delay_profile = Arc::new(
+        GovernanceProfile::new(
+            Arc::new(
+                InstalledBudget::install(ledger.clone(), BudgetLimits::default(), "host-delay", 3)
+                    .unwrap(),
+            ),
+            BudgetLimits {
+                max_model_calls: Some(5),
+                ..Default::default()
+            },
+            ModelRetryPolicy {
+                max_attempts: 3,
+                base_delay_ms: 10,
+                max_delay_ms: 45_000,
+            },
+        )
+        .unwrap(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(StreamingTransportModel {
+        calls: calls.clone(),
+        fail_attempts: 1,
+        retryable: true,
+        retry_after_ms: Some(35_000),
+        tool: None,
+    });
+    let agent = build(model, vec![]).with_governance(high_delay_profile.clone());
+    let ctx = context();
+    let cancel = ctx.cancel.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let task = tokio::spawn(async move { agent.stream(RunInput::new("go"), ctx, tx).await });
+    let mut observed_delay = None;
+    while let Some(event) = rx.recv().await {
+        if let events::RunEvent::ModelDelta {
+            delta: ModelDelta::Status { name, data },
+        } = event
+            && name == "governance_retry"
+        {
+            observed_delay = data["delay_ms"].as_u64();
+            cancel.cancel();
+            break;
+        }
+    }
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, RunOutcome::Cancelled { .. }));
+    let delay_ms = observed_delay.expect("expected governance_retry status delta");
+    assert!(
+        delay_ms > 30_000 && delay_ms <= 35_000,
+        "max_delay_ms=45000 must allow retry_after_ms=35000 without clamping to 30000, got {delay_ms}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let summary = ledger
+        .inspect(&scope(&high_delay_profile))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.used.model_calls, 1);
+    assert_eq!(summary.reserved, BudgetCost::default());
+    assert_eq!(summary.active_operations, 0);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn response_transport_retry_replay_after_reopen_does_not_redispatch_or_double_charge() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("retry_replay.sqlite");
+    let store = Arc::new(durable::SqliteStore::open(&path).unwrap());
+    let make_profile = |ledger: Arc<durable::SqliteStore>| {
+        Arc::new(
+            GovernanceProfile::new(
+                Arc::new(
+                    InstalledBudget::install(ledger, BudgetLimits::default(), "retry-replay", 3)
+                        .unwrap(),
+                ),
+                BudgetLimits {
+                    max_model_calls: Some(5),
+                    ..Default::default()
+                },
+                ModelRetryPolicy {
+                    max_attempts: 3,
+                    base_delay_ms: 5,
+                    max_delay_ms: 20,
+                },
+            )
+            .unwrap(),
+        )
+    };
+
+    // Wrap checkpoint store to drop the post-model checkpoint save once, forcing durable replay.
+    struct FailOnceAfterModel {
+        inner: Arc<dyn Checkpointer>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Checkpointer for FailOnceAfterModel {
+        fn is_durable(&self) -> bool {
+            self.inner.is_durable()
+        }
+        async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
+            self.inner.load(key).await
+        }
+        async fn save(
+            &self,
+            key: &str,
+            expected: Option<u64>,
+            row: Checkpoint,
+        ) -> Result<(), Error> {
+            if let Some(old) = self.inner.load(key).await?
+                && old.state.pending_model.is_some()
+                && row.state.pending_model.is_none()
+                && !self.failed.swap(true, Ordering::SeqCst)
+            {
+                return Err(Error::Checkpoint(
+                    "simulated crash after retry completion".into(),
+                ));
+            }
+            self.inner.save(key, expected, row).await
+        }
+    }
+
+    let p1 = make_profile(store.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(StreamingTransportModel {
+        calls: calls.clone(),
+        fail_attempts: 2,
+        retryable: true,
+        retry_after_ms: None,
+        tool: None,
+    });
+    let bare = build(model, vec![]);
+    let first = bare
+        .clone()
+        .with_checkpointer(Arc::new(FailOnceAfterModel {
+            inner: store.clone(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }))
+        .with_governance(p1.clone());
+    assert!(matches!(
+        first.invoke(RunInput::new("query"), context()).await,
+        Err(Error::Checkpoint(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(first);
+    drop(p1);
+    drop(store);
+
+    let reopened = Arc::new(durable::SqliteStore::open(&path).unwrap());
+    let p2 = make_profile(reopened.clone());
+    let resumed = bare
+        .with_checkpointer(reopened.clone())
+        .with_governance(p2.clone());
+    let outcome = resumed.invoke(RunInput::resume(), context()).await.unwrap();
+    assert!(matches!(outcome, RunOutcome::Completed { output, .. } if output == "recovered"));
+    // Zero extra model calls and zero double-charging after durable replay.
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let summary = reopened.inspect(&scope(&p2)).await.unwrap().unwrap();
+    assert_eq!(summary.used.steps, 1);
+    assert_eq!(summary.used.model_calls, 3);
+    assert_eq!(summary.used.input_tokens, 4);
+    assert_eq!(summary.used.output_tokens, 3);
+    assert_eq!(summary.reserved, BudgetCost::default());
+    assert_eq!(summary.active_operations, 0);
+}

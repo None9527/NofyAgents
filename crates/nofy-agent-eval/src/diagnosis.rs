@@ -277,6 +277,8 @@ pub struct VerifierOutcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tampered_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub pycache_only_tamper: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub isolation_unavailable: bool,
 }
 

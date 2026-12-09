@@ -9,32 +9,35 @@ use crate::{
     error::{EvalError, Result},
     policy::{check_change_policy, document_has_resources},
     spec::{
-        DEFAULT_CASE_TIMEOUT_MS, EVAL_REPORT_PROTOCOL, EvalCaseSpec, EvalRunRequest,
-        EvalThresholds, GateAbortRequest, GatePromoteRequest, MAX_WAIT_MS, PromotionGateState,
-        STDERR_TAIL_MAX_BYTES, parse_case_input,
+        DEFAULT_CASE_TIMEOUT_MS, EVAL_REPORT_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec,
+        EvalRunRequest, EvalThresholds, GateAbortRequest, GatePromoteRequest,
+        MAX_AUTO_APPROVAL_STEPS, MAX_WAIT_MS, PromotionGateState, STDERR_TAIL_MAX_BYTES,
+        parse_case_input,
     },
     store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord},
     trace::{evaluate_ab_gate, extract_run_trace, score_case_execution},
     verifier::{
-        PreparedWorkspace, VerifierAgentContext, run_sandbox_verifier,
-        validate_verifier_paths_eager, validate_workspace_fixture_eager,
+        PreparedWorkspace, VerifierAgentContext, build_tamper_verifier_outcome,
+        run_sandbox_verifier, validate_verifier_paths_eager, validate_workspace_fixture_eager,
     },
 };
 use nofy_agent_host::extension::KernelContext;
 use nofy_agent_runtime::{
+    RunOutcome,
     control::{ApplyCommand, ControlError},
     mailbox::{InputAddress, MailboxSender},
-    registry::ModuleKind,
+    registry::{ModuleDefinition, ModuleKind},
     supervisor::{
-        ExecutionRecord,
+        ApprovalRequest, ExecutionRecord,
         jobs::{JobStatus, ManagedRunRequest},
     },
-    system::{CompiledSystem, SystemBundle, content_digest},
+    system::{CompiledSystem, ProgramDefinition, SystemBundle, SystemDocument, content_digest},
 };
+use nofy_protocol::{ApprovalScopeDto, RunControlAction, RunControlInput, RunInspectView};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc,
@@ -928,8 +931,11 @@ impl EvalEngine {
                     &compiled,
                     &program,
                     case,
-                    DEFAULT_CASE_TIMEOUT_MS,
-                    Some(&gate.gate_id),
+                    CaseRunOptions {
+                        default_timeout_ms: DEFAULT_CASE_TIMEOUT_MS,
+                        approval_policy: case.approval_policy.unwrap_or_default(),
+                        gate_id: Some(&gate.gate_id),
+                    },
                     shutdown,
                 )
                 .await
@@ -1110,12 +1116,14 @@ impl EvalEngine {
             .await?;
 
         let default_timeout = req.case_timeout_ms.unwrap_or(DEFAULT_CASE_TIMEOUT_MS);
+        let default_approval_policy = req.approval_policy.unwrap_or_default();
 
         // Stage 2: Baseline arm (cached in `eval_baseline_cache` when enabled).
         let (baseline_results, baseline_cache_hit) = if let (Some(base_rel), Some(base_bundle)) =
             (baseline_release.as_deref(), baseline_bundle.as_ref())
         {
-            let suite_digest = compute_suite_digest(&req.cases, default_timeout)?;
+            let suite_digest =
+                compute_suite_digest(&req.cases, default_timeout, default_approval_policy)?;
             let fixture_digest = compute_fixture_digest(&req.cases)?;
             let model_identity = compute_model_identity(base_bundle, &req.program)?;
             let cache_key = compute_baseline_cache_key(
@@ -1153,8 +1161,11 @@ impl EvalEngine {
                             &compiled_base,
                             &req.program,
                             case,
-                            default_timeout,
-                            gate_id,
+                            CaseRunOptions {
+                                default_timeout_ms: default_timeout,
+                                approval_policy: req.effective_approval_policy(case),
+                                gate_id,
+                            },
                             shutdown,
                         )
                         .await
@@ -1218,8 +1229,11 @@ impl EvalEngine {
                     &compiled_cand,
                     &req.program,
                     case,
-                    default_timeout,
-                    gate_id,
+                    CaseRunOptions {
+                        default_timeout_ms: default_timeout,
+                        approval_policy: req.effective_approval_policy(case),
+                        gate_id,
+                    },
                     shutdown,
                 )
                 .await
@@ -1272,6 +1286,7 @@ impl EvalEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_single_case(
         &self,
         ctx: &KernelContext,
@@ -1280,8 +1295,7 @@ impl EvalEngine {
         compiled: &CompiledSystem,
         program: &str,
         case: &EvalCaseSpec,
-        default_timeout_ms: u64,
-        gate_id: Option<&str>,
+        options: CaseRunOptions<'_>,
         shutdown: &CancellationToken,
     ) -> Result<CaseExecutionResult> {
         let workspace = match &case.workspace {
@@ -1302,6 +1316,12 @@ impl EvalEngine {
             .as_ref()
             .and_then(|w| w.root().to_str())
             .map(str::to_owned);
+
+        let rebound_compiled = match ws_path_str.as_deref() {
+            Some(ws_root) => rebind_compiled_workspace(ctx, compiled, ws_root).await?,
+            None => None,
+        };
+        let effective_compiled = rebound_compiled.as_ref().unwrap_or(compiled);
 
         let substituted_input = case
             .input
@@ -1342,35 +1362,50 @@ impl EvalEngine {
 
         // Idempotent submit: if already submitted prior to host restart, wait for completion.
         if ctx.store().managed_run(&run_id).await?.is_none() {
-            let compiled_program = compiled.program(program)?;
+            let compiled_program = effective_compiled.program(program)?;
             let _admitted = ctx.admit_program(compiled_program).await?;
             let request = ManagedRunRequest {
                 approval_mode: None,
                 run_id: run_id.clone(),
                 thread_id,
-                system: compiled.bundle.document.name.clone(),
-                release: compiled.bundle.digest.clone(),
+                system: effective_compiled.bundle.document.name.clone(),
+                release: effective_compiled.bundle.digest.clone(),
                 program: program.to_owned(),
                 input: parse_case_input(substituted_input.as_ref())?,
                 parameters: substituted_params,
             };
-            ctx.supervisor().submit_managed(request, compiled).await?;
+            ctx.supervisor()
+                .submit_managed(request, effective_compiled)
+                .await?;
             ctx.wake().notify_one();
         } else {
             ctx.wake().notify_one();
         }
 
-        let timeout = Duration::from_millis(case.timeout_ms.unwrap_or(default_timeout_ms));
+        let timeout = Duration::from_millis(case.timeout_ms.unwrap_or(options.default_timeout_ms));
         let started = Instant::now();
-        let (execution, timed_out) = self
-            .wait_for_managed_run(ctx, eval_id, &run_id, timeout, gate_id, shutdown)
+        let wait_outcome = self
+            .wait_for_managed_run(
+                ctx,
+                eval_id,
+                &run_id,
+                timeout,
+                options.approval_policy,
+                options.gate_id,
+                shutdown,
+            )
             .await?;
         let measured_wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let trace =
-            extract_run_trace(ctx.store(), &run_id, execution.as_ref(), measured_wall_ms).await?;
+        let trace = extract_run_trace(
+            ctx.store(),
+            &run_id,
+            wait_outcome.execution.as_ref(),
+            measured_wall_ms,
+        )
+        .await?;
 
-        let verifier_outcome = if timed_out {
+        let verifier_outcome = if wait_outcome.timed_out {
             None
         } else if let Some(verifier_spec) = &case.verifier {
             let agent_ctx = VerifierAgentContext {
@@ -1411,20 +1446,9 @@ impl EvalEngine {
                 }),
             }
         } else if let Some(ws) = &workspace {
-            let tampered = ws.verify_readonly_integrity_async().await?;
-            if !tampered.is_empty() {
-                Some(VerifierOutcome {
-                    passed: false,
-                    tampered_paths: tampered.clone(),
-                    stderr_tail: truncate_utf8_tail(
-                        &format!(
-                            "verifier_tamper_rejected: readonly_paths modified: {}",
-                            tampered.join(", ")
-                        ),
-                        STDERR_TAIL_MAX_BYTES,
-                    ),
-                    ..VerifierOutcome::default()
-                })
+            let report = ws.check_readonly_integrity_async().await?;
+            if !report.tampered_paths.is_empty() {
+                Some(build_tamper_verifier_outcome(report))
             } else {
                 None
             }
@@ -1432,29 +1456,38 @@ impl EvalEngine {
             None
         };
 
-        Ok(score_case_execution(
+        let mut scored = score_case_execution(
             case,
             run_id,
             trace,
             verifier_outcome,
-            timed_out,
-        ))
+            wait_outcome.timed_out,
+        );
+        if !scored.passed
+            && let Some(hint) = wait_outcome.pause_hint
+        {
+            scored.actionable_hints.push(hint);
+        }
+        Ok(scored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_managed_run(
         &self,
         ctx: &KernelContext,
         eval_id: &str,
         run_id: &str,
         timeout: Duration,
+        approval_policy: EvalApprovalPolicy,
         gate_id: Option<&str>,
         shutdown: &CancellationToken,
-    ) -> Result<(Option<ExecutionRecord>, bool)> {
+    ) -> Result<WaitRunOutcome> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut run_watch = ctx.store().watch_run(run_id)?;
         let mut ws_watch = ctx.store().observe_workspace();
         let mut eval_watch = self.store.observe();
         let host_stop = ctx.stop_token().clone();
+        let mut approved_ids: BTreeSet<String> = BTreeSet::new();
 
         loop {
             let seen_run = *run_watch.borrow_and_update();
@@ -1473,26 +1506,88 @@ impl EvalEngine {
 
             let managed = ctx.store().managed_run(run_id).await?;
             let execution = ctx.store().execution_record(run_id).await?;
-            let is_settled = managed.as_ref().is_some_and(|m| {
-                matches!(
-                    m.status,
+            match managed.as_ref().map(|m| m.status) {
+                Some(
                     JobStatus::Closed
-                        | JobStatus::Failed
-                        | JobStatus::Cancelled
-                        | JobStatus::Abandoned
-                )
-            }) || execution
-                .as_ref()
-                .is_some_and(|e| e.status != "running" && e.status != "queued");
-            if is_settled {
-                return Ok((execution, false));
+                    | JobStatus::Failed
+                    | JobStatus::Cancelled
+                    | JobStatus::Abandoned,
+                ) => {
+                    return Ok(WaitRunOutcome {
+                        execution,
+                        timed_out: false,
+                        pause_hint: None,
+                    });
+                }
+                Some(JobStatus::Queued | JobStatus::Running) => {}
+                Some(JobStatus::Waiting) => {
+                    if let Some(exec) = execution.as_ref()
+                        && exec.status != "running"
+                        && exec.status != "queued"
+                    {
+                        if exec.status != "paused" {
+                            return Ok(WaitRunOutcome {
+                                execution,
+                                timed_out: false,
+                                pause_hint: None,
+                            });
+                        }
+                        match approval_policy {
+                            EvalApprovalPolicy::FailOnPause => {
+                                return Ok(WaitRunOutcome {
+                                    execution,
+                                    timed_out: false,
+                                    pause_hint: Some(
+                                        "run paused under approval_policy=fail_on_pause".into(),
+                                    ),
+                                });
+                            }
+                            EvalApprovalPolicy::AutoApproveEffects => {
+                                match try_auto_approve_paused_run(
+                                    ctx,
+                                    eval_id,
+                                    run_id,
+                                    exec,
+                                    &mut approved_ids,
+                                )
+                                .await?
+                                {
+                                    PausedRunDecision::Settle(hint) => {
+                                        return Ok(WaitRunOutcome {
+                                            execution,
+                                            timed_out: false,
+                                            pause_hint: hint,
+                                        });
+                                    }
+                                    PausedRunDecision::ContinueWaiting => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if execution
+                        .as_ref()
+                        .is_some_and(|e| e.status != "running" && e.status != "queued")
+                    {
+                        return Ok(WaitRunOutcome {
+                            execution,
+                            timed_out: false,
+                            pause_hint: None,
+                        });
+                    }
+                }
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 let _ = cancel_managed_run(ctx, run_id, &format!("eval-timeout-{run_id}")).await;
                 let exec_after = ctx.store().execution_record(run_id).await?;
-                return Ok((exec_after, true));
+                return Ok(WaitRunOutcome {
+                    execution: exec_after,
+                    timed_out: true,
+                    pause_hint: None,
+                });
             }
 
             if *run_watch.borrow_and_update() != seen_run
@@ -1766,7 +1861,325 @@ fn short_sha256(parts: &[&str]) -> String {
     hex.get(..24).unwrap_or(&hex).to_owned()
 }
 
-pub fn compute_suite_digest(cases: &[EvalCaseSpec], default_timeout_ms: u64) -> Result<String> {
+struct CaseRunOptions<'a> {
+    default_timeout_ms: u64,
+    approval_policy: EvalApprovalPolicy,
+    gate_id: Option<&'a str>,
+}
+
+struct WaitRunOutcome {
+    execution: Option<ExecutionRecord>,
+    timed_out: bool,
+    pause_hint: Option<String>,
+}
+
+enum PausedRunDecision {
+    Settle(Option<String>),
+    ContinueWaiting,
+}
+
+fn extract_leaf_approval_request(reason: &Value) -> Option<ApprovalRequest> {
+    let mut cursor = reason;
+    for _ in 0..32 {
+        match cursor.get("kind").and_then(Value::as_str)? {
+            "approval" => {
+                let req_val = cursor.get("request")?;
+                return serde_json::from_value::<ApprovalRequest>(req_val.clone()).ok();
+            }
+            "child_paused" | "hook_workflow_paused" => {
+                cursor = cursor.get("reason")?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn approval_requests_match(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
+    a.run_id == b.run_id
+        && a.thread_id == b.thread_id
+        && a.step == b.step
+        && a.policy_id == b.policy_id
+        && a.call.id == b.call.id
+        && a.call.name == b.call.name
+}
+
+async fn try_auto_approve_paused_run(
+    ctx: &KernelContext,
+    eval_id: &str,
+    run_id: &str,
+    execution: &ExecutionRecord,
+    approved_ids: &mut BTreeSet<String>,
+) -> Result<PausedRunDecision> {
+    let Some(RunOutcome::Paused { reason, .. }) = execution.outcome.as_ref() else {
+        return Ok(PausedRunDecision::Settle(None));
+    };
+
+    // Inspect the canonical recovery view (including `human_gates`) BEFORE taking any action.
+    let recovery = ctx.inspect_run(run_id, RunInspectView::Recovery).await?;
+    let has_human_gates = recovery
+        .get("human_gates")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if has_human_gates {
+        return Ok(PausedRunDecision::Settle(Some(
+            "run paused on human input gate (hum_*); human gates are never auto-approved".into(),
+        )));
+    }
+
+    let Some(leaf_request) = extract_leaf_approval_request(reason) else {
+        return Ok(PausedRunDecision::Settle(Some(
+            "run paused on non-approval gate; only apr_* effect approvals are auto-approved".into(),
+        )));
+    };
+
+    let has_model_retry = recovery
+        .get("model_retry")
+        .is_some_and(|val| !val.is_null());
+    let has_reconciliation = recovery.get("reconciliation").is_some_and(|rec| {
+        rec.get("root_tool").is_some_and(|v| !v.is_null())
+            || rec
+                .get("children")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || rec
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || rec
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    });
+    if has_model_retry || has_reconciliation {
+        return Ok(PausedRunDecision::Settle(Some(
+            "run paused awaiting model retry or reconciliation; not auto-approved".into(),
+        )));
+    }
+
+    let children = ctx.store().children(run_id).await?;
+    let mut owned_run_ids: BTreeSet<String> = BTreeSet::from([run_id.to_owned()]);
+    for child in &children {
+        if child.root_run_id == run_id {
+            owned_run_ids.insert(child.run_id.clone());
+        }
+    }
+    if !owned_run_ids.contains(&leaf_request.run_id) {
+        return Ok(PausedRunDecision::Settle(Some(
+            "paused approval target is outside this eval-owned run tree".into(),
+        )));
+    }
+
+    let mut pending_apr_ids = Vec::new();
+    if let Some(items) = recovery.get("approvals").and_then(Value::as_array) {
+        for item in items {
+            let Some(apr_id) = item.get("approval_id").and_then(Value::as_str) else {
+                return Ok(PausedRunDecision::Settle(Some(
+                    "malformed pending approval entry in recovery view".into(),
+                )));
+            };
+            let Some(target_run) = item.get("run_id").and_then(Value::as_str) else {
+                return Ok(PausedRunDecision::Settle(Some(
+                    "malformed pending approval run_id in recovery view".into(),
+                )));
+            };
+            if !apr_id.starts_with("apr_") || !owned_run_ids.contains(target_run) {
+                return Ok(PausedRunDecision::Settle(Some(
+                    "pending approval entry is not an owned apr_* effect approval".into(),
+                )));
+            }
+            pending_apr_ids.push(apr_id.to_owned());
+        }
+    }
+
+    if !pending_apr_ids.is_empty() {
+        // Count persisted decisions across the run tree so restart recovery cannot
+        // exceed the per-case `MAX_AUTO_APPROVAL_STEPS` bound.
+        let mut recorded_allowed = 0usize;
+        for owned in &owned_run_ids {
+            for (_, decision, _, _) in ctx.store().recorded_approvals(owned).await? {
+                if decision == Some(true) {
+                    recorded_allowed = recorded_allowed.saturating_add(1);
+                }
+            }
+        }
+        let mut total_approved = approved_ids.len().max(recorded_allowed);
+
+        for apr_id in pending_apr_ids {
+            if !approved_ids.contains(&apr_id) {
+                if total_approved >= MAX_AUTO_APPROVAL_STEPS {
+                    return Ok(PausedRunDecision::Settle(Some(format!(
+                        "auto-approval limit reached ({MAX_AUTO_APPROVAL_STEPS} steps) for run `{run_id}`"
+                    ))));
+                }
+                let idempotency_key =
+                    format!("eval-apr-{}", short_sha256(&[eval_id, run_id, &apr_id]));
+                let control_input = RunControlInput {
+                    run_id: run_id.to_owned(),
+                    action: RunControlAction::Approve,
+                    work_id: None,
+                    approval_id: Some(apr_id.clone()),
+                    allow: Some(true),
+                    continue_run: Some(true),
+                    scope: Some(ApprovalScopeDto::Once),
+                    gate_id: None,
+                    ticket_id: None,
+                    value: None,
+                    reconcile_kind: None,
+                    receipt: None,
+                    limits: None,
+                    profile_identity: None,
+                    reason: None,
+                    acknowledge_unresolved: None,
+                    expected_revision: None,
+                    idempotency_key: Some(idempotency_key),
+                };
+                match ctx.control_run_in_process(control_input, None).await {
+                    Ok(_) => {
+                        approved_ids.insert(apr_id);
+                        total_approved = total_approved.saturating_add(1);
+                    }
+                    Err(err) => {
+                        if ctx
+                            .store()
+                            .managed_run(run_id)
+                            .await?
+                            .is_some_and(|m| m.status != JobStatus::Waiting)
+                        {
+                            return Ok(PausedRunDecision::ContinueWaiting);
+                        }
+                        return Ok(PausedRunDecision::Settle(Some(format!(
+                            "auto-approval control action failed: {err}"
+                        ))));
+                    }
+                }
+            }
+        }
+        ctx.wake().notify_one();
+        return Ok(PausedRunDecision::ContinueWaiting);
+    }
+
+    // No pending approvals remain: check whether the pause's leaf approval was already
+    // granted with continuation so we keep waiting while the worker claims and resumes it.
+    let recorded = ctx.store().recorded_approvals(&leaf_request.run_id).await?;
+    let continuation_in_flight = recorded.iter().any(|(req, decision, _, continue_root)| {
+        *decision == Some(true)
+            && continue_root.as_deref() == Some(run_id)
+            && approval_requests_match(req, &leaf_request)
+    });
+    if continuation_in_flight {
+        ctx.wake().notify_one();
+        return Ok(PausedRunDecision::ContinueWaiting);
+    }
+
+    Ok(PausedRunDecision::Settle(None))
+}
+
+async fn rebind_compiled_workspace(
+    ctx: &KernelContext,
+    compiled: &CompiledSystem,
+    ws_root: &str,
+) -> Result<Option<CompiledSystem>> {
+    let mut rebound_doc = compiled.bundle.document.clone();
+    if !rebind_document_workspace(&mut rebound_doc, ws_root)? {
+        return Ok(None);
+    }
+    let registry = ctx.registry().clone();
+    let rebound = tokio::task::spawn_blocking(move || {
+        nofy_agent_runtime::system::compile_system(rebound_doc, &registry)
+    })
+    .await
+    .map_err(|e| EvalError::Unavailable(format!("rebind workspace compile task failed: {e}")))?
+    .map_err(EvalError::Runtime)?;
+    Ok(Some(rebound))
+}
+
+fn rebind_document_workspace(document: &mut SystemDocument, ws_root: &str) -> Result<bool> {
+    let mut count = 0usize;
+    let mut changed = false;
+    for module in &mut document.modules {
+        if rebind_module_workspace(module, ws_root, 0, &mut count)? {
+            changed = true;
+        }
+    }
+    for program in document.programs.values_mut() {
+        if let ProgramDefinition::Workflow { document, .. } = program {
+            for module in &mut document.modules {
+                if rebind_module_workspace(module, ws_root, 0, &mut count)? {
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn rebind_module_workspace(
+    module: &mut ModuleDefinition,
+    ws_root: &str,
+    depth: usize,
+    count: &mut usize,
+) -> Result<bool> {
+    *count = count.saturating_add(1);
+    if *count > 4096 {
+        return Err(EvalError::Invalid(
+            "system exceeds 4096 modules during workspace rebinding".into(),
+        ));
+    }
+    let mut changed = false;
+    match module.factory.as_str() {
+        "resource.directory" => {
+            if let Some(obj) = module.config.as_object_mut() {
+                obj.insert("path".into(), Value::String(ws_root.to_owned()));
+                changed = true;
+            }
+        }
+        "binding.cwd" | "resource.scope_program" => {
+            if let Some(obj) = module.config.as_object_mut() {
+                obj.insert("cwd".into(), Value::String(ws_root.to_owned()));
+                changed = true;
+            }
+        }
+        "resource.workflow" => {
+            if depth >= 16 {
+                return Err(EvalError::Invalid(
+                    "nested workflow resources exceed 16 during workspace rebinding".into(),
+                ));
+            }
+            if let Some(modules) = module
+                .config
+                .get_mut("document")
+                .and_then(Value::as_object_mut)
+                .and_then(|doc| doc.get_mut("modules"))
+                .and_then(Value::as_array_mut)
+            {
+                for raw in modules {
+                    let mut child: ModuleDefinition =
+                        serde_json::from_value(raw.clone()).map_err(|e| {
+                            EvalError::Invalid(format!("invalid nested workflow module: {e}"))
+                        })?;
+                    if rebind_module_workspace(&mut child, ws_root, depth.saturating_add(1), count)?
+                    {
+                        *raw = serde_json::to_value(child).map_err(|e| {
+                            EvalError::Unavailable(format!(
+                                "serialize rebound nested workflow module: {e}"
+                            ))
+                        })?;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(changed)
+}
+
+pub fn compute_suite_digest(
+    cases: &[EvalCaseSpec],
+    default_timeout_ms: u64,
+    default_approval_policy: EvalApprovalPolicy,
+) -> Result<String> {
     let projected: Vec<Value> = cases
         .iter()
         .map(|c| {
@@ -1778,6 +2191,7 @@ pub fn compute_suite_digest(cases: &[EvalCaseSpec], default_timeout_ms: u64) -> 
                 "assertions": c.assertions,
                 "verifier": c.verifier,
                 "effective_timeout_ms": c.timeout_ms.unwrap_or(default_timeout_ms),
+                "effective_approval_policy": c.approval_policy.unwrap_or(default_approval_policy),
             })
         })
         .collect();
@@ -1841,4 +2255,155 @@ pub fn compute_baseline_cache_key(
         hasher.update(part.as_bytes());
     }
     format!("{:x}", hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_document_workspace_updates_directory_cwd_scope_and_nested_workflows() {
+        let mut doc: SystemDocument = serde_json::from_value(json!({
+            "schema_version": 1,
+            "name": "omni-test",
+            "modules": [
+                {
+                    "reference": { "id": "files.project-read", "version": "1" },
+                    "factory": "resource.directory",
+                    "config": { "path": "/orig/ws", "access": "read_only" }
+                },
+                {
+                    "reference": { "id": "files.project-write", "version": "1" },
+                    "factory": "resource.directory",
+                    "config": { "path": "/orig/ws", "access": "read_write" }
+                },
+                {
+                    "reference": { "id": "command.project-execute", "version": "1" },
+                    "factory": "resource.directory",
+                    "config": { "path": "/orig/ws", "access": "read_write_execute" }
+                },
+                {
+                    "reference": { "id": "files.cwd", "version": "1" },
+                    "factory": "binding.cwd",
+                    "config": { "cwd": "/orig/ws" }
+                },
+                {
+                    "reference": { "id": "scope", "version": "1" },
+                    "factory": "resource.scope_program",
+                    "config": {
+                        "source": { "kind": "artifact", "entries": ["scope.rhai"] },
+                        "cwd": "/orig/ws"
+                    }
+                },
+                {
+                    "reference": { "id": "nested-wf", "version": "1" },
+                    "factory": "resource.workflow",
+                    "config": {
+                        "document": {
+                            "modules": [
+                                {
+                                    "reference": { "id": "inner-dir", "version": "1" },
+                                    "factory": "resource.directory",
+                                    "config": { "path": "/orig/inner", "access": "read_only" }
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "reference": { "id": "prompt", "version": "1" },
+                    "factory": "prompt.static",
+                    "config": { "text": "unchanged" }
+                }
+            ],
+            "programs": {}
+        }))
+        .unwrap();
+
+        let changed = rebind_document_workspace(&mut doc, "/tmp/case-ws-123").unwrap();
+        assert!(changed);
+        assert_eq!(doc.modules[0].config["path"], "/tmp/case-ws-123");
+        assert_eq!(doc.modules[0].config["access"], "read_only");
+        assert_eq!(doc.modules[1].config["path"], "/tmp/case-ws-123");
+        assert_eq!(doc.modules[1].config["access"], "read_write");
+        assert_eq!(doc.modules[2].config["path"], "/tmp/case-ws-123");
+        assert_eq!(doc.modules[2].config["access"], "read_write_execute");
+        assert_eq!(doc.modules[3].config["cwd"], "/tmp/case-ws-123");
+        assert_eq!(doc.modules[4].config["cwd"], "/tmp/case-ws-123");
+        assert_eq!(
+            doc.modules[5].config["document"]["modules"][0]["config"]["path"],
+            "/tmp/case-ws-123"
+        );
+        assert_eq!(
+            doc.modules[5].config["document"]["modules"][0]["config"]["access"],
+            "read_only"
+        );
+        assert_eq!(doc.modules[6].config["text"], "unchanged");
+
+        // System with no directory/cwd modules returns false (no recompile needed).
+        let mut plain: SystemDocument = serde_json::from_value(json!({
+            "schema_version": 1,
+            "name": "plain",
+            "modules": [
+                {
+                    "reference": { "id": "prompt", "version": "1" },
+                    "factory": "prompt.static",
+                    "config": { "text": "hi" }
+                }
+            ],
+            "programs": {}
+        }))
+        .unwrap();
+        assert!(!rebind_document_workspace(&mut plain, "/tmp/case-ws-123").unwrap());
+    }
+
+    #[test]
+    fn compute_suite_digest_distinguishes_approval_policies() {
+        let cases = vec![EvalCaseSpec {
+            id: "c1".into(),
+            tags: vec![],
+            input: Some(json!("hi")),
+            parameters: None,
+            workspace: None,
+            assertions: Default::default(),
+            verifier: None,
+            timeout_ms: None,
+            approval_policy: None,
+        }];
+        let d_auto =
+            compute_suite_digest(&cases, 60_000, EvalApprovalPolicy::AutoApproveEffects).unwrap();
+        let d_fail = compute_suite_digest(&cases, 60_000, EvalApprovalPolicy::FailOnPause).unwrap();
+        assert_ne!(d_auto, d_fail);
+    }
+
+    #[test]
+    fn extract_leaf_approval_request_unwraps_nested_child_and_rejects_non_approval() {
+        let approval_reason = json!({
+            "kind": "child_paused",
+            "run_id": "child-1",
+            "reason": {
+                "kind": "approval",
+                "request": {
+                    "run_id": "child-1",
+                    "thread_id": "thread-child-1",
+                    "step": 2,
+                    "call": { "id": "call-1", "name": "edit_file", "arguments": {} },
+                    "policy_id": "effect-approval@1"
+                }
+            }
+        });
+        let req = extract_leaf_approval_request(&approval_reason).unwrap();
+        assert_eq!(req.run_id, "child-1");
+        assert_eq!(req.call.name, "edit_file");
+
+        let human_reason = json!({
+            "kind": "child_paused",
+            "run_id": "wf-human-1",
+            "reason": { "kind": "human", "question": "Proceed?" }
+        });
+        assert!(extract_leaf_approval_request(&human_reason).is_none());
+
+        let uncertain_reason = json!({ "kind": "uncertain_tool" });
+        assert!(extract_leaf_approval_request(&uncertain_reason).is_none());
+    }
 }

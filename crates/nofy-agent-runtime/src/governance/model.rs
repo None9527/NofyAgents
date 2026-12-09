@@ -52,7 +52,7 @@ pub(super) enum CachedModel {
         accounting: String,
     },
 }
-async fn collect<F, Fut>(
+async fn collect_inner<F, Fut>(
     model: &dyn Model,
     request: ModelRequest,
     context: &RunContext,
@@ -91,6 +91,24 @@ where
         }
     }
     response.ok_or_else(|| Error::Model("model stream ended without completion".into()))
+}
+async fn collect<F, Fut>(
+    model: &dyn Model,
+    request: ModelRequest,
+    context: &RunContext,
+    emit: &mut F,
+) -> Result<ModelResponse, Error>
+where
+    F: FnMut(ModelDelta) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let result = collect_inner(model, request, context, emit).await;
+    let flushed = crate::events::flush_event_sink(context).await;
+    match (result, flushed) {
+        (Ok(response), Ok(())) => Ok(response),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
 }
 /// The shared model operation boundary, also used by compaction. Without an
 /// installed governance profile it retains the existing streaming protocol.
@@ -334,13 +352,38 @@ where
                 let delay = retry_at_ms
                     .saturating_sub(now_ms())
                     .min(control.retry.max_delay_ms);
-                tokio::select! { biased;
-                    _ = context.cancel.cancelled() => return Err(runtime::cancellation(context)),
-                    result = emit(ModelDelta::Status { name: "governance_retry".into(), data: json!({"attempt":attempt+2,"maximum":control.retry.max_attempts,"delay_ms":delay}) }) => result?,
+                let retry_cancelled = tokio::select! { biased;
+                    _ = context.cancel.cancelled() => true,
+                    result = emit(ModelDelta::Status { name: "governance_retry".into(), data: json!({"attempt":attempt+2,"maximum":control.retry.max_attempts,"delay_ms":delay}) }) => {
+                        result?;
+                        false
+                    }
+                };
+                if retry_cancelled {
+                    let error = runtime::cancellation(context);
+                    if matches!(error, Error::Cancelled)
+                        && let Some(journal) = &recovery
+                    {
+                        journal
+                            .cancelled(context, operation_id, &fingerprint, generation)
+                            .await?;
+                    }
+                    return Err(error);
                 }
-                tokio::select! { biased;
-                    _ = context.cancel.cancelled() => return Err(runtime::cancellation(context)),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+                let sleep_cancelled = tokio::select! { biased;
+                    _ = context.cancel.cancelled() => true,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => false,
+                };
+                if sleep_cancelled {
+                    let error = runtime::cancellation(context);
+                    if matches!(error, Error::Cancelled)
+                        && let Some(journal) = &recovery
+                    {
+                        journal
+                            .cancelled(context, operation_id, &fingerprint, generation)
+                            .await?;
+                    }
+                    return Err(error);
                 }
             }
         }

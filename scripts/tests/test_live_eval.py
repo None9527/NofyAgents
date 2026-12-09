@@ -40,6 +40,7 @@ from live_eval.daemon import (
 )
 from live_eval.omni import (
     build_omni_settings,
+    deploy_omni_project,
     is_loopback_url,
     is_non_loopback_private_url,
     normalize_base_url,
@@ -52,7 +53,13 @@ from live_eval.report import (
     write_trace_jsonl,
 )
 from live_eval.security import REDACTED, SecretScrubber, sanitize_secret
-from live_eval.suites import SUITE_DISPATCH, deterministic_eval_run_id
+from live_eval.suites import (
+    SUITE_DISPATCH,
+    _find_legacy_tmp_prefix_tool_paths,
+    _verify_omni_default_model_retry,
+    _verify_omni_unmodified_policy_floor,
+    deterministic_eval_run_id,
+)
 from live_eval.telemetry import (
     CaseTelemetry,
     aggregate_friction,
@@ -241,6 +248,90 @@ class TestHttpClientErrorsAndZeroLeakage(unittest.TestCase):
             self.assertTrue(sse["monotonic_cursors"])
             self.assertTrue(sse["terminal_seen"])
             self.assertIsNotNone(sse["first_delta_ms"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_wait_run_settled_auto_approves_apr_once_and_never_approves_hum(self) -> None:
+        secret = "wait-auto-approve-token-999"
+        control_calls: list[dict[str, object]] = []
+        # Simulate real nofyd post-approve transition: `recovery.approvals` empties immediately on
+        # `approve`, while `status` stays `paused` + `run.status=waiting` for 2 polls before resuming!
+        state = {"approved": False, "stale_polls_remaining": 0}
+
+        class MockRunHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/v1/runs/r-apr/wait"):
+                    out = {"settled": True}
+                elif self.path.startswith("/api/v1/runs/r-apr?view=result"):
+                    still_stale = state["approved"] and state["stale_polls_remaining"] > 0
+                    out = {"status": "completed" if (state["approved"] and not still_stale) else "paused"}
+                elif self.path.startswith("/api/v1/runs/r-apr?view=status"):
+                    if state["approved"] and state["stale_polls_remaining"] > 0:
+                        state["stale_polls_remaining"] -= 1
+                        out = {"status": "paused", "run": {"status": "waiting"}}
+                    elif state["approved"]:
+                        out = {"status": "completed", "run": {"status": "closed"}}
+                    else:
+                        out = {"status": "paused", "run": {"status": "waiting"}}
+                elif self.path.startswith("/api/v1/runs/r-apr?view=recovery"):
+                    out = (
+                        {"approvals": [], "human_gates": []}
+                        if state["approved"]
+                        else {"approvals": [{"approval_id": "apr_deadbeef"}], "human_gates": []}
+                    )
+                elif self.path.startswith("/api/v1/runs/r-hum/wait"):
+                    out = {"settled": True}
+                elif self.path.startswith("/api/v1/runs/r-hum?view=result"):
+                    out = {"status": "paused"}
+                elif self.path.startswith("/api/v1/runs/r-hum?view=recovery"):
+                    out = {"approvals": [], "human_gates": [{"gate_id": "hum_123456"}]}
+                else:
+                    out = {}
+                raw = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                control_calls.append(body)
+                if body.get("action") == "approve" and body.get("approval_id") == "apr_deadbeef":
+                    state["approved"] = True
+                    state["stale_polls_remaining"] = 2
+                raw = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockRunHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = NofyHttpClient(f"http://127.0.0.1:{port}", secret)
+            res_apr, to_apr = client.wait_run_settled("r-apr", timeout_sec=5.0, auto_approve=True)
+            self.assertFalse(to_apr)
+            self.assertEqual(res_apr["status"], "completed")
+            self.assertEqual(state["stale_polls_remaining"], 0)
+            self.assertEqual(len(control_calls), 1)
+            self.assertEqual(control_calls[0]["action"], "approve")
+            self.assertEqual(control_calls[0]["approval_id"], "apr_deadbeef")
+            self.assertEqual(control_calls[0]["scope"], "once")
+
+            res_hum, to_hum = client.wait_run_settled("r-hum", timeout_sec=5.0, auto_approve=True)
+            self.assertFalse(to_hum)
+            self.assertEqual(res_hum["status"], "paused")
+            # Zero control calls emitted for human_gates!
+            self.assertEqual(len(control_calls), 1)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -592,6 +683,19 @@ class TestDaemonProcessCleanup(unittest.TestCase):
             access_text = mgr.access_file.read_text(encoding="utf-8")
             self.assertNotIn(mgr.token, access_text)
             self.assertIn("NOFY_LIVE_EVAL_ACCESS_TOKEN", access_text)
+
+            # TMPDIR MUST be strictly isolated from omni_ws_dir (no shared-TMPDIR workaround).
+            assert mgr.daemon_tmp_dir is not None and mgr.omni_ws_dir is not None
+            self.assertEqual(os.stat(mgr.daemon_tmp_dir).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(mgr.omni_ws_dir).st_mode & 0o777, 0o700)
+            self.assertNotEqual(mgr.daemon_tmp_dir.resolve(), mgr.omni_ws_dir.resolve())
+            self.assertNotIn(mgr.daemon_tmp_dir.resolve(), mgr.omni_ws_dir.resolve().parents)
+            self.assertNotIn(mgr.omni_ws_dir.resolve(), mgr.daemon_tmp_dir.resolve().parents)
+            env = mgr._build_daemon_env()
+            self.assertEqual(Path(env["TMPDIR"]).resolve(), mgr.daemon_tmp_dir.resolve())
+            self.assertNotEqual(Path(env["TMPDIR"]).resolve(), mgr.omni_ws_dir.resolve())
+            iso_ok, iso_detail = mgr.verify_tmpdir_isolated_from_workspace()
+            self.assertTrue(iso_ok, iso_detail)
         finally:
             stats = mgr.cleanup()
             self.assertEqual(stats["remaining_orphans"], 0)
@@ -601,7 +705,7 @@ class TestDaemonProcessCleanup(unittest.TestCase):
 
 
 class TestOmniConfigBuilder(unittest.TestCase):
-    def test_omni_settings_normalizes_url_and_never_injects_allow_private_networks(self) -> None:
+    def test_omni_settings_normalizes_url_and_supports_native_allow_private_and_retry(self) -> None:
         self.assertEqual(normalize_base_url("http://127.0.0.1:30000/v1"), "http://127.0.0.1:30000/v1/")
         self.assertTrue(is_loopback_url("http://127.0.0.1:30000/v1/"))
         self.assertFalse(is_non_loopback_private_url("http://127.0.0.1:30000/v1/"))
@@ -616,13 +720,39 @@ class TestOmniConfigBuilder(unittest.TestCase):
         conn = settings["connection"]
         self.assertEqual(conn["base_url"], "http://127.0.0.1:30000/v1/")
         self.assertTrue(conn["allow_insecure_http"])
+        # Omitted by default so presets/omni preserves strict SSRF default (false).
         self.assertNotIn("allow_private_networks", conn)
+        # Omitted by default so presets/omni applies default model_retry (max_attempts=3).
+        self.assertNotIn("model_retry", settings)
         self.assertEqual(settings["command_isolation"], "namespace")
         self.assertEqual(settings["workspace_environment"]["executable"], "/usr/bin/python3")
         self.assertEqual(settings["command_environment"]["env"]["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(settings["model_settings"]["max_output_tokens"], 12288)
         self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 12288)
         self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
+
+        # Explicit opt-in / opt-out for connection.allow_private_networks & model_retry & command_environment.
+        priv_on = build_omni_settings(
+            system_name="omni-priv-on",
+            base_url="https://192.168.1.10/v1",
+            model="qwen4-35b-a3b",
+            workspace_enabled=False,
+            command_enabled=False,
+            allow_private_networks=True,
+            model_retry={"max_attempts": 2, "base_delay_ms": 250, "max_delay_ms": 2000},
+        )
+        self.assertIs(priv_on["connection"]["allow_private_networks"], True)
+        self.assertEqual(priv_on["model_retry"]["max_attempts"], 2)
+
+        priv_off = build_omni_settings(
+            system_name="omni-priv-off",
+            base_url="https://192.168.1.10/v1",
+            model="qwen4-35b-a3b",
+            workspace_enabled=False,
+            command_enabled=False,
+            allow_private_networks=False,
+        )
+        self.assertIs(priv_off["connection"]["allow_private_networks"], False)
 
         compact = build_omni_settings(
             system_name="omni-compact",
@@ -647,6 +777,156 @@ class TestOmniConfigBuilder(unittest.TestCase):
         )
         self.assertNotIn("allow_insecure_http", cloud["connection"])
         self.assertEqual(cloud["connection"]["api_key_ref"], "LIVE_MODEL_KEY")
+
+    def test_deploy_omni_project_preserves_effect_approval_and_uses_native_private_opt_in(self) -> None:
+        recorded: list[tuple[str, str, dict[str, object]]] = []
+        secret = "deploy-test-token-777"
+
+        class MockDeployHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                recorded.append(("POST", self.path, body))
+                if self.path == "/api/v1/projects":
+                    out = {"project_id": body["project_id"], "revision": "1"}
+                elif self.path.endswith("/patch"):
+                    out = {"revision": "2"}
+                elif self.path == "/api/v1/releases/deploy":
+                    out = {"release": "abc123def456", "generation": 1}
+                else:
+                    out = {}
+                raw = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockDeployHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = NofyHttpClient(f"http://127.0.0.1:{port}", secret)
+            res = deploy_omni_project(
+                client,
+                project_id="priv-proj",
+                system_name="priv-sys",
+                base_url="https://192.168.1.50/v1",
+                model="qwen4-35b-a3b",
+                workspace_dir=None,
+                allow_private=True,
+                settings_overrides={"workspace_enabled": False, "command_enabled": False},
+            )
+            self.assertEqual(res["release"], "abc123def456")
+            patch_reqs = [b for _, p, b in recorded if p.endswith("/patch")]
+            self.assertEqual(len(patch_reqs), 1)
+            ops = patch_reqs[0]["ops"]
+            assert isinstance(ops, list)
+            # NEVER strips `effect-approval` via `required_policies`!
+            self.assertFalse(any("required_policies" in op for op in ops))
+            # Sets native `connection.allow_private_networks = True` directly in Omni settings!
+            self.assertIs(ops[0]["settings"]["connection"]["allow_private_networks"], True)
+            # ALWAYS deploys via `project_id` (no legacy `nofy.deployment/v2` document patch).
+            deploy_reqs = [b for _, p, b in recorded if p == "/api/v1/releases/deploy"]
+            self.assertEqual(len(deploy_reqs), 1)
+            self.assertEqual(deploy_reqs[0]["source"], {"project_id": "priv-proj"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_suite_probe_helpers_detect_legacy_tmp_paths_and_verify_omni_bundle(self) -> None:
+        clean_events = [
+            {
+                "event": {
+                    "type": "tool_started",
+                    "call": {"id": "c1", "name": "read_file", "arguments": {"path": "src/reconciler.py"}},
+                }
+            },
+            {
+                "event": {
+                    "type": "tool_started",
+                    "call": {"id": "c2", "name": "run_command", "arguments": {"argv": ["python3"], "cwd": "."}},
+                }
+            },
+        ]
+        self.assertEqual(_find_legacy_tmp_prefix_tool_paths(clean_events), [])
+
+        dirty_events = [
+            {
+                "event": {
+                    "type": "tool_started",
+                    "call": {"id": "c3", "name": "edit_file", "arguments": {"path": ".tmpAbCdEf/src/reconciler.py"}},
+                }
+            },
+            {
+                "event": {
+                    "type": "tool_started",
+                    "call": {"id": "c4", "name": "run_command", "arguments": {"argv": ["python3"], "cwd": ".tmpZz9911"}},
+                }
+            },
+        ]
+        self.assertEqual(
+            _find_legacy_tmp_prefix_tool_paths(dirty_events),
+            [
+                ("edit_file", ".tmpAbCdEf/src/reconciler.py"),
+                ("run_command", ".tmpZz9911"),
+            ],
+        )
+
+        # Verify bundle inspection helpers for unmodified effect-approval and default model_retry.
+        bundle_doc = {
+            "document": {
+                "required_policies": [
+                    {"id": "guardrails.floor", "version": "1"},
+                    {"id": "effect-approval", "version": "1"},
+                ],
+                "modules": [
+                    {
+                        "reference": {"id": "effect-approval", "version": "1"},
+                        "factory": "policy.on_tools",
+                        "config": {"tools": ["write_file", "edit_file", "make_directory", "run_command"]},
+                    },
+                    {
+                        "reference": {"id": "guardrails.quota", "version": "1"},
+                        "factory": "governance.budget",
+                        "config": {
+                            "retry": {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000}
+                        },
+                    },
+                ],
+            }
+        }
+
+        class MockInspectHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                raw = json.dumps(bundle_doc).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockInspectHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = NofyHttpClient(f"http://127.0.0.1:{port}", "inspect-tok-1234")
+            floor_ok, floor_detail = _verify_omni_unmodified_policy_floor(client, "rel1234567890")
+            self.assertTrue(floor_ok, floor_detail)
+            retry_ok, retry_cfg = _verify_omni_default_model_retry(client, "rel1234567890")
+            self.assertTrue(retry_ok, str(retry_cfg))
+            self.assertEqual(retry_cfg, {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000})
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestRunnerCliAndManifest(unittest.TestCase):
