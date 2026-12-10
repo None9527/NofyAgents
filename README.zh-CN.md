@@ -1,129 +1,216 @@
-# Nofy — 让 Agent 开发 Agent
+# Nofy — Agent-Native OS 的最小种子
 
-**以声明组合模型、工具、工作流、记忆、权限与会话的 Agent 开发框架。**
+**用 Rust 构建的持久化用户态微内核、Linux 沙盒守护进程与受控自演进运行时，面向自主 AI Agent 操作系统底座。**
 
-给编程 Agent 一个目标，让它通过 CLI 或 MCP 创建声明、组合模块、评测发布并运行验证，再把源码与依赖清单交给你。不同用途的 Agent 共用 Rust 微内核、Loader、执行路径与持久状态。
+Nofy 既不是替代 Linux 的裸机内核，也不是把运行态塞进脚本内存的传统 Agent 开发框架。它是面向 **Agent-Native 操作系统（Agent-Native OS）的用户态微内核种子**：底部由最小不可变 Rust 微内核负责持久化执行、崩溃无损进程/PTY 隔离、权限地板、Token 预算账本与统一系统调用面（`nofy.kernel/v2`），顶部由声明式用户态通过确定性评测、晋升与自动回滚门禁持续生长。
 
-[开始使用](docs/getting-started.md) · [CLI／MCP 手册](docs/manual/README.md) · [当前版本范围](docs/release-notes.md) · [English](README.md)
+[快速上手](docs/getting-started.md) · [CLI / MCP 手册](docs/manual/README.md) · [基准与真机评测](benchmarks/文件说明.md) · [版本范围](docs/release-notes.md) · [English](README.md)
 
-> 当前为可使用的开发者预览。工作区收敛至 **18 个 Rust 包五层单向 DAG** 与 **3 个单一二进制**——常驻服务（`nofyd`）、Linux 沙箱守护（`nofy-proc-daemon`）、内置入站 MCP 桥的统一 CLI（`nofy`），并配套纯微内核库（`nofy-agent-host`）、声明式评测晋升门控引擎（`nofy-agent-eval`）及冻结的 L1–L4 基准套件（`benchmarks/`）。
+---
 
-## 已经可以做什么
+## 为什么是 Agent-Native OS 的种子（Seed）？
 
-- **单一 Code-First 契约（`nofy.kernel/v2`，修订 `2.0`）。** 全系统唯一的 **43 项 SDK 操作**（**41 个 MCP 工具** + 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`）、**2 条 SSE 流**、**45 条挂载路由**与 **21 个错误码**统一定义在 `crates/nofy-protocol`，可离线执行 `nofy contract export` 导出。
-- **极简三步构建发布。** `project.create` → `project.patch`（7 个正交 `PatchOp`）→ `release.deploy`（`mode: "activate"`），随后通过 `session.send` 与有界 `run.inspect` / `run.wait` / `run.control`（含短 ID 原子审批续跑）驱动运行。
-- **唯一进程内 SDK（`tool.kernel_sdk`）。** 默认 [omni 预设](presets/omni/README.md) 仅挂载单一契约驱动的 `tool.kernel_sdk` 模块，与 CLI/MCP 共享完全同构的工具定义与原生 JSON 参数。
-- **声明式评测晋升门控与 L1–L4 冻结基准体系。** `nofy-agent-eval`（`eval.run`、`eval.inspect`、`gate.promote`、`gate.status`、`gate.abort`）支撑版本化 [L1–L4 基准套件](benchmarks/文件说明.md)，配合真实 `nofy-proc-daemon` 沙盒验证器、PR 确定性 Replay 门禁（`scripts/run-benchmarks.py --mode replay`）、Top-N 摩擦根因聚类与客观实测基线（[`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)）。
-- **超低上下文税 MCP（`nofy mcp`）。** 正交位掩码 `--toolset run|build|eval|ops|full`（默认 `run` 仅 `13` 工具 / `9,139 B`，`build` `18` 工具 / `8,380 B`，`full` `41` 工具 / `22,996 B`，MCP 工具税较 v1 压缩 **91.5%–98.3%**），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重字符串载体。
-- **全仓零 panic 生产基线。** Workspace 启用 `panic = "abort"`，严格保持 `0/0/0/0/0` 棘轮（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0`。
+大多数 AI Agent 框架把循环、工具调用、记忆与重试直接耦合在易逝的应用进程里：进程一崩，交互式 PTY 中断、审批重复执行副作用、子代理逃逸预算、自我修改无法安全回滚。
 
-## 核心概念：目标（Goal）与递归自我改进（RSI）
+Nofy 将问题彻底切分为**不可变微内核（Immutable Microkernel）**与**可生长用户态（Mutable Userland）**：
 
-本框架的递归自我改进不是运行时改写内核，而是一个受控的声明式闭环：
+| 维度 | 传统 AI Agent 框架 | Nofy（Agent-Native OS Seed） |
+| :--- | :--- | :--- |
+| **执行与崩溃恢复** | 内存循环，进程重启即丢状态 | SQLite WAL 持久化事件日志 + 检查点 + 冷重启 Exact-Once 恢复（`apr_*` / `hum_*`） |
+| **进程与沙盒隔离** | 子进程直挂宿主进程，崩溃连带全断 | 独立 `nofy-proc-daemon`（Linux namespace / Landlock / seccomp）；**强杀 `nofyd` 后持久 PTY 仍存活**且 0 僵尸 |
+| **权限边界与账本** | 靠提示词软约束或零散拦截 | 不可被子代理绕过的根 `PolicyFloor`、文件乐观 CAS 防覆写、父子共享预算账本（`budget_accounting_error = 0`） |
+| **工具面与 MCP 上下文税** | 多端胶水重复、工具定义动辄数万字节 | 单一 Code-First 系统调用面（`nofy.kernel/v2`）：CLI / HTTP / MCP / 进程内 `tool.kernel_sdk` 100% 同构；位掩码 `--toolset` 削减 MCP 工具税 **>91%**（最高 **98.3%**） |
+| **并发与人机协作** | 单轮阻塞执行 | 多会话并发、轮内 `steer` / `follow_up`、`session.branch` 分支树、`attached` / `background` 并行子代理 |
+| **受控自演进（RSI）** | 无门禁直接改提示词或热补丁 | 声明式用户态补丁经独立 `SandboxVerifier`、配对 A/B `eval.run`、原子 `gate.promote` 与自动回滚门禁演进，在途会话零中断 |
 
-1. **目标驱动。** 给 Agent 一个目标后，内核通过持久化会话（`session.*`）、运行（`run.*`）、预算、检查点与有界子任务跨轮跟踪执行。
-2. **声明式改进。** Agent 通过 `nofy.kernel/v2` 操作契约把改进落成数据——工程补丁（`project.patch`）、校验计划（`release.check`）、基线对比评测（`eval.run` / `gate.promote`）、发布激活（`release.deploy`）与导出源码（`project.export`）；常规能力更改不修改内核 Rust，每次调用由内核重新校验授权。
-3. **递归结构。** 被开发的 Agent 与开发它们的 Agent 走同一 Loader 与执行路径；[omni 预设](presets/omni/文件说明.md) 本身就是框架上的可编辑声明。
+---
 
-## 快速开始
+## 架构总览：内核守边界，用户态靠门禁生长
 
-主要体验环境为 Linux。准备 [Rust 工具链](rust-toolchain.toml)，在仓库根目录编译：
+Nofy 在代码与依赖层面强制隔离**不可变 Rust 微内核**（`crates/*/src/` 零 `omni` 硬编码、零宏耦合）与**声明式用户态**（[`presets/omni`](presets/omni/README.md) 只是挂载在微内核之上的默认参考用户态）。
+
+```mermaid
+flowchart TB
+  subgraph Surfaces["统一入口面 (100% 同构)"]
+    CLI["nofy CLI"]
+    MCP["nofy mcp (stdio / Streamable HTTP)"]
+    HTTP["HTTP & SSE 客户端"]
+    INPROC["进程内 tool.kernel_sdk"]
+  end
+
+  ABI["nofy.kernel/v2 系统调用面 (43 ops / 41 MCP 工具 / 2 SSE 流 / 21 错误码)"]
+
+  subgraph Kernel["不可变 Rust 微内核 (nofyd + nofy-agent-host)"]
+    RT["持久化运行时 (SQLite WAL / 检查点 / Steer / Branch / 子代理树)"]
+    GOV["权限地板与账本 (PolicyFloor / effect-approval / 共享预算)"]
+    EVAL["演化门禁引擎 (nofy-agent-eval: SandboxVerifier / 配对 A/B / Gate)"]
+  end
+
+  subgraph Isolation["宿主 OS 隔离边界"]
+    PROC["nofy-proc-daemon (Linux Namespaces / Landlock / seccomp / 持久 PTY)"]
+    NET["GuardedResolver 网络边界 (SSRF 与 DNS 重绑定防护)"]
+  end
+
+  subgraph Userland["可生长声明式用户态 (经 patch -> eval -> promote 演进)"]
+    OMNI["参考用户态 (presets/omni)"]
+    MODS["声明式模块包 (workspace-files / workspace-command / memory / compaction)"]
+    MODELS["多协议模型接入 (OpenAI Chat & Responses / Anthropic / 本地 Qwen, vLLM, sglang)"]
+  end
+
+  CLI --> ABI
+  MCP --> ABI
+  HTTP --> ABI
+  INPROC --> ABI
+  ABI --> RT
+  ABI --> GOV
+  ABI --> EVAL
+  RT --> PROC
+  RT --> NET
+  EVAL --> PROC
+  Kernel -. "加载与治理" .-> Userland
+  OMNI -. "通过系统调用自演进" .-> ABI
+```
+
+---
+
+## 核心操作系统原语
+
+1. **单一 Code-First 系统调用面（`nofy.kernel/v2`）与超低上下文税 MCP**
+   - 全系统唯一的 **43 项 SDK 操作**（**41 个 MCP 工具** + 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`）、**2 条 SSE 流**、**45 条路由**与 **21 个错误码**统一定义在 [`crates/nofy-protocol`](crates/nofy-protocol/Cargo.toml)，支持 `nofy contract export` 离线导出。
+   - `nofy mcp serve` 通过正交位掩码 `--toolset run|build|eval|ops|full` 按需裁剪工具面（默认 `run` 仅 `13` 工具 / `9,139 B`、`build` `18` 工具 / `8,380 B`、`full` `41` 工具 / `23,355 B`），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重编码载体。
+2. **崩溃无损的进程与沙盒隔离（`nofy-proc-daemon`）**
+   - 独立双 fork 守护进程负责 Linux namespace、Landlock、seccomp 隔离与持久 PTY 托管；`GuardedResolver` 默认阻断 SSRF 与私网越界（显式开启 `allow_insecure_http` / `allow_private_networks` 方可连接本地或内网模型）。
+   - 对 `nofyd` 执行 `SIGKILL` 强杀并冷重启后，运行中的持久 PTY 不中断、0 僵尸进程，挂起的副作用审批（`apr_*`）与人工提问（`hum_*`）按幂等键精确续跑一次（Exact-Once）。
+3. **持久化执行、流式微批量落盘与多代理并发**
+   - `DurableEventSink` 对连续流式 `ModelDelta` 执行单事务微批量刷盘（高吞吐流式 SQLite 写事务缩减 **~97%**，同时保持首字低延迟与严格单调游标）。
+   - 原生支持多会话并发、轮内 `steer` / `follow_up`、`session.branch` 隔离分支、推理模型友好型上下文压缩（`context-compaction`），以及基于 `tool.kernel_sdk` + `tool.agent_messages` 的 `attached` / `background` 并行子代理协作与零误差父子账本汇总。
+4. **不可绕过的权限地板与乐观 CAS 文件安全**
+   - 根 `PolicyFloor`（`policy.tool_scope` + `effect-approval`）无法被子代理或提示词注入绕过；密钥正文仅允许通过 CLI-only 凭据命令写入，永不进入 MCP 载荷或日志。
+   - `workspace-files` 强制原子乐观锁（`write_file` 省略 `expected_sha256` 仅允许新建不存在的文件，对已存在文件仍严报 `conflict` 拒绝静默覆写；`edit_file` 要求精确 SHA-256 与精确替换次数）。
+5. **门禁驱动的受控自演进（RSI）**
+   - 常规演进不修改内核 Rust 代码。`nofy-agent-eval` 为每条评测用例自动重绑隔离工作区、启用字节级 SHA-256 `readonly_paths` 防篡改校验与受控 `approval_policy`（`auto_approve_effects` / `fail_on_pause`）。
+   - `EvalDiagnosis (<= 8 KiB)` → `project.patch` → `release.deploy` → 配对 A/B `eval.run` → 原子 `gate.promote`（正向晋升 `Accepted` / 回归自动 `RolledBack`），同时通过 `Turn-Boundary Immutable Pinning` 保证在途旧代会话零打断完成。
+6. **模型与推理后端无关（云端与本地大模型全兼容）**
+   - 原生内置 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 协议模块，支持主备容灾（`model.fallback`）、场景路由（`model.router`）与有界可重试退避（`model_retry`），已在本地 RTX 5090 `qwen4-35b-a3b` 等 OpenAI 兼容本地推理服务（sglang / vLLM / ninfer / Ollama）与云端网关完成端到端验证。
+
+---
+
+## 3 分钟快速开始
+
+主要运行与沙盒验证平台为 Linux。准备 [Rust 工具链](rust-toolchain.toml)，编译全仓 **3 个二进制**（`nofyd`、`nofy-proc-daemon`、`nofy`）：
 
 ```sh
 cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli
 ./target/debug/nofy --help
 ```
 
-启动常驻内核服务 `nofyd` 并探测 `nofy.kernel/v2` 协议：
+### 1. 启动常驻微内核服务（`nofyd`）
+
+```sh
+mkdir -p -m 700 /tmp/nofy-state
+export NOFY_ACCESS_TOKEN="replace-with-a-long-random-token"
+cat <<'EOF' > /tmp/nofy-access.json
+[{"token_env":"NOFY_ACCESS_TOKEN","scopes":["read","edit","publish","resources","execute"]}]
+EOF
+chmod 600 /tmp/nofy-access.json
+
+./target/debug/nofyd \
+  --state-dir /tmp/nofy-state \
+  --access-file /tmp/nofy-access.json \
+  --listen 127.0.0.1:7331 \
+  --preset-dir "$PWD/presets" \
+  --module-dir "nofy=$PWD/modules"
+```
+
+探测连接与实时 `nofy.kernel/v2` 协议：
 
 ```sh
 ./target/debug/nofy describe \
   --endpoint http://127.0.0.1:7331 \
-  --token-file "$NOFY_STATE_DIR/access-token"
+  --token-env NOFY_ACCESS_TOKEN
 ```
 
-单轨开发闭环：
-
-```mermaid
-flowchart LR
-  A[project.create] --> B[project.patch]
-  B --> C[release.check / eval.run]
-  C --> D[release.deploy / gate.promote]
-  D --> E[session.send / run.wait]
-  E --> B
-  E --> F[project.export]
-```
-
-## CLI 使用方法
-
-完整命令、参数与退出码见 [CLI 手册](docs/manual/cli.md)。`nofy` 通过 HTTP 连接 `nofyd`；CLI、HTTP、MCP 与进程内 `tool.kernel_sdk` 共用同一事实源：
+### 2. 三步构建、发布并运行用户态 Agent
 
 ```sh
-nofy --endpoint http://127.0.0.1:7331 \
-     --token-env NOFY_ACCESS_TOKEN <命令组> <子命令>
-```
-
-| 常用全局选项 | 语义 |
-|---|---|
-| `--toolset <profiles>` | 逗号组合位掩码：`run`、`build`、`eval`、`ops`、`full`；默认 `run`（13 项：`meta` + `session.*` + `run.*`） |
-| `--token-env` / `--token-file` | 访问令牌来源，互斥二选一 |
-| `--config PATH` / `--profile NAME` | 选择客户端连接 profile，不保存令牌正文 |
-| `--format json\|text` | 默认 JSON；`text` 供人工阅读 |
-| `--input PATH` / `--output PATH` | 从文件或 stdin 读取完整输入对象；输出默认拒绝覆盖已有文件 |
-| `nofy contract export` | 离线导出机器可读的 `nofy.kernel/v2` 契约 JSON 与 MCP 字节指标 |
-
-三步构建、发布并运行会话：
-
-```sh
+# 基于参考用户态 omni 创建声明式工程、打补丁并发布激活
 nofy --toolset build project create coder --preset omni
 nofy --toolset build project patch coder --ops @ops.json
 nofy --toolset build release check --mode plan --source '{"project_id":"coder"}'
 nofy --toolset build release deploy --mode activate --source '{"project_id":"coder"}'
 
-nofy --toolset run session send --system coder --program main --text "你好"
+# 驱动持久化会话与审批续跑
+nofy --toolset run session send --system coder --program main --text "检查工作区并给出摘要"
 nofy --toolset run run wait "$RUN_ID" --mode settled
 nofy --toolset run run inspect "$RUN_ID" --view recovery
 nofy --toolset run run control "$RUN_ID" --action approve --approval-id "$APPROVAL_ID"
 ```
 
-凭据正文仅走 CLI-only 的 `nofy --toolset ops credential put` / `credential delete` 入口，永不进入 MCP 或命令行日志。
+### 3. 以低上下文税 MCP 服务器接入（`nofy mcp serve`）
 
-## MCP 接入方法
-
-完整协议说明见 [MCP 手册](docs/manual/mcp.md)。入站 MCP 桥已直接并入 `nofy`（`crates/nofy-cli/src/mcp.rs`）。`tools/list` 按 `--toolset` 位掩码暴露工具（默认 `run`；`full` 为 41 个 MCP 工具）；统一响应信封 Schema 单次发布在 `nofy://schemas/envelope`。
-
-stdio（Codex 等本地客户端）：
+直接接入 Codex、Claude Code、Cursor 或任意标准 MCP 客户端：
 
 ```sh
+# stdio 传输（本地客户端）
 nofy mcp serve --transport stdio \
   --toolset run \
   --endpoint http://127.0.0.1:7331 \
   --token-env NOFY_ACCESS_TOKEN
-```
 
-Streamable HTTP（调用方自带 Bearer 身份）：
-
-```sh
+# Streamable HTTP 传输（http://127.0.0.1:7332/mcp；调用方自带 Bearer 令牌）
 nofy mcp serve --transport http --listen 127.0.0.1:7332 \
   --toolset run,build \
   --endpoint http://127.0.0.1:7331
-# MCP 地址：http://127.0.0.1:7332/mcp
 ```
 
-## 开发与检查
+---
+
+## 工程门禁与真实 LLM 实测验证
+
+Nofy 的每一条原语都有静态棘轮、确定性沙盒回放基准与 8 维度真机 LLM 评测套件背书：
+
+| 验证维度 | 命令 / 来源 | 已验证工程保证 |
+| :--- | :--- | :--- |
+| **工作区与二进制边界** | `scripts/verify-framework-boundaries.py` | **18 个 Rust 包**五层单向 DAG、**3 个二进制**（`nofyd` / `nofy-proc-daemon` / `nofy`）；`crates/*/src/` 零 `omni` 耦合 |
+| **零 panic 生产棘轮** | `scripts/verify-lint-ratchets.py` | 全仓 `panic = "abort"`，静态锁死 **`0 / 0 / 0 / 0 / 0`**（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0` |
+| **契约与工具 Schema 门禁** | `scripts/verify-contract.py` | 43 SDK / 41 MCP / 45 路由 / 21 错误码双向闭合、MCP 字节预算棘轮，以及 **53 个**工具 `input_schema` 严禁 `required+nullable`（根绝 XML 工具解析死锁） |
+| **PR 确定性沙盒门禁（L1–L4）** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | 冻结 L1–L4 套件与夹具（[`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)），真实 `nofy-proc-daemon` 沙盒验证、零预算误差、`<= 8 KiB` 诊断 |
+| **8 维度真机 LLM 评测（S1–S8）** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8 维度真机评测体系（[`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)）：流式/工具、L1 沙盒与 `readonly_paths` 防篡改、L2 压缩/`steer`/`branch`、L3 多代理并行、L4 RSI 配对 A/B 晋升与自动回滚、真 `SIGKILL` PTY 存活与 Exact-Once 恢复、跨会话记忆与 CLI/MCP/HTTP/SSE 同构、Prompt Injection / SSRF / Rhai / MiniJinja 安全探针 |
+
+本地复跑全量发布门禁与真机 LLM 评测：
 
 ```sh
-bash scripts/check-release.sh
-NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay
+# 全量静态门禁、单测/集成测试、真实沙盒 process_tree、强杀冒烟与 L1-L4 回放门禁
+CARGO_NET_OFFLINE=true NOFY_REQUIRE_SANDBOX=1 bash scripts/check-release.sh
+
+# 接通任意本地或云端 OpenAI 兼容模型实跑 S1-S8 全量 8 维度评测
+python3 scripts/run-live-eval.py \
+  --base-url http://127.0.0.1:30000/v1 \
+  --model qwen4-35b-a3b \
+  --allow-private \
+  --suites all \
+  --out-dir /tmp/nofy-live-eval
 ```
 
-`check-release.sh` 集中检查格式、v2 契约双向闭环与 MCP 字节预算（`scripts/verify-contract.py`）、模块仓库同步（`scripts/verify-module-sync.py`）、18 包五层依赖边界（`scripts/verify-framework-boundaries.py`）、`0/0/0/0/0` 零 panic/indexing 棘轮（`scripts/verify-lint-ratchets.py`）、SQLite journal 与平台边界、强杀重启冒烟（`scripts/smoke-kernel.sh`）、全套单测/集成测试以及 L1–L4 确定性 Replay 真实沙盒基准门禁（`scripts/run-benchmarks.py --mode replay`）。
+---
 
-- [冻结基准套件（L1–L4）](benchmarks/文件说明.md)：`nofy.eval/v1` 套件、夹具、PR 确定性重放门禁、实模运行器与客观基线。
-- [模块接入](docs/manual/modules.md)：工厂、插槽、依赖与外部实现。
-- [Session](docs/manual/sessions.md)：策略、分支与生命周期。
-- [MCP](docs/manual/mcp.md)：stdio、Streamable HTTP、位掩码工具集与载荷预算。
-- [源码文件说明](文件说明.md)：18 个工作区包与目录职责。
+## 当前边界与阶段定位
+
+Nofy 处于可用的**开发者预览阶段**，刻意保持 **Seed（最小种子）** 的克制与可审计性：
+
+- **Linux 优先隔离**：完整 namespace + Landlock + seccomp 沙盒隔离面向 Linux；macOS/Windows 处于降级隔离模式。
+- **单机常驻微内核**：定位为基于 SQLite WAL 的单机高可靠常驻内核，而非多节点分布式集群调度器。
+- **内核极简不膨胀**：桌面/Web UI、垂直领域 Agent 与业务工具包均作为内核之外的声明式用户态或 `nofy.kernel/v2` 客户端存在。
+
+---
+
+## 文档导航
+
+- [快速上手（中文）](docs/getting-started.md) · [Getting Started (English)](docs/getting-started.en.md)
+- [CLI / MCP 总手册](docs/manual/README.md) · [CLI 参考](docs/manual/cli.md) · [MCP 接入指南](docs/manual/mcp.md)
+- [模块接入](docs/manual/modules.md) · [会话与分支](docs/manual/sessions.md) · [参考用户态（`presets/omni`）](presets/omni/README.md)
+- [冻结 L1–L4 基准套件](benchmarks/文件说明.md) · [真机 LLM S1–S8 评测集](benchmarks/live/文件说明.md)
+- [源码与目录说明](文件说明.md) · [当前版本范围](docs/release-notes.md)
 
 ## 许可证
 

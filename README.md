@@ -1,130 +1,217 @@
-# Nofy — Let Agents Build Agents
+# Nofy — The Seed of an Agent-Native OS
 
-**A declarative framework for composing models, tools, workflows, memory, permissions, and sessions.**
+**A minimal, durable Rust microkernel, Linux sandbox daemon, and gated self-evolution runtime for autonomous AI agents.**
 
-Give a coding agent a goal, let it create and test an agent through CLI or MCP, and keep the resulting source and dependency list. Specialized agents share the Rust microkernel, Loader, execution path, and persistent state.
+Nofy is neither a bare-metal kernel replacing Linux nor another prompt-chaining agent framework. It is a **user-space microkernel seed for an Agent-Native Operating System**: an immutable Rust core owns durable execution, crash-resilient process/PTY isolation, capability floors, token accounting, and one unified syscall ABI (`nofy.kernel/v2`), while a declarative, model-editable userland grows on top through deterministic evaluation, promotion, and automatic rollback gates.
 
-[Get started](docs/getting-started.en.md) · [CLI/MCP handbook](docs/manual/README.md) · [Release scope](docs/release-notes.md) · [简体中文](README.zh-CN.md)
+[Get started](docs/getting-started.en.md) · [CLI & MCP Handbook](docs/manual/README.md) · [Live & Replay Benchmarks](benchmarks/文件说明.md) · [Release Scope](docs/release-notes.md) · [简体中文](README.zh-CN.md)
 
-> Usable developer preview. The **18-crate five-layer unidirectional DAG** ships exactly **3 binaries** — resident server (`nofyd`), Linux sandbox daemon (`nofy-proc-daemon`), and unified CLI + inbound MCP bridge (`nofy`) — alongside the pure microkernel library (`nofy-agent-host`), declarative evaluation/gate engine (`nofy-agent-eval`), and frozen L1–L4 benchmark suite (`benchmarks/`).
+---
 
-## Available today
+## Why an Agent-Native OS Seed?
 
-- **Single Code-First contract (`nofy.kernel/v2`, revision `2.0`).** All **43 SDK operations** (**41 MCP tools** + 2 CLI-only secret writes: `credential.put`, `credential.delete`), **2 SSE streams**, **45 mounted routes**, and **21 error codes** are defined once in `crates/nofy-protocol` and exported offline via `nofy contract export`.
-- **Three-step authoring and deployment.** `project.create` → `project.patch` (7 orthogonal patch ops) → `release.deploy` (`mode: "activate"`), followed by `session.send` and bounded `run.inspect` / `run.wait` / `run.control`.
-- **Unified in-process SDK (`tool.kernel_sdk`).** The default [omni preset](presets/omni/README.md) mounts a single contract-driven `tool.kernel_sdk` module sharing the exact `nofy.kernel/v2` schemas used by CLI and MCP.
-- **Declarative evaluation, promotion gates, and frozen L1–L4 benchmarks.** `nofy-agent-eval` (`eval.run`, `eval.inspect`, `gate.promote`, `gate.status`, `gate.abort`) backs the versioned [L1–L4 benchmark suites](benchmarks/文件说明.md) with real `nofy-proc-daemon` `SandboxVerifier` execution, PR deterministic replay gate (`scripts/run-benchmarks.py --mode replay`), Top-N friction root-cause clustering, and objective baselines ([`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)).
-- **Low-tax MCP (`nofy mcp`).** Orthogonal bitmask `--toolset run|build|eval|ops|full` (comma-combinable, defaults to `run` at `13` tools / `9,139 B`; `build` `18` tools / `8,380 B`; `full` `41` tools / `22,996 B`, cutting MCP tool tax by **91.5%–98.3%** vs v1), shared envelope resource (`nofy://schemas/envelope`), flat native JSON parameters, and zero `*_json` string carriers.
-- **Zero-panic production baseline.** Workspace-wide `panic = "abort"` enforced by `0/0/0/0/0` lint ratchets (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal checks.
+Most AI agent frameworks run agent loops, tool execution, memory, and retries inside an ephemeral application process. When the process crashes, PTYs die, approvals duplicate side effects, subagents escape budgets, and self-modification becomes unsafe.
 
-## Core concept: goals and recursive self-improvement (RSI)
+Nofy splits the problem cleanly into **an immutable kernel** and **a mutable, gated userland**:
 
-Recursive self-improvement in this framework does not rewrite the kernel at runtime. It is a controlled, declarative loop:
+| Dimension | Traditional Agent Frameworks | Nofy (Agent-Native OS Seed) |
+| :--- | :--- | :--- |
+| **Execution & Crash Recovery** | In-memory loops lost on crash or restart | Durable SQLite WAL event log + checkpoints + cold-restart exact-once recovery (`apr_*` / `hum_*`) |
+| **Process & Sandbox Isolation** | Subprocesses coupled to the host process | Independent `nofy-proc-daemon` (Linux namespaces, Landlock, seccomp); **PTYs survive `SIGKILL` of `nofyd`** with `0` zombies |
+| **Permissions & Budgets** | Prompt instructions or ad-hoc wrappers | Unbypassable root `PolicyFloor`, CAS file safety (`write_file`/`edit_file`), shared parent-child budget ledger (`0` accounting error) |
+| **Tooling & MCP Context Tax** | Bloated per-client schemas and duplicated glue | Single Code-First syscall ABI (`nofy.kernel/v2`): CLI, HTTP, MCP, and in-process `tool.kernel_sdk` are 100% isomorphic; bitmask `--toolset` cuts MCP payload by **>91%** (up to **98.3%**) |
+| **Concurrency & Interaction** | Single-turn blocking runs | Concurrent sessions, mid-turn `steer` / `follow_up`, `session.branch` trees, and parallel `attached` / `background` subagents |
+| **Self-Evolution (RSI)** | Unchecked runtime code/prompt edits | Declarative userland patches gated by isolated `SandboxVerifier`, paired A/B `eval.run`, atomic `gate.promote`, and automatic rollback with zero interruption to in-flight runs |
 
-1. **Goal-driven.** Once an agent is given a goal, the kernel tracks execution across turns through durable sessions (`session.*`), runs (`run.*`), budgets, checkpoints, and bounded child orchestration.
-2. **Declarative improvement.** Agents turn improvements into data through the `nofy.kernel/v2` contract — patching projects (`project.patch`), checking diffs (`release.check`), evaluating candidates (`eval.run` / `gate.promote`), and activating releases (`release.deploy`). Ordinary capability changes never touch kernel Rust, and every call is re-authorized by the kernel.
-3. **Recursive structure.** Agents under development and the agents developing them run on the same Loader and execution path. The [omni preset](presets/omni/README.md) is itself an editable declaration on this framework.
+---
 
-## Get started
+## Architecture at a Glance
 
-Linux is the primary evaluation platform. Install the [Rust toolchain](rust-toolchain.toml), then build from the repository root:
+Nofy enforces a strict separation between the **immutable Rust microkernel** (zero preset/business coupling, zero macros binding userland) and the **declarative userland** (`presets/omni` is simply the reference userland system running on top of the kernel).
+
+```mermaid
+flowchart TB
+  subgraph Surfaces["Unified Entry Surfaces (100% Isomorphic)"]
+    CLI["nofy CLI"]
+    MCP["nofy mcp (stdio / Streamable HTTP)"]
+    HTTP["HTTP & SSE Clients"]
+    INPROC["In-Process tool.kernel_sdk"]
+  end
+
+  ABI["nofy.kernel/v2 Syscall ABI (43 ops / 41 MCP tools / 2 SSE streams / 21 error codes)"]
+
+  subgraph Kernel["Immutable Rust Microkernel (nofyd + nofy-agent-host)"]
+    RT["Durable Runtime (SQLite WAL / Checkpoints / Steer / Branch / Subagents)"]
+    GOV["Capabilities & PolicyFloor (tool_scope / effect-approval / shared budget)"]
+    EVAL["Gated Evolution Engine (nofy-agent-eval: SandboxVerifier / A/B / Gate)"]
+  end
+
+  subgraph Isolation["OS Isolation Boundary"]
+    PROC["nofy-proc-daemon (Linux Namespaces / Landlock / seccomp / Persistent PTY)"]
+    NET["GuardedResolver Network Policy (SSRF & DNS-Rebinding Guard)"]
+  end
+
+  subgraph Userland["Mutable Declarative Userland (Grows via patch -> eval -> promote)"]
+    OMNI["Reference Userland (presets/omni)"]
+    MODS["Declarative Modules (workspace-files / workspace-command / memory / compaction)"]
+    MODELS["Provider-Agnostic Models (OpenAI Chat & Responses / Anthropic / Local Qwen, vLLM, sglang)"]
+  end
+
+  CLI --> ABI
+  MCP --> ABI
+  HTTP --> ABI
+  INPROC --> ABI
+  ABI --> RT
+  ABI --> GOV
+  ABI --> EVAL
+  RT --> PROC
+  RT --> NET
+  EVAL --> PROC
+  Kernel -. "loads & governs" .-> Userland
+  OMNI -. "self-evolves through" .-> ABI
+```
+
+---
+
+## Core OS Primitives
+
+1. **Single Code-First Syscall ABI (`nofy.kernel/v2`) & Ultra-Low-Tax MCP**
+   - All **43 SDK operations** (**41 MCP tools** + 2 CLI-only secret writes: `credential.put`, `credential.delete`), **2 SSE streams**, **45 HTTP routes**, and **21 error codes** live in one source of truth ([`crates/nofy-protocol`](crates/nofy-protocol/Cargo.toml)) and export offline via `nofy contract export`.
+   - `nofy mcp serve` exposes orthogonal `--toolset` bitmasks (`run`, `build`, `eval`, `ops`, `full`; default `run` is `13` tools / `9,139 B`, `build` is `18` tools / `8,380 B`, `full` is `41` tools / `23,355 B`) with a single shared envelope resource (`nofy://schemas/envelope`) and zero `*_json` string carriers.
+2. **Crash-Resilient Process & Sandbox Isolation (`nofy-proc-daemon`)**
+   - Double-forking daemon isolates command execution and interactive PTYs under Linux namespaces, Landlock, and seccomp while `GuardedResolver` blocks SSRF and private-network leakage by default (explicit opt-in via `allow_insecure_http` / `allow_private_networks`).
+   - Hard-killing (`SIGKILL`) `nofyd` does not drop running persistent PTYs or leak zombie processes; on restart, `nofyd` reattaches and resumes pending approvals (`apr_*`) and human gates (`hum_*`) exact-once.
+3. **Durable Execution, Streaming Backpressure Control & Multi-Agent Concurrency**
+   - Micro-batched SQLite WAL event persistence reduces streaming write transactions by **~97%** while keeping leading-edge TTFT and strict monotonic cursors.
+   - Supports concurrent sessions, mid-turn `steer` and `follow_up`, `session.branch` isolation, `context-compaction` (reasoning-model ready), and parallel `attached` / `background` subagent trees with `tool.agent_messages` and zero-error parent-child token rollup.
+4. **Unbypassable Security Floor & Optimistic File Safety**
+   - Root `PolicyFloor` (`policy.tool_scope` + `effect-approval`) cannot be bypassed by child agents or prompt injection; secret values enter exclusively through CLI-only credential commands and never appear in MCP payloads or logs.
+   - `workspace-files` enforces atomic optimistic-CAS writes (`write_file` omits `expected_sha256` for create-only and still rejects existing-file overwrites with `conflict`; `edit_file` requires exact SHA-256 and exact replacement counts).
+5. **Gated Self-Evolution / Controlled Recursive Self-Improvement (RSI)**
+   - Agents never mutate kernel Rust at runtime. Instead, `nofy-agent-eval` runs candidate releases inside automatically rebound isolated workspaces with strict SHA-256 `readonly_paths` tamper rejection and controlled `approval_policy` (`auto_approve_effects` or `fail_on_pause`).
+   - Paired A/B `eval.run` + `gate.promote` atomically promotes verified improvements (`Accepted`) or rolls back regressions (`RolledBack`) while in-flight sessions stay pinned at turn boundaries (`Turn-Boundary Immutable Pinning`).
+6. **Provider-Agnostic Model Support (Cloud & Local LLMs)**
+   - Built-in wire modules for OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages, plus fallback/router/retry policies (`model_retry`) verified on both cloud APIs and local OpenAI-compatible inference servers (sglang, vLLM, ninfer, Qwen, Ollama).
+
+---
+
+## 3-Minute Quickstart
+
+Linux is the primary target platform. Install the [Rust toolchain](rust-toolchain.toml) and build the **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`):
 
 ```sh
 cargo build --locked -p nofy-sandbox -p nofy-server -p nofy-cli
 ./target/debug/nofy --help
 ```
 
-Start the resident server (`nofyd`) and inspect the `nofy.kernel/v2` protocol:
+### 1. Start the resident microkernel daemon (`nofyd`)
+
+```sh
+mkdir -p -m 700 /tmp/nofy-state
+export NOFY_ACCESS_TOKEN="replace-with-a-long-random-token"
+cat <<'EOF' > /tmp/nofy-access.json
+[{"token_env":"NOFY_ACCESS_TOKEN","scopes":["read","edit","publish","resources","execute"]}]
+EOF
+chmod 600 /tmp/nofy-access.json
+
+./target/debug/nofyd \
+  --state-dir /tmp/nofy-state \
+  --access-file /tmp/nofy-access.json \
+  --listen 127.0.0.1:7331 \
+  --preset-dir "$PWD/presets" \
+  --module-dir "nofy=$PWD/modules"
+```
+
+Verify connectivity and inspect the live `nofy.kernel/v2` contract:
 
 ```sh
 ./target/debug/nofy describe \
   --endpoint http://127.0.0.1:7331 \
-  --token-file "$NOFY_STATE_DIR/access-token"
+  --token-env NOFY_ACCESS_TOKEN
 ```
 
-The single-track development cycle:
-
-```mermaid
-flowchart LR
-  A[project.create] --> B[project.patch]
-  B --> C[release.check / eval.run]
-  C --> D[release.deploy / gate.promote]
-  D --> E[session.send / run.wait]
-  E --> B
-  E --> F[project.export]
-```
-
-## CLI usage
-
-Full commands, options, and exit codes are in the [CLI handbook](docs/manual/cli.md). `nofy` connects to `nofyd` over HTTP; CLI, HTTP, MCP, and in-process `tool.kernel_sdk` operate on the exact same contract:
+### 2. Build, deploy, and run a userland agent in 3 steps
 
 ```sh
-nofy --endpoint http://127.0.0.1:7331 \
-     --token-env NOFY_ACCESS_TOKEN <command group> <subcommand>
-```
-
-| Common global options | Meaning |
-|---|---|
-| `--toolset <profiles>` | Comma-separated bitmask of `run`, `build`, `eval`, `ops`, `full`; defaults to `run` (13 ops: `meta` + `session.*` + `run.*`) |
-| `--token-env` / `--token-file` | Access token source; mutually exclusive |
-| `--config PATH` / `--profile NAME` | Select a client connection profile; token values are never stored in it |
-| `--format json\|text` | JSON by default; `text` is for human reading |
-| `--input PATH` / `--output PATH` | Read full input object from file/stdin; refuse overwriting existing outputs by default |
-| `nofy contract export` | Export the machine-readable `nofy.kernel/v2` contract JSON offline |
-
-Three-step build, deploy, and session execution:
-
-```sh
+# Create a declarative project from the reference omni userland preset, patch settings, and activate
 nofy --toolset build project create coder --preset omni
 nofy --toolset build project patch coder --ops @ops.json
 nofy --toolset build release check --mode plan --source '{"project_id":"coder"}'
 nofy --toolset build release deploy --mode activate --source '{"project_id":"coder"}'
 
-nofy --toolset run session send --system coder --program main --text "Hello"
+# Drive a durable session and inspect/approve runs
+nofy --toolset run session send --system coder --program main --text "Inspect the workspace and summarize"
 nofy --toolset run run wait "$RUN_ID" --mode settled
 nofy --toolset run run inspect "$RUN_ID" --view recovery
 nofy --toolset run run control "$RUN_ID" --action approve --approval-id "$APPROVAL_ID"
 ```
 
-Secret values enter only through the CLI-only `nofy --toolset ops credential put` / `credential delete` commands (never exposed in MCP).
+### 3. Connect via MCP (`nofy mcp serve`)
 
-## MCP integration
-
-Full protocol details are in the [MCP handbook](docs/manual/mcp.md). The inbound MCP bridge is built directly into `nofy` (`crates/nofy-cli/src/mcp.rs`). `tools/list` exposes the active `--toolset` bitmask (`run` by default; `full` exposes 41 MCP tools). The unified response envelope schema is published once at `nofy://schemas/envelope`.
-
-stdio (local clients such as Codex):
+Use `nofy` directly as a low-context-tax MCP server for Codex, Claude Code, Cursor, or custom clients:
 
 ```sh
+# stdio transport (local MCP clients)
 nofy mcp serve --transport stdio \
   --toolset run \
   --endpoint http://127.0.0.1:7331 \
   --token-env NOFY_ACCESS_TOKEN
-```
 
-Streamable HTTP (callers bring their own Bearer identity):
-
-```sh
+# Streamable HTTP transport (http://127.0.0.1:7332/mcp; callers pass Bearer tokens)
 nofy mcp serve --transport http --listen 127.0.0.1:7332 \
   --toolset run,build \
   --endpoint http://127.0.0.1:7331
-# MCP endpoint: http://127.0.0.1:7332/mcp
 ```
 
-## Development checks
+---
+
+## Verified Engineering & Real-LLM Benchmarks
+
+Nofy is gated by static architectural ratchets, deterministic sandbox replay benchmarks, and an 8-dimension real-LLM evaluation harness:
+
+| Verification Layer | Command / Source | Verified Guarantee |
+| :--- | :--- | :--- |
+| **Workspace & Binary Topology** | `scripts/verify-framework-boundaries.py` | **18 crates** in a 5-layer unidirectional DAG; **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`); zero `omni` coupling in `crates/*/src/` |
+| **Zero-Panic Static Ratchets** | `scripts/verify-lint-ratchets.py` | `panic = "abort"` enforced at **`0 / 0 / 0 / 0 / 0`** (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal hygiene |
+| **Contract & Schema Gates** | `scripts/verify-contract.py` | 43 SDK ops / 41 MCP tools / 45 routes / 21 error codes bijection, MCP byte budgets, and **53** tool `input_schema`s guarded against `required+nullable` XML-parser deadlocks |
+| **PR Replay Sandbox Gate (L1–L4)** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | Frozen L1–L4 suites & fixtures ([`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)), real `nofy-proc-daemon` `SandboxVerifier`, `0` budget error, `<= 8 KiB` `EvalDiagnosis` |
+| **Live-LLM Eval Suite (S1–S8)** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8-dimension real-LLM evaluation ([`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)): streaming/tools, L1 sandbox + `readonly_paths` tamper, L2 compaction/`steer`/`branch`, L3 parallel subagents, L4 RSI A/B promote & auto-rollback, `SIGKILL` PTY survival + exact-once recovery, cross-session memory + CLI/MCP/HTTP/SSE parity, and prompt-injection/SSRF/Rhai/MiniJinja security probes |
+
+Run the full release gate locally:
 
 ```sh
-bash scripts/check-release.sh
-NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay
+# Complete static gates, unit/integration tests, real sandbox process_tree, smoke-kernel, and L1-L4 replay gate
+CARGO_NET_OFFLINE=true NOFY_REQUIRE_SANDBOX=1 bash scripts/check-release.sh
+
+# Run the 8-dimension live-LLM evaluation against any OpenAI-compatible local or cloud model
+python3 scripts/run-live-eval.py \
+  --base-url http://127.0.0.1:30000/v1 \
+  --model qwen4-35b-a3b \
+  --allow-private \
+  --suites all \
+  --out-dir /tmp/nofy-live-eval
 ```
 
-`check-release.sh` runs formatting, contract bijection & MCP budget verification (`scripts/verify-contract.py`), module sync (`scripts/verify-module-sync.py`), 18-crate 5-layer DAG dependency boundaries (`scripts/verify-framework-boundaries.py`), `0/0/0/0/0` zero-panic/zero-indexing lint ratchets (`scripts/verify-lint-ratchets.py`), SQLite journal and platform weld checks, smoke testing (`scripts/smoke-kernel.sh`), unit/integration suites, and the L1–L4 deterministic replay + real sandbox benchmark gate (`scripts/run-benchmarks.py --mode replay`).
+---
 
-- [Benchmarks (L1–L4)](benchmarks/文件说明.md): frozen `nofy.eval/v1` suites, fixtures, replay PR gate, live runner, and objective baseline.
-- [Module integration](docs/manual/modules.md): factories, slots, dependencies, and external implementations.
-- [Sessions](docs/manual/sessions.md): policies, branches, and lifecycle.
-- [MCP](docs/manual/mcp.md): stdio, Streamable HTTP, toolset bitmasks, and payload budgets.
-- [File guide](文件说明.md): 18 workspace crates and directory responsibilities.
+## Current Scope & Honest Boundaries
+
+Nofy is an active **developer preview** intentionally kept small as a **Seed**:
+
+- **Linux-first confinement**: Full namespace + Landlock + seccomp isolation targets Linux; macOS/Windows run with reduced OS confinement.
+- **Single-node resident kernel**: Designed as a durable single-host daemon backed by SQLite WAL, not a multi-node distributed cluster scheduler.
+- **Minimal core by design**: UI layers, domain-specific agents, and custom tool packs live outside the Rust microkernel as declarative userland packages or external clients over `nofy.kernel/v2`.
+
+---
+
+## Documentation
+
+- [Getting Started (English)](docs/getting-started.en.md) / [开始使用（中文）](docs/getting-started.md)
+- [CLI & MCP Handbook](docs/manual/README.md) · [CLI Reference](docs/manual/cli.md) · [MCP Server Guide](docs/manual/mcp.md)
+- [Module Integration](docs/manual/modules.md) · [Sessions & Branching](docs/manual/sessions.md) · [Reference Userland (`presets/omni`)](presets/omni/README.md)
+- [Frozen L1–L4 Benchmarks](benchmarks/文件说明.md) · [Live-LLM S1–S8 Eval Pack](benchmarks/live/文件说明.md)
+- [Crate & Directory Guide](文件说明.md) · [Release Scope](docs/release-notes.md)
 
 ## License
 
-[Apache License 2.0](LICENSE). Third-party code retains its licenses and attribution; see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+[Apache License 2.0](LICENSE). Third-party code retains its original licenses and attribution in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
