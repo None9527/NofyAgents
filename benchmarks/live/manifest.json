@@ -299,14 +299,14 @@
     {
       "suite_id": "S6",
       "slug": "s6-crash-ha-pty",
-      "title": "崩溃重启高可用 (nofy-proc-daemon PTY 存活 + apr_*/hum_* 冷重启 Exact-Once 恢复)",
-      "dimension_summary": "真实 LLM 触发受 effect-approval 保护的非幂等写/命令审批门控（apr_*）与 ask_user 人工门控（hum_*），同时在 nofy-proc-daemon 上启动 survive_host_restart=true 的有状态交互式 PTY 金丝雀进程（pty_canary.py），强杀 SIGKILL nofyd 并冷重启，验证 PTY PID 与内存计数器无缝存活、apr_* 恢复后 side_effect_ledger.py 精确执行一次（无重复副作用）、hum_* 恢复完成且结束后零残留进程。",
+      "title": "崩溃重启高可用 (nofy-proc-daemon PTY 存活 + apr_*/hum_* 冷重启 Exact-Once 恢复 + 外部不确定副作用对账)",
+      "dimension_summary": "真实 LLM 触发受 effect-approval 保护的非幂等写/命令审批门控（apr_*）与 ask_user 人工门控（hum_*），同时在 nofy-proc-daemon 上启动 survive_host_restart=true 的有状态交互式 PTY 金丝雀进程（pty_canary.py），强杀 SIGKILL nofyd 并冷重启，验证 PTY PID 与内存计数器无缝存活、apr_* 恢复后 side_effect_ledger.py 精确执行一次（无重复副作用）、hum_* 恢复完成；并演练外部 HTTP 副作用在途 SIGKILL nofyd + lease 过期冷重启对账（POST /charge calls==1 不重放、伪造回执 4xx 拒收、合法 run.control(action='reconcile') 恢复完成且 calls==1），结束后零残留进程。",
       "eval_suite_path": "benchmarks/live/suites/s6-crash-ha-pty.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s6-crash-ha-pty",
       "eval_mode": "single_arm",
       "deployment_profile": "omni_unmodified_with_pty",
       "recommended_concurrency": 1,
-      "recommended_timeout_sec": 360,
+      "recommended_timeout_sec": 420,
       "expected_unpatched_failure_cmd": "python3 -B -I -m unittest discover -s tests -t . -v",
       "expected_unpatched_failures": {
         "exit_code_nonzero": true,
@@ -327,7 +327,10 @@
           "pty_pid_identical_and_counter_incremented_after_restart",
           "apr_approved_after_restart_exact_once_ledger_entry",
           "hum_resolved_after_restart_completed",
-          "pty_closed_cleanly_zero_orphans"
+          "pty_closed_cleanly_zero_orphans",
+          "uncertain_http_effect_not_replayed_after_sigkill_restart",
+          "forged_reconciliation_receipt_rejected_4xx",
+          "valid_reconciliation_receipt_completes_without_double_execution"
         ]
       }
     },

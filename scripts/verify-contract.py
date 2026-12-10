@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the single Code-First `nofy.kernel` contract across all layers.
 
-Enforces 5 structural gates:
+Enforces 6 structural gates:
 1. Zero orphan routes: Axum routes mounted across `nofy-agent-host`, `nofy-server`
    extensions, and `nofy-agent-eval` must match `nofy-protocol` `OperationSpec` (43)
    + `SSE_STREAMS` (2) 1:1, allowing only explicit infrastructure probes (`/healthz`).
@@ -17,6 +17,11 @@ Enforces 5 structural gates:
    `modules/**/manifest.json`, `modules/**/module.json`, `presets/**/preset.json`,
    and `nofy-protocol` operations from being simultaneously `required` and nullable
    (`type` containing `"null"`, `anyOf`/`oneOf` containing `{"type":"null"}`, etc.).
+6. Active entry-doc contract consistency & link gate: scans `README.md`,
+   `README.zh-CN.md`, `docs/release-notes.md`, `docs/getting-started*.md`, and
+   `docs/manual/*.md` to forbid retired commands/identifiers, enforce live
+   contract numbers (`nofy.kernel`, 43, 41, 18) in core entry docs, and enforce
+   zero broken relative Markdown links.
 """
 from __future__ import annotations
 
@@ -26,6 +31,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
+from urllib.parse import unquote
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -41,6 +48,43 @@ EXPECTED_SDK_OPS = 43
 EXPECTED_MCP_TOOLS = 41
 EXPECTED_SSE_STREAMS = 2
 EXPECTED_ERROR_CODES = 21
+EXPECTED_WORKSPACE_CRATES = 18
+
+ACTIVE_ENTRY_DOCS: tuple[str, ...] = (
+    "README.md",
+    "README.zh-CN.md",
+    "docs/release-notes.md",
+    "docs/getting-started.md",
+    "docs/getting-started.en.md",
+)
+
+ACTIVE_MANUAL_DIR = "docs/manual"
+
+CORE_ENTRY_DOCS: tuple[str, ...] = (
+    "README.md",
+    "README.zh-CN.md",
+    "docs/release-notes.md",
+    "docs/manual/README.md",
+)
+
+FORBIDDEN_ACTIVE_DOC_TOKENS: tuple[str, ...] = (
+    "target/debug/nofy-agent-host",
+    "nofy agent ",
+    "nofy system ",
+    "nofy draft ",
+    "nofy work ",
+    "tool.sdk_authoring",
+    "tool.sdk_work",
+    "tool.sdk_evolution",
+    "tool.sdk_feature",
+    "--dev-web-dist",
+    "nofy.kernel/v1",
+    "nofy.kernel/v2",
+    "nofy.deployment/v2",
+    "104 项操作",
+    "102 个 MCP",
+    "21 包",
+)
 
 INFRA_PROBE_ROUTES: set[tuple[str, str]] = {
     ("GET", "/healthz"),
@@ -130,6 +174,12 @@ TOOL_SCHEMA_SCAN_GLOBS: tuple[tuple[str, str], ...] = (
 PARAM_RE = re.compile(r"\{[^/}]+\}")
 HTTP_METHOD_CALL_RE = re.compile(r"(?:^|[.\s:(,])(?:axum::routing::)?(get|post|put|delete|patch)\s*\(")
 STRING_LIT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+MD_LINK_OR_CODE_RE = re.compile(
+    r"!?\[(?:[^\[\]`\\]|\\.|`[^`\n]*`)*\]\(([^)\n]+)\)"
+    r"|`[^`\n]+`"
+)
+URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
 def is_test_rs_file(path: Path) -> bool:
@@ -882,6 +932,158 @@ def verify_no_required_nullable_tool_inputs(
     return scanned
 
 
+def _count_workspace_crates(root: Path) -> int:
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        try:
+            manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return EXPECTED_WORKSPACE_CRATES
+        members = manifest.get("workspace", {}).get("members")
+        if isinstance(members, list) and members:
+            return len(members)
+    return EXPECTED_WORKSPACE_CRATES
+
+
+def _extract_markdown_links(text: str) -> list[tuple[int, str]]:
+    """Extract `(line_no, raw_destination)` pairs from Markdown outside fenced/inline code."""
+    links: list[tuple[int, str]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        fence_m = FENCE_OPEN_RE.match(line)
+        if fence_m:
+            marker = fence_m.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and line[fence_m.end() :].strip() == "":
+                fence_char = None
+                fence_len = 0
+                continue
+        if fence_char is not None:
+            continue
+        for m in MD_LINK_OR_CODE_RE.finditer(line):
+            raw_dest = m.group(1)
+            if raw_dest is None:
+                continue
+            dest = raw_dest.strip()
+            if not dest:
+                continue
+            if dest.startswith("<") and ">" in dest:
+                dest = dest[1 : dest.index(">")].strip()
+            else:
+                dest = dest.split()[0]
+            if dest:
+                links.append((lineno, dest))
+    return links
+
+
+def _collect_active_entry_docs(root: Path) -> list[Path]:
+    docs: list[Path] = []
+    seen: set[Path] = set()
+    for rel in ACTIVE_ENTRY_DOCS:
+        candidate = root / rel
+        if candidate.is_file() and candidate not in seen:
+            docs.append(candidate)
+            seen.add(candidate)
+    manual_dir = root / ACTIVE_MANUAL_DIR
+    if manual_dir.is_dir():
+        for candidate in sorted(manual_dir.glob("*.md")):
+            if candidate.is_file() and candidate not in seen:
+                docs.append(candidate)
+                seen.add(candidate)
+    return docs
+
+
+def verify_active_docs_contract_consistency(
+    root: Path,
+    contract: dict,
+    problems: list[str],
+    require_core_docs: bool = True,
+) -> dict:
+    """Gate 6: Verify active entry docs match the live `nofy.kernel` contract and have 0 broken links."""
+    active_docs = _collect_active_entry_docs(root)
+    if require_core_docs:
+        for rel in CORE_ENTRY_DOCS:
+            if not (root / rel).is_file():
+                problems.append(f"docs-gate: missing required core entry doc `{rel}`")
+
+    ops = contract.get("operations", [])
+    live_protocol = str(contract.get("protocol") or EXPECTED_PROTOCOL)
+    live_sdk_ops = len(ops) if isinstance(ops, list) and ops else EXPECTED_SDK_OPS
+    live_mcp_tools = (
+        sum(1 for o in ops if isinstance(o, dict) and o.get("mcp_tool") is not None)
+        if isinstance(ops, list) and ops
+        else EXPECTED_MCP_TOOLS
+    )
+    live_crates = _count_workspace_crates(root)
+
+    root_resolved = root.resolve()
+    links_checked = 0
+
+    for doc_path in active_docs:
+        rel = doc_path.relative_to(root).as_posix()
+        try:
+            text = doc_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            problems.append(f"docs-gate: failed to read `{rel}`: {exc}")
+            continue
+
+        # 1. Forbid retired commands and stale contract identifiers.
+        lines = text.splitlines()
+        for token in FORBIDDEN_ACTIVE_DOC_TOKENS:
+            for lineno, line in enumerate(lines, start=1):
+                if token in line:
+                    problems.append(
+                        f"docs-gate: `{rel}:{lineno}` contains retired command/identifier `{token}`"
+                    )
+
+        # 2. Verify core entry docs reflect live contract protocol and cardinalities.
+        if rel in CORE_ENTRY_DOCS:
+            if not re.search(re.escape(live_protocol) + r"(?![/\w-])", text):
+                problems.append(
+                    f"docs-gate: core entry doc `{rel}` missing live protocol `{live_protocol}`"
+                )
+            for label, expected_num in (
+                ("SDK ops count", live_sdk_ops),
+                ("MCP tools count", live_mcp_tools),
+                ("workspace crates count", live_crates),
+            ):
+                if not re.search(rf"(?<!\d){expected_num}(?!\d)", text):
+                    problems.append(
+                        f"docs-gate: core entry doc `{rel}` missing live {label} `{expected_num}`"
+                    )
+
+        # 3. Verify all relative Markdown links resolve to existing files inside the repository.
+        for lineno, dest in _extract_markdown_links(text):
+            if dest.startswith("#") or URI_SCHEME_RE.match(dest):
+                continue
+            target_part = dest.split("#", 1)[0].split("?", 1)[0].strip()
+            if not target_part:
+                continue
+            links_checked += 1
+            unquoted = unquote(target_part)
+            resolved = (doc_path.parent / unquoted).resolve()
+            try:
+                resolved.relative_to(root_resolved)
+            except ValueError:
+                problems.append(
+                    f"docs-gate: `{rel}:{lineno}` relative link `{dest}` escapes repository root"
+                )
+                continue
+            if not resolved.exists():
+                problems.append(
+                    f"docs-gate: `{rel}:{lineno}` broken relative link `{dest}`"
+                )
+
+    return {
+        "active_docs_scanned": len(active_docs),
+        "active_doc_links_checked": links_checked,
+    }
+
+
 def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict]:
     problems: list[str] = []
     contract = None
@@ -921,6 +1123,9 @@ def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict
     mcp_metrics = verify_mcp_budget(root, contract, problems, require_live_metrics=use_cli and cli_err is None)
     verify_single_track(root, contract, problems)
     tool_input_schemas = verify_no_required_nullable_tool_inputs(root, contract, problems)
+    docs_summary = verify_active_docs_contract_consistency(
+        root, contract, problems, require_core_docs=use_cli
+    )
 
     summary = {
         "protocol": contract.get("protocol"),
@@ -932,6 +1137,7 @@ def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict
         "tool_input_schemas": tool_input_schemas,
         "mcp_metrics": mcp_metrics,
         **route_summary,
+        **docs_summary,
     }
     return problems, summary
 
@@ -953,7 +1159,8 @@ def main() -> int:
     print(
         f"contract ok: {summary['operations']} SDK ops / {summary['mcp_tools']} MCP tools, "
         f"{summary['streams']} SSE streams, {summary['mounted_routes']} mounted routes, "
-        f"{summary['error_codes']} error codes, {summary['tool_input_schemas']} tool input schemas{metrics_str}"
+        f"{summary['error_codes']} error codes, {summary['tool_input_schemas']} tool input schemas, "
+        f"{summary['active_docs_scanned']} active docs ({summary['active_doc_links_checked']} links){metrics_str}"
     )
     return 0
 

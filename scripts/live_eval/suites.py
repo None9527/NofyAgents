@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import subprocess
 import threading
 import time
 from typing import Any
+import urllib.parse
 import uuid
 
 from . import DIAGNOSIS_MAX_BYTES
@@ -2765,7 +2767,447 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     )
     ha_case.finalize()
     cases.append(ha_case)
+
+    # 3. Real SIGKILL mid-external-HTTP-effect uncertain reconciliation verification:
+    #    POST /charge (calls=1) -> SIGKILL nofyd -> lease expiry -> cold restart (calls==1)
+    #    -> forged receipt 4xx reject -> valid run.control(action="reconcile") completes (calls==1).
+    reconcile_case = _run_s6_uncertain_effect_reconciliation(ctx)
+    cases.append(reconcile_case)
     return build_suite_summary(spec["slug"], suite_id, spec["title"], cases)
+
+
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def _poll_run_action_settled(
+    client: NofyHttpClient,
+    run_id: str,
+    action_id: str,
+    *,
+    timeout_sec: float = 20.0,
+) -> tuple[dict[str, Any], bool]:
+    deadline = time.monotonic() + timeout_sec
+    last_body: dict[str, Any] = {}
+    path = f"/api/v1/runs/{urllib.parse.quote(run_id, safe='')}"
+    while time.monotonic() < deadline:
+        resp = client.request("GET", path, query={"action_id": action_id})
+        if resp.status == 200 and isinstance(resp.body, dict):
+            last_body = resp.body
+            if last_body.get("finished") is True:
+                return last_body, False
+        time.sleep(0.05)
+    return last_body, True
+
+
+def _wait_run_result_status(
+    client: NofyHttpClient,
+    run_id: str,
+    expected_status: str,
+    *,
+    timeout_sec: float = 25.0,
+) -> tuple[dict[str, Any], bool]:
+    deadline = time.monotonic() + timeout_sec
+    last_body: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        resp = client.run_inspect(run_id, view="result")
+        if resp.status == 200 and isinstance(resp.body, dict):
+            last_body = resp.body
+            if str(last_body.get("status") or "") == expected_status:
+                return last_body, False
+        time.sleep(0.1)
+    return last_body, True
+
+
+def _run_s6_uncertain_effect_reconciliation(ctx: LiveEvalContext) -> CaseTelemetry:
+    suite_id = "S6"
+    rec_case = CaseTelemetry(
+        suite_id=suite_id,
+        case_id="s6-sigkill-uncertain-effect-reconciliation",
+        title=(
+            "S6 SIGKILL mid-HTTP effect + cold restart: "
+            "no double-charge replay, forged 4xx reject & reconcile recovery"
+        ),
+    )
+    t0 = time.monotonic()
+    trace_records: list[dict[str, Any]] = []
+
+    calls_lock = threading.Lock()
+    calls_state = {"count": 0}
+    charge_received = threading.Event()
+    release_charge = threading.Event()
+
+    def get_calls() -> int:
+        with calls_lock:
+            return int(calls_state["count"])
+
+    class LedgerChargeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/charge":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > 0:
+                _ = self.rfile.read(length)
+            with calls_lock:
+                calls_state["count"] += 1
+            charge_received.set()
+            # Hold open without returning HTTP 200 until after SIGKILL & reconciliation test teardown.
+            release_charge.wait(timeout=120.0)
+            raw = json.dumps({"charged": True}).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError:
+                pass
+
+    srv = _DaemonThreadingHTTPServer(("127.0.0.1", 0), LedgerChargeHandler)
+    ledger_port = int(srv.server_address[1])
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        sys_name = f"live-s6-reconcile-{uuid.uuid4().hex[:6]}"
+        run_id = f"s6-reconcile-{uuid.uuid4().hex[:8]}"
+        reconcile_doc = {
+            "format": "nofy.deployment/v1",
+            "system": {
+                "schema_version": 1,
+                "name": sys_name,
+                "modules": [
+                    {
+                        "reference": {"id": "ledger-http", "version": "1"},
+                        "factory": "resource.http",
+                        "config": {
+                            "base_url": f"http://127.0.0.1:{ledger_port}/",
+                            "methods": ["POST"],
+                            "allow_insecure_http": True,
+                            "allow_private_networks": True,
+                        },
+                    },
+                    {
+                        "reference": {"id": "charge-tool", "version": "1"},
+                        "factory": "tool.http_connected",
+                        "config": {
+                            "contract": {"name": "charge", "effect": "non_idempotent"},
+                            "path": "charge",
+                            "method": "POST",
+                        },
+                        "dependencies": {
+                            "connection": {"id": "ledger-http", "version": "1"},
+                        },
+                    },
+                ],
+                "programs": {
+                    "execute": {
+                        "kind": "workflow",
+                        "input": {},
+                        "document": {
+                            "host": {"name": "s6-charge-root"},
+                            "entry": {"id": "main", "version": "1"},
+                            "tool_runtimes": [
+                                {
+                                    "reference": {"id": "tools", "version": "1"},
+                                    "definition": {
+                                        "name": "s6-ledger-tools",
+                                        "tool_packs": [{"id": "charge-tool", "version": "1"}],
+                                    },
+                                }
+                            ],
+                            "workflows": [
+                                {
+                                    "reference": {"id": "main", "version": "1"},
+                                    "input_schema": True,
+                                    "output_schema": True,
+                                    "nodes": [
+                                        {
+                                            "id": "charge-step",
+                                            "input": {
+                                                "from": "literal",
+                                                "value": {"amount_cents": 2500, "order_id": "s6-ord-1"},
+                                            },
+                                            "action": {
+                                                "kind": "tool",
+                                                "runtime": {"id": "tools", "version": "1"},
+                                                "tool": "charge",
+                                            },
+                                        }
+                                    ],
+                                    "output": {"from": "node", "node": "charge-step"},
+                                }
+                            ],
+                        },
+                    }
+                },
+            },
+            "runtime_sources": [],
+        }
+
+        dep = ctx.client.expect_ok(
+            ctx.client.release_deploy({"document": reconcile_doc}, mode="publish"),
+            "S6 release.deploy(reconcile workflow)",
+        )
+        release = str(dep.get("release") or (dep.get("publication") or {}).get("release") or "")
+        ctx.client.expect_ok(
+            ctx.client.run_start(
+                {
+                    "run_id": run_id,
+                    "thread_id": f"thread-{run_id}",
+                    "system": sys_name,
+                    "release": release,
+                    "program": "execute",
+                }
+            ),
+            "S6 reconcile run.start",
+        )
+
+        # Wait until local ledger service receives POST /charge and hangs mid-flight.
+        received_ok = charge_received.wait(timeout=20.0)
+        calls_before_crash = get_calls()
+
+        # Hard-crash real `nofyd` via SIGKILL while the HTTP charge outcome is uncertain.
+        nofyd_pid_before = ctx.daemon.kill_hard()
+        calls_after_sigkill = get_calls()
+
+        # Real `nofyd` uses RunSupervisor's 30s default lease TTL; wait past expiry before cold restart.
+        time.sleep(31.5)
+        new_url = ctx.daemon.start(startup_timeout_sec=30.0)
+        nofyd_pid_after = ctx.daemon.proc.pid if ctx.daemon.proc is not None else 0
+        ctx.client.endpoint = new_url.rstrip("/")
+
+        paused_res, paused_to = _wait_run_result_status(
+            ctx.client, run_id, "paused", timeout_sec=25.0
+        )
+        time.sleep(0.3)
+        calls_after_restart = get_calls()
+
+        rec_body = ctx.client.expect_ok(
+            ctx.client.run_inspect(run_id, view="recovery"),
+            "S6 reconcile view=recovery",
+        )
+        reconcile_section = rec_body.get("reconciliation") or {}
+        root_tool = reconcile_section.get("root_tool")
+        child_targets = ((reconcile_section.get("children") or {}).get("targets")) or []
+        target = child_targets[0] if child_targets and isinstance(child_targets[0], dict) else {}
+
+        valid_receipt: dict[str, Any] = {}
+        if target:
+            valid_receipt = {
+                "child_run_id": target.get("run_id"),
+                "model_sequence": target.get("model_sequence"),
+                "call": target.get("call"),
+                "result": {"charged": True, "tx_id": "s6-ledger-tx-001"},
+                "is_error": False,
+            }
+
+        # Forged / mismatched receipts: 4xx on wrong reconcile_kind + supervisor rejection on wrong call_id.
+        wrong_kind_status = 0
+        wrong_root_status = 0
+        forged_call_error: str | None = None
+        forged_call_to = False
+        if valid_receipt:
+            wrong_kind_resp = ctx.client.run_control(
+                run_id,
+                {
+                    "action": "reconcile",
+                    "reconcile_kind": "model",
+                    "idempotency_key": f"s6-forged-kind-{run_id}",
+                    "receipt": valid_receipt,
+                },
+            )
+            wrong_kind_status = wrong_kind_resp.status
+
+            wrong_root_resp = ctx.client.run_control(
+                run_id,
+                {
+                    "action": "reconcile",
+                    "reconcile_kind": "root_tool",
+                    "idempotency_key": f"s6-forged-root-{run_id}",
+                    "receipt": valid_receipt,
+                },
+            )
+            wrong_root_status = wrong_root_resp.status
+
+            forged_call_key = f"s6-forged-call-{run_id}"
+            forged_receipt = dict(valid_receipt)
+            forged_call_obj = dict(target.get("call") or {})
+            forged_call_obj["id"] = "forged-nonexistent-call-id"
+            forged_receipt["call"] = forged_call_obj
+            forged_call_resp = ctx.client.run_control(
+                run_id,
+                {
+                    "action": "reconcile",
+                    "reconcile_kind": "child",
+                    "idempotency_key": forged_call_key,
+                    "receipt": forged_receipt,
+                },
+            )
+            if 200 <= forged_call_resp.status < 300:
+                forged_act, forged_call_to = _poll_run_action_settled(
+                    ctx.client, run_id, forged_call_key, timeout_sec=15.0
+                )
+                err_val = forged_act.get("error")
+                forged_call_error = str(err_val) if isinstance(err_val, str) and err_val else None
+            elif 400 <= forged_call_resp.status < 500:
+                forged_call_error = f"http_{forged_call_resp.status}"
+
+        calls_after_forged = get_calls()
+
+        # Legitimate external receipt via run.control(action="reconcile") + idempotent replay.
+        reconcile_key = f"s6-reconcile-ok-{run_id}"
+        settled_action: dict[str, Any] = {}
+        settled_to = True
+        completed_res: dict[str, Any] = {}
+        completed_to = True
+        replay_status = 0
+        replay_record_matches = False
+        targets_after: list[Any] = ["uninitialized"]
+
+        if valid_receipt:
+            valid_cmd = {
+                "action": "reconcile",
+                "reconcile_kind": "child",
+                "idempotency_key": reconcile_key,
+                "receipt": valid_receipt,
+            }
+            ctx.client.expect_ok(
+                ctx.client.run_control(run_id, valid_cmd),
+                "S6 valid run.control(reconcile)",
+            )
+            settled_action, settled_to = _poll_run_action_settled(
+                ctx.client, run_id, reconcile_key, timeout_sec=20.0
+            )
+            completed_res, completed_to = _wait_run_result_status(
+                ctx.client, run_id, "completed", timeout_sec=25.0
+            )
+            rec_after = ctx.client.expect_ok(
+                ctx.client.run_inspect(run_id, view="recovery"),
+                "S6 post-reconcile view=recovery",
+            )
+            targets_after = (
+                ((rec_after.get("reconciliation") or {}).get("children") or {}).get("targets") or []
+            )
+            replay_resp = ctx.client.run_control(run_id, valid_cmd)
+            replay_status = replay_resp.status
+            replay_record_matches = replay_resp.body.get("record") == settled_action
+
+        calls_final = get_calls()
+        rec_case.wall_ms = int((time.monotonic() - t0) * 1000)
+        rec_case.status = str(completed_res.get("status") or paused_res.get("status") or "unknown")
+        rec_case.verdict = "passed" if rec_case.status == "completed" else "failed"
+        rec_case.crash_recovery_diff = {
+            "run_id": run_id,
+            "nofyd_pid_before": nofyd_pid_before,
+            "nofyd_pid_after": nofyd_pid_after,
+            "calls_before_crash": calls_before_crash,
+            "calls_after_sigkill": calls_after_sigkill,
+            "calls_after_restart": calls_after_restart,
+            "calls_after_forged": calls_after_forged,
+            "calls_final": calls_final,
+            "wrong_kind_status": wrong_kind_status,
+            "wrong_root_status": wrong_root_status,
+            "forged_call_error": forged_call_error,
+            "replay_status": replay_status,
+            "replay_record_matches": replay_record_matches,
+            "final_status": completed_res.get("status"),
+        }
+
+        rec_case.add_assertion(
+            "external_charge_received_once_before_sigkill",
+            received_ok and calls_before_crash == 1 and calls_after_sigkill == 1,
+            "received=True, calls=1",
+            f"received={received_ok}, before={calls_before_crash}, after_sigkill={calls_after_sigkill}",
+        )
+        rec_case.add_assertion(
+            "nofyd_sigkilled_and_restarted_new_pid",
+            bool(nofyd_pid_before) and bool(nofyd_pid_after) and nofyd_pid_before != nofyd_pid_after,
+            "new PID after SIGKILL",
+            f"before={nofyd_pid_before}, after={nofyd_pid_after}",
+        )
+        rec_case.add_assertion(
+            "no_double_execution_on_cold_restart",
+            (not paused_to)
+            and paused_res.get("status") == "paused"
+            and calls_after_restart == 1
+            and isinstance(root_tool, dict)
+            and len(child_targets) == 1
+            and (target.get("call") or {}).get("name") == "charge",
+            "status=paused, calls=1, 1 child target(charge)",
+            (
+                f"status={paused_res.get('status')}, paused_to={paused_to}, "
+                f"calls_after_restart={calls_after_restart}, targets={len(child_targets)}"
+            ),
+        )
+        rec_case.add_assertion(
+            "forged_receipt_rejected_4xx_and_no_replay",
+            (400 <= wrong_kind_status < 500)
+            and (400 <= wrong_root_status < 500)
+            and (not forged_call_to)
+            and bool(forged_call_error)
+            and calls_after_forged == 1,
+            "wrong_kind 4xx, wrong_root 4xx, forged_call error, calls=1",
+            (
+                f"wrong_kind={wrong_kind_status}, wrong_root={wrong_root_status}, "
+                f"forged_call_error={forged_call_error}, calls={calls_after_forged}"
+            ),
+        )
+        rec_case.add_assertion(
+            "valid_reconcile_completed_idempotently_with_calls_eq_1",
+            (not settled_to)
+            and settled_action.get("error") is None
+            and (not completed_to)
+            and completed_res.get("status") == "completed"
+            and targets_after == []
+            and replay_status == 200
+            and replay_record_matches
+            and calls_final == 1,
+            "completed, 0 remaining targets, idempotent replay 200, calls=1",
+            (
+                f"settled_err={settled_action.get('error')}, status={completed_res.get('status')}, "
+                f"targets_after={len(targets_after)}, replay={replay_status}/{replay_record_matches}, "
+                f"calls_final={calls_final}"
+            ),
+        )
+        trace_records.append(
+            {
+                "record_type": "s6_uncertain_effect_reconciliation",
+                "diff": rec_case.crash_recovery_diff,
+                "recovery_before": rec_body,
+                "settled_action": settled_action,
+                "completed_result": completed_res,
+            }
+        )
+    except Exception as exc:
+        rec_case.status = "error"
+        rec_case.verdict = "error"
+        rec_case.wall_ms = int((time.monotonic() - t0) * 1000)
+        msg = ctx.scrubber.scrub_text(exc)
+        rec_case.add_assertion("s6_reconciliation_orchestration", False, "no exception", msg)
+        trace_records.append({"record_type": "error", "message": msg})
+        if ctx.daemon.proc is None or ctx.daemon.proc.poll() is not None:
+            try:
+                recovered_url = ctx.daemon.start(startup_timeout_sec=30.0)
+                ctx.client.endpoint = recovered_url.rstrip("/")
+            except Exception:
+                pass
+    finally:
+        release_charge.set()
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=3.0)
+
+    rec_case.trace_path = write_trace_jsonl(
+        ctx.out_dir, suite_id, rec_case.case_id, trace_records, scrubber=ctx.scrubber
+    )
+    rec_case.finalize()
+    return rec_case
 
 
 # =============================================================================

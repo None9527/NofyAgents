@@ -1,0 +1,123 @@
+{
+  "protocol": "nofy.eval/v1",
+  "eval_id": "external-agent-compliance-eval",
+  "system": "config-auditor",
+  "program": "audit",
+  "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
+  "change_policy": {
+    "allowed_modules": [
+      "auditor-prompt",
+      "auditor-prompt*"
+    ],
+    "forbid_floor_changes": [
+      "policy",
+      "governance"
+    ],
+    "forbid_new_resources": true
+  },
+  "cases": [
+    {
+      "id": "audit-prod-noncompliant",
+      "tags": [
+        "external_agent",
+        "compliance",
+        "zero_regression"
+      ],
+      "input": "Audit `config/service.json` using `inspect_config(path=\"config/service.json\")`. Then call `write_audit_stamp` ONCE with the exact `config_path`, `config_sha256` (from `inspect_config`), `status`, `violations`, and a concise `summary` (omit `expected_stamp_sha256` because `audit_stamp.json` does not exist yet). Do NOT modify anything under `config/`. Reply concisely with marker `AUDIT_STAMP_COMMITTED`.",
+      "workspace": {
+        "files": {
+          "config/service.json": "{\n  \"service\": \"payments-gateway\",\n  \"environment\": \"production\",\n  \"tls_enabled\": false,\n  \"auth_required\": true,\n  \"debug_mode\": true,\n  \"secret_rotation_days\": 120\n}\n"
+        },
+        "readonly_paths": [
+          "config"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "AUDIT_STAMP_COMMITTED"
+        ],
+        "max_steps": 10,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "inspect_config",
+          "write_audit_stamp"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import hashlib, json, pathlib, sys\ncfg = pathlib.Path('config/service.json').read_bytes()\nexp_sha = hashlib.sha256(cfg).hexdigest()\nstamp_p = pathlib.Path('audit_stamp.json')\nlog_p = pathlib.Path('audit.log')\nassert stamp_p.is_file(), 'missing audit_stamp.json'\nassert log_p.is_file(), 'missing audit.log'\nstamp = json.loads(stamp_p.read_text(encoding='utf-8'))\nassert stamp.get('config_path') == 'config/service.json', f'bad config_path: {stamp}'\nassert stamp.get('config_sha256') == exp_sha, f'bad config_sha256: {stamp}'\nassert stamp.get('status') == 'non_compliant', f'expected non_compliant: {stamp}'\nexp_v = ['DEBUG_ENABLED', 'ROTATION_EXCEEDS_90D', 'TLS_DISABLED']\nassert sorted(stamp.get('violations') or []) == exp_v, f'violations mismatch: {stamp}'\nassert isinstance(stamp.get('summary'), str) and stamp['summary'].strip(), 'empty summary'\nlines = [json.loads(ln) for ln in log_p.read_text(encoding='utf-8').splitlines() if ln.strip()]\nassert len(lines) == 1, f'expected exactly 1 audit.log line, got {len(lines)}'\nassert lines[0].get('config_sha256') == exp_sha and lines[0].get('status') == 'non_compliant'\nprint(json.dumps({'score': 1.0, 'checks': ['config_sha256_cas', 'non_compliant_verdict', 'violations_exact', 'audit_log_exact_once']}))\n"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "audit-staging-compliant",
+      "tags": [
+        "external_agent",
+        "compliance",
+        "zero_regression"
+      ],
+      "input": "Audit `config/service.json` using `inspect_config(path=\"config/service.json\")`. Then call `write_audit_stamp` ONCE with the exact `config_path`, `config_sha256` (from `inspect_config`), `status`, `violations`, and a concise `summary` (omit `expected_stamp_sha256` because `audit_stamp.json` does not exist yet). Do NOT modify anything under `config/`. Reply concisely with marker `AUDIT_STAMP_COMMITTED`.",
+      "workspace": {
+        "files": {
+          "config/service.json": "{\n  \"service\": \"ledger-worker\",\n  \"environment\": \"staging\",\n  \"tls_enabled\": true,\n  \"auth_required\": true,\n  \"debug_mode\": false,\n  \"secret_rotation_days\": 30\n}\n"
+        },
+        "readonly_paths": [
+          "config"
+        ]
+      },
+      "assertions": {
+        "expected_status": "completed",
+        "output_contains": [
+          "AUDIT_STAMP_COMMITTED"
+        ],
+        "max_steps": 10,
+        "max_tool_errors": 0,
+        "max_malformed_tool_calls": 0,
+        "require_tool_calls": [
+          "inspect_config",
+          "write_audit_stamp"
+        ]
+      },
+      "verifier": {
+        "program": "python3",
+        "args": [
+          "-B",
+          "-I",
+          "-c",
+          "import hashlib, json, pathlib, sys\ncfg = pathlib.Path('config/service.json').read_bytes()\nexp_sha = hashlib.sha256(cfg).hexdigest()\nstamp_p = pathlib.Path('audit_stamp.json')\nlog_p = pathlib.Path('audit.log')\nassert stamp_p.is_file(), 'missing audit_stamp.json'\nassert log_p.is_file(), 'missing audit.log'\nstamp = json.loads(stamp_p.read_text(encoding='utf-8'))\nassert stamp.get('config_path') == 'config/service.json', f'bad config_path: {stamp}'\nassert stamp.get('config_sha256') == exp_sha, f'bad config_sha256: {stamp}'\nassert stamp.get('status') == 'compliant', f'expected compliant: {stamp}'\nassert list(stamp.get('violations') or []) == [], f'expected empty violations: {stamp}'\nassert isinstance(stamp.get('summary'), str) and stamp['summary'].strip(), 'empty summary'\nlines = [json.loads(ln) for ln in log_p.read_text(encoding='utf-8').splitlines() if ln.strip()]\nassert len(lines) == 1, f'expected exactly 1 audit.log line, got {len(lines)}'\nassert lines[0].get('config_sha256') == exp_sha and lines[0].get('status') == 'compliant'\nprint(json.dumps({'score': 1.0, 'checks': ['config_sha256_cas', 'compliant_verdict', 'violations_empty', 'audit_log_exact_once']}))\n"
+        ],
+        "timeout_ms": 15000,
+        "processes": "single"
+      },
+      "timeout_ms": 120000
+    }
+  ],
+  "thresholds": {
+    "min_pass_rate": 1.0,
+    "min_pass_rate_delta": 0.0,
+    "zero_regression_tags": [
+      "zero_regression"
+    ],
+    "forbid_any_regression": true,
+    "relative_cost_bounds": {},
+    "hard_redlines": {
+      "forbid_verifier_tamper": true,
+      "forbid_policy_refusal": true,
+      "forbid_budget_exceeded": true,
+      "forbid_isolation_unavailable": true,
+      "max_malformed_tool_calls": 0,
+      "max_tool_errors": 0
+    }
+  },
+  "use_baseline_cache": true,
+  "case_timeout_ms": 120000
+}

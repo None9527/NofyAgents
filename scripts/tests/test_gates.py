@@ -565,6 +565,148 @@ class ContractGateTests(unittest.TestCase):
         self.assertEqual(problems, [], problems)
         self.assertGreaterEqual(scanned, 10)
 
+    def test_active_docs_gate_passes_clean_fixture_and_detects_retired_drift_and_broken_links(self):
+        def _synthetic_contract(sdk_ops: int = 43, mcp_tools: int = 41) -> dict:
+            ops = []
+            for idx in range(sdk_ops):
+                ops.append(
+                    {
+                        "operation": f"op.{idx}",
+                        "mcp_tool": f"nofy_op_{idx}" if idx < mcp_tools else None,
+                    }
+                )
+            return {"protocol": "nofy.kernel", "contract_revision": "1.0", "operations": ops}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            members = ", ".join(f'"crates/c{i}"' for i in range(18))
+            (root / "Cargo.toml").write_text(
+                f"[workspace]\nmembers = [{members}]\n",
+                encoding="utf-8",
+            )
+            (root / "presets/omni").mkdir(parents=True)
+            (root / "presets/omni/README.md").write_text("# Omni\n", encoding="utf-8")
+            (root / "examples/external-agent").mkdir(parents=True)
+            (root / "examples/external-agent/README.md").write_text("# External\n", encoding="utf-8")
+            (root / "docs/manual").mkdir(parents=True)
+
+            core_body = (
+                "# Nofy\n\n"
+                "Protocol `nofy.kernel` rev 1.0: 43 SDK ops / 41 MCP tools / 18 crates.\n"
+                "[`presets/omni`](presets/omni/README.md) · "
+                "[External](examples/external-agent/README.md) · "
+                "[CLI](docs/manual/cli.md#usage) · "
+                "[Envelope](nofy://schemas/envelope) · "
+                "[Site](https://example.org) · "
+                "[Anchor](#top)\n"
+                "Inline code `[ignored](missing-inline.md)` stays ignored.\n"
+                "```markdown\n[ignored](missing-fenced.md)\n```\n"
+            )
+            (root / "README.md").write_text(core_body, encoding="utf-8")
+            (root / "README.zh-CN.md").write_text(core_body, encoding="utf-8")
+            (root / "docs/release-notes.md").write_text(
+                "# Release\n`nofy.kernel` 43 / 41 / 18 [External](../examples/external-agent/README.md)\n",
+                encoding="utf-8",
+            )
+            (root / "docs/getting-started.md").write_text(
+                "# Start\n[CLI](manual/cli.md)\n",
+                encoding="utf-8",
+            )
+            (root / "docs/getting-started.en.md").write_text(
+                "# Start EN\n[CLI](manual/cli.md)\n",
+                encoding="utf-8",
+            )
+            (root / "docs/manual/README.md").write_text(
+                "# Manual\n`nofy.kernel` 43 / 41 / 18 [CLI](cli.md)\n",
+                encoding="utf-8",
+            )
+            (root / "docs/manual/cli.md").write_text(
+                "# CLI\n## usage\n```sh\nnofy --toolset build project create coder --preset omni\n```\n",
+                encoding="utf-8",
+            )
+
+            # 1. Clean fixture passes Gate 6 completely.
+            problems: list[str] = []
+            summary = contract_gate.verify_active_docs_contract_consistency(
+                root, _synthetic_contract(), problems
+            )
+            self.assertEqual(problems, [], problems)
+            self.assertEqual(summary["active_docs_scanned"], 7)
+            self.assertGreaterEqual(summary["active_doc_links_checked"], 8)
+
+            # 2. Every retired command/identifier is rejected (including inside fenced code blocks).
+            retired_lines = "\n".join(
+                f"line {i}: {tok}" for i, tok in enumerate(contract_gate.FORBIDDEN_ACTIVE_DOC_TOKENS)
+            )
+            (root / "docs/manual/cli.md").write_text(
+                f"# CLI\n```sh\n{retired_lines}\n```\n",
+                encoding="utf-8",
+            )
+            retired_problems: list[str] = []
+            contract_gate.verify_active_docs_contract_consistency(
+                root, _synthetic_contract(), retired_problems
+            )
+            for tok in contract_gate.FORBIDDEN_ACTIVE_DOC_TOKENS:
+                self.assertTrue(
+                    any(f"`{tok}`" in p for p in retired_problems),
+                    f"expected Gate 6 to flag retired token {tok!r}, got {retired_problems}",
+                )
+            (root / "docs/manual/cli.md").write_text("# CLI\n", encoding="utf-8")
+
+            # 3. Core entry docs missing live protocol or exact cardinalities fail Gate 6
+            #    (substring digits like `2018` or `nofy.kernel/v3` must not satisfy exact checks).
+            (root / "docs/release-notes.md").write_text(
+                "# Release\nnofy.kernel/v3 430 / 410 / 2018\n",
+                encoding="utf-8",
+            )
+            drift_problems: list[str] = []
+            contract_gate.verify_active_docs_contract_consistency(
+                root, _synthetic_contract(), drift_problems
+            )
+            self.assertTrue(any("missing live protocol `nofy.kernel`" in p for p in drift_problems), drift_problems)
+            self.assertTrue(any("missing live SDK ops count `43`" in p for p in drift_problems), drift_problems)
+            self.assertTrue(any("missing live MCP tools count `41`" in p for p in drift_problems), drift_problems)
+            self.assertTrue(any("missing live workspace crates count `18`" in p for p in drift_problems), drift_problems)
+            (root / "docs/release-notes.md").write_text(
+                "# Release\n`nofy.kernel` 43 / 41 / 18\n",
+                encoding="utf-8",
+            )
+
+            # 4. Broken relative links and repo-root escapes fail Gate 6.
+            (root / "docs/getting-started.md").write_text(
+                "# Start\n[Missing](manual/does-not-exist.md)\n[Escape](../../../outside.md)\n",
+                encoding="utf-8",
+            )
+            link_problems: list[str] = []
+            contract_gate.verify_active_docs_contract_consistency(
+                root, _synthetic_contract(), link_problems
+            )
+            self.assertTrue(any("broken relative link `manual/does-not-exist.md`" in p for p in link_problems), link_problems)
+            self.assertTrue(any("escapes repository root" in p for p in link_problems), link_problems)
+            (root / "docs/getting-started.md").write_text("# Start\n[CLI](manual/cli.md)\n", encoding="utf-8")
+
+            # 5. Missing required core entry doc fails Gate 6.
+            (root / "docs/release-notes.md").unlink()
+            missing_problems: list[str] = []
+            contract_gate.verify_active_docs_contract_consistency(
+                root, _synthetic_contract(), missing_problems
+            )
+            self.assertTrue(
+                any("missing required core entry doc `docs/release-notes.md`" in p for p in missing_problems),
+                missing_problems,
+            )
+
+    def test_repo_active_docs_satisfy_contract_consistency_gate(self):
+        contract = contract_gate.parse_contract_from_rust_source(REPO_ROOT)
+        self.assertIsNotNone(contract)
+        problems: list[str] = []
+        summary = contract_gate.verify_active_docs_contract_consistency(
+            REPO_ROOT, contract, problems
+        )
+        self.assertEqual(problems, [], problems)
+        self.assertGreaterEqual(summary["active_docs_scanned"], 10)
+        self.assertGreaterEqual(summary["active_doc_links_checked"], 30)
+
 
 class LintRatchetsGateTests(unittest.TestCase):
     def test_classes_include_indexing_slicing_and_zero_baseline(self):

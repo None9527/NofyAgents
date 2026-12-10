@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "limits": {
+    "max_input_bytes": 524288,
+    "max_output_bytes": 262144,
+    "max_file_bytes": 524288,
+    "max_path_bytes": 1024
+  },
+  "tools": {
+    "inspect_config": {
+      "contract": {
+        "name": "inspect_config",
+        "description": "Read-only inspection of a JSON service configuration file inside the confined workspace. Rejects absolute paths, '..' traversal, and symlinks. Returns the exact SHA-256 digest and deterministic compliance rule findings.",
+        "effect": "read_only",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Canonical relative POSIX path inside the workspace (for example 'config/service.json')."
+            }
+          }
+        },
+        "output_schema": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "result"
+              ],
+              "properties": {
+                "ok": {
+                  "const": true
+                },
+                "result": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "error"
+              ],
+              "properties": {
+                "ok": {
+                  "const": false
+                },
+                "error": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code",
+                    "message",
+                    "effect"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "effect": {
+                      "enum": [
+                        "none",
+                        "partial",
+                        "committed_unconfirmed",
+                        "unknown"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "timeout_ms": 15000,
+        "max_input_bytes": 524288,
+        "max_output_bytes": 262144
+      },
+      "entrypoint": "auditor.py",
+      "args": [
+        "inspect_config"
+      ],
+      "directories": {
+        "WORKSPACE": "workspace"
+      }
+    },
+    "write_audit_stamp": {
+      "contract": {
+        "name": "write_audit_stamp",
+        "description": "Non-idempotent, approval-gated side effect: verifies CAS SHA-256 against the live target configuration, atomically writes audit_stamp.json (create-only unless expected_stamp_sha256 is given), and appends one JSONL entry to audit.log.",
+        "effect": "non_idempotent",
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "config_path",
+            "config_sha256",
+            "status",
+            "violations",
+            "summary"
+          ],
+          "properties": {
+            "config_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Canonical relative path of the audited configuration file inside the workspace."
+            },
+            "config_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Exact lowercase 64-hex SHA-256 digest returned by inspect_config (CAS verification against the live config)."
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "compliant",
+                "non_compliant"
+              ],
+              "description": "Compliance verdict derived from the audited configuration."
+            },
+            "violations": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "description": "Violated compliance rule codes (empty array when compliant)."
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048,
+              "description": "Concise human-readable compliance audit summary."
+            },
+            "expected_stamp_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Optional CAS digest of an existing audit_stamp.json. Omit for create-only writes."
+            }
+          }
+        },
+        "output_schema": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "result"
+              ],
+              "properties": {
+                "ok": {
+                  "const": true
+                },
+                "result": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "error"
+              ],
+              "properties": {
+                "ok": {
+                  "const": false
+                },
+                "error": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code",
+                    "message",
+                    "effect"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "effect": {
+                      "enum": [
+                        "none",
+                        "partial",
+                        "committed_unconfirmed",
+                        "unknown"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "timeout_ms": 15000,
+        "max_input_bytes": 524288,
+        "max_output_bytes": 262144
+      },
+      "entrypoint": "auditor.py",
+      "args": [
+        "write_audit_stamp"
+      ],
+      "directories": {
+        "WORKSPACE": "workspace"
+      }
+    }
+  }
+}

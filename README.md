@@ -16,7 +16,7 @@ Nofy splits the problem cleanly into **an immutable kernel** and **a mutable, ga
 
 | Dimension | Traditional Agent Frameworks | Nofy (Agent-Native OS Seed) |
 | :--- | :--- | :--- |
-| **Execution & Crash Recovery** | In-memory loops lost on crash or restart | Durable SQLite WAL event log + checkpoints + cold-restart exact-once recovery (`apr_*` / `hum_*`) |
+| **Execution & Crash Recovery** | In-memory loops lost on crash or restart | **Exactly-once** internal state transitions & approval decisions (SQLite WAL, checkpoints, lease isolation, `apr_*`/`hum_*` idempotency keys) + **Effectively-once** external side effects via idempotency keys, `committed_unconfirmed`/`unknown` receipt classification, and 4-way `run.control --action reconcile` (`model` / `hook` / `root_tool` / `child`) |
 | **Process & Sandbox Isolation** | Subprocesses coupled to the host process | Independent `nofy-proc-daemon` (Linux namespaces, Landlock, seccomp); **PTYs survive `SIGKILL` of `nofyd`** with `0` zombies |
 | **Permissions & Budgets** | Prompt instructions or ad-hoc wrappers | Unbypassable root `PolicyFloor`, CAS file safety (`write_file`/`edit_file`), shared parent-child budget ledger (`0` accounting error) |
 | **Tooling & MCP Context Tax** | Bloated per-client schemas and duplicated glue | Single Code-First syscall ABI (`nofy.kernel`): CLI, HTTP, MCP, and in-process `tool.kernel_sdk` are 100% isomorphic; bitmask `--toolset` exposes as few as `13` tools (`9,139 B`) in `run` mode vs `41` tools (`23,355 B`) in `full` mode |
@@ -27,7 +27,7 @@ Nofy splits the problem cleanly into **an immutable kernel** and **a mutable, ga
 
 ## Architecture at a Glance
 
-Nofy enforces a strict separation between the **immutable Rust microkernel** (zero preset/business coupling, zero macros binding userland) and the **declarative userland** (`presets/omni` is simply the reference userland system running on top of the kernel).
+Nofy enforces a strict separation between the **immutable Rust microkernel** (zero preset/business coupling, zero macros binding userland) and the **declarative userland** (`presets/omni` is simply the reference userland system running on top of the kernel). To see a standalone third-party agent running on `nofyd` with **zero Omni dependencies** (no `--preset-dir`, no `--module-dir`, zero kernel Rust changes), see the [Zero-Omni External Agent Example](examples/external-agent/README.md).
 
 ```mermaid
 flowchart TB
@@ -80,7 +80,7 @@ flowchart TB
    - `nofy mcp serve` exposes orthogonal `--toolset` bitmasks (`run`, `build`, `eval`, `ops`, `full`; default `run` is `13` tools / `9,139 B`, `build` is `18` tools / `8,380 B`, `full` is `41` tools / `23,355 B`) with a single shared envelope resource (`nofy://schemas/envelope`) and zero `*_json` string carriers.
 2. **Crash-Resilient Process & Sandbox Isolation (`nofy-proc-daemon`)**
    - Double-forking daemon isolates command execution and interactive PTYs under Linux namespaces, Landlock, and seccomp while `GuardedResolver` blocks SSRF and private-network leakage by default (explicit opt-in via `allow_insecure_http` / `allow_private_networks`).
-   - Hard-killing (`SIGKILL`) `nofyd` does not drop running persistent PTYs or leak zombie processes; on restart, `nofyd` reattaches and resumes pending approvals (`apr_*`) and human gates (`hum_*`) exact-once.
+   - Hard-killing (`SIGKILL`) `nofyd` does not drop running persistent PTYs or leak zombie processes; on cold restart, `nofyd` reattaches PTYs and enforces **Exactly-once** internal state transitions and approval/human decisions (SQLite WAL, checkpoints, lease isolation, `apr_*` / `hum_*` idempotency keys). For in-flight external side effects whose outcome cannot be proven locally after a crash, Nofy never blindly replays them; instead, it achieves **Effectively-once** semantics through idempotency keys, explicit `committed_unconfirmed`/`unknown` receipt classification, and 4-way `run.control --action reconcile` (`model` / `hook` / `root_tool` / `child`).
 3. **Durable Execution, Streaming Backpressure Control & Multi-Agent Concurrency**
    - Micro-batched SQLite WAL event persistence reduces streaming write transactions by **~97%** while keeping leading-edge TTFT and strict monotonic cursors.
    - Supports concurrent sessions, mid-turn `steer` and `follow_up`, `session.branch` isolation, `context-compaction` (reasoning-model ready), and parallel `attached` / `background` subagent trees with `tool.agent_messages` and zero-error parent-child token rollup.
@@ -173,9 +173,10 @@ Nofy is gated by static architectural ratchets, deterministic sandbox replay ben
 | :--- | :--- | :--- |
 | **Workspace & Binary Topology** | `scripts/verify-framework-boundaries.py` | **18 crates** in a 5-layer unidirectional DAG; **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`); zero `omni` coupling in `crates/*/src/` |
 | **Zero-Panic Static Ratchets** | `scripts/verify-lint-ratchets.py` | `panic = "abort"` enforced at **`0 / 0 / 0 / 0 / 0`** (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal hygiene |
-| **Contract & Schema Gates** | `scripts/verify-contract.py` | 43 SDK ops / 41 MCP tools / 45 routes / 21 error codes bijection, MCP byte budgets, and **53** tool `input_schema`s guarded against `required+nullable` XML-parser deadlocks |
+| **Contract & Schema Gates** | `scripts/verify-contract.py` | 43 SDK ops / 41 MCP tools / 45 routes / 21 error codes bijection, MCP byte budgets, **53** tool `input_schema`s guarded against `required+nullable` XML-parser deadlocks, and active-docs contract/link consistency (Gate 6) |
+| **Zero-Omni External Agent Proof** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | Standalone third-party agent booting `nofyd` without `--preset-dir`/`--module-dir` and zero kernel Rust changes: proves `PolicyFloor`, `SIGKILL` recovery, budget rollup, `eval.run`/`gate.promote`, and MCP interoperability independent of `presets/omni` |
 | **PR Replay Sandbox Gate (L1–L4)** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | Frozen L1–L4 suites & fixtures ([`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)), real `nofy-proc-daemon` `SandboxVerifier`, `0` budget error, `<= 8 KiB` `EvalDiagnosis` |
-| **Live-LLM Eval Suite (S1–S8)** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8-dimension real-LLM evaluation ([`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)): streaming/tools, L1 sandbox + `readonly_paths` tamper, L2 compaction/`steer`/`branch`, L3 parallel subagents, L4 RSI A/B promote & auto-rollback, `SIGKILL` PTY survival + exact-once recovery, cross-session memory + CLI/MCP/HTTP/SSE parity, and prompt-injection/SSRF/Rhai/MiniJinja security probes |
+| **Live-LLM Eval Suite (S1–S8)** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8-dimension real-LLM evaluation ([`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)): streaming/tools, L1 sandbox + `readonly_paths` tamper, L2 compaction/`steer`/`branch`, L3 parallel subagents, L4 RSI A/B promote & auto-rollback, `SIGKILL` PTY survival + idempotent approval & 4-way uncertain-effect reconciliation, cross-session memory + CLI/MCP/HTTP/SSE parity, and prompt-injection/SSRF/Rhai/MiniJinja security probes |
 
 Run the full release gate locally:
 
@@ -208,7 +209,7 @@ Nofy is an active **developer preview** intentionally kept small as a **Seed**:
 
 - [Getting Started (English)](docs/getting-started.en.md) / [开始使用（中文）](docs/getting-started.md)
 - [CLI & MCP Handbook](docs/manual/README.md) · [CLI Reference](docs/manual/cli.md) · [MCP Server Guide](docs/manual/mcp.md)
-- [Module Integration](docs/manual/modules.md) · [Sessions & Branching](docs/manual/sessions.md) · [Reference Userland (`presets/omni`)](presets/omni/README.md)
+- [Module Integration](docs/manual/modules.md) · [Sessions & Branching](docs/manual/sessions.md) · [Reference Userland (`presets/omni`)](presets/omni/README.md) · [Zero-Omni External Agent Example](examples/external-agent/README.md)
 - [Frozen L1–L4 Benchmarks](benchmarks/文件说明.md) · [Live-LLM S1–S8 Eval Pack](benchmarks/live/文件说明.md)
 - [Crate & Directory Guide](文件说明.md) · [Release Scope](docs/release-notes.md)
 

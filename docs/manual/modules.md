@@ -1,154 +1,147 @@
 # 模块、工具与声明手册
 
-版本：`0.7`。模块类型、CLI/MCP 编辑与 SessionPolicy 使用统一 Runtime、Loader 与源码引擎。
+版本：**`nofy.kernel` / 契约修订 `1.0`**。模块类型、CLI / MCP / 进程内 `tool.kernel_sdk` 声明编辑与 `SessionPolicy` 全部共用同一 Runtime、Loader 与源码引擎。
 
 ## 一个模块包含什么
 
-当前原生 ModuleDefinition 有四部分：
+原生 `ModuleDefinition` 由四部分组成：
 
 | 字段 | 内容 |
 |---|---|
-| reference | 该系统依赖图内的 id 与 version |
-| factory | 宿主提供的通用装载工厂 |
-| config | 按该工厂 Schema 描述参数、代码或制品引用 |
-| dependencies | 从工厂依赖槽名称到其他 ModuleRef 的显式连接 |
+| `reference` | 系统依赖图内的 `id` 与 `version` |
+| `factory` | 内核或扩展注册的通用装载工厂名 |
+| `config` | 符合该工厂 JSON Schema 的原生配置对象（无 `*_json` 双重字符串载体） |
+| `dependencies` | 从工厂依赖槽名称到其他 `ModuleRef`（或 `$module`）的显式连接 |
 
-Agent 声明再将模块挂到 model、prompt、tools、context、policy 等位置。**定义模块、连接模块依赖、将模块挂到 Agent，是三个不同动作**，CLI 可以在一次 add 中完成，但不会将任意 Resource 当成可调用工具。
+Agent 声明再将模块挂到 `model`、`prompt`、`tools`、`context`、`policy`、`session_policy` 等插槽。**定义模块、连接模块依赖、将模块挂到 Agent 是三个不同动作**；`project.patch` 的 `upsert_module` 可在单次原子补丁中同时声明并挂载，但内核绝不会把任意 `resource` 当成可调用工具。
 
-JSON 描述接入方式。实际行为可以由 Rust 内核的通用能力、Rhai、外部脚本/程序、HTTP 服务或 MCP 服务提供。自定义外部模块不要求修改内核 Rust；选择某种脚本语言也不意味着框架必须捆绑该语言的运行环境。
+JSON 声明描述接入方式；真实执行可由不可变 Rust 内核的通用能力、隔离 Rhai 脚本、外部进程/脚本、HTTP 服务或出站 MCP 服务提供。接入自定义外部模块**不需要修改一行内核 Rust 代码**（完整零 Omni 外部第三方示例见 [`examples/external-agent/README.md`](../../examples/external-agent/README.md)）。
 
 ## 模块种类与插槽
 
-| 原生种类 | CLI slot/用途 | 接线要求 |
+| 原生种类 | Agent 插槽 / 用途 | 接线要求 |
 |---|---|---|
-| model | model | Agent 单值模型插槽，依赖相应连接和协议 |
-| prompt | prompt | Agent 单值 Prompt；源码可由模块配置或制品提供 |
-| tool_pack | tools | 添加到 tool_packs 集合，一个包可包含多个工具 |
-| tool_source | tools / tool_sources | 添加到动态目录集合，执行时获取工具快照 |
-| context_source | context / context_sources | 追加上下文来源 |
-| context_policy | context_policies | 压缩/整理上下文的策略 |
-| policy | policies | Agent 策略；系统 required_policies 另作强制约束 |
-| governance | governance | 预算/治理；系统 required_governance 同样覆盖子运行 |
-| recipe | recipe | 单值运行配方 |
-| stage、stage_source | recipe 的依赖 | 阶段及阶段来源，通过配方连接 |
-| middleware | middleware | 声明的中间件集合 |
-| checkpointer | checkpointer | 显式检查点能力 |
-| binding | bindings | 工作目录、能力或其他上下文绑定 |
-| hook | hooks | 订阅 Agent 的声明事件 |
-| hook_handler | Hook 的依赖 | handler 本身不能当成订阅挂载 |
-| event_producer | Event 程序的依赖 | 通过 Event 程序装配，不凭空新增 Agent 插槽 |
-| session_policy | session / session_policy | Agent v2 的会话策略单值插槽 |
-| resource | 其他模块依赖 | 连接、目录、制品、环境、记忆或运行资源等 |
+| `model` | `model` | Agent 单值模型插槽，依赖模型连接与协议配置 |
+| `prompt` | `prompt` | Agent 单值 Prompt；源码可由配置或 `$file` 提供 |
+| `tool_pack` | `tools` / `tool_packs` | 挂入工具包集合，一个包可暴露多个工具 |
+| `tool_source` | `tools` / `tool_sources` | 挂入动态工具目录集合，执行时按快照解析 |
+| `context_source` | `context` / `context_sources` | 追加上下文来源 |
+| `context_policy` | `context_policies` | 上下文压缩与整理策略 |
+| `policy` | `policies` | Agent 策略；系统级 `required_policies` 形成不可绕过的 `PolicyFloor` |
+| `governance` | `governance` | 预算与治理；系统级 `required_governance` 同时覆盖所有子运行 |
+| `recipe` | `recipe` | 单值运行配方 |
+| `stage`、`stage_source` | `recipe` 的依赖 | 阶段及阶段来源，通过配方连接 |
+| `middleware` | `middleware` | 声明式中间件集合 |
+| `checkpointer` | `checkpointer` | 显式检查点能力 |
+| `binding` | `bindings` | 工作目录、能力或其他上下文绑定 |
+| `hook` | `hooks` | 订阅 Agent 生命周期事件 |
+| `hook_handler` | `hook` 的依赖 | handler 本身不作为事件订阅直接挂载 |
+| `event_producer` | Event 程序的依赖 | 通过 Event 程序装配 |
+| `session_policy` | `session` / `session_policy` | Agent v2 会话策略单值插槽 |
+| `resource` | 其他模块的依赖 | 模型连接、目录、制品、隔离环境、记忆或运行存储等 |
 
-“记忆模块”通常是 Resource、ContextSource/ContextPolicy 和工具的组合，不存在一个可以包办所有记忆行为的原生 memory 枚举。模块包可以一起添加这些组件，并清楚显示建立的连接。
+“记忆模块”通常是 `resource`、`context_source`/`context_policy` 与工具包的组合，而非某个硬编码的单一枚举。内核内置的进程内 SDK 工厂也已统一收敛为唯一 **`tool.kernel_sdk`**（配合 `ToolsetMask` 控制可见能力位）。
 
-## 发现 Schema 与依赖
-
-### SessionPolicy 扩展状态
-
-会话模块化提供 `session_policy` 种类及 Agent v2 的 session_policy 单值引用，CLI slot 的 session 是其别名；`session_policy.rules` 与 `session_policy.programmed` 分别使用规则配置和外部纯源码。两种工厂均由新版默认 Host 注册；实际可用配置以 schema 查询为准。
-
-实例管理仍由内核 Session 子系统执行，存储复用 resource.runtime_store，ContextPolicy 继续负责上下文整理。[Session 手册](sessions.md)提供参数/JSON/MCP 接入和策略应用边界；[架构方案](../architecture/session-modularization.md)定义内核保留的不变量。
-
-### 工厂发现
+## 发现工厂 Schema 与依赖
 
 ```sh
+# 发现服务端已注册的全部工厂与协议能力
 nofy describe
+
+# 查询工厂配置 Schema 及给定配置派生的依赖槽（原生 JSON 对象，非字符串）
 nofy schema --factory tool.http_connected
-nofy agent module list coder
+nofy schema --factory tool.http_connected --factory-config '{"path":"search","method":"POST"}'
+
+# 检查受管工程当前模块与缺项
+nofy --toolset build project inspect coder
 ```
 
-工厂发现沿原 `GET /api/v1/modules`；配置相关依赖沿原 `POST /api/v1/modules/dependencies`。不要仅根据工具名称猜测参数、权限或环境。工厂缺失时报告缺失能力，不自动安装或手工生成 Rust 注册代码。
+不要仅凭工厂名称猜测参数或依赖槽；始终以 `nofy schema --factory ...` 的实时返回为准。若工厂缺失，内核会明确报告缺失能力，不会隐式安装依赖或生成 Rust 代码。
 
-## 完整自定义计算工具
+### SessionPolicy 工厂
 
-这是一个真实的纯计算工具定义，功能为返回输入整数的两倍；不依赖模型、网络或外部程序。当前默认 Host 已有 `tool.rhai`，执行仍走原隔离 Executor。
+会话模块化提供 `session_policy` 种类及 Agent v2 的 `session_policy` 单值插槽（补丁 `slot` 可写 `session` 或 `session_policy`）：`session_policy.rules`（声明式规则）与 `session_policy.programmed`（隔离 Rhai 纯程序）。实例生命周期仍由内核 Session 子系统保证，详见 [Session 手册](sessions.md)与[架构说明](../architecture/session-modularization.md)。
 
-保存为 calculate.module.json：
+## 完整自定义计算工具（`tool.rhai` + `project.patch`）
+
+下面示例使用默认已注册的隔离计算工厂 `tool.rhai` 实现一个纯只读工具 `calculate`（返回输入整数的两倍，不依赖模型、网络或外部进程）。
+
+将补丁数组保存为 `add-calculate.ops.json`（使用 `put_file` 写入源码文件，再用 `upsert_module` 定义模块并挂入 `tools` 插槽）：
 
 ```json
-{
-  "reference": {"id":"calculate","version":"1"},
-  "factory": "tool.rhai",
-  "config": {
-    "contract": {
-      "name": "calculate",
-      "description": "Return twice the supplied integer.",
-      "effect": "read_only",
-      "input_schema": {
-        "type":"object",
-        "required":["value"],
-        "additionalProperties":false,
-        "properties":{"value":{"type":"integer"}}
-      },
-      "output_schema": {
-        "type":"object",
-        "required":["result"],
-        "additionalProperties":false,
-        "properties":{"result":{"type":"integer"}}
-      }
-    },
-    "source": "#{result: args.value * 2}"
+[
+  {
+    "op": "put_file",
+    "path": "modules/calculate.rhai",
+    "content": "#{result: args.value * 2}\n"
   },
-  "dependencies": {}
-}
+  {
+    "op": "upsert_module",
+    "module_id": "calculate",
+    "factory": "tool.rhai",
+    "config": {
+      "contract": {
+        "name": "calculate",
+        "description": "Return twice the supplied integer.",
+        "effect": "read_only",
+        "input_schema": {
+          "type": "object",
+          "required": ["value"],
+          "additionalProperties": false,
+          "properties": {
+            "value": { "type": "integer" }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "required": ["result"],
+          "additionalProperties": false,
+          "properties": {
+            "result": { "type": "integer" }
+          }
+        }
+      },
+      "source": { "$file": "modules/calculate.rhai" }
+    },
+    "dependencies": {},
+    "agent": "main",
+    "slot": "tools"
+  }
+]
 ```
 
-添加方式：
+通过 `project patch` 原子提交并验证：
 
 ```sh
-nofy agent module add coder --from ./calculate.module.json --slot tools
+nofy --toolset build project patch coder --expected-revision 0 --ops @add-calculate.ops.json
+nofy --toolset build release check --mode validate --source '{"project_id":"coder"}'
 ```
 
-不先写模块 JSON 文件也可以。将实现保存到 calculate.rhai，内容为 `#{result: args.value * 2}`，通过参数提供接口：
+> **工具 `input_schema` 硬约束（Gate 5）**：任何暴露给模型的工具参数都**严禁同时标记为 `required` 且允许 `null`**（例如 `type: ["string","null"]` 或 `anyOf` 含 `{"type":"null"}`）；可选字段一律从 `required` 移除并保持非空类型。
 
-```sh
-nofy agent tool add coder \
-  --id calculate --factory tool.rhai \
-  --set /contract/name=calculate \
-  --set /contract/description='Return twice the supplied integer.' \
-  --set /contract/effect=read_only \
-  --set-json '/contract/input_schema={"type":"object","required":["value"],"additionalProperties":false,"properties":{"value":{"type":"integer"}}}' \
-  --set-json '/contract/output_schema={"type":"object","required":["result"],"additionalProperties":false,"properties":{"result":{"type":"integer"}}}' \
-  --source /source=@./calculate.rhai
-```
+移除或仅解绑模块同样通过 `project.patch` 的 `remove_module` 完成（`detach_only: true` 仅从 Agent 插槽解绑，省略或 `false` 则删除未被引用的模块定义）。
 
-CLI 负责生成声明和 `$file` 连接，代码正文保持为数据，不递归解释成 CLI/模板命令。上述两种方式表达相同工具行为；显式原生版本与自动生成的源码版本可以不同。
+## 外部脚本与隔离进程工具
 
-## 外部脚本或程序工具
+外部脚本或可执行程序通过 `tool.process`、`tool.process_artifact` 或 `tool.process_tree_artifact` 接入，需显式声明：
 
-使用已有 `tool.process_artifact` 或 `tool.process_tree_artifact`。准备：
+1. 清晰的 `ToolContract`（含 `effect` 分类与严格 `input_schema` / `output_schema`）；
+2. `resource.artifact` 代码制品（或工作区路径）与明确 `entrypoint`；
+3. `resource.process_local` 用户自备运行环境（或锁定镜像）；
+4. 显式目录资源（`resource.directory`）及隔离后端：
+   - **`resource.process_namespace_limits`（推荐默认）**：基于 Linux user/PID/mount/network namespace + Landlock + seccomp，**无需 cgroup v2**，提供每进程限制与整树退出回收；
+   - **`resource.process_tree_limits`（可选）**：需要显式 cgroup v2 委派子目录，提供整树聚合配额。
 
-1. 参数/输出 Schema 和 ToolContract。
-2. resource.artifact 代码制品与真实 entrypoint。
-3. resource.process_local 的用户自备运行环境；需要锁定部署时才选显式锁定环境。
-4. 显式目录及其他依赖；会派生进程的工具使用原 process-tree 资源和实际受支持的委托前提。
+工具按明确 `argv` / JSON stdin 通信；未声明的宿主二进制、目录或环境变量默认不可见。
 
-工具按明确 argv/JSON stdin 工作；环境、依赖和执行权限由声明决定。不能把宿主碰巧安装了某个工具当成 Agent 已经获得该能力，也不能因为打包时没安装依赖就拒绝源码归档。
+## HTTP 与出站 MCP 工具
 
-## HTTP 与 MCP 工具
+- **HTTP 工具**：使用 `resource.http` + `tool.http_connected`（`connection` 依赖槽绑定连接资源）。`GuardedResolver` 默认阻断 SSRF、明文 HTTP 与私网地址，仅在显式声明 `allow_insecure_http` / `allow_private_networks` 时放行；凭据仅通过名称引用（`credential_ref`），密钥值经 CLI-only `credential put` 独立注入。
+- **出站 MCP 工具源**：使用 `resource.mcp_http` + `tool_source.mcp`（或 stdio MCP 适配），详见[出站 MCP 契约](../architecture/mcp-http-tools.md)。这是 Agent 调用外部工具的出站通道，与供外部客户端操控内核的[入站 MCP Server](mcp.md) 职责分离。远端 `readOnlyHint` 等注解只作参考，绝不自动授予权限。
 
-HTTP 工具使用 `resource.http` + `tool.http_connected`。connection 是依赖槽，config 中 path/method/input/credential_ref 等按真实 Schema 配置。认证只保存凭据引用；资源接纳的方法和凭据引用继续约束实际调用。
+## 组合、版本冻结与检查清单
 
-调用外部 MCP 服务使用 `resource.mcp_http` + `tool_source.mcp`。该现有适配器只覆盖已验收的 Streamable HTTP 工具范围，详见[原契约](../architecture/mcp-http-tools.md)。这是 coder 的工具来源，与[供外部 Agent 管理内核的 MCP Server](mcp.md)不同。
-
-工具名要符合当前 ToolId 契约；外部 MCP 的不支持名称通过 aliases 显式映射。readOnlyHint 等远端注解只提供描述，不能赋予运行权限。
-
-## 版本与移除
-
-CLI 新建的源码模块在 build 时根据工厂、配置及依赖内容生成版本；已发布引用保持原身份。引用更新只处理声明中明确的模块关系，不扫描任意业务 JSON 字段做替换。
-
-发布后，原 release 的定义和依赖被冻结。修改本地/托管源码不会覆盖已发布版本；重新构建和发布获得新 release。移除被其他模块使用的节点需要先明确调整依赖，不能为了让声明通过而隐藏使用者。
-
-## 使用前检查
-
-- 模块定义有效不表示已经挂到 Agent；用 module inspect 检查实际插槽与调用关系。
-- 同一个模型/Prompt 插槽只保留明确绑定的单值；多个工具包则合并目录并检查同名冲突。
-- output_schema 描述输出形状。工具自己的 ok、isError、退出码或业务字段仍需按其契约解释；不能把根任务 completed 当成业务成功。
-- 凭据、目录和外部环境是显式前提。源码包和可移植声明不含访问令牌与模型密钥。
-
-模块仓库操作及 `agent.module.use/unuse` 见[模块仓库手册](repositories.md)。声明保存固定版本引用，导出收齐源码；运行依赖由用户提供。
-
-多个工具包组合到一个输入端口时使用 tool.compose：config.packs 列出依赖槽位，按同名依赖提供各 ToolPack。它保持原 dispatch 和恢复身份，重名工具明确拒绝。可用于将文件工具、计划和消息板接入子 Agent 的单个 tools 端口。
-
-接线修复：agent.module.bind 默认合并；replace_dependencies:true 提交完整替换映射，remove_dependencies:["旧端口"] 删除已有端口。module.set 的 JSON Pointer 仅修改 config，不能通过 /dependencies 删除结构接线。编译错误会给出工厂、期望和实际端口，按 schema(factory,config_json) 校正。
+- **多工具包组合**：多个工具包挂到同一输入端口时使用 `tool.compose`（`config.packs` 列出依赖槽位，重名工具明确拒绝），保持原始 dispatch 与恢复身份。
+- **版本不可变**：`release.deploy` 生成的 `release` 会冻结完整声明与依赖；后续对受管工程的 `project.patch` 不会改写既有 `release` 或正在执行的旧代会话。
+- **依赖修改与排错**：`upsert_module` 提交完整的 `dependencies` 映射；若接线错误，编译校验会直接列出工厂期望与实际端口，对照 `nofy schema --factory <name> --factory-config '{...}'` 即可修正。
+- **可复用模块包**：跨工程复用版本化源码包与 `project.patch` 的 `set_package` 操作见[模块仓库手册](repositories.md)。

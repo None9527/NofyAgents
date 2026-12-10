@@ -16,7 +16,7 @@ Nofy 将问题彻底切分为**不可变微内核（Immutable Microkernel）**�
 
 | 维度 | 传统 AI Agent 框架 | Nofy（Agent-Native OS Seed） |
 | :--- | :--- | :--- |
-| **执行与崩溃恢复** | 内存循环，进程重启即丢状态 | SQLite WAL 持久化事件日志 + 检查点 + 冷重启 Exact-Once 恢复（`apr_*` / `hum_*`） |
+| **执行与崩溃恢复** | 内存循环，进程重启即丢状态 | **内部状态迁移与审批决策 Exactly-once**（SQLite WAL、检查点、租约隔离、`apr_*`/`hum_*` 幂等键）+ **外部副作用 Effectively-once**（幂等键、`committed_unconfirmed`/`unknown` 回执分类与 4 路 `run.control --action reconcile`：`model` / `hook` / `root_tool` / `child`） |
 | **进程与沙盒隔离** | 子进程直挂宿主进程，崩溃连带全断 | 独立 `nofy-proc-daemon`（Linux namespace / Landlock / seccomp）；**强杀 `nofyd` 后持久 PTY 仍存活**且 0 僵尸 |
 | **权限边界与账本** | 靠提示词软约束或零散拦截 | 不可被子代理绕过的根 `PolicyFloor`、文件乐观 CAS 防覆写、父子共享预算账本（`budget_accounting_error = 0`） |
 | **工具面与 MCP 上下文税** | 多端胶水重复、工具定义动辄数万字节 | 单一 Code-First 系统调用面（`nofy.kernel`）：CLI / HTTP / MCP / 进程内 `tool.kernel_sdk` 100% 同构；位掩码 `--toolset` 在 `run` 模式下仅暴露 `13` 个工具（`9,139 B`），`full` 模式为 `41` 个工具（`23,355 B`） |
@@ -27,7 +27,7 @@ Nofy 将问题彻底切分为**不可变微内核（Immutable Microkernel）**�
 
 ## 架构总览：内核守边界，用户态靠门禁生长
 
-Nofy 在代码与依赖层面强制隔离**不可变 Rust 微内核**（`crates/*/src/` 零 `omni` 硬编码、零宏耦合）与**声明式用户态**（[`presets/omni`](presets/omni/README.md) 只是挂载在微内核之上的默认参考用户态）。
+Nofy 在代码与依赖层面强制隔离**不可变 Rust 微内核**（`crates/*/src/` 零 `omni` 硬编码、零宏耦合）与**声明式用户态**（[`presets/omni`](presets/omni/README.md) 只是挂载在微内核之上的默认参考用户态）。如需直观验证“内核不依赖 Omni、不改一行 Rust 内核代码即可接入独立 Agent”，请参阅完全脱离 `presets/omni` 与 `modules/main-agent`、且不传 `--preset-dir`/`--module-dir` 的[零 Omni 外部第三方 Agent 示例](examples/external-agent/README.md)。
 
 ```mermaid
 flowchart TB
@@ -80,7 +80,7 @@ flowchart TB
    - `nofy mcp serve` 通过正交位掩码 `--toolset run|build|eval|ops|full` 按需裁剪工具面（默认 `run` 仅 `13` 工具 / `9,139 B`、`build` `18` 工具 / `8,380 B`、`full` `41` 工具 / `23,355 B`），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重编码载体。
 2. **崩溃无损的进程与沙盒隔离（`nofy-proc-daemon`）**
    - 独立双 fork 守护进程负责 Linux namespace、Landlock、seccomp 隔离与持久 PTY 托管；`GuardedResolver` 默认阻断 SSRF 与私网越界（显式开启 `allow_insecure_http` / `allow_private_networks` 方可连接本地或内网模型）。
-   - 对 `nofyd` 执行 `SIGKILL` 强杀并冷重启后，运行中的持久 PTY 不中断、0 僵尸进程，挂起的副作用审批（`apr_*`）与人工提问（`hum_*`）按幂等键精确续跑一次（Exact-Once）。
+   - 对 `nofyd` 执行 `SIGKILL` 强杀并冷重启后，运行中的持久 PTY 不中断、0 僵尸进程；内核通过 SQLite WAL、检查点、租约隔离与 `apr_*`/`hum_*` 幂等键保证**内部状态迁移与审批决策 Exactly-once**。对于崩溃瞬间结果未确认的外部副作用，内核绝不盲目重放，而是通过幂等键、`committed_unconfirmed`/`unknown` 回执分类与 4 路 `run.control --action reconcile`（`model` / `hook` / `root_tool` / `child`）实现 **Effectively-once** 对账恢复。
 3. **持久化执行、流式微批量落盘与多代理并发**
    - `DurableEventSink` 对连续流式 `ModelDelta` 执行单事务微批量刷盘（高吞吐流式 SQLite 写事务缩减 **~97%**，同时保持首字低延迟与严格单调游标）。
    - 原生支持多会话并发、轮内 `steer` / `follow_up`、`session.branch` 隔离分支、推理模型友好型上下文压缩（`context-compaction`），以及基于 `tool.kernel_sdk` + `tool.agent_messages` 的 `attached` / `background` 并行子代理协作与零误差父子账本汇总。
@@ -173,9 +173,10 @@ Nofy 的每一条原语都有静态棘轮、确定性沙盒回放基准与 8 维
 | :--- | :--- | :--- |
 | **工作区与二进制边界** | `scripts/verify-framework-boundaries.py` | **18 个 Rust 包**五层单向 DAG、**3 个二进制**（`nofyd` / `nofy-proc-daemon` / `nofy`）；`crates/*/src/` 零 `omni` 耦合 |
 | **零 panic 生产棘轮** | `scripts/verify-lint-ratchets.py` | 全仓 `panic = "abort"`，静态锁死 **`0 / 0 / 0 / 0 / 0`**（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0` |
-| **契约与工具 Schema 门禁** | `scripts/verify-contract.py` | 43 SDK / 41 MCP / 45 路由 / 21 错误码双向闭合、MCP 字节预算棘轮，以及 **53 个**工具 `input_schema` 严禁 `required+nullable`（根绝 XML 工具解析死锁） |
+| **契约与工具 Schema 门禁** | `scripts/verify-contract.py` | 43 SDK / 41 MCP / 45 路由 / 21 错误码双向闭合、MCP 字节预算棘轮、**53 个**工具 `input_schema` 严禁 `required+nullable`（根绝 XML 工具解析死锁），以及活跃文档契约一致性与零断链门禁（Gate 6） |
+| **零 Omni 外部 Agent 实证** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | 零修改内核 Rust、启动 `nofyd` 不传 `--preset-dir`/`--module-dir` 接入独立第三方 Agent，端到端实证 `PolicyFloor`、`SIGKILL` 恢复、共享预算、`eval.run`/`gate.promote` 与 MCP 互通 |
 | **PR 确定性沙盒门禁（L1–L4）** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | 冻结 L1–L4 套件与夹具（[`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)），真实 `nofy-proc-daemon` 沙盒验证、零预算误差、`<= 8 KiB` 诊断 |
-| **8 维度真机 LLM 评测（S1–S8）** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8 维度真机评测体系（[`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)）：流式/工具、L1 沙盒与 `readonly_paths` 防篡改、L2 压缩/`steer`/`branch`、L3 多代理并行、L4 RSI 配对 A/B 晋升与自动回滚、真 `SIGKILL` PTY 存活与 Exact-Once 恢复、跨会话记忆与 CLI/MCP/HTTP/SSE 同构、Prompt Injection / SSRF / Rhai / MiniJinja 安全探针 |
+| **8 维度真机 LLM 评测（S1–S8）** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8 维度真机评测体系（[`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)）：流式/工具、L1 沙盒与 `readonly_paths` 防篡改、L2 压缩/`steer`/`branch`、L3 多代理并行、L4 RSI 配对 A/B 晋升与自动回滚、真 `SIGKILL` PTY 存活 + 审批幂等恢复与不确定副作用 4 路对账、跨会话记忆与 CLI/MCP/HTTP/SSE 同构、Prompt Injection / SSRF / Rhai / MiniJinja 安全探针 |
 
 本地复跑全量发布门禁与真机 LLM 评测：
 
@@ -208,7 +209,7 @@ Nofy 处于可用的**开发者预览阶段**，刻意保持 **Seed（最小种�
 
 - [快速上手（中文）](docs/getting-started.md) · [Getting Started (English)](docs/getting-started.en.md)
 - [CLI / MCP 总手册](docs/manual/README.md) · [CLI 参考](docs/manual/cli.md) · [MCP 接入指南](docs/manual/mcp.md)
-- [模块接入](docs/manual/modules.md) · [会话与分支](docs/manual/sessions.md) · [参考用户态（`presets/omni`）](presets/omni/README.md)
+- [模块接入](docs/manual/modules.md) · [会话与分支](docs/manual/sessions.md) · [参考用户态（`presets/omni`）](presets/omni/README.md) · [零 Omni 外部第三方 Agent 示例](examples/external-agent/README.md)
 - [冻结 L1–L4 基准套件](benchmarks/文件说明.md) · [真机 LLM S1–S8 评测集](benchmarks/live/文件说明.md)
 - [源码与目录说明](文件说明.md) · [当前版本范围](docs/release-notes.md)
 

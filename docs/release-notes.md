@@ -1,35 +1,44 @@
 # 当前发布范围
 
-2026-11-06，开发者预览。CLI 包版本 `0.1.0`，开发协议 `nofy.kernel/v1`，契约修订 `0.7`。源码提交不表示已经发布二进制安装包或包管理器版本。
+2026-12-11，开发者预览。CLI 包版本 `0.1.0`，统一单轨协议 `nofy.kernel`，契约修订 `1.0`。源码提交不表示已经发布二进制安装包或包管理器版本。
 
 ## 已可使用
 
-- 干净的 21 包 Rust 框架工作区，统一 Loader 与执行路径。
-- CLI、入站 stdio／Streamable HTTP MCP，以及同源的托管／本地源码工程编辑。
-- 104 项操作、102 个 MCP 工具（`full` 工具集）、20 项 Session 操作（另含 6 项 `work.*` 统一编排操作；CLI／MCP／SDK 默认使用 `run` 工具集，共 21 项）。默认 Linux Host 发现 68 个内置工厂（启用 `feature-authoring` 时额外暴露 `tool.sdk_feature`）。
-- 声明构建、校验、发布、generation 激活、事件观察、审批、取消、恢复与版本转换。
-- SessionPolicy 规则／源码模块、接纳与续轮、元数据与归档、静止轮次间策略切换。
-- 源码归档及普通依赖清单交付，凭据独立注入，业务依赖由使用者安装。
-- 声明式源码预设注册表（`presets/index.json` 唯一默认 `omni@0.1.0`）、16 包模块仓库（`modules/module-repository.json`）及可选独立托管 SDK 入口（`nofy_agent_runtime::managed::run`）。
+- **18 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻微内核守护进程 `nofyd`（`nofy-server`）、独立 Linux 沙箱与持久 PTY 守护进程 `nofy-proc-daemon`（`nofy-sandbox`），以及内嵌 stdio / Streamable HTTP MCP 桥的统一 CLI `nofy`（`nofy-cli`）；工作区强制 fail-stop `panic = "abort"`。
+- **单一 Code-First 系统调用面（`nofy.kernel` 修订 `1.0`）**：
+  - **43 项 SDK 操作**、**41 个 MCP 工具**（另 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`，密钥正文永不进入 MCP 载荷）、**2 条 SSE 流**（`run.stream`、`workspace.changes`）、**45 条挂载路由**（另含基础设施探针 `/healthz`）、**21 个标准错误码**（HTTP 状态码与 CLI 退出码双向闭合），以及 **53 个受护工具 `input_schema`**（禁止 `required + nullable` 参数）；
+  - 正交位掩码 `--toolset run|build|eval|ops|full` 控制 MCP 工具税（实测 `run`：`13` 工具 / `9,139 B`，`build`：`18` 工具 / `8,380 B`，`full`：`41` 工具 / `23,355 B`），统一响应信封单次发布于 `nofy://schemas/envelope`，支持 `nofy contract export` 离线导出；
+  - 唯一进程内 SDK 工厂 `tool.kernel_sdk`，CLI / HTTP / MCP / 进程内调用 100% 同构。
+- **持久化执行、崩溃无损隔离与 4 路对账（`reconciliation`）**：
+  - 内部状态迁移、审批决策（`apr_*`）与人工门控（`hum_*`）通过 SQLite WAL、检查点、租约隔离与幂等键实现 **Exactly-once**；
+  - 外部副作用不盲目重放，通过幂等键、`committed_unconfirmed`/`unknown` 回执分类与 4 路 `run.control --action reconcile`（`model` / `hook` / `root_tool` / `child`）实现 **Effectively-once**；
+  - `nofy-proc-daemon` 托管 Linux namespace / Landlock / seccomp 与持久 PTY，强杀（`SIGKILL`）`nofyd` 后运行中的 PTY 不中断、0 僵尸进程。
+- **声明式工程、会话与门禁自演进（`nofy-agent-eval`）**：
+  - 源码工程三步单轨流（`project.create` → `project.patch` 7 项正交 `PatchOp` → `release.check` / `release.deploy`）与不可变版本化模块仓库（`package.*`）；
+  - 5 项会话操作（`session.send` / `session.list` / `session.inspect` / `session.branch` / `session.mutate`）、`run.input`（`steer` / `follow_up` / `host_tool`）与并行 `attached` / `background` 子代理协作（零误差共享预算账本）；
+  - `nofy-agent-eval` 提供隔离工作区 `SandboxVerifier`、字节级 SHA-256 `readonly_paths` 防篡改、`approval_policy`（`auto_approve_effects` / `fail_on_pause`）、`<= 8 KiB` `EvalDiagnosis`、配对 A/B `eval.run` 与原子 `gate.promote`（回归自动 `RolledBack`，在途会话 `Turn-Boundary Immutable Pinning`）。
+- **参考用户态与零 Omni 独立外部 Agent**：
+  - 默认参考用户态 `presets/omni`（`omni@0.1.0`）、16 包版本化模块仓库（`modules/module-repository.json`）与可选独立托管入口（`nofy_agent_runtime::managed::run`）；
+  - [零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)：完全脱离 `presets/omni` 与 `modules/main-agent`，启动 `nofyd` 不传 `--preset-dir` / `--module-dir`、零修改内核 Rust 代码即可接入全部 Agent-Native OS 原语。
 
-已完成的真实验收及其边界：
+## 静态门禁与实测验证体系
 
-| 记录 | 已证明的范围 |
-|---|---|
-| [CLI／MCP 实现](verification/agent-development-cli-mcp.md) | 共用契约、源码操作、真实 Codex 客户端、真实模型、会话恢复及预算延续 |
-| [Session 实现](verification/session-modularization.md) | 策略装载、生命周期与 HTTP／运行时回归 |
-| [真实 sub 创建 Agent](verification/mcp-sub-agent.md) | sub 经标准 MCP 从空声明组合 9 模块、发布、真实模型调用工具、完成运行和源码包核验 |
-| [编程模型修复项目](verification/coding-real-model-build.md) | 模型读代码、运行测试并修复真实项目 |
-| [内核缺口与 MCP 自主装配](verification/kernel-gaps-2026-11-05.md) | 无 cgroup namespace 执行、会话 `fork`/`rewind`/`tree`、`steering`/`follow_up` 双队列、异步子任务、PTY／stdio MCP／网络代理与上下文压缩恢复 |
+| 验证层级 | 入口 / 记录 | 已验证范围 |
+|---|---|---|
+| **生产零容忍静态棘轮** | `scripts/verify-lint-ratchets.py`、`scripts/verify-sqlite-journal.py` | 生产代码保持 **`0 / 0 / 0 / 0 / 0`**（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0` |
+| **架构与契约 6 门禁** | `scripts/verify-framework-boundaries.py`、`scripts/verify-contract.py` | 18 包五层依赖闭包、零 `omni` 内核耦合、43/41/45/21 契约闭合、MCP 字节预算、53 个 `input_schema` 护栏及活跃文档契约一致性与零断链（Gate 6） |
+| **L1–L4 确定性 Replay 门禁** | [`benchmarks/文件说明.md`](../benchmarks/文件说明.md) | 冻结 L1–L4 `nofy.eval/v1` 套件与 [`benchmarks/baselines/omni.json`](../benchmarks/baselines/omni.json)，真实 `nofy-proc-daemon` `SandboxVerifier`、零预算误差 |
+| **S1–S8 真机 LLM 评测** | [`benchmarks/live/文件说明.md`](../benchmarks/live/文件说明.md) | 8 维度真机 LLM 评测：流式工具、L1 沙盒与防篡改、L2 压缩/`steer`/`branch`、L3 并行子代理、L4 RSI 晋升与自动回滚、`SIGKILL` PTY 存活与 4 路对账、跨会话记忆与全接口同构、安全探针 |
+| **零 Omni 外部 Agent 实证** | [`examples/external-agent/README.md`](../examples/external-agent/README.md) | 离线确定性模式与真实 LLM 模式双轨实证零 Omni 启动、`PolicyFloor`、`SIGKILL` 恢复、预算账本、`eval.run`/`gate.promote` 与 MCP 互通 |
+| **历史专题验收档案** | [CLI／MCP](verification/agent-development-cli-mcp.md) · [Session](verification/session-modularization.md) · [MCP 自主装配](verification/mcp-sub-agent.md) · [内核缺口补齐](verification/kernel-gaps-2026-11-05.md) | 保留历史专项实测记录（每份仅证明其列明范围，不合并伪装为全量通过） |
 
-本次发布整理的集中检查由 [scripts/check-release.sh](../scripts/check-release.sh)执行，实际结果见[发布检查记录](verification/source-publication.md)。历史记录中的首轮失败和定向补验仍保留，不合并伪装为一次全量成功。
+完整发布门禁由 [scripts/check-release.sh](../scripts/check-release.sh) 驱动，早期专项检查记录保留于[发布检查记录](verification/source-publication.md)。
 
 ## 当前边界
 
-- 当前预览发布不包含已发布的前端界面或 `--console-dir` 启动参数，主要通过 CLI／MCP／HTTP API 与嵌入式 SDK 使用（`nofy-agent-host` 仅提供开发态可选的 `--dev-web-dist` 静态监听；工作区本地 `web/` 属开发中未入库目录，未纳入本次预览发布）。
-- pi、Codex、OpenCode 等完整行为预设尚未发布。内核已实现会话分支（`session.fork`/`rewind`/`tree`）与 `steering`/`follow_up` 双输入队列，但参考产品的完整端到端行为复现仍需独立验收。
-- 所有模块的交叉组合矩阵已开始但被用户暂停，不能宣称全部组合通过。
-- 派生进程工具在 Linux 上提供两种隔离后端：`resource.process_tree_limits`（需要显式 cgroup v2 委派环境，提供整树聚合配额）与 `resource.process_namespace_limits`（无需 cgroup，提供每进程限制与整树退出回收）。当前可用性不意味着任意主机的终端工具已配置。
-- 主要运行验收平台是 Linux；底层持久化／路径／私有目录／隔离契约已抽象为跨平台 crate（控制面与冒烟脚本覆盖 Linux／macOS／Windows），但 macOS／Windows 的原生工作进程隔离、PTY／进程会话尚未实现，按 fail-closed 明确拒绝（见[平台矩阵](architecture/platforms.md)）。
+- **开发者预览（Seed 定位）**：当前预览不包含已发布的前端 Web/桌面控制台，主要通过 CLI、MCP（stdio / Streamable HTTP）、HTTP/SSE API 与嵌入式 Rust SDK 使用；`nofyd dev-proxy` 仅作开发态反向代理，工作区本地 `web/` 不纳入本预览发布。
+- **Linux 优先隔离**：派生进程工具在 Linux 上默认通过 `resource.process_namespace_limits`（user/PID/mount/network namespace + Landlock + seccomp）隔离，**无需 cgroup v2**；cgroup v2 委派仅用于可选的 `resource.process_tree_limits` 整树聚合配额后端。跨平台底座（`nofy-fs`、`nofy-isolation` 等）覆盖 Linux/macOS/Windows 控制面，但 macOS/Windows 的原生工作进程隔离与持久 PTY 尚未实现，按 fail-closed 明确拒绝（见[平台矩阵](architecture/platforms.md)）。
+- **单机常驻微内核**：定位为基于 SQLite WAL 的单机高可靠常驻守护进程，不提供多节点分布式集群调度或多租户权限隔离（访问令牌作用域覆盖整个实例）。
+- **有限内置预设**：`presets/omni` 是当前唯一登记的默认参考用户态；pi、Codex、OpenCode 等完整行为复现预设尚未发布。源码归档只交付声明与普通依赖清单，运行环境（Python、GCC、外部库等）与模型服务由使用者自行准备。
 
-[启动指南](getting-started.md) · [开发手册](manual/README.md) · [文件说明](../文件说明.md)
+[启动指南](getting-started.md) · [开发手册](manual/README.md) · [零 Omni 外部示例](../examples/external-agent/README.md) · [文件说明](../文件说明.md)
