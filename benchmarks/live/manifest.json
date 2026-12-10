@@ -334,8 +334,8 @@
     {
       "suite_id": "S7",
       "slug": "s7-memory-surfaces",
-      "title": "记忆跨会话召回 (memory.*) + 多入口契约同构 (nofy CLI + nofy mcp stdio + HTTP v2 + SSE)",
-      "dimension_summary": "Session A 让真实 LLM 将 5 条结构化部署事实写入共享 resource.memory，Session B 在无历史上下文且不含明文事实文件的全新工作区（单测仅存不可逆 SHA-256 摘要防作弊）仅凭 memory 工具召回并落地 report/recalled_plan.json；同步实测 nofy CLI、nofy mcp --toolset run|build|full (13/18/41 tools) 真实 JSON-RPC、HTTP v2 与 SSE 四入口 100% 契约同构。",
+      "title": "记忆跨会话召回 (memory.*) + 多入口契约同构 (nofy CLI + nofy mcp stdio + HTTP + SSE)",
+      "dimension_summary": "Session A 让真实 LLM 将 5 条结构化部署事实写入共享 resource.memory，Session B 在无历史上下文且不含明文事实文件的全新工作区（单测仅存不可逆 SHA-256 摘要防作弊）仅凭 memory 工具召回并落地 report/recalled_plan.json；同步实测 nofy CLI、nofy mcp --toolset run|build|full (13/18/41 tools) 真实 JSON-RPC、HTTP 与 SSE 四入口 100% 契约同构。",
       "eval_suite_path": "benchmarks/live/suites/s7-memory-surfaces.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s7-memory-surfaces",
       "session_a_facts_path": "benchmarks/live/fixtures/s7-memory-surfaces/data/session_a_facts.json",
@@ -371,7 +371,7 @@
           "resource_inspect_memory_consistent",
           "nofy_cli_describe_and_live_ops_parity",
           "nofy_mcp_stdio_run_build_full_jsonrpc_parity",
-          "http_v2_and_sse_stream_parity"
+          "http_and_sse_stream_parity"
         ]
       }
     },

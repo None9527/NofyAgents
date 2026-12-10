@@ -4,9 +4,12 @@ use super::*;
 async fn default_binary_recovers_a_prepared_physical_copy_and_replays_completed_receipts() {
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let file = dir.path().join("transfer-system.json");
-    tokio::fs::write(&file, serde_json::to_vec(&v2(source())).unwrap())
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &file,
+        serde_json::to_vec(&deployment_doc(source())).unwrap(),
+    )
+    .await
+    .unwrap();
     let (server, mut child) = super::super::process::binary(dir.path(), &file).await;
     let release = publish_doc(&server, source()).await["release"]
         .as_str()

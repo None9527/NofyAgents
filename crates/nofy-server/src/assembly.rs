@@ -213,7 +213,7 @@ pub fn locate_daemon_helper() -> Option<PathBuf> {
     nofy_sandbox::locate_daemon_binary().ok()
 }
 
-/// Apply a `nofy.deployment/v2` file at daemon startup if different from active release.
+/// Apply a `nofy.deployment/v1` file at daemon startup if different from active release.
 pub async fn bootstrap_system_file(host: &KernelHost, path: &Path) -> Result<()> {
     use nofy_agent_host::loader::deployment::DeploymentFile;
     use nofy_agent_runtime::control::ApplyCommand;

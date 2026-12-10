@@ -75,7 +75,7 @@ impl OperationView {
         Err(error)
     }
 
-    /// Export the filtered `nofy.kernel/v2` contract document for this view.
+    /// Export the filtered `nofy.kernel` contract document for this view.
     pub fn catalog(self) -> Value {
         let mut doc = contract_document(self.mask, false);
         if self.mcp

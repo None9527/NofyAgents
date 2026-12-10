@@ -1,9 +1,9 @@
-//! Full end-to-end `nofy.kernel/v2` integration tests driving a real `KernelHost`
+//! Full end-to-end `nofy.kernel` integration tests driving a real `KernelHost`
 //! (`nofy_server::ServerBuilder`) through `nofy-agent-client`, `nofy` CLI, and
 //! `nofy mcp` (stdio + Streamable HTTP).
 
 use nofy_agent_client::{
-    CONTRACT_REVISION, Engine, EnvelopeExt, KERNEL_PROTOCOL_V2, KernelClient, ToolsetMask,
+    CONTRACT_REVISION, Engine, EnvelopeExt, KERNEL_PROTOCOL, KernelClient, ToolsetMask,
     envelope_schema,
 };
 use nofy_agent_host::{
@@ -154,7 +154,7 @@ async fn cli_ok(url: &str, toolset: &str, args: &[&str]) -> Value {
 fn client_info() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
-        Implementation::new("nofy-acceptance-v2", "2"),
+        Implementation::new("nofy-acceptance", "1"),
     )
     .with_protocol_version(ProtocolVersion::V_2025_11_25)
 }
@@ -244,7 +244,7 @@ async fn toolset_masks_agree_across_sdk_cli_and_mcp_with_envelope_resource_and_b
             listed.iter().map(|tool| tool.name.to_string()).collect();
 
         let described = mcp_call(&client, "nofy_describe", json!({"include_details": true})).await;
-        assert_eq!(described["protocol"], KERNEL_PROTOCOL_V2);
+        assert_eq!(described["protocol"], KERNEL_PROTOCOL);
         assert_eq!(described["data"]["contract_revision"], CONTRACT_REVISION);
         assert_eq!(described["data"]["toolset"], expected_mask.canonical_name());
         assert_eq!(
@@ -298,7 +298,7 @@ async fn toolset_masks_agree_across_sdk_cli_and_mcp_with_envelope_resource_and_b
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn v2_project_patch_release_deploy_session_send_and_archive_export_end_to_end() {
+async fn project_patch_release_deploy_session_send_and_archive_export_end_to_end() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let provider = serve(axum::Router::new().route(
@@ -308,7 +308,7 @@ async fn v2_project_patch_release_deploy_session_send_and_archive_export_end_to_
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let frames = nofy_test_support::sse::chat_completion_events_exact(
-                    "v2 session reply",
+                    "session reply",
                     "test-model",
                 );
                 axum::response::Sse::new(futures::stream::iter(
@@ -372,7 +372,7 @@ async fn v2_project_patch_release_deploy_session_send_and_archive_export_end_to_
                     "op": "upsert_module",
                     "module_id": "prompt",
                     "factory": "prompt.static",
-                    "config": {"text": "patched via v2"},
+                    "config": {"text": "patched prompt"},
                     "agent": "coder",
                     "slot": "prompt",
                     "replace_slot": true,
@@ -442,7 +442,7 @@ async fn v2_project_patch_release_deploy_session_send_and_archive_export_end_to_
             "release": release,
             "program": "coder",
             "run_id": "run-1",
-            "text": "hello v2",
+            "text": "hello kernel",
         }),
     )
     .await;
@@ -489,7 +489,7 @@ async fn v2_project_patch_release_deploy_session_send_and_archive_export_end_to_
             "release": release,
             "program": "coder",
             "run_id": "run-1",
-            "text": "hello v2",
+            "text": "hello kernel",
             "idempotency_key": send_key,
         }),
     )
@@ -663,7 +663,7 @@ async fn http_mcp_subprocess_forwards_bearer_identity_and_enforces_origin_and_sc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_package_repo_init_publish_inspect_and_admin_flow() {
+async fn package_repo_init_publish_inspect_and_admin_flow() {
     let dir = tempfile::tempdir().unwrap();
     let kernel = host(dir.path()).await;
     let server = serve(kernel.router()).await;

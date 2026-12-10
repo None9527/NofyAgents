@@ -7,7 +7,7 @@ pub(super) fn capabilities(host: &KernelHost) -> Value {
     let platform_supported = nofy_sandbox::platform_supported();
     let has_authoring = host.has_extension("authoring");
     json!({
-        "protocol": nofy_protocol::KERNEL_PROTOCOL_V2,
+        "protocol": nofy_protocol::KERNEL_PROTOCOL,
         "contract_revision": nofy_protocol::CONTRACT_REVISION,
         "platform":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH},
         "source_projects": has_authoring,

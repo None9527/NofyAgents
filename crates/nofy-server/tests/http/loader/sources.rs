@@ -484,7 +484,7 @@ fn deployment(image: &RuntimeImage, command: &AcquireImage) -> Value {
     system["modules"][1]["factory"] = json!("resource.process_locked");
     system["modules"][1]["config"] = json!({"image":image.manifest.digest().unwrap()});
     system["modules"][2]["config"]["entrypoint"] = json!("main.sh");
-    json!({"format":"nofy.deployment/v2","system":system,"runtime_sources":[command]})
+    json!({"format":"nofy.deployment/v1","system":system,"runtime_sources":[command]})
 }
 #[tokio::test]
 async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_relocatable_closure() {
@@ -549,7 +549,7 @@ async fn nested_workflow_sources_and_artifact_aliases_export_the_complete_reloca
     let (status, exported) =
         request(&server, reqwest::Method::GET, &endpoint, VIEW, Value::Null).await;
     assert_eq!(status, 200, "{exported}");
-    assert_eq!(exported["format"], "nofy.deployment/v2");
+    assert_eq!(exported["format"], "nofy.deployment/v1");
     assert!(exported.get("runtime_images").is_none());
     assert_eq!(exported["runtime_sources"].as_array().unwrap().len(), 1);
     let rejected = reqwest::Client::new()
@@ -657,7 +657,7 @@ async fn signed_source_deployment_is_pure_then_acquires_with_live_credentials_an
     )
     .await;
     assert_eq!(exported.0, 200);
-    assert_eq!(exported.1["format"], "nofy.deployment/v2");
+    assert_eq!(exported.1["format"], "nofy.deployment/v1");
     assert!(!exported.1.to_string().contains("source-token"));
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
     *state.expected.lock().unwrap() = "source-token-two".into();

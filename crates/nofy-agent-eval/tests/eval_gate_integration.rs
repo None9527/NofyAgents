@@ -648,7 +648,7 @@ impl TestHarness {
                 "mode": "publish",
                 "source": {
                     "document": {
-                        "format": "nofy.deployment/v2",
+                        "format": "nofy.deployment/v1",
                         "system": doc,
                         "runtime_sources": []
                     }

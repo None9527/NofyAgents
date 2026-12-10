@@ -854,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_route_allows_v2_packages_and_blocks_traversal_and_retired_routes() {
+    fn conversation_route_allows_packages_and_blocks_traversal_and_retired_routes() {
         assert!(conversation_route(
             &Method::POST,
             "/api/v1/packages/repos/nofy"
@@ -915,7 +915,7 @@ mod tests {
             built.as_str(),
             "http://127.0.0.1:7331/api/v1/packages/demo.repo/demo.pkg/1.2.3?include_source=true"
         );
-        // Retired v1 routes must not be forwarded.
+        // Retired routes must not be forwarded.
         assert!(!conversation_route(&Method::GET, "/api/v1/composer/models"));
         assert!(!conversation_route(&Method::POST, "/api/v1/composer/model"));
         assert!(!conversation_route(&Method::GET, "/api/v1/access"));
@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_route_allows_v2_runs_and_sessions_and_blocks_privileged_routes() {
+    fn conversation_route_allows_runs_and_sessions_and_blocks_privileged_routes() {
         assert!(conversation_route(&Method::GET, "/api/v1/protocol"));
         assert!(conversation_route(&Method::POST, "/api/v1/schema"));
         assert!(conversation_route(&Method::GET, "/api/v1/releases"));

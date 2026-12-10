@@ -99,7 +99,7 @@ async fn publish_doc(url: &str, doc: Value) -> Value {
             "mode": "publish",
             "source": {
                 "document": {
-                    "format": "nofy.deployment/v2",
+                    "format": "nofy.deployment/v1",
                     "system": doc,
                     "runtime_sources": []
                 }

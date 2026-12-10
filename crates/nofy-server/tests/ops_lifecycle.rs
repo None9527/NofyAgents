@@ -186,7 +186,7 @@ async fn process_sessions_one_shot_runs_are_bounded_and_cleaned_up() {
             "mode": "publish",
             "source": {
                 "document": {
-                    "format": "nofy.deployment/v2",
+                    "format": "nofy.deployment/v1",
                     "system": document,
                     "runtime_sources": []
                 }

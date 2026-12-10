@@ -42,7 +42,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
                 reqwest::Method::POST,
                 "/api/v1/releases/deploy",
                 ADMIN,
-                json!({"mode":"publish","source":{"document":v2(invalid)}})
+                json!({"mode":"publish","source":{"document":deployment(invalid)}})
             )
             .await
             .0,

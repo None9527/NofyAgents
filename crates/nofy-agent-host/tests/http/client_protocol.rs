@@ -172,7 +172,7 @@ async fn protocol_discovery_and_session_receipts_preserve_server_authority() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(contract["protocol"], "nofy.kernel/v2");
+    assert_eq!(contract["protocol"], "nofy.kernel");
     assert_eq!(contract["transports"], json!(["http-sse"]));
     assert!(contract["operations"].as_array().unwrap().len() >= 25);
     assert_eq!(contract["sse_streams"].as_array().unwrap().len(), 2);

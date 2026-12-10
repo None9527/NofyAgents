@@ -1,4 +1,4 @@
-"""Unit tests for shared Rust scanner, SQLite journal gate, v2 contract gate, and boundary gates."""
+"""Unit tests for shared Rust scanner, SQLite journal gate, contract gate, and boundary gates."""
 import importlib.util
 import json
 from pathlib import Path
@@ -218,6 +218,8 @@ class ContractGateTests(unittest.TestCase):
 
             problems, summary = contract_gate.verify_all(root, use_cli=False)
             self.assertEqual(problems, [], problems)
+            self.assertEqual(summary["protocol"], "nofy.kernel")
+            self.assertEqual(summary["contract_revision"], "1.0")
             self.assertEqual(summary["operations"], 2)
             self.assertEqual(summary["mcp_tools"], 1)
             self.assertEqual(summary["error_codes"], 2)
@@ -280,17 +282,19 @@ class ContractGateTests(unittest.TestCase):
             )
             self.assertTrue(any("nested.custom_json" in p for p in schema_problems), schema_problems)
 
-            # EventEncoding::Exact and *_json carrier fail Gate 4.
+            # EventEncoding::Exact, *_json carrier, legacy op prefix, and forbidden v2 literals fail Gate 4.
             client_src = root / "crates/nofy-agent-client/src"
             client_src.mkdir(parents=True)
             (client_src / "bad.rs").write_text(
-                'pub fn x() { let _ = EventEncoding::Exact; let _ = "config_json"; let _ = "agent.create"; }\n',
+                'pub fn x() { let _ = EventEncoding::Exact; let _ = "config_json"; let _ = "agent.create"; let _ = "nofy.kernel/v2"; let _ = "nofy.deployment/v2"; }\n',
                 encoding="utf-8",
             )
             problems, _ = contract_gate.verify_all(root, use_cli=False)
             self.assertTrue(any("EventEncoding::Exact" in p for p in problems), problems)
             self.assertTrue(any("config_json" in p for p in problems), problems)
             self.assertTrue(any("agent.create" in p for p in problems), problems)
+            self.assertTrue(any("nofy.kernel/v2" in p for p in problems), problems)
+            self.assertTrue(any("nofy.deployment/v2" in p for p in problems), problems)
             (client_src / "bad.rs").unlink()
 
             # MCP budget overrun fails Gate 3.

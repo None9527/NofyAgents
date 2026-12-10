@@ -213,7 +213,7 @@ plan 不预留版本或锁；提交仍检查全部条件。reconfigure 仅在源
 }
 ```
 
-`expected_revision` 使用 `ExactU64` 精确字符串，所有请求体直接发送原生 JSON 对象（无 `*_json` 字符串载体）。MCP 工具名、输入与结果 Schema 逐项定义在 [operations.rs](../../crates/nofy-protocol/src/operations.rs)；`nofy.kernel/v2` 将 Session 操作收敛为 5 项（`session.send`、`session.list`、`session.inspect`、`session.branch`、`session.mutate`），传输 JSON-RPC id 不作为业务幂等键。
+`expected_revision` 使用 `ExactU64` 精确字符串，所有请求体直接发送原生 JSON 对象（无 `*_json` 字符串载体）。MCP 工具名、输入与结果 Schema 逐项定义在 [operations.rs](../../crates/nofy-protocol/src/operations.rs)；`nofy.kernel` 将 Session 操作收敛为 5 项（`session.send`、`session.list`、`session.inspect`、`session.branch`、`session.mutate`），传输 JSON-RPC id 不作为业务幂等键。
 
 ## 结果、权限与排错
 
@@ -242,7 +242,7 @@ read 用于查询、route 和 plan；execute 用于会话实例写入；reconfig
 
 ## 原生 HTTP 的实际入口
 
-在 `nofy.kernel/v2` 中，所有协议与能力发现统一收敛至 `GET /api/v1/protocol`，完整路由表见 [operations.rs](../../crates/nofy-protocol/src/operations.rs)（原 `/api/v1/sessions/capabilities` 已退役）。
+在 `nofy.kernel` 中，所有协议与能力发现统一收敛至 `GET /api/v1/protocol`，完整路由表见 [operations.rs](../../crates/nofy-protocol/src/operations.rs)（原 `/api/v1/sessions/capabilities` 已退役）。
 
 - POST sessions：输入 `{session_id,root_run_id}`；返回 SessionState。Rust 内部 SessionRequest 仍使用 id，不将内部 DTO 当成新版线格式。
 - POST sessions/start：输入 SessionStart；首根与会话同事务，返回 SessionCommandReceipt。rejected 也有持久回执，不意味着已派发。
@@ -253,4 +253,4 @@ read 用于查询、route 和 plan；execute 用于会话实例写入；reconfig
 
 策略拒绝的直接 Run/NextTurn 保留原 Job 和输入，停为 waiting；取消或进一步处理需显式操作。已接纳输入使用冻结的策略和标签，不因后来的展示元数据修改而重新解释。
 
-新会话起点协议为 nofy.session/v2，要求同库 profile 存在；受支持的 v1 原始身份仍可读取，并以明确命令增补元数据。策略交接 seed 使用 v2 并冻结 policy epoch；没有策略的既有 seed 保持原格式。旧二进制不能调度新增协议，二进制降级需停止调度并保留原库；策略回滚在新版内核中作为新 reconfigure 提交。
+新会话起点协议为 nofy.session/v1，要求同库 profile 存在；策略交接 seed 冻结 policy epoch；没有策略的既有 seed 保持原格式。旧二进制不能调度新增协议，二进制降级需停止调度并保留原库；策略回滚在新版内核中作为新 reconfigure 提交。

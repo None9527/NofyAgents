@@ -240,7 +240,7 @@ async fn packed_from(
     }
 
     json!({
-        "format": "nofy.deployment/v2",
+        "format": "nofy.deployment/v1",
         "runtime_sources": [requirement["source"]],
         "system": {
             "schema_version": 1,
@@ -522,7 +522,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
     let repository = crate::dependencies::Repository::new(kernel.loader()).await;
     std::fs::write(project.path().join("original.txt"), "原文\r\n").unwrap();
     let mut deployment = packed(&repository, &image, project.path()).await;
-    assert_eq!(deployment["format"], "nofy.deployment/v2");
+    assert_eq!(deployment["format"], "nofy.deployment/v1");
     assert!(deployment.get("runtime_images").is_none());
     assert_eq!(deployment["runtime_sources"].as_array().unwrap().len(), 1);
     assert_eq!(

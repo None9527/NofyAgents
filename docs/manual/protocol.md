@@ -1,6 +1,6 @@
 # 开发协议与数据字典
 
-版本：`nofy.kernel/v1`，契约 `0.7`。CLI、MCP、源码工程与 Session 控制接同一内核。构建和实例能力见[总入口](README.md)，实际检查见[实现记录](../verification/agent-development-cli-mcp.md)。
+版本：`nofy.kernel`，契约 `1.0`。CLI、MCP、源码工程与 Session 控制接同一内核。构建和实例能力见[总入口](README.md)，实际检查见[实现记录](../verification/agent-development-cli-mcp.md)。
 
 ## 数据对象与生命周期
 
@@ -90,7 +90,7 @@ JSON 文本和文件正文均为数据，不递归解释成模板命令、shell 
 
 | 字段 | 类型与语义 |
 |---|---|
-| protocol | 固定 `nofy.kernel/v1` |
+| protocol | 固定 `nofy.kernel` |
 | operation | 操作目录中的唯一 ID |
 | status | ok / accepted / unconfirmed / error |
 | data | 经该操作 Schema 映射的业务结果；可为对象、数组、标量或 null |

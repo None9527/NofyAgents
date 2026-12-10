@@ -259,7 +259,7 @@ async fn dev_proxy_requires_one_time_ticket_cookie_csrf_and_respects_upstream_to
         .unwrap();
     assert_eq!(protocol.status().as_u16(), 200);
     let protocol_body: Value = protocol.json().await.unwrap();
-    assert_eq!(protocol_body["protocol"], "nofy.kernel/v2");
+    assert_eq!(protocol_body["protocol"], "nofy.kernel");
     let scopes: BTreeSet<String> = protocol_body["scopes"]
         .as_array()
         .unwrap()
@@ -496,8 +496,7 @@ async fn dev_proxy_refuses_non_loopback_without_origin_and_empty_token() {
 }
 
 #[tokio::test]
-async fn dev_proxy_forwards_v2_releases_runs_sessions_and_live_sse_while_blocking_privileged_routes()
- {
+async fn dev_proxy_forwards_releases_runs_sessions_and_live_sse_while_blocking_privileged_routes() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let dist = dir.path().join("dist");
@@ -536,7 +535,7 @@ async fn dev_proxy_forwards_v2_releases_runs_sessions_and_live_sse_while_blockin
     let release = release.unwrap();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // Unauthenticated requests to allowed v2 routes must be rejected with 401.
+    // Unauthenticated requests to allowed routes must be rejected with 401.
     for (method, path) in [
         (reqwest::Method::GET, "/api/v1/releases"),
         (reqwest::Method::GET, "/api/v1/runs"),
@@ -609,7 +608,7 @@ async fn dev_proxy_forwards_v2_releases_runs_sessions_and_live_sse_while_blockin
     assert_eq!(active_body["active"]["release"], release);
     assert_eq!(active_body["active"]["generation"], 1);
 
-    // Mutating v2 routes enforce CSRF and reach upstream validation (422).
+    // Mutating routes enforce CSRF and reach upstream validation (422).
     for path in [
         "/api/v1/schema",
         "/api/v1/sessions/branch",
@@ -642,7 +641,7 @@ async fn dev_proxy_forwards_v2_releases_runs_sessions_and_live_sse_while_blockin
         assert_eq!(body["error"]["code"], "invalid");
     }
 
-    // Retired v1 routes and privileged v2 control routes stay blocked (404).
+    // Retired and privileged control routes stay blocked (404).
     for (method, path) in [
         (reqwest::Method::GET, "/api/v1/composer/models"),
         (reqwest::Method::POST, "/api/v1/composer/model"),

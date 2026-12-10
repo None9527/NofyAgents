@@ -1,10 +1,10 @@
-# Web and desktop client protocol (`nofy.kernel/v2`)
+# Web and desktop client protocol (`nofy.kernel`)
 
-The browser, desktop shells, CLI (`nofy`), MCP (`nofy mcp`), and in-process `tool.kernel_sdk` share the single server-authoritative **`nofy.kernel/v2`** HTTP/SSE contract defined in `crates/nofy-protocol` (contract revision `2.0`). There is no separate `v1` compatibility protocol, no `EventEncoding::Exact`, and no `*_json` double-encoded string carriers.
+The browser, desktop shells, CLI (`nofy`), MCP (`nofy mcp`), and in-process `tool.kernel_sdk` share the single server-authoritative **`nofy.kernel`** HTTP/SSE contract defined in `crates/nofy-protocol` (contract revision `1.0`). There is no separate legacy compatibility protocol, no `EventEncoding::Exact`, and no `*_json` double-encoded string carriers.
 
 ## Discovery and authentication
 
-Authenticate with `Authorization: Bearer <token>` and read `GET /api/v1/protocol` (requires `read`). The response carries `protocol: "nofy.kernel/v2"`, `contract_revision: "2.0"`, active caller scopes, registered factory descriptors, extension metadata (`presets`, `repositories`), the 43 `OperationSpec` routes, and the 2 SSE stream declarations.
+Authenticate with `Authorization: Bearer <token>` and read `GET /api/v1/protocol` (requires `read`). The response carries `protocol: "nofy.kernel"`, `contract_revision: "1.0"`, active caller scopes, registered factory descriptors, extension metadata (`presets`, `repositories`), the 43 `OperationSpec` routes, and the 2 SSE stream declarations.
 
 Use a fetch-based SSE reader with `Authorization: Bearer …`, `Accept: text/event-stream`, and an `AbortController`. Never put access tokens in URLs or logs.
 

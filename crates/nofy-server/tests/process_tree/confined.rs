@@ -313,7 +313,7 @@ async fn run(work: &Path, config: Config) {
                     .map(|n| (format!("E{n}"), json!({"kind":"literal","value":value})))
                     .collect::<BTreeMap<_, _>>()
             );
-            // Changed metadata has a new image identity. A sourced v2 preview
+            // Changed metadata has a new image identity. A sourced deployment preview
             // supplies the signed source binding without installing it in state.
             let mut changed = captured.clone();
             changed.manifest =
@@ -322,7 +322,7 @@ async fn run(work: &Path, config: Config) {
             let repository = crate::dependencies::Repository::new(host.loader()).await;
             let source_cmd = repository.requirement(&changed)["source"].clone();
             invalid = json!({
-                "format": "nofy.deployment/v2",
+                "format": "nofy.deployment/v1",
                 "system": invalid,
                 "runtime_sources": [source_cmd]
             });

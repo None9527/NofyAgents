@@ -214,12 +214,12 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
     let image = image().await;
     let dir = tempfile::tempdir().unwrap();
     let (kernel, server) = hosted(dir.path()).await;
-    // Retired v1 inline-image deployment format is rejected.
+    // Unsupported format / inline-image deployment envelope is rejected.
     assert_eq!(
         validate_as(
             &server,
             ADMIN,
-            json!({"format":"nofy.deployment/v1","system":system(&image,2),"runtime_images":[&image]})
+            json!({"format":"nofy.deployment/v0","system":system(&image,2),"runtime_images":[&image]})
         )
         .await
         .0,
@@ -230,7 +230,7 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
     let mut described_system = system(&image, 2);
     described_system["modules"][1]["config"] = json!({"manifest": &image.manifest});
     let file = json!({
-        "format": "nofy.deployment/v2",
+        "format": "nofy.deployment/v1",
         "system": described_system,
         "runtime_sources": [source_cmd]
     });
@@ -280,7 +280,7 @@ async fn locked_image_preflight_is_pure_and_portable_deployment_runs_without_loc
     )
     .await;
     assert_eq!(exported.0, 200);
-    assert_eq!(exported.1["format"], "nofy.deployment/v2");
+    assert_eq!(exported.1["format"], "nofy.deployment/v1");
     assert!(exported.1.get("runtime_images").is_none());
     assert_eq!(exported.1["runtime_sources"].as_array().unwrap().len(), 1);
     let fresh = tempfile::tempdir().unwrap();
@@ -382,7 +382,7 @@ async fn bundled_linker_and_environment_never_read_host_libraries_or_run_before_
         json!({"kind": "images", "payload": &image}),
     )
     .await;
-    let mut file = v2(system(&image, 2));
+    let mut file = deployment_doc(system(&image, 2));
     file["system"]["modules"][0]["config"]["bundle"]["files"] = json!({"main.py":r#"import os,sys,json,ctypes,hashlib,sqlite3,decimal
 json.load(sys.stdin)
 class Info(ctypes.Structure):

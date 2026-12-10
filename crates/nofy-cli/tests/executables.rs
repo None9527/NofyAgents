@@ -100,8 +100,8 @@ fn contract_export_runs_offline_and_meets_counts_and_mcp_budgets() {
         String::from_utf8_lossy(&output.stderr)
     );
     let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(doc["protocol"], "nofy.kernel/v2");
-    assert_eq!(doc["contract_revision"], "2.0");
+    assert_eq!(doc["protocol"], "nofy.kernel");
+    assert_eq!(doc["contract_revision"], "1.0");
     assert_eq!(doc["counts"]["sdk_operations"], 43);
     assert_eq!(doc["counts"]["mcp_tools"], 41);
     assert_eq!(doc["counts"]["sse_streams"], 2);
@@ -319,8 +319,8 @@ async fn login_status_logout_and_sse_stream_commands_work_end_to_end() {
                     (
                         axum::http::StatusCode::OK,
                         axum::Json(json!({
-                            "protocol": "nofy.kernel/v2",
-                            "contract_revision": "2.0",
+                            "protocol": "nofy.kernel",
+                            "contract_revision": "1.0",
                             "scopes": ["read", "execute"],
                         })),
                     )
@@ -379,7 +379,7 @@ async fn login_status_logout_and_sse_stream_commands_work_end_to_end() {
     );
     let login_env: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(login_env["data"]["verified"], true);
-    assert_eq!(login_env["data"]["protocol"], "nofy.kernel/v2");
+    assert_eq!(login_env["data"]["protocol"], "nofy.kernel");
 
     // 2. Status reuses saved profile + private token without env var.
     let status_out = Command::new(env!("CARGO_BIN_EXE_nofy"))

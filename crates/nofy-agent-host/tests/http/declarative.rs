@@ -142,7 +142,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
                 reqwest::Method::POST,
                 "/api/v1/releases/check",
                 ADMIN,
-                json!({"mode":"validate","source":{"document":v2(invalid)}})
+                json!({"mode":"validate","source":{"document":deployment(invalid)}})
             )
             .await
             .0,
@@ -162,7 +162,7 @@ async fn system_file_registers_http_tool_and_hook_then_edits_them_without_host_r
             reqwest::Method::POST,
             "/api/v1/releases/check",
             ADMIN,
-            json!({"mode":"validate","source":{"document":v2(wrong)}})
+            json!({"mode":"validate","source":{"document":deployment(wrong)}})
         )
         .await
         .0,

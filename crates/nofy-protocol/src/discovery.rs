@@ -1,7 +1,7 @@
-//! Code-First protocol discovery contract (`GET /api/v1/protocol`, `nofy.kernel/v2`).
+//! Code-First protocol discovery contract (`GET /api/v1/protocol`, `nofy.kernel`).
 
 use crate::{
-    CONTRACT_REVISION, KERNEL_PROTOCOL_V2,
+    CONTRACT_REVISION, KERNEL_PROTOCOL,
     operations::{OPERATIONS, OperationExport, SSE_STREAMS, SseStreamSpec},
 };
 use schemars::JsonSchema;
@@ -54,7 +54,7 @@ pub struct SemanticsSpec {
     pub single_track: bool,
 }
 
-/// Code-First `nofy.kernel/v2` protocol discovery contract returned by `GET /api/v1/protocol`.
+/// Code-First `nofy.kernel` protocol discovery contract returned by `GET /api/v1/protocol`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProtocolSpec {
     pub protocol: String,
@@ -66,7 +66,7 @@ pub struct ProtocolSpec {
     pub semantics: SemanticsSpec,
 }
 
-/// Construct the canonical `nofy.kernel/v2` [`ProtocolSpec`] directly in Rust (zero JSON mirror).
+/// Construct the canonical `nofy.kernel` [`ProtocolSpec`] directly in Rust (zero JSON mirror).
 pub fn kernel_protocol_spec() -> ProtocolSpec {
     let explicit_revision_required_on = OPERATIONS
         .iter()
@@ -76,7 +76,7 @@ pub fn kernel_protocol_spec() -> ProtocolSpec {
         .collect();
 
     ProtocolSpec {
-        protocol: KERNEL_PROTOCOL_V2.to_owned(),
+        protocol: KERNEL_PROTOCOL.to_owned(),
         contract_revision: CONTRACT_REVISION.to_owned(),
         transports: vec!["http-sse".to_owned()],
         authentication: AuthenticationSpec {
@@ -124,7 +124,7 @@ pub fn kernel_protocol_spec() -> ProtocolSpec {
     }
 }
 
-/// Serialize the canonical `nofy.kernel/v2` [`ProtocolSpec`] to a JSON [`Value`].
+/// Serialize the canonical `nofy.kernel` [`ProtocolSpec`] to a JSON [`Value`].
 pub fn kernel_protocol_value() -> Result<Value, serde_json::Error> {
     serde_json::to_value(kernel_protocol_spec())
 }
@@ -145,9 +145,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_first_protocol_spec_matches_v2_constants_and_sse_streams() {
+    fn code_first_protocol_spec_matches_canonical_constants_and_sse_streams() {
         let spec = kernel_protocol_spec();
-        assert_eq!(spec.protocol, KERNEL_PROTOCOL_V2);
+        assert_eq!(spec.protocol, KERNEL_PROTOCOL);
         assert_eq!(spec.contract_revision, CONTRACT_REVISION);
         assert_eq!(spec.transports, vec!["http-sse"]);
         assert_eq!(spec.events.stream, "/api/v1/runs/{id}/stream");

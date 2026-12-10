@@ -1,6 +1,6 @@
-# 内核控制 MCP 使用手册（`nofy.kernel/v2`）
+# 内核控制 MCP 使用手册（`nofy.kernel`）
 
-版本：**`nofy.kernel/v2` / 契约 `2.0`**。入站 MCP 桥使用官方 `rmcp 3.6.0`，已直接并入 `crates/nofy-cli/src/mcp.rs`（`nofy mcp`），复用 `crates/nofy-protocol` 的单一 Code-First 契约源与 `crates/nofy-agent-client`；与 Agent 调用外部服务的出站 MCP 工具源分别管理。
+版本：**`nofy.kernel` / 契约 `1.0`**。入站 MCP 桥使用官方 `rmcp 3.6.0`，已直接并入 `crates/nofy-cli/src/mcp.rs`（`nofy mcp`），复用 `crates/nofy-protocol` 的单一 Code-First 契约源与 `crates/nofy-agent-client`；与 Agent 调用外部服务的出站 MCP 工具源分别管理。
 
 ## 正交位掩码工具集与工具税预算
 

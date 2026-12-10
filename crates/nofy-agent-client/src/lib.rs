@@ -1,4 +1,4 @@
-//! Shared `nofy.kernel/v2` operation contract, capability-filtered engine,
+//! Shared `nofy.kernel` operation contract, capability-filtered engine,
 //! authenticated HTTP transport, and SSE stream client.
 
 mod contract;

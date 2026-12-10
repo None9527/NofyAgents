@@ -332,7 +332,7 @@ impl KernelClient {
             .await
     }
 
-    /// Authenticate and fetch the `nofy.kernel/v2` protocol discovery document
+    /// Authenticate and fetch the `nofy.kernel` protocol discovery document
     /// from `GET /api/v1/protocol`.
     pub async fn authorize(&self) -> Result<Value> {
         self.get(&["api", "v1", "protocol"]).await?.value()

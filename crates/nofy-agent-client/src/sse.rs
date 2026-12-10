@@ -1,4 +1,4 @@
-//! Bounded Server-Sent Events (SSE) stream reader for `nofy.kernel/v2`.
+//! Bounded Server-Sent Events (SSE) stream reader for `nofy.kernel`.
 //!
 //! Supports `/api/v1/runs/{id}/stream` (`event: runtime`) and
 //! `/api/v1/workspace/changes` (`event: workspace`) with native JSON frames

@@ -78,7 +78,7 @@ async fn inline_workflow_resources_require_resource_scope_before_any_publication
             reqwest::Method::POST,
             "/api/v1/releases/deploy",
             PUBLISH,
-            json!({"mode":"publish","source":{"document":v2(source.clone())}})
+            json!({"mode":"publish","source":{"document":deployment(source.clone())}})
         )
         .await
         .0,
@@ -88,7 +88,7 @@ async fn inline_workflow_resources_require_resource_scope_before_any_publication
     let imported = post(
         &server,
         "/api/v1/releases/deploy",
-        json!({"mode":"publish","source":{"document":v2(source)}}),
+        json!({"mode":"publish","source":{"document":deployment(source)}}),
     )
     .await;
     assert_eq!(imported["bundle"]["document"]["name"], "inline-resource");
@@ -144,7 +144,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
             reqwest::Method::POST,
             "/api/v1/releases/check",
             ADMIN,
-            json!({"mode":"validate","source":{"document":v2(hidden)}})
+            json!({"mode":"validate","source":{"document":deployment(hidden)}})
         )
         .await
         .0,
@@ -159,7 +159,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
             reqwest::Method::POST,
             "/api/v1/releases/check",
             ADMIN,
-            json!({"mode":"validate","source":{"document":v2(wrong)}})
+            json!({"mode":"validate","source":{"document":deployment(wrong)}})
         )
         .await
         .0,

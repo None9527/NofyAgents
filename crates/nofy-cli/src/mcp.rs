@@ -1,4 +1,4 @@
-//! Slim `nofy.kernel/v2` MCP bridge (stdio + Streamable HTTP) integrated into `nofy-cli`.
+//! Slim `nofy.kernel` MCP bridge (stdio + Streamable HTTP) integrated into `nofy-cli`.
 //!
 //! Payload budget enforcement:
 //! 1. Zero per-tool `outputSchema` inlining — unified envelope schema is exposed

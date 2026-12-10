@@ -247,7 +247,7 @@ fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Binding>, Err
                 .as_ref()
                 .map(|b| i64::try_from(b.through_message).map_err(db_error))
                 .transpose()?;
-            if s.protocol != "nofy.session/v2"
+            if s.protocol != "nofy.session/v1"
                 || s.id != id
                 || key != binding.thread_key
                 || key != crate::state::checkpoint_key(&s.agent_name, &s.thread_id)
@@ -667,7 +667,7 @@ fn enroll(
         ));
     }
     let session = SessionRecord {
-        protocol: "nofy.session/v2".into(),
+        protocol: "nofy.session/v1".into(),
         id: request.id,
         root_run_id: request.root_run_id.clone(),
         budget_root_run_id: request.root_run_id,

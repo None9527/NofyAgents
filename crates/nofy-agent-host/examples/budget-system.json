@@ -1,5 +1,5 @@
 {
-  "format": "nofy.deployment/v2",
+  "format": "nofy.deployment/v1",
   "system": {
     "schema_version": 1,
     "name": "portable-budget",

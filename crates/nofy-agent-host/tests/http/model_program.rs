@@ -166,7 +166,7 @@ async fn managed_preview_accepts_new_examples_and_rejects_removed_factories_with
             reqwest::Method::POST,
             "/api/v1/releases/check",
             ADMIN,
-            json!({"mode":"validate","source":{"document":v2(source)}}),
+            json!({"mode":"validate","source":{"document":deployment(source)}}),
         )
         .await;
         assert!((400..500).contains(&status), "{old}: {status}: {result}");

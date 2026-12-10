@@ -29,7 +29,7 @@ async fn import_with_image(server: &Serving, image: &RuntimeImage, system: Value
         json!({"kind": "images", "payload": image}),
     )
     .await;
-    publish_doc(server, v2(system)).await
+    publish_doc(server, deployment_doc(system)).await
 }
 async fn execute(server: &Serving, release: &str, id: &str, parameters: Value) -> Value {
     let mut request = run(release, id);
@@ -396,7 +396,7 @@ async fn external_directory_writes_update_and_roll_back_without_restarting_or_re
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(deployment["format"], "nofy.deployment/v2");
+    assert_eq!(deployment["format"], "nofy.deployment/v1");
     assert!(deployment.get("runtime_images").is_none());
     assert_eq!(deployment["runtime_sources"].as_array().unwrap().len(), 1);
     stop.cancel();

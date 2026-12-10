@@ -264,7 +264,7 @@ class TestBaselineRegressionInterception(unittest.TestCase):
 
 
 class TestLiveModeRunner(unittest.TestCase):
-    def test_live_mode_submits_polls_and_reports_via_v2_http(self) -> None:
+    def test_live_mode_submits_polls_and_reports_via_http(self) -> None:
         release_digest = "a" * 64
         seen_paths: list[str] = []
 

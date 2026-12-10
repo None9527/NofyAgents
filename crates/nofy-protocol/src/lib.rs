@@ -1,5 +1,5 @@
 //! Layer 0 zero-IO shared protocol primitives and single Code-First contract
-//! source for the Nofy ecosystem (`nofy.kernel/v2`).
+//! source for the Nofy ecosystem (`nofy.kernel`).
 //!
 //! This crate is strictly pure data and contract definitions: zero `tokio`,
 //! zero networking, zero runtime, and zero filesystem IO. All upper layers
@@ -46,9 +46,9 @@ pub use toolset::{
     CAP_BUILD, CAP_EVAL, CAP_FULL, CAP_META, CAP_OPS, CAP_RUN, ToolsetMask, ToolsetParseError,
 };
 
-/// Canonical single-track kernel operation and discovery protocol identifier (`nofy.kernel/v2`).
-pub const KERNEL_PROTOCOL_V2: &str = "nofy.kernel/v2";
-/// Canonical single-track contract revision (`"2.0"`).
-pub const CONTRACT_REVISION: &str = "2.0";
+/// Canonical single-track kernel operation and discovery protocol identifier (`nofy.kernel`).
+pub const KERNEL_PROTOCOL: &str = "nofy.kernel";
+/// Canonical single-track contract revision (`"1.0"`).
+pub const CONTRACT_REVISION: &str = "1.0";
 /// Canonical single-track deployment envelope format.
-pub const DEPLOYMENT_FORMAT_V2: &str = "nofy.deployment/v2";
+pub const DEPLOYMENT_FORMAT: &str = "nofy.deployment/v1";

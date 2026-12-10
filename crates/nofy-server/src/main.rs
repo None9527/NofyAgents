@@ -42,7 +42,7 @@ struct ServeArgs {
     credential_prefix: String,
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
-    /// Import/apply a `nofy.deployment/v2` system before listening.
+    /// Import/apply a `nofy.deployment/v1` system before listening.
     #[arg(long)]
     system_file: Option<PathBuf>,
     /// Independent trusted source grants; never obtained from a deployment.

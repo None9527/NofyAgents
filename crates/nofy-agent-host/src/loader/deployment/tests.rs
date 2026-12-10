@@ -20,25 +20,25 @@ fn deployment_parsing_has_no_package_byte_quota() {
 }
 
 #[test]
-fn single_v2_deployment_rejects_legacy_v1_and_embedded_images() {
+fn single_track_deployment_rejects_invalid_format_and_embedded_images() {
     let raw: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../examples/native-system.json")).unwrap();
-    assert_eq!(raw["format"], "nofy.deployment/v2");
+    assert_eq!(raw["format"], "nofy.deployment/v1");
     assert!(DeploymentFile::from_json(&serde_json::to_vec(&raw).unwrap()).is_ok());
 
-    // Bare SystemDocument (retired Legacy format) must be rejected.
+    // Bare SystemDocument must be rejected.
     let legacy = raw["system"].clone();
     assert!(DeploymentFile::from_json(&serde_json::to_vec(&legacy).unwrap()).is_err());
 
-    // Retired nofy.deployment/v1 portable envelope must be rejected.
-    let portable_v1 = serde_json::json!({
-        "format": "nofy.deployment/v1",
+    // Unsupported deployment format envelope must be rejected.
+    let unsupported = serde_json::json!({
+        "format": "nofy.deployment/v0",
         "system": legacy,
-        "runtime_images": []
+        "runtime_sources": []
     });
-    assert!(DeploymentFile::from_json(&serde_json::to_vec(&portable_v1).unwrap()).is_err());
+    assert!(DeploymentFile::from_json(&serde_json::to_vec(&unsupported).unwrap()).is_err());
 
-    // v2 with embedded runtime_images must be rejected.
+    // Envelope with embedded runtime_images must be rejected.
     let mut mixed = raw;
     mixed["runtime_images"] = serde_json::json!([]);
     assert!(DeploymentFile::from_json(&serde_json::to_vec(&mixed).unwrap()).is_err());

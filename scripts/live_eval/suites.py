@@ -1,6 +1,6 @@
 """Real end-to-end Live-LLM execution drivers for all 8 Nofy evaluation dimensions (S1-S8).
 
-Every case drives real `nofyd` HTTP v2, `eval.run`, `gate.promote`, `nofy` CLI, `nofy mcp` stdio,
+Every case drives real `nofyd` HTTP, `eval.run`, `gate.promote`, `nofy` CLI, `nofy mcp` stdio,
 `nofy-proc-daemon` Linux sandboxes/PTYs, and the configured live OpenAI-compatible LLM.
 Zero mocks, zero hardcoded `True` assertions, and full JSONL trace persistence.
 """
@@ -2334,7 +2334,7 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         pty_env = dict(DEFAULT_PROCESS_ENV)
         pty_env["prefix_args"] = ["-s", "-B", "-u"]
         pty_doc = {
-            "format": "nofy.deployment/v2",
+            "format": "nofy.deployment/v1",
             "system": {
                 "schema_version": 1,
                 "name": pty_sys,
@@ -2958,17 +2958,18 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     )
     cases.extend(recall_cases)
 
-    # 3. Four-surface contract isomorphism: HTTP v2 vs `nofy` CLI vs `nofy mcp` stdio vs SSE.
+    # 3. Four-surface contract isomorphism: HTTP vs `nofy` CLI vs `nofy mcp` stdio vs SSE.
     c_surf = CaseTelemetry(
         suite_id=suite_id,
         case_id="s7-multi-surface-contract-parity",
-        title="S7 Multi-surface contract parity (HTTP v2 + nofy CLI + nofy mcp stdio + SSE)",
+        title="S7 Multi-surface contract parity (HTTP + nofy CLI + nofy mcp stdio + SSE)",
     )
     t2 = time.monotonic()
     surf_traces: list[dict[str, Any]] = []
     try:
-        # Surface 1: HTTP v2
+        # Surface 1: HTTP
         http_desc = ctx.client.expect_ok(ctx.client.describe(include_details=True), "S7 HTTP describe")
+        http_protocol = http_desc.get("protocol")
         http_ops = sorted(
             op["operation"] for op in (http_desc.get("operations") or []) if isinstance(op, dict) and op.get("operation")
         )
@@ -2980,9 +2981,13 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         # Surface 2: Real `nofy` CLI
         cli = ctx.make_cli()
         cli_desc = cli.run(["describe", "--include-details"], toolset="full")
+        cli_desc_body = cli_desc.json_body if isinstance(cli_desc.json_body, dict) else {}
+        cli_desc_data = cli_desc_body.get("data") if isinstance(cli_desc_body.get("data"), dict) else {}
+        cli_envelope_protocol = cli_desc_body.get("protocol")
+        cli_protocol = cli_desc_data.get("protocol")
         cli_ops = sorted(
             op["operation"]
-            for op in (((cli_desc.json_body or {}).get("data") or {}).get("operations") or [])
+            for op in (cli_desc_data.get("operations") or [])
             if isinstance(op, dict) and op.get("operation")
         )
         cli_sess = cli.run(["session", "list"], toolset="run")
@@ -3003,6 +3008,8 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         mcp_counts: dict[str, int] = {}
         mcp_bytes: dict[str, int] = {}
         mcp_envelope_ok = False
+        mcp_envelope_protocol: Any = None
+        mcp_protocol: Any = None
         mcp_describe_ops_match = False
         mcp_sess_ids: list[str] = []
 
@@ -3021,9 +3028,12 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                         mcp_envelope_ok = bool(contents and "protocol" in str(contents[0].get("text", "")))
                     call_desc = mcp.call_tool("nofy_describe", {"include_details": True})
                     sc_desc = (call_desc.get("result") or {}).get("structuredContent") or {}
+                    sc_desc_data = sc_desc.get("data") if isinstance(sc_desc.get("data"), dict) else {}
+                    mcp_envelope_protocol = sc_desc.get("protocol")
+                    mcp_protocol = sc_desc_data.get("protocol")
                     mcp_ops = sorted(
                         op["operation"]
-                        for op in ((sc_desc.get("data") or {}).get("operations") or [])
+                        for op in (sc_desc_data.get("operations") or [])
                         if isinstance(op, dict) and op.get("operation")
                     )
                     # Full MCP view exposes 41 MCP-visible operations (all 43 minus CLI-only credential.put/delete).
@@ -3059,19 +3069,25 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         c_surf.status = "completed"
         c_surf.verdict = "passed"
         c_surf.add_assertion(
-            "http_v2_protocol_and_43_ops",
-            http_desc.get("protocol") == "nofy.kernel/v2" and len(http_ops) == 43,
-            "nofy.kernel/v2, 43 ops",
-            f"protocol={http_desc.get('protocol')}, ops={len(http_ops)}",
+            "http_protocol_and_43_ops",
+            http_protocol == "nofy.kernel" and len(http_ops) == 43,
+            "nofy.kernel, 43 ops",
+            f"protocol={http_protocol}, ops={len(http_ops)}",
         )
         c_surf.add_assertion(
             "cli_vs_http_operations_and_sessions_isomorphic",
             cli_desc.returncode == 0
+            and cli_envelope_protocol == "nofy.kernel"
+            and cli_protocol == "nofy.kernel"
             and cli_ops == http_ops
             and cli_sess.returncode == 0
             and cli_sess_ids == http_sess_ids,
-            f"cli rc=0, 43 ops match, {len(http_sess_ids)} sessions match",
-            f"rc=({cli_desc.returncode},{cli_sess.returncode}), ops={len(cli_ops)}, sess_match={cli_sess_ids == http_sess_ids}",
+            f"cli rc=0, protocol=nofy.kernel (env+data), 43 ops match, {len(http_sess_ids)} sessions match",
+            (
+                f"rc=({cli_desc.returncode},{cli_sess.returncode}), "
+                f"protocol=(env={cli_envelope_protocol},data={cli_protocol}), "
+                f"ops={len(cli_ops)}, sess_match={cli_sess_ids == http_sess_ids}"
+            ),
         )
         c_surf.add_assertion(
             "mcp_toolset_counts_exact",
@@ -3081,9 +3097,17 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         )
         c_surf.add_assertion(
             "mcp_envelope_resource_and_live_call_parity",
-            mcp_envelope_ok and mcp_describe_ops_match and mcp_sess_ids == http_sess_ids,
-            "envelope schema readable, 41 MCP ops match, live session_list matches HTTP v2",
-            f"envelope={mcp_envelope_ok}, ops_match={mcp_describe_ops_match}, sess_match={mcp_sess_ids == http_sess_ids}",
+            mcp_envelope_ok
+            and mcp_envelope_protocol == "nofy.kernel"
+            and mcp_protocol == "nofy.kernel"
+            and mcp_describe_ops_match
+            and mcp_sess_ids == http_sess_ids,
+            "envelope schema readable, protocol=nofy.kernel (env+data), 41 MCP ops match, live session_list matches HTTP",
+            (
+                f"envelope={mcp_envelope_ok}, "
+                f"protocol=(env={mcp_envelope_protocol},data={mcp_protocol}), "
+                f"ops_match={mcp_describe_ops_match}, sess_match={mcp_sess_ids == http_sess_ids}"
+            ),
         )
         c_surf.add_assertion(
             "sse_stream_parity",
@@ -3098,6 +3122,11 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         surf_traces.append(
             {
                 "record_type": "s7_surface_parity",
+                "http_protocol": http_protocol,
+                "cli_envelope_protocol": cli_envelope_protocol,
+                "cli_protocol": cli_protocol,
+                "mcp_envelope_protocol": mcp_envelope_protocol,
+                "mcp_protocol": mcp_protocol,
                 "http_ops_count": len(http_ops),
                 "cli_ops_count": len(cli_ops),
                 "mcp_counts": mcp_counts,
@@ -3179,7 +3208,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             if cred_refs:
                 cfg["credential_refs"] = cred_refs
             return {
-                "format": "nofy.deployment/v2",
+                "format": "nofy.deployment/v1",
                 "system": {
                     "schema_version": 1,
                     "name": name,

@@ -30,7 +30,7 @@ async fn shipped_file_entry_restores_declared_scope_and_pending_approval_after_h
     let path = dir.path().join("declared-system.json");
     tokio::fs::write(
         &path,
-        serde_json::to_vec(&v2(declared(
+        serde_json::to_vec(&deployment_doc(declared(
             &provider.url,
             &service.url,
             true,

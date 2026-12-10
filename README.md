@@ -2,7 +2,7 @@
 
 **A minimal, durable Rust microkernel, Linux sandbox daemon, and gated self-evolution runtime for autonomous AI agents.**
 
-Nofy is neither a bare-metal kernel replacing Linux nor another prompt-chaining agent framework. It is a **user-space microkernel seed for an Agent-Native Operating System**: an immutable Rust core owns durable execution, crash-resilient process/PTY isolation, capability floors, token accounting, and one unified syscall ABI (`nofy.kernel/v2`), while a declarative, model-editable userland grows on top through deterministic evaluation, promotion, and automatic rollback gates.
+Nofy is neither a bare-metal kernel replacing Linux nor another prompt-chaining agent framework. It is a **user-space microkernel seed for an Agent-Native Operating System**: an immutable Rust core owns durable execution, crash-resilient process/PTY isolation, capability floors, token accounting, and one unified syscall ABI (`nofy.kernel`), while a declarative, model-editable userland grows on top through deterministic evaluation, promotion, and automatic rollback gates.
 
 [Get started](docs/getting-started.en.md) · [CLI & MCP Handbook](docs/manual/README.md) · [Live & Replay Benchmarks](benchmarks/文件说明.md) · [Release Scope](docs/release-notes.md) · [简体中文](README.zh-CN.md)
 
@@ -19,7 +19,7 @@ Nofy splits the problem cleanly into **an immutable kernel** and **a mutable, ga
 | **Execution & Crash Recovery** | In-memory loops lost on crash or restart | Durable SQLite WAL event log + checkpoints + cold-restart exact-once recovery (`apr_*` / `hum_*`) |
 | **Process & Sandbox Isolation** | Subprocesses coupled to the host process | Independent `nofy-proc-daemon` (Linux namespaces, Landlock, seccomp); **PTYs survive `SIGKILL` of `nofyd`** with `0` zombies |
 | **Permissions & Budgets** | Prompt instructions or ad-hoc wrappers | Unbypassable root `PolicyFloor`, CAS file safety (`write_file`/`edit_file`), shared parent-child budget ledger (`0` accounting error) |
-| **Tooling & MCP Context Tax** | Bloated per-client schemas and duplicated glue | Single Code-First syscall ABI (`nofy.kernel/v2`): CLI, HTTP, MCP, and in-process `tool.kernel_sdk` are 100% isomorphic; bitmask `--toolset` cuts MCP payload by **>91%** (up to **98.3%**) |
+| **Tooling & MCP Context Tax** | Bloated per-client schemas and duplicated glue | Single Code-First syscall ABI (`nofy.kernel`): CLI, HTTP, MCP, and in-process `tool.kernel_sdk` are 100% isomorphic; bitmask `--toolset` exposes as few as `13` tools (`9,139 B`) in `run` mode vs `41` tools (`23,355 B`) in `full` mode |
 | **Concurrency & Interaction** | Single-turn blocking runs | Concurrent sessions, mid-turn `steer` / `follow_up`, `session.branch` trees, and parallel `attached` / `background` subagents |
 | **Self-Evolution (RSI)** | Unchecked runtime code/prompt edits | Declarative userland patches gated by isolated `SandboxVerifier`, paired A/B `eval.run`, atomic `gate.promote`, and automatic rollback with zero interruption to in-flight runs |
 
@@ -38,7 +38,7 @@ flowchart TB
     INPROC["In-Process tool.kernel_sdk"]
   end
 
-  ABI["nofy.kernel/v2 Syscall ABI (43 ops / 41 MCP tools / 2 SSE streams / 21 error codes)"]
+  ABI["nofy.kernel Syscall ABI (43 ops / 41 MCP tools / 2 SSE streams / 21 error codes)"]
 
   subgraph Kernel["Immutable Rust Microkernel (nofyd + nofy-agent-host)"]
     RT["Durable Runtime (SQLite WAL / Checkpoints / Steer / Branch / Subagents)"]
@@ -75,7 +75,7 @@ flowchart TB
 
 ## Core OS Primitives
 
-1. **Single Code-First Syscall ABI (`nofy.kernel/v2`) & Ultra-Low-Tax MCP**
+1. **Single Code-First Syscall ABI (`nofy.kernel`) & Ultra-Low-Tax MCP**
    - All **43 SDK operations** (**41 MCP tools** + 2 CLI-only secret writes: `credential.put`, `credential.delete`), **2 SSE streams**, **45 HTTP routes**, and **21 error codes** live in one source of truth ([`crates/nofy-protocol`](crates/nofy-protocol/Cargo.toml)) and export offline via `nofy contract export`.
    - `nofy mcp serve` exposes orthogonal `--toolset` bitmasks (`run`, `build`, `eval`, `ops`, `full`; default `run` is `13` tools / `9,139 B`, `build` is `18` tools / `8,380 B`, `full` is `41` tools / `23,355 B`) with a single shared envelope resource (`nofy://schemas/envelope`) and zero `*_json` string carriers.
 2. **Crash-Resilient Process & Sandbox Isolation (`nofy-proc-daemon`)**
@@ -122,7 +122,7 @@ chmod 600 /tmp/nofy-access.json
   --module-dir "nofy=$PWD/modules"
 ```
 
-Verify connectivity and inspect the live `nofy.kernel/v2` contract:
+Verify connectivity and inspect the live `nofy.kernel` contract:
 
 ```sh
 ./target/debug/nofy describe \
@@ -200,7 +200,7 @@ Nofy is an active **developer preview** intentionally kept small as a **Seed**:
 
 - **Linux-first confinement**: Full namespace + Landlock + seccomp isolation targets Linux; macOS/Windows run with reduced OS confinement.
 - **Single-node resident kernel**: Designed as a durable single-host daemon backed by SQLite WAL, not a multi-node distributed cluster scheduler.
-- **Minimal core by design**: UI layers, domain-specific agents, and custom tool packs live outside the Rust microkernel as declarative userland packages or external clients over `nofy.kernel/v2`.
+- **Minimal core by design**: UI layers, domain-specific agents, and custom tool packs live outside the Rust microkernel as declarative userland packages or external clients over `nofy.kernel`.
 
 ---
 

@@ -289,7 +289,7 @@ async fn send(
     let session_id = match &input.session_id {
         Some(id) => id.clone(),
         None => match &input.idempotency_key {
-            Some(key) => deterministic_id("sess", "nofy.session.send.id/v2", key)?,
+            Some(key) => deterministic_id("sess", "nofy.session.send.id/v1", key)?,
             None => format!("sess-{}", uuid::Uuid::now_v7()),
         },
     };
@@ -319,7 +319,7 @@ async fn send(
         let run_id = match input.run_id {
             Some(id) => id,
             None => match &input.idempotency_key {
-                Some(key) => deterministic_id("run", "nofy.session.turn.run/v2", key)?,
+                Some(key) => deterministic_id("run", "nofy.session.turn.run/v1", key)?,
                 None => format!("run-{}", uuid::Uuid::now_v7()),
             },
         };
@@ -409,7 +409,7 @@ async fn send(
     let run_id = match input.run_id {
         Some(id) => id,
         None => match &input.idempotency_key {
-            Some(key) => deterministic_id("run", "nofy.session.start.run/v2", key)?,
+            Some(key) => deterministic_id("run", "nofy.session.start.run/v1", key)?,
             None => format!("run-{}", uuid::Uuid::now_v7()),
         },
     };
@@ -634,14 +634,14 @@ async fn branch(
     let new_session_id = match &input.session_id {
         Some(id) => id.clone(),
         None => match &input.idempotency_key {
-            Some(key) => deterministic_id("sess", "nofy.session.branch.id/v2", key)?,
+            Some(key) => deterministic_id("sess", "nofy.session.branch.id/v1", key)?,
             None => format!("sess-{}", uuid::Uuid::now_v7()),
         },
     };
     let new_run_id = match &input.run_id {
         Some(id) => id.clone(),
         None => match &input.idempotency_key {
-            Some(key) => deterministic_id("run", "nofy.session.branch.run/v2", key)?,
+            Some(key) => deterministic_id("run", "nofy.session.branch.run/v1", key)?,
             None => format!("run-{}", uuid::Uuid::now_v7()),
         },
     };

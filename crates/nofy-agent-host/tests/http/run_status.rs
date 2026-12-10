@@ -15,7 +15,7 @@ async fn bounded_status_preserves_unicode_preview_lengths_and_full_evidence() {
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 1).await.unwrap() });
     post(&server,"/api/v1/runs",json!({"run_id":"status-run","thread_id":"status-thread","system":"status-system","release":release,"program":"compute"})).await;
     let result_view = outcome(&server, "status-run").await;
-    assert_eq!(result_view["format"], "nofy.run-result/v2");
+    assert_eq!(result_view["format"], "nofy.run-result/v1");
     assert_eq!(result_view["status"], "completed", "{result_view}");
     let (code, summary) = request(
         &server,
@@ -26,7 +26,7 @@ async fn bounded_status_preserves_unicode_preview_lengths_and_full_evidence() {
     )
     .await;
     assert_eq!(code, 200, "{summary}");
-    assert_eq!(summary["format"], "nofy.run-status/v2");
+    assert_eq!(summary["format"], "nofy.run-status/v1");
     assert_eq!(summary["execution"]["status"], "completed");
     assert!(summary["execution"].get("snapshot").is_none());
     assert!(summary["run"]["request"].get("input").is_none());

@@ -189,7 +189,7 @@ async fn shipped_binary_loads_single_file_and_reuses_durable_result_after_real_r
     let source = dir.path().join("system.json");
     tokio::fs::write(
         &source,
-        serde_json::to_vec(&v2(json!(document(&provider.url)))).unwrap(),
+        serde_json::to_vec(&deployment_doc(json!(document(&provider.url)))).unwrap(),
     )
     .await
     .unwrap();

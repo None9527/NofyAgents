@@ -520,7 +520,7 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     assert_eq!(v1_requests.lock().unwrap().len(), 1);
     assert_eq!(v2_requests.lock().unwrap().len(), 2);
 
-    // Pin back to rel1 via v2 session.mutate -> next HTTP turn MUST execute rel1!
+    // Pin back to rel1 via session.mutate -> next HTTP turn MUST execute rel1!
     let pinned = post(
         &server,
         "/api/v1/sessions/pin-http/mutate",

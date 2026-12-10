@@ -129,7 +129,7 @@ async fn authenticate(
     Ok(next.run(request).await)
 }
 
-/// Mounts the exact 25 core `nofy.kernel/v2` operation routes + 2 SSE streams
+/// Mounts the exact 25 core `nofy.kernel` operation routes + 2 SSE streams
 /// (plus any routes contributed by mounted [`HostExtension`] plugins).
 pub(crate) fn router(host: KernelHost) -> Router {
     let core = Router::new()

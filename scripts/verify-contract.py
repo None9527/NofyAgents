@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the single Code-First `nofy.kernel/v2` contract across all layers.
+"""Verify the single Code-First `nofy.kernel` contract across all layers.
 
 Enforces 5 structural gates:
 1. Zero orphan routes: Axum routes mounted across `nofy-agent-host`, `nofy-server`
@@ -35,8 +35,8 @@ import _rust_scan
 
 ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_PROTOCOL = "nofy.kernel/v2"
-EXPECTED_CONTRACT_REVISION = "2.0"
+EXPECTED_PROTOCOL = "nofy.kernel"
+EXPECTED_CONTRACT_REVISION = "1.0"
 EXPECTED_SDK_OPS = 43
 EXPECTED_MCP_TOOLS = 41
 EXPECTED_SSE_STREAMS = 2
@@ -53,16 +53,16 @@ MCP_BUDGETS: dict[str, tuple[int, int]] = {
 }
 
 RETIRED_CONTRACT_PATHS: tuple[tuple[str, str], ...] = (
-    ("crates/nofy-protocol/contracts/http-client.json", "retired v1 mirror contract JSON"),
-    ("crates/nofy-agent-client/contracts/operations.json", "retired v1 client contract JSON"),
-    ("crates/nofy-agent-client/contracts/contracts.schema.json", "retired v1 client schema JSON"),
+    ("crates/nofy-protocol/contracts/http-client.json", "retired mirror contract JSON"),
+    ("crates/nofy-agent-client/contracts/operations.json", "retired client contract JSON"),
+    ("crates/nofy-agent-client/contracts/contracts.schema.json", "retired client schema JSON"),
     ("docs/manual/http-api-index.json", "retired manual HTTP API index mirror"),
     ("docs/manual/operations.json", "retired manual operations mirror"),
     ("docs/manual/contracts.schema.json", "retired manual schema mirror"),
     ("crates/nofy-agent-mcp", "retired standalone MCP crate (merged into nofy-cli)"),
     ("crates/nofy-server/src/extensions/work_sdk.rs", "retired transitional work_sdk extension"),
     ("crates/nofy-server/src/extensions/work_sdk", "retired transitional work_sdk module dir"),
-    ("scripts/verify-doc-claims.py", "retired v1 doc-claims gate (replaced by verify-contract.py)"),
+    ("scripts/verify-doc-claims.py", "retired doc-claims gate (replaced by verify-contract.py)"),
 )
 
 FORBIDDEN_SINGLE_TRACK_LITERALS: tuple[str, ...] = (
@@ -74,6 +74,8 @@ FORBIDDEN_SINGLE_TRACK_LITERALS: tuple[str, ...] = (
     "resource.agent_tasks",
     "binding.agent_tasks",
     "nofy.client/v1",
+    "nofy.kernel/v2",
+    "nofy.deployment/v2",
     "/api/v1/drafts",
     "/api/v1/publish",
     "/api/v1/sessions/capabilities",
@@ -405,7 +407,7 @@ def verify_route_bijection(root: Path, contract: dict, problems: list[str]) -> d
             )
         if key not in declared and key not in INFRA_PROBE_ROUTES:
             problems.append(
-                f"route-gate: orphan Axum route {key[0]} {key[1]} mounted at {locs[0]} not in nofy.kernel/v2 contract"
+                f"route-gate: orphan Axum route {key[0]} {key[1]} mounted at {locs[0]} not in nofy.kernel contract"
             )
 
     for key, owner in sorted(declared.items()):
@@ -891,7 +893,7 @@ def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict
             problems.append(f"contract-export: {cli_err}")
         contract = parse_contract_from_rust_source(root)
     if contract is None:
-        problems.append("contract-export: unable to load nofy.kernel/v2 contract from CLI or source")
+        problems.append("contract-export: unable to load nofy.kernel contract from CLI or source")
         return problems, {}
 
     if contract.get("protocol") != EXPECTED_PROTOCOL:
@@ -949,7 +951,7 @@ def main() -> int:
         ]
         metrics_str = f", mcp[{', '.join(parts)}]"
     print(
-        f"contract v2 ok: {summary['operations']} SDK ops / {summary['mcp_tools']} MCP tools, "
+        f"contract ok: {summary['operations']} SDK ops / {summary['mcp_tools']} MCP tools, "
         f"{summary['streams']} SSE streams, {summary['mounted_routes']} mounted routes, "
         f"{summary['error_codes']} error codes, {summary['tool_input_schemas']} tool input schemas{metrics_str}"
     )

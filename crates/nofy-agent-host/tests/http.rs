@@ -121,12 +121,12 @@ async fn provider(
         events.into_iter().map(Ok::<_, Infallible>),
     ))
 }
-fn v2(body: Value) -> Value {
+fn deployment(body: Value) -> Value {
     if body.get("format").is_some() {
         body
     } else {
         json!({
-            "format": "nofy.deployment/v2",
+            "format": "nofy.deployment/v1",
             "system": body,
             "runtime_sources": []
         })
@@ -230,7 +230,7 @@ async fn validate_doc(server: &Serving, doc: Value) -> Value {
     post(
         server,
         "/api/v1/releases/check",
-        json!({"mode": "validate", "source": {"document": v2(doc)}}),
+        json!({"mode": "validate", "source": {"document": deployment(doc)}}),
     )
     .await
 }
@@ -238,7 +238,7 @@ async fn import_value(server: &Serving, doc: Value) -> String {
     post(
         server,
         "/api/v1/releases/deploy",
-        json!({"mode": "publish", "source": {"document": v2(doc)}}),
+        json!({"mode": "publish", "source": {"document": deployment(doc)}}),
     )
     .await["release"]
         .as_str()
@@ -426,20 +426,20 @@ async fn real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_
             reqwest::Method::POST,
             "/api/v1/releases/deploy",
             VIEW,
-            json!({"mode":"publish","source":{"document":v2(json!(&document))}})
+            json!({"mode":"publish","source":{"document":deployment(json!(&document))}})
         )
         .await
         .0,
         403
     );
-    // Single-track deployment format: legacy v1 envelope is rejected.
+    // Single-track deployment format: unsupported envelope format is rejected.
     assert_eq!(
         request(
             &server,
             reqwest::Method::POST,
             "/api/v1/releases/check",
             ADMIN,
-            json!({"mode":"validate","source":{"document":{"format":"nofy.deployment/v1","system":&document,"runtime_images":[]}}})
+            json!({"mode":"validate","source":{"document":{"format":"nofy.deployment/v0","system":&document,"runtime_sources":[]}}})
         )
         .await
         .0,

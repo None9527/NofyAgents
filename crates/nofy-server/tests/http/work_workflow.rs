@@ -1,4 +1,4 @@
-//! Verification of v2 run status + work node + result inspection on `nofy-server`.
+//! Verification of run status + work node + result inspection on `nofy-server`.
 use super::*;
 
 #[tokio::test]

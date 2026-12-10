@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::LazyLock};
 
-pub const PROTOCOL: &str = nofy_protocol::KERNEL_PROTOCOL_V2;
+pub const PROTOCOL: &str = nofy_protocol::KERNEL_PROTOCOL;
 pub use nofy_protocol::{
     CONTRACT_REVISION, ERROR_CODES, Envelope, EnvelopeError, EnvelopeStatus, ErrorCode,
-    ErrorCodeSpec, ErrorOrigin, ExactU64, KERNEL_PROTOCOL_V2, OPERATIONS, OperationExport,
+    ErrorCodeSpec, ErrorOrigin, ExactU64, KERNEL_PROTOCOL, OPERATIONS, OperationExport,
     OperationSpec, ProtocolSpec, SSE_STREAMS, SseStreamSpec, ToolsetMask, ToolsetParseError,
     contract_document, envelope_schema, lookup_cli_path, lookup_mcp_tool, lookup_operation,
     operations_for_mask,
@@ -23,7 +23,7 @@ static VALIDATORS: LazyLock<
         .collect()
 });
 
-/// Return the authoritative slice of all 43 `nofy.kernel/v2` operations.
+/// Return the authoritative slice of all 43 `nofy.kernel` operations.
 pub fn operations() -> &'static [OperationSpec] {
     OPERATIONS
 }
@@ -305,7 +305,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Construct a successful `nofy.kernel/v2` [`Envelope`].
+/// Construct a successful `nofy.kernel` [`Envelope`].
 pub fn envelope_ok(operation: &str, data: Value) -> Envelope {
     Envelope {
         protocol: PROTOCOL.to_owned(),
@@ -318,7 +318,7 @@ pub fn envelope_ok(operation: &str, data: Value) -> Envelope {
     }
 }
 
-/// Construct an accepted (HTTP 202 / async prepared) `nofy.kernel/v2` [`Envelope`].
+/// Construct an accepted (HTTP 202 / async prepared) `nofy.kernel` [`Envelope`].
 pub fn envelope_accepted(operation: &str, data: Value) -> Envelope {
     Envelope {
         protocol: PROTOCOL.to_owned(),
@@ -331,7 +331,7 @@ pub fn envelope_accepted(operation: &str, data: Value) -> Envelope {
     }
 }
 
-/// Construct a failed or unconfirmed `nofy.kernel/v2` [`Envelope`].
+/// Construct a failed or unconfirmed `nofy.kernel` [`Envelope`].
 pub fn envelope_failed(operation: &str, error: Error) -> Envelope {
     Envelope {
         protocol: PROTOCOL.to_owned(),

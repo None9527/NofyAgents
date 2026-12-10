@@ -1,4 +1,4 @@
-"""HTTP v2, SSE stream, CLI, and MCP stdio clients for driving real nofyd instances."""
+"""HTTP, SSE stream, CLI, and MCP stdio clients for driving real nofyd instances."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -39,7 +39,7 @@ class CliResult:
 
 
 class NofyHttpClient:
-    """Typed client for Nofy `nofy.kernel/v2` HTTP API and SSE streams."""
+    """Typed client for Nofy `nofy.kernel` HTTP API and SSE streams."""
 
     def __init__(
         self,

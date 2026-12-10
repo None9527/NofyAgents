@@ -119,12 +119,12 @@ fn post_handler() -> axum::routing::MethodRouter<Arc<Mutex<Vec<Value>>>> {
     route_post(provider)
 }
 
-fn v2(body: Value) -> Value {
+fn deployment_doc(body: Value) -> Value {
     if body.get("format").is_some() {
         body
     } else {
         json!({
-            "format": "nofy.deployment/v2",
+            "format": "nofy.deployment/v1",
             "system": body,
             "runtime_sources": []
         })

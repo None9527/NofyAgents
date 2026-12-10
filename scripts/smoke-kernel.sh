@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start a real kernel (`nofyd`) and drive the `nofy.kernel/v2` 3-step single-track
+# Start a real kernel (`nofyd`) and drive the `nofy.kernel` 3-step single-track
 # flow through the CLI (`project.create -> project.patch -> release.deploy(activate)`
 # + `session.send` + `run.wait`), then kill `nofyd` hard (`kill -9`) and restart it
 # on the same state directory to verify crash persistence of project, active release,
@@ -180,8 +180,8 @@ JSON
 
 start_kernel
 
-step_has "describe v2 kernel" "run" "nofy.kernel/v2" describe
-step "read v2 operation schema" "build" schema --operation release.deploy
+step_has "describe kernel" "run" "nofy.kernel" describe
+step "read operation schema" "build" schema --operation release.deploy
 
 # 3-step single-track build & deploy flow (using real Omni preset):
 # 1. project.create
@@ -219,4 +219,4 @@ if [ "$failures" -ne 0 ]; then
   head -c 2000 "$work/host-$starts.log" >&2
   exit 1
 fi
-echo "control plane v2 smoke test passed"
+echo "control plane smoke test passed"

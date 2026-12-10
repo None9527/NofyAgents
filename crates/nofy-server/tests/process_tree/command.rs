@@ -414,7 +414,7 @@ fn packed(
     }
 
     json!({
-        "format": "nofy.deployment/v2",
+        "format": "nofy.deployment/v1",
         "runtime_sources": runtime_sources,
         "system": {
             "schema_version": 1,
@@ -559,7 +559,7 @@ pub(super) async fn run(
     );
     let diagnostic = execute(
         base,
-        json!({"format":"nofy.deployment/v2","system":probe,
+        json!({"format":"nofy.deployment/v1","system":probe,
             "runtime_sources":[repository.requirement(&image)["source"]]}),
         "command-native-diagnostic",
     )

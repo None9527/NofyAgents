@@ -8,9 +8,12 @@ async fn real_binary_exit_reconciles_the_original_embedding_plan_with_and_withou
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("semantic.json");
         let doc = source(&remote.url, unmetered, false);
-        tokio::fs::write(&file, serde_json::to_vec(&v2(doc.clone())).unwrap())
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &file,
+            serde_json::to_vec(&deployment_doc(doc.clone())).unwrap(),
+        )
+        .await
+        .unwrap();
         let (server, mut process) = super::super::process::binary(dir.path(), &file).await;
         let release = publish_doc(&server, doc).await["release"]
             .as_str()

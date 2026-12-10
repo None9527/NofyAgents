@@ -325,9 +325,12 @@ async fn shipped_resident_binary_updates_external_tool_and_hook_in_place_and_res
     let original = outcome(&server, "binary-old").await;
     assert_eq!(output(&original)["result"], 14);
     let source = dir.path().join("system.json");
-    tokio::fs::write(&source, serde_json::to_vec(&v2(final_source)).unwrap())
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &source,
+        serde_json::to_vec(&deployment_doc(final_source)).unwrap(),
+    )
+    .await
+    .unwrap();
     child.kill().await.unwrap();
     drop(server);
     let (server, mut child) = binary(dir.path(), Some(&source)).await;

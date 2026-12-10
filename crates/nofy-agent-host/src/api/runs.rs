@@ -146,7 +146,7 @@ fn valid_short_id(raw: &str, prefix: &str) -> bool {
 }
 
 fn approval_short_id(request: &ApprovalRequest) -> Result<String> {
-    short_id("apr", "nofy.short-id.approval/v2", request)
+    short_id("apr", "nofy.short-id.approval/v1", request)
 }
 
 fn human_gate_short_id_from_command(root_run_id: &str, command: &RunCommand) -> Result<String> {
@@ -163,7 +163,7 @@ fn human_gate_short_id_from_command(root_run_id: &str, command: &RunCommand) -> 
     };
     short_id(
         "hum",
-        "nofy.short-id.human/v2",
+        "nofy.short-id.human/v1",
         &(root_run_id, target_run_id, workflow_path, expected_request),
     )
 }
@@ -173,7 +173,7 @@ fn human_gate_short_id(target: &HumanRecoveryTarget) -> Result<String> {
 }
 
 fn retry_ticket_short_id(ticket: &ModelRetryTicket) -> Result<String> {
-    short_id("rtk", "nofy.short-id.retry-model/v2", ticket)
+    short_id("rtk", "nofy.short-id.retry-model/v1", ticket)
 }
 
 fn map_approval_scope(scope: ApprovalScopeDto) -> ApprovalScope {
@@ -228,7 +228,7 @@ pub(crate) async fn start_run_in_process(
             let run_id = match input.run_id {
                 Some(id) => id,
                 None => match &input.idempotency_key {
-                    Some(key) => deterministic_id("run", "nofy.run.start.id/v2", key)?,
+                    Some(key) => deterministic_id("run", "nofy.run.start.id/v1", key)?,
                     None => format!("run-{}", uuid::Uuid::now_v7()),
                 },
             };
@@ -635,7 +635,7 @@ async fn inspect_run_inner(
             let mut result = store.execution_status(&root_id).await?;
             let work = store.work_inspect(&root_id, id).await?;
             if let Some(obj) = result.as_object_mut() {
-                obj.insert("format".into(), json!("nofy.run-status/v2"));
+                obj.insert("format".into(), json!("nofy.run-status/v1"));
                 obj.insert(
                     "run".into(),
                     json!({
@@ -687,7 +687,7 @@ async fn inspect_run_inner(
                     }),
                 });
             Ok(json!({
-                "format": "nofy.run-result/v2",
+                "format": "nofy.run-result/v1",
                 "run_id": root_id,
                 "job_status": run.status,
                 "status": record.as_ref().map(|r| r.status.as_str()),
@@ -803,7 +803,7 @@ async fn inspect_run_inner(
                 .await?;
 
             Ok(json!({
-                "format": "nofy.run-recovery/v2",
+                "format": "nofy.run-recovery/v1",
                 "run_id": root_id,
                 "approvals": approvals,
                 "human_gates": human_gates,
@@ -1298,7 +1298,7 @@ async fn check_optional_work_revision(
     Ok(())
 }
 
-/// Execute one of the 8 canonical `nofy.kernel/v2` run control actions in-process.
+/// Execute one of the 8 canonical `nofy.kernel` run control actions in-process.
 pub(crate) async fn control_run_in_process(
     host: &KernelHost,
     input: RunControlInput,

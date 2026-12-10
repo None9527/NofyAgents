@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn contract_export_includes_all_43_ops_and_real_mcp_metrics_within_budgets() {
         let doc = export_contract(ToolsetMask::FULL, true).unwrap();
-        assert_eq!(doc["protocol"], nofy_agent_client::KERNEL_PROTOCOL_V2);
+        assert_eq!(doc["protocol"], nofy_agent_client::KERNEL_PROTOCOL);
         assert_eq!(
             doc["contract_revision"],
             nofy_agent_client::CONTRACT_REVISION

@@ -171,7 +171,7 @@ async fn cache_eviction_preserves_persistent_dependencies_releases_and_successfu
         json!({"kind": "images", "payload": &image}),
     )
     .await;
-    let publication = publish_doc(&server, v2(source)).await;
+    let publication = publish_doc(&server, deployment_doc(source)).await;
     let release = publication["release"].as_str().unwrap();
     let worker_host = kernel.clone();
     let stop = CancellationToken::new();

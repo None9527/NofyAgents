@@ -408,7 +408,7 @@ pub fn exit_code(output: &Envelope) -> i32 {
 
 pub fn root_help() -> String {
     let mut text = String::from(
-        "Quick start:\n  nofy describe                      discover kernel protocol, scopes, and visible operations\n  nofy schema --operation run.start  inspect full JSON Schema for an operation or factory\n  nofy contract export               export the offline nofy.kernel/v2 contract and MCP metrics\n  nofy mcp                           run the slim MCP server over stdio or Streamable HTTP\n  nofy stream run <RUN_ID>           stream live runtime events over SSE\n\nEvery operation prints one unified JSON envelope on stdout ({protocol, operation, status, data, error?, refs, next_cursor?}).\n\nExit codes:\n  0    ok\n",
+        "Quick start:\n  nofy describe                      discover kernel protocol, scopes, and visible operations\n  nofy schema --operation run.start  inspect full JSON Schema for an operation or factory\n  nofy contract export               export the offline nofy.kernel contract and MCP metrics\n  nofy mcp                           run the slim MCP server over stdio or Streamable HTTP\n  nofy stream run <RUN_ID>           stream live runtime events over SSE\n\nEvery operation prints one unified JSON envelope on stdout ({protocol, operation, status, data, error?, refs, next_cursor?}).\n\nExit codes:\n  0    ok\n",
     );
     let mut other_listed = false;
     for (status, meaning) in EXIT_MEANING {

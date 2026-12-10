@@ -287,7 +287,7 @@ pub fn cli(mask: ToolsetMask) -> Command {
 
     let mut cmd = build_tree(String::new(), "nofy".to_owned(), root)
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Control and build declarative Nofy agents over nofy.kernel/v2")
+        .about("Control and build declarative Nofy agents over nofy.kernel")
         .after_help(if mask == ToolsetMask::FULL {
             crate::output::root_help()
         } else {
@@ -363,12 +363,12 @@ pub fn cli(mask: ToolsetMask) -> Command {
         )
         .subcommand(
             Command::new("contract")
-                .about("Export the offline nofy.kernel/v2 contract and MCP metrics")
+                .about("Export the offline nofy.kernel contract and MCP metrics")
                 .subcommand_required(true)
                 .arg_required_else_help(true)
                 .subcommand(
                     Command::new("export")
-                        .about("Export the authoritative nofy.kernel/v2 contract JSON offline")
+                        .about("Export the authoritative nofy.kernel contract JSON offline")
                         .arg(
                             Arg::new("no_schemas")
                                 .long("no-schemas")

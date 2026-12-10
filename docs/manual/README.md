@@ -1,6 +1,6 @@
 # Agent 开发手册
 
-版本：**`nofy.kernel/v2`**，契约修订 **`2.0`**（43 项 SDK 操作 / 41 个 MCP 工具 / 2 条 SSE 流 / 45 条挂载路由 / 21 个错误码，MCP 工具税压缩 91.5%–98.3%）。工作区收敛至 **18 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻守护 `nofyd`（`nofy-server`）、Linux 沙箱守护 `nofy-proc-daemon`（`nofy-sandbox`）、内嵌 MCP 桥的统一 CLI `nofy`（`nofy-cli`），配合纯微内核库 `nofy-agent-host`、评测门控 `nofy-agent-eval` 及冻结 L1–L4 基准体系 `benchmarks/`。离线查看机器契约可运行 `nofy contract export`。
+版本：**`nofy.kernel`**，契约修订 **`1.0`**（43 项 SDK 操作 / 41 个 MCP 工具 / 2 条 SSE 流 / 45 条挂载路由 / 21 个错误码；位掩码 `--toolset` 在 `run` 模式下仅暴露 `13` 工具 / `9,139 B`，`full` 模式为 `41` 工具 / `23,355 B`）。工作区收敛至 **18 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻守护 `nofyd`（`nofy-server`）、Linux 沙箱守护 `nofy-proc-daemon`（`nofy-sandbox`）、内嵌 MCP 桥的统一 CLI `nofy`（`nofy-cli`），配合纯微内核库 `nofy-agent-host`、评测门控 `nofy-agent-eval` 及冻结 L1–L4 基准体系 `benchmarks/`。离线查看机器契约可运行 `nofy contract export`。
 
 | 入口 | 内容 |
 |---|---|
@@ -21,7 +21,7 @@
 | [模块仓库](repositories.md) | 仓库登记、不可变版本、`package.*` 与离线导出 |
 | [Session](sessions.md) | SessionPolicy、5 项会话操作（`session.send/list/inspect/branch/mutate`）与生命周期 |
 | [MCP](mcp.md) | `nofy mcp` stdio / Streamable HTTP、`--toolset` 位掩码与载荷预算 |
-| [Web 客户端协议](client-protocol.md) | `nofy.kernel/v2` HTTP/SSE、游标续读、`ExactU64` 与短 ID 恢复 |
+| [Web 客户端协议](client-protocol.md) | `nofy.kernel` HTTP/SSE、游标续读、`ExactU64` 与短 ID 恢复 |
 | [协议](protocol.md) | 结果信封、`ExactU64`、`expected_revision`、`idempotency_key` 与错误码 |
 | [冻结基准（L1–L4）](../../benchmarks/文件说明.md) | `nofy.eval/v1` 套件、冻结夹具、PR 确定性 Replay 沙盒门禁（`scripts/run-benchmarks.py`）与客观基线 |
 | [契约源码](../../crates/nofy-protocol/src/operations.rs) | 单一 Code-First 操作目录与 SSE 流定义（`nofy-protocol`） |
@@ -64,4 +64,4 @@ flowchart LR
   S --> R[run.inspect / run.control]
 ```
 
-源码事实位于 `preset.json` 与显式文件集合；CLI、HTTP、MCP 与进程内 `tool.kernel_sdk` 全部遵循 `crates/nofy-protocol` 的唯一 `nofy.kernel/v2` 契约，并由 `scripts/verify-contract.py` 在 CI 中强制检验零孤立路由与 MCP 字节预算。
+源码事实位于 `preset.json` 与显式文件集合；CLI、HTTP、MCP 与进程内 `tool.kernel_sdk` 全部遵循 `crates/nofy-protocol` 的唯一 `nofy.kernel` 契约，并由 `scripts/verify-contract.py` 在 CI 中强制检验零孤立路由与 MCP 字节预算。

@@ -1,5 +1,5 @@
 //! `AuthoringExtension`: holds `ProjectStore`, `ModuleStore`, `TemplateRegistry`,
-//! and `ArchiveCache`, mounts the exact 13 `nofy.kernel/v2` project & package
+//! and `ArchiveCache`, mounts the exact 13 `nofy.kernel` project & package
 //! routes, and implements `describe_metadata`, `resolve_schema`, and
 //! `resolve_project_document`.
 

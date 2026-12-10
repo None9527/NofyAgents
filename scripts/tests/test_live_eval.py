@@ -830,7 +830,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
             self.assertFalse(any("required_policies" in op for op in ops))
             # Sets native `connection.allow_private_networks = True` directly in Omni settings!
             self.assertIs(ops[0]["settings"]["connection"]["allow_private_networks"], True)
-            # ALWAYS deploys via `project_id` (no legacy `nofy.deployment/v2` document patch).
+            # ALWAYS deploys via `project_id` (no raw `nofy.deployment/v1` document patch).
             deploy_reqs = [b for _, p, b in recorded if p == "/api/v1/releases/deploy"]
             self.assertEqual(len(deploy_reqs), 1)
             self.assertEqual(deploy_reqs[0]["source"], {"project_id": "priv-proj"})

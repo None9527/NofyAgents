@@ -1,4 +1,4 @@
-//! Contract catalog, validation, and ToolsetMask invariants for `nofy.kernel/v2`.
+//! Contract catalog, validation, and ToolsetMask invariants for `nofy.kernel`.
 
 use nofy_agent_client::{
     ERROR_CODES, OperationView, ToolsetMask, nearest, operation, operations, validate,
@@ -67,7 +67,7 @@ fn error_messages_say_what_is_wrong_without_echoing_sensitive_input() {
 }
 
 #[test]
-fn unknown_names_point_to_the_nearest_real_v2_operations() {
+fn unknown_names_point_to_the_nearest_real_operations() {
     let names = || operations().iter().map(|spec| spec.operation);
     assert_eq!(
         nearest("run.inspekt", names()).first().map(String::as_str),

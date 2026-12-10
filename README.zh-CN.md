@@ -2,7 +2,7 @@
 
 **用 Rust 构建的持久化用户态微内核、Linux 沙盒守护进程与受控自演进运行时，面向自主 AI Agent 操作系统底座。**
 
-Nofy 既不是替代 Linux 的裸机内核，也不是把运行态塞进脚本内存的传统 Agent 开发框架。它是面向 **Agent-Native 操作系统（Agent-Native OS）的用户态微内核种子**：底部由最小不可变 Rust 微内核负责持久化执行、崩溃无损进程/PTY 隔离、权限地板、Token 预算账本与统一系统调用面（`nofy.kernel/v2`），顶部由声明式用户态通过确定性评测、晋升与自动回滚门禁持续生长。
+Nofy 既不是替代 Linux 的裸机内核，也不是把运行态塞进脚本内存的传统 Agent 开发框架。它是面向 **Agent-Native 操作系统（Agent-Native OS）的用户态微内核种子**：底部由最小不可变 Rust 微内核负责持久化执行、崩溃无损进程/PTY 隔离、权限地板、Token 预算账本与统一系统调用面（`nofy.kernel`），顶部由声明式用户态通过确定性评测、晋升与自动回滚门禁持续生长。
 
 [快速上手](docs/getting-started.md) · [CLI / MCP 手册](docs/manual/README.md) · [基准与真机评测](benchmarks/文件说明.md) · [版本范围](docs/release-notes.md) · [English](README.md)
 
@@ -19,7 +19,7 @@ Nofy 将问题彻底切分为**不可变微内核（Immutable Microkernel）**�
 | **执行与崩溃恢复** | 内存循环，进程重启即丢状态 | SQLite WAL 持久化事件日志 + 检查点 + 冷重启 Exact-Once 恢复（`apr_*` / `hum_*`） |
 | **进程与沙盒隔离** | 子进程直挂宿主进程，崩溃连带全断 | 独立 `nofy-proc-daemon`（Linux namespace / Landlock / seccomp）；**强杀 `nofyd` 后持久 PTY 仍存活**且 0 僵尸 |
 | **权限边界与账本** | 靠提示词软约束或零散拦截 | 不可被子代理绕过的根 `PolicyFloor`、文件乐观 CAS 防覆写、父子共享预算账本（`budget_accounting_error = 0`） |
-| **工具面与 MCP 上下文税** | 多端胶水重复、工具定义动辄数万字节 | 单一 Code-First 系统调用面（`nofy.kernel/v2`）：CLI / HTTP / MCP / 进程内 `tool.kernel_sdk` 100% 同构；位掩码 `--toolset` 削减 MCP 工具税 **>91%**（最高 **98.3%**） |
+| **工具面与 MCP 上下文税** | 多端胶水重复、工具定义动辄数万字节 | 单一 Code-First 系统调用面（`nofy.kernel`）：CLI / HTTP / MCP / 进程内 `tool.kernel_sdk` 100% 同构；位掩码 `--toolset` 在 `run` 模式下仅暴露 `13` 个工具（`9,139 B`），`full` 模式为 `41` 个工具（`23,355 B`） |
 | **并发与人机协作** | 单轮阻塞执行 | 多会话并发、轮内 `steer` / `follow_up`、`session.branch` 分支树、`attached` / `background` 并行子代理 |
 | **受控自演进（RSI）** | 无门禁直接改提示词或热补丁 | 声明式用户态补丁经独立 `SandboxVerifier`、配对 A/B `eval.run`、原子 `gate.promote` 与自动回滚门禁演进，在途会话零中断 |
 
@@ -38,7 +38,7 @@ flowchart TB
     INPROC["进程内 tool.kernel_sdk"]
   end
 
-  ABI["nofy.kernel/v2 系统调用面 (43 ops / 41 MCP 工具 / 2 SSE 流 / 21 错误码)"]
+  ABI["nofy.kernel 系统调用面 (43 ops / 41 MCP 工具 / 2 SSE 流 / 21 错误码)"]
 
   subgraph Kernel["不可变 Rust 微内核 (nofyd + nofy-agent-host)"]
     RT["持久化运行时 (SQLite WAL / 检查点 / Steer / Branch / 子代理树)"]
@@ -75,7 +75,7 @@ flowchart TB
 
 ## 核心操作系统原语
 
-1. **单一 Code-First 系统调用面（`nofy.kernel/v2`）与超低上下文税 MCP**
+1. **单一 Code-First 系统调用面（`nofy.kernel`）与超低上下文税 MCP**
    - 全系统唯一的 **43 项 SDK 操作**（**41 个 MCP 工具** + 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`）、**2 条 SSE 流**、**45 条路由**与 **21 个错误码**统一定义在 [`crates/nofy-protocol`](crates/nofy-protocol/Cargo.toml)，支持 `nofy contract export` 离线导出。
    - `nofy mcp serve` 通过正交位掩码 `--toolset run|build|eval|ops|full` 按需裁剪工具面（默认 `run` 仅 `13` 工具 / `9,139 B`、`build` `18` 工具 / `8,380 B`、`full` `41` 工具 / `23,355 B`），统一响应信封单次发布在 `nofy://schemas/envelope`，彻底消除 `*_json` 双重编码载体。
 2. **崩溃无损的进程与沙盒隔离（`nofy-proc-daemon`）**
@@ -122,7 +122,7 @@ chmod 600 /tmp/nofy-access.json
   --module-dir "nofy=$PWD/modules"
 ```
 
-探测连接与实时 `nofy.kernel/v2` 协议：
+探测连接与实时 `nofy.kernel` 协议：
 
 ```sh
 ./target/debug/nofy describe \
@@ -200,7 +200,7 @@ Nofy 处于可用的**开发者预览阶段**，刻意保持 **Seed（最小种�
 
 - **Linux 优先隔离**：完整 namespace + Landlock + seccomp 沙盒隔离面向 Linux；macOS/Windows 处于降级隔离模式。
 - **单机常驻微内核**：定位为基于 SQLite WAL 的单机高可靠常驻内核，而非多节点分布式集群调度器。
-- **内核极简不膨胀**：桌面/Web UI、垂直领域 Agent 与业务工具包均作为内核之外的声明式用户态或 `nofy.kernel/v2` 客户端存在。
+- **内核极简不膨胀**：桌面/Web UI、垂直领域 Agent 与业务工具包均作为内核之外的声明式用户态或 `nofy.kernel` 客户端存在。
 
 ---
 

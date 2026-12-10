@@ -1,6 +1,6 @@
-//! End-to-end integration tests for `nofy.kernel/v2` extensions in `nofy-server`:
+//! End-to-end integration tests for `nofy.kernel` extensions in `nofy-server`:
 //! - `KernelSdkExtension` (`tool.kernel_sdk`, 0 HTTP routes, lineage & target fences)
-//! - `AuthoringExtension` (exact 13 v2 routes, `describe_metadata`, `resolve_schema`, `resolve_project_document`)
+//! - `AuthoringExtension` (exact 13 routes, `describe_metadata`, `resolve_schema`, `resolve_project_document`)
 //! - `MemoryExtension` (0 HTTP routes, `/api/v1/resources/{inspect,apply}` dispatch)
 
 use axum::Router;
@@ -33,13 +33,13 @@ use std::{
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const ADMIN: &str = "kernel-sdk-v2-admin-token-0000000001";
+const ADMIN: &str = "kernel-sdk-admin-token-000000000001";
 
 struct NoCredentials;
 #[async_trait::async_trait]
 impl CredentialProvider for NoCredentials {
     fn identity(&self) -> &str {
-        "kernel-sdk-v2-no-credentials"
+        "kernel-sdk-no-credentials"
     }
     async fn resolve(&self, _: &str) -> Result<Option<String>, RuntimeError> {
         Ok(None)
@@ -140,7 +140,7 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 #[tokio::test]
-async fn authoring_v2_routes_metadata_schema_deploy_and_legacy_404() {
+async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     let dir = private_tempdir();
     let presets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets");
     let mut reg = native::registry(Arc::new(NoCredentials)).unwrap();
@@ -157,7 +157,7 @@ async fn authoring_v2_routes_metadata_schema_deploy_and_legacy_404() {
         .unwrap();
     let server = serve(kernel.router()).await;
 
-    // 1. Legacy v1 routes from Work/SDK, Memory, Authoring, and Control Plane must all 404.
+    // 1. Retired routes from Work/SDK, Memory, Authoring, and Control Plane must all 404.
     for (method, path) in [
         (reqwest::Method::GET, "/api/v1/work/inspect"),
         (reqwest::Method::GET, "/api/v1/memory/status"),
@@ -184,7 +184,7 @@ async fn authoring_v2_routes_metadata_schema_deploy_and_legacy_404() {
     )
     .await;
     assert_eq!(status, 200, "{protocol}");
-    assert_eq!(protocol["protocol"], "nofy.kernel/v2");
+    assert_eq!(protocol["protocol"], "nofy.kernel");
     let presets = protocol["presets"].as_array().expect("presets array");
     assert!(
         presets.iter().any(|p| p["id"] == "omni"),
@@ -1000,7 +1000,7 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
 
     let system_doc = json!({
         "schema_version": 1,
-        "name": "sdk-v2-demo",
+        "name": "sdk-demo",
         "modules": [
             { "reference": r("model"), "factory": "host.sdk_script_model", "config": {} },
             { "reference": r("prompt"), "factory": "prompt.static", "config": { "text": "Run kernel SDK script." } },
@@ -1064,7 +1064,7 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
         json!({
             "run_id": foreign_run_id,
             "thread_id": "foreign-thread",
-            "system": "sdk-v2-demo",
+            "system": "sdk-demo",
             "release": release,
             "program": "bg-worker"
         }),
@@ -1080,7 +1080,7 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
         reqwest::Method::POST,
         "/api/v1/sessions/send",
         json!({
-            "system": "sdk-v2-demo",
+            "system": "sdk-demo",
             "program": "coordinator",
             "text": "execute full kernel sdk verification"
         }),
@@ -1101,7 +1101,7 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
 
     // Verify describe & schema + jsonschema rejection.
     let desc = unwrap_tool_ok(&results["c_describe"]);
-    assert_eq!(desc["protocol"], "nofy.kernel/v2", "{desc}");
+    assert_eq!(desc["protocol"], "nofy.kernel", "{desc}");
     assert_eq!(desc["attached_targets"], json!(["sub_worker"]));
     assert_eq!(desc["background_targets"], json!(["bg-worker"]));
 

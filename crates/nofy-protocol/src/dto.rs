@@ -1,4 +1,4 @@
-//! Strongly typed `nofy.kernel/v2` input/output DTOs and compact schema primitives.
+//! Strongly typed `nofy.kernel` input/output DTOs and compact schema primitives.
 //!
 //! All DTOs use native JSON fields (zero `*_json` stringified carriers), flat top-level
 //! parameters (zero `target: {kind, ...}` wrappers), and compact opaque object placeholders

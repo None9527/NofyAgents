@@ -1,8 +1,8 @@
-//! Single Code-First registry of the 43 SDK / 41 MCP `nofy.kernel/v2` operations
+//! Single Code-First registry of the 43 SDK / 41 MCP `nofy.kernel` operations
 //! and 2 SSE streams.
 
 use crate::{
-    CONTRACT_REVISION, ERROR_CODES, KERNEL_PROTOCOL_V2,
+    CONTRACT_REVISION, ERROR_CODES, KERNEL_PROTOCOL,
     dto::*,
     toolset::{CAP_BUILD, CAP_EVAL, CAP_META, CAP_OPS, CAP_RUN, ToolsetMask},
 };
@@ -21,7 +21,7 @@ pub struct SseStreamSpec {
     pub summary: &'static str,
 }
 
-/// Complete list of SSE streams in `nofy.kernel/v2`.
+/// Complete list of SSE streams in `nofy.kernel`.
 pub const SSE_STREAMS: &[SseStreamSpec] = &[
     SseStreamSpec {
         name: "run.stream",
@@ -41,7 +41,7 @@ pub const SSE_STREAMS: &[SseStreamSpec] = &[
     },
 ];
 
-/// Authoritative Code-First specification for one `nofy.kernel/v2` operation.
+/// Authoritative Code-First specification for one `nofy.kernel` operation.
 #[derive(Clone, Copy, Debug)]
 pub struct OperationSpec {
     pub operation: &'static str,
@@ -925,7 +925,7 @@ pub fn operations_for_mask(
     })
 }
 
-/// Build the complete, self-contained `nofy.kernel/v2` contract export document
+/// Build the complete, self-contained `nofy.kernel` contract export document
 /// served by `nofy contract export` and verified by `scripts/verify-contract.py`.
 pub fn contract_document(mask: ToolsetMask, include_schemas: bool) -> Value {
     let ops: Vec<Value> = operations_for_mask(mask, false)
@@ -953,7 +953,7 @@ pub fn contract_document(mask: ToolsetMask, include_schemas: bool) -> Value {
         .collect();
     let mcp_tools_count = operations_for_mask(mask, true).count();
     json!({
-        "protocol": KERNEL_PROTOCOL_V2,
+        "protocol": KERNEL_PROTOCOL,
         "contract_revision": CONTRACT_REVISION,
         "toolset": mask.canonical_name(),
         "counts": {

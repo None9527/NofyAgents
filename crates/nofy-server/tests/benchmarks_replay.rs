@@ -1856,7 +1856,7 @@ impl BenchServer {
                     "mode": mode,
                     "source": {
                         "document": {
-                            "format": "nofy.deployment/v2",
+                            "format": "nofy.deployment/v1",
                             "system": document,
                             "runtime_sources": []
                         }
@@ -2969,7 +2969,7 @@ async fn run_l4_benchmark() -> SuiteReport {
         "real sandbox required for L4"
     );
 
-    // 1. Create editable project `l4-rsi-app` via Authoring v2 & activate defective baseline (gen 1).
+    // 1. Create editable project `l4-rsi-app` via Authoring & activate defective baseline (gen 1).
     let (st_c, created) = srv
         .api(
             reqwest::Method::POST,

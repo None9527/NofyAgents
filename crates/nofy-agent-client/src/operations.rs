@@ -1,4 +1,4 @@
-//! Single-contract `nofy.kernel/v2` execution engine driven directly by
+//! Single-contract `nofy.kernel` execution engine driven directly by
 //! [`nofy_protocol::OPERATIONS`].
 
 use crate::{
@@ -57,7 +57,7 @@ impl Engine {
         engine
     }
 
-    /// Execute a `nofy.kernel/v2` operation through the active capability mask,
+    /// Execute a `nofy.kernel` operation through the active capability mask,
     /// local JSON Schema validation, automatic UUIDv7 idempotency key issuance,
     /// and 1:1 protocol route dispatch.
     pub async fn execute(&self, operation_name: &str, input: Value) -> Envelope {
@@ -635,7 +635,7 @@ fn build_recovery(code: &str, operation: &str, input: &Value, unconfirmed: bool)
             ),
             "unsupported_protocol" => (
                 "rediscover",
-                "Ensure client and kernel both run nofy.kernel/v2, then call describe.",
+                "Ensure client and kernel both run nofy.kernel, then call describe.",
             ),
             "not_found" => (
                 "discover_identity",

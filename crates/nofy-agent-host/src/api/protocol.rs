@@ -1,5 +1,5 @@
 //! Protocol discovery (`GET /api/v1/protocol`), schema lookup (`POST /api/v1/schema`),
-//! and canonical decimal event cursor parsing for `nofy.kernel/v2`.
+//! and canonical decimal event cursor parsing for `nofy.kernel`.
 
 use super::*;
 use nofy_protocol::{ExactU64, SchemaInput, ToolsetMask, capability_name};
@@ -282,9 +282,9 @@ mod tests {
     }
 
     #[test]
-    fn discovery_describes_v2_single_track_contract() {
+    fn discovery_describes_single_track_contract() {
         let contract = nofy_protocol::kernel_protocol_value().unwrap();
-        assert_eq!(contract["protocol"], nofy_protocol::KERNEL_PROTOCOL_V2);
+        assert_eq!(contract["protocol"], nofy_protocol::KERNEL_PROTOCOL);
         assert_eq!(contract["transports"], json!(["http-sse"]));
         assert_eq!(contract["events"]["cursor_max"], i64::MAX.to_string());
         assert_eq!(contract["authentication"]["token_in_url"], false);

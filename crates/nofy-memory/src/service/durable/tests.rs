@@ -121,7 +121,7 @@ fn resource_identity_is_deterministic_and_durable_limits_change_identity() {
     let base = NofyMemoryService::new(config.clone()).unwrap();
     let expected = blake3::hash(
         format!(
-            "nofy.memory/v2:{:?}:{:?}:{}:ephemeral",
+            "nofy.memory/v1:{:?}:{:?}:{}:ephemeral",
             config.root,
             config.workspace,
             config.project_id.as_uuid()

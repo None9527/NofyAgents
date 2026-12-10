@@ -8,9 +8,12 @@ fn source() -> Value {
 async fn durable_example_restarts_undo_and_replays_its_receipt_across_actual_host_processes() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("system.json");
-    tokio::fs::write(&file, serde_json::to_vec(&v2(source())).unwrap())
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &file,
+        serde_json::to_vec(&deployment_doc(source())).unwrap(),
+    )
+    .await
+    .unwrap();
     let (server, mut parent) = super::process::binary(dir.path(), &file).await;
     let release = publish_doc(&server, source()).await["release"]
         .as_str()
@@ -316,9 +319,12 @@ async fn shipped_system_file_keeps_real_notes_after_hard_restart_and_rejects_imp
  {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("memory-system.json");
-    tokio::fs::write(&file, serde_json::to_vec(&v2(source())).unwrap())
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &file,
+        serde_json::to_vec(&deployment_doc(source())).unwrap(),
+    )
+    .await
+    .unwrap();
     let (server, mut parent) = super::process::binary(dir.path(), &file).await;
     let release = publish_doc(&server, source()).await["release"]
         .as_str()

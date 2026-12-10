@@ -25,12 +25,12 @@ impl CommitFence {
         let path = lifecycle.join("commit.lock");
         storage::atomic(&path, b"", 0o600, false)?;
         let protocol = lifecycle.join("commit-protocol.json");
-        if protocol.exists() && storage::read(&protocol, 128)? == b"\"nofy.loader-commit/v1\"" {
+        if protocol.exists() && storage::read(&protocol, 128)? == b"\"nofy.loader-commit/v0\"" {
             let _use = lifecycle::maintenance_file(&lifecycle.join("lease.lock"))?;
             let _commit = acquire(&path, true)?;
-            storage::atomic(&protocol, b"\"nofy.loader-commit/v2\"", 0o600, true)?;
+            storage::atomic(&protocol, b"\"nofy.loader-commit/v1\"", 0o600, true)?;
         } else {
-            storage::atomic(&protocol, b"\"nofy.loader-commit/v2\"", 0o600, false)?;
+            storage::atomic(&protocol, b"\"nofy.loader-commit/v1\"", 0o600, false)?;
         }
         Ok(Self { path })
     }

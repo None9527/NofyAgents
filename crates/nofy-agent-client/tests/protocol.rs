@@ -450,13 +450,13 @@ async fn sse_streams_read_events_without_encoding_exact() {
 }
 
 #[tokio::test]
-async fn describe_enforces_v2_protocol_and_offline_package_init_and_schema_work() {
+async fn describe_enforces_kernel_protocol_and_offline_package_init_and_schema_work() {
     let server = serve(axum::Router::new().route(
         "/api/v1/protocol",
         axum::routing::get(
             |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
                 axum::Json(json!({
-                    "protocol": KERNEL_PROTOCOL_V2,
+                    "protocol": KERNEL_PROTOCOL,
                     "contract_revision": CONTRACT_REVISION,
                     "seen_toolset": q.get("toolset"),
                     "scopes": ["read", "execute"],
@@ -470,7 +470,7 @@ async fn describe_enforces_v2_protocol_and_offline_package_init_and_schema_work(
         .with_toolset(ToolsetMask::RUN);
     let described = engine.execute("describe", json!({})).await;
     assert!(!described.is_error(), "{described:?}");
-    assert_eq!(described.data["protocol"], KERNEL_PROTOCOL_V2);
+    assert_eq!(described.data["protocol"], KERNEL_PROTOCOL);
     assert_eq!(described.data["toolset"], "run");
     assert_eq!(described.data["seen_toolset"], "run");
     assert_eq!(described.data["operations"].as_array().unwrap().len(), 13);

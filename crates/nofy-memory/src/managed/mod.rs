@@ -247,7 +247,7 @@ fn schema() -> Value {
 #[async_trait::async_trait]
 impl MemoryProvider for Provider {
     fn identity(&self) -> &str {
-        "nofy.kernel.memory/v2"
+        "nofy.kernel.memory/v1"
     }
 
     fn schema(&self) -> Value {

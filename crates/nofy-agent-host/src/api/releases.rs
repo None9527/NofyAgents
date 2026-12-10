@@ -1,4 +1,4 @@
-//! Release lifecycle routes for `nofy.kernel/v2`:
+//! Release lifecycle routes for `nofy.kernel`:
 //! `POST /api/v1/releases/check`, `POST /api/v1/releases/deploy`,
 //! `GET /api/v1/releases`, and `GET /api/v1/releases/{release}`.
 

@@ -34,7 +34,7 @@ flowchart LR
 
 ## 当前依据与职责
 
-现有 [API](../../crates/nofy-agent-host/src/api.rs) 与[运行 API](../../crates/nofy-agent-host/src/api/runs.rs) 已提供 `nofy.kernel/v2` 控制面与运行生命周期；常驻守护入口已独立至 [nofy-server/src/main.rs](../../crates/nofy-server/src/main.rs)（`nofyd`），微内核库 `nofy-agent-host` 保持纯库边界。
+现有 [API](../../crates/nofy-agent-host/src/api.rs) 与[运行 API](../../crates/nofy-agent-host/src/api/runs.rs) 已提供 `nofy.kernel` 控制面与运行生命周期；常驻守护入口已独立至 [nofy-server/src/main.rs](../../crates/nofy-server/src/main.rs)（`nofyd`），微内核库 `nofy-agent-host` 保持纯库边界。
 
 [已交付的 MCP HTTP 工具源](mcp-http-tools.md) 负责框架 Agent 调用外部 MCP 服务。本方案增加 MCP Server，供外部 Agent 开发和控制本内核中的 Agent。这两个方向独立命名、共享既有权限边界。
 
@@ -46,7 +46,7 @@ flowchart LR
 | 契约 | 一份版本化操作目录描述名称、输入/输出 Schema、作用域提示和 HTTP 映射；CLI、MCP、文档共用，并用真实 API 契约测试防止漂移 |
 | 动态能力 | 从内核读取工厂、配置 Schema 和依赖槽；新增普通工具/Prompt/Hook/预设沿声明装载，不为每套 Agent 新增 Rust 命令或分支 |
 | 会话模块化 | 拟新增 SessionPolicy 与 Agent.session_policy，规则/纯源码返回建议，原内核执行一致性检查；存储复用 resource.runtime_store，策略首期在轮次间静止边界显式切换 |
-| 项目格式 | 沿用可移植声明与 `nofy.deployment/v2`；本地项目渲染及源码打包抽为通用工具，pi/coding 共用 |
+| 项目格式 | 沿用可移植声明与 `nofy.deployment/v1`；本地项目渲染及源码打包抽为通用工具，pi/coding 共用 |
 | 凭据 | CLI/stdio 用环境变量或显式私有凭据文件；HTTP 桥接转交调用者凭据，不用固定管理员令牌替所有人调用；业务凭据只展示引用 |
 
 Codex 官方说明支持 stdio 和 Streamable HTTP，并可通过 `env_vars` 转交环境变量。对接配置以[官方 MCP 文档](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)为依据，不修改用户当前 Codex 配置。
@@ -90,7 +90,7 @@ MCP build/pack 接收可移植文件集合或受控源码制品句柄及显式�
 
 ## 协议语义
 
-协议标识 `nofy.kernel/v1`；操作目录新增只读发现入口，既有领域 API 沿用其请求和回执。操作 Schema 与当前 Rust DTO 逐项对照，工厂 Schema 直接来自实际 registry。源码工程接口已注册，统一记入实际源码路由索引。
+协议标识 `nofy.kernel`；操作目录新增只读发现入口，既有领域 API 沿用其请求和回执。操作 Schema 与当前 Rust DTO 逐项对照，工厂 Schema 直接来自实际 registry。源码工程接口已注册，统一记入实际源码路由索引。
 
 CLI 与 MCP 共用一个适配器结果对象，原 API 的数组/null 等结果放入 data；MCP structuredContent 始终为对象。
 

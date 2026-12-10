@@ -415,7 +415,11 @@ async fn real_cli_recovers_prepared_read_only_store_then_replays_after_another_r
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let doc = source(&dir.path().join("external"));
     let file = dir.path().join("system.json");
-    std::fs::write(&file, serde_json::to_vec(&v2(doc.clone())).unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&deployment_doc(doc.clone())).unwrap(),
+    )
+    .unwrap();
     let (server, mut child) = super::process::binary(dir.path(), &file).await;
     let release = publish_doc(&server, doc).await["release"]
         .as_str()

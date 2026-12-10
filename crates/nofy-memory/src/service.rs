@@ -1519,7 +1519,7 @@ impl NofyMemoryService {
             .unwrap_or_else(|| "ephemeral".to_owned());
         blake3::hash(
             format!(
-                "nofy.memory/v2:{:?}:{:?}:{}:{undo}",
+                "nofy.memory/v1:{:?}:{:?}:{}:{undo}",
                 self.config.root,
                 self.config.workspace,
                 self.config.project_id.as_uuid()

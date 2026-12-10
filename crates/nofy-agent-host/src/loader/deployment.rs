@@ -1,45 +1,44 @@
-//! Single-track `nofy.deployment/v2` deployment envelope parsing and preparation.
+//! Single-track `nofy.deployment/v1` deployment envelope parsing and preparation.
 
 use super::{images::ImageManifest, *};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-fn deserialize_v2_format<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+fn deserialize_deployment_format<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = String::deserialize(deserializer)?;
-    if value == nofy_protocol::DEPLOYMENT_FORMAT_V2 {
+    if value == nofy_protocol::DEPLOYMENT_FORMAT {
         Ok(value)
     } else {
         Err(serde::de::Error::invalid_value(
             serde::de::Unexpected::Str(&value),
-            &nofy_protocol::DEPLOYMENT_FORMAT_V2,
+            &nofy_protocol::DEPLOYMENT_FORMAT,
         ))
     }
 }
 
-/// Canonical `nofy.deployment/v2` deployment envelope.
+/// Canonical `nofy.deployment/v1` deployment envelope.
 ///
-/// Legacy raw `SystemFile` and `nofy.deployment/v1` embedded-image envelopes
-/// are no longer accepted.
+/// Raw `SystemFile` and embedded-image envelopes are not accepted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentFile {
-    #[serde(deserialize_with = "deserialize_v2_format")]
+    #[serde(deserialize_with = "deserialize_deployment_format")]
     pub format: String,
     pub system: SystemFile,
     pub runtime_sources: Vec<super::sources::AcquireImage>,
 }
 
-/// Type alias retained for callers naming the sourced v2 deployment envelope.
+/// Type alias retained for callers naming the sourced deployment envelope.
 pub type SourcedDeployment = DeploymentFile;
 
 impl DeploymentFile {
-    /// Wrap a [`SystemFile`] in a `nofy.deployment/v2` envelope with no external runtime sources.
+    /// Wrap a [`SystemFile`] in a `nofy.deployment/v1` envelope with no external runtime sources.
     pub fn from_system(system: SystemFile) -> Self {
         Self {
-            format: nofy_protocol::DEPLOYMENT_FORMAT_V2.into(),
+            format: nofy_protocol::DEPLOYMENT_FORMAT.into(),
             system,
             runtime_sources: Vec::new(),
         }
@@ -85,7 +84,7 @@ impl DeploymentFile {
     }
 
     fn preflight(&self, store: &super::sources::SourceStore) -> Result<()> {
-        if self.format != nofy_protocol::DEPLOYMENT_FORMAT_V2 || self.runtime_sources.len() > 16 {
+        if self.format != nofy_protocol::DEPLOYMENT_FORMAT || self.runtime_sources.len() > 16 {
             return Err(HostError::Invalid(
                 "invalid sourced deployment format/count".into(),
             ));
@@ -169,7 +168,7 @@ impl Loader {
                 ));
             }
             Ok(DeploymentFile {
-                format: nofy_protocol::DEPLOYMENT_FORMAT_V2.into(),
+                format: nofy_protocol::DEPLOYMENT_FORMAT.into(),
                 system: SystemFile::Locked(bundle),
                 runtime_sources,
             })

@@ -421,13 +421,13 @@ async fn expired_receipts_cannot_delete_readmitted_objects_and_v1_bootstrap_is_b
     drop(host);
     std::fs::write(
         dir.path().join("loader/lifecycle/commit-protocol.json"),
-        b"\"nofy.loader-commit/v1\"",
+        b"\"nofy.loader-commit/v0\"",
     )
     .unwrap();
     let reopened = ready(dir.path()).await;
     assert_eq!(
         std::fs::read(dir.path().join("loader/lifecycle/commit-protocol.json")).unwrap(),
-        b"\"nofy.loader-commit/v2\""
+        b"\"nofy.loader-commit/v1\""
     );
     assert!(reopened.loader.artifacts.get(&digest).is_ok());
     assert_eq!(reopened.loader.unload.status().unwrap().revision, 65);
@@ -517,7 +517,7 @@ async fn v1_cache_pending_can_still_reopen_and_use_its_original_recovery_api() {
     std::fs::remove_file(dir.path().join("loader/lifecycle/objects/barrier.json")).unwrap();
     std::fs::write(
         dir.path().join("loader/lifecycle/commit-protocol.json"),
-        b"\"nofy.loader-commit/v1\"",
+        b"\"nofy.loader-commit/v0\"",
     )
     .unwrap();
     let reopened = ready(dir.path()).await;
