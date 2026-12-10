@@ -52,7 +52,7 @@ def read_file(workspace, args, schema):
 
 
 def expected(args, nullable=False):
-    value = args['expected_sha256']
+    value = args.get('expected_sha256')
     if nullable and value is None:
         return None
     if type(value) is not str or re.fullmatch('[0-9a-f]{64}', value) is None:

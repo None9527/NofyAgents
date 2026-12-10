@@ -129,15 +129,14 @@
     "write_file": {
       "contract": {
         "name": "write_file",
-        "description": "Atomically publish UTF-8 text. expected_sha256 is mandatory: null creates only; an exact digest permits replacement. Parent directories must exist. Always inspect ok; a completed root is not proof of a successful file operation.",
+        "description": "Atomically publish UTF-8 text. Omit expected_sha256 for create-only (returns conflict if the file exists); provide the existing file's exact 64-hex SHA-256 to atomically replace it. Parent directories must exist. Always inspect ok; a completed root is not proof of a successful file operation.",
         "effect": "non_idempotent",
         "input_schema": {
           "type": "object",
           "additionalProperties": false,
           "required": [
             "path",
-            "content",
-            "expected_sha256"
+            "content"
           ],
           "properties": {
             "path": {
@@ -150,15 +149,9 @@
               "maxLength": 262144
             },
             "expected_sha256": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{64}$"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Omit to create a new file only (fails with conflict if the file exists); provide the existing file's exact 64-hex SHA-256 to atomically replace it."
             }
           }
         },

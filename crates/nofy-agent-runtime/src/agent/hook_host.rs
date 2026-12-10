@@ -477,9 +477,10 @@ impl AgentHost<'_> {
         self.state.in_flight = None;
         self.state.hook_progress.prepared_tool = None;
         let result_index = self.state.messages.len();
+        let content = json!({"error":reason});
         self.state.messages.push(Message::Tool {
             call_id: call.id.clone(),
-            content: json!({"error":reason}),
+            content: content.clone(),
             is_error: true,
         });
         self.state.pending_tools.pop_front();
@@ -501,7 +502,13 @@ impl AgentHost<'_> {
             )?;
         }
         crate::mailbox::finish_user_command(&mut self.state, &call.id, true)?;
-        self.commit().await
+        self.commit().await?;
+        self.emit(RunEvent::ToolCompleted {
+            call_id: call.id.clone(),
+            result: content,
+            is_error: true,
+        })
+        .await
     }
     pub(super) async fn context_revisions(&self) -> Result<Vec<Option<String>>, Error> {
         let mut revisions = Vec::with_capacity(self.agent.context_sources.len());

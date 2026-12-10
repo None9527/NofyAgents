@@ -602,7 +602,7 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
         &release,
         "files-create",
         "write_file",
-        json!({"path":"created.txt","content":"first\r\n","expected_sha256":null}),
+        json!({"path":"created.txt","content":"first\r\n"}),
     )
     .await;
     assert_eq!(paused["status"], "paused", "{paused}");
@@ -660,6 +660,29 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
     assert_eq!(conflict["ok"], false);
     assert_eq!(conflict["error"]["code"], "conflict");
     assert_eq!(conflict["error"]["effect"], "none");
+    assert_eq!(
+        std::fs::read(project.path().join("created.txt")).unwrap(),
+        b"second\r\n"
+    );
+    let existing_create = file_run(
+        &server,
+        &release,
+        "files-create-existing",
+        "write_file",
+        json!({"path":"created.txt","content":"must not overwrite existing without expected_sha256"}),
+    )
+    .await;
+    assert_eq!(existing_create["status"], "paused", "{existing_create}");
+    let create_conflict = output(&approve(&server, "files-create-existing").await);
+    assert_eq!(create_conflict["ok"], false, "{create_conflict}");
+    assert_eq!(
+        create_conflict["error"]["code"], "conflict",
+        "{create_conflict}"
+    );
+    assert_eq!(
+        create_conflict["error"]["effect"], "none",
+        "{create_conflict}"
+    );
     assert_eq!(
         std::fs::read(project.path().join("created.txt")).unwrap(),
         b"second\r\n"

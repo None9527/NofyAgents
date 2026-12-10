@@ -594,3 +594,494 @@ async fn consecutive_malformed_tool_calls_trip_repeat_circuit_breaker() {
             .contains("consecutive malformed tool calls")
     );
 }
+
+#[derive(Default)]
+struct RecordingEventSink(std::sync::Mutex<Vec<nofy_agent_runtime::events::RunEvent>>);
+
+#[async_trait::async_trait]
+impl nofy_agent_runtime::events::EventSink for RecordingEventSink {
+    async fn record(
+        &self,
+        _: nofy_agent_runtime::events::EventScope,
+        event: nofy_agent_runtime::events::RunEvent,
+    ) -> Result<(), Error> {
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+struct WriteFileContractTool {
+    calls: Arc<AtomicUsize>,
+    seen: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Tool for WriteFileContractTool {
+    type Args = Value;
+    type Output = Value;
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("write_file").unwrap()
+    }
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+        let mut d = ToolDescription::new("write_file", "write UTF-8 text atomically");
+        d.arguments_schema = Some(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "content"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                },
+                "content": {
+                    "type": "string",
+                    "maxLength": 262144
+                },
+                "expected_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                }
+            }
+        }));
+        d
+    }
+    async fn run(
+        &self,
+        _: ToolCallContext,
+        args: Value,
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(args.clone());
+        Ok(json!({"ok": true, "path": args["path"]}))
+    }
+}
+
+struct WriteFileSequenceModel {
+    calls: Arc<AtomicUsize>,
+    payloads: Vec<Value>,
+}
+
+#[async_trait::async_trait]
+impl Model for WriteFileSequenceModel {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(args) = self.payloads.get(idx) {
+            return Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: format!("wf-{idx}"),
+                    name: "write_file".into(),
+                    arguments: args.clone(),
+                }],
+                ..Default::default()
+            });
+        }
+        Ok(ModelResponse {
+            output: "done".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn write_file_optional_sha256_contract_coercion_and_validation_telemetry() {
+    use nofy_agent_runtime::events::{EventSinkBinding, RunEvent};
+
+    let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let payloads = vec![
+        // 1. Omitted optional expected_sha256 (XML/Qwen & JSON new file).
+        json!({"path": "new.txt", "content": "hello"}),
+        // 2. Explicit null optional expected_sha256 (OpenAI/Claude new file).
+        json!({"path": "new-null.txt", "content": "world", "expected_sha256": null}),
+        // 3. Valid 64-hex lowercase SHA-256 replacement.
+        json!({"path": "replace.txt", "content": "v2", "expected_sha256": valid_sha}),
+        // 4a. Invalid string "None" must NEVER be coerced to null.
+        json!({"path": "bad-none.txt", "content": "x", "expected_sha256": "None"}),
+        // 4b. Invalid string "invalid" must be rejected with error telemetry.
+        json!({"path": "bad-invalid.txt", "content": "y", "expected_sha256": "invalid"}),
+    ];
+
+    for mode in [ToolArgumentCoercion::Safe, ToolArgumentCoercion::Strict] {
+        let model_calls = Arc::new(AtomicUsize::new(0));
+        let tool_hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut c = Components::default();
+        c.models.insert(
+            "m".into(),
+            Arc::new(WriteFileSequenceModel {
+                calls: model_calls.clone(),
+                payloads: payloads.clone(),
+            }),
+        );
+        c.prompts
+            .insert("p".into(), Arc::new(StaticPrompt("test".into())));
+        let mut t = ToolCatalog::new();
+        t.insert(ToolEntry::typed(WriteFileContractTool {
+            calls: tool_hits.clone(),
+            seen: seen.clone(),
+        }))
+        .unwrap();
+        c.tool_packs.insert("t".into(), t);
+
+        let agent = AgentBuilder::new("write-file-contract")
+            .model("m")
+            .prompt("p")
+            .tools("t")
+            .settings(Settings {
+                tool_argument_coercion: mode,
+                ..Default::default()
+            })
+            .compile(&c)
+            .unwrap();
+
+        let sink = Arc::new(RecordingEventSink::default());
+        let mut ctx = context();
+        ctx.capabilities.insert(EventSinkBinding(sink.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (result, live_events) =
+            tokio::join!(agent.stream(RunInput::new("go"), ctx, tx), async {
+                let mut collected = Vec::new();
+                while let Some(ev) = rx.recv().await {
+                    collected.push(ev);
+                }
+                collected
+            });
+        assert!(matches!(result.unwrap(), RunOutcome::Completed { .. }));
+
+        let sink_events = sink.0.lock().unwrap().clone();
+        for events in [&sink_events, &live_events] {
+            let started_ids: Vec<String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    RunEvent::ToolStarted { call } => Some(call.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            let completed: Vec<(String, Value, bool)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    RunEvent::ToolCompleted {
+                        call_id,
+                        result,
+                        is_error,
+                    } => Some((call_id.clone(), result.clone(), *is_error)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(completed.len(), 5);
+
+            // 1. Omitted expected_sha256 -> passes & dispatches in both modes.
+            assert!(started_ids.contains(&"wf-0".to_string()));
+            assert_eq!(completed[0].0, "wf-0");
+            assert!(!completed[0].2);
+
+            // 2. Explicit null -> dropped & dispatched in Safe; rejected with telemetry in Strict.
+            assert_eq!(completed[1].0, "wf-1");
+            if mode == ToolArgumentCoercion::Safe {
+                assert!(started_ids.contains(&"wf-1".to_string()));
+                assert!(!completed[1].2);
+            } else {
+                assert!(!started_ids.contains(&"wf-1".to_string()));
+                assert!(completed[1].2);
+                let err = completed[1].1["error"].as_str().unwrap();
+                assert!(
+                    err.contains("invalid tool arguments"),
+                    "expected invalid tool arguments for Strict null, got: {err}"
+                );
+            }
+
+            // 3. Valid 64-hex SHA-256 -> passes & dispatches in both modes.
+            assert!(started_ids.contains(&"wf-2".to_string()));
+            assert_eq!(completed[2].0, "wf-2");
+            assert!(!completed[2].2);
+
+            // 4. Invalid strings "None" and "invalid" -> rejected with ToolCompleted(is_error: true).
+            for (idx, call_id) in [(3usize, "wf-3"), (4usize, "wf-4")] {
+                assert!(!started_ids.contains(&call_id.to_string()));
+                assert_eq!(completed[idx].0, call_id);
+                assert!(completed[idx].2);
+                let err = completed[idx].1["error"].as_str().unwrap();
+                assert!(
+                    err.contains("invalid tool arguments"),
+                    "expected invalid tool arguments for {call_id}, got: {err}"
+                );
+                assert!(
+                    err.contains("expected_sha256"),
+                    "expected field path expected_sha256 for {call_id}, got: {err}"
+                );
+            }
+        }
+
+        let dispatched = seen.lock().unwrap();
+        if mode == ToolArgumentCoercion::Safe {
+            assert_eq!(tool_hits.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                dispatched[0],
+                json!({"path": "new.txt", "content": "hello"})
+            );
+            assert_eq!(
+                dispatched[1],
+                json!({"path": "new-null.txt", "content": "world"})
+            );
+            assert_eq!(
+                dispatched[2],
+                json!({"path": "replace.txt", "content": "v2", "expected_sha256": valid_sha})
+            );
+        } else {
+            assert_eq!(tool_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                dispatched[0],
+                json!({"path": "new.txt", "content": "hello"})
+            );
+            assert_eq!(
+                dispatched[1],
+                json!({"path": "replace.txt", "content": "v2", "expected_sha256": valid_sha})
+            );
+        }
+    }
+}
+
+struct AllRejectionSourcesModel(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Model for AllRejectionSourcesModel {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        let turn = self.0.fetch_add(1, Ordering::SeqCst);
+        match turn {
+            0 => {
+                let mut malformed = std::collections::BTreeMap::new();
+                malformed.insert(
+                    "rej-parse".into(),
+                    ToolCallParseError {
+                        message: "unexpected EOF".into(),
+                        line: Some(1),
+                        column: Some(8),
+                        raw_excerpt: Some("{\"path\":".into()),
+                    },
+                );
+                Ok(ModelResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "rej-parse".into(),
+                        name: "write_file".into(),
+                        arguments: json!({}),
+                    }],
+                    malformed_tool_calls: malformed,
+                    ..Default::default()
+                })
+            }
+            1 => Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "rej-hook".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "hook.txt", "content": "a"}),
+                }],
+                ..Default::default()
+            }),
+            2 => Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "rej-validation".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "val.txt", "content": "a", "expected_sha256": "None"}),
+                }],
+                ..Default::default()
+            }),
+            3 => Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "rej-recipe".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "recipe.txt", "content": "a"}),
+                }],
+                ..Default::default()
+            }),
+            4 => Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "rej-policy".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "policy.txt", "content": "a"}),
+                }],
+                ..Default::default()
+            }),
+            _ => Ok(ModelResponse {
+                output: "all-rejected".into(),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+struct DenyHookPath;
+
+#[async_trait::async_trait]
+impl nofy_agent_runtime::hooks::HookHandler for DenyHookPath {
+    async fn handle(
+        &self,
+        event: &nofy_agent_runtime::hooks::HookEvent,
+        _: &RunContext,
+    ) -> Result<nofy_agent_runtime::hooks::HookDecision, Error> {
+        if event.payload["call"]["arguments"]["path"] == "hook.txt" {
+            return Ok(nofy_agent_runtime::hooks::HookDecision::Deny {
+                reason: "denied by before_tool hook".into(),
+            });
+        }
+        Ok(nofy_agent_runtime::hooks::HookDecision::Continue)
+    }
+}
+
+struct RejectRecipePath;
+
+impl AgentStage for RejectRecipePath {
+    fn supports(&self, boundary: Boundary) -> bool {
+        boundary == Boundary::BeforeTool
+    }
+    fn evaluate(&self, input: &StageInput<'_>, _: &RunContext) -> Result<StageEffect, Error> {
+        if input
+            .call
+            .is_some_and(|call| call.arguments["path"] == "recipe.txt")
+        {
+            return Ok(StageEffect {
+                action: StageAction::RejectTool {
+                    reason: "rejected by recipe stage".into(),
+                },
+                ..Default::default()
+            });
+        }
+        Ok(StageEffect::default())
+    }
+}
+
+struct DenyPolicyPath;
+
+#[async_trait::async_trait]
+impl Policy for DenyPolicyPath {
+    async fn admit(
+        &self,
+        call: &ToolCall,
+        _: &RunState,
+        _: &RunContext,
+    ) -> Result<Admission, Error> {
+        if call.arguments["path"] == "policy.txt" {
+            return Ok(Admission::Deny("denied by admission policy".into()));
+        }
+        Ok(Admission::Allow)
+    }
+}
+
+#[tokio::test]
+async fn reject_hook_tool_emits_error_tool_completed_across_all_rejection_sources() {
+    use nofy_agent_runtime::events::{EventSinkBinding, RunEvent};
+    use nofy_agent_runtime::hooks::{
+        EventCatalog, FailurePolicy, HookBus, HookRegistration, HookRule,
+    };
+
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let tool_hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut c = Components::default();
+    c.models.insert(
+        "m".into(),
+        Arc::new(AllRejectionSourcesModel(model_calls.clone())),
+    );
+    c.prompts
+        .insert("p".into(), Arc::new(StaticPrompt("test".into())));
+    let mut t = ToolCatalog::new();
+    t.insert(ToolEntry::typed(WriteFileContractTool {
+        calls: tool_hits.clone(),
+        seen,
+    }))
+    .unwrap();
+    c.tool_packs.insert("t".into(), t);
+    c.policies.insert("pol".into(), Arc::new(DenyPolicyPath));
+
+    let bus = HookBus::new(
+        EventCatalog::runtime(),
+        vec![Arc::new(
+            HookRegistration::new(
+                "deny-hook-path".into(),
+                EventCatalog::runtime().get("before_tool").unwrap().clone(),
+                HookRule {
+                    event: "before_tool".into(),
+                    priority: 0,
+                    timeout_ms: 1000,
+                    failure: FailurePolicy::Closed,
+                    matches: None,
+                },
+                Arc::new(DenyHookPath),
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+
+    let recipe = Arc::new(
+        RuntimeRecipe::new(
+            "reject-recipe-1",
+            vec![StageBinding {
+                name: "reject-path".into(),
+                at: Boundary::BeforeTool,
+                stage: Arc::new(RejectRecipePath),
+            }],
+        )
+        .unwrap(),
+    );
+
+    let agent = AgentBuilder::new("reject-telemetry")
+        .model("m")
+        .prompt("p")
+        .tools("t")
+        .policy("pol")
+        .compile(&c)
+        .unwrap()
+        .with_hooks(bus)
+        .with_recipe(recipe)
+        .unwrap()
+        .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+
+    let sink = Arc::new(RecordingEventSink::default());
+    let mut ctx = context();
+    ctx.capabilities.insert(EventSinkBinding(sink.clone()));
+    let RunOutcome::Completed { output, .. } =
+        agent.invoke(RunInput::new("go"), ctx).await.unwrap()
+    else {
+        panic!("expected completion")
+    };
+    assert_eq!(output, "all-rejected");
+    assert_eq!(tool_hits.load(Ordering::SeqCst), 0);
+
+    let events = sink.0.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RunEvent::ToolStarted { .. })),
+        "rejected tool calls must never emit ToolStarted"
+    );
+    let completed: Vec<(String, String, bool)> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::ToolCompleted {
+                call_id,
+                result,
+                is_error,
+            } => Some((
+                call_id.clone(),
+                result["error"].as_str().unwrap_or_default().to_string(),
+                *is_error,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 5);
+    assert_eq!(completed[0].0, "rej-parse");
+    assert!(completed[0].2);
+    assert!(completed[0].1.contains("malformed tool arguments"));
+    assert_eq!(completed[1].0, "rej-hook");
+    assert!(completed[1].2);
+    assert_eq!(completed[1].1, "denied by before_tool hook");
+    assert_eq!(completed[2].0, "rej-validation");
+    assert!(completed[2].2);
+    assert!(completed[2].1.contains("invalid tool arguments"));
+    assert_eq!(completed[3].0, "rej-recipe");
+    assert!(completed[3].2);
+    assert_eq!(completed[3].1, "rejected by recipe stage");
+    assert_eq!(completed[4].0, "rej-policy");
+    assert!(completed[4].2);
+    assert_eq!(completed[4].1, "denied by admission policy");
+}

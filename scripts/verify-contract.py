@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the single Code-First `nofy.kernel/v2` contract across all layers.
 
-Enforces 4 structural gates:
+Enforces 5 structural gates:
 1. Zero orphan routes: Axum routes mounted across `nofy-agent-host`, `nofy-server`
    extensions, and `nofy-agent-eval` must match `nofy-protocol` `OperationSpec` (43)
    + `SSE_STREAMS` (2) 1:1, allowing only explicit infrastructure probes (`/healthz`).
@@ -13,6 +13,10 @@ Enforces 4 structural gates:
 4. Single-track anti-regression ban: forbids retired JSON mirror copies, retired
    crates/paths, `EventEncoding::Exact`, legacy `*_json` contract carriers, and
    legacy `agent.*` / `draft.*` / `work.*` / `system.*` / `tool.sdk_*` identifiers.
+5. Tool `input_schema` anti-pattern ban: forbids any LLM tool parameter across
+   `modules/**/manifest.json`, `modules/**/module.json`, `presets/**/preset.json`,
+   and `nofy-protocol` operations from being simultaneously `required` and nullable
+   (`type` containing `"null"`, `anyOf`/`oneOf` containing `{"type":"null"}`, etc.).
 """
 from __future__ import annotations
 
@@ -113,6 +117,12 @@ SINGLE_TRACK_PREFIX_SCAN_ROOTS: tuple[str, ...] = (
     "crates/nofy-agent-client/src",
     "crates/nofy-cli/src",
     "crates/nofy-server/src/extensions/kernel_sdk.rs",
+)
+
+TOOL_SCHEMA_SCAN_GLOBS: tuple[tuple[str, str], ...] = (
+    ("modules", "manifest.json"),
+    ("modules", "module.json"),
+    ("presets", "preset.json"),
 )
 
 PARAM_RE = re.compile(r"\{[^/}]+\}")
@@ -659,6 +669,217 @@ def verify_single_track(root: Path, contract: dict, problems: list[str]) -> None
                 problems.append(f"single-track: presets/omni/preset.json still references `{banned}`")
 
 
+def _resolve_local_ref(ref: str, root_schema: dict) -> object | None:
+    if not ref.startswith("#/"):
+        return None
+    cur: object = root_schema
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _schema_allows_null(
+    schema: object,
+    root_schema: dict,
+    seen_refs: frozenset[str] = frozenset(),
+) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in seen_refs:
+        target = _resolve_local_ref(ref, root_schema)
+        if target is not None and _schema_allows_null(
+            target, root_schema, seen_refs | {ref}
+        ):
+            return True
+    schema_type = schema.get("type")
+    if schema_type == "null" or (
+        isinstance(schema_type, list) and "null" in schema_type
+    ):
+        return True
+    if "const" in schema and schema["const"] is None:
+        return True
+    enum = schema.get("enum")
+    if isinstance(enum, list) and any(item is None for item in enum):
+        return True
+    for combinator in ("anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list) and any(
+            _schema_allows_null(branch, root_schema, seen_refs)
+            for branch in branches
+        ):
+            return True
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list) and all_of and all(
+        _schema_allows_null(branch, root_schema, seen_refs)
+        for branch in all_of
+    ):
+        return True
+    return False
+
+
+def _scan_schema_for_required_nullable(
+    node: object,
+    root_schema: dict,
+    owner: str,
+    prefix: str,
+    problems: list[str],
+    inherited_props: dict[str, object] | None = None,
+) -> None:
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            _scan_schema_for_required_nullable(
+                item, root_schema, owner, f"{prefix}[{idx}]", problems
+            )
+        return
+    if not isinstance(node, dict):
+        return
+
+    raw_props = node.get("properties")
+    local_props: dict[str, object] = (
+        {str(k): v for k, v in raw_props.items()}
+        if isinstance(raw_props, dict)
+        else {}
+    )
+    effective_props: dict[str, object] = dict(inherited_props or {})
+    effective_props.update(local_props)
+
+    all_of = node.get("allOf")
+    if isinstance(all_of, list):
+        for branch in all_of:
+            if (
+                isinstance(branch, dict)
+                and "if" not in branch
+                and isinstance(branch.get("properties"), dict)
+            ):
+                for prop_name, prop_schema in branch["properties"].items():
+                    effective_props.setdefault(str(prop_name), prop_schema)
+
+    required = node.get("required")
+    if isinstance(required, list) and effective_props:
+        for field in required:
+            if isinstance(field, str) and field in effective_props:
+                if _schema_allows_null(effective_props[field], root_schema):
+                    full_name = f"{prefix}.{field}" if prefix else field
+                    problems.append(
+                        f"tool-schema: {owner} property `{full_name}` is both `required` and nullable "
+                        f"(make optional fields non-required instead of required+null)"
+                    )
+
+    for prop_name, prop_schema in local_props.items():
+        full_name = f"{prefix}.{prop_name}" if prefix else prop_name
+        _scan_schema_for_required_nullable(
+            prop_schema, root_schema, owner, full_name, problems
+        )
+
+    for container_key in ("$defs", "definitions"):
+        defs = node.get(container_key)
+        if isinstance(defs, dict):
+            for def_name, def_schema in defs.items():
+                _scan_schema_for_required_nullable(
+                    def_schema, root_schema, owner, f"{prefix}#{def_name}", problems
+                )
+
+    for combinator in ("oneOf", "anyOf", "allOf"):
+        variants = node.get(combinator)
+        if isinstance(variants, list):
+            for idx, variant in enumerate(variants):
+                _scan_schema_for_required_nullable(
+                    variant,
+                    root_schema,
+                    owner,
+                    f"{prefix}[{combinator}:{idx}]",
+                    problems,
+                    inherited_props=effective_props,
+                )
+
+    for branch_key in ("then", "else"):
+        branch = node.get(branch_key)
+        if isinstance(branch, dict):
+            _scan_schema_for_required_nullable(
+                branch,
+                root_schema,
+                owner,
+                f"{prefix}[{branch_key}]",
+                problems,
+                inherited_props=effective_props,
+            )
+
+    if "items" in node:
+        _scan_schema_for_required_nullable(
+            node["items"], root_schema, owner, f"{prefix}[]", problems
+        )
+    if isinstance(node.get("prefixItems"), list):
+        for idx, item in enumerate(node["prefixItems"]):
+            _scan_schema_for_required_nullable(
+                item, root_schema, owner, f"{prefix}[{idx}]", problems
+            )
+    if isinstance(node.get("additionalProperties"), dict):
+        _scan_schema_for_required_nullable(
+            node["additionalProperties"], root_schema, owner, f"{prefix}.*", problems
+        )
+
+
+def _iter_input_schemas(
+    node: object, path: str = ""
+) -> list[tuple[str, str | None, dict]]:
+    found: list[tuple[str, str | None, dict]] = []
+    if isinstance(node, dict):
+        tool_name = node.get("name") if isinstance(node.get("name"), str) else None
+        for key, value in node.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if key == "input_schema" and isinstance(value, dict):
+                found.append((child_path, tool_name, value))
+                continue
+            found.extend(_iter_input_schemas(value, child_path))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            found.extend(_iter_input_schemas(item, f"{path}[{idx}]"))
+    return found
+
+
+def verify_no_required_nullable_tool_inputs(
+    root: Path, contract: dict, problems: list[str]
+) -> int:
+    """Gate 5: Forbid `required` + nullable parameters in all LLM tool `input_schema`s."""
+    scanned = 0
+    for entry in contract.get("operations", []):
+        schema = entry.get("input_schema")
+        if isinstance(schema, dict):
+            op = str(entry.get("operation", "<unknown>"))
+            _scan_schema_for_required_nullable(
+                schema, schema, f"operation `{op}`", "", problems
+            )
+            scanned += 1
+
+    for base_rel, filename in TOOL_SCHEMA_SCAN_GLOBS:
+        base_dir = root / base_rel
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob(filename)):
+            rel = path.relative_to(root).as_posix()
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                problems.append(f"tool-schema: `{rel}` invalid JSON: {exc}")
+                continue
+            for schema_path, tool_name, schema in _iter_input_schemas(doc):
+                owner = (
+                    f"`{rel}:{schema_path}` ({tool_name})"
+                    if tool_name
+                    else f"`{rel}:{schema_path}`"
+                )
+                _scan_schema_for_required_nullable(
+                    schema, schema, owner, "", problems
+                )
+                scanned += 1
+    return scanned
+
+
 def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict]:
     problems: list[str] = []
     contract = None
@@ -697,6 +918,7 @@ def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict
     err_count = verify_error_codes(root, contract, problems)
     mcp_metrics = verify_mcp_budget(root, contract, problems, require_live_metrics=use_cli and cli_err is None)
     verify_single_track(root, contract, problems)
+    tool_input_schemas = verify_no_required_nullable_tool_inputs(root, contract, problems)
 
     summary = {
         "protocol": contract.get("protocol"),
@@ -705,6 +927,7 @@ def verify_all(root: Path = ROOT, use_cli: bool = True) -> tuple[list[str], dict
         "mcp_tools": len(mcp_tools),
         "streams": len(streams),
         "error_codes": err_count,
+        "tool_input_schemas": tool_input_schemas,
         "mcp_metrics": mcp_metrics,
         **route_summary,
     }
@@ -728,7 +951,7 @@ def main() -> int:
     print(
         f"contract v2 ok: {summary['operations']} SDK ops / {summary['mcp_tools']} MCP tools, "
         f"{summary['streams']} SSE streams, {summary['mounted_routes']} mounted routes, "
-        f"{summary['error_codes']} error codes{metrics_str}"
+        f"{summary['error_codes']} error codes, {summary['tool_input_schemas']} tool input schemas{metrics_str}"
     )
     return 0
 

@@ -311,6 +311,256 @@ class ContractGateTests(unittest.TestCase):
             self.assertTrue(any("profile `run` tools/list payload is 20000 bytes" in p for p in mcp_problems), mcp_problems)
             self.assertTrue(any("profile `full` tools/list payload is 50000 bytes" in p for p in mcp_problems), mcp_problems)
 
+    def test_tool_input_schema_gate_forbids_required_nullable_and_allows_optional_non_null(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Clean schemas across manifest.json, module.json, preset.json, and protocol ops pass.
+            manifest = root / "modules/workspace/files/manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "tools": {
+                            "write_file": {
+                                "contract": {
+                                    "name": "write_file",
+                                    "input_schema": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["path", "content"],
+                                        "properties": {
+                                            "path": {"type": "string"},
+                                            "content": {"type": "string"},
+                                            "expected_sha256": {
+                                                "type": "string",
+                                                "pattern": "^[0-9a-f]{64}$",
+                                            },
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mod_json = root / "modules/demo/pkg/module.json"
+            mod_json.parent.mkdir(parents=True)
+            mod_json.write_text(
+                json.dumps(
+                    {
+                        "modules": [
+                            {
+                                "config": {
+                                    "contract": {
+                                        "name": "demo_tool",
+                                        "input_schema": {
+                                            "type": "object",
+                                            "required": ["id"],
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "note": {"type": ["string", "null"]},
+                                            },
+                                        },
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            preset_json = root / "presets/demo/preset.json"
+            preset_json.parent.mkdir(parents=True)
+            preset_json.write_text(
+                json.dumps(
+                    {
+                        "system": {
+                            "modules": [
+                                {
+                                    "config": {
+                                        "contract": {
+                                            "name": "preset_tool",
+                                            "input_schema": {
+                                                "type": "object",
+                                                "required": ["query"],
+                                                "properties": {
+                                                    "query": {"type": "string"},
+                                                    "limit": {"type": "integer"},
+                                                },
+                                            },
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            clean_contract = {
+                "operations": [
+                    {
+                        "operation": "demo.op",
+                        "input_schema": {
+                            "type": "object",
+                            "required": ["name"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "view": {"enum": ["a", "b", None], "type": "string"},
+                            },
+                        },
+                    }
+                ]
+            }
+            problems: list[str] = []
+            scanned = contract_gate.verify_no_required_nullable_tool_inputs(
+                root, clean_contract, problems
+            )
+            self.assertEqual(problems, [], problems)
+            self.assertEqual(scanned, 4)
+
+            # 2. Required + nullable across manifest.json (anyOf), module.json (type array),
+            #    preset.json (oneOf + nested $ref), and protocol op (enum null) MUST fail.
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "tools": {
+                            "write_file": {
+                                "contract": {
+                                    "name": "write_file",
+                                    "input_schema": {
+                                        "type": "object",
+                                        "required": ["path", "content", "expected_sha256"],
+                                        "properties": {
+                                            "path": {"type": "string"},
+                                            "content": {"type": "string"},
+                                            "expected_sha256": {
+                                                "anyOf": [
+                                                    {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                                                    {"type": "null"},
+                                                ]
+                                            },
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mod_json.write_text(
+                json.dumps(
+                    {
+                        "modules": [
+                            {
+                                "config": {
+                                    "contract": {
+                                        "name": "bad_mod_tool",
+                                        "input_schema": {
+                                            "type": "object",
+                                            "required": ["token"],
+                                            "properties": {
+                                                "token": {"type": ["string", "null"]},
+                                            },
+                                        },
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            preset_json.write_text(
+                json.dumps(
+                    {
+                        "system": {
+                            "modules": [
+                                {
+                                    "config": {
+                                        "contract": {
+                                            "name": "bad_preset_tool",
+                                            "input_schema": {
+                                                "type": "object",
+                                                "$defs": {
+                                                    "NullableInt": {
+                                                        "oneOf": [
+                                                            {"type": "integer"},
+                                                            {"type": "null"},
+                                                        ]
+                                                    }
+                                                },
+                                                "required": ["items"],
+                                                "properties": {
+                                                    "items": {
+                                                        "type": "array",
+                                                        "items": {
+                                                            "type": "object",
+                                                            "required": ["cursor"],
+                                                            "properties": {
+                                                                "cursor": {
+                                                                    "$ref": "#/$defs/NullableInt"
+                                                                }
+                                                            },
+                                                        },
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_contract = {
+                "operations": [
+                    {
+                        "operation": "bad.op",
+                        "input_schema": {
+                            "type": "object",
+                            "required": ["mode"],
+                            "properties": {
+                                "mode": {"enum": ["fast", None]},
+                            },
+                        },
+                    }
+                ]
+            }
+            bad_problems: list[str] = []
+            contract_gate.verify_no_required_nullable_tool_inputs(
+                root, bad_contract, bad_problems
+            )
+            self.assertEqual(len(bad_problems), 4, bad_problems)
+            self.assertTrue(
+                any("write_file" in p and "`expected_sha256`" in p for p in bad_problems),
+                bad_problems,
+            )
+            self.assertTrue(
+                any("bad_mod_tool" in p and "`token`" in p for p in bad_problems),
+                bad_problems,
+            )
+            self.assertTrue(
+                any("bad_preset_tool" in p and "`items[].cursor`" in p for p in bad_problems),
+                bad_problems,
+            )
+            self.assertTrue(
+                any("operation `bad.op`" in p and "`mode`" in p for p in bad_problems),
+                bad_problems,
+            )
+
+    def test_repo_tool_input_schemas_have_zero_required_nullable_params(self):
+        problems: list[str] = []
+        scanned = contract_gate.verify_no_required_nullable_tool_inputs(
+            REPO_ROOT, {"operations": []}, problems
+        )
+        self.assertEqual(problems, [], problems)
+        self.assertGreaterEqual(scanned, 10)
+
 
 class LintRatchetsGateTests(unittest.TestCase):
     def test_classes_include_indexing_slicing_and_zero_baseline(self):
