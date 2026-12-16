@@ -127,6 +127,8 @@
       }
     },
     "write_file": {
+      "atomic_receipt_file": "publish.receipt",
+      "scratch_files": ["publish.receipt"],
       "contract": {
         "name": "write_file",
         "description": "Atomically publish UTF-8 text. Omit expected_sha256 for create-only (returns conflict if the file exists); provide the existing file's exact 64-hex SHA-256 to atomically replace it. Parent directories must exist. Always inspect ok; a completed root is not proof of a successful file operation.",
@@ -232,6 +234,8 @@
       }
     },
     "edit_file": {
+      "atomic_receipt_file": "publish.receipt",
+      "scratch_files": ["publish.receipt"],
       "contract": {
         "name": "edit_file",
         "description": "Apply ordered exact text replacements to a matching file version. Every replacement must occur exactly expected_count times; no fuzzy edits. Always inspect ok; a completed root is not proof of a successful file operation.",

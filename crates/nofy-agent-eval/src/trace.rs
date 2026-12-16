@@ -559,6 +559,7 @@ pub fn score_case_execution(
     let passed = !timed_out && diffs.is_empty() && verifier_ok && !missing_verifier;
 
     CaseExecutionResult {
+        timeout_workspace_files: BTreeMap::new(),
         scoring_version: crate::diagnosis::SCORING_VERSION,
         case_id: case.id.clone(),
         tags: case.tags.clone(),
@@ -1239,6 +1240,7 @@ mod tests {
             CaseExecutionResult {
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
+                timeout_workspace_files: BTreeMap::new(),
                 scoring_version: crate::diagnosis::SCORING_VERSION,
                 run_id: "r-base".into(),
                 business_passed: Some(true),
@@ -1267,6 +1269,7 @@ mod tests {
             CaseExecutionResult {
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
+                timeout_workspace_files: BTreeMap::new(),
                 scoring_version: crate::diagnosis::SCORING_VERSION,
                 run_id: "r-cand".into(),
                 business_passed: Some(true),

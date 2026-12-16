@@ -762,3 +762,145 @@ async fn external_workspace_files_package_loads_and_runs_all_file_tools_with_dur
     stop.cancel();
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelled_l2_edit_preserves_file_and_exactly_one_matching_budget_receipt() {
+    use sha2::{Digest, Sha256};
+    let _serial = IMAGE_RUNS.lock().await;
+    let image = image().await;
+    let private = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let package = tempfile::tempdir().unwrap();
+    let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/workspace/files");
+    for name in ["workspace.py", "manifest.json"] {
+        std::fs::copy(original.join(name), package.path().join(name)).unwrap();
+    }
+    // Two deterministic interruption points around the unmodified edit_file implementation.
+    // A worker paused after publication never writes its usual stdout response.
+    let script = std::fs::read_to_string(original.join("files.py")).unwrap();
+    let (library, _) = script.rsplit_once("if __name__ == '__main__':").unwrap();
+    let barrier = r#"
+if __name__ == '__main__':
+    import time
+    edit = OPERATIONS['edit_file']
+    def interrupted(ws, args, schema):
+        root = Path(os.environ['NOFY_DIRECTORY_WORKSPACE'])
+        after = (root / 'after').exists()
+        if after:
+            result = edit(ws, args, schema)
+        (root / 'ready').touch()
+        time.sleep(20)
+        return result if after else edit(ws, args, schema)
+    OPERATIONS['edit_file'] = interrupted
+    main()
+"#;
+    std::fs::write(
+        package.path().join("files.py"),
+        format!("{library}{barrier}"),
+    )
+    .unwrap();
+    let (kernel, server) = hosted(private.path()).await;
+    let repository = crate::dependencies::Repository::new(kernel.loader()).await;
+    let mut deployment = packed_from(&repository, &image, project.path(), package.path()).await;
+    add_file_entries(&mut deployment["system"]);
+    deployment["system"]["required_policies"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["id"] != "write-approval");
+    let release = publish_doc(&server, deployment).await["release"].clone();
+    let stop = CancellationToken::new();
+    let signal = stop.clone();
+    let worker_kernel = kernel.clone();
+    let worker = tokio::spawn(async move { worker_kernel.run_worker(signal, 2).await.unwrap() });
+    let suite: Value = serde_json::from_str(include_str!(
+        "../../../../../../benchmarks/suites/l2-long-horizon-coding.eval.json"
+    ))
+    .unwrap();
+    let args: Value =
+        serde_json::from_str(include_str!("../../../fixtures/l2-metrics-edit.json")).unwrap();
+    let old = suite["cases"][0]["workspace"]["files"]["pkg/metrics.py"]
+        .as_str()
+        .unwrap();
+    let before = args["expected_sha256"].as_str().unwrap();
+    let after = "8c8d8f8fa68389efa48beb370b60d082324d99c721e8922acd4865811106dba1";
+    assert_eq!(format!("{:x}", Sha256::digest(old)), before);
+    std::fs::create_dir(project.path().join("pkg")).unwrap();
+    let target = project.path().join("pkg/metrics.py");
+    let db = rusqlite::Connection::open_with_flags(
+        private.path().join("runtime.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    for (id, published) in [("edit-before", false), ("edit-after", true)] {
+        std::fs::write(&target, old).unwrap();
+        if published {
+            std::fs::write(project.path().join("after"), b"").unwrap();
+        }
+        post(
+            &server,
+            "/api/v1/runs",
+            json!({"run_id":id,"thread_id":id,"system":"workspace-files",
+            "release":release,"program":"edit_file","parameters":args}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !project.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("isolated file worker reached its interruption point");
+        let control = json!({"action":"cancel","idempotency_key":format!("cancel-{id}")});
+        post(
+            &server,
+            &format!("/api/v1/runs/{id}/control"),
+            control.clone(),
+        )
+        .await;
+        assert_eq!(settled(&server, id).await["status"], "cancelled");
+        post(&server, &format!("/api/v1/runs/{id}/control"), control).await;
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&target).unwrap()));
+        assert_eq!(digest, if published { after } else { before });
+        let summary = kernel
+            .store()
+            .budget_page("", 64)
+            .await
+            .unwrap()
+            .ledgers
+            .into_iter()
+            .find(|s| s.spec.scope.root_run_id == id)
+            .unwrap();
+        assert_eq!(summary.used.tool_calls, 1);
+        assert_eq!(summary.reserved.tool_calls, 0);
+        assert_eq!(summary.active_operations, 0);
+        let (payload, settlements): (String, u32) = db.query_row(
+            "SELECT o.payload,(SELECT count(*) FROM agent_runtime_budget_events e WHERE e.root_key=o.root_key
+             AND json_extract(e.payload,'$.operation_id')=o.operation_key AND json_extract(e.payload,'$.kind')='settled')
+             FROM agent_runtime_budget_operations o JOIN agent_runtime_budget_roots r ON r.key=o.root_key
+             WHERE json_extract(r.payload,'$.spec.scope.root_run_id')=?1 AND json_extract(o.payload,'$.request.reserve.tool_calls')=1",
+            [id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let op: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(settlements, 1);
+        assert_eq!(op["receipt"]["used"]["input_tokens"], 0);
+        assert_eq!(op["receipt"]["used"]["output_tokens"], 0);
+        let value = &op["receipt"]["value"];
+        if published {
+            assert_eq!(
+                value.pointer("/Ok/value/result/previous_sha256").unwrap(),
+                before
+            );
+            assert_eq!(
+                value.pointer("/Ok/value/result/sha256").unwrap(),
+                digest.as_str()
+            );
+        } else {
+            assert_eq!(
+                value.pointer("/Err/details/code").unwrap(),
+                "cancelled_before_publish"
+            );
+        }
+        std::fs::remove_file(project.path().join("ready")).unwrap();
+    }
+    stop.cancel();
+    worker.await.unwrap();
+}

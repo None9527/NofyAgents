@@ -1673,6 +1673,7 @@ dependencies = [
  "nofy-tool",
  "reqwest 0.12.24",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -223,7 +223,7 @@
       },
       "files": {
         "bindings": {},
-        "digest": "bcb97dc1cda0f74347a85e85da3c6817cb76906334190fd1c9f8a2087e9d967d",
+        "digest": "90f0dac914f8be1db49748acb3ace887fb3b1f238fd578ae2f5117bc264d6ad6",
         "exports": {
           "cwd": "cwd",
           "edit": "file-edit",
@@ -262,7 +262,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.2.0"
+        "version": "0.2.1"
       },
       "guardrails": {
         "bindings": {},

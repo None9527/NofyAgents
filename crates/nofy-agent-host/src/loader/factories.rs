@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
+mod atomic_receipt;
 pub(crate) mod sessions;
 pub(in crate::loader) mod tree;
 pub(super) use sessions::{SessionFactory, StdioFactory, TerminalFactory};
@@ -43,6 +44,8 @@ pub(super) struct ToolConfig {
     #[serde(default)]
     pub(super) scratch_files: Vec<String>,
     #[serde(default)]
+    atomic_receipt_file: Option<String>,
+    #[serde(default)]
     pub(super) input: JsonBinding,
     #[serde(default)]
     pub(super) directories: BTreeMap<String, String>,
@@ -50,6 +53,13 @@ pub(super) struct ToolConfig {
 
 impl ToolConfig {
     fn directory_dependencies(&self) -> std::result::Result<BTreeMap<String, ModuleKind>, Error> {
+        if let Some(slot) = &self.atomic_receipt_file
+            && !self.scratch_files.contains(slot)
+        {
+            return Err(error(
+                "atomic_receipt_file must name a declared scratch file",
+            ));
+        }
         let mut slots = BTreeMap::new();
         if self.directories.len() > 8 {
             return Err(error("too many directory bindings"));
@@ -187,6 +197,7 @@ fn process_tool_schema() -> Value {
             "contract": contract,
             "entrypoint": {"type": "string", "minLength": 1, "maxLength": 256},
             "args": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 4096}},
+            "atomic_receipt_file": {"type": "string", "minLength": 1, "maxLength": 256},
             "scratch_files": {
                 "type": "array",
                 "maxItems": 16,
@@ -526,6 +537,7 @@ impl ProcessDispatch {
         let artifact = self.artifact.clone();
         let runtime = self.env.runtime.clone();
         let slots = self.config.scratch_files.clone();
+        let receipt_slot = self.config.atomic_receipt_file.clone();
         let directories = self.directories.clone();
         let fs_mode = sandbox_cfg.filesystem_mode;
         let writable_dirs = sandbox_cfg.writable_directories.clone();
@@ -572,6 +584,14 @@ impl ProcessDispatch {
                     );
                     grants.push(grant);
                 }
+                if launch.env.contains_key(atomic_receipt::ENV) {
+                    return Err(HostError::Invalid(
+                        "runtime overrides host receipt binding".into(),
+                    ));
+                }
+                if let Some(slot) = &receipt_slot {
+                    launch.env.insert(atomic_receipt::ENV.into(), slot.clone());
+                }
                 if launch.env.len() > 32 {
                     return Err(HostError::Invalid(
                         "process environment exceeds binding limit".into(),
@@ -590,6 +610,15 @@ impl ProcessDispatch {
                     storage::atomic(&path, b"", 0o600, false)?;
                     scratch_files.push(path);
                 }
+                let receipt = receipt_slot
+                    .map(|slot| {
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(scratch.path().join(slot))
+                    })
+                    .transpose()
+                    .map_err(storage::unavailable)?;
                 let profile = nofy_sandbox::SingleProcessProfile {
                     scratch: scratch.path().into(),
                     scratch_files,
@@ -617,6 +646,7 @@ impl ProcessDispatch {
                         scratch,
                         _lease: cache_lease,
                     },
+                    receipt,
                     profile,
                     tree,
                     launch,
@@ -627,16 +657,22 @@ impl ProcessDispatch {
             .map_err(tool_error)
         };
 
-        let (hold, profile, entry, launch) = tokio::select! {
+        let (hold, mut receipt, profile, entry, launch) = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ToolError::custom("cancelled", "process cancelled")),
+            _ = cancel.cancelled() => return Err(atomic_receipt::not_started()),
             _ = tokio::time::sleep_until(deadline) => {
                 return Err(ToolError::custom("timeout", "process timed out"))
             }
             res = prepare => res?,
         };
 
-        launch.program.verify().await?;
+        tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(atomic_receipt::not_started()),
+            res = launch.program.verify() => res?,
+        }
+        if cancel.is_cancelled() {
+            return Err(atomic_receipt::not_started());
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(ToolError::custom("timeout", "process timed out"));
@@ -653,32 +689,86 @@ impl ProcessDispatch {
         command_args.extend(self.config.args.clone());
 
         let cwd = hold.scratch.path().to_path_buf();
-        let exec = self
-            .env
-            .loader
-            .daemon
-            .run_single_process(
-                profile,
-                launch.program.path().to_path_buf(),
-                command_args,
-                cwd,
-                input_bytes,
-                remaining,
-                self.config.contract.max_output_bytes,
-                MAX_STDERR_BYTES,
-                cancel,
-            )
-            .await
-            .map_err(|err| {
-                let text = err.to_string();
-                if text.contains("timed out") {
-                    ToolError::custom("timeout", text)
-                } else if text.contains("cancelled") {
-                    ToolError::custom("cancelled", text)
-                } else {
-                    tool_error(text)
+        let worker_cancel = if receipt.is_some() {
+            tokio_util::sync::CancellationToken::new()
+        } else {
+            cancel.clone()
+        };
+        let framed = self.env.loader.daemon.run_single_process(
+            profile,
+            launch.program.path().to_path_buf(),
+            command_args,
+            cwd,
+            input_bytes,
+            remaining,
+            self.config.contract.max_output_bytes,
+            MAX_STDERR_BYTES,
+            worker_cancel.clone(),
+        );
+        tokio::pin!(framed);
+        let exec = if let Some(file) = receipt.as_mut() {
+            tokio::select! { biased;
+                result = &mut framed => result,
+                _ = cancel.cancelled() => {
+                    // Only an already-held publication lock may drain. A worker still
+                    // preparing or waiting for its workspace lock cannot start a write.
+                    let initial = atomic_receipt::fence(file, self.config.contract.max_output_bytes);
+                    let completed = if matches!(initial, atomic_receipt::Evidence::Busy) {
+                        tokio::time::timeout(Duration::from_millis(750), &mut framed).await.ok()
+                    } else {
+                        None
+                    };
+                    worker_cancel.cancel();
+                    match completed {
+                        Some(result) => result,
+                        None => framed.await,
+                    }
                 }
-            })?;
+            }
+        } else {
+            framed.await
+        };
+        if !exec.as_ref().is_ok_and(|output| output.success())
+            && let Some(file) = receipt.as_mut()
+        {
+            match atomic_receipt::fence(file, self.config.contract.max_output_bytes) {
+                atomic_receipt::Evidence::Terminal(bytes) => {
+                    return Ok(TypedToolOutput::from_value(
+                        id,
+                        self.validate_output(&bytes).map_err(|_| {
+                            ToolError::custom(
+                                "effect_unknown",
+                                "Malformed file publication receipt",
+                            )
+                        })?,
+                    ));
+                }
+                atomic_receipt::Evidence::Fenced if cancel.is_cancelled() => {
+                    return Err(ToolError::custom(
+                        "cancelled_before_publish",
+                        "Cancelled before file publication",
+                    )
+                    .with_details(json!({"code": "cancelled_before_publish", "effect": "none"})));
+                }
+                atomic_receipt::Evidence::Fenced => {}
+                _ => {
+                    return Err(ToolError::custom(
+                        "effect_unknown",
+                        "File publication has no confirmed receipt",
+                    ));
+                }
+            }
+        }
+        let exec = exec.map_err(|err| {
+            let text = err.to_string();
+            if text.contains("timed out") {
+                ToolError::custom("timeout", text)
+            } else if text.contains("cancelled") {
+                ToolError::custom("cancelled", text)
+            } else {
+                tool_error(text)
+            }
+        })?;
         drop(hold);
 
         if !exec.success() {

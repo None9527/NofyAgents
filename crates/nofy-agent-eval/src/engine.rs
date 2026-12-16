@@ -1572,6 +1572,17 @@ impl EvalEngine {
             verifier_outcome,
             wait_outcome.timed_out,
         );
+        if wait_outcome.timed_out
+            && let (Some(ws), Some(fixture)) = (workspace.as_ref(), case.workspace.as_ref())
+        {
+            let root = ws.root().to_owned();
+            let paths = fixture.files.keys().cloned().collect::<Vec<_>>();
+            scored.timeout_workspace_files = tokio::task::spawn_blocking(move || {
+                crate::verifier::timeout_files::observe(&root, paths)
+            })
+            .await
+            .map_err(|e| EvalError::Unavailable(format!("observe timed-out workspace: {e}")))?;
+        }
         if !scored.passed
             && let Some(hint) = wait_outcome.pause_hint
         {

@@ -285,17 +285,22 @@ where
             }
         },
     };
+    let error_code = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.details.as_ref()?.get("code")?.as_str());
+    if error_code == Some("effect_unknown") && !resumable && !held.is_empty() {
+        if run.cancel.is_cancelled() {
+            return Err(runtime::cancellation(&run));
+        }
+        return Err(Error::GovernancePaused(serde_json::json!({
+            "kind": "uncertain_tool", "call_id": call.id, "operation_id": operation_id
+        })));
+    }
     if run.cancel.is_cancelled() && !resumable && !read_only && !held.is_empty() {
         // A transport abandoning its wait cannot acknowledge a remote write.
         let unconfirmed = match &result {
-            Err(error) => matches!(
-                error
-                    .details
-                    .as_ref()
-                    .and_then(|v| v.get("code"))
-                    .and_then(Value::as_str),
-                Some("cancelled" | "stream_no_terminal")
-            ),
+            Err(_) => matches!(error_code, Some("cancelled" | "stream_no_terminal")),
             Ok(output) => {
                 output
                     .value
@@ -323,7 +328,11 @@ where
     runtime::settle(
         &held,
         BudgetReceipt {
-            used: cost,
+            used: if error_code == Some("process_not_started") {
+                BudgetCost::default()
+            } else {
+                cost
+            },
             value: serde_json::to_value(&result).map_err(|e| Error::Checkpoint(e.to_string()))?,
         },
     )
@@ -359,7 +368,7 @@ mod recovery_tests {
     struct Control;
     #[tokio::test]
     async fn cancelled_dispatched_tool_consumes_its_terminal_receipt_once() {
-        struct Acknowledged(tokio::sync::Notify, AtomicUsize, bool);
+        struct Acknowledged(tokio::sync::Notify, AtomicUsize, Option<&'static str>);
         #[async_trait::async_trait]
         impl ToolDispatch for Acknowledged {
             async fn call(
@@ -371,10 +380,10 @@ mod recovery_tests {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 self.0.notify_one();
                 ctx.get::<RunContext>().unwrap().cancel.cancelled().await;
-                if !self.2 {
+                if let Some(code) = self.2 {
                     return nofy_tool::runtime::terminal_only(Err(ToolError::custom(
-                        "cancelled",
-                        "remote transport stopped waiting",
+                        code,
+                        "interrupted tool dispatch",
                     )));
                 }
                 nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
@@ -383,7 +392,13 @@ mod recovery_tests {
                 )))
             }
         }
-        for acknowledged in [true, false] {
+        for (code, settled, charged) in [
+            (None, true, 1),
+            (Some("process_not_started"), true, 0),
+            (Some("cancelled_before_publish"), true, 1),
+            (Some("cancelled"), false, 0),
+            (Some("effect_unknown"), false, 0),
+        ] {
             let store = Arc::new(InMemoryBudgetStore::default());
             let profile = Arc::new(
                 GovernanceProfile::new(
@@ -414,7 +429,7 @@ mod recovery_tests {
                 name: "effect".into(),
                 arguments: serde_json::json!({}),
             };
-            let dispatch = Acknowledged(Default::default(), AtomicUsize::new(0), acknowledged);
+            let dispatch = Acknowledged(Default::default(), AtomicUsize::new(0), code);
             let execute = dispatch_tool(
                 &dispatch,
                 &call,
@@ -429,35 +444,41 @@ mod recovery_tests {
                 run.cancel.cancel();
             };
             let (result, _) = tokio::join!(execute, cancel);
-            if acknowledged {
-                assert_eq!(result.unwrap().unwrap().value["committed"], true);
+            let mut resumed = run.clone();
+            resumed.cancel = Default::default();
+            let recovery = dispatch_tool(
+                &dispatch,
+                &call,
+                crate::tools::call_context(&call.id, &resumed).unwrap(),
+                "cancel-op",
+                "v1",
+                true,
+                |_| async { Ok(()) },
+            )
+            .await;
+            if settled {
+                let receipt = serde_json::to_value(result.unwrap()).unwrap();
+                assert_eq!(receipt, serde_json::to_value(recovery.unwrap()).unwrap());
+                if let Some(code) = code {
+                    assert_eq!(receipt["Err"]["details"]["code"], code);
+                } else {
+                    assert_eq!(receipt["Ok"]["value"]["committed"], true);
+                }
             } else {
                 assert!(matches!(result, Err(Error::Cancelled)));
-                let mut resumed = run.clone();
-                resumed.cancel = Default::default();
-                let recovery = dispatch_tool(
-                    &dispatch,
-                    &call,
-                    crate::tools::call_context(&call.id, &resumed).unwrap(),
-                    "cancel-op",
-                    "v1",
-                    true,
-                    |_| async { Ok(()) },
-                )
-                .await;
                 assert!(matches!(recovery, Err(Error::GovernancePaused(ref reason))
                     if reason["operation_id"] == "cancel-op"));
             }
             let summary = store.inspect(&scope).await.unwrap().unwrap();
-            assert_eq!(summary.used.tool_calls, u64::from(acknowledged));
+            assert_eq!(summary.used.tool_calls, charged);
             assert_eq!(
                 summary.reserved,
                 BudgetCost {
-                    tool_calls: u64::from(!acknowledged),
+                    tool_calls: u64::from(!settled),
                     ..Default::default()
                 }
             );
-            assert_eq!(summary.active_operations, u32::from(!acknowledged));
+            assert_eq!(summary.active_operations, u32::from(!settled));
             assert_eq!(dispatch.1.load(Ordering::SeqCst), 1);
         }
     }

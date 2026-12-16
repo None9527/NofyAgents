@@ -1,0 +1,10 @@
+{
+  "edits": [
+    {
+      "new_text": "    per_queue: dict[str, int] = {}\n    retry_budget = 0\n    for item in plan.planned:\n        per_queue[item.queue] = per_queue.get(item.queue, 0) + 1\n        retry_budget += item.effective_retries\n    return RunSummary(\n        total_planned=len(plan.planned),\n        total_rejected=len(plan.rejected),\n        total_deduplicated=len(plan.deduplicated),\n        per_queue=per_queue,\n        total_retry_budget=retry_budget,\n    )",
+      "old_text": "    per_queue: dict[str, int] = {}\n    retry_budget = 0\n    for item in plan.planned:\n        per_queue[item.queue] = per_queue.get(item.queue, 0) + 1\n        # BUG: omits adding item.effective_retries to retry_budget\n    return RunSummary(\n        total_planned=len(plan.planned),\n        total_rejected=len(plan.rejected),\n        total_deduplicated=0,  # BUG: ignores len(plan.deduplicated)\n        per_queue=per_queue,\n        total_retry_budget=retry_budget,\n    )"
+    }
+  ],
+  "expected_sha256": "523c797dbff685f081a8f3eb7c245bbc31460231f1a4293c35e715b6aff857b7",
+  "path": "pkg/metrics.py"
+}

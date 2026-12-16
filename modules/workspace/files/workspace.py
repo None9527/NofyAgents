@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+import json
 import os
 import stat
 import uuid
@@ -147,76 +148,100 @@ class Workspace:
 
     def atomic(self, path, expected, transform):
         with self.parent(path) as (parent, name), self.lock(parent, exclusive=True):
-            original = self.snapshot_at(parent, name, missing=True, writable=True)
-            previous = original.sha256 if original else None
-            if expected != previous:
-                raise Failure('conflict', 'File version does not match expected_sha256')
-            if original:
-                text(original.data)
-            data = transform(original.data if original else None)
-            if len(data) > self.limits['max_file_bytes']:
-                raise Failure('file_limit', 'Resulting file exceeds the byte budget')
-            result = {'path': path, 'previous_sha256': previous,
-                      'sha256': digest(data), 'size': len(data), 'changed': True}
-            if original and data == original.data:
-                result['changed'] = False
-                return result
-            temporary = '.nofy-atomic-' + uuid.uuid4().hex
-            descriptor = None
-            owned = None
-            try:
-                old_mask = os.umask(0)
+            slot = os.environ.get('NOFY_ATOMIC_RECEIPT_FILE')
+            if not slot:
+                return self._publish(parent, name, path, expected, transform)
+            # The host and worker use separate open descriptions of this private
+            # per-invocation inode. A cancellation that wins the lock fences publication.
+            with open(slot, 'r+b', buffering=0) as receipt, self.lock(receipt, exclusive=True):
+                if receipt.read(1):
+                    raise Failure('cancelled_before_publish', 'File publication was cancelled')
+                receipt.write(b'started\n')
                 try:
-                    mode = stat.S_IMODE(original.info.st_mode) if original else 0o666 & ~old_mask
-                    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                         | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=parent)
-                finally:
-                    os.umask(old_mask)
-                owned = os.fstat(descriptor)
-                if original and (owned.st_uid != original.info.st_uid or owned.st_gid != original.info.st_gid
-                        or stat.S_IMODE(owned.st_mode) != mode or os.listxattr(descriptor)):
-                    raise Failure('unsupported_metadata', 'Replacement would change file ownership, permissions or extended attributes')
-                view = memoryview(data)
-                while view:
-                    count = os.write(descriptor, view)
-                    if count <= 0:
-                        raise Failure('write_failed', 'Write did not make progress')
-                    view = view[count:]
-                os.fsync(descriptor)
-                current = self.named_info(parent, name)
-                if (original is None and current is not None) or (original is not None
-                        and (current is None or version(current) != version(original.info))):
-                    raise Failure('conflict', 'Target changed before publication')
-                staged = self.named_info(parent, temporary)
-                if staged is None or (staged.st_dev, staged.st_ino) != (owned.st_dev, owned.st_ino):
-                    self.effect = 'unknown'
-                    raise Failure('temporary_changed', 'Staged file identity changed')
-                if original is None:
-                    try:
-                        os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-                    except FileExistsError:
-                        raise Failure('conflict', 'Target was created before publication') from None
-                else:
-                    os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
-                self.effect = 'committed_unconfirmed'
-                published = self.named_info(parent, name)
-                if published is None or (published.st_dev, published.st_ino) != (owned.st_dev, owned.st_ino):
-                    raise Failure('commit_unconfirmed', 'Published file identity changed; inspect current contents')
-                os.fsync(parent)
+                    result = self._publish(parent, name, path, expected, transform)
+                except (Failure, OSError) as error:
+                    record = {'ok': False, 'error': {
+                        'code': error.code if isinstance(error, Failure) else 'filesystem_error',
+                        'message': str(error) if isinstance(error, Failure) else 'Filesystem operation failed (errno %s)' % error.errno,
+                        'effect': self.effect}}
+                    receipt.write(json.dumps(record, separators=(',', ':')).encode() + b'\n')
+                    os.fsync(receipt.fileno())
+                    raise
+                receipt.write(json.dumps({'ok': True, 'result': result}, separators=(',', ':')).encode() + b'\n')
+                os.fsync(receipt.fileno())
                 return result
+
+    def _publish(self, parent, name, path, expected, transform):
+        original = self.snapshot_at(parent, name, missing=True, writable=True)
+        previous = original.sha256 if original else None
+        if expected != previous:
+            raise Failure('conflict', 'File version does not match expected_sha256')
+        if original:
+            text(original.data)
+        data = transform(original.data if original else None)
+        if len(data) > self.limits['max_file_bytes']:
+            raise Failure('file_limit', 'Resulting file exceeds the byte budget')
+        result = {'path': path, 'previous_sha256': previous,
+                  'sha256': digest(data), 'size': len(data), 'changed': True}
+        if original and data == original.data:
+            result['changed'] = False
+            return result
+        temporary = '.nofy-atomic-' + uuid.uuid4().hex
+        descriptor = None
+        owned = None
+        try:
+            old_mask = os.umask(0)
+            try:
+                mode = stat.S_IMODE(original.info.st_mode) if original else 0o666 & ~old_mask
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                     | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=parent)
             finally:
-                if descriptor is not None:
-                    os.close(descriptor)
-                if owned is not None:
-                    try:
-                        current = self.named_info(parent, temporary)
-                        if current is not None and (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
-                            os.unlink(temporary, dir_fd=parent)
-                            os.fsync(parent)
-                    except OSError:
-                        if self.effect == 'none':
-                            self.effect = 'partial'
-                        raise Failure('cleanup_unconfirmed', 'Staged file cleanup failed; inspect the workspace') from None
+                os.umask(old_mask)
+            owned = os.fstat(descriptor)
+            if original and (owned.st_uid != original.info.st_uid or owned.st_gid != original.info.st_gid
+                    or stat.S_IMODE(owned.st_mode) != mode or os.listxattr(descriptor)):
+                raise Failure('unsupported_metadata', 'Replacement would change file ownership, permissions or extended attributes')
+            view = memoryview(data)
+            while view:
+                count = os.write(descriptor, view)
+                if count <= 0:
+                    raise Failure('write_failed', 'Write did not make progress')
+                view = view[count:]
+            os.fsync(descriptor)
+            current = self.named_info(parent, name)
+            if (original is None and current is not None) or (original is not None
+                    and (current is None or version(current) != version(original.info))):
+                raise Failure('conflict', 'Target changed before publication')
+            staged = self.named_info(parent, temporary)
+            if staged is None or (staged.st_dev, staged.st_ino) != (owned.st_dev, owned.st_ino):
+                self.effect = 'unknown'
+                raise Failure('temporary_changed', 'Staged file identity changed')
+            if original is None:
+                try:
+                    os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                except FileExistsError:
+                    raise Failure('conflict', 'Target was created before publication') from None
+            else:
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            self.effect = 'committed_unconfirmed'
+            published = self.named_info(parent, name)
+            if published is None or (published.st_dev, published.st_ino) != (owned.st_dev, owned.st_ino):
+                raise Failure('commit_unconfirmed', 'Published file identity changed; inspect current contents')
+            os.fsync(parent)
+            return result
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if owned is not None:
+                try:
+                    current = self.named_info(parent, temporary)
+                    if current is not None and (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                        os.unlink(temporary, dir_fd=parent)
+                        os.fsync(parent)
+                except OSError:
+                    if self.effect == 'none':
+                        self.effect = 'partial'
+                    raise Failure('cleanup_unconfirmed', 'Staged file cleanup failed; inspect the workspace') from None
 
     def make_directory(self, path):
         parts = self.parts(path)

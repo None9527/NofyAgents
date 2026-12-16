@@ -1,6 +1,8 @@
 //! Isolated workspace fixture materializer, `readonly_paths` SHA-256 anti-tamper guard,
 //! and single-protocol `SandboxVerifier` backed strictly by `nofy-sandbox` (`DaemonClient`).
 
+pub(crate) mod timeout_files;
+
 use crate::{
     diagnosis::{VerifierOutcome, truncate_utf8_tail},
     error::{EvalError, Result},

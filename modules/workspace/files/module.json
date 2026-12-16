@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "workspace-files",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Six bounded workspace file tools plus coding rules and cwd binding, backed by an explicit local process runtime.",
   "parameters_schema": {
     "type": "object",

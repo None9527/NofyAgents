@@ -45,6 +45,11 @@ run_http_tests session_policy:: \
   session_policy::rejected_turn_releases_fifo_from_its_receipt \
   session_policy::session_titles_skip_governed_models_and_require_a_completed_response
 run_http_tests credentials:: credentials::live_credential_api_rotates_without_republishing_and_never_exports_values
+# Pin the exact test name: Cargo succeeds on a filter matching zero tests.
+edit_test=loader::images::workspace_files::cancelled_l2_edit_preserves_file_and_exactly_one_matching_budget_receipt
+edit_result="$(cargo test --locked -p nofy-server --test http "$edit_test" -- --exact)"
+printf '%s\n' "$edit_result"
+grep -Fx "test $edit_test ... ok" <<<"$edit_result" >/dev/null
 cargo test --locked -p nofy-agent-eval
 cargo test --locked -p nofy-server --lib --bins --test crash_reconciliation --test dev_proxy --test http_security --test kernel_sdk --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests

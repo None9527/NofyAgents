@@ -592,6 +592,9 @@ pub const SCORING_VERSION: u32 = 4;
 pub struct CaseExecutionResult {
     #[serde(default)]
     pub scoring_version: u32,
+    /// Point-in-time digests of inline fixture files after a deadline; independent of grading.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub timeout_workspace_files: std::collections::BTreeMap<String, String>,
     pub case_id: String,
     pub tags: Vec<String>,
     pub run_id: String,
