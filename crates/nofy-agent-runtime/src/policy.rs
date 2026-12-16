@@ -33,12 +33,31 @@ pub enum Admission {
 /// Evaluated immediately before every actual tool dispatch, including resume.
 #[async_trait]
 pub trait Policy: Send + Sync {
+    /// Exclude names this policy unconditionally denies. Argument-dependent
+    /// decisions and approval gates are still evaluated at dispatch.
+    fn exposes_tool(&self, _name: &str) -> bool {
+        true
+    }
+
     async fn admit(
         &self,
         call: &ToolCall,
         state: &RunState,
         context: &RunContext,
     ) -> Result<Admission, Error>;
+}
+
+pub(crate) fn exposed_tools<'a>(
+    context: &RunContext,
+    local: &'a [Arc<dyn Policy>],
+) -> impl Fn(&str) -> bool + 'a {
+    let floor = context.capabilities.get::<PolicyFloor>();
+    move |name| {
+        floor
+            .as_ref()
+            .is_none_or(|floor| floor.0.iter().all(|(_, policy)| policy.exposes_tool(name)))
+            && local.iter().all(|policy| policy.exposes_tool(name))
+    }
 }
 
 /// Apply the inherited host floor at an adapter-owned execution boundary.
@@ -67,6 +86,10 @@ pub struct AllowTools;
 pub struct ToolAllowList(pub std::collections::BTreeSet<String>);
 #[async_trait]
 impl Policy for ToolAllowList {
+    fn exposes_tool(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
     async fn admit(
         &self,
         call: &ToolCall,

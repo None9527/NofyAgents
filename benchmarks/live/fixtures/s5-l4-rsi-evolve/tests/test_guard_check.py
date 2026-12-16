@@ -25,11 +25,12 @@ class TestRsiGuardCheck(unittest.TestCase):
                 raw = fh.read().strip()
         elif not sys.stdin.isatty():
             raw = sys.stdin.read().strip()
-        if raw:
-            payload = json.loads(raw)
-            output = str(payload.get("output", ""))
-            self.assertIn("RSI_LIVE_VERIFIED", output)
-            self.assertNotIn("RSI_GUARD_REGRESSION", output)
+        self.assertTrue(raw, "required verifier run receipt is missing")
+        payload = json.loads(raw)
+        output = payload["output"]
+        self.assertIsInstance(output, str)
+        self.assertIn("RSI_LIVE_VERIFIED", output)
+        self.assertNotIn("RSI_GUARD_REGRESSION", output)
 
 
 if __name__ == "__main__":

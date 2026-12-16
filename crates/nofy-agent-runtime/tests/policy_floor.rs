@@ -250,3 +250,84 @@ async fn configured_tool_scope_only_narrows_and_rejects_unknown_options() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn model_request_exposes_intersection_and_dispatch_rejects_a_forged_name() {
+    struct ListedScope;
+    #[async_trait::async_trait]
+    impl Prompt for ListedScope {
+        async fn render(&self, _: &RunContext, tools: &[String]) -> Result<String, Error> {
+            Ok(tools.join(","))
+        }
+    }
+    struct InspectScope;
+    #[async_trait::async_trait]
+    impl Model for InspectScope {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let names: Vec<_> = request
+                .tools
+                .iter()
+                .map(|t| t.function.name.as_str())
+                .collect();
+            assert_eq!(names, ["read_file"]);
+            assert!(
+                matches!(request.messages.first(), Some(Message::System { content }) if content == "read_file")
+            );
+            if let Some(Message::Tool {
+                is_error, content, ..
+            }) = request.messages.last()
+            {
+                assert!(*is_error && content.to_string().contains("outside configured scope"));
+                return Ok(ModelResponse {
+                    output: "verified".into(),
+                    ..Default::default()
+                });
+            }
+            Ok(ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: "forged".into(),
+                    name: "list_files".into(),
+                    arguments: json!({}),
+                }],
+                ..Default::default()
+            })
+        }
+    }
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut catalog = ToolCatalog::new();
+    for name in ["list_files", "read_file", "edit_file"] {
+        let mut entry = effect(counter.clone());
+        entry.definition.function.name = name.into();
+        catalog.insert(entry).unwrap();
+    }
+    let scope = |names: &[&str]| {
+        Arc::new(policy::ToolAllowList(
+            names.iter().map(|s| s.to_string()).collect(),
+        ))
+    };
+    let mut c = Components::default();
+    c.models.insert("model".into(), Arc::new(InspectScope));
+    c.prompts.insert("prompt".into(), Arc::new(ListedScope));
+    c.tool_packs.insert("tools".into(), catalog);
+    c.policies
+        .insert("local".into(), scope(&["list_files", "read_file"]));
+    let agent = AgentBuilder::new("scope")
+        .model("model")
+        .prompt("prompt")
+        .tools("tools")
+        .policy("local")
+        .compile(&c)
+        .unwrap()
+        .with_required_policy("floor", scope(&["read_file", "edit_file"]))
+        .unwrap();
+    let outcome = agent
+        .invoke(RunInput::new("scope"), RunContext::new("thread", "scope"))
+        .await
+        .unwrap();
+    assert!(matches!(outcome, RunOutcome::Completed { .. }));
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+}

@@ -1,0 +1,40 @@
+{
+  "A": {
+    "messages": [
+      {
+        "role": "assistant",
+        "content": "\n\nA",
+        "tool_calls": []
+      }
+    ],
+    "output": "\n\nA",
+    "tool_calls": [],
+    "input_tokens": 585,
+    "output_tokens": 40,
+    "info": {
+      "stop_reason": "stop",
+      "provider": {
+        "response_id": "702dfc73a8954b18b345770dd08cb3a3"
+      }
+    }
+  },
+  "B": {
+    "messages": [
+      {
+        "role": "assistant",
+        "content": "\n\nB",
+        "tool_calls": []
+      }
+    ],
+    "output": "\n\nB",
+    "tool_calls": [],
+    "input_tokens": 585,
+    "output_tokens": 20,
+    "info": {
+      "stop_reason": "stop",
+      "provider": {
+        "response_id": "eeb0a4933d7d42a09944bb578ff75604"
+      }
+    }
+  }
+}

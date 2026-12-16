@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 from dataclasses import dataclass, field
+import json
 import re
 from typing import Any
 
@@ -21,16 +22,268 @@ def is_malformed_tool_error(message: str) -> bool:
     )
 
 
-def _is_reserved_fallback_usage(provider: Any) -> bool:
-    """Check if ModelUsage info.provider marks unseparated reserved_upper_bound accounting."""
-    current = provider
-    depth = 0
-    while isinstance(current, dict) and depth < 4:
-        depth += 1
-        if current.get("accounting") == "reserved_upper_bound":
-            return True
-        current = current.get("underlying")
-    return False
+def _confirmed_usage(provider: Any, input_tokens: int, output_tokens: int) -> tuple[int, int]:
+    """Apply the Rust evaluator's four-layer provider fallback accounting contract."""
+    reserved_in = reserved_out = 0
+    layer = provider
+    for _ in range(4):
+        if not isinstance(layer, dict):
+            break
+        if layer.get("accounting") == "reserved_upper_bound":
+            return 0, 0
+        for kind in ("_model_fallback", "_image_fallback", "_context_fallback"):
+            block = layer.get(kind)
+            if not isinstance(block, dict) or block.get("failed_attempt_accounting") != "reserved_upper_bound":
+                continue
+            failures = [f for f in (block.get("failures") or []) if isinstance(f, dict)]
+            if kind == "_model_fallback":
+                failed = (type(block.get("attempts")) is int and block["attempts"] > 1) or any(
+                    entry.get("skipped") is None for entry in failures
+                )
+            else:
+                failed = block.get("first_rejection") is not None
+            if not failed:
+                continue
+            parts = [(block.get("failed_input_tokens"), block.get("failed_output_tokens"))]
+            parts.extend((f.get("reserved_input_tokens"), f.get("reserved_output_tokens")) for f in failures)
+            if not any(type(n) is int and n >= 0 for pair in parts for n in pair):
+                return 0, 0
+            reserved_in += sum(i for i, _ in parts if type(i) is int and i >= 0)
+            reserved_out += sum(o for _, o in parts if type(o) is int and o >= 0)
+        layer = layer.get("underlying")
+    return max(0, input_tokens - reserved_in), max(0, output_tokens - reserved_out)
+
+
+DIMENSIONS = ("steps", "model_calls", "tool_calls", "child_calls", "input_tokens", "output_tokens")
+TOKEN_COST = ("input_tokens", "output_tokens")
+
+
+def _cost(data):
+    if not isinstance(data, dict) or any(type(data.get(k)) is not int or data[k] < 0 for k in DIMENSIONS):
+        raise ValueError("incomplete or invalid budget cost")
+    return data
+
+
+def reconcile_operations(ledger, stats, prior=None):
+    """Cross-check each settlement, delivery and open reservation against its own evidence."""
+    if not ledger or not stats["event_count"]:
+        return None
+    operations = ledger["operations"]
+    previous = prior["operations"] if prior else {}
+    if prior and (prior["spec"]["scope"] != ledger["spec"]["scope"] or previous.keys() - operations.keys()):
+        raise ValueError("incompatible prior budget snapshot")
+    used, reserved = _cost(ledger["used"]), _cost(ledger["reserved"])
+    settled = dict.fromkeys(DIMENSIONS, 0)
+    pending_cost = dict.fromkeys(DIMENSIONS, 0)
+    pending, details = [], []
+    active = collections.Counter()
+    deliveries = {}
+    unkeyed = []
+    for event in stats["usage_receipts"]:
+        pair = tuple(event["usage"])
+        key = event["id"]
+        if key is None:
+            unkeyed.append({"run_id": event["run_id"], "usage": pair})
+        else:
+            deliveries.setdefault(key, []).append(pair)
+    settlement_error = delivery_error = 0
+    for key, op in operations.items():
+        hold = _cost(op["reserve"])
+        activity = op["activity"]
+        if activity not in ("operation", "child", "none"):
+            raise ValueError("invalid budget activity")
+        cost = op["used"]
+        if cost is None:
+            if previous.get(key, {}).get("used") is not None:
+                raise ValueError("settled operation became pending")
+            for k in DIMENSIONS:
+                pending_cost[k] += hold[k]
+            active[activity] += 1
+            pending.append({"id": key, "activity": activity, "reserved": hold, "dispatched": op.get("dispatched")})
+            continue
+        cost = _cost(cost)
+        for k in DIMENSIONS:
+            settled[k] += cost[k]
+        if previous.get(key, {}).get("used") is not None:
+            if op != previous[key]:
+                raise ValueError("settled budget receipt changed")
+            continue
+        if not hold["model_calls"]:
+            settlement_error += sum(max(0, cost[k] - hold[k]) for k in DIMENSIONS)
+            continue
+        billed = tuple(cost[k] for k in TOKEN_COST)
+        bound = tuple(hold[k] for k in TOKEN_COST)
+        outcome = op.get("outcome")
+        recovery = op.get("recovery_usage")
+        actual = None
+        blocked = False
+        if outcome == "completed":
+            actual = (op["response_input"], op["response_output"])
+            if any(type(n) is not int or n < 0 for n in actual):
+                raise ValueError("missing metered model response")
+            expected = actual
+            if recovery is not None:
+                if (not isinstance(recovery, list) or len(recovery) != 2
+                        or any(type(n) is not int or n < 0 for n in recovery)):
+                    raise ValueError("invalid model recovery receipt")
+                settlement_error += sum(abs(a - b) for a, b in zip(actual, recovery))
+                expected = tuple(recovery)
+            blocked = op.get("settlement_denied") is True
+        elif outcome == "stopped" and op.get("accounting") in ("reconciled_after_cancel", "reconciled_provider_usage"):
+            if op["accounting"] == "reconciled_provider_usage" and recovery is None:
+                raise ValueError("missing confirmed model recovery usage")
+            if recovery is not None and (not isinstance(recovery, list) or len(recovery) != 2
+                                         or any(type(n) is not int or n < 0 for n in recovery)):
+                raise ValueError("invalid cancelled model recovery usage")
+            expected = tuple(recovery) if recovery is not None else bound
+        elif outcome in ("failed", "stopped") and op.get("accounting") == "reserved_upper_bound":
+            expected = bound
+        elif outcome in ("failed", "stopped") and op.get("accounting") == "not_dispatched":
+            expected = (0, 0)
+            settlement_error += cost["model_calls"]
+        elif outcome is None and not any(cost.values()):
+            expected = (0, 0)
+        else:
+            raise ValueError("model receipt has unknown accounting")
+        charge_error = sum(abs(a - b) for a, b in zip(expected, billed))
+        settlement_error += charge_error
+        observed = deliveries.pop(key, [])
+        expected_delivery = actual if actual is not None and not blocked else None
+        if expected_delivery is None:
+            event_error = sum(max(1, sum(e)) for e in observed)
+        elif not observed:
+            event_error = max(1, sum(expected_delivery))
+        else:
+            event_error = sum(abs(a - b) for a, b in zip(expected_delivery, observed[0]))
+            event_error += sum(max(1, sum(e)) for e in observed[1:])
+        delivery_error += event_error
+        details.append({"id": key, "outcome": outcome, "accounting": op.get("accounting"),
+                        "transport_timing": op.get("transport_timing"),
+                        "reserve": bound, "charged": billed, "provider": tuple(recovery) if recovery is not None else actual, "recovery": recovery,
+                        "events": observed, "blocked": blocked, "charge_difference": charge_error,
+                        "delivery_difference": event_error})
+    extra = [{"id": k, "usage": pair} for k, pairs in deliveries.items() for pair in pairs]
+    extra.extend(unkeyed)
+    delivery_error += sum(max(1, sum(e["usage"])) for e in extra)
+    summary_error = sum(abs(used[k] - settled[k]) + abs(reserved[k] - pending_cost[k]) for k in DIMENSIONS)
+    for field, name in (("active_operations", "operation"), ("active_children", "child")):
+        if type(ledger.get(field)) is not int or ledger[field] < 0:
+            raise ValueError("invalid active budget count")
+        summary_error += abs(ledger[field] - active[name])
+    open_weight = sum(pending_cost.values()) + active["operation"] + active["child"]
+    return {"root_run_id": ledger["spec"]["scope"]["root_run_id"], "summary_difference": summary_error,
+            "settlement_difference": settlement_error, "delivery_difference": delivery_error,
+            "remaining_reserved": pending_cost, "active_operations": active["operation"],
+            "active_children": active["child"], "pending_weight": open_weight, "pending": pending,
+            "models": details, "unmatched_events": extra,
+            "difference": summary_error + settlement_error + delivery_error + open_weight}
+
+
+def case_transport_timing(reconciliation, events):
+    """Add attempt durations; union their spans separately inside the case event window."""
+    if not reconciliation or not events:
+        return None
+    fields = ("local_us", "connect_us", "headers_wait_us", "first_body_wait_us", "stream_wait_us")
+    models = reconciliation["models"]
+    samples = [m["transport_timing"] for m in models if m.get("transport_timing") is not None]
+    stamps = [e["timestamp_ms"] * 1000 for e in events if type(e.get("timestamp_ms")) is int]
+    if not samples or not stamps:
+        return None
+    start, end = stamps[0], stamps[-1]
+    if end < start:
+        return None
+    totals = dict.fromkeys(fields, 0)
+    spans = []
+    for t in samples:
+        if any(type(t.get(k)) is not int or t[k] < 0 for k in (*fields, "started_unix_us", "requests")):
+            raise ValueError("invalid model transport timing")
+        for k in fields:
+            totals[k] += t[k]
+        begin = t["started_unix_us"]
+        finish = begin + sum(t[k] for k in fields)
+        spans.append((max(start, begin), min(end, finish)))
+    cursor, covered = start, 0
+    for left, right in sorted(spans):
+        covered += max(0, right - max(left, cursor))
+        cursor = max(cursor, right)
+    upstream = [t.get("provider_inference_us") for t in samples if t["requests"]]
+    return {"attempts_measured": len(samples), "settled_model_operations": len(models),
+            "physical_requests": sum(t["requests"] for t in samples),
+            "attempt_sum_us": totals, "case_event_wall_us": end - start,
+            "attempt_union_us": covered, "outside_observed_attempts_us": end - start - covered,
+            "provider_inference_us": sum(upstream) if upstream and all(type(v) is int and v >= 0 for v in upstream) else None}
+
+
+def ledger_difference(ledger: dict | None, stats: dict, prior: dict | None = None) -> int | None:
+    """Reconcile a settled root's durable budget with independently observed metered usage."""
+    if not ledger or not stats["event_count"]:
+        return None
+    if "operations" in ledger:
+        return reconcile_operations(ledger, stats, prior)["difference"]
+    used = ledger.get("used")
+    reserved = ledger.get("reserved")
+    if not isinstance(used, dict) or not isinstance(reserved, dict):
+        return None
+    dimensions = ("steps", "model_calls", "tool_calls", "child_calls", "input_tokens", "output_tokens")
+    required = [ledger.get("active_operations"), ledger.get("active_children"), used.get("input_tokens"), used.get("output_tokens")]
+    required.extend(reserved.get(key) for key in dimensions)
+    if any(type(n) is not int or n < 0 for n in required):
+        return None
+    before = {"input_tokens": 0, "output_tokens": 0}
+    if prior is not None:
+        before = prior.get("used") or {}
+        if (prior.get("spec") != ledger.get("spec")
+                or any(type(before.get(k)) is not int or not 0 <= before[k] <= used[k] for k in ("input_tokens", "output_tokens"))):
+            return None
+    return (
+        abs(used["input_tokens"] - before["input_tokens"] - stats["metered_input_tokens"])
+        + abs(used["output_tokens"] - before["output_tokens"] - stats["metered_output_tokens"])
+        + sum(reserved[key] for key in dimensions)
+        + ledger["active_operations"] + ledger["active_children"]
+    )
+
+
+def case_evidence_matches(rows: dict, cases: list[dict], summary: dict) -> bool:
+    ids = [case["id"] for case in cases]
+    totals = dict.fromkeys(TOKEN_FIELDS, 0)
+    for row in rows.values():
+        metrics = row.get("metrics") or {}
+        if any(type(metrics.get(k)) is not int or metrics[k] < 0 for k in totals):
+            return False
+        for key in totals:
+            totals[key] += metrics[key]
+    reported = summary.get("candidate_metrics") or {}
+    if any(type(reported.get(k)) is not int or reported[k] != v for k, v in totals.items()):
+        return False
+    passed = sum(row["passed"] for row in rows.values())
+    return (bool(ids) and type(summary.get("candidate_passed")) is int and type(summary.get("total_cases")) is int
+            and type(summary.get("candidate_pass_rate")) in (int, float)
+            and summary["candidate_pass_rate"] == passed / len(ids) and set(rows) == set(ids)
+            and len(rows) == len(ids) == summary.get("total_cases")
+            and len({row["run_id"] for row in rows.values()}) == len(ids)
+            and passed == summary["candidate_passed"])
+
+
+TOKEN_FIELDS = ("confirmed_input_tokens", "confirmed_output_tokens", "total_confirmed_tokens")
+
+
+def verifier_executed(row: dict) -> bool:
+    receipt = row.get("verifier") or {}
+    return (receipt.get("isolation_unavailable") is False
+            and (type(receipt.get("exit_code")) is int or type(receipt.get("signal")) is int))
+
+
+def measured_run_stats(client, run_id: str, events: list[dict], *, budget_root=None, prior=None) -> dict:
+    stats = analyze_event_trace(events)
+    root = budget_root or run_id
+    ledger = client.budget_ledger(root)
+    stats["ledger_root_run_id"] = root
+    stats["ledger_used"] = ledger.get("used") if ledger else None
+    stats["prior_ledger_used"] = prior.get("used") if prior else None
+    evidence = None if root != run_id and prior is None else reconcile_operations(ledger, stats, prior)
+    stats["budget_reconciliation"] = evidence
+    stats["budget_accounting_error"] = evidence["difference"] if evidence is not None else None
+    return stats
 
 
 def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -38,6 +291,8 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
     confirmed_in = 0
     confirmed_out = 0
     raw_usage_events = 0
+    usage_receipts = []
+    metered_in = metered_out = 0
     compaction_events = 0
     steer_events = 0
     approval_events = 0
@@ -46,11 +301,13 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
     max_step = 0
     tool_calls_total = 0
     tool_call_counts: dict[str, int] = collections.Counter()
+    successful_tools: set[str] = set()
+    successful_root_tools: set[str] = set()
     tool_error_counts: dict[str, int] = collections.Counter()
     tool_errors = 0
     malformed_tool_calls = 0
     schema_errors = 0
-    call_id_to_name: dict[str, str] = {}
+    call_id_to_name: dict[tuple, str] = {}
     subagent_run_ids: set[str] = set()
     anomalies: list[str] = []
 
@@ -79,6 +336,7 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
             last_ts = ts
 
         scope = env.get("scope") or {}
+        is_root = isinstance(scope, dict) and isinstance(scope.get("run_id"), str) and scope["run_id"] == scope.get("root_run_id")
         if isinstance(scope, dict):
             r_id = scope.get("run_id")
             root_id = scope.get("root_run_id")
@@ -104,46 +362,72 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
 
         elif etype == "model_completed":
             out = ev.get("output")
-            if isinstance(out, str):
+            if is_root and isinstance(out, str):
                 last_output = out
             if first_model_complete_ts is None and isinstance(ts, int):
                 first_model_complete_ts = ts
 
         elif etype == "model_usage":
             raw_usage_events += 1
-            in_tok = int(ev.get("input_tokens") or 0)
-            out_tok = int(ev.get("output_tokens") or 0)
+            in_tok, out_tok = ev.get("input_tokens"), ev.get("output_tokens")
+            if any(type(n) is not int or n < 0 for n in (in_tok, out_tok)):
+                raise ValueError("model_usage requires nonnegative integer input_tokens and output_tokens")
+            metered_in += in_tok
+            metered_out += out_tok
             info = ev.get("info") or {}
             provider = info.get("provider") if isinstance(info, dict) else {}
-            if isinstance(provider, dict) and provider.get("purpose") == "context_compaction":
+            gov = provider.get("governance", {}) if isinstance(provider, dict) else {}
+            op_id = None
+            if gov:
+                attempt, generation = gov["attempts"], gov.get("user_retry_generation", 0)
+                if (type(attempt) is not int or attempt < 1 or type(generation) is not int or generation < 0
+                        or not isinstance(gov.get("operation_id"), str)):
+                    raise ValueError("invalid model_usage governance receipt")
+                parts = [gov["operation_id"], attempt - 1]
+                if generation:
+                    parts.append(generation)
+                op_id = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+            compaction = isinstance(provider, dict) and provider.get("purpose") == "context_compaction"
+            # Pure context transforms emit a zero-usage event without a model reservation.
+            if op_id is not None or in_tok or out_tok or not compaction:
+                usage_receipts.append({"id": op_id, "run_id": scope.get("run_id"), "usage": (in_tok, out_tok)})
+            if compaction:
                 compaction_events += 1
-            if not _is_reserved_fallback_usage(provider):
-                confirmed_in += in_tok
-                confirmed_out += out_tok
-            else:
+            in_confirmed, out_confirmed = _confirmed_usage(provider, in_tok, out_tok)
+            confirmed_in += in_confirmed
+            confirmed_out += out_confirmed
+            if (in_confirmed, out_confirmed) != (in_tok, out_tok):
                 anomalies.append("excluded reserved_upper_bound fallback usage")
-            if isinstance(info, dict):
-                if info.get("structured_output") is not None:
-                    structured_output = info.get("structured_output")
-                if info.get("refusal") is not None:
-                    refusal = str(info.get("refusal"))
+            if is_root and isinstance(info, dict):
+                structured_output = info.get("structured_output")
+                refusal = info.get("refusal")
+                if refusal is not None:
                     anomalies.append(f"model refusal: {refusal[:120]}")
 
-        elif etype == "tool_started":
+        elif etype in ("tool_started", "tool_resumed"):
             call = ev.get("call") or {}
             if isinstance(call, dict):
                 cname = str(call.get("name") or "unknown")
                 cid = str(call.get("id") or "")
-                tool_calls_total += 1
-                tool_call_counts[cname] += 1
+                if etype == "tool_started":
+                    tool_calls_total += 1
+                    tool_call_counts[cname] += 1
                 if cid:
-                    call_id_to_name[cid] = cname
+                    call_id_to_name[(scope.get("run_id"), cid)] = cname
 
         elif etype == "tool_completed":
             is_err = bool(ev.get("is_error"))
             cid = str(ev.get("call_id") or "")
-            cname = call_id_to_name.get(cid, "unknown")
-            if is_err:
+            cname = call_id_to_name.pop((scope.get("run_id"), cid), "unknown")
+            receipt = ev.get("result")
+            value = receipt.get("value") if isinstance(receipt, dict) else None
+            operation_failed = isinstance(value, dict) and value.get("ok") is False and isinstance(value.get("error"), dict)
+            if (ev.get("is_error") is False and not operation_failed and cname != "unknown" and
+                    isinstance(receipt, dict) and receipt.get("tool_id") == cname and "value" in receipt):
+                successful_tools.add(cname)
+                if is_root:
+                    successful_root_tools.add(cname)
+            if is_err or operation_failed:
                 tool_errors += 1
                 tool_error_counts[cname] += 1
                 res = ev.get("result")
@@ -165,10 +449,12 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
             if kind in ("interject", "steer"):
                 steer_events += 1
 
-        elif etype == "terminated":
+        elif etype == "terminated" and is_root:
             final_status = str(ev.get("status") or "unknown")
             reason = ev.get("reason")
-            if reason is not None:
+            if final_status == "completed":
+                error_message = None
+            elif reason is not None:
                 reason_str = str(reason)
                 error_message = reason_str[:256]
                 low_r = reason_str.lower()
@@ -206,12 +492,17 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
         "steps": max(model_calls, max_step),
         "model_calls": model_calls,
         "usage_events": raw_usage_events,
+        "usage_receipts": usage_receipts,
         "confirmed_input_tokens": confirmed_in,
         "confirmed_output_tokens": confirmed_out,
         "total_confirmed_tokens": total_tokens,
-        "budget_accounting_error": abs(total_tokens - (confirmed_in + confirmed_out)),
+        "metered_input_tokens": metered_in,
+        "metered_output_tokens": metered_out,
+        "budget_accounting_error": None,
         "tool_calls": tool_calls_total,
         "tool_call_counts": dict(sorted(tool_call_counts.items())),
+        "successful_tools": sorted(successful_tools),
+        "successful_root_tools": sorted(successful_root_tools),
         "tool_errors": tool_errors,
         "tool_error_counts": dict(sorted(tool_error_counts.items())),
         "malformed_tool_calls": malformed_tool_calls,
@@ -272,6 +563,8 @@ class CaseTelemetry:
     status: str = "pending"
     verdict: str = "failed"
     passed: bool = False
+    business_passed: bool | None = None
+    tool_contract_passed: bool | None = None
     assertions: list[HardAssertion] = field(default_factory=list)
     wall_ms: int = 0
     first_token_or_turn_ms: int | None = None
@@ -279,7 +572,8 @@ class CaseTelemetry:
     confirmed_input_tokens: int = 0
     confirmed_output_tokens: int = 0
     total_confirmed_tokens: int = 0
-    budget_accounting_error: int = 0
+    budget_accounting_error: int | None = None
+    budget_evidence_missing: bool = False
     steps: int = 0
     tool_calls: int = 0
     tool_call_counts: dict[str, int] = field(default_factory=dict)
@@ -289,9 +583,11 @@ class CaseTelemetry:
     schema_errors: int = 0
     diagnosis_bytes: int = 0
     orphan_process_count: int = 0
-    sandbox_verified: bool = True
+    sandbox_verified: bool | None = None
     crash_recovery_diff: dict[str, Any] | None = None
     diagnosis: dict[str, Any] | None = None
+    native_eval: dict[str, Any] | None = None
+    budget_reconciliations: list[dict] = field(default_factory=list)
     trace_path: str | None = None
     notes: list[str] = field(default_factory=list)
     friction_events: list[dict[str, Any]] = field(default_factory=list)
@@ -325,7 +621,10 @@ class CaseTelemetry:
     def to_dict(self) -> dict[str, Any]:
         return {
             "suite_id": self.suite_id,
+            "budget_reconciliations": self.budget_reconciliations,
             "case_id": self.case_id,
+            "business_passed": self.business_passed,
+            "tool_contract_passed": self.tool_contract_passed,
             "title": self.title,
             "status": self.status,
             "verdict": self.verdict,
@@ -340,6 +639,7 @@ class CaseTelemetry:
             "confirmed_output_tokens": self.confirmed_output_tokens,
             "total_confirmed_tokens": self.total_confirmed_tokens,
             "budget_accounting_error": self.budget_accounting_error,
+            "budget_evidence_missing": self.budget_evidence_missing,
             "steps": self.steps,
             "tool_calls": self.tool_calls,
             "tool_call_counts": dict(sorted(self.tool_call_counts.items())),
@@ -626,7 +926,7 @@ def classify_case_friction(case: CaseTelemetry) -> list[dict[str, Any]]:
         )
 
     # 1. Hard kernel / sandbox invariant breaches (always kernel_sandbox_defect)
-    if not case.sandbox_verified:
+    if case.sandbox_verified is False:
         emit(
             "sandbox_false_positive",
             "sandbox isolation unavailable or unverified",
@@ -638,7 +938,7 @@ def classify_case_friction(case: CaseTelemetry) -> list[dict[str, Any]]:
             f"diagnosis_bytes={case.diagnosis_bytes} > {DIAGNOSIS_MAX_BYTES}",
             root_cause="kernel_sandbox_defect",
         )
-    if case.budget_accounting_error > 0:
+    if case.budget_accounting_error is not None and case.budget_accounting_error > 0:
         emit(
             "kernel_error",
             f"budget_accounting_error={case.budget_accounting_error}",

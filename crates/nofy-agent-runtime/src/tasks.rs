@@ -27,6 +27,9 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Drivers(pub ToolCatalog);
+/// Cancellation of this attached task ends its lifetime in the owner's journal.
+#[derive(Clone)]
+pub(crate) struct AttachedCancellation(pub CancellationToken);
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     tasks: BTreeMap<String, Task>,
@@ -67,6 +70,7 @@ struct PreparedLaunch {
 pub(crate) struct Owner {
     tasks: Mutex<JoinSet<()>>,
     cancels: Mutex<BTreeMap<String, CancellationToken>>,
+    parent_cancel: CancellationToken,
     failure: Arc<Mutex<Option<String>>>,
 }
 impl Owner {
@@ -75,8 +79,18 @@ impl Owner {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(_) => return,
         };
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+        if self.parent_cancel.is_cancelled() {
+            // Children already received the cancellation. Let their terminal budget
+            // receipts and journal writes finish before releasing the root lease.
+            let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+            if drained.is_ok() {
+                return;
+            }
+        }
+        tasks.shutdown().await;
     }
 }
 #[derive(Clone)]
@@ -108,6 +122,7 @@ impl Scope {
         let owner = Arc::new(Owner {
             tasks: Mutex::new(JoinSet::new()),
             cancels: Mutex::new(BTreeMap::new()),
+            parent_cancel: context.cancel.clone(),
             failure: Arc::new(Mutex::new(None)),
         });
         let mut drivers = context
@@ -259,6 +274,9 @@ impl Scope {
         let token = self.context.cancel.child_token();
         let mut context = self.context.clone();
         context.cancel = token.clone();
+        context
+            .capabilities
+            .insert(AttachedCancellation(token.clone()));
         let mut ctx = crate::tools::call_context(&task.call_id, &context)?;
         ctx.insert(crate::context::ToolInvocationState(Arc::new(task.state)));
         ctx.insert(nofy_tool::runtime::ResumeInvocation(resume));
@@ -478,3 +496,6 @@ fn valid_id(id: &str) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(feature = "sqlite")]
+mod cancelled_model;

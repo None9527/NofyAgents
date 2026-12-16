@@ -188,6 +188,10 @@ pub struct RecipeProgress {
     pub(crate) text_buffers: BTreeMap<String, String>,
 }
 impl RecipeProgress {
+    pub fn halt_reason(&self) -> Option<&str> {
+        self.halted.as_deref()
+    }
+
     pub(crate) fn validate_size(&self) -> Result<(), Error> {
         if serde_json::to_vec(self)
             .map_err(|e| Error::Checkpoint(e.to_string()))?

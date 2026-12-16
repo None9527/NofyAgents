@@ -360,6 +360,73 @@ class NofyHttpClient:
             step_ms = min(wait_ms, max(500, int(remaining * 1000)))
             last_resp = self.eval_inspect(eval_id, wait_ms=step_ms)
 
+    def eval_case_results(self, eval_id: str, *, gate_id: str | None = None) -> dict[str, dict]:
+        resource, identifier = ("gates", gate_id) if gate_id is not None else ("evals", eval_id)
+        reply = self.request("GET", f"/api/v1/{resource}/{urllib.parse.quote(identifier, safe='')}",
+                             query={"include_cases": "true"})
+        body = self.expect_ok(reply, "inspect persisted eval cases")
+        if body.get("eval_id") != eval_id or not isinstance(body.get("cases"), list):
+            raise ValueError("invalid eval case result projection")
+        rows = {}
+        for row in body["cases"]:
+            cid = row["case_id"]
+            if cid in rows or not isinstance(cid, str) or not row.get("run_id") or type(row.get("passed")) is not bool:
+                raise ValueError("duplicate or incomplete eval case result")
+            rows[cid] = row
+        return rows
+
+    def budget_ledger(self, root_run_id: str) -> dict | None:
+        cursor = None
+        seen = set()
+        matches = []
+        while True:
+            payload = {"kind": "budgets", "limit": 64}
+            if cursor:
+                payload["after"] = cursor
+            page = self.expect_ok(self.resource_inspect(payload), "inspect budget ledgers")
+            matches.extend(row for row in page["ledgers"]
+                           if row["spec"]["scope"]["root_run_id"] == root_run_id)
+            cursor = page.get("next")
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise ValueError("invalid budget ledger pagination")
+            seen.add(cursor)
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous budget ledger for {root_run_id}")
+        if not matches:
+            return None
+        scope = matches[0]["spec"]["scope"]
+        for _ in range(3):
+            cursor, snapshot, operations = "", None, {}
+            while True:
+                request = {"kind": "budgets", "action": "operations", "params": scope, "limit": 64}
+                if cursor:
+                    request["after"] = cursor
+                page = self.expect_ok(self.resource_inspect(request), "inspect budget operations")
+                current = page["summary"]
+                if (page["protocol"] != "nofy.budget-operations/v1" or current["spec"]["scope"] != scope
+                        or not isinstance(page["operations"], list)):
+                    raise ValueError("invalid budget operation snapshot")
+                if snapshot is not None and current != snapshot:
+                    break
+                snapshot = current
+                last = cursor
+                for op in page["operations"]:
+                    key = op["id"]
+                    if not isinstance(key, str) or key <= last:
+                        raise ValueError("invalid or duplicate budget operation")
+                    operations[key] = op
+                    last = key
+                if page["next"] is None:
+                    if len(operations) != snapshot["operation_count"]:
+                        raise ValueError("incomplete budget operation snapshot")
+                    return {**snapshot, "operations": operations}
+                if last == cursor or page["next"] != last:
+                    raise ValueError("invalid budget operation cursor")
+                cursor = last
+        raise ValueError("budget ledger changed during every paged read")
+
     def gate_promote(self, payload: dict[str, Any]) -> HttpResponse:
         return self.request("POST", "/api/v1/gates", payload=payload, timeout=60.0)
 
@@ -520,20 +587,18 @@ class NofyHttpClient:
                 limit=1000,
                 timeout_ms=100,
             )
-            if resp.status != 200:
-                break
-            page = resp.body.get("events") or []
-            if not page:
-                break
+            page = self.expect_ok(resp, "collect run events").get("events")
+            if not isinstance(page, list):
+                raise ValueError("missing run event page")
+            for event in page:
+                cursor = event.get("cursor")
+                if type(cursor) is not int or cursor <= after:
+                    raise ValueError("non-increasing run event cursor")
+                after = cursor
             events.extend(page)
-            last_cursor = page[-1].get("cursor")
-            if isinstance(last_cursor, int) and last_cursor > after:
-                after = last_cursor
-            else:
-                break
             if len(page) < 1000:
-                break
-        return events
+                return events
+        raise ValueError("run event pagination did not finish")
 
     def stream_run_sse(
         self,

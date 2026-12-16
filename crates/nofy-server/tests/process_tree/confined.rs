@@ -10,6 +10,26 @@ const ADMIN: &str = "tree-guest-test-access-not-a-real-secret";
 const VIEW: &str = "tree-guest-read-access-not-a-real-secret";
 const PUBLISHER: &str = "tree-guest-publish-access-not-a-real-secret";
 
+async fn host_across_helper_replacement(
+    builder: nofy_server::ServerBuilder,
+    work: &Path,
+) -> KernelHost {
+    let installed = work.join("nofy-proc-daemon");
+    fs::copy(crate::daemon_bin(), &installed).unwrap();
+    let host = builder
+        .with_loader_helper(&installed)
+        .build()
+        .await
+        .unwrap();
+
+    // Replace only this fixture's installed helper before the first sandbox request.
+    // Any attempt to launch the new inode instead of the bound one must fail the test.
+    let replacement = work.join("replacement");
+    fs::copy("/usr/bin/false", &replacement).unwrap();
+    fs::rename(replacement, installed).unwrap();
+    host
+}
+
 fn image(work: &Path) -> RuntimeImage {
     let info=Command::new("/usr/bin/python3").args(["-I","-c","import sys,sysconfig,json;print(json.dumps({'stdlib':sysconfig.get_path('stdlib'),'version':str(sys.version_info.major)+'.'+str(sys.version_info.minor)}))"]).output().unwrap();
     assert!(info.status.success());

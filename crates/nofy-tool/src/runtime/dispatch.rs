@@ -12,6 +12,15 @@ use super::tool::{ToolStream, ToolStreamItem, TypedToolOutput};
 /// Object-safe dispatch contract implemented by tool routers and adapters.
 #[async_trait]
 pub trait ToolDispatch: Send + Sync {
+    /// Resolve the advertised or selected call schema within the admitted capabilities.
+    fn scoped_parameters(
+        &self,
+        _context: &super::context::TypedExtensions,
+        _call: Option<&Value>,
+    ) -> Option<Value> {
+        None
+    }
+
     /// Declared side-effect class used by approval policies.
     fn approval_effect(&self) -> ApprovalEffect {
         ApprovalEffect::Unknown

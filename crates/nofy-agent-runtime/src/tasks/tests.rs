@@ -8,6 +8,9 @@ use nofy_tool::types::ToolDescription;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "sqlite")]
+mod cancellation;
+
 struct Effect {
     count: Arc<AtomicUsize>,
     barrier: Arc<tokio::sync::Barrier>,

@@ -238,6 +238,21 @@ where
         .await?;
         return Ok(result);
     }
+    let cancelled_receipt = || -> Result<TypedToolOutput, ToolError> {
+        Err(ToolError::custom("cancelled", "tool invocation cancelled"))
+    };
+    if !resume && run.cancel.is_cancelled() {
+        runtime::settle(
+            &held,
+            BudgetReceipt {
+                used: BudgetCost::default(),
+                value: serde_json::to_value(cancelled_receipt())
+                    .map_err(|e| Error::Checkpoint(e.to_string()))?,
+            },
+        )
+        .await?;
+        return Err(runtime::cancellation(&run));
+    }
     let control = context.get::<crate::composition::ChildControl>();
     let execute = async {
         let mut stream = dispatch.call(id, call.arguments.clone(), context).await;
@@ -252,10 +267,50 @@ where
             "dispatch stream ended without a terminal item",
         )))
     };
+    tokio::pin!(execute);
+    let read_only =
+        dispatch.approval_effect() == nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly;
     let result = tokio::select! { biased;
-        _ = run.cancel.cancelled() => return Err(runtime::cancellation(&run)),
-        result = execute => result?,
+        result = &mut execute => result?,
+        _ = run.cancel.cancelled() => {
+            if held.is_empty() {
+                return Err(runtime::cancellation(&run));
+            }
+            // Local process adapters cancel and reap their worker before returning its
+            // terminal receipt. Do not drop that receipt when the run is cancelled.
+            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut execute).await {
+                Ok(result) => result?,
+                Err(_) if !resumable && read_only => cancelled_receipt(),
+                Err(_) => return Err(runtime::cancellation(&run)),
+            }
+        },
     };
+    if run.cancel.is_cancelled() && !resumable && !read_only && !held.is_empty() {
+        // A transport abandoning its wait cannot acknowledge a remote write.
+        let unconfirmed = match &result {
+            Err(error) => matches!(
+                error
+                    .details
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(Value::as_str),
+                Some("cancelled" | "stream_no_terminal")
+            ),
+            Ok(output) => {
+                output
+                    .value
+                    .pointer("/error/effect")
+                    .and_then(Value::as_str)
+                    == Some("unknown")
+                    && output.value.get("ok") == Some(&Value::Bool(false))
+            }
+        };
+        if unconfirmed {
+            // Preserve the cancellation cursor. The dispatched reservation fences
+            // replay until recovery obtains a matching external receipt.
+            return Err(runtime::cancellation(&run));
+        }
+    }
     if control
         .as_ref()
         .is_some_and(|control| control.0.lock().map_or(true, |outcome| outcome.is_some()))
@@ -302,6 +357,110 @@ mod recovery_tests {
         }
     }
     struct Control;
+    #[tokio::test]
+    async fn cancelled_dispatched_tool_consumes_its_terminal_receipt_once() {
+        struct Acknowledged(tokio::sync::Notify, AtomicUsize, bool);
+        #[async_trait::async_trait]
+        impl ToolDispatch for Acknowledged {
+            async fn call(
+                &self,
+                id: nofy_tool::protocol::ToolId,
+                _: Value,
+                ctx: ToolCallContext,
+            ) -> nofy_tool::runtime::ToolStream<TypedToolOutput> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.notify_one();
+                ctx.get::<RunContext>().unwrap().cancel.cancelled().await;
+                if !self.2 {
+                    return nofy_tool::runtime::terminal_only(Err(ToolError::custom(
+                        "cancelled",
+                        "remote transport stopped waiting",
+                    )));
+                }
+                nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
+                    id,
+                    serde_json::json!({"committed":true}),
+                )))
+            }
+        }
+        for acknowledged in [true, false] {
+            let store = Arc::new(InMemoryBudgetStore::default());
+            let profile = Arc::new(
+                GovernanceProfile::new(
+                    Arc::new(
+                        InstalledBudget::install(
+                            store.clone(),
+                            BudgetLimits::default(),
+                            "cancel@1",
+                            1,
+                        )
+                        .unwrap(),
+                    ),
+                    BudgetLimits::default(),
+                    ModelRetryPolicy::default(),
+                )
+                .unwrap(),
+            );
+            let mut run = RunContext::new("thread", "run");
+            let _guard = runtime::prepare(std::slice::from_ref(&profile), &mut run, false)
+                .await
+                .unwrap();
+            let scope = run.capabilities.get::<BudgetControl>().unwrap().entries[0]
+                .spec
+                .scope
+                .clone();
+            let call = ToolCall {
+                id: "call-cancel".into(),
+                name: "effect".into(),
+                arguments: serde_json::json!({}),
+            };
+            let dispatch = Acknowledged(Default::default(), AtomicUsize::new(0), acknowledged);
+            let execute = dispatch_tool(
+                &dispatch,
+                &call,
+                crate::tools::call_context(&call.id, &run).unwrap(),
+                "cancel-op",
+                "v1",
+                false,
+                |_| async { Ok(()) },
+            );
+            let cancel = async {
+                dispatch.0.notified().await;
+                run.cancel.cancel();
+            };
+            let (result, _) = tokio::join!(execute, cancel);
+            if acknowledged {
+                assert_eq!(result.unwrap().unwrap().value["committed"], true);
+            } else {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                let mut resumed = run.clone();
+                resumed.cancel = Default::default();
+                let recovery = dispatch_tool(
+                    &dispatch,
+                    &call,
+                    crate::tools::call_context(&call.id, &resumed).unwrap(),
+                    "cancel-op",
+                    "v1",
+                    true,
+                    |_| async { Ok(()) },
+                )
+                .await;
+                assert!(matches!(recovery, Err(Error::GovernancePaused(ref reason))
+                    if reason["operation_id"] == "cancel-op"));
+            }
+            let summary = store.inspect(&scope).await.unwrap().unwrap();
+            assert_eq!(summary.used.tool_calls, u64::from(acknowledged));
+            assert_eq!(
+                summary.reserved,
+                BudgetCost {
+                    tool_calls: u64::from(!acknowledged),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(summary.active_operations, u32::from(!acknowledged));
+            assert_eq!(dispatch.1.load(Ordering::SeqCst), 1);
+        }
+    }
     #[async_trait::async_trait]
     impl ReconciliationControl for Control {
         async fn reject(&self, _: &str) -> Result<(), Error> {

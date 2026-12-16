@@ -138,12 +138,8 @@ async fn run(work: &Path, config: Config) {
         .unwrap(),
     );
     let registry = nofy_agent_host::native::registry(credentials).unwrap();
-    let host = nofy_server::ServerBuilder::new(&state, auth)
-        .with_registry(registry)
-        .with_loader_helper(crate::daemon_bin())
-        .build()
-        .await
-        .unwrap();
+    let builder = nofy_server::ServerBuilder::new(&state, auth).with_registry(registry);
+    let host = host_across_helper_replacement(builder, work).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(axum::serve(listener, host.router()).into_future());

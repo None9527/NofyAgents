@@ -348,15 +348,26 @@ pub fn run_daemon(_config: DaemonConfig) -> Result<()> {
 
 #[cfg(unix)]
 fn pin_own_executable() -> Result<(PathBuf, Option<std::fs::File>)> {
-    let exe = std::env::current_exe().map_err(fs_util::unavailable)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    if let Ok(file) = nofy_fs::path::open_no_follow(&opts, &exe)
-        && let Some(pinned) = nofy_fs::path::pinned_executable_path(&file)
+    #[cfg(target_os = "linux")]
     {
-        return Ok((pinned, Some(file)));
+        // Opening the kernel link pins the running image even if its installation
+        // was replaced before daemon startup. Reading the link only gives a name.
+        let file = std::fs::File::open("/proc/self/exe").map_err(|error| {
+            SandboxError::Unavailable(format!(
+                "cannot open running daemon at /proc/self/exe: {error}"
+            ))
+        })?;
+        let path = nofy_fs::path::pinned_executable_path(&file).ok_or_else(|| {
+            SandboxError::Unavailable(
+                "cannot address the running daemon through /proc/self/fd".into(),
+            )
+        })?;
+        Ok((path, Some(file)))
     }
-    Ok((exe, None))
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok((std::env::current_exe().map_err(fs_util::unavailable)?, None))
+    }
 }
 
 struct DaemonState {
@@ -2543,6 +2554,48 @@ async fn handle_cleanup_ephemeral(state: &Arc<DaemonState>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_executable_keeps_the_running_inode_after_unlink() {
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        const WITNESS: &str = "NOFY_TEST_WORKER_INODE_WITNESS";
+        if let Some(witness) = std::env::var_os(WITNESS) {
+            let (worker, _keep_alive) = pin_own_executable().unwrap();
+            let meta = fs::metadata(worker).unwrap();
+            fs::write(witness, format!("{}:{}", meta.dev(), meta.ino())).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("daemon");
+        fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+        let image = fs::File::open(&installed).unwrap();
+        let pinned = nofy_fs::path::pinned_executable_path(&image).unwrap();
+        let original = image.metadata().unwrap();
+        fs::remove_file(installed).unwrap();
+
+        let witness = dir.path().join("worker-inode");
+        let result = std::process::Command::new(pinned)
+            .args([
+                "--exact",
+                "daemon::tests::worker_executable_keeps_the_running_inode_after_unlink",
+                "--nocapture",
+            ])
+            .env(WITNESS, &witness)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(witness).unwrap(),
+            format!("{}:{}", original.dev(), original.ino())
+        );
+    }
 
     #[test]
     fn resolve_lease_ttl_rejects_zero_and_out_of_range() {

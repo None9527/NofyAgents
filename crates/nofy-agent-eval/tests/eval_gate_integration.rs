@@ -82,7 +82,7 @@ impl Barrier {
     }
 
     fn release_all(&self) {
-        let _ = self.released_tx.send(true);
+        self.released_tx.send_replace(true);
     }
 }
 
@@ -1235,6 +1235,135 @@ async fn test_2_ab_regression_and_cost_bound_rejection_within_8kib() {
     assert_eq!(active_after["release"], base_rel);
     assert_eq!(active_after["generation"], 1);
 
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_gate_binds_baseline_rejects_unqualified_candidate_and_preflights_first_activation() {
+    let h = TestHarness::start(2, false).await;
+    let sys = "gate-evidence";
+    let first = h
+        .import_system(system_doc(sys, "MODE=baseline", false, false, false))
+        .await;
+    let second = h
+        .import_system(system_doc(sys, "MODE=candidate_v2", false, false, false))
+        .await;
+    let candidate = h
+        .import_system(system_doc(sys, "MODE=guard_fail", false, false, false))
+        .await;
+    let passing = json!({"system":sys, "program":"main", "candidate_release":candidate,
+        "cases":[{"id":"pre","input":"PRE_OK","assertions":{"output_contains":["OK:"]}}]});
+    let guard =
+        json!([{"id":"guard","input":"GUARD_CASE","assertions":{"output_contains":["OK:"]}}]);
+    let (status, _) = h
+        .submit_gate(
+            json!({"gate_id":"first-guard", "system":sys, "candidate_release":candidate,
+        "eval":passing, "guard_cases":guard}),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    let rejected = h.inspect_gate("first-guard", 15_000).await;
+    assert_eq!(rejected.state, PromotionGateState::Rejected, "{rejected:?}");
+    assert!(rejected.apply_receipt.is_none());
+    assert!(h.active_system(sys).await.is_null());
+    let mut historic = passing.clone();
+    historic["baseline_release"] = json!(first);
+    let (status, _) = h
+        .submit_gate(
+            json!({"gate_id":"first-historic", "system":sys, "candidate_release":candidate,
+        "eval":historic, "guard_cases":guard}),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        h.inspect_gate("first-historic", 15_000).await.state,
+        PromotionGateState::Rejected
+    );
+    assert!(h.active_system(sys).await.is_null());
+    let (status, _) = h
+        .submit_gate(
+            json!({"gate_id":"first-ok", "system":sys, "candidate_release":candidate,
+        "eval":passing, "guard_cases":passing["cases"]}),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        h.inspect_gate("first-ok", 15_000).await.state,
+        PromotionGateState::Accepted
+    );
+    assert_eq!(h.active_system(sys).await["release"], candidate);
+
+    h.apply_release("active-a", sys, &first, Some(1)).await;
+    let mut measured = passing.clone();
+    measured["eval_id"] = json!("compared-to-first");
+    assert_eq!(
+        h.submit_eval(measured.clone()).await.0,
+        reqwest::StatusCode::ACCEPTED
+    );
+    let (diagnosis, _) = h.wait_eval("compared-to-first").await;
+    assert_eq!(diagnosis.verdict, EvalVerdict::Passed);
+    h.apply_release("active-b", sys, &second, Some(2)).await;
+    let referenced = json!({"gate_id":"mismatched-link","system":sys,"candidate_release":candidate,"eval_id":"compared-to-first"});
+    assert!(h.submit_gate(referenced.clone()).await.0.is_client_error());
+    let mut explicit = referenced;
+    explicit["baseline_release"] = json!(first);
+    assert!(h.submit_gate(explicit).await.0.is_client_error());
+    let mut inline = passing.clone();
+    inline["baseline_release"] = json!(first);
+    assert!(h.submit_gate(json!({"gate_id":"mismatched-inline","system":sys,"candidate_release":candidate,"eval":inline})).await.0.is_client_error());
+    assert_eq!(h.active_system(sys).await["release"], second);
+
+    let mut failing = passing;
+    failing["cases"][0]["assertions"] = json!({"output_equals":"unreachable expected answer"});
+    assert_eq!(
+        h.submit_gate(
+            json!({"gate_id":"both-fail","system":sys,"candidate_release":candidate,"eval":failing})
+        )
+        .await
+        .0,
+        reqwest::StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        h.inspect_gate("both-fail", 15_000).await.state,
+        PromotionGateState::Rejected
+    );
+    assert_eq!(h.active_system(sys).await["release"], second);
+    let listing: Value = h
+        .http
+        .get(format!(
+            "{}/api/v1/evals/compared-to-first?include_cases=true",
+            h.url
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listing["cases"][0]["passed"], true);
+    assert_eq!(listing["cases"][0]["case_id"], "pre");
+    assert!(listing["cases"][0]["run_id"].is_string());
+    let guard_rows: Value = h
+        .http
+        .get(format!(
+            "{}/api/v1/gates/first-guard?include_cases=true",
+            h.url
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guard_rows["eval_id"], "guard-first-guard");
+    assert_eq!(guard_rows["cases"][0]["case_id"], "guard");
+    assert_eq!(guard_rows["cases"][0]["passed"], false);
     h.shutdown().await;
 }
 
@@ -2793,7 +2922,8 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
         .await;
     h.apply_release("bc-init", "bc-sys", &base_rel, None).await;
 
-    // 1. Run with short case_timeout_ms=250 while baseline hangs -> RunTimeout MUST NOT poison cache.
+    // A held barrier forces the timeout. Allow an unobstructed worker enough time to finish under CI load.
+    let case_timeout_ms = 2_000;
     let (st1, _) = h
         .submit_eval(json!({
             "eval_id": "bc-timeout-1",
@@ -2801,7 +2931,7 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
             "program": "main",
             "candidate_release": cand_rel,
             "baseline_release": base_rel,
-            "case_timeout_ms": 250,
+            "case_timeout_ms": case_timeout_ms,
             "use_baseline_cache": true,
             "cases": [{
                 "id": "bc-c1",
@@ -2815,17 +2945,22 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
     let (d_to, _) = h.wait_eval("bc-timeout-1").await;
     assert_eq!(d_to.verdict, EvalVerdict::Rejected, "{d_to:?}");
     assert_eq!(d_to.ab_summary.baseline_passed, Some(0));
+    assert!(
+        d_to.failed_cases
+            .iter()
+            .any(|case| case.failure_class == FailureClass::RunTimeout)
+    );
 
     // Release barrier: subsequent run with identical timeout MUST miss cache and pass!
     slow_barrier.release_all();
     let (st2, _) = h
         .submit_eval(json!({
-            "eval_id": "bc-clean-250",
+            "eval_id": "bc-clean",
             "system": "bc-sys",
             "program": "main",
             "candidate_release": cand_rel,
             "baseline_release": base_rel,
-            "case_timeout_ms": 250,
+            "case_timeout_ms": case_timeout_ms,
             "use_baseline_cache": true,
             "cases": [{
                 "id": "bc-c1",
@@ -2836,22 +2971,22 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
         }))
         .await;
     assert_eq!(st2, reqwest::StatusCode::ACCEPTED);
-    let (d_clean, _) = h.wait_eval("bc-clean-250").await;
+    let (d_clean, _) = h.wait_eval("bc-clean").await;
     assert_eq!(d_clean.verdict, EvalVerdict::Passed, "{d_clean:?}");
     assert!(
         !d_clean.ab_summary.baseline_cache_hit,
         "timed-out baseline must never poison eval_baseline_cache"
     );
 
-    // 2. Repeat with identical case_timeout_ms=250 -> cache HIT!
+    // 2. Repeat with identical case_timeout_ms -> cache HIT!
     let (st3, _) = h
         .submit_eval(json!({
-            "eval_id": "bc-hit-250",
+            "eval_id": "bc-hit",
             "system": "bc-sys",
             "program": "main",
             "candidate_release": cand_rel,
             "baseline_release": base_rel,
-            "case_timeout_ms": 250,
+            "case_timeout_ms": case_timeout_ms,
             "use_baseline_cache": true,
             "cases": [{
                 "id": "bc-c1",
@@ -2862,7 +2997,7 @@ async fn test_12_baseline_cache_timeout_digest_and_no_poisoning() {
         }))
         .await;
     assert_eq!(st3, reqwest::StatusCode::ACCEPTED);
-    let (d_hit, _) = h.wait_eval("bc-hit-250").await;
+    let (d_hit, _) = h.wait_eval("bc-hit").await;
     assert_eq!(d_hit.verdict, EvalVerdict::Passed);
     assert!(d_hit.ab_summary.baseline_cache_hit);
 

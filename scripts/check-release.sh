@@ -27,15 +27,24 @@ cargo test --locked \
   -p nofy-tty-utils \
   -p nofy-sqlite-journal \
   -p nofy-cli
-cargo test --locked -p nofy-agent-runtime --all-features --lib --test sessions
+cargo test --locked -p nofy-agent-runtime --all-features --lib \
+  --test sessions --test policy_floor --test child_cancel --test child_retry --test workflow_graph
 cargo test --locked -p nofy-memory --all-features --lib --test consolidation_recovery --test unified_search
 # A real kernel starts and serves the control plane through the command line.
 bash scripts/smoke-kernel.sh
 cargo test --locked -p nofy-agent-host --lib
-cargo test --locked -p nofy-agent-host --test http real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_one_process -- --exact
-cargo test --locked -p nofy-agent-host --test http accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch -- --exact
-cargo test --locked -p nofy-agent-host --test http session_policy::
-cargo test --locked -p nofy-agent-host --test http credentials::
+source "$repository_root/scripts/release-assertions.sh"
+api_test=real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_one_process
+disconnect_test=accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch
+run_http_tests "$api_test" "$api_test"
+run_http_tests "$disconnect_test" "$disconnect_test"
+run_http_tests session_policy:: \
+  session_policy::declared_rules_and_session_http_controls_share_exact_replay_and_quiescent_boundary \
+  session_policy::malformed_policy_output_rejects_start_without_dispatch_and_can_be_queried_without_instance \
+  session_policy::programmed_session_factory_runs_in_real_loader_and_keeps_frozen_source_after_reopen \
+  session_policy::rejected_turn_releases_fifo_from_its_receipt \
+  session_policy::session_titles_skip_governed_models_and_require_a_completed_response
+run_http_tests credentials:: credentials::live_credential_api_rotates_without_republishing_and_never_exports_values
 cargo test --locked -p nofy-agent-eval
 cargo test --locked -p nofy-server --lib --bins --test crash_reconciliation --test dev_proxy --test http_security --test kernel_sdk --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests

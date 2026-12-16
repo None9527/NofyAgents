@@ -1,3 +1,4 @@
+use crate::transport::timing;
 use crate::{
     models::{
         connection::Connection,
@@ -10,6 +11,7 @@ use crate::{
     transport::sse::{DecodeError, Decoder, Frame},
 };
 use futures::{Stream, StreamExt};
+use nofy_agent_runtime::model::timing::{AttemptTiming, Phase};
 use nofy_agent_runtime::{
     Error, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest, ModelResponse,
     ModelStream, RunContext, model::ModelRequestBound,
@@ -86,6 +88,10 @@ impl Drop for OutputStream {
 
 #[async_trait::async_trait]
 impl Model for ProgrammedModel {
+    fn tracks_dispatch(&self) -> bool {
+        true
+    }
+
     async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.program.history(messages).await
     }
@@ -158,7 +164,11 @@ impl Model for ProgrammedModel {
         let workers = self.workers.clone();
         let cancel = context.cancel.child_token();
         let task_cancel = cancel.clone();
+        let dispatch = context
+            .capabilities
+            .get::<nofy_agent_runtime::model::ModelDispatch>();
         let (tx, rx) = mpsc::channel(16);
+        let attempt_timing = context.capabilities.get::<AttemptTiming>();
         tokio::spawn(async move {
             let acquire = async {
                 let local = connection
@@ -199,6 +209,7 @@ impl Model for ProgrammedModel {
                 &model,
                 request,
                 admission,
+                dispatch.as_deref(),
                 &tx,
             );
             let result = tokio::select! {
@@ -206,7 +217,7 @@ impl Model for ProgrammedModel {
                 _ = task_cancel.cancelled() => Err(Error::Cancelled),
                 result = tokio::time::timeout(
                     Duration::from_millis(connection.config.timeout_ms),
-                    operation,
+                    timing::scope(attempt_timing, operation),
                 ) => result.unwrap_or_else(|_| Err(timeout_failure("deadline"))),
             };
             // An abandoned receiver or expired outer operation cannot release
@@ -272,6 +283,7 @@ async fn execute(
     model: &str,
     request: ModelRequest,
     admission: crate::models::program::Admission,
+    dispatch: Option<&nofy_agent_runtime::model::ModelDispatch>,
     tx: &mpsc::Sender<Result<ModelChunk, Error>>,
 ) -> Result<(), Error> {
     let mut exchange: Exchange = serde_json::from_value(
@@ -286,7 +298,7 @@ async fn execute(
         let endpoint = connection.endpoint(&exchange.path)?;
         let body = encoded(&exchange.body, program.limits.max_input_bytes)?;
         let (client, headers) = connection.client().await?;
-        let response = client
+        let request = client
             .post(endpoint)
             .headers(headers)
             .header("content-type", "application/json")
@@ -297,10 +309,14 @@ async fn execute(
                     Mode::Json => "application/json",
                 },
             )
-            .body(body)
-            .send()
+            .body(body);
+        if let Some(dispatch) = dispatch {
+            dispatch.before_send()?;
+        }
+        let response = timing::wait(Phase::Headers, request.send())
             .await
             .map_err(|_| transport_failure("transport"))?;
+        timing::server_timing(response.headers());
         let status = response.status();
         if !status.is_success() {
             match crate::models::errors::http_failure(
@@ -338,14 +354,19 @@ async fn execute(
         let mut json_body = Vec::new();
         let mut finished = false;
         let mut stream_started = false;
-        while let Some(chunk) = tokio::time::timeout(
-            Duration::from_millis(connection.config.idle_timeout_ms),
-            bytes.next(),
+        let mut body_phase = Phase::FirstBody;
+        while let Some(chunk) = timing::wait(
+            body_phase,
+            tokio::time::timeout(
+                Duration::from_millis(connection.config.idle_timeout_ms),
+                bytes.next(),
+            ),
         )
         .await
         .map_err(|_| timeout_failure("idle_deadline"))?
         {
             let chunk = chunk.map_err(|_| transport_failure("response_transport"))?;
+            body_phase = Phase::Stream;
             total_bytes = total_bytes
                 .checked_add(chunk.len())
                 .ok_or_else(|| failure("response_limit"))?;

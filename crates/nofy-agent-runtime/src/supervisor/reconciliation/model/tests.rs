@@ -242,8 +242,10 @@ async fn model_evidence_and_management_ack_loss_replay_without_new_provider_effe
             let used = if let Some(scope) = &scope {
                 let used = store.inspect(scope).await.unwrap().unwrap();
                 assert_eq!(used.used.model_calls, 1);
-                assert_eq!(used.used.input_tokens, 10);
-                assert_eq!(used.used.output_tokens, 5);
+                assert_eq!(
+                    (used.used.input_tokens, used.used.output_tokens),
+                    if failed { (10, 5) } else { (3, 2) }
+                );
                 assert_eq!(used.reserved, BudgetCost::default());
                 Some(used.used)
             } else {

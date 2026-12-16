@@ -425,6 +425,53 @@ struct KernelSdkDispatch {
 
 #[async_trait::async_trait]
 impl ToolDispatch for KernelSdkDispatch {
+    fn scoped_parameters(
+        &self,
+        context: &nofy_tool::runtime::TypedExtensions,
+        call: Option<&Value>,
+    ) -> Option<Value> {
+        if self.spec.operation != "run.start" {
+            return None;
+        }
+        let selected = match call {
+            Some(args) if args.get("scope")?.as_str()? == "attached" => {
+                Some(args.get("tool")?.as_str()?)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        let targets = context.get::<TaskScope>()?;
+        let schemas: Vec<_> = self
+            .policy
+            .attached_targets
+            .iter()
+            .filter(|name| selected.is_none_or(|target| name.as_str() == target))
+            .filter_map(|name| {
+                targets
+                    .drivers()
+                    .get(name)
+                    .map(|driver| (name, &driver.definition.function.parameters))
+            })
+            .collect();
+        let mut schema = self.spec.input_schema();
+        match schemas.as_slice() {
+            [] => return None,
+            [(_, parameters)] => {
+                *schema.pointer_mut("/properties/arguments")? = (*parameters).clone()
+            }
+            _ => {
+                let conditions = schemas.iter().map(|(name, parameters)| json!({
+                    "if":{"properties":{"scope":{"const":"attached"},"tool":{"const":name}},"required":["scope","tool"]},
+                    "then":{"properties":{"arguments":parameters}}
+                })).collect();
+                schema
+                    .as_object_mut()?
+                    .insert("allOf".into(), Value::Array(conditions));
+            }
+        }
+        Some(schema)
+    }
+
     fn approval_effect(&self) -> ApprovalEffect {
         if self.spec.read_only {
             ApprovalEffect::ReadOnly
@@ -707,18 +754,28 @@ impl KernelSdkDispatch {
         let task_scope = tool_ctx
             .get::<TaskScope>()
             .ok_or_else(|| HostError::Unavailable("attached task scope is unavailable".into()))?;
-        if task_scope.drivers().get(tool).is_none() {
-            return Err(forbidden(
+        let target = task_scope.drivers().get(tool).ok_or_else(|| {
+            forbidden(
                 "attached_driver_unavailable",
                 format!("attached target tool `{tool}` is not a resumable driver in this run"),
-            ));
-        }
+            )
+        })?;
         let task_id = input
             .run_id
             .as_deref()
             .or(input.idempotency_key.as_deref())
             .unwrap_or(tool_ctx.call_id.as_str());
         let arguments = input.arguments.map(|v| v.0).unwrap_or_else(|| json!({}));
+        if let Err(error) = nofy_agent_runtime::settings::validate_json_value(
+            &target.definition.function.parameters,
+            &arguments,
+        ) {
+            return Err(structured_error(
+                ErrorCode::Invalid,
+                format!("invalid tool arguments: arguments for attached target {tool}: {error}"),
+                json!({"field":"arguments","target":tool,"expected":target.definition.function.parameters}),
+            ));
+        }
         let mut launched = task_scope.spawn(task_id, tool, arguments, tool_ctx).await?;
         if let Some(obj) = launched.as_object_mut() {
             obj.insert("scope".into(), json!("attached"));

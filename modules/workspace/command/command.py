@@ -143,7 +143,10 @@ def execute(argv, cwd, stdin, timeout_ms, maximum):
                     reason = 'timed_out'
     except OSError as error:
         if process is None:
-            return failure('spawn_failed', 'Command did not start (errno %s)' % error.errno, 'none')
+            message = f'Could not start {argv[0]!r}: {error.strerror} (errno {error.errno})'
+            if isinstance(error, FileNotFoundError) and argv[0] in ('python', 'python3'):
+                message += f'. The command runner uses {sys.executable}'
+            return failure('spawn_failed', message, 'none')
         reason = 'io_error'
         io_error = {'stage': stage, 'errno': error.errno}
     finally:

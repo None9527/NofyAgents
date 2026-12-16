@@ -318,8 +318,16 @@ impl Agent {
                     "finish pending tool results before adding input".into(),
                 ));
             }
+            let visible_names = || {
+                let exposed = crate::policy::exposed_tools(&context, &self.policies);
+                tools
+                    .names()
+                    .into_iter()
+                    .filter(|name| exposed(name))
+                    .collect::<Vec<_>>()
+            };
             if state.messages.is_empty() {
-                let names = tools.names();
+                let names = visible_names();
                 let content = tokio::select! { biased;
                     _ = context.cancel.cancelled() => return Ok(RunOutcome::Cancelled { state }),
                     result = self.prompt.render(&context, &names) => result?,
@@ -327,7 +335,7 @@ impl Agent {
                 state.messages.push(Message::System { content });
             }
             if catalog_changed && matches!(state.messages.first(), Some(Message::System { .. })) {
-                let names = tools.names();
+                let names = visible_names();
                 let content = tokio::select! { biased;
                     _ = context.cancel.cancelled() => return Ok(RunOutcome::Cancelled { state }),
                     result = self.prompt.render(&context, &names) => result?,

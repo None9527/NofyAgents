@@ -322,11 +322,10 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
             if let Some(scope) = &scope {
                 let summary = host.store().inspect(scope).await.unwrap().unwrap();
                 assert_eq!(summary.used.model_calls, if child { 1 } else { 2 });
-                assert!(
-                    summary.used.input_tokens
-                        >= page[0]["reserved"]["input_tokens"].as_u64().unwrap()
-                        && summary.used.output_tokens
-                            >= page[0]["reserved"]["output_tokens"].as_u64().unwrap()
+                // The root flow also receives the one-word SSE follow-up (10 in, 1 out).
+                assert_eq!(
+                    (summary.used.input_tokens, summary.used.output_tokens),
+                    if child { (3, 2) } else { (13, 3) }
                 );
                 assert_eq!(
                     summary.reserved,

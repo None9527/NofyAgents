@@ -56,7 +56,7 @@
       },
       "command": {
         "bindings": {},
-        "digest": "b0110cca37dd4b87b6789a28b7f0afa7c194915bfa55fd2e303b782bb3ec9d20",
+        "digest": "a59c721e1d72bdc62cfb019d2195a0ae54d65a6297243f4ad125374f343e0890",
         "exports": {
           "command": "command"
         },

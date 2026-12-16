@@ -175,11 +175,20 @@ impl ContextPolicy for ProgrammedContext {
         plan: &Value,
         context: &RunContext,
     ) -> Result<ContextUpdate, Error> {
+        Ok(self.apply_with_usage(state, plan, context).await?.0)
+    }
+
+    async fn apply_with_usage(
+        &self,
+        state: &RunState,
+        plan: &Value,
+        context: &RunContext,
+    ) -> Result<(ContextUpdate, Option<Value>), Error> {
         let prepared = self.evaluate(json!({"phase":"prepare","state":state,"plan":plan,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         let prepared: Preparation = serde_json::from_value(prepared)
             .map_err(|e| Error::Composition(format!("invalid context preparation: {e}")))?;
-        let (update, input_tokens, output_tokens) = match prepared {
-            Preparation::Update { update } => (update, 0, 0),
+        let (update, input_tokens, output_tokens, governance) = match prepared {
+            Preparation::Update { update } => (update, 0, 0, None),
             Preparation::Sample { request, data } => {
                 let model = self.model.as_ref().ok_or_else(|| {
                     Error::Composition("context program has no declared sampling model".into())
@@ -219,7 +228,12 @@ impl ContextPolicy for ProgrammedContext {
                 let output = self.evaluate(json!({"phase":"finish","state":state,"plan":plan,"data":data,"response":response,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
                 let update = serde_json::from_value(output)
                     .map_err(|e| Error::Composition(format!("invalid context update: {e}")))?;
-                (update, response.input_tokens, response.output_tokens)
+                (
+                    update,
+                    response.input_tokens,
+                    response.output_tokens,
+                    response.info.provider.get("governance").cloned(),
+                )
             }
         };
         if update.retained_from > state.hook_progress.input_start_index.unwrap_or(1) {
@@ -227,13 +241,16 @@ impl ContextPolicy for ProgrammedContext {
                 "context update discards the retained current turn".into(),
             ));
         }
-        Ok(ContextUpdate {
-            messages: update.messages,
-            retained_from: update.retained_from,
-            retained_at: update.retained_at,
-            input_tokens,
-            output_tokens,
-            metadata: update.metadata,
-        })
+        Ok((
+            ContextUpdate {
+                messages: update.messages,
+                retained_from: update.retained_from,
+                retained_at: update.retained_at,
+                input_tokens,
+                output_tokens,
+                metadata: update.metadata,
+            },
+            governance,
+        ))
     }
 }

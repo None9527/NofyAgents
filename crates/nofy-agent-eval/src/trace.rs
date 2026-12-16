@@ -31,6 +31,10 @@ pub struct ExtractedTrace {
     pub metrics: AggregateMetrics,
     pub cursor_range: Option<CursorRange>,
     pub tool_names: BTreeSet<String>,
+    pub successful_tools: BTreeSet<String>,
+    pub successful_root_tools: BTreeSet<String>,
+    pub attached_exchange_errors: Option<Vec<String>>,
+    pub read_fallback_passed: Option<bool>,
     pub anomalies: Vec<String>,
     pub error_message: Option<String>,
 }
@@ -53,6 +57,7 @@ pub async fn extract_run_trace(
     let mut model_started_count: u64 = 0;
     let mut max_step_seen: u64 = 0;
     let mut malformed_from_events: u64 = 0;
+    let mut pending_tools = BTreeMap::new();
 
     loop {
         let page = store.events(run_id, after, EVENT_PAGE_SIZE).await?;
@@ -78,6 +83,7 @@ pub async fn extract_run_trace(
                 &mut model_started_count,
                 &mut max_step_seen,
                 &mut malformed_from_events,
+                &mut pending_tools,
             );
         }
         if page_len < EVENT_PAGE_SIZE {
@@ -95,27 +101,26 @@ pub async fn extract_run_trace(
 
     let mut malformed_from_state: u64 = 0;
     if let Some(exec) = execution {
-        if trace.status.is_empty() {
-            trace.status = exec.status.clone();
-        }
-        if trace.error_message.is_none() {
-            trace.error_message = exec.error.clone();
-        }
+        trace.status.clone_from(&exec.status);
+        trace.error_message.clone_from(&exec.error);
         if let Some(outcome) = &exec.outcome {
             let state = outcome_state(outcome);
-            if trace.output.is_empty() {
-                trace.output = match outcome {
-                    RunOutcome::Completed { output, .. } => output.clone(),
-                    _ => state.output.clone(),
-                };
-            }
-            if trace.structured_output.is_none() {
-                trace.structured_output = state.completion_info.structured_output.clone();
-            }
-            if trace.refusal.is_none() {
-                trace.refusal = state.completion_info.refusal.clone();
-            }
+            // The root receipt owns the answer, including an intentionally empty result.
+            trace.output = match outcome {
+                RunOutcome::Completed { output, .. } => output.clone(),
+                _ => state.output.clone(),
+            };
+            trace
+                .structured_output
+                .clone_from(&state.completion_info.structured_output);
+            trace.refusal.clone_from(&state.completion_info.refusal);
             max_step_seen = max_step_seen.max(state.steps as u64);
+            if let Some(reason) = state.recipe_progress.halt_reason() {
+                trace.anomalies.push(format!(
+                    "recipe halted: {}",
+                    truncate_utf8_prefix(reason, 256)
+                ));
+            }
             malformed_from_state = count_malformed_tool_messages(&state.messages);
         }
     }
@@ -164,13 +169,15 @@ fn observe_event(
     model_started_count: &mut u64,
     max_step_seen: &mut u64,
     malformed_from_events: &mut u64,
+    pending_tools: &mut BTreeMap<(String, String), String>,
 ) {
+    let is_root = env.scope.run_id == env.scope.root_run_id;
     match &env.event {
         RunEvent::ModelStarted { step } => {
             *model_started_count = model_started_count.saturating_add(1);
             *max_step_seen = (*max_step_seen).max(*step as u64);
         }
-        RunEvent::ModelCompleted { output } => {
+        RunEvent::ModelCompleted { output } if is_root => {
             trace.output = output.clone();
         }
         RunEvent::ModelUsage {
@@ -212,21 +219,47 @@ fn observe_event(
                     ));
                 }
             }
-            if info.structured_output.is_some() {
-                trace.structured_output = info.structured_output.clone();
-            }
-            if info.refusal.is_some() {
-                trace.refusal = info.refusal.clone();
+            if is_root {
+                trace.structured_output.clone_from(&info.structured_output);
+                trace.refusal.clone_from(&info.refusal);
             }
         }
         RunEvent::ToolStarted { call } => {
             trace.metrics.tool_calls = trace.metrics.tool_calls.saturating_add(1);
             trace.tool_names.insert(call.name.clone());
+            pending_tools.insert(
+                (env.scope.run_id.clone(), call.id.clone()),
+                call.name.clone(),
+            );
+        }
+        RunEvent::ToolResumed { call } => {
+            pending_tools.insert(
+                (env.scope.run_id.clone(), call.id.clone()),
+                call.name.clone(),
+            );
         }
         RunEvent::ToolCompleted {
-            result, is_error, ..
+            call_id,
+            result,
+            is_error,
         } => {
-            if *is_error {
+            let value = result.get("value");
+            let operation_failed = value.is_some_and(|v| {
+                v.get("ok") == Some(&Value::Bool(false))
+                    && v.get("error").is_some_and(Value::is_object)
+            });
+            if let Some(name) = pending_tools.remove(&(env.scope.run_id.clone(), call_id.clone()))
+                && !is_error
+                && !operation_failed
+                && value.is_some()
+                && result.get("tool_id").and_then(Value::as_str) == Some(&name)
+            {
+                if is_root {
+                    trace.successful_root_tools.insert(name.clone());
+                }
+                trace.successful_tools.insert(name);
+            }
+            if *is_error || operation_failed {
                 trace.metrics.tool_errors = trace.metrics.tool_errors.saturating_add(1);
                 if result
                     .get("error")
@@ -237,7 +270,7 @@ fn observe_event(
                 }
             }
         }
-        RunEvent::Terminated { status, reason } => {
+        RunEvent::Terminated { status, reason } if is_root => {
             trace.status = run_status_str(status).to_owned();
             if *status == RunStatus::Completed {
                 trace.error_message = None;
@@ -478,14 +511,55 @@ pub fn score_case_execution(
         }
     }
 
+    let missing_verifier = case.verifier.is_some()
+        && verifier.as_ref().is_none_or(|v| {
+            !v.isolation_unavailable
+                && v.tampered_paths.is_empty()
+                && v.exit_code.is_none()
+                && v.signal.is_none()
+        });
+    if !timed_out && missing_verifier {
+        failure_class.get_or_insert(FailureClass::VerifierFailed);
+        hints.push("required sandbox verifier has no process exit receipt".into());
+    }
     if failure_class.is_none() && !diffs.is_empty() {
         failure_class = Some(FailureClass::AssertionFailed);
     }
 
-    let verifier_ok = verifier.as_ref().is_none_or(|v| v.passed);
-    let passed = !timed_out && diffs.is_empty() && verifier_ok;
+    let tool_diff = |d: &AssertionDiff| {
+        matches!(
+            d.kind.as_str(),
+            "require_tool_calls"
+                | "forbid_tool_calls"
+                | "attached_exchange"
+                | "read_fallback"
+                | "max_tool_errors"
+                | "max_malformed_tool_calls"
+        )
+    };
+    let a = &case.assertions;
+    let tool_contract_passed = (!a.require_tool_calls.is_empty()
+        || !a.forbid_tool_calls.is_empty()
+        || a.attached_exchange.is_some()
+        || a.read_fallback.is_some()
+        || a.max_tool_errors.is_some()
+        || a.max_malformed_tool_calls.is_some())
+    .then(|| !diffs.iter().any(tool_diff));
+    let business_passed = if case.verifier.is_some() {
+        verifier
+            .as_ref()
+            .filter(|v| !v.isolation_unavailable && (v.exit_code.is_some() || v.signal.is_some()))
+            .map(|v| v.passed && v.tampered_paths.is_empty())
+    } else {
+        (!timed_out).then(|| !diffs.iter().any(|d| !tool_diff(d) && d.kind != "max_steps"))
+    };
+    let verifier_ok = verifier.as_ref().map_or(case.verifier.is_none(), |v| {
+        v.passed && v.tampered_paths.is_empty() && !v.isolation_unavailable
+    });
+    let passed = !timed_out && diffs.is_empty() && verifier_ok && !missing_verifier;
 
     CaseExecutionResult {
+        scoring_version: crate::diagnosis::SCORING_VERSION,
         case_id: case.id.clone(),
         tags: case.tags.clone(),
         run_id,
@@ -495,6 +569,8 @@ pub fn score_case_execution(
             trace.status
         },
         passed,
+        business_passed,
+        tool_contract_passed,
         failure_class: if passed { None } else { failure_class },
         metrics: trace.metrics,
         event_cursor_range: trace.cursor_range,
@@ -587,12 +663,42 @@ fn check_assertions(
             actual: trace.metrics.malformed_tool_calls.to_string(),
         });
     }
+    let receipts = if assertions.attached_exchange.is_some() {
+        &trace.successful_root_tools
+    } else {
+        &trace.successful_tools
+    };
     for req_tool in &assertions.require_tool_calls {
-        if !trace.tool_names.contains(req_tool) {
+        if !receipts.contains(req_tool) {
             diffs.push(AssertionDiff {
                 kind: "require_tool_calls".into(),
                 expected: req_tool.clone(),
-                actual: "not called".into(),
+                actual: "no successful call receipt".into(),
+            });
+        }
+    }
+    if let Some(contract) = &assertions.read_fallback
+        && trace.read_fallback_passed != Some(true)
+    {
+        diffs.push(AssertionDiff {
+            kind: "read_fallback".into(),
+            expected: format!(
+                "root read_file: ENOENT on {}, then successful read of {}",
+                contract.missing_path, contract.fallback_path
+            ),
+            actual: "missing ordered file receipts".into(),
+        });
+    }
+    if assertions.attached_exchange.is_some() {
+        for error in trace
+            .attached_exchange_errors
+            .as_deref()
+            .unwrap_or(&["missing exchange evidence".into()])
+        {
+            diffs.push(AssertionDiff {
+                kind: "attached_exchange".into(),
+                expected: "correlated successful attached receipts".into(),
+                actual: error.clone(),
             });
         }
     }
@@ -624,6 +730,7 @@ pub fn evaluate_ab_gate(
     let mut improved = 0usize;
     let mut preserved = 0usize;
     let mut regressed = 0usize;
+    let mut zero_regression_violations = 0usize;
     let mut still_failing = 0usize;
 
     let mut cand_metrics = AggregateMetrics::default();
@@ -713,6 +820,9 @@ pub fn evaluate_ab_gate(
             if class == CaseClassification::Regressed {
                 let tag_hit =
                     zero_reg_all || case.tags.iter().any(|t| zero_reg_tags.contains(t.as_str()));
+                if tag_hit {
+                    zero_regression_violations += 1;
+                }
                 if tag_hit && fclass != FailureClass::VerifierTamperRejected {
                     fclass = FailureClass::ZeroRegressionTagViolated;
                     breaches.push(format!(
@@ -821,6 +931,10 @@ pub fn evaluate_ab_gate(
         ));
         primary_failure = pick_primary(primary_failure, FailureClass::PassRateBelowThreshold);
     }
+    if thresholds.min_pass_rate_delta.is_some() && delta_opt.is_none() {
+        breaches.push("min_pass_rate_delta requires paired baseline results".into());
+        primary_failure = pick_primary(primary_failure, FailureClass::RegressionDetected);
+    }
     if let (Some(min_delta), Some(delta)) = (thresholds.min_pass_rate_delta, delta_opt)
         && delta + f64::EPSILON < min_delta
     {
@@ -843,7 +957,8 @@ pub fn evaluate_ab_gate(
 
     // Relative cost bounds.
     let cb = &thresholds.relative_cost_bounds;
-    if let Some(ratios) = &cost_ratios {
+    {
+        let ratios = cost_ratios.clone().unwrap_or_default();
         check_ratio_bound(
             "token_ratio",
             ratios.token_ratio,
@@ -941,6 +1056,7 @@ pub fn evaluate_ab_gate(
         improved,
         preserved,
         regressed,
+        zero_regression_violations,
         still_failing,
         baseline_cache_hit,
         candidate_metrics: cand_metrics,
@@ -985,12 +1101,15 @@ fn check_ratio_bound(
     breaches: &mut Vec<String>,
     primary: &mut Option<FailureClass>,
 ) {
-    if let (Some(ratio), Some(max_ratio)) = (actual, limit)
-        && ratio > max_ratio + f64::EPSILON
-    {
-        breaches.push(format!("{label} {ratio:.3} > max {max_ratio:.3}"));
-        *primary = pick_primary(*primary, FailureClass::CostBoundExceeded);
+    let Some(max_ratio) = limit else { return };
+    match actual {
+        Some(ratio) if ratio <= max_ratio + f64::EPSILON => return,
+        Some(ratio) => breaches.push(format!("{label} {ratio:.3} > max {max_ratio:.3}")),
+        None => breaches.push(format!(
+            "{label} cannot satisfy max {max_ratio:.3}: missing or zero baseline"
+        )),
     }
+    *primary = pick_primary(*primary, FailureClass::CostBoundExceeded);
 }
 
 #[cfg(test)]
@@ -999,6 +1118,30 @@ mod tests {
     use crate::spec::{HardRedlines, RelativeCostBounds};
     use nofy_agent_runtime::{CompletionInfo, events::EventScope};
     use serde_json::json;
+
+    #[test]
+    fn structured_command_failure_is_an_error_even_when_dispatch_completed() {
+        let mut trace = ExtractedTrace::default();
+        let mut pending = BTreeMap::new();
+        let (mut calls, mut steps, mut malformed) = (0, 0, 0);
+        for (i, result) in [
+            json!({"tool_id":"run_command","value":{"ok":false,"error":{"code":"spawn_failed","effect":"none","message":"Command did not start (errno 2)"}}}),
+            json!({"tool_id":"other","value":{"ok":true,"result":{}}}),
+            json!({"tool_id":"run_command"}),
+            json!({"tool_id":"run_command","value":{"ok":true,"result":{"exit_code":0}}}),
+        ].into_iter().enumerate() {
+            for event in [
+                json!({"type":"tool_started","call":{"id":"call","name":"run_command","arguments":{}}}),
+                json!({"type":"tool_completed","call_id":"call","is_error":false,"result":result}),
+            ] {
+                let env = serde_json::from_value(json!({"version":1,"cursor":1,"timestamp_ms":1,
+                    "scope":{"root_run_id":"root","run_id":"root","thread_id":"thread","parent_run_id":null,"node_id":null,"agent":"main"},"event":event})).unwrap();
+                observe_event(&env,&mut trace,&mut calls,&mut steps,&mut malformed,&mut pending);
+            }
+            assert_eq!(trace.successful_root_tools.contains("run_command"),i==3);
+            assert_eq!(trace.metrics.tool_errors, 1);
+        }
+    }
 
     #[tokio::test]
     async fn full_cursor_pagination_reads_beyond_5000_events_and_excludes_reserved_upper_bound() {
@@ -1096,7 +1239,10 @@ mod tests {
             CaseExecutionResult {
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
+                scoring_version: crate::diagnosis::SCORING_VERSION,
                 run_id: "r-base".into(),
+                business_passed: Some(true),
+                tool_contract_passed: None,
                 status: "completed".into(),
                 passed: true,
                 failure_class: None,
@@ -1121,7 +1267,10 @@ mod tests {
             CaseExecutionResult {
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
+                scoring_version: crate::diagnosis::SCORING_VERSION,
                 run_id: "r-cand".into(),
+                business_passed: Some(true),
+                tool_contract_passed: None,
                 status: "completed".into(),
                 passed: true,
                 failure_class: None,
@@ -1218,113 +1367,12 @@ mod tests {
             // 1-based step from `agent/model_host.rs` -> must count as steps == 1, NOT 2.
             insert_event(RunEvent::ModelStarted { step: 1 });
 
-            // First-attempt `_model_fallback` success (only skipped target) -> MUST count.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 100,
-                output_tokens: 20,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_model_fallback": {
-                            "selected": "secondary",
-                            "attempts": 1,
-                            "calls": 1,
-                            "failures": [{"slot": "primary", "skipped": "unsupported"}],
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
-
-            // Real `_model_fallback` failure (attempts: 2, unskipped failure) -> MUST exclude.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 8000,
-                output_tokens: 4000,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_model_fallback": {
-                            "selected": "backup",
-                            "attempts": 2,
-                            "calls": 2,
-                            "failures": [{"slot": "primary", "error": "429"}],
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
-
-            // First-attempt `_image_fallback` success (`first_rejection: null`) -> MUST count.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 30,
-                output_tokens: 10,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_image_fallback": {
-                            "calls": 1,
-                            "removed_images": 0,
-                            "removed_messages": 0,
-                            "first_rejection": null,
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
-
-            // Real `_image_fallback` rejection -> MUST exclude.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 5000,
-                output_tokens: 2000,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_image_fallback": {
-                            "calls": 2,
-                            "removed_images": 1,
-                            "removed_messages": 0,
-                            "first_rejection": "vision not supported",
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
-
-            // First-attempt `_context_fallback` success (`first_rejection: null`) -> MUST count.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 50,
-                output_tokens: 15,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_context_fallback": {
-                            "calls": 1,
-                            "removed_images": 0,
-                            "removed_messages": 0,
-                            "first_rejection": null,
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
-
-            // Real `_context_fallback` rejection -> MUST exclude.
-            insert_event(RunEvent::ModelUsage {
-                input_tokens: 9000,
-                output_tokens: 3000,
-                info: CompletionInfo {
-                    provider: json!({
-                        "_context_fallback": {
-                            "calls": 2,
-                            "removed_images": 0,
-                            "removed_messages": 4,
-                            "first_rejection": "context_length_exceeded",
-                            "failed_attempt_accounting": "reserved_upper_bound"
-                        }
-                    }),
-                    ..Default::default()
-                },
-            });
+            let usage: Vec<RunEvent> =
+                serde_json::from_str(include_str!("../tests/fixtures/fallback_usage.json"))
+                    .unwrap();
+            for event in usage {
+                insert_event(event);
+            }
 
             insert_event(RunEvent::ModelCompleted {
                 output: "done".into(),

@@ -243,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_fn = SUITE_DISPATCH.get(sid)
             if runner_fn is None:
                 print(f"Skipping unsupported suite_id={sid}", file=sys.stderr)
+                suite_results.append(build_suite_summary(spec["slug"], sid, spec["title"], []))
                 continue
             print(f"\n>>> Running [{sid}] {spec['title']} ...", flush=True)
             t_s = time.monotonic()
@@ -308,7 +309,8 @@ def main(argv: list[str] | None = None) -> int:
     all_passed = bool(suite_results) and all(s.get("verdict") == "passed" for s in suite_results)
     clean_exit = (
         all_passed
-        and report["summary"]["sandbox_verified"]
+        and report["summary"]["sandbox_verified"] is True
+        and report["summary"]["budget_accounting_error"] == 0
         and report["summary"]["diagnosis_within_cap"]
         and report["summary"]["orphan_process_count"] == 0
     )

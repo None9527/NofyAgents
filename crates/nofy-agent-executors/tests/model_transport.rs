@@ -260,6 +260,82 @@ async fn idle_deadline_input_caps_and_unavailable_credentials_are_enforced() {
         .unwrap();
     assert_eq!(server.observed.requests.lock().unwrap().len(), 2);
 }
+#[tokio::test]
+async fn governed_local_request_failure_releases_the_entire_transport_bound() {
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, RunInput, Settings, StaticPrompt, governance::*,
+    };
+    let wire = server().await;
+    let credentials = authority();
+    let mut connection = connection(&wire.url);
+    connection["endpoint_limits"]["wire"] =
+        json!({"max_input_tokens":262144,"max_output_tokens":12288});
+    let model = build_config(connection, credentials.clone(), json!({"max_requests":1}));
+    let store = Arc::new(InMemoryBudgetStore::default());
+    let resource = InstalledBudget::install(
+        store.clone(),
+        BudgetLimits::default(),
+        "transport-budget",
+        1,
+    )
+    .unwrap();
+    let profile = Arc::new(
+        GovernanceProfile::new(
+            Arc::new(resource),
+            BudgetLimits::default(),
+            ModelRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let mut parts = Components::default();
+    parts.models.insert("wire".into(), model);
+    parts.prompts.insert(
+        "prompt".into(),
+        Arc::new(StaticPrompt("measure dispatch".into())),
+    );
+    let agent = AgentBuilder::new("transport-budget")
+        .model("wire")
+        .prompt("prompt")
+        .settings(Settings {
+            model: json!({"mode":"invalid-exchange-mode"}),
+            ..Default::default()
+        })
+        .compile(&parts)
+        .unwrap()
+        .with_governance(profile.clone());
+    let result = agent
+        .invoke(
+            RunInput::new("one request"),
+            RunContext::new("thread", "root"),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::ModelFailure(ref f)) if f.code.as_deref()==Some("request_contract")),
+        "{result:?}"
+    );
+    assert!(wire.observed.requests.lock().unwrap().is_empty());
+    assert_eq!(credentials.reads.load(Ordering::SeqCst), 0);
+    let page = store
+        .inspect(&BudgetScope {
+            root_run_id: "root".into(),
+            identity: profile.identity().into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.used.steps, 1);
+    assert_eq!(
+        (
+            page.used.model_calls,
+            page.used.input_tokens,
+            page.used.output_tokens
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(page.reserved, BudgetCost::default());
+    assert_eq!(page.active_operations, 0);
+}
+
 fn authority() -> Arc<Authority> {
     Arc::new(Authority {
         reads: AtomicUsize::new(0),

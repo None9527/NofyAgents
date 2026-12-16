@@ -48,19 +48,29 @@ pub(crate) async fn http_failure(
         .and_then(|v| retry_after(v, SystemTime::now()));
     let mut body = Vec::new();
     while body.len() < cap {
-        let chunk =
-            match tokio::time::timeout(Duration::from_millis(idle_ms), response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
-                _ => {
-                    return HttpFailureOutcome::Fail(default_http_failure(
-                        status,
-                        retry_after_ms,
-                        Some("error_response_transport"),
-                        "model endpoint error response transport failed",
-                    ));
-                }
-            };
+        use nofy_agent_runtime::model::timing::Phase;
+        let phase = if body.is_empty() {
+            Phase::FirstBody
+        } else {
+            Phase::Stream
+        };
+        let chunk = match crate::transport::timing::wait(
+            phase,
+            tokio::time::timeout(Duration::from_millis(idle_ms), response.chunk()),
+        )
+        .await
+        {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            _ => {
+                return HttpFailureOutcome::Fail(default_http_failure(
+                    status,
+                    retry_after_ms,
+                    Some("error_response_transport"),
+                    "model endpoint error response transport failed",
+                ));
+            }
+        };
         let remaining = cap.saturating_sub(body.len());
         if let Some(prefix) = chunk.get(..remaining) {
             body.extend_from_slice(prefix);

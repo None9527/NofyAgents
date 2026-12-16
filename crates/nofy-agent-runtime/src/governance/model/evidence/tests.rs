@@ -7,6 +7,65 @@ struct WaitingModel {
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
 }
+
+#[tokio::test]
+async fn only_an_unsent_attempt_releases_the_provider_budget_after_a_local_failure() {
+    struct FailingTransport(bool);
+    #[async_trait::async_trait]
+    impl Model for FailingTransport {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<crate::model::ModelRequestBound, Error> {
+            Ok(crate::model::ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(262144),
+                max_output_tokens: Some(12288),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            if self.0 {
+                ctx.capabilities
+                    .get::<crate::model::ModelDispatch>()
+                    .unwrap()
+                    .before_send()?;
+            }
+            Err(Error::Model("protocol request failed".into()))
+        }
+    }
+    for sent in [false, true] {
+        let (ctx, _journal, store, scope, _, _guard) = setup().await;
+        let err = sample_model(
+            &FailingTransport(sent),
+            request(),
+            &ctx,
+            "operation",
+            true,
+            |_| async { Ok(()) },
+        )
+        .await;
+        assert!(matches!(err, Err(Error::ModelFailure(_))));
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            ledger.used.input_tokens + ledger.used.output_tokens,
+            if sent { 274432 } else { 0 }
+        );
+        assert_eq!(ledger.used.model_calls, u64::from(sent));
+        assert_eq!(ledger.reserved, BudgetCost::default());
+        assert_eq!(ledger.active_operations, 0);
+    }
+    let fence = crate::model::ModelDispatch::default();
+    assert!(fence.close_unsent());
+    assert!(fence.before_send().is_err());
+}
 #[async_trait::async_trait]
 impl Model for WaitingModel {
     async fn request_bound(
@@ -126,7 +185,10 @@ async fn evidence_selects_the_retry_generation_without_replacing_its_settled_fai
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
     let summary = store.inspect(&scope).await.unwrap().unwrap();
     assert_eq!(summary.used.model_calls, 2);
-    assert_eq!(summary.used.input_tokens, 20);
+    assert_eq!(
+        (summary.used.input_tokens, summary.used.output_tokens),
+        (13, 7)
+    );
     assert_eq!(summary.reserved, BudgetCost::default());
 }
 
@@ -263,7 +325,14 @@ async fn legacy_claimed_intent_gets_a_ticket_and_consumes_evidence_without_new_i
         "operator-result"
     );
     let used = store.inspect(&scope).await.unwrap().unwrap();
-    assert_eq!(used.used, request.reserve);
+    assert_eq!(
+        used.used,
+        BudgetCost {
+            input_tokens: 3,
+            output_tokens: 2,
+            ..request.reserve
+        }
+    );
     assert_eq!(used.reserved, BudgetCost::default());
     assert_eq!(used.active_operations, 0);
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);

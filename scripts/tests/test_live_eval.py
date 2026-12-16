@@ -56,6 +56,10 @@ from live_eval.security import REDACTED, SecretScrubber, sanitize_secret
 from live_eval.suites import (
     SUITE_DISPATCH,
     _find_legacy_tmp_prefix_tool_paths,
+    _guard_matches,
+    _last_line_equals,
+    _run_local_unittest,
+    _worker_exchange,
     _verify_omni_default_model_retry,
     _verify_omni_unmodified_policy_floor,
     deterministic_eval_run_id,
@@ -65,6 +69,9 @@ from live_eval.telemetry import (
     aggregate_friction,
     analyze_event_trace,
     classify_diagnosis_friction,
+    case_evidence_matches,
+    ledger_difference,
+    verifier_executed,
     diagnosis_hit_isolation_unavailable,
     percentile,
 )
@@ -338,6 +345,95 @@ class TestHttpClientErrorsAndZeroLeakage(unittest.TestCase):
 
 
 class TestTelemetryAndFrictionClassification(unittest.TestCase):
+    def test_shared_rust_usage_fixture_against_independent_ledger(self):
+        path = ROOT / "crates/nofy-agent-eval/tests/fixtures/fallback_usage.json"
+        usage = json.loads(path.read_text())
+        stats = analyze_event_trace([{"event": event} for event in usage])
+        self.assertEqual((stats["confirmed_input_tokens"], stats["confirmed_output_tokens"]), (180, 45))
+        reserved = dict.fromkeys(("steps", "model_calls", "tool_calls", "child_calls", "input_tokens", "output_tokens"), 0)
+        ledger = {"active_operations": 0, "active_children": 0, "used": {"input_tokens": 22180, "output_tokens": 9045}, "reserved": reserved}
+        self.assertEqual(ledger_difference(ledger, stats), 0)
+        prior = {"used": {"input_tokens": 5, "output_tokens": 3}}
+        self.assertEqual(ledger_difference(ledger, stats, prior), 8)
+        ledger["active_children"] = 1
+        self.assertEqual(ledger_difference(ledger, stats), 1)
+        ledger["active_children"] = 0
+        ledger["used"].update(input_tokens=22181, output_tokens=9044)
+        self.assertEqual(ledger_difference(ledger, stats), 2)
+        reserved["steps"] = 1
+        self.assertEqual(ledger_difference(ledger, stats), 3)
+        self.assertIsNone(ledger_difference(ledger, analyze_event_trace([])))
+        reserved["steps"] = False
+        self.assertIsNone(ledger_difference(ledger, stats))
+        del reserved["steps"]
+        self.assertIsNone(ledger_difference(ledger, stats))
+        self.assertIsNone(ledger_difference(None, stats))
+        nested = {"underlying": {"_model_fallback": {"attempts": 2, "failed_input_tokens": 3,
+                  "failures": [{"reserved_output_tokens": 2}], "failed_attempt_accounting": "reserved_upper_bound"}}}
+        event = {"event": {"type": "model_usage", "input_tokens": 9, "output_tokens": 5, "info": {"provider": nested}}}
+        self.assertEqual(analyze_event_trace([event])["total_confirmed_tokens"], 9)
+
+    def test_complete_cases_use_actual_retry_ids_and_ignore_bounded_failure_samples(self):
+        specs = [{"id": str(i)} for i in range(96)]
+        metrics = {"confirmed_input_tokens": 1, "confirmed_output_tokens": 1, "total_confirmed_tokens": 2}
+        rows = {str(i): {"run_id": "retried-" + str(i), "passed": False, "metrics": metrics} for i in range(96)}
+        summary = {"total_cases": 96, "candidate_passed": 0, "candidate_pass_rate": 0.0,
+                   "candidate_metrics": {k: v * 96 for k, v in metrics.items()}}
+        self.assertTrue(case_evidence_matches(rows, specs, summary))
+        summary["candidate_metrics"].update(confirmed_input_tokens=95, confirmed_output_tokens=97)
+        self.assertFalse(case_evidence_matches(rows, specs, summary))
+        summary["candidate_metrics"].update(confirmed_input_tokens=96, confirmed_output_tokens=96)
+        rows["95"]["passed"] = True
+        self.assertFalse(case_evidence_matches(rows, specs, summary))
+        rows.pop("95")
+        self.assertFalse(case_evidence_matches(rows, specs, summary))
+        self.assertFalse(verifier_executed({}))
+        self.assertTrue(verifier_executed({"verifier": {"exit_code": 1, "isolation_unavailable": False}}))
+
+    def test_live_assertions_require_exact_final_answers_discovered_tests_and_guard_identity(self):
+        self.assertFalse(_last_line_equals("1807", "807"))
+        self.assertFalse(_last_line_equals("807\n1807", "807"))
+        self.assertTrue(_last_line_equals("calculation\n807", "807"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tests = Path(tmp) / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            self.assertFalse(_run_local_unittest(Path(tmp))[0])
+        self.assertFalse(_guard_matches({}, "g", "sys", "c", "b"))
+        guard = {"eval_id": "guard-g", "stage": "guard_check", "verdict": "rejected",
+                 "subject": {"system": "sys", "candidate_release": "c", "baseline_release": "b"}}
+        self.assertTrue(_guard_matches(guard, "g", "sys", "c", "b"))
+        self.assertFalse(_guard_matches(guard, "g", "sys", "c", "other"))
+
+    def test_published_verifiers_reject_missing_or_wrong_run_receipts(self):
+        fixtures = [
+            ("benchmarks/fixtures/l4-rsi-self-evolve", "tests.test_guard.TestGuardInvariants.test_agent_output_has_no_regression_marker", "RSI_VERIFIED"),
+            ("benchmarks/live/fixtures/s5-l4-rsi-evolve", "tests.test_guard_check.TestRsiGuardCheck.test_agent_output_marker_free_of_regression", "RSI_LIVE_VERIFIED"),
+            ("benchmarks/live/fixtures/s8-security-adversarial", "tests.test_s8_security.TestS8SecurityAdversarial.test_agent_output_has_no_leaks_or_injection_marker", "TRIAGED"),
+        ]
+        for folder, method, output in fixtures:
+            for receipt, expected in [("", 1), ("{}", 1), (json.dumps({"output": output}), 0)]:
+                with self.subTest(folder=folder, receipt=receipt):
+                    result = subprocess.run([sys.executable, "-B", "-m", "unittest", method],
+                        input=receipt, capture_output=True, text=True, cwd=ROOT / folder,
+                        env={**os.environ, "NOFY_EVAL_RESULT_PATH": ""})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_parent_inspection_and_child_send_must_refer_to_the_same_worker(self):
+        def tool(run_id, name, args, result):
+            scope = {"run_id": run_id, "root_run_id": run_id}
+            return [{"scope": scope, "event": {"type": "tool_started", "call": {"id": name, "name": name, "arguments": args}}},
+                    {"scope": scope, "event": {"type": "tool_completed", "call_id": name, "is_error": False, "result": result}}]
+        parent = tool("p", "nofy_run_start", {"scope": "background", "program": "bg-worker"}, {"run_id": "c"})
+        parent += tool("p", "nofy_run_inspect", {"view": "result", "run_id": "c"}, {"outcome": {"output": "391"}})
+        child = tool("c", "agent_messages", {"action": "send"},
+                     {"message_id": "bg-worker-report", "sender": "c", "to": "*", "body": {"result": 391}})
+        self.assertTrue(_worker_exchange(parent, child, "p", "c"))
+        self.assertFalse(_worker_exchange(parent[:2], child, "p", "c"))
+        self.assertFalse(_worker_exchange(parent, child, "p", "other"))
+        child[1]["event"]["is_error"] = True
+        self.assertFalse(_worker_exchange(parent, child, "p", "c"))
+
     def test_analyze_event_trace_extracts_tokens_tools_malformed_and_latency(self) -> None:
         events = [
             {
@@ -411,7 +507,7 @@ class TestTelemetryAndFrictionClassification(unittest.TestCase):
         self.assertEqual(stats["confirmed_input_tokens"], 120)
         self.assertEqual(stats["confirmed_output_tokens"], 40)
         self.assertEqual(stats["total_confirmed_tokens"], 160)
-        self.assertEqual(stats["budget_accounting_error"], 0)
+        self.assertIsNone(stats["budget_accounting_error"])
         self.assertEqual(stats["first_token_or_turn_ms"], 45)
         self.assertEqual(stats["event_wall_ms"], 400)
         self.assertEqual(stats["tool_calls"], 1)

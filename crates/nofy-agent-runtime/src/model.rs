@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 pub mod image_fallback;
 pub mod supply;
+pub mod timing;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -232,8 +233,32 @@ impl std::fmt::Display for ModelFailure {
 }
 impl std::error::Error for ModelFailure {}
 
+/// One live transport attempt. Closing an unsent attempt also prevents a late send.
+#[derive(Default)]
+pub struct ModelDispatch(std::sync::atomic::AtomicU8);
+
+impl ModelDispatch {
+    pub fn before_send(&self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0
+            .fetch_update(SeqCst, SeqCst, |state| (state != 2).then_some(1))
+            .map(|_| ())
+            .map_err(|_| Error::Cancelled)
+    }
+
+    pub(crate) fn close_unsent(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.compare_exchange(0, 2, SeqCst, SeqCst).is_ok()
+    }
+}
+
 #[async_trait]
 pub trait Model: Send + Sync {
+    /// True only if every external request uses the attempt's ModelDispatch before transport IO.
+    fn tracks_dispatch(&self) -> bool {
+        false
+    }
+
     /// Validate retained history without provider IO or discarding native data.
     /// Async execution permits an isolated evaluator; callers must not hold a
     /// storage transaction while awaiting it. Opaque data is rejected by default.

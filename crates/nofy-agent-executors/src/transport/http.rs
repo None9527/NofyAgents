@@ -334,6 +334,13 @@ pub(crate) fn build_client(
         options.allow_private_networks,
     ));
     let mut builder = reqwest::Client::builder()
+        .connector_layer(tower::util::MapFutureLayer::new(|future| {
+            let connecting = super::timing::Connecting::start();
+            async move {
+                let _connecting = connecting;
+                future.await
+            }
+        }))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(options.connect_timeout)

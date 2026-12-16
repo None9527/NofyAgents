@@ -14,6 +14,16 @@ pub trait ContextPolicy: Send + Sync {
         plan: &Value,
         context: &RunContext,
     ) -> Result<ContextUpdate, Error>;
+
+    /// Carry the native sample's budget identity through the context transformation.
+    async fn apply_with_usage(
+        &self,
+        state: &RunState,
+        plan: &Value,
+        context: &RunContext,
+    ) -> Result<(ContextUpdate, Option<Value>), Error> {
+        Ok((self.apply(state, plan, context).await?, None))
+    }
 }
 pub struct ContextUpdate {
     pub messages: Vec<Message>,

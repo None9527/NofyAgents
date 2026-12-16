@@ -1,0 +1,108 @@
+[
+  {
+    "type": "model_usage",
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "info": {
+      "provider": {
+        "_model_fallback": {
+          "selected": "secondary",
+          "attempts": 1,
+          "calls": 1,
+          "failures": [
+            {
+              "slot": "primary",
+              "skipped": "unsupported"
+            }
+          ],
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  },
+  {
+    "type": "model_usage",
+    "input_tokens": 8000,
+    "output_tokens": 4000,
+    "info": {
+      "provider": {
+        "_model_fallback": {
+          "selected": "backup",
+          "attempts": 2,
+          "calls": 2,
+          "failures": [
+            {
+              "slot": "primary",
+              "error": "429"
+            }
+          ],
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  },
+  {
+    "type": "model_usage",
+    "input_tokens": 30,
+    "output_tokens": 10,
+    "info": {
+      "provider": {
+        "_image_fallback": {
+          "calls": 1,
+          "removed_images": 0,
+          "removed_messages": 0,
+          "first_rejection": null,
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  },
+  {
+    "type": "model_usage",
+    "input_tokens": 5000,
+    "output_tokens": 2000,
+    "info": {
+      "provider": {
+        "_image_fallback": {
+          "calls": 2,
+          "removed_images": 1,
+          "removed_messages": 0,
+          "first_rejection": "vision not supported",
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  },
+  {
+    "type": "model_usage",
+    "input_tokens": 50,
+    "output_tokens": 15,
+    "info": {
+      "provider": {
+        "_context_fallback": {
+          "calls": 1,
+          "removed_images": 0,
+          "removed_messages": 0,
+          "first_rejection": null,
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  },
+  {
+    "type": "model_usage",
+    "input_tokens": 9000,
+    "output_tokens": 3000,
+    "info": {
+      "provider": {
+        "_context_fallback": {
+          "calls": 2,
+          "removed_images": 0,
+          "removed_messages": 4,
+          "first_rejection": "context_length_exceeded",
+          "failed_attempt_accounting": "reserved_upper_bound"
+        }
+      }
+    }
+  }
+]

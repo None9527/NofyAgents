@@ -399,3 +399,112 @@ impl BudgetStore for GuardedCheckpointer {
         events(&self.store, Some(self.lease.clone()), scope, after, limit).await
     }
 }
+
+pub(crate) fn settle_cancelled_task(
+    tx: &Transaction<'_>,
+    root_id: &str,
+    proof: &ModelReconciliation,
+    group: &str,
+    group_receipt: crate::composition::ChildGroupReceipt,
+    now: u64,
+) -> Result<(), Error> {
+    let ticket = &proof.ticket;
+    let id = &ticket.request.operation_id;
+    let model = if ticket.request.generation == 0 {
+        serde_json::to_string(&(id, ticket.attempt))
+    } else {
+        serde_json::to_string(&(id, ticket.attempt, ticket.request.generation))
+    }
+    .map_err(db_error)?;
+    for (id, is_model) in [(model.as_str(), true), (group, false)] {
+        let mut query = tx
+            .prepare(
+                "SELECT o.root_key FROM agent_runtime_budget_operations o
+            JOIN agent_runtime_budget_roots b ON b.key=o.root_key
+            WHERE json_extract(b.key,'$.root_run_id')=?1 AND o.operation_key=?2",
+            )
+            .map_err(db_error)?;
+        let keys = query
+            .query_map(params![root_id, id], |row| row.get::<_, String>(0))
+            .map_err(db_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if keys.is_empty() && is_model {
+            return Err(invalid("cancelled attached task lost its budget claim"));
+        }
+        for key in keys {
+            let op = operation(tx, &key, id)?.ok_or_else(|| invalid("missing budget operation"))?;
+            let root = summary(tx, &key)?.ok_or_else(|| invalid("missing budget root"))?;
+            let reservation = BudgetReservation {
+                scope: root.spec.scope.clone(),
+                request: op.request.clone(),
+            };
+            if !op.dispatched {
+                return Err(invalid("cancelled task has no dispatch claim"));
+            }
+            let mut used = op.request.reserve;
+            let value = if is_model {
+                if op.request.activity != BudgetActivity::Operation
+                    || used.model_calls == 0
+                    || op.request.fingerprint != ticket.request.request_fingerprint
+                {
+                    return Err(invalid("cancelled model claim changed"));
+                }
+                if let ModelReconciliationResult::Completed { response } = &proof.result {
+                    used.input_tokens = response.input_tokens;
+                    used.output_tokens = response.output_tokens;
+                }
+                serde_json::to_value(model::CachedModel::Stopped {
+                    reason: "cancelled".into(),
+                    accounting: match &proof.result {
+                        ModelReconciliationResult::Completed { .. } => "reconciled_provider_usage",
+                        ModelReconciliationResult::Failed { .. } => "reserved_upper_bound",
+                    }
+                    .into(),
+                })
+                .map_err(db_error)?
+            } else {
+                if op.request.activity != BudgetActivity::Child
+                    || used
+                        != (BudgetCost {
+                            child_calls: 1,
+                            ..Default::default()
+                        })
+                {
+                    return Err(invalid("cancelled child control claim changed"));
+                }
+                serde_json::to_value(&group_receipt).map_err(db_error)?
+            };
+            let receipt = BudgetReceipt { used, value };
+            if let Some(old) = &op.receipt {
+                // A pre-upgrade transaction may have committed just before its final
+                // acknowledgement. Verify its original receipt and finish the acknowledgement.
+                let legacy = if is_model
+                    && old.value.get("accounting").and_then(Value::as_str)
+                        == Some("reconciled_after_cancel")
+                {
+                    let mut original = receipt.clone();
+                    *original
+                        .value
+                        .get_mut("accounting")
+                        .ok_or_else(|| invalid("missing accounting for cancelled model"))? =
+                        "reconciled_after_cancel".into();
+                    original.used.input_tokens =
+                        used.input_tokens.max(op.request.reserve.input_tokens);
+                    original.used.output_tokens =
+                        used.output_tokens.max(op.request.reserve.output_tokens);
+                    old == &original
+                } else {
+                    false
+                };
+                if old != &receipt && !legacy {
+                    return Err(invalid("cancelled task has a different settlement"));
+                }
+            } else {
+                let transition = engine::settle(root, op, &reservation, receipt, now)?;
+                write(tx, &key, id, &transition)?;
+            }
+        }
+    }
+    Ok(())
+}

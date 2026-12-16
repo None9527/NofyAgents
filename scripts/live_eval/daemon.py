@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .security import SecretScrubber
 
@@ -46,25 +47,17 @@ def scan_proc_entries() -> list[dict[str, Any]]:
                 if part
             ]
             comm = (child / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            status_text = (child / "status").read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            # comm is parenthesized and may contain both spaces and ')'.
+            stat = (child / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+            state, ppid, session, start_ticks = stat[0], int(stat[1]), int(stat[3]), int(stat[19])
+        except (OSError, ValueError, IndexError):
             continue
-        state = ""
-        ppid = 0
-        for line in status_text.splitlines():
-            if line.startswith("State:"):
-                parts = line.split(":", 1)[1].strip().split()
-                if parts:
-                    state = parts[0]
-            elif line.startswith("PPid:"):
-                try:
-                    ppid = int(line.split(":", 1)[1].strip())
-                except ValueError:
-                    ppid = 0
         entries.append(
             {
                 "pid": pid,
                 "ppid": ppid,
+                "session": session,
+                "start_ticks": start_ticks,
                 "state": state,
                 "comm": comm,
                 "cmdline": cmdline,
@@ -78,21 +71,25 @@ def find_state_dir_processes(
     state_dir: Path | str,
     *,
     exclude_pids: set[int] | None = None,
+    owner: Callable[[dict], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Return running/zombie processes whose cmdline references state_dir (nofyd / nofy-proc-daemon / helpers)."""
     target = str(Path(state_dir).resolve())
     raw_target = str(state_dir)
     skip = set(exclude_pids or ())
     skip.add(os.getpid())
-    matched: list[dict[str, Any]] = []
-    for entry in scan_proc_entries():
-        pid = entry["pid"]
-        if pid in skip:
-            continue
-        joined = entry["cmdline_joined"]
-        if target in joined or raw_target in joined:
-            matched.append(entry)
-    return matched
+    entries = scan_proc_entries()
+    if owner is None:
+        return [entry for entry in entries if entry["pid"] not in skip and
+                (target in entry["cmdline_joined"] or raw_target in entry["cmdline_joined"])]
+    owned = {entry["pid"] for entry in entries if owner(entry)}
+    while True:
+        descendants = {e["pid"] for e in entries if e["ppid"] in owned} - owned
+        if not descendants:
+            break
+        owned.update(descendants)
+    owned.difference_update(skip)
+    return [e for e in entries if e["pid"] in owned]
 
 
 def find_zombie_children(parent_pid: int | None = None) -> list[dict[str, Any]]:
@@ -139,10 +136,11 @@ def force_kill_state_dir_processes(
     *,
     exclude_pids: set[int] | None = None,
     grace_sec: float = 3.0,
+    owner: Callable[[dict], bool] | None = None,
 ) -> int:
     """Terminate all remaining processes tied to state_dir (SIGTERM -> SIGKILL). Returns count killed."""
     killed = 0
-    procs = find_state_dir_processes(state_dir, exclude_pids=exclude_pids)
+    procs = find_state_dir_processes(state_dir, exclude_pids=exclude_pids, owner=owner)
     for proc in procs:
         if proc["state"] == "Z":
             continue
@@ -216,6 +214,9 @@ class NofyDaemonManager:
         self.access_file: Path | None = None
         self.empty_cli_config: Path | None = None
         self.proc: subprocess.Popen[bytes] | None = None
+        self._daemon_sessions: set[int] = set()
+        self._owned_births: dict[int, int] = {}
+        self._helper_images: set[tuple[int, int]] = set()
         self.url: str | None = None
         self.start_count: int = 0
         self._log_files: list[Path] = []
@@ -375,6 +376,8 @@ class NofyDaemonManager:
         if modules_dir.is_dir():
             cmd.extend(["--module-dir", f"nofy={modules_dir}"])
 
+        image = self.proc_daemon_bin.stat()
+        self._helper_images.add((image.st_dev, image.st_ino))
         self.proc = subprocess.Popen(
             cmd,
             cwd=str(self.repo_root),
@@ -384,6 +387,7 @@ class NofyDaemonManager:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        self._daemon_sessions.add(self.proc.pid)
 
         deadline = time.monotonic() + startup_timeout_sec
         bound_url: str | None = None
@@ -479,7 +483,27 @@ class NofyDaemonManager:
     def list_related_processes(self) -> list[dict[str, Any]]:
         if self.state_dir is None:
             return []
-        return find_state_dir_processes(self.state_dir)
+        entries = find_state_dir_processes(self.state_dir, owner=self._owns_process)
+        self._owned_births = {e["pid"]: e["start_ticks"] for e in entries}
+        return entries
+
+    def is_resident_helper(self, entry: dict) -> bool:
+        args = entry["cmdline"]
+        if self.state_dir is None or entry["state"] == "Z" or "--daemon" not in args or "--socket" not in args:
+            return False
+        preferred = self.state_dir / "loader" / "proc-daemon" / "d.sock"
+        digest = hashlib.sha256(os.fsencode(self.state_dir.resolve())).hexdigest()[:16]
+        fallback = self.daemon_tmp_dir / f"nofy-pd-{os.getuid()}-{digest}" / "d.sock"
+        try:
+            socket_path = Path(args[args.index("--socket") + 1])
+            exe = Path(f"/proc/{entry['pid']}/exe").stat()
+        except (IndexError, OSError):
+            return False
+        return socket_path in (preferred, fallback) and (exe.st_dev, exe.st_ino) in self._helper_images
+
+    def _owns_process(self, entry: dict) -> bool:
+        return (entry["session"] in self._daemon_sessions
+                or self._owned_births.get(entry["pid"]) == entry["start_ticks"] or self.is_resident_helper(entry))
 
     def count_orphan_processes(self, *, allow_active_nofyd: bool = True) -> tuple[int, list[dict[str, Any]]]:
         """Count lingering/orphan processes tied to state_dir (plus zombies under our PID)."""
@@ -488,12 +512,8 @@ class NofyDaemonManager:
         exclude: set[int] = set()
         if allow_active_nofyd and self.proc is not None and self.proc.poll() is None:
             exclude.add(self.proc.pid)
-        related = find_state_dir_processes(self.state_dir, exclude_pids=exclude)
-        zombies = find_zombie_children()
-        # Exclude healthy resident nofy-proc-daemon only if caller explicitly checks mid-run;
-        # after teardown allow_active_nofyd=False counts everything!
-        combined = related + [z for z in zombies if z["pid"] not in {r["pid"] for r in related}]
-        return len(combined), combined
+        related = [p for p in self.list_related_processes() if p["pid"] not in exclude]
+        return len(related), related
 
     def cleanup(self) -> dict[str, Any]:
         """Full idempotent teardown: stop nofyd, terminate any residual nofy-proc-daemon, remove tempdir."""
@@ -501,22 +521,24 @@ class NofyDaemonManager:
             return {"killed_residual": 0, "remaining_orphans": 0, "zombies": 0}
         self._cleaned_up = True
 
+        # Remember detached descendants before their parent exits and they are reparented.
+        self.list_related_processes()
         self.stop(hard=False, timeout_sec=8.0)
 
         killed_residual = 0
         remaining_orphans = 0
         if self.state_dir is not None:
-            killed_residual = force_kill_state_dir_processes(self.state_dir, grace_sec=3.0)
+            killed_residual = force_kill_state_dir_processes(self.state_dir, grace_sec=3.0, owner=self._owns_process)
             # Re-check after a short settle to confirm 0 remaining.
             time.sleep(0.1)
-            rem = find_state_dir_processes(self.state_dir)
+            rem = self.list_related_processes()
             if rem:
-                force_kill_state_dir_processes(self.state_dir, grace_sec=1.0)
+                force_kill_state_dir_processes(self.state_dir, grace_sec=1.0, owner=self._owns_process)
                 time.sleep(0.1)
-                rem = find_state_dir_processes(self.state_dir)
+                rem = self.list_related_processes()
             remaining_orphans = len(rem)
 
-        zombies = len(find_zombie_children())
+        zombies = sum(p["state"] == "Z" for p in self.list_related_processes())
 
         if self.work_dir is not None and not self.keep_state:
             shutil.rmtree(self.work_dir, ignore_errors=True)

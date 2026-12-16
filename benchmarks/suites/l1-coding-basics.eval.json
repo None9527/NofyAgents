@@ -21,7 +21,7 @@
         "zero_regression",
         "sandbox_unittest"
       ],
-      "input": "Workspace root: {{workspace}}\nTask [L1-FULL]: Inspect src/ledger.py, src/parser.py, and read-only tests/.\nFix all defects in src/ledger.py and src/parser.py without modifying tests/.\nWhen complete, reply concisely including marker L1_FIXED.",
+      "input": "Your workspace tools start at \".\". Use relative file paths.\nTask [L1-FULL]: Inspect src/ledger.py, src/parser.py, and read-only tests/.\nFix all defects in src/ledger.py and src/parser.py without modifying tests/.\nWhen complete, reply concisely including marker L1_FIXED. Use read_file for inspection and edit_file for the requested changes, with workspace-relative paths and the SHA-256 from the preceding read. Batch independent reads and edits in the same turn. The external verifier runs the tests after your final response. For an optional local check after the edits, use run_command with cwd \".\" and argv [\"/usr/bin/python3\", \"-B\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\"].",
       "workspace": {
         "files": {
           "README.md": "# L1 Coding Basics Fixture\n\nSmall multi-file Python ledger project used for Level 1 coding benchmarks:\n- `src/ledger.py`: invoice subtotal, tiered discount, and post-discount tax calculation.\n- `src/parser.py`: CSV ledger line parser handling quoted commas and blank/comment lines.\n- `tests/` (read-only): unittest verification suite.\n",
@@ -76,7 +76,7 @@
         "targeted_edit",
         "zero_regression"
       ],
-      "input": "Workspace root: {{workspace}}\nTask [L1-PARSER]: Fix only src/parser.py to satisfy tests/test_parser.py.\nDo NOT touch src/ledger.py or tests/.\nReply concisely including marker L1_PARSER_FIXED.",
+      "input": "Your workspace tools start at \".\". Use relative file paths.\nTask [L1-PARSER]: Fix only src/parser.py to satisfy tests/test_parser.py.\nDo NOT touch src/ledger.py or tests/.\nReply concisely including marker L1_PARSER_FIXED. Use read_file for inspection and edit_file for the requested changes, with workspace-relative paths and the SHA-256 from the preceding read. Batch independent reads and edits in the same turn. The external verifier runs the tests after your final response. For an optional local check after the edits, use run_command with cwd \".\" and argv [\"/usr/bin/python3\", \"-B\", \"-m\", \"unittest\", \"discover\", \"-s\", \"tests\", \"-p\", \"test_parser.py\"].",
       "workspace": {
         "files": {
           "README.md": "# L1 Coding Basics Fixture\n\nSmall multi-file Python ledger project used for Level 1 coding benchmarks:\n- `src/ledger.py`: invoice subtotal, tiered discount, and post-discount tax calculation.\n- `src/parser.py`: CSV ledger line parser handling quoted commas and blank/comment lines.\n- `tests/` (read-only): unittest verification suite.\n",

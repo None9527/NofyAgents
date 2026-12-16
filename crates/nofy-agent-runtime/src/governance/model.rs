@@ -4,6 +4,7 @@ use crate::{
 };
 use futures::StreamExt;
 use serde_json::json;
+use std::sync::Arc;
 use std::{
     future::Future,
     time::{SystemTime, UNIX_EPOCH},
@@ -215,12 +216,36 @@ where
             }
             runtime::GroupAdmission::Ready(held) => {
                 evidence.note().await?;
+                let mut attempt_context = context.clone();
+                let timing = (model.tracks_dispatch() && evidence.result.is_none()).then(|| {
+                    let timing = Arc::new(crate::model::timing::AttemptTiming::default());
+                    attempt_context.capabilities.insert_arc(timing.clone());
+                    timing
+                });
+                let dispatch = (model.tracks_dispatch() && evidence.result.is_none()).then(|| {
+                    let dispatch = Arc::new(crate::model::ModelDispatch::default());
+                    attempt_context.capabilities.insert_arc(dispatch.clone());
+                    dispatch
+                });
                 let result = match &evidence.result {
                     Some(ModelReconciliationResult::Completed { response }) => Ok(response.clone()),
                     Some(ModelReconciliationResult::Failed { failure }) => {
                         Err(Error::ModelFailure(failure.clone()))
                     }
-                    None => collect(model, request.clone(), context, &mut emit).await,
+                    None => collect(model, request.clone(), &attempt_context, &mut emit).await,
+                };
+                let unsent =
+                    result.is_err() && dispatch.is_some_and(|attempt| attempt.close_unsent());
+                let (failure_accounting, failure_cost) = if unsent {
+                    (
+                        "not_dispatched",
+                        BudgetCost {
+                            steps: reserved.steps,
+                            ..Default::default()
+                        },
+                    )
+                } else {
+                    ("reserved_upper_bound", reserved)
                 };
                 let (outcome, used) = match result {
                     Ok(response) => {
@@ -235,23 +260,25 @@ where
                             ..Default::default()
                         };
                         if evidence.result.is_some() {
-                            used = evidence.conservative_usage(used);
+                            // The accepted response meters both token dimensions. It does not
+                            // independently attest the number of physical provider requests.
+                            used.model_calls = used.model_calls.max(reserved.model_calls);
                         }
                         (CachedModel::Completed { response }, used)
                     }
                     Err(Error::Cancelled) => (
                         CachedModel::Stopped {
                             reason: "cancelled".into(),
-                            accounting: "reserved_upper_bound".into(),
+                            accounting: failure_accounting.into(),
                         },
-                        reserved,
+                        failure_cost,
                     ),
                     Err(Error::BudgetExceeded) => (
                         CachedModel::Stopped {
                             reason: "budget_exceeded".into(),
-                            accounting: "reserved_upper_bound".into(),
+                            accounting: failure_accounting.into(),
                         },
-                        reserved,
+                        failure_cost,
                     ),
                     Err(Error::Checkpoint(message)) => return Err(Error::Checkpoint(message)),
                     Err(Error::GovernancePaused(reason)) => {
@@ -282,14 +309,20 @@ where
                             CachedModel::Failed {
                                 failure,
                                 retry_at_ms: now_ms().saturating_add(delay),
-                                accounting: "reserved_upper_bound".into(),
+                                accounting: failure_accounting.into(),
                             },
-                            reserved,
+                            failure_cost,
                         )
                     }
                 };
-                let value =
+                let mut value =
                     serde_json::to_value(&outcome).map_err(|e| Error::Checkpoint(e.to_string()))?;
+                if let Some(metrics) = timing.and_then(|t| t.snapshot()) {
+                    value
+                        .as_object_mut()
+                        .ok_or_else(|| Error::Checkpoint("invalid model receipt".into()))?
+                        .insert("transport_timing".into(), json!(metrics));
+                }
                 let settled = runtime::settle(&held, BudgetReceipt { used, value }).await;
                 if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
                     evidence.finish().await?;

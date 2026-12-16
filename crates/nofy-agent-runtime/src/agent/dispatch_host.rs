@@ -58,7 +58,12 @@ impl AgentHost<'_> {
         let invalid = match entry {
             None => Some(format!("unregistered tool: {}", call.name)),
             Some(entry) => {
-                let schema = &entry.definition.function.parameters;
+                let scoped = entry
+                    .dispatch
+                    .scoped_parameters(&self.context.capabilities, Some(&call.arguments));
+                let schema = scoped
+                    .as_ref()
+                    .unwrap_or(&entry.definition.function.parameters);
                 match crate::schema::validate_with_details(schema, &call.arguments)? {
                     Ok(()) => None,
                     Err(mut errors) => {

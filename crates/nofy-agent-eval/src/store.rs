@@ -570,6 +570,16 @@ impl EvalStore {
         eval_id: &str,
         arm: &str,
     ) -> Result<BTreeMap<String, CaseExecutionResult>> {
+        let mut results = self.archived_case_results(eval_id, arm).await?;
+        results.retain(|_, row| row.scoring_version == crate::diagnosis::SCORING_VERSION);
+        Ok(results)
+    }
+
+    pub(crate) async fn archived_case_results(
+        &self,
+        eval_id: &str,
+        arm: &str,
+    ) -> Result<BTreeMap<String, CaseExecutionResult>> {
         let eval_id = eval_id.to_owned();
         let arm = arm.to_owned();
         self.run_db(move |conn| {
@@ -912,13 +922,15 @@ impl EvalStore {
     pub async fn record_gate_promoted(&self, gate_id: &str, receipt: &ApplyReceipt) -> Result<()> {
         let id = gate_id.to_owned();
         let promoted_gen = i64::try_from(receipt.active.generation).map_err(storage_err)?;
+        let first_activation = receipt.previous.is_none();
         let receipt_json = serde_json::to_string(receipt)
             .map_err(|e| EvalError::Storage(format!("serialize apply receipt: {e}")))?;
         let now = now_ms();
         self.run_db(move |conn| {
             conn.execute(
                 "UPDATE promotion_gates
-                 SET state = CASE WHEN abort_requested = 1 THEN ?1 ELSE ?2 END,
+                 SET state = CASE WHEN ?7 THEN 'accepted'
+                                      WHEN abort_requested = 1 THEN ?1 ELSE ?2 END,
                      promoted_generation = ?3,
                      apply_receipt_json = ?4,
                      error_message = CASE
@@ -934,6 +946,7 @@ impl EvalStore {
                     receipt_json,
                     i64::try_from(now).unwrap_or(i64::MAX),
                     id,
+                    first_activation,
                 ],
             )
             .map_err(storage_err)?;
@@ -1074,6 +1087,18 @@ impl EvalStore {
                     PromotionGateState::Aborted | PromotionGateState::RolledBack
                 ) {
                     return Ok((existing, true));
+                }
+                // After first-release guards pass, activation is the commit point.
+                // There is no previous activation to restore after a committed apply.
+                if existing.state == PromotionGateState::Promoting
+                    && existing.expected_generation.is_none()
+                    && (existing.request.guard_cases.is_empty()
+                        || existing
+                            .guard_diagnosis
+                            .as_ref()
+                            .is_some_and(|d| d.verdict == crate::diagnosis::EvalVerdict::Passed))
+                {
+                    return Err(EvalError::Conflict("first activation is committing".into()));
                 }
                 if existing.state.is_terminal() {
                     return Err(EvalError::Conflict(format!(

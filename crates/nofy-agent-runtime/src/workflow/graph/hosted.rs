@@ -113,9 +113,7 @@ impl ToolDispatch for HostedGraphDispatch {
                             child.clone(),
                         )
                         .await;
-                    if matches!(&outcome, Ok(RunOutcome::Completed { .. }))
-                        || (outcome.is_err() && !matches!(&outcome, Err(Error::Checkpoint(_))))
-                    {
+                    if crate::composition::ChildGroupReceipt::can_settle(&outcome, &child) {
                         let receipt = crate::composition::ChildGroupReceipt::from_result(&outcome)?;
                         let value =
                             serde_json::to_value(receipt).map_err(|e| invalid(e.to_string()))?;

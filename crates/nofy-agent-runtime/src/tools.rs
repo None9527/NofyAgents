@@ -82,6 +82,22 @@ impl ToolCatalog {
             .collect()
     }
 
+    pub(crate) fn scoped_definitions(&self, context: &RunContext) -> Vec<ToolDefinition> {
+        self.entries
+            .values()
+            .map(|entry| {
+                let mut definition = entry.definition.clone();
+                if let Some(parameters) = entry
+                    .dispatch
+                    .scoped_parameters(&context.capabilities, None)
+                {
+                    definition.function.parameters = parameters;
+                }
+                definition
+            })
+            .collect()
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }

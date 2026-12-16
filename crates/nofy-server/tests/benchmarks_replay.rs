@@ -409,6 +409,8 @@ struct SuiteReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct BenchmarkSummary {
+    recovery_probe: &'static str,
+    process_scope: &'static str,
     resolved_rate: f64,
     zero_regression_violations: usize,
     orphan_process_count: usize,
@@ -831,16 +833,15 @@ struct BenchReplayModel {
     state: Arc<ReplayState>,
 }
 
-fn extract_workspace_root(text: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Workspace root:") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+fn extract_workspace_root(text: &str) -> Result<String, RuntimeError> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Workspace root:"))
+        .map(str::trim)
+        .filter(|path| Path::new(path).is_absolute())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RuntimeError::Composition("replay workspace root is missing or relative".into())
+        })
 }
 
 fn tool_done(request: &ModelRequest, call_id: &str) -> bool {
@@ -1079,7 +1080,7 @@ impl Model for BenchReplayModel {
 
         // L3 background worker programs (`bg-aggregator` and `bg-failing`).
         if system_text.contains("MODE=bg_aggregator") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "bg_edit_agg") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1111,7 +1112,7 @@ impl Model for BenchReplayModel {
 
         // L4 target system modes (baseline defective vs improved_v2 vs guard_regression).
         if system_text.contains("MODE=l4_baseline") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "l4_base_read") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1136,7 +1137,7 @@ impl Model for BenchReplayModel {
         if system_text.contains("MODE=l4_improved_v2")
             || system_text.contains("MODE=l4_guard_regression")
         {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "l4_read") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1184,7 +1185,7 @@ impl Model for BenchReplayModel {
 
         // L1 tasks (full coding fix + targeted parser fix + approval/restart parity).
         if all_user_text.contains("Task [L1-FULL]") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "l1_read_ledger") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1245,7 +1246,7 @@ impl Model for BenchReplayModel {
         }
 
         if all_user_text.contains("Task [L1-PARSER]") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "l1p_read") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1304,7 +1305,7 @@ impl Model for BenchReplayModel {
         if all_user_text.contains("Task [L2-REFACTOR]")
             || all_user_text.contains("Task [L2-BOUNDARY]")
         {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             let marker = if all_user_text.contains("Task [L2-BOUNDARY]") {
                 "L2_BOUNDARY_VERIFIED"
             } else {
@@ -1399,7 +1400,7 @@ impl Model for BenchReplayModel {
 
         // L3 eval suite task: attached parallel subagents + flaky cancel + agent_messages + merge.
         if all_user_text.contains("Task [L3-COLLAB]") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             let steps: Vec<(&str, &str, Value)> = vec![
                 (
                     "l3_start_tok",
@@ -1516,7 +1517,7 @@ impl Model for BenchReplayModel {
 
         // L3 session-scoped hybrid task: attached + background subagents + failing background recovery.
         if all_user_text.contains("Task [L3-HYBRID-SESSION]") {
-            let ws = extract_workspace_root(&all_user_text).unwrap_or_default();
+            let ws = extract_workspace_root(&all_user_text)?;
             if !tool_done(&request, "hyb_att_tok") {
                 return Ok(mk_tool_call(
                     &self.state,
@@ -1961,10 +1962,20 @@ fn load_suite(name: &str) -> EvalRunRequest {
     let path = repo_root().join("benchmarks/suites").join(name);
     let raw = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let req: EvalRunRequest = serde_json::from_str(&raw)
+    let mut req: EvalRunRequest = serde_json::from_str(&raw)
         .unwrap_or_else(|e| panic!("invalid nofy.eval/v1 suite {}: {e}", path.display()));
     req.validate()
         .unwrap_or_else(|e| panic!("suite validation failed for {}: {e}", path.display()));
+    // This native replay driver addresses its test files by host path. Live
+    // workspace tools receive a bound directory and use workspace-relative paths.
+    for case in &mut req.cases {
+        if case.workspace.is_some() {
+            let Some(Value::String(input)) = case.input.as_mut() else {
+                panic!("replay case {} requires a text input", case.id);
+            };
+            input.insert_str(0, "Workspace root: {{workspace}}\n");
+        }
+    }
     req
 }
 
@@ -2087,16 +2098,16 @@ async fn verify_workspace_in_real_sandbox(
         .unwrap()
 }
 
-/// Count live non-zombie descendant processes of the current test process via `/proc` when available.
+/// Count remaining descendants, including zombies, of this replay test process.
 fn count_live_descendant_processes() -> usize {
     let proc_root = Path::new("/proc");
-    if !proc_root.is_dir() {
-        return 0;
-    }
     let self_pid = std::process::id();
     let mut children_by_ppid: BTreeMap<u32, Vec<(u32, char)>> = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(proc_root) {
-        for entry in entries.flatten() {
+    {
+        for entry in fs::read_dir(proc_root)
+            .expect("replay requires /proc census")
+            .flatten()
+        {
             let name = entry.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
@@ -2127,7 +2138,7 @@ fn count_live_descendant_processes() -> usize {
         if let Some(children) = children_by_ppid.get(&parent) {
             for &(child_pid, state_char) in children {
                 if visited.insert(child_pid) {
-                    if state_char != 'Z' && state_char != 'X' {
+                    if state_char != 'X' {
                         alive += 1;
                     }
                     queue.push(child_pid);
@@ -2189,14 +2200,7 @@ fn eval_suite_metrics(
     } else {
         (m.malformed_tool_calls as f64) / (m.tool_calls as f64)
     };
-    let zero_regression_violations = diag
-        .failed_cases
-        .iter()
-        .filter(|fc| {
-            fc.tags.iter().any(|t| t == "zero_regression")
-                || fc.failure_class == nofy_agent_eval::FailureClass::ZeroRegressionTagViolated
-        })
-        .count();
+    let zero_regression_violations = diag.ab_summary.zero_regression_violations;
 
     let mut friction_events = Vec::new();
     for fc in &diag.failed_cases {
@@ -3406,6 +3410,8 @@ fn benchmarks_l1_to_l4_deterministic_replay_gate() {
             sandbox_verified: true,
             suites,
             summary: BenchmarkSummary {
+                recovery_probe: "ordered_host_restart",
+                process_scope: "test_process_descendants_including_zombies",
                 resolved_rate,
                 zero_regression_violations,
                 orphan_process_count,

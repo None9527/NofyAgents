@@ -190,6 +190,9 @@ struct StreamState {
 }
 #[async_trait::async_trait]
 impl Model for ImageFallback {
+    fn tracks_dispatch(&self) -> bool {
+        self.model.tracks_dispatch()
+    }
     fn capabilities(&self) -> ModelCapabilities {
         self.model.capabilities()
     }

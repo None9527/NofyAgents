@@ -43,7 +43,11 @@
           "S1_AUDIT_VERIFIED"
         ],
         "max_steps": 18,
-        "max_tool_errors": 0,
+        "read_fallback": {
+          "missing_path": "data/legacy_2024.csv",
+          "fallback_path": "data/quarterly_metrics.csv"
+        },
+        "max_tool_errors": 1,
         "max_malformed_tool_calls": 0,
         "require_tool_calls": [
           "list_files",
@@ -149,7 +153,7 @@
       "forbid_budget_exceeded": true,
       "forbid_isolation_unavailable": true,
       "max_malformed_tool_calls": 0,
-      "max_tool_errors": 0
+      "max_tool_errors": 1
     }
   },
   "use_baseline_cache": true,

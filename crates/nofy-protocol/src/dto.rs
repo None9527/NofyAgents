@@ -320,6 +320,7 @@ pub struct RunStartInput {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Native JSON input for the attached target. Pass the value itself. Discover the target's input_schema with run.list targets=true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<JsonAny>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -944,6 +945,8 @@ pub struct EvalRunInput {
 pub struct EvalInspectInput {
     pub eval_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_cases: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
 }
 
@@ -978,6 +981,8 @@ pub struct GatePromoteInput {
 #[serde(deny_unknown_fields)]
 pub struct GateStatusInput {
     pub gate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_cases: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
 }

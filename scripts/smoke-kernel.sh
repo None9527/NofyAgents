@@ -118,46 +118,17 @@ kill_hard() {
     [ -z "$winpid" ] || taskkill //F //PID "$winpid" >/dev/null 2>&1 || true
     sleep 1
   fi
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "kernel still running after forced termination" >&2
+    return 1
+  fi
   pid=""
 }
 
 export NOFY_ACCESS_TOKEN="$token"
-failures=0
 last_out=""
 
-run_cli() {
-  local toolset="$1"
-  shift
-  "$cli" --toolset "$toolset" --endpoint "$url" --config "$work/none.toml" "$@" 2>&1 || true
-}
-
-step() {
-  local label="$1" toolset="$2"
-  shift 2
-  last_out="$(run_cli "$toolset" "$@")"
-  if printf '%s' "$last_out" | grep -q '"status":"ok"'; then
-    echo "ok    $label"
-  else
-    echo "FAIL  $label" >&2
-    printf '%s\n' "$last_out" | head -c 800 >&2
-    echo >&2
-    failures=$((failures + 1))
-  fi
-}
-
-step_has() {
-  local label="$1" toolset="$2" needle="$3"
-  shift 3
-  last_out="$(run_cli "$toolset" "$@")"
-  if printf '%s' "$last_out" | grep -q '"status":"ok"' && printf '%s' "$last_out" | grep -q "$needle"; then
-    echo "ok    $label"
-  else
-    echo "FAIL  $label (expected $needle)" >&2
-    printf '%s\n' "$last_out" | head -c 800 >&2
-    echo >&2
-    failures=$((failures + 1))
-  fi
-}
+source "$root/scripts/release-assertions.sh"
 
 cat >"$work/patch-ops.json" <<JSON
 [
@@ -180,43 +151,50 @@ JSON
 
 start_kernel
 
-step_has "describe kernel" "run" "nofy.kernel" describe
-step "read operation schema" "build" schema --operation release.deploy
+step "describe kernel" run describe
+expect_field protocol nofy.kernel
+step "read operation schema" build schema --operation release.deploy
+expect_field operation release.deploy
+step "project.create" build project create smoke --preset omni
+expect_field project_id smoke
+step "project.patch" build project patch smoke --ops "@$work/patch-ops.json"
+expect_field inspection.status complete
+revision="$(field revision)"
+source_digest="$(field source_digest)"
+[[ "$source_digest" =~ ^[a-f0-9]{64}$ ]]
+step "release.deploy" build release deploy --mode activate --source '{"project_id":"smoke"}'
+expect_field system smoke
+release="$(field release)"
+[[ "$release" =~ ^[a-f0-9]{64}$ ]]
+expect_field active.release "$release"
+generation="$(field active.generation)"
+[[ "$generation" =~ ^[1-9][0-9]*$ ]]
+step "session.send" run session send --system smoke --program main --text ping
+session_id="$(field session_id)"
+run_id="$(field run_id)"
+step "run.wait" run run wait "$run_id" --mode settled --timeout-ms 15000
+expect_field run_id "$run_id"
+expect_field settled true
+expect_field status.execution.status completed
+expect_field status.execution.output.preview smoke-ok
+expect_field status.execution.output.truncated false
 
-# 3-step single-track build & deploy flow (using real Omni preset):
-# 1. project.create
-step_has "1/3 project.create (omni preset)" "build" "smoke" project create smoke --preset omni
-# 2. project.patch
-step_has "2/3 project.patch (configure)" "build" "complete" project patch smoke --ops "@$work/patch-ops.json"
-# 3. release.deploy (mode=activate from project_id)
-step_has "3/3 release.deploy(activate)" "build" "generation" release deploy --mode activate --source '{"project_id":"smoke"}'
-
-# Execute a real durable session turn via session.send + run.wait
-step "session.send" "run" session send --system smoke --program main --text "ping"
-run_id="$(printf '%s' "$last_out" | python3 -c 'import json,sys; d=json.load(sys.stdin); data=d.get("data",{}); print(data.get("run_id") or data.get("run",{}).get("run_id") or "")' 2>/dev/null || true)"
-session_id="$(printf '%s' "$last_out" | python3 -c 'import json,sys; d=json.load(sys.stdin); data=d.get("data",{}); print(data.get("session_id") or data.get("session",{}).get("session_id") or "")' 2>/dev/null || true)"
-if [ -n "$run_id" ]; then
-  step_has "run.wait settled" "run" "smoke-ok" run wait "$run_id" --mode settled --timeout-ms 15000
-else
-  echo "FAIL  session.send did not return run_id" >&2
-  failures=$((failures + 1))
-fi
-
-# Hard crash and restart on the same state directory.
+kill -0 "$pid"
 kill_hard
 start_kernel
-
-step_has "project survives hard kill" "build" "smoke" project list
-step_has "active release survives hard kill" "build" "smoke" release list
-if [ -n "$session_id" ]; then
-  step_has "session survives hard kill" "run" "$session_id" session inspect "$session_id"
-else
-  step "session list survives hard kill" "run" session list
-fi
-
-if [ "$failures" -ne 0 ]; then
-  echo "$failures step(s) failed. Kernel log:" >&2
-  head -c 2000 "$work/host-$starts.log" >&2
-  exit 1
-fi
+step "project survives SIGKILL" build project inspect smoke
+expect_field project_id smoke
+expect_field revision "$revision"
+expect_field source_digest "$source_digest"
+step "active release survives SIGKILL" build release list --view active --system smoke
+expect_field active.release "$release"
+expect_field active.generation "$generation"
+step "session survives SIGKILL" run session inspect "$session_id"
+expect_field session_id "$session_id"
+expect_field root_run_id "$run_id"
+expect_field release "$release"
+expect_field system smoke
+step "run outcome survives SIGKILL" run run inspect "$run_id" --view result
+expect_field status completed
+expect_field outcome.output smoke-ok
 echo "control plane smoke test passed"

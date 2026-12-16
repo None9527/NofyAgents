@@ -5,11 +5,13 @@
 //! (`EvalGateExtension`) with independent SQLite persistence (`<state_dir>/eval/eval.sqlite`)
 //! managed via `nofy-sqlite-journal` and `ExtensionLifecycle::managed_sqlite_files`.
 
+mod attached;
 pub mod diagnosis;
 pub mod engine;
 pub mod error;
 pub mod extension;
 pub mod policy;
+mod read_fallback;
 pub mod spec;
 pub mod store;
 pub mod trace;

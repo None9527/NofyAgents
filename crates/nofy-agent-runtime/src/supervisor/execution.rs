@@ -404,7 +404,7 @@ impl RunSupervisor {
             .capabilities
             .insert(crate::governance::SupervisedBudgetBackend {
                 root_run_id: context.run_id.clone(),
-                ledger_root_run_id,
+                ledger_root_run_id: ledger_root_run_id.clone(),
                 store: guarded.clone(),
             });
         let controllers = crate::controllers::ControllerBinding::new(
@@ -473,7 +473,7 @@ impl RunSupervisor {
             self.store.finish_run(lease, record).await?;
             return Err(error);
         }
-        context.capabilities.insert(controllers);
+        context.capabilities.insert(controllers.clone());
         let result = compiled
             .runtime_agent()
             .clone()
@@ -489,6 +489,11 @@ impl RunSupervisor {
             (Ok(_), Err(error)) => Err(error),
             (Err(error), _) => Err(error),
         };
+        if matches!(&result, Ok(RunOutcome::Cancelled { .. })) {
+            self.store
+                .settle_cancelled_attached_models(lease, &record, &ledger_root_run_id, &controllers)
+                .await?;
+        }
         match &result {
             Ok(outcome) => {
                 record.status = outcome_status(outcome).into();

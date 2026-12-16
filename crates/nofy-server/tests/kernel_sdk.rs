@@ -643,6 +643,15 @@ impl Model for ScriptModel {
         run_ctx: &RunContext,
     ) -> Result<ModelResponse, RuntimeError> {
         *self.evidence.own_run_id.lock().unwrap() = Some(run_ctx.run_id.clone());
+        let start = request
+            .tools
+            .iter()
+            .find(|t| t.function.name == "nofy_run_start")
+            .unwrap();
+        assert_eq!(
+            start.function.parameters["properties"]["arguments"]["properties"]["tag"]["type"],
+            "string"
+        );
 
         // Capture all tool outputs observed in conversation history.
         for msg in &request.messages {
@@ -708,6 +717,16 @@ impl Model for ScriptModel {
                 "c_att_denied",
                 "nofy_run_start",
                 json!({ "scope": "attached", "tool": "forbidden_worker" }),
+            ),
+            (
+                "c_att_encoded",
+                "nofy_run_start",
+                json!({"scope":"attached","tool":"sub_worker","run_id":"encoded","arguments":"{\"tag\":\"decoded\"}"}),
+            ),
+            (
+                "c_att_invalid",
+                "nofy_run_start",
+                json!({"scope":"attached","tool":"sub_worker","run_id":"invalid","arguments":"broken JSON"}),
             ),
             (
                 "c_att_start",
@@ -1038,7 +1057,7 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
                     "model": r("model"),
                     "prompt": r("prompt"),
                     "tool_packs": [r("sdk"), r("drivers")],
-                    "settings": { "max_steps": 48 }
+                    "settings": { "max_steps": 48, "tool_argument_coercion": "safe" }
                 }
             },
             "bg-worker": workflow_program("bg-worker"),
@@ -1128,6 +1147,15 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
 
     // Verify target discovery only reveals authorized attached & background targets.
     let targets = unwrap_tool_ok(&results["c_targets"]);
+    assert_eq!(
+        unwrap_tool_ok(&results["c_att_encoded"])["task_id"],
+        "encoded"
+    );
+    let invalid = results["c_att_invalid"].to_string();
+    assert!(
+        invalid.contains("invalid tool arguments") && invalid.contains("arguments"),
+        "{invalid}"
+    );
     let bg_programs: Vec<&str> = targets["background"]
         .as_array()
         .unwrap()
@@ -1184,9 +1212,18 @@ async fn kernel_sdk_in_process_tools_and_authorization_fences() {
 
     // Verify authorized attached task executed and returned echo payload.
     let att_calls = evidence.attached_calls.lock().unwrap().clone();
-    assert_eq!(att_calls.len(), 1, "{att_calls:?}");
-    assert_eq!(att_calls[0]["tool"], "sub_worker");
-    assert_eq!(att_calls[0]["args"]["tag"], "attached-ok");
+    assert_eq!(att_calls.len(), 2, "{att_calls:?}");
+    assert!(
+        att_calls
+            .iter()
+            .all(|call| call["tool"] == "sub_worker" && call["args"].is_object())
+    );
+    for tag in ["decoded", "attached-ok"] {
+        assert!(
+            att_calls.iter().any(|call| call["args"]["tag"] == tag),
+            "{att_calls:?}"
+        );
+    }
     let att_wait = unwrap_tool_ok(&results["c_att_wait"]);
     assert!(
         att_wait.to_string().contains("attached-ok"),

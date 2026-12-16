@@ -194,13 +194,10 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
                     after.reserved,
                     nofy_agent_runtime::governance::BudgetCost::default()
                 );
-                assert!(
-                    after.used.input_tokens
-                        >= page[0]["reserved"]["input_tokens"].as_u64().unwrap()
-                );
-                assert!(
-                    after.used.output_tokens
-                        >= page[0]["reserved"]["output_tokens"].as_u64().unwrap()
+                // The root flow also receives the one-word SSE follow-up (10 in, 1 out).
+                assert_eq!(
+                    (after.used.input_tokens, after.used.output_tokens),
+                    if child { (3, 2) } else { (13, 3) }
                 );
             }
             let completed = read(&server, "/api/v1/runs/root?view=result").await;

@@ -553,7 +553,7 @@ impl AgentHost<'_> {
             } else {
                 let mut request = ModelRequest {
                     messages: self.state.messages.clone(),
-                    tools: self.tools.definitions(),
+                    tools: self.tools.scoped_definitions(&self.context),
                     settings: self.agent.settings.model.clone(),
                 };
                 let Some(messages) = self.context_source_messages(&revisions).await? else {
@@ -628,6 +628,10 @@ impl AgentHost<'_> {
                 self.commit().await?;
                 continue;
             }
+            // Apply static scope after hooks and middleware (including restored
+            // prepared requests). Dispatch still evaluates every policy on the call.
+            let exposed = crate::policy::exposed_tools(&self.context, &self.agent.policies);
+            request.tools.retain(|tool| exposed(&tool.function.name));
             validate_model_settings(self.agent.sampled_model()?, &request.settings)?;
             return Ok(Ok(request));
         }

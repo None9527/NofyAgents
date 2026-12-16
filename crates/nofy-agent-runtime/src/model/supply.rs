@@ -238,6 +238,11 @@ struct FallbackStreamState {
 
 #[async_trait::async_trait]
 impl Model for FallbackModel {
+    fn tracks_dispatch(&self) -> bool {
+        self.targets
+            .iter()
+            .all(|(_, target)| target.tracks_dispatch())
+    }
     fn capabilities(&self) -> ModelCapabilities {
         let primary_caps = self
             .targets
@@ -825,6 +830,10 @@ impl RouterModel {
 
 #[async_trait::async_trait]
 impl Model for RouterModel {
+    fn tracks_dispatch(&self) -> bool {
+        self.default.tracks_dispatch()
+            && self.targets.values().all(|target| target.tracks_dispatch())
+    }
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             streaming: self

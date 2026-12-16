@@ -206,16 +206,24 @@ nofy --toolset run run control "$RUN_ID" \
 
 `run.control --action approve` 默认 `continue_run=true` 原子批准并续跑；对于崩溃后无法在本地确认结果的外部副作用，先用 `run inspect "$RUN_ID" --view recovery` 读取待对账目标，再提交真实外部回执，严禁凭超时猜测或盲目重放。
 
+模型对账按操作号、尝试、代次和请求指纹匹配回执。请求准入时，`reserve` 占用输入与输出上界。接受成功回执后，`used` 按回执的两项 token 用量结算，释放该笔全部预留。超出预留的用量照实入账并触发预算阻断。取消后收到成功回执也按实结算，运行保持取消，响应不交付。已派发且缺少用量的失败记为 `reserved_upper_bound`，确认未发送的请求记为 `not_dispatched`，token 实扣为零。
+
 ## 评测与晋升门控（`--toolset eval`）
 
 ```sh
 nofy --toolset eval eval run --input eval-suite.json
 nofy --toolset eval eval inspect "$EVAL_ID" --wait-ms 30000
+nofy --toolset eval eval inspect "$EVAL_ID" --include-cases
 
 nofy --toolset eval gate promote --input gate-promote.json
 nofy --toolset eval gate status "$GATE_ID" --wait-ms 30000
+nofy --toolset eval gate status "$GATE_ID" --include-cases
 nofy --toolset eval gate abort "$GATE_ID" --reason "manual abort"
 ```
+
+默认诊断最多 8192 字节。`--include-cases` 返回持久化的逐例成绩，包含实际 `run_id`、通过状态、成本和 verifier 执行回执。评测查询返回候选用例，晋升查询返回守卫用例。
+
+已有活动版本时，晋升绑定该版本和代际，复用的 eval 必须使用同一基线。晋升的候选通过率默认必须达到 100%，可在评测的 `thresholds.min_pass_rate` 中显式指定。首次激活先运行守卫；后续晋升的守卫失败时按激活回执恢复前一活动版本。
 
 ## 运维、策略与 CLI-only 凭据（`--toolset ops`）
 

@@ -258,6 +258,23 @@ impl SandboxVerifierSpec {
 }
 
 /// Declarative per-case output and trace assertions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AttachedExchange {
+    /// Requested task ID to the broadcast expected from that child.
+    pub children: BTreeMap<String, String>,
+    pub merge_message_id: String,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub coordinator_write_paths: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFallback {
+    pub missing_path: String,
+    pub fallback_path: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaseAssertions {
@@ -275,11 +292,50 @@ pub struct CaseAssertions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_malformed_tool_calls: Option<u64>,
     pub require_tool_calls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_exchange: Option<AttachedExchange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_fallback: Option<ReadFallback>,
     pub forbid_tool_calls: Vec<String>,
 }
 
 impl CaseAssertions {
     pub fn validate(&self) -> Result<()> {
+        if let Some(read) = &self.read_fallback {
+            validate_relative_path(&read.missing_path)?;
+            validate_relative_path(&read.fallback_path)?;
+            if read.missing_path == read.fallback_path {
+                return Err(EvalError::Invalid(
+                    "fallback must name a different file".into(),
+                ));
+            }
+        }
+        if let Some(exchange) = &self.attached_exchange {
+            if exchange.coordinator_write_paths.len() > MAX_ASSERTION_ITEMS {
+                return Err(EvalError::Invalid(
+                    "too many coordinator write paths".into(),
+                ));
+            }
+            for path in &exchange.coordinator_write_paths {
+                validate_relative_path(path)?;
+            }
+            let mut messages = std::collections::BTreeSet::from([&exchange.merge_message_id]);
+            bounded_identifier(&exchange.merge_message_id, "merge message id")?;
+            if !(2..=32).contains(&exchange.children.len()) {
+                return Err(EvalError::Invalid(
+                    "attached exchange requires 2..=32 distinct children".into(),
+                ));
+            }
+            for (child, message) in &exchange.children {
+                bounded_identifier(child, "attached task id")?;
+                bounded_identifier(message, "child message id")?;
+                if !messages.insert(message) {
+                    return Err(EvalError::Invalid(
+                        "attached exchange requires distinct message IDs".into(),
+                    ));
+                }
+            }
+        }
         if let Some(status) = &self.expected_status
             && (status.trim().is_empty()
                 || status.len() > 64

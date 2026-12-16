@@ -3,7 +3,6 @@
 //! drain/shutdown hooks, and managed SQLite registration onto `KernelHost`.
 
 use crate::{
-    diagnosis::EvalDiagnosis,
     engine::{EvalEngine, document_uses_resources},
     error::EvalError,
     spec::{EvalRunRequest, GateAbortRequest, GatePromoteRequest, MAX_WAIT_MS, bounded_identifier},
@@ -13,6 +12,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
 };
 use nofy_agent_host::{
@@ -114,6 +114,7 @@ impl HostExtension for EvalGateExtension {
 #[serde(default, deny_unknown_fields)]
 struct WaitQuery {
     wait_ms: u64,
+    include_cases: bool,
 }
 
 async fn submit_eval(
@@ -144,7 +145,7 @@ async fn inspect_eval(
     headers: HeaderMap,
     Path(eval_id): Path<String>,
     Query(query): Query<WaitQuery>,
-) -> Result<Json<EvalDiagnosis>> {
+) -> Result<axum::response::Response> {
     state.ctx.auth().require(&headers, Scope::Read)?;
     bounded_identifier(&eval_id, "eval_id").map_err(EvalError::into_host_error)?;
     if query.wait_ms > MAX_WAIT_MS {
@@ -157,7 +158,36 @@ async fn inspect_eval(
         .inspect_eval(&eval_id, query.wait_ms)
         .await
         .map_err(EvalError::into_host_error)?;
-    Ok(Json(diagnosis))
+    if query.include_cases {
+        return case_view(&state, &eval_id, "candidate").await;
+    }
+    Ok(Json(diagnosis).into_response())
+}
+
+async fn case_view(
+    state: &RouteState,
+    eval_id: &str,
+    arm: &str,
+) -> Result<axum::response::Response> {
+    let results = state
+        .engine
+        .store()
+        .archived_case_results(eval_id, arm)
+        .await
+        .map_err(EvalError::into_host_error)?;
+    let cases: Vec<_> = results.values().map(|r| serde_json::json!({
+            "case_id": r.case_id, "run_id": r.run_id, "status": r.status, "passed": r.passed,
+            "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
+            "scoring_version": r.scoring_version,
+            "read_fallback_errors": (r.scoring_version == crate::diagnosis::SCORING_VERSION).then(|| r.assertion_diffs.iter().filter(|d| d.kind == "read_fallback").map(|d| &d.actual).collect::<Vec<_>>()),
+            "attached_exchange_errors": (r.scoring_version == crate::diagnosis::SCORING_VERSION).then(|| r.assertion_diffs.iter().filter(|d| d.kind == "attached_exchange").map(|d| &d.actual).collect::<Vec<_>>()),
+            "metrics": r.metrics, "failure_class": r.failure_class,
+            "verifier": r.verifier.as_ref().map(|v| serde_json::json!({
+                "passed": v.passed, "exit_code": v.exit_code, "signal": v.signal,
+                "isolation_unavailable": v.isolation_unavailable, "tampered_paths": v.tampered_paths,
+            })),
+        })).collect();
+    Ok(Json(serde_json::json!({"eval_id": eval_id, "cases": cases})).into_response())
 }
 
 async fn submit_gate(
@@ -208,7 +238,7 @@ async fn inspect_gate(
     headers: HeaderMap,
     Path(gate_id): Path<String>,
     Query(query): Query<WaitQuery>,
-) -> Result<Json<GateStatusView>> {
+) -> Result<axum::response::Response> {
     state.ctx.auth().require(&headers, Scope::Read)?;
     bounded_identifier(&gate_id, "gate_id").map_err(EvalError::into_host_error)?;
     if query.wait_ms > MAX_WAIT_MS {
@@ -221,7 +251,10 @@ async fn inspect_gate(
         .inspect_gate(&gate_id, query.wait_ms)
         .await
         .map_err(EvalError::into_host_error)?;
-    Ok(Json(view))
+    if query.include_cases {
+        return case_view(&state, &format!("guard-{gate_id}"), "guard").await;
+    }
+    Ok(Json(view).into_response())
 }
 
 async fn abort_gate(

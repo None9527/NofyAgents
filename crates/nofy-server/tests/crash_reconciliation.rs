@@ -33,7 +33,7 @@ const MODEL_SECRET: &str = "crash-reconcile-mock-model-secret-000001";
 /// Waiting slightly past 30s after `SIGKILL` ensures the dead daemon's lease
 /// has expired before cold-restarting `nofyd`, avoiding the worker's 30s retry
 /// backoff on lease conflict.
-const LEASE_EXPIRY_WAIT: Duration = Duration::from_millis(31_500);
+const LEASE_TTL: Duration = Duration::from_secs(30);
 
 fn module_ref(id: &str) -> Value {
     json!({ "id": id, "version": "1" })
@@ -522,7 +522,7 @@ async fn sigkill_nofyd_mid_external_http_effect_reconciles_without_double_execut
                 let mock_release = mock_release.clone();
                 async move {
                     mock_calls.fetch_add(1, Ordering::SeqCst);
-                    mock_notify.notify_waiters();
+                    mock_notify.notify_one();
                     mock_release.cancelled().await;
                     Json(json!({ "charged": true }))
                 }
@@ -609,6 +609,7 @@ async fn sigkill_nofyd_mid_external_http_effect_reconciles_without_double_execut
 
         let release = deploy_document(&http, &daemon1.url, system_doc).await;
         let run_id = "sigkill-charge-run";
+        let submitted_at = std::time::Instant::now();
         post_ok(
             &http,
             &daemon1.url,
@@ -637,9 +638,12 @@ async fn sigkill_nofyd_mid_external_http_effect_reconciles_without_double_execut
         let pid1 = daemon1.sigkill().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Wait for the real 30s supervisor lease to expire, then cold-restart `nofyd` on the same state_dir.
-        tokio::time::sleep(LEASE_EXPIRY_WAIT).await;
+        // Reopen the same store immediately, while the dead worker still owns its lease.
         let daemon2 = NofyDaemonGuard::start(&ws, &[]).await;
+        assert!(
+            submitted_at.elapsed() < LEASE_TTL,
+            "HTTP server must be online before the old lease can expire"
+        );
         assert_ne!(daemon2.pid, pid1, "restarted nofyd must have a fresh PID");
 
         // Assertion 1 & 2: Cold-restarted nofyd pauses for reconciliation and NEVER replays the charge.
@@ -648,7 +652,7 @@ async fn sigkill_nofyd_mid_external_http_effect_reconciles_without_double_execut
             &daemon2.url,
             run_id,
             "paused",
-            Duration::from_secs(20),
+            Duration::from_secs(75),
         )
         .await;
         assert_eq!(paused["status"], "paused", "{paused}");
@@ -1034,37 +1038,70 @@ async fn sigkill_nofyd_mid_approval_commit_is_idempotent_on_replay() {
         assert_eq!(forged_status, 404);
         assert_eq!(effects.load(Ordering::SeqCst), 0);
 
-        // Submit approve TWICE consecutively with the exact same idempotency_key.
+        // Persist the decision without continuing the paused run.
         let approve_cmd = json!({
             "action": "approve",
             "approval_id": apr_id_before,
             "allow": true,
-            "continue_run": true,
+            "continue_run": false,
             "scope": "once",
             "idempotency_key": "approve-commit-replay-key"
         });
-        let first_resp = post_ok(
-            &http,
-            &daemon2.url,
-            &format!("/api/v1/runs/{run_id}/control"),
-            approve_cmd.clone(),
-        )
-        .await;
-        assert_eq!(first_resp["action"], "approve", "{first_resp}");
+        // The recovery view no longer lists a pending approval after the decision commits.
+        // Keep the submitting socket unread until the daemon dies.
+        use tokio::io::AsyncWriteExt;
+        let mut unread = tokio::net::TcpStream::connect(daemon2.url.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        let body = approve_cmd.to_string();
+        let request = format!(
+            "POST /api/v1/runs/{run_id}/control HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        unread.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let recovery = get_recovery(&http, &daemon2.url, run_id).await;
+                if recovery["approvals"].as_array().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("approval decision must be durably visible before killing the server");
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+        let pid2 = daemon2.sigkill().await;
+        drop(unread);
+        let daemon3 = NofyDaemonGuard::start(&ws, &[]).await;
+        assert_ne!(pid2, daemon3.pid);
 
         let second_resp = post_ok(
             &http,
-            &daemon2.url,
+            &daemon3.url,
             &format!("/api/v1/runs/{run_id}/control"),
             approve_cmd.clone(),
         )
         .await;
         assert_eq!(second_resp["action"], "approve", "{second_resp}");
 
+        assert_eq!(
+            second_resp,
+            json!({"action":"approve", "run_id":run_id, "approval_id":apr_id_before,
+            "allow": true, "scope":"once", "continue_run":false})
+        );
+        post_ok(
+            &http,
+            &daemon3.url,
+            &format!("/api/v1/runs/{run_id}/control"),
+            json!({"action":"resume","idempotency_key":"resume-approved"}),
+        )
+        .await;
+
         // Conflicting decision on the same apr_* returns 409 Conflict.
         let (conflict_status, _) = api_request(
             &http,
-            &daemon2.url,
+            &daemon3.url,
             reqwest::Method::POST,
             &format!("/api/v1/runs/{run_id}/control"),
             ADMIN_TOKEN,
@@ -1082,7 +1119,7 @@ async fn sigkill_nofyd_mid_approval_commit_is_idempotent_on_replay() {
 
         let completed = wait_run_settled_status(
             &http,
-            &daemon2.url,
+            &daemon3.url,
             run_id,
             "completed",
             Duration::from_secs(20),
@@ -1095,7 +1132,7 @@ async fn sigkill_nofyd_mid_approval_commit_is_idempotent_on_replay() {
             "replayed approve must execute non-idempotent side effect strictly once"
         );
 
-        let rec_done = get_recovery(&http, &daemon2.url, run_id).await;
+        let rec_done = get_recovery(&http, &daemon3.url, run_id).await;
         assert!(
             rec_done["approvals"]
                 .as_array()
@@ -1107,22 +1144,36 @@ async fn sigkill_nofyd_mid_approval_commit_is_idempotent_on_replay() {
         // Post-completion idempotent replay still returns 200 and never re-executes the effect.
         let third_resp = post_ok(
             &http,
-            &daemon2.url,
+            &daemon3.url,
             &format!("/api/v1/runs/{run_id}/control"),
             approve_cmd,
         )
         .await;
-        assert_eq!(third_resp["action"], "approve", "{third_resp}");
+        assert_eq!(third_resp, second_resp);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(effects.load(Ordering::SeqCst), 1);
 
-        drop(daemon2);
+        drop(daemon3);
         drop(effect_server);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_budget_drift() {
+    check_model_reconciliation(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigkill_model_live_lease_reconciles_usage_below_reserved() {
+    check_model_reconciliation(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigkill_model_live_lease_records_and_blocks_usage_above_reserved() {
+    check_model_reconciliation(true, true).await;
+}
+
+async fn check_model_reconciliation(immediate_restart: bool, exceeds_reservation: bool) {
     #[cfg(not(unix))]
     {
         return;
@@ -1145,7 +1196,7 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
                 let mock_release = mock_release.clone();
                 async move {
                     mock_calls.fetch_add(1, Ordering::SeqCst);
-                    mock_notify.notify_waiters();
+                    mock_notify.notify_one();
                     mock_release.cancelled().await;
                     axum::response::sse::Sse::new(stream::iter(
                         nofy_test_support::sse::chat_completion_events_exact(
@@ -1226,6 +1277,7 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
 
         let release = deploy_document(&http, &daemon1.url, system_doc).await;
         let run_id = "sigkill-model-run";
+        let submitted_at = std::time::Instant::now();
         post_ok(
             &http,
             &daemon1.url,
@@ -1252,12 +1304,20 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
         .expect("timed out waiting for POST /v1/chat/completions");
         assert_eq!(model_calls.load(Ordering::SeqCst), 1);
 
-        // Hard-crash `nofyd` mid-inference with real SIGKILL, wait for lease expiry, then cold-restart.
+        // Restart the same state directory on either side of the original lease deadline.
         let pid1 = daemon1.sigkill().await;
         assert_eq!(model_calls.load(Ordering::SeqCst), 1);
 
-        tokio::time::sleep(LEASE_EXPIRY_WAIT).await;
+        if !immediate_restart {
+            tokio::time::sleep(LEASE_TTL + Duration::from_millis(1_500)).await;
+        }
         let daemon2 = NofyDaemonGuard::start(&ws, &model_env).await;
+        if immediate_restart {
+            assert!(
+                submitted_at.elapsed() < LEASE_TTL,
+                "model server must be online before the old lease can expire"
+            );
+        }
         assert_ne!(daemon2.pid, pid1, "restarted nofyd must have a fresh PID");
 
         let paused = wait_run_settled_status(
@@ -1265,7 +1325,7 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
             &daemon2.url,
             run_id,
             "paused",
-            Duration::from_secs(20),
+            Duration::from_secs(75),
         )
         .await;
         assert_eq!(paused["status"], "paused", "{paused}");
@@ -1297,9 +1357,18 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
             "metered model call must hold positive token reservations: {target}"
         );
 
-        // Report actual usage >= reserved upper bound so conservative settlement matches confirmed events exactly.
-        let reported_in = reserved_in;
-        let reported_out = reserved_out;
+        let (reported_in, reported_out) = if immediate_restart {
+            (
+                reserved_in - 1,
+                if exceeds_reservation {
+                    reserved_out + 1
+                } else {
+                    reserved_out - 1
+                },
+            )
+        } else {
+            (reserved_in, reserved_out)
+        };
         let response = nofy_agent_runtime::ModelResponse {
             output: "reconciled-model-output".into(),
             input_tokens: reported_in,
@@ -1385,19 +1454,26 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
             "valid model reconciliation failed: {settled}"
         );
 
+        let terminal = if exceeds_reservation {
+            "budget_exceeded"
+        } else {
+            "completed"
+        };
         let completed = wait_run_settled_status(
             &http,
             &daemon2.url,
             run_id,
-            "completed",
+            terminal,
             Duration::from_secs(20),
         )
         .await;
-        assert_eq!(completed["status"], "completed", "{completed}");
-        assert_eq!(
-            completed["outcome"]["output"], "reconciled-model-output",
-            "{completed}"
-        );
+        assert_eq!(completed["status"], terminal, "{completed}");
+        if !exceeds_reservation {
+            assert_eq!(
+                completed["outcome"]["output"], "reconciled-model-output",
+                "{completed}"
+            );
+        }
         assert_eq!(model_calls.load(Ordering::SeqCst), 1);
 
         let rec_after = get_recovery(&http, &daemon2.url, run_id).await;
@@ -1436,14 +1512,43 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
             .unwrap_or_else(|| panic!("missing budget ledger for `{run_id}`: {budgets_page}"));
 
         assert_eq!(ledger["used"]["model_calls"].as_u64(), Some(1), "{ledger}");
+        let operations = post_ok(
+            &http,
+            &daemon2.url,
+            "/api/v1/resources/inspect",
+            json!({"kind":"budgets","action":"operations","params":ledger["spec"]["scope"],"limit":1}),
+        ).await;
+        assert_eq!(operations["summary"], *ledger);
+        let receipt = &operations["operations"][0];
+        assert_eq!(receipt["outcome"], "completed", "{operations}");
+        assert_eq!(receipt["settlement_denied"], exceeds_reservation);
+        assert_eq!(
+            receipt["recovery_usage"],
+            json!([reported_in, reported_out]),
+            "{operations}"
+        );
+        assert_eq!(receipt["response_input"], reported_in);
+        assert_eq!(receipt["response_output"], reported_out);
+        assert!(operations["next"].is_null());
+        assert!(!operations.to_string().contains("reconciled-model-output"));
         assert_eq!(ledger["active_operations"].as_u64(), Some(0), "{ledger}");
+        assert_eq!(ledger["active_children"].as_u64(), Some(0), "{ledger}");
         let reserved = &ledger["reserved"];
-        let residual_reserved = reserved["steps"].as_u64().unwrap_or(0)
-            + reserved["model_calls"].as_u64().unwrap_or(0)
-            + reserved["tool_calls"].as_u64().unwrap_or(0)
-            + reserved["child_calls"].as_u64().unwrap_or(0)
-            + reserved["input_tokens"].as_u64().unwrap_or(0)
-            + reserved["output_tokens"].as_u64().unwrap_or(0);
+        let residual_reserved: u64 = [
+            "steps",
+            "model_calls",
+            "tool_calls",
+            "child_calls",
+            "input_tokens",
+            "output_tokens",
+        ]
+        .iter()
+        .map(|key| {
+            reserved[*key]
+                .as_u64()
+                .expect("required reserved budget dimension")
+        })
+        .sum();
         assert_eq!(
             residual_reserved, 0,
             "all budget reservations must settle to zero after reconciliation: {ledger}"
@@ -1463,21 +1568,32 @@ async fn sigkill_nofyd_mid_model_call_surfaces_model_reconciliation_with_zero_bu
         for env in &events {
             if env["event"]["type"].as_str() == Some("model_usage") {
                 usage_events += 1;
-                event_in += env["event"]["input_tokens"].as_u64().unwrap_or(0);
-                event_out += env["event"]["output_tokens"].as_u64().unwrap_or(0);
+                event_in += env["event"]["input_tokens"]
+                    .as_u64()
+                    .expect("event input_tokens");
+                event_out += env["event"]["output_tokens"]
+                    .as_u64()
+                    .expect("event output_tokens");
             }
         }
-        assert_eq!(usage_events, 1, "expected 1 model_usage event: {events:?}");
-        assert_eq!(event_in, reported_in);
-        assert_eq!(event_out, reported_out);
+        if exceeds_reservation {
+            assert_eq!(
+                ledger["blocked"]["reason"], "actual_usage_exceeded_reservation",
+                "{ledger}"
+            );
+            assert_eq!(completed["outcome"]["kind"], "budget_exceeded");
+            assert_eq!(
+                usage_events, 0,
+                "blocked response must not be delivered: {events:?}"
+            );
+        } else {
+            assert_eq!(usage_events, 1, "expected 1 model_usage event: {events:?}");
+            assert_eq!((event_in, event_out), (reported_in, reported_out));
+            assert!(ledger["blocked"].is_null());
+        }
 
-        let ledger_total = ledger_in.saturating_add(ledger_out);
-        let event_total = event_in.saturating_add(event_out);
-        let budget_accounting_error = ledger_in
-            .abs_diff(event_in)
-            .saturating_add(ledger_out.abs_diff(event_out))
-            .saturating_add(ledger_total.abs_diff(event_total))
-            .saturating_add(residual_reserved);
+        let budget_accounting_error =
+            ledger_in.abs_diff(reported_in) + ledger_out.abs_diff(reported_out) + residual_reserved;
         assert_eq!(
             budget_accounting_error, 0,
             "expected zero budget drift after model reconciliation: ledger={ledger}, events=({event_in}, {event_out})"

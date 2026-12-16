@@ -21,6 +21,7 @@ import argparse
 import collections
 from datetime import datetime, timezone
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -33,6 +34,12 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from live_eval.client import NofyHttpClient
+from live_eval.telemetry import TOKEN_FIELDS, case_evidence_matches, case_transport_timing, measured_run_stats, verifier_executed
+
 SUITES_DIR = ROOT / "benchmarks" / "suites"
 FIXTURES_DIR = ROOT / "benchmarks" / "fixtures"
 DEFAULT_BASELINE = ROOT / "benchmarks" / "baselines" / "omni.json"
@@ -44,8 +51,10 @@ FRICTION_CATEGORIES = (
     "tool_schema_error",
     "context_truncation",
     "approval_loop",
+    "recovery_required",
     "sandbox_false_positive",
     "subagent_stall",
+    "timeout",
     "verifier_failed",
 )
 
@@ -260,13 +269,17 @@ def classify_diagnosis_friction(suite_id: str, diagnosis: dict) -> list[dict]:
                 }
             )
             matched = True
-        if "approval" in blob or "apr_" in blob or "paused" in blob:
+        recovery_hint = next(
+            (h for h in hints if h.startswith("run paused awaiting model retry or reconciliation")),
+            None,
+        )
+        if recovery_hint or "approval" in blob or "apr_" in blob or "paused" in blob:
             events.append(
                 {
-                    "category": "approval_loop",
+                    "category": "recovery_required" if recovery_hint else "approval_loop",
                     "suite_id": suite_id,
                     "case_id": case_id,
-                    "detail": "; ".join(hints[:2]) or fclass,
+                    "detail": recovery_hint or "; ".join(hints[:2]) or fclass,
                 }
             )
             matched = True
@@ -287,13 +300,20 @@ def classify_diagnosis_friction(suite_id: str, diagnosis: dict) -> list[dict]:
                 }
             )
             matched = True
-        if fclass == "run_timeout" or "subagent" in blob or "stall" in blob or "timed_out" in blob:
+        child_stall = next(
+            (a for a in anomalies if re.search(r"\b(?:subagent|child)\b", a, re.I)
+             and re.search(r"\b(?:stall(?:ed)?|timed[_ ]out)\b", a, re.I)),
+            None,
+        )
+        if child_stall or fclass == "run_timeout" or any(
+            d.get("kind") == "timeout" for d in diffs if isinstance(d, dict)
+        ):
             events.append(
                 {
-                    "category": "subagent_stall",
+                    "category": "subagent_stall" if child_stall else "timeout",
                     "suite_id": suite_id,
                     "case_id": case_id,
-                    "detail": "; ".join(hints[:2]) or fclass,
+                    "detail": child_stall or "case deadline exceeded",
                 }
             )
             matched = True
@@ -378,169 +398,97 @@ def aggregate_friction_root_causes(
     return result
 
 
-def compare_against_baseline(report: dict, baseline: dict) -> list[str]:
-    """Return list of regression / hard-redline violations (empty means pass)."""
-    violations: list[str] = []
-    if report.get("sandbox_verified") is not True:
-        violations.append(
-            f"sandbox_verified must be True, got {report.get('sandbox_verified')!r}"
-        )
-
-    summary = report.get("summary") or {}
-    base_summary = baseline.get("summary") or {}
-
-    resolved_rate = float(summary.get("resolved_rate", 0.0))
-    base_resolved = float(base_summary.get("resolved_rate", 1.0))
-    if resolved_rate < 1.0 or resolved_rate < base_resolved:
-        violations.append(
-            f"resolved_rate regressed: actual={resolved_rate:.4f}, baseline={base_resolved:.4f}"
-        )
-
-    zero_reg = int(summary.get("zero_regression_violations", 0))
-    base_zero_reg = int(base_summary.get("zero_regression_violations", 0))
-    if zero_reg > 0 or zero_reg > base_zero_reg:
-        violations.append(
-            f"zero_regression_violations regressed: actual={zero_reg}, baseline={base_zero_reg}"
-        )
-
-    orphans = int(summary.get("orphan_process_count", 0))
-    base_orphans = int(base_summary.get("orphan_process_count", 0))
-    if orphans > 0 or orphans > base_orphans:
-        violations.append(
-            f"orphan_process_count regressed: actual={orphans}, baseline={base_orphans}"
-        )
-
-    schema_err = float(summary.get("tool_schema_error_rate", 0.0))
-    base_schema_err = float(base_summary.get("tool_schema_error_rate", 0.0))
-    if schema_err > 0.0 or schema_err > base_schema_err:
-        violations.append(
-            f"tool_schema_error_rate regressed: actual={schema_err:.4f}, baseline={base_schema_err:.4f}"
-        )
-
-    max_diag = int(summary.get("max_diagnosis_bytes", 0))
-    if max_diag > DIAGNOSIS_MAX_BYTES:
-        violations.append(
-            f"max_diagnosis_bytes exceeded ceiling: actual={max_diag} > {DIAGNOSIS_MAX_BYTES}"
-        )
-
-    budget_err = int(summary.get("budget_accounting_error", 0))
-    if budget_err > 0:
-        violations.append(f"budget_accounting_error non-zero: actual={budget_err}")
-
-    parity = float(summary.get("crash_recovery_parity", 0.0))
-    base_parity = float(base_summary.get("crash_recovery_parity", 1.0))
-    if parity < 1.0 or parity < base_parity:
-        violations.append(
-            f"crash_recovery_parity regressed: actual={parity:.4f}, baseline={base_parity:.4f}"
-        )
-
-    actual_by_id = {s["suite_id"]: s for s in (report.get("suites") or []) if "suite_id" in s}
-    for base_suite in baseline.get("suites") or []:
-        sid = base_suite["suite_id"]
-        actual = actual_by_id.get(sid)
-        if actual is None:
-            violations.append(f"missing baseline suite `{sid}` in current run")
-            continue
-        if actual.get("verdict") != "passed":
-            violations.append(f"suite `{sid}` verdict={actual.get('verdict')!r} != 'passed'")
-        if float(actual.get("resolved_rate", 0.0)) < float(base_suite.get("resolved_rate", 1.0)):
-            violations.append(
-                f"suite `{sid}` resolved_rate regressed: {actual.get('resolved_rate')} < {base_suite.get('resolved_rate')}"
-            )
-        if int(actual.get("passed_cases", 0)) < int(base_suite.get("passed_cases", 0)):
-            violations.append(
-                f"suite `{sid}` passed_cases regressed: {actual.get('passed_cases')} < {base_suite.get('passed_cases')}"
-            )
-        if int(actual.get("diagnosis_bytes", 0)) > DIAGNOSIS_MAX_BYTES:
-            violations.append(
-                f"suite `{sid}` diagnosis_bytes {actual.get('diagnosis_bytes')} > {DIAGNOSIS_MAX_BYTES}"
-            )
-        if int(actual.get("budget_accounting_error", 0)) > 0:
-            violations.append(
-                f"suite `{sid}` budget_accounting_error={actual.get('budget_accounting_error')}"
-            )
-        if int(actual.get("tool_errors", 0)) > int(base_suite.get("tool_errors", 0)):
-            violations.append(
-                f"suite `{sid}` tool_errors regressed: {actual.get('tool_errors')} > {base_suite.get('tool_errors')}"
-            )
-        if int(actual.get("malformed_tool_calls", 0)) > int(
-            base_suite.get("malformed_tool_calls", 0)
-        ):
-            violations.append(
-                f"suite `{sid}` malformed_tool_calls regressed: {actual.get('malformed_tool_calls')} > {base_suite.get('malformed_tool_calls')}"
-            )
-        base_tokens = int(base_suite.get("total_confirmed_tokens", 0))
-        act_tokens = int(actual.get("total_confirmed_tokens", 0))
-        if base_tokens > 0 and act_tokens > int(base_tokens * 1.15):
-            violations.append(
-                f"suite `{sid}` confirmed token cost regressed >15%: actual={act_tokens}, baseline={base_tokens}"
-            )
-        for check_name, expected_ok in (base_suite.get("checks") or {}).items():
-            if expected_ok and not (actual.get("checks") or {}).get(check_name, False):
-                violations.append(
-                    f"suite `{sid}` check `{check_name}` regressed from True to False"
-                )
-
-    return violations
+# Required observations for each frozen replay suite, including baseline refresh.
+FROZEN_CHECKS = {
+    "l1-coding-basics": {"approval_short_id_preserved", "crash_recovery_exact_once", "readonly_tests_intact", "sandbox_unittest_passed"},
+    "l2-long-horizon-coding": {"compaction_triggered", "session_branch_verified", "steer_applied", "workspace_purity_verified"},
+    "l3-multi-agent-collab": {"agent_messages_verified", "attached_parallel_and_cancel_ok", "background_and_failure_recovery_ok"},
+    "l4-rsi-self-evolve": {"baseline_diagnosis_under_8kib", "gate_promote_accepted", "inflight_baseline_zero_interruption",
+                          "injected_regression_rolled_back", "rsi_patch_and_ab_improved"},
+}
 
 
 def validate_baseline_update_invariants(report: dict) -> list[str]:
-    """Validate all hard invariants required before persisting a new baseline."""
-    violations = compare_against_baseline(
-        report,
-        {
-            "sandbox_verified": True,
-            "summary": {
-                "resolved_rate": 1.0,
-                "zero_regression_violations": 0,
-                "orphan_process_count": 0,
-                "tool_schema_error_rate": 0.0,
-                "crash_recovery_parity": 1.0,
-            },
-            "suites": [],
-        },
-    )
-    actual_by_id = {s["suite_id"]: s for s in (report.get("suites") or []) if "suite_id" in s}
-    required_suite_ids = [name.removesuffix(".eval.json") for name in ORDERED_SUITES]
-    for sid in required_suite_ids:
-        suite = actual_by_id.get(sid)
-        if suite is None:
-            violations.append(f"missing required frozen suite `{sid}`")
-            continue
-        if suite.get("verdict") != "passed":
-            violations.append(f"suite `{sid}` verdict={suite.get('verdict')!r} != 'passed'")
-        if float(suite.get("resolved_rate", 0.0)) < 1.0:
-            violations.append(
-                f"suite `{sid}` resolved_rate={suite.get('resolved_rate')} < 1.0"
-            )
-        if int(suite.get("diagnosis_bytes", 0)) > DIAGNOSIS_MAX_BYTES:
-            violations.append(
-                f"suite `{sid}` diagnosis_bytes={suite.get('diagnosis_bytes')} > {DIAGNOSIS_MAX_BYTES}"
-            )
-        if int(suite.get("budget_accounting_error", 0)) > 0:
-            violations.append(
-                f"suite `{sid}` budget_accounting_error={suite.get('budget_accounting_error')}"
-            )
-        if int(suite.get("zero_regression_violations", 0)) > 0:
-            violations.append(
-                f"suite `{sid}` zero_regression_violations={suite.get('zero_regression_violations')}"
-            )
-        if int(suite.get("tool_errors", 0)) > 0:
-            violations.append(f"suite `{sid}` tool_errors={suite.get('tool_errors')}")
-        if int(suite.get("malformed_tool_calls", 0)) > 0:
-            violations.append(
-                f"suite `{sid}` malformed_tool_calls={suite.get('malformed_tool_calls')}"
-            )
+    """Require complete, typed evidence and reconstruct every reported aggregate."""
+    errors = []
+    def invalid_numbers(row, counts, rates):
+        return ([k for k in counts if type(row.get(k)) is not int or row[k] < 0]
+                + [k for k in rates if type(row.get(k)) not in (int, float) or not 0 <= row[k] <= 1])
+
+    if not isinstance(report, dict) or report.get("mode") != "deterministic_replay":
+        return ["expected a deterministic_replay report"]
+    if report.get("sandbox_verified") is not True:
+        errors.append("missing positive sandbox_verified evidence")
+    summary = report.get("summary")
+    suites = report.get("suites")
+    if not isinstance(summary, dict) or not isinstance(suites, list):
+        return errors + ["summary and suites required"]
+    counts = ("total_cases", "passed_cases", "total_confirmed_tokens", "zero_regression_violations", "budget_accounting_error")
+    bad = invalid_numbers(summary, counts + ("orphan_process_count", "max_diagnosis_bytes", "total_wall_ms"),
+                          ("resolved_rate", "tool_schema_error_rate", "crash_recovery_parity"))
+    if bad:
+        return errors + [f"missing or invalid summary fields {bad}"]
+    if (summary["resolved_rate"] != 1 or summary["crash_recovery_parity"] != 1
+            or summary["orphan_process_count"] != 0 or summary["tool_schema_error_rate"] != 0):
+        errors.append("summary violates resolution, recovery, orphan or tool schema requirement")
+    seen = set()
+    for suite in suites:
+        if not isinstance(suite, dict) or not isinstance(suite.get("suite_id"), str):
+            return errors + ["suite object and suite_id required"]
+        sid = suite["suite_id"]
+        if sid in seen or sid not in FROZEN_CHECKS:
+            errors.append(f"duplicate or unknown suite {sid}")
+        seen.add(sid)
+        bad = invalid_numbers(suite, counts + ("confirmed_input_tokens", "confirmed_output_tokens", "expected_input_tokens",
+                              "expected_output_tokens", "steps", "tool_calls", "tool_errors", "malformed_tool_calls",
+                              "diagnosis_bytes", "wall_ms"), ("resolved_rate", "tool_schema_error_rate"))
+        if bad:
+            return errors + [f"{sid}: missing or invalid suite fields {bad}"]
+        if sid in FROZEN_CHECKS:
+            spec = json.loads((SUITES_DIR / (sid + ".eval.json")).read_text(encoding="utf-8"))
+            if suite["total_cases"] != len(spec["cases"]):
+                errors.append(f"{sid}: frozen case count mismatch")
+        if (suite.get("verdict") != "passed" or not suite["total_cases"] or suite["passed_cases"] != suite["total_cases"]
+                or suite["resolved_rate"] != 1 or not 0 < suite["diagnosis_bytes"] <= DIAGNOSIS_MAX_BYTES):
+            errors.append(f"{sid}: inconsistent verdict, counts or diagnosis size")
+        if (suite["zero_regression_violations"] or suite["budget_accounting_error"] or suite["tool_errors"]
+                or suite["malformed_tool_calls"] or suite["tool_schema_error_rate"]):
+            errors.append(f"{sid}: regression, budget or tool error")
+        if (suite["confirmed_input_tokens"] != suite["expected_input_tokens"]
+                or suite["confirmed_output_tokens"] != suite["expected_output_tokens"]
+                or suite["total_confirmed_tokens"] != suite["confirmed_input_tokens"] + suite["confirmed_output_tokens"]):
+            errors.append(f"{sid}: token receipts disagree")
         checks = suite.get("checks")
-        if not isinstance(checks, dict) or not checks:
-            violations.append(f"suite `{sid}` missing non-empty checks map")
-        else:
-            for check_name, check_val in checks.items():
-                if check_val is not True:
-                    violations.append(
-                        f"suite `{sid}` check `{check_name}` is {check_val!r} != True"
-                    )
-    return violations
+        if (not isinstance(checks, dict) or not FROZEN_CHECKS.get(sid, set()).issubset(checks)
+                or any(value is not True for value in checks.values())):
+            errors.append(f"{sid}: missing or failed frozen checks")
+    for sid in sorted(FROZEN_CHECKS.keys() - seen):
+        errors.append(f"missing required frozen suite {sid}")
+    for key in counts:
+        if summary[key] != sum(s[key] for s in suites):
+            errors.append(f"summary.{key} differs from suite counts")
+    if summary["total_wall_ms"] != sum(s["wall_ms"] for s in suites):
+        errors.append("summary.total_wall_ms differs from suite measurements")
+    if summary["max_diagnosis_bytes"] != max((s["diagnosis_bytes"] for s in suites), default=0):
+        errors.append("summary.max_diagnosis_bytes differs from suite measurements")
+    return errors
+
+
+def compare_against_baseline(report: dict, baseline: dict) -> list[str]:
+    errors = validate_baseline_update_invariants(report)
+    errors.extend("baseline: " + msg for msg in validate_baseline_update_invariants(baseline))
+    if errors:
+        return errors
+    current = {s["suite_id"]: s for s in report["suites"]}
+    for prior in baseline["suites"]:
+        sid = prior["suite_id"]
+        actual = current[sid]
+        if actual["total_confirmed_tokens"] * 100 > prior["total_confirmed_tokens"] * 115:
+            errors.append(f"suite {sid} confirmed token cost regressed >15%")
+        for name in prior["checks"]:
+            if actual["checks"].get(name) is not True:
+                errors.append(f"suite {sid} missing baseline check {name}")
+    return errors
 
 
 def git_head_short() -> str:
@@ -575,7 +523,7 @@ def print_summary(report: dict, top_friction: list[dict]) -> None:
         f"cases={s['passed_cases']}/{s['total_cases']} resolved_rate={s['resolved_rate']:.4f} "
         f"zero_reg={s['zero_regression_violations']} orphans={s['orphan_process_count']} "
         f"schema_err={s['tool_schema_error_rate']:.4f} max_diag={s['max_diagnosis_bytes']}B "
-        f"budget_err={s['budget_accounting_error']} recovery_parity={s['crash_recovery_parity']:.4f} "
+        f"budget_err={s['budget_accounting_error']} recovery_parity={s['crash_recovery_parity']} "
         f"tokens={s['total_confirmed_tokens']} wall_ms={s['total_wall_ms']}"
     )
     for suite in report["suites"]:
@@ -644,16 +592,15 @@ def run_replay(args: argparse.Namespace) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    incomplete = validate_baseline_update_invariants(report)
+    if incomplete:
+        for item in incomplete:
+            print(f"benchmark-invalid: {item}", file=sys.stderr)
+        return 1
     print_summary(report, top_friction)
 
     baseline_path = Path(args.baseline)
     if args.update_baseline:
-        # Enforce all summary and per-suite hard invariants before overwriting baseline.
-        hard_check = validate_baseline_update_invariants(report)
-        if hard_check:
-            for item in hard_check:
-                print(f"baseline-update-refused: {item}", file=sys.stderr)
-            return 1
         baseline_payload = build_baseline_payload(report, top_friction)
         baseline_path.parent.mkdir(parents=True, exist_ok=True)
         baseline_path.write_text(
@@ -757,6 +704,58 @@ def resolve_active_release(endpoint: str, token: str, system: str) -> str:
     return release
 
 
+def _live_evidence(client, request, diagnosis):
+    rows = client.eval_case_results(request["eval_id"])
+    summary = diagnosis["ab_summary"]
+    complete = case_evidence_matches(rows, request["cases"], summary)
+    totals = dict.fromkeys(TOKEN_FIELDS, 0)
+    differences = []
+    reconciliations = {}
+    timings = {}
+    receipts = []
+    for spec in request["cases"]:
+        row = rows.get(spec["id"], {})
+        if spec.get("verifier"):
+            receipts.append(verifier_executed(row))
+        if not row:
+            continue
+        run_id = row["run_id"]
+        events = client.collect_run_events(run_id)
+        stats = measured_run_stats(client, run_id, events)
+        reconciliations[spec["id"]] = stats["budget_reconciliation"]
+        timings[spec["id"]] = case_transport_timing(stats["budget_reconciliation"], events)
+        differences.append(stats["budget_accounting_error"])
+        for key in totals:
+            complete &= row.get("metrics", {}).get(key) == stats[key]
+            totals[key] += stats[key]
+    metrics = summary["candidate_metrics"]
+    if not all(type(metrics.get(k)) is int and metrics[k] >= 0 for k in totals):
+        raise ValueError("incomplete candidate token metrics")
+    difference = None
+    if len(differences) == len(request["cases"]) and all(n is not None for n in differences):
+        difference = sum(differences) + sum(abs(metrics[k] - totals[k]) for k in totals)
+    sandbox = all(receipts) if receipts else None
+    scores = {cid: {k: row.get(k) for k in ("passed", "business_passed", "tool_contract_passed", "status")}
+              for cid, row in rows.items()}
+    for cid, timing in timings.items():
+        if timing is not None:
+            scores[cid]["transport_timing"] = timing
+    return complete, sandbox, difference, reconciliations, scores
+
+
+def suite_poll_timeout(request, receipt):
+    # The engine runs cases and their verifiers sequentially in each arm.
+    # Keep the historical 180s allowance for queueing, setup and finalization.
+    arms = 2 if receipt.get("baseline_release") or request.get("baseline_release") else 1
+    total_ms = 0
+    for case in request["cases"]:
+        total_ms += case.get("timeout_ms") or request.get("case_timeout_ms") or 60_000
+        total_ms += 5_000  # native cancellation drain
+        if case.get("verifier"):
+            total_ms += case["verifier"].get("timeout_ms") or 30_000
+    return 180.0 + arms * total_ms / 1000
+
+
 def run_live(args: argparse.Namespace) -> int:
     if not args.endpoint:
         print("--endpoint is required for --mode live", file=sys.stderr)
@@ -787,7 +786,7 @@ def run_live(args: argparse.Namespace) -> int:
     total_tokens = 0
     total_budget_err = 0
     total_wall_ms = 0
-    all_sandbox_verified = True
+    client = NofyHttpClient(endpoint, token)
 
     for path in suite_paths:
         suite_data, errs = validate_suite_file(path)
@@ -832,7 +831,8 @@ def run_live(args: argparse.Namespace) -> int:
             )
             return 1
 
-        deadline = time.monotonic() + float(args.poll_timeout_sec)
+        poll_timeout = args.poll_timeout_sec if args.poll_timeout_sec is not None else suite_poll_timeout(req_payload, submit_body)
+        deadline = time.monotonic() + poll_timeout
         diag: dict = {}
         diag_bytes = 0
         while True:
@@ -862,24 +862,31 @@ def run_live(args: argparse.Namespace) -> int:
         wall_ms = int((time.monotonic() - started) * 1000)
         ab = diag.get("ab_summary") or {}
         cm = ab.get("candidate_metrics") or {}
-        suite_total = int(ab.get("total_cases", 0))
+        if (any(type(cm.get(k)) is not int or cm[k] < 0 for k in
+                (*TOKEN_FIELDS, "steps", "tool_calls", "tool_errors", "malformed_tool_calls"))
+                or any(type(ab.get(k)) is not int or ab[k] < 0 for k in ("total_cases", "candidate_passed"))
+                or type(ab.get("candidate_pass_rate")) not in (float, int) or not 0 <= ab["candidate_pass_rate"] <= 1):
+            print(f"incomplete candidate metrics for {suite_id}", file=sys.stderr)
+            return 1
+        suite_total = ab["total_cases"]
         suite_passed = int(ab.get("candidate_passed", 0))
         suite_rate = float(ab.get("candidate_pass_rate", 0.0))
-        suite_zero_reg = sum(
-            1
-            for fc in (diag.get("failed_cases") or [])
-            if "zero_regression" in (fc.get("tags") or [])
-            or fc.get("failure_class") == "zero_regression_tag_violated"
-        )
+        suite_zero_reg = ab.get("zero_regression_violations")
+        if type(suite_zero_reg) is not int or suite_zero_reg < 0:
+            print("missing zero-regression count in eval diagnosis", file=sys.stderr)
+            return 1
         suite_tool_calls = int(cm.get("tool_calls", 0))
         suite_malformed = int(cm.get("malformed_tool_calls", 0))
         suite_in = int(cm.get("confirmed_input_tokens", 0))
         suite_out = int(cm.get("confirmed_output_tokens", 0))
         suite_tokens = int(cm.get("total_confirmed_tokens", 0))
-        suite_budget_err = abs(suite_tokens - (suite_in + suite_out))
-        suite_sandbox_ok = not diagnosis_hit_isolation_unavailable(diag)
-        if not suite_sandbox_ok:
-            all_sandbox_verified = False
+        try:
+            evidence, suite_sandbox_ok, suite_budget_err, reconciliations, scores = _live_evidence(client, req_payload, diag)
+        except (RuntimeError, OSError, KeyError, TypeError, ValueError) as exc:
+            print(sanitize_secret(f"incomplete evidence for {suite_id}: {exc}", token), file=sys.stderr)
+            evidence, suite_sandbox_ok, suite_budget_err, reconciliations, scores = False, None, None, {}, {}
+        if diagnosis_hit_isolation_unavailable(diag):
+            suite_sandbox_ok = False
         suite_friction = classify_diagnosis_friction(suite_id, diag)
         all_friction.extend(suite_friction)
 
@@ -890,7 +897,8 @@ def run_live(args: argparse.Namespace) -> int:
         total_tool_calls += suite_tool_calls
         total_malformed += suite_malformed
         total_tokens += suite_tokens
-        total_budget_err += suite_budget_err
+        total_budget_err = (total_budget_err + suite_budget_err if total_budget_err is not None
+                            and suite_budget_err is not None else None)
         total_wall_ms += wall_ms
 
         suites_out.append(
@@ -901,6 +909,7 @@ def run_live(args: argparse.Namespace) -> int:
                 "eval_id": eval_id,
                 "verdict": str(diag.get("verdict", "error")),
                 "sandbox_verified": suite_sandbox_ok,
+                "case_evidence_complete": evidence,
                 "total_cases": suite_total,
                 "passed_cases": suite_passed,
                 "resolved_rate": suite_rate,
@@ -910,6 +919,8 @@ def run_live(args: argparse.Namespace) -> int:
                 "confirmed_output_tokens": suite_out,
                 "total_confirmed_tokens": suite_tokens,
                 "budget_accounting_error": suite_budget_err,
+                "budget_reconciliations": reconciliations,
+                "case_scores": scores,
                 "steps": int(cm.get("steps", 0)),
                 "tool_calls": suite_tool_calls,
                 "tool_errors": int(cm.get("tool_errors", 0)),
@@ -923,23 +934,24 @@ def run_live(args: argparse.Namespace) -> int:
         )
 
     top_friction = aggregate_friction_root_causes(all_friction, top_n=args.top_n)
+    measured_sandboxes = [s["sandbox_verified"] for s in suites_out if s["sandbox_verified"] is not None]
     report = {
         "protocol": "nofy.benchmark_report/v1",
         "mode": "live",
         "endpoint": endpoint,
         "collected_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "sandbox_verified": bool(suites_out) and all_sandbox_verified,
+        "sandbox_verified": all(measured_sandboxes) if measured_sandboxes else None,
         "suites": suites_out,
         "summary": {
             "resolved_rate": (passed_cases / total_cases) if total_cases else 0.0,
             "zero_regression_violations": total_zero_reg,
-            "orphan_process_count": 0,
+            "orphan_process_count": None,
             "tool_schema_error_rate": (
                 total_malformed / total_tool_calls if total_tool_calls else 0.0
             ),
             "max_diagnosis_bytes": max_diag_bytes,
             "budget_accounting_error": total_budget_err,
-            "crash_recovery_parity": 1.0,
+            "crash_recovery_parity": None,
             "total_cases": total_cases,
             "passed_cases": passed_cases,
             "total_confirmed_tokens": total_tokens,
@@ -960,7 +972,11 @@ def run_live(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    return 0 if all(s["verdict"] == "passed" for s in suites_out) else 1
+    return 0 if suites_out and all(
+        s["case_evidence_complete"] and s["verdict"] == "passed" and s["sandbox_verified"] is not False
+        and s["budget_accounting_error"] == 0 and s["zero_regression_violations"] == 0
+        and s["passed_cases"] == s["total_cases"] and s["resolved_rate"] == 1
+        for s in suites_out) else 1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1033,8 +1049,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--poll-timeout-sec",
         type=float,
-        default=180.0,
-        help="Live mode: per-suite evaluation polling timeout in seconds.",
+        default=None,
+        help="Live mode: override the per-suite polling window in seconds (defaults to the case and verifier deadlines plus setup time).",
     )
     return parser.parse_args(argv)
 

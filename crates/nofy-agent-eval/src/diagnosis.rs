@@ -240,6 +240,8 @@ pub struct AbSummary {
     pub improved: usize,
     pub preserved: usize,
     pub regressed: usize,
+    #[serde(default)]
+    pub zero_regression_violations: usize,
     pub still_failing: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub baseline_cache_hit: bool,
@@ -582,14 +584,25 @@ pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
     text.get(start..).unwrap_or_default().to_owned()
 }
 
+/// Version of the root-receipt and run-tree accounting rules used to score a case.
+pub const SCORING_VERSION: u32 = 4;
+
 /// Complete per-case evaluation result persisted in `eval_case_results` and `eval_baseline_cache`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CaseExecutionResult {
+    #[serde(default)]
+    pub scoring_version: u32,
     pub case_id: String,
     pub tags: Vec<String>,
     pub run_id: String,
     pub status: String,
     pub passed: bool,
+    /// None means the required business evidence was not obtained.
+    #[serde(default)]
+    pub business_passed: Option<bool>,
+    /// None means the case has no tool requirements.
+    #[serde(default)]
+    pub tool_contract_passed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_class: Option<FailureClass>,
     pub metrics: AggregateMetrics,

@@ -98,10 +98,11 @@ impl AgentHost<'_> {
                 }
                 _ => {}
             }
-            let update = {
+            let (update, governance) = {
                 let operation_context =
                     crate::governance::operation_context(&self.context, &prepared.operation);
-                let apply = policy.apply(&self.state, &prepared.plan, &operation_context);
+                let apply =
+                    policy.apply_with_usage(&self.state, &prepared.plan, &operation_context);
                 tokio::pin!(apply);
                 tokio::select! {
                     biased;
@@ -114,7 +115,7 @@ impl AgentHost<'_> {
                     result = &mut apply => result?,
                 }
             };
-            self.commit_context(identity, prepared.operation, update)
+            self.commit_context(identity, prepared.operation, update, governance)
                 .await?;
             return Ok(Some(Step::Continue));
         }
@@ -125,6 +126,7 @@ impl AgentHost<'_> {
         identity: &str,
         operation: String,
         update: ContextUpdate,
+        governance: Option<Value>,
     ) -> Result<(), Error> {
         let retained = self
             .state
@@ -209,7 +211,10 @@ impl AgentHost<'_> {
             input_tokens: update.input_tokens,
             output_tokens: update.output_tokens,
             info: crate::CompletionInfo {
-                provider: json!({"purpose":"context_compaction","policy":identity}),
+                provider: match governance {
+                    Some(receipt) => json!({"purpose":"context_compaction","policy":identity,"governance":receipt}),
+                    None => json!({"purpose":"context_compaction","policy":identity}),
+                },
                 ..Default::default()
             },
         })

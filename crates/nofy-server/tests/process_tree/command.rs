@@ -920,12 +920,8 @@ fn delegated_commands() {
                 (ADMIN.into(),[Scope::Read,Scope::Edit,Scope::Publish,Scope::Resources,Scope::Execute].into()),
                 (VIEW.into(),[Scope::Read].into()),
             ]).unwrap();
-            let host = nofy_server::ServerBuilder::new(work.join("state"), auth)
-                .with_registry(registry)
-                .with_loader_helper(crate::daemon_bin())
-                .build()
-                .await
-                .unwrap();
+            let builder = nofy_server::ServerBuilder::new(work.join("state"), auth).with_registry(registry);
+            let host = host_across_helper_replacement(builder, &work).await;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}",listener.local_addr().unwrap());
             let server = tokio::spawn(axum::serve(listener,host.router()).into_future());

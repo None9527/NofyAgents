@@ -43,6 +43,24 @@ def write_trace_jsonl(
     return rel_path.as_posix()
 
 
+def _budget_total(cases):
+    measured = []
+    for case in cases:
+        error = case.get("budget_accounting_error")
+        if (case.get("budget_evidence_missing") or "budget_accounting_error" not in case
+                or (error is None and case.get("total_confirmed_tokens", 0) > 0)):
+            return None
+        if error is not None:
+            measured.append(error)
+    return sum(measured) if measured else None
+
+
+def _sandbox_result(cases):
+    applicable = [case.get("sandbox_verified", False) for case in cases
+                  if case.get("sandbox_verified", False) is not None]
+    return all(v is True for v in applicable) if applicable else None
+
+
 def build_suite_summary(
     suite_id: str,
     dimension: str,
@@ -51,11 +69,13 @@ def build_suite_summary(
 ) -> dict[str, Any]:
     total_cases = len(cases)
     passed_cases = sum(1 for c in cases if c.passed)
+    skipped_cases = sum(c.status == "skipped" for c in cases)
     wall_ms = sum(c.wall_ms for c in cases)
     in_tok = sum(c.confirmed_input_tokens for c in cases)
     out_tok = sum(c.confirmed_output_tokens for c in cases)
     tot_tok = sum(c.total_confirmed_tokens for c in cases)
-    budget_err = sum(c.budget_accounting_error for c in cases)
+    case_rows = [c.to_dict() for c in cases]
+    budget_err = _budget_total(case_rows)
     steps = sum(c.steps for c in cases)
     tool_calls = sum(c.tool_calls for c in cases)
     tool_errors = sum(c.tool_errors for c in cases)
@@ -63,7 +83,7 @@ def build_suite_summary(
     schema_errs = sum(c.schema_errors for c in cases)
     max_diag = max((c.diagnosis_bytes for c in cases), default=0)
     orphans = max((c.orphan_process_count for c in cases), default=0)
-    sandbox_ok = all(c.sandbox_verified for c in cases) if cases else True
+    sandbox_ok = _sandbox_result(case_rows)
 
     tool_counts: collections.Counter[str] = collections.Counter()
     tool_err_counts: collections.Counter[str] = collections.Counter()
@@ -73,8 +93,13 @@ def build_suite_summary(
         tool_err_counts.update(c.tool_error_counts)
         friction.extend(c.friction_events)
 
-    verdict = "passed" if total_cases > 0 and passed_cases == total_cases else "failed"
-    if total_cases == 0:
+    native_evals = {c.native_eval["eval_id"]: c.native_eval for c in cases if c.native_eval}
+    policies_passed = all(e["verdict"] == "passed" and e["complete_case_results"]
+                          and not e["timed_out"] and 0 < e["diagnosis_bytes"] <= DIAGNOSIS_MAX_BYTES
+                          and not e["policy_violations"] and not e["threshold_breaches"]
+                          for e in native_evals.values())
+    verdict = "passed" if total_cases and passed_cases == total_cases and policies_passed else "failed"
+    if total_cases == skipped_cases:
         verdict = "skipped"
 
     return {
@@ -84,6 +109,8 @@ def build_suite_summary(
         "verdict": verdict,
         "total_cases": total_cases,
         "passed_cases": passed_cases,
+        "failed_cases": total_cases - passed_cases - skipped_cases,
+        "skipped_cases": skipped_cases,
         "pass_rate": round(passed_cases / total_cases, 4) if total_cases else 0.0,
         "wall_ms": wall_ms,
         "confirmed_input_tokens": in_tok,
@@ -101,7 +128,8 @@ def build_suite_summary(
         "max_diagnosis_bytes": max_diag,
         "orphan_process_count": orphans,
         "sandbox_verified": sandbox_ok,
-        "cases": [c.to_dict() for c in cases],
+        "cases": case_rows,
+        "native_evals": list(native_evals.values()),
         "friction_events": friction,
     }
 
@@ -135,7 +163,7 @@ def assemble_report(
     total_in = sum(int(c.get("confirmed_input_tokens", 0)) for c in all_cases)
     total_out = sum(int(c.get("confirmed_output_tokens", 0)) for c in all_cases)
     total_tok = sum(int(c.get("total_confirmed_tokens", 0)) for c in all_cases)
-    budget_err = sum(int(c.get("budget_accounting_error", 0)) for c in all_cases)
+    budget_err = _budget_total(all_cases)
     total_steps = sum(int(c.get("steps", 0)) for c in all_cases)
     total_tool_calls = sum(int(c.get("tool_calls", 0)) for c in all_cases)
     total_tool_errors = sum(int(c.get("tool_errors", 0)) for c in all_cases)
@@ -143,13 +171,12 @@ def assemble_report(
     total_schema_errors = sum(int(c.get("schema_errors", 0)) for c in all_cases)
     max_diag = max((int(c.get("diagnosis_bytes", 0)) for c in all_cases), default=0)
     max_orphans = max((int(c.get("orphan_process_count", 0)) for c in all_cases), default=0)
-    if cleanup_stats:
-        max_orphans = max(
-            max_orphans,
-            int(cleanup_stats.get("remaining_orphans", 0)),
-            int(cleanup_stats.get("zombies", 0)),
-        )
-    sandbox_verified = bool(all_cases) and all(bool(c.get("sandbox_verified", True)) for c in all_cases)
+    if cleanup_stats and all(type(cleanup_stats.get(key)) is int and cleanup_stats[key] >= 0
+                             for key in ("remaining_orphans", "zombies")):
+        max_orphans = max(max_orphans, cleanup_stats["remaining_orphans"], cleanup_stats["zombies"])
+    else:
+        max_orphans = None
+    sandbox_verified = _sandbox_result(all_cases)
 
     tool_heatmap: collections.Counter[str] = collections.Counter()
     tool_err_map: collections.Counter[str] = collections.Counter()
@@ -174,6 +201,8 @@ def assemble_report(
             "passed_suites": passed_suites,
             "total_cases": total_cases,
             "passed_cases": passed_cases,
+            "skipped_cases": sum(c.get("status") == "skipped" for c in all_cases),
+            "failed_cases": sum(not c.get("passed") and c.get("status") != "skipped" for c in all_cases),
             "resolved_rate": round(passed_cases / total_cases, 4) if total_cases else 0.0,
             "sandbox_verified": sandbox_verified,
             "total_wall_ms": total_wall_ms,
@@ -269,7 +298,7 @@ def render_markdown_report(report: dict[str, Any], *, out_dir: Path | None = Non
     )
     lines.append(
         f"| **真实 Linux 沙盒验证 (`sandbox_verified`)** | `{summary.get('sandbox_verified')}` | "
-        f"{'PASS' if summary.get('sandbox_verified') else 'FAIL (isolation_unavailable)'} |"
+        f"{'未测' if summary.get('sandbox_verified') is None else ('PASS' if summary['sandbox_verified'] else 'FAIL')} |"
     )
     lines.append(
         f"| **总耗时 / 用例延迟 P50 / P95** | `{_fmt_ms(summary.get('total_wall_ms'))}` / `{_fmt_ms(summary.get('latency_p50_ms'))}` / `{_fmt_ms(summary.get('latency_p95_ms'))}` | "
@@ -277,7 +306,7 @@ def render_markdown_report(report: dict[str, Any], *, out_dir: Path | None = Non
     )
     lines.append(
         f"| **Token 账本 (In / Out / Total)** | `{summary.get('confirmed_input_tokens', 0)}` / `{summary.get('confirmed_output_tokens', 0)}` / `{summary.get('total_confirmed_tokens', 0)}` | "
-        f"记账误差 `budget_accounting_error = {summary.get('budget_accounting_error', 0)}` |"
+        f"记账误差 `budget_accounting_error = {summary.get('budget_accounting_error')}` |"
     )
     lines.append(
         f"| **工具调用 / 错误 / 畸形调用率** | `{summary.get('total_tool_calls', 0)}` / `{summary.get('total_tool_errors', 0)}` / `{summary.get('malformed_tool_calls', 0)}` (`{summary.get('tool_schema_error_rate', 0.0):.2%}`) | "
@@ -304,10 +333,10 @@ def render_markdown_report(report: dict[str, Any], *, out_dir: Path | None = Non
             f"`{s.get('passed_cases', 0)}/{s.get('total_cases', 0)}` ({s.get('pass_rate', 0.0):.0%}) | "
             f"{_fmt_ms(s.get('wall_ms'))} | "
             f"`{s.get('confirmed_input_tokens', 0)}/{s.get('confirmed_output_tokens', 0)}/{s.get('total_confirmed_tokens', 0)}` | "
-            f"`{s.get('budget_accounting_error', 0)}` | "
+            f"`{s.get('budget_accounting_error')}` | "
             f"`{s.get('tool_calls', 0)}` (`{s.get('tool_errors', 0)}`/`{s.get('malformed_tool_calls', 0)}`) | "
             f"`{s.get('max_diagnosis_bytes', 0)}B` | "
-            f"`{s.get('sandbox_verified', True)}` |"
+            f"`{s.get('sandbox_verified')}` |"
         )
     lines.append("")
 
@@ -345,7 +374,7 @@ def render_markdown_report(report: dict[str, Any], *, out_dir: Path | None = Non
         lines.append(f"#### {s.get('dimension', '')} — {s.get('title', s.get('suite_id', ''))}")
         lines.append("")
         for c in s.get("cases") or []:
-            mark = "PASS" if c.get("passed") else "FAIL"
+            mark = "SKIP" if c.get("status") == "skipped" else ("PASS" if c.get("passed") else "FAIL")
             lines.append(f"- **`{c.get('case_id')}`** [{mark}] (`status={c.get('status')}`, `wall={_fmt_ms(c.get('wall_ms'))}`, `diag={c.get('diagnosis_bytes', 0)}B`, `orphans={c.get('orphan_process_count', 0)}`)")
             for a in c.get("assertions") or []:
                 amark = "OK" if a.get("passed") else "FAIL"
@@ -373,7 +402,7 @@ def render_markdown_report(report: dict[str, Any], *, out_dir: Path | None = Non
             f"| `{s.get('dimension', '')}` | `{s.get('total_cases', 0)}` | {_fmt_ms(s.get('wall_ms'))} | "
             f"{_fmt_ms(avg_ms)} | `{s.get('confirmed_input_tokens', 0)}` | "
             f"`{s.get('confirmed_output_tokens', 0)}` | `{s.get('total_confirmed_tokens', 0)}` | "
-            f"`{s.get('budget_accounting_error', 0)}` | `{s.get('steps', 0)}` |"
+            f"`{s.get('budget_accounting_error')}` | `{s.get('steps', 0)}` |"
         )
     lines.append("")
 

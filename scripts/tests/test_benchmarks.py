@@ -25,6 +25,15 @@ SPEC.loader.exec_module(bench)
 
 
 class TestBenchmarkSuiteValidation(unittest.TestCase):
+    def test_collection_window_covers_serial_cases_verifiers_and_both_arms(self) -> None:
+        request = {"case_timeout_ms": 45_000, "cases": [
+            {"verifier":{"timeout_ms":15_000}}, {"timeout_ms":30_000,"verifier":{"program":"python3"}},
+        ]}
+        self.assertEqual(bench.suite_poll_timeout(request, {}), 310.0)
+        self.assertEqual(bench.suite_poll_timeout(request, {"baseline_release":"active"}), 440.0)
+        self.assertEqual(bench.suite_poll_timeout(dict(request, baseline_release="paired"), {}), 440.0)
+        self.assertEqual(bench.parse_args(["--mode","live","--poll-timeout-sec","9"]).poll_timeout_sec, 9)
+
     def test_frozen_repo_suites_and_fixtures_are_valid_and_in_sync(self) -> None:
         errors = bench.validate_all_suites()
         self.assertEqual(errors, [], f"unexpected suite validation errors: {errors}")
@@ -108,6 +117,20 @@ class TestFrictionRootCauseAggregator(unittest.TestCase):
                     "actionable_hints": ["cancel stalled subagent"],
                 },
                 {
+                    "case_id": "l1-fix-ledger-and-parser",
+                    "failure_class": "run_timeout",
+                    "assertion_diffs": [{"kind": "timeout", "actual": "timed_out"}],
+                    "actionable_hints": ["reduce loop steps or increase case timeout_ms"],
+                },
+                {
+                    "case_id": "l3-parallel-subagent-merge",
+                    "failure_class": "run_failed",
+                    "assertion_diffs": [{"kind": "status", "actual": "paused"}],
+                    "actionable_hints": [
+                        "run paused awaiting model retry or reconciliation; not auto-approved",
+                    ],
+                },
+                {
                     "case_id": "c-verify-1",
                     "failure_class": "verifier_failed",
                     "verifier_failure": {
@@ -130,6 +153,18 @@ class TestFrictionRootCauseAggregator(unittest.TestCase):
         events = bench.classify_diagnosis_friction("l1-coding-basics", diag)
         categories_seen = {ev["category"] for ev in events}
         self.assertEqual(categories_seen, set(bench.FRICTION_CATEGORIES))
+        self.assertEqual(
+            [e["category"] for e in events if e["case_id"] == "l1-fix-ledger-and-parser"],
+            ["timeout"],
+        )
+        self.assertEqual(
+            [e["category"] for e in events if e["case_id"] == "c-stall"],
+            ["subagent_stall"],
+        )
+        self.assertEqual(
+            [e["category"] for e in events if e["case_id"] == "l3-parallel-subagent-merge"],
+            ["recovery_required"],
+        )
 
         # isolation_unavailable with verifier_failure must count ONLY as sandbox_false_positive,
         # never double-counted into verifier_failed.
@@ -155,41 +190,28 @@ class TestFrictionRootCauseAggregator(unittest.TestCase):
 
 class TestBaselineRegressionInterception(unittest.TestCase):
     def _clean_report(self) -> dict:
-        return {
-            "protocol": "nofy.benchmark_report/v1",
-            "mode": "deterministic_replay",
-            "sandbox_verified": True,
-            "summary": {
-                "resolved_rate": 1.0,
-                "zero_regression_violations": 0,
-                "orphan_process_count": 0,
-                "tool_schema_error_rate": 0.0,
-                "max_diagnosis_bytes": 1270,
-                "budget_accounting_error": 0,
-                "crash_recovery_parity": 1.0,
-                "total_cases": 7,
-                "passed_cases": 7,
-                "total_confirmed_tokens": 3799,
-                "total_wall_ms": 8000,
-            },
-            "suites": [
-                {
-                    "suite_id": "l1-coding-basics",
-                    "level": "L1",
-                    "verdict": "passed",
-                    "total_cases": 2,
-                    "passed_cases": 2,
-                    "resolved_rate": 1.0,
-                    "zero_regression_violations": 0,
-                    "diagnosis_bytes": 1066,
-                    "total_confirmed_tokens": 751,
-                    "budget_accounting_error": 0,
-                    "tool_errors": 0,
-                    "malformed_tool_calls": 0,
-                    "checks": {"sandbox_unittest_passed": True},
-                }
-            ],
-        }
+        return json.loads(bench.DEFAULT_BASELINE.read_text(encoding="utf-8"))
+
+    def test_missing_malformed_or_contradictory_evidence_blocks_comparison_and_update(self):
+        base = self._clean_report()
+        for field in ["zero_regression_violations", "orphan_process_count", "budget_accounting_error", "tool_schema_error_rate"]:
+            report = copy.deepcopy(base)
+            del report["summary"][field]
+            self.assertTrue(bench.compare_against_baseline(report, base), field)
+            self.assertTrue(bench.validate_baseline_update_invariants(report), field)
+        for change in [
+            lambda r: r["summary"].update(passed_cases=0),
+            lambda r: r["summary"].update(crash_recovery_parity=float("nan")),
+            lambda r: r["suites"][0].pop("budget_accounting_error"),
+            lambda r: r["suites"][0].update(confirmed_input_tokens=True),
+            lambda r: r["suites"][0].update(expected_input_tokens=-1),
+            lambda r: r["suites"][0]["checks"].pop("approval_short_id_preserved"),
+            lambda r: r["suites"].append(r["suites"][0]),
+        ]:
+            report = copy.deepcopy(base)
+            change(report)
+            self.assertTrue(bench.compare_against_baseline(report, base))
+            self.assertTrue(bench.validate_baseline_update_invariants(report))
 
     def test_clean_report_passes_baseline_reconciliation(self) -> None:
         base = self._clean_report()
@@ -229,6 +251,7 @@ class TestBaselineRegressionInterception(unittest.TestCase):
 
         # Missing suites (only L1 present) must be refused.
         partial = self._clean_report()
+        partial["suites"] = partial["suites"][:1]
         violations_partial = bench.validate_baseline_update_invariants(partial)
         self.assertTrue(any("missing required frozen suite" in v for v in violations_partial))
 
@@ -263,12 +286,53 @@ class TestBaselineRegressionInterception(unittest.TestCase):
         self.assertEqual(len(data["suites"]), 4)
 
 
+class _EvidenceHttpHandler(BaseHTTPRequestHandler):
+    input_per_run, output_per_run, verifier_ok = 60, 40, True
+    case_ids = ("l1-fix-ledger-and-parser", "l1-targeted-parser-edit")
+
+    def evidence(self):
+        i, o = self.input_per_run, self.output_per_run
+        if "include_cases=true" in self.path:
+            eval_id = self.path.split("/")[-1].split("?")[0]
+            return {"eval_id": eval_id, "cases": [
+                {"case_id": cid, "run_id": cid, "passed": self.verifier_ok,
+                 "metrics": {"confirmed_input_tokens": i, "confirmed_output_tokens": o, "total_confirmed_tokens": i + o},
+                 "verifier": {"exit_code": 0 if self.verifier_ok else None, "isolation_unavailable": not self.verifier_ok}}
+                for cid in self.case_ids]}
+        if self.path.startswith("/api/v1/runs/"):
+            rid = self.path.split("/")[4]
+            logical = json.dumps(["model", "thread", rid, 1], separators=(",", ":"))
+            info = {"provider": {"governance": {"attempts": 1, "operation_id": logical}}}
+            return {"events": [{"cursor": 1, "scope": {"run_id": rid, "root_run_id": rid},
+                                "event": {"type": "model_usage", "info": info, "input_tokens": i, "output_tokens": o}}]}
+        return None
+
+    def send_ledgers(self, request):
+        zero = dict.fromkeys(("input_tokens", "output_tokens", "model_calls", "tool_calls", "child_calls", "steps"), 0)
+        used = dict(zero, input_tokens=self.input_per_run, output_tokens=self.output_per_run, model_calls=1, steps=1)
+        rows = [{"spec": {"scope": {"root_run_id": cid}}, "used": used, "reserved": zero,
+                 "active_operations": 0, "active_children": 0, "operation_count": 1} for cid in self.case_ids]
+        page = {"ledgers": rows}
+        if request.get("action") == "operations":
+            rid = request["params"]["root_run_id"]
+            logical = json.dumps(["model", "thread", rid, 1], separators=(",", ":"))
+            op = {"id": json.dumps([logical, 0], separators=(",", ":")), "activity": "operation",
+                  "reserve": used, "used": used, "outcome": "completed",
+                  "response_input": self.input_per_run, "response_output": self.output_per_run}
+            summary = next(row for row in rows if row["spec"]["scope"] == request["params"])
+            page = {"protocol": "nofy.budget-operations/v1", "summary": summary, "operations": [op], "next": None}
+        raw = json.dumps(page).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(raw)
+
+
 class TestLiveModeRunner(unittest.TestCase):
     def test_live_mode_submits_polls_and_reports_via_http(self) -> None:
         release_digest = "a" * 64
         seen_paths: list[str] = []
 
-        class MockNofyd(BaseHTTPRequestHandler):
+        class MockNofyd(_EvidenceHttpHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
@@ -278,7 +342,9 @@ class TestLiveModeRunner(unittest.TestCase):
                     self.send_response(401)
                     self.end_headers()
                     return
-                if self.path.startswith("/api/v1/releases?"):
+                if self.evidence() is not None:
+                    payload = self.evidence()
+                elif self.path.startswith("/api/v1/releases?"):
                     payload = {"active": {"release": release_digest}}
                 elif self.path.startswith("/api/v1/evals/"):
                     eval_id = self.path.split("/api/v1/evals/", 1)[1].split("?", 1)[0]
@@ -288,6 +354,7 @@ class TestLiveModeRunner(unittest.TestCase):
                         "verdict": "passed",
                         "stage": "completed",
                         "ab_summary": {
+                            "zero_regression_violations": 0,
                             "total_cases": 2,
                             "candidate_passed": 2,
                             "candidate_pass_rate": 1.0,
@@ -323,6 +390,9 @@ class TestLiveModeRunner(unittest.TestCase):
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/api/v1/resources/inspect":
+                    self.send_ledgers(body)
+                    return
                 if body.get("protocol") != "nofy.eval/v1" or body.get("candidate_release") != release_digest:
                     self.send_response(422)
                     self.end_headers()
@@ -375,7 +445,9 @@ class TestLiveModeRunner(unittest.TestCase):
         release_digest = "b" * 64
         secret_token = "super-secret-live-token-xyz"
 
-        class DegradedNofyd(BaseHTTPRequestHandler):
+        class DegradedNofyd(_EvidenceHttpHandler):
+            input_per_run, output_per_run, verifier_ok = 50, 25, False
+
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
@@ -384,7 +456,9 @@ class TestLiveModeRunner(unittest.TestCase):
                     self.send_response(401)
                     self.end_headers()
                     return
-                if self.path.startswith("/api/v1/releases?"):
+                if self.evidence() is not None:
+                    payload = self.evidence()
+                elif self.path.startswith("/api/v1/releases?"):
                     payload = {"active": {"release": release_digest}}
                 elif self.path.startswith("/api/v1/evals/"):
                     eval_id = self.path.split("/api/v1/evals/", 1)[1].split("?", 1)[0]
@@ -395,6 +469,7 @@ class TestLiveModeRunner(unittest.TestCase):
                         "stage": "completed",
                         "primary_failure_class": "isolation_unavailable",
                         "ab_summary": {
+                            "zero_regression_violations": 0,
                             "total_cases": 2,
                             "candidate_passed": 0,
                             "candidate_pass_rate": 0.0,
@@ -440,6 +515,9 @@ class TestLiveModeRunner(unittest.TestCase):
                     return
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/api/v1/resources/inspect":
+                    self.send_ledgers(body)
+                    return
                 raw = json.dumps({"eval_id": body["eval_id"], "status": "queued"}).encode("utf-8")
                 self.send_response(202)
                 self.send_header("Content-Type", "application/json")
@@ -479,6 +557,8 @@ class TestLiveModeRunner(unittest.TestCase):
                 self.assertNotIn(secret_token, out_buf.getvalue())
                 self.assertNotIn(secret_token, err_buf.getvalue())
                 saved = json.loads(report_out.read_text(encoding="utf-8"))
+                self.assertIsNone(saved["summary"]["crash_recovery_parity"])
+                self.assertIsNone(saved["summary"]["orphan_process_count"])
                 self.assertFalse(saved["sandbox_verified"])
                 self.assertFalse(saved["suites"][0]["sandbox_verified"])
                 self.assertEqual(saved["suites"][0]["budget_accounting_error"], 15)

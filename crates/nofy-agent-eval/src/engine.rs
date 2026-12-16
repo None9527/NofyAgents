@@ -295,6 +295,14 @@ impl EvalEngine {
             .unwrap_or_else(|| format!("gate-{}", uuid::Uuid::new_v4()));
         let req_digest = content_digest(&request)?;
 
+        if let Some(existing) = self.store.get_gate(&gate_id).await? {
+            if existing.request_digest != req_digest {
+                return Err(EvalError::Conflict(
+                    "gate_id already exists with a different request".into(),
+                ));
+            }
+            return Ok((GateStatusView::from(&existing), false));
+        }
         let (eval_id, eval_program, inline_eval) = if let Some(existing_eval_id) = &request.eval_id
         {
             let eval_rec = self
@@ -311,9 +319,12 @@ impl EvalEngine {
                     "referenced eval_id does not match gate system/candidate_release".into(),
                 ));
             }
-            if resolved_baseline.is_none() {
-                resolved_baseline = eval_rec.baseline_release.clone();
+            if resolved_baseline.is_some() && resolved_baseline != eval_rec.baseline_release {
+                return Err(EvalError::Invalid(
+                    "referenced eval baseline_release does not match gate baseline_release".into(),
+                ));
             }
+            resolved_baseline = eval_rec.baseline_release.clone();
             (existing_eval_id.clone(), eval_rec.program, None)
         } else if let Some(mut eval_req) = request.eval.clone() {
             if eval_req.eval_id.is_none() {
@@ -336,9 +347,15 @@ impl EvalEngine {
             }
             if let Some(base) = &eval_req.baseline_release {
                 let _ = load_release_for_system(ctx, &eval_req.system, base).await?;
-                if resolved_baseline.is_none() {
-                    resolved_baseline = Some(base.clone());
+                if resolved_baseline
+                    .as_ref()
+                    .is_some_and(|gate_base| gate_base != base)
+                {
+                    return Err(EvalError::Invalid(
+                        "inline eval baseline_release does not match gate baseline_release".into(),
+                    ));
                 }
+                resolved_baseline = Some(base.clone());
             }
             let eval_id = eval_req
                 .eval_id
@@ -369,6 +386,14 @@ impl EvalEngine {
             ));
         };
 
+        if active
+            .as_ref()
+            .is_some_and(|current| resolved_baseline.as_ref() != Some(&current.release))
+        {
+            return Err(EvalError::Invalid(
+                "promotion baseline does not match the active release".into(),
+            ));
+        }
         if !request.guard_cases.is_empty() {
             let effective_guard_program = request
                 .guard_program
@@ -763,6 +788,66 @@ impl EvalEngine {
                         .await?;
                     return Ok(true);
                 }
+                let eval_id = gate
+                    .eval_id
+                    .as_deref()
+                    .ok_or_else(|| EvalError::Invalid("gate missing eval_id".into()))?;
+                let evidence =
+                    self.store.get_eval_run(eval_id).await?.ok_or_else(|| {
+                        EvalError::NotFound(format!("linked eval {eval_id} missing"))
+                    })?;
+                let diag = diagnosis_for_record(&evidence)?;
+                let cases = self.store.load_case_results(eval_id, "candidate").await?;
+                let passed = cases.values().filter(|result| result.passed).count();
+                let count = evidence.request.cases.len();
+                let minimum = evidence.request.thresholds.min_pass_rate.unwrap_or(1.0);
+                if diag.verdict != EvalVerdict::Passed
+                    || evidence.system != gate.system
+                    || evidence.candidate_release != gate.candidate_release
+                    || evidence.baseline_release != gate.baseline_release
+                    || diag.subject.baseline_release != gate.baseline_release
+                    || cases.len() != count
+                    || count == 0
+                    || !evidence
+                        .request
+                        .cases
+                        .iter()
+                        .all(|case| cases.contains_key(&case.id))
+                    || passed != diag.ab_summary.candidate_passed
+                    || diag.ab_summary.total_cases != count
+                    || (passed as f64) / (count as f64) + f64::EPSILON < minimum
+                {
+                    self.store.update_gate_state(&gate.gate_id, PromotionGateState::Rejected,
+                        Some("promotion requires matching current evaluation evidence and the absolute candidate pass-rate floor".into())).await?;
+                    return Ok(true);
+                }
+                let active = current_active_release(ctx, &gate.system).await?;
+                if active.as_ref().map(|a| a.generation) != gate.expected_generation
+                    || active
+                        .as_ref()
+                        .is_some_and(|a| gate.baseline_release.as_ref() != Some(&a.release))
+                {
+                    self.store
+                        .update_gate_state(
+                            &gate.gate_id,
+                            PromotionGateState::Superseded,
+                            Some("active release or generation changed before promotion".into()),
+                        )
+                        .await?;
+                    return Ok(true);
+                }
+                if active.is_none()
+                    && !gate.request.guard_cases.is_empty()
+                    && !gate
+                        .guard_diagnosis
+                        .as_ref()
+                        .is_some_and(|d| d.verdict == EvalVerdict::Passed)
+                {
+                    self.store
+                        .update_gate_state(&gate.gate_id, PromotionGateState::GuardCheck, None)
+                        .await?;
+                    return Ok(true);
+                }
                 let cmd = ApplyCommand {
                     command_id: promote_cmd_id,
                     system: gate.system.clone(),
@@ -803,7 +888,12 @@ impl EvalEngine {
                 Ok(true)
             }
             PromotionGateState::RollingBack => {
-                let Some(baseline_release) = gate.baseline_release.clone() else {
+                let Some(baseline_release) = gate
+                    .apply_receipt
+                    .as_ref()
+                    .and_then(|r| r.previous.as_ref())
+                    .map(|a| a.release.clone())
+                else {
                     self.store
                         .update_gate_state(
                             &gate.gate_id,
@@ -858,11 +948,18 @@ impl EvalEngine {
         gate: PromotionGateRecord,
         shutdown: &CancellationToken,
     ) -> Result<()> {
+        // A first activation has no rollback target. Its guards execute before apply.
+        let pre_activation = gate.promoted_generation.is_none();
+        let aborted = if pre_activation {
+            PromotionGateState::Aborted
+        } else {
+            PromotionGateState::RollingBack
+        };
         if gate.abort_requested {
             self.store
                 .update_gate_state(
                     &gate.gate_id,
-                    PromotionGateState::RollingBack,
+                    aborted,
                     gate.abort_reason
                         .or_else(|| Some("aborted during guard_check".into())),
                 )
@@ -883,7 +980,7 @@ impl EvalEngine {
                     .and_then(|g| g.abort_reason)
                     .unwrap_or_else(|| "aborted during guard_check".into());
                 self.store
-                    .update_gate_state(&gate.gate_id, PromotionGateState::RollingBack, Some(reason))
+                    .update_gate_state(&gate.gate_id, aborted, Some(reason))
                     .await?;
             }
             return Ok(());
@@ -914,7 +1011,7 @@ impl EvalEngine {
                 self.store
                     .update_gate_state(
                         &gate.gate_id,
-                        PromotionGateState::RollingBack,
+                        aborted,
                         Some("aborted during guard_check".into()),
                     )
                     .await?;
@@ -951,7 +1048,7 @@ impl EvalEngine {
                         self.store
                             .update_gate_state(
                                 &gate.gate_id,
-                                PromotionGateState::RollingBack,
+                                aborted,
                                 Some("aborted during guard_check".into()),
                             )
                             .await?;
@@ -967,7 +1064,7 @@ impl EvalEngine {
             self.store
                 .update_gate_state(
                     &gate.gate_id,
-                    PromotionGateState::RollingBack,
+                    aborted,
                     Some("aborted during guard_check".into()),
                 )
                 .await?;
@@ -1005,9 +1102,22 @@ impl EvalEngine {
             self.store
                 .record_gate_guard_diagnosis(
                     &gate.gate_id,
-                    PromotionGateState::RollingBack,
+                    if pre_activation {
+                        PromotionGateState::Rejected
+                    } else {
+                        PromotionGateState::RollingBack
+                    },
                     &diag,
-                    Some("post-promotion guard_check failed; initiating rollback".into()),
+                    Some("guard_check failed".into()),
+                )
+                .await?;
+        } else if pre_activation {
+            self.store
+                .record_gate_guard_diagnosis(
+                    &gate.gate_id,
+                    PromotionGateState::Promoting,
+                    &diag,
+                    None,
                 )
                 .await?;
         } else if !self
@@ -1022,12 +1132,7 @@ impl EvalEngine {
                 .and_then(|g| g.abort_reason)
                 .unwrap_or_else(|| "aborted during guard_check".into());
             self.store
-                .record_gate_guard_diagnosis(
-                    &gate.gate_id,
-                    PromotionGateState::RollingBack,
-                    &diag,
-                    Some(reason),
-                )
+                .record_gate_guard_diagnosis(&gate.gate_id, aborted, &diag, Some(reason))
                 .await?;
         }
         Ok(())
@@ -1044,12 +1149,8 @@ impl EvalEngine {
         let req = record.request.clone();
         let candidate_bundle =
             load_release_for_system(ctx, &req.system, &req.candidate_release).await?;
-        let baseline_release = match &record.baseline_release {
-            Some(base) => Some(base.clone()),
-            None => current_active_release(ctx, &req.system)
-                .await?
-                .map(|a| a.release),
-        };
+        // None is the recorded single-arm comparison, including across restart.
+        let baseline_release = record.baseline_release.clone();
         let baseline_bundle = match &baseline_release {
             Some(base) => Some(load_release_for_system(ctx, &req.system, base).await?),
             None => None,
@@ -1397,7 +1498,7 @@ impl EvalEngine {
             .await?;
         let measured_wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let trace = extract_run_trace(
+        let mut trace = extract_run_trace(
             ctx.store(),
             &run_id,
             wait_outcome.execution.as_ref(),
@@ -1405,6 +1506,14 @@ impl EvalEngine {
         )
         .await?;
 
+        if let Some(contract) = &case.assertions.attached_exchange {
+            trace.attached_exchange_errors =
+                Some(crate::attached::verify(ctx.store(), &run_id, contract).await?);
+        }
+        if let Some(contract) = &case.assertions.read_fallback {
+            trace.read_fallback_passed =
+                Some(crate::read_fallback::verify(ctx.store(), &run_id, contract).await?);
+        }
         let verifier_outcome = if wait_outcome.timed_out {
             None
         } else if let Some(verifier_spec) = &case.verifier {
@@ -1581,8 +1690,26 @@ impl EvalEngine {
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                let _ = cancel_managed_run(ctx, run_id, &format!("eval-timeout-{run_id}")).await;
-                let exec_after = ctx.store().execution_record(run_id).await?;
+                cancel_managed_run(ctx, run_id, &format!("eval-timeout-{run_id}")).await?;
+                // Cancellation is a durable command. Give the worker time to publish its
+                // terminal state before snapshotting metrics and releasing the workspace.
+                let drain_until = tokio::time::Instant::now() + Duration::from_secs(5);
+                let exec_after = loop {
+                    run_watch.borrow_and_update();
+                    let record = ctx.store().execution_record(run_id).await?;
+                    if record.as_ref().is_none_or(|r| {
+                        !matches!(r.status.as_str(), "running" | "queued" | "paused")
+                    }) {
+                        break record;
+                    }
+                    tokio::select! {
+                        _ = host_stop.cancelled() => return Err(EvalError::Cancelled),
+                        _ = shutdown.cancelled() => return Err(EvalError::Cancelled),
+                        _ = self.engine_stop.cancelled() => return Err(EvalError::Cancelled),
+                        _ = tokio::time::sleep_until(drain_until) => break ctx.store().execution_record(run_id).await?,
+                        changed = run_watch.changed() => if changed.is_err() { break record; },
+                    }
+                };
                 return Ok(WaitRunOutcome {
                     execution: exec_after,
                     timed_out: true,
@@ -1735,7 +1862,7 @@ async fn cancel_managed_run(ctx: &KernelContext, run_id: &str, command_id: &str)
         thread_id: record.thread_id,
         agent: record.snapshot.name().into(),
     };
-    let _ = ctx.store().cancel(&address, command_id).await;
+    ctx.store().cancel(&address, command_id).await?;
     ctx.wake().notify_one();
     Ok(())
 }
@@ -2244,7 +2371,8 @@ pub fn compute_baseline_cache_key(
 ) -> String {
     let mut hasher = Sha256::new();
     for part in [
-        "nofy.eval.baseline_cache/v1",
+        "nofy.eval.baseline_cache/v2",
+        &crate::diagnosis::SCORING_VERSION.to_string(),
         baseline_release,
         program,
         suite_digest,

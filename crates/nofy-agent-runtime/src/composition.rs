@@ -88,6 +88,17 @@ pub(crate) enum ChildGroupReceipt {
     CompositionError { message: String },
 }
 impl ChildGroupReceipt {
+    pub(crate) fn can_settle(result: &Result<RunOutcome, Error>, context: &RunContext) -> bool {
+        match result {
+            Ok(RunOutcome::Completed { .. }) => true,
+            Ok(RunOutcome::Cancelled { .. } | RunOutcome::BudgetExceeded { .. }) => context
+                .capabilities
+                .get::<crate::tasks::AttachedCancellation>()
+                .is_some_and(|attached| attached.0.is_cancelled()),
+            Ok(RunOutcome::Paused { .. }) | Err(Error::Checkpoint(_)) => false,
+            Err(_) => true,
+        }
+    }
     pub(crate) fn from_result(result: &Result<RunOutcome, Error>) -> Result<Self, Error> {
         match result {
             Ok(outcome) => Ok(Self::Completed {
@@ -273,7 +284,7 @@ impl ToolDispatch for ChildAgent {
                     .into_result(),
                 Ok(crate::governance::GroupAdmission::Ready(held)) => {
                     let outcome = invoke_child(child.clone(), invocation, child_context.clone()).await;
-                    if matches!(&outcome, Ok(RunOutcome::Completed {..})) || (outcome.is_err() && !matches!(&outcome, Err(Error::Checkpoint(_)))) {
+                    if ChildGroupReceipt::can_settle(&outcome, &child_context) {
                         let receipt = ChildGroupReceipt::from_result(&outcome)
                             .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt", e.to_string()))?;
                         let receipt = crate::governance::BudgetReceipt { used: cost,

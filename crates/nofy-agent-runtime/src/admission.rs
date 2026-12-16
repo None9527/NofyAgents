@@ -60,7 +60,10 @@ pub(crate) mod marker {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedMarker>>> = OnceLock::new();
 
     #[cfg(test)]
-    static TEST_DISK_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        // Only the synchronous test that owns this marker opts into counting reads.
+        static TEST_DISK_READS: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+    }
 
     fn cache() -> &'static Mutex<HashMap<PathBuf, CachedMarker>> {
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -202,7 +205,13 @@ pub(crate) mod marker {
         }
         let expected = expected(policy)?;
         #[cfg(test)]
-        TEST_DISK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TEST_DISK_READS.with_borrow_mut(|tracked| {
+            if let Some((path, count)) = tracked
+                && path == &marker_path
+            {
+                *count += 1;
+            }
+        });
         let mut bytes = Vec::new();
         File::open(&marker_path)
             .map_err(|_| {
@@ -289,13 +298,14 @@ pub(crate) mod marker {
     mod cache_tests {
         use super::*;
         use crate::admission::tests::Policy;
-        use std::sync::atomic::Ordering;
 
         #[test]
         fn marker_cache_skips_disk_reads_and_fails_closed_on_tamper_or_removal() {
             let dir = tempfile::tempdir().unwrap();
             let storage = dir.path().join("runtime.sqlite");
             let marker_path = path(&storage);
+            TEST_DISK_READS.set(Some((marker_path.clone(), 0)));
+            let disk_reads = || TEST_DISK_READS.with_borrow(|entry| entry.as_ref().unwrap().1);
             let policy = Policy::default();
 
             install(&storage, &policy).unwrap();
@@ -304,11 +314,14 @@ pub(crate) mod marker {
             // Wait past the racy-clean quantization margin so metadata caching activates.
             std::thread::sleep(RACY_CLEAN_MARGIN + Duration::from_millis(20));
 
-            let reads_before_hit = TEST_DISK_READS.load(Ordering::SeqCst);
+            let reads_before_hit = disk_reads();
+            let independent = dir.path().join("other.sqlite");
+            install(&independent, &policy).unwrap();
+            check_full(&independent, Some(&policy)).unwrap();
             for _ in 0..8 {
                 check_required(&storage, Some(&policy)).unwrap();
             }
-            let reads_after_hit = TEST_DISK_READS.load(Ordering::SeqCst);
+            let reads_after_hit = disk_reads();
             assert_eq!(
                 reads_after_hit, reads_before_hit,
                 "cached marker checks must avoid reopening the file"
@@ -316,7 +329,7 @@ pub(crate) mod marker {
 
             // Startup full check always forces a disk read.
             check_full(&storage, Some(&policy)).unwrap();
-            assert_eq!(TEST_DISK_READS.load(Ordering::SeqCst), reads_after_hit + 1);
+            assert_eq!(disk_reads(), reads_after_hit + 1);
 
             // Wrong or missing policy always fails closed immediately.
             assert!(check_required(&storage, None).is_err());
@@ -338,13 +351,10 @@ pub(crate) mod marker {
             let mut perms = std::fs::metadata(&marker_path).unwrap().permissions();
             perms.set_readonly(true);
             std::fs::set_permissions(&marker_path, perms).unwrap();
-            let reads_before_perm = TEST_DISK_READS.load(Ordering::SeqCst);
+            let reads_before_perm = disk_reads();
             // Permission change invalidates the cached fingerprint and triggers a fresh disk read.
             check_required(&storage, Some(&policy)).unwrap();
-            assert_eq!(
-                TEST_DISK_READS.load(Ordering::SeqCst),
-                reads_before_perm + 1
-            );
+            assert_eq!(disk_reads(), reads_before_perm + 1);
 
             // Restore writable permissions so removal works on all platforms, then delete marker.
             let mut writable = std::fs::metadata(&marker_path).unwrap().permissions();

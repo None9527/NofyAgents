@@ -11,6 +11,10 @@ struct Selection {
 }
 #[async_trait]
 impl Policy for Selection {
+    fn exposes_tool(&self, name: &str) -> bool {
+        !self.names.contains(name) || self.policy.exposes_tool(name)
+    }
+
     async fn admit(
         &self,
         call: &ToolCall,
