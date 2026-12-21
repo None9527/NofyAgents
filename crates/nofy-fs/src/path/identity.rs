@@ -165,11 +165,11 @@ mod imp {
     use std::{fs::File, io, path::Path};
 
     pub(super) fn of_file(file: &File) -> io::Result<FileIdentity> {
-        super::windows::identity_of_file(file)
+        crate::path::windows::identity_of_file(file)
     }
 
     pub(super) fn of_path(path: &Path) -> io::Result<FileIdentity> {
-        super::windows::identity_of_path(path)
+        crate::path::windows::identity_of_path(path)
     }
 }
 

@@ -148,6 +148,7 @@ fn dependency_files_may_change_and_need_no_installer_or_content_lock() {
     assert!(config.preflight(private.path()).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn opened_dependency_is_pinned_and_aliases_cannot_expose_private_state() {
     use std::os::unix::fs::{MetadataExt, symlink};

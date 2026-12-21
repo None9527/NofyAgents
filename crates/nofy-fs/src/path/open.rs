@@ -91,7 +91,7 @@ mod imp {
     };
 
     pub(super) fn open(options: &OpenOptions, path: &Path, _nonblocking: bool) -> io::Result<File> {
-        super::windows::open_no_follow(options, path)
+        crate::path::windows::open_no_follow(options, path)
     }
 }
 
