@@ -1,6 +1,9 @@
 use super::*;
 #[tokio::test]
 async fn failed_receipt_commit_retains_admission_after_caller_cancellation() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let (_, mut command, mut policy) = fixture();
     policy.credential_ref = Some("MISSING".into());
     command.policy_digest = policy.digest().unwrap();
@@ -60,6 +63,9 @@ fn admission_exit_fixture() {
 }
 #[test]
 fn real_exit_between_image_and_receipt_commits_keeps_intent_and_repairs_by_exact_retry() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let (image, command, policy) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let store = SourceStore::open(&dir.path().join("sources")).unwrap();
@@ -131,6 +137,9 @@ fn fixture() -> (images::RuntimeImage, AcquireImage, SourcePolicy) {
 }
 #[test]
 fn source_signature_origin_and_path_invariants_are_strict() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let (_, command, policy) = fixture();
     command.attestation.verify(&policy).unwrap();
     let mut wrong = command.clone();
@@ -168,6 +177,9 @@ fn source_signature_origin_and_path_invariants_are_strict() {
 }
 #[test]
 fn source_cas_attempt_fences_revocation_replay_and_reopen_are_durable() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let (image, command, policy) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let store = SourceStore::open(dir.path()).unwrap();
@@ -210,6 +222,9 @@ fn source_cas_attempt_fences_revocation_replay_and_reopen_are_durable() {
 }
 #[test]
 fn bootstrap_does_not_undo_live_revocation_and_validates_batch_before_commit() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let (_, _, policy) = fixture();
     let dir = tempfile::tempdir().unwrap();
     let store = SourceStore::open(dir.path()).unwrap();

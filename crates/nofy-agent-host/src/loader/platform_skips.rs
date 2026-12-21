@@ -54,3 +54,23 @@ fn unit_fork_ownership_of_leases() {
         "the commit fence, memory control and catalog lock tests fork real children; Windows has no fork",
     );
 }
+
+pub(super) fn require_cache_maintenance() -> bool {
+    let available = nofy_sandbox::supports_cache_maintenance();
+    skip_unless(
+        available,
+        "cache maintenance",
+        "CacheLifecycle requires the Linux backend",
+    );
+    available
+}
+
+pub(super) fn require_runtime_image_fixture() -> bool {
+    let available = nofy_sandbox::supports_runtime_image_host();
+    skip_unless(
+        available,
+        "local runtime image fixture",
+        "fixture captures the Linux x86-64 dynamic loader",
+    );
+    available
+}

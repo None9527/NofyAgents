@@ -41,6 +41,9 @@ fn command(view: &CacheView, id: &str) -> CacheCommand {
 }
 #[test]
 fn independent_open_descriptions_and_hosts_protect_cache_use() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let (dir, loader) = populated();
     let other = Loader::open(dir.path()).unwrap();
     let first = ready(|| loader.cache.shared());
@@ -57,6 +60,9 @@ fn independent_open_descriptions_and_hosts_protect_cache_use() {
 }
 #[test]
 fn preview_cas_eviction_symlinks_replay_and_new_same_name_cache_are_safe() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let (dir, loader) = populated();
     let tree = loader.artifacts.materialize(&bundle()).unwrap();
     let outside = dir.path().join("outside");
@@ -97,6 +103,9 @@ fn preview_cas_eviction_symlinks_replay_and_new_same_name_cache_are_safe() {
 }
 #[test]
 fn receipt_retention_rejects_expired_operations_and_corruption_before_deleting() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let loader = Loader::open(dir.path()).unwrap();
     let old = command(&ready(|| loader.cache.inspect("", 8)), "empty");
@@ -142,6 +151,9 @@ fn cache_exit_fixture() {
 }
 #[test]
 fn real_exit_after_move_or_purge_resumes_without_deleting_recreated_cache() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     for (mode, code) in [("move", 97), ("purge", 98)] {
         let (dir, loader) = populated();
         let view = ready(|| loader.cache.inspect("", 8));

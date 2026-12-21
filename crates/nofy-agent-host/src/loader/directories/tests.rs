@@ -83,14 +83,16 @@ fn retargeted_directory_symlink_fails_closed_at_preflight() {
     use std::os::unix::fs::symlink;
     let private = tempfile::tempdir().unwrap();
     let public = tempfile::tempdir().unwrap();
-    let root = public.path().join("project");
+    let public_root = public.path().canonicalize().unwrap();
+    let private_root = private.path().canonicalize().unwrap();
+    let root = public_root.join("project");
     std::fs::create_dir(&root).unwrap();
     let grant = Grant {
         path: root.clone(),
         access: Access::ReadWrite,
     };
-    grant.preflight(private.path()).unwrap();
-    std::fs::rename(&root, public.path().join("moved")).unwrap();
-    symlink(private.path(), &root).unwrap();
-    assert!(grant.preflight(private.path()).is_err());
+    grant.preflight(&private_root).unwrap();
+    std::fs::rename(&root, public_root.join("moved")).unwrap();
+    symlink(&private_root, &root).unwrap();
+    assert!(grant.preflight(&private_root).is_err());
 }

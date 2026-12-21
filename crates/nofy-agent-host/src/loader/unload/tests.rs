@@ -101,6 +101,9 @@ async fn inherited_admission_only_proves_existing_keys_without_dependency_io() {
 }
 #[tokio::test]
 async fn canonical_artifact_and_cache_unload_replay_preserves_exact_readmission() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     let artifact = bundle();
@@ -134,6 +137,9 @@ async fn canonical_artifact_and_cache_unload_replay_preserves_exact_readmission(
 
 #[tokio::test]
 async fn real_images_reclaim_object_and_tree_private_bytes() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     let image = images::RuntimeImage::capture(serde_json::from_value(json!({"id":"unload-loader","executable":"bin/loader","files":{"bin/loader":"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"}})).unwrap()).unwrap();
@@ -157,6 +163,9 @@ async fn real_images_reclaim_object_and_tree_private_bytes() {
 
 #[tokio::test]
 async fn reference_drift_and_physical_drift_reject_without_deletion_or_revision_change() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     let artifact = bundle();
@@ -245,6 +254,9 @@ async fn reference_drift_and_physical_drift_reject_without_deletion_or_revision_
 
 #[tokio::test]
 async fn legacy_opaque_state_does_not_become_a_deletion_permission() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     use nofy_agent_runtime::{Checkpoint, Checkpointer, durable::SqliteStore};
     let dir = tempfile::tempdir().unwrap();
     SqliteStore::open(&dir.path().join("runtime.sqlite"))
@@ -333,6 +345,9 @@ fn exit_child(root: &Path, mode: &str, command: &UnloadCommand, code: i32) {
 }
 #[tokio::test]
 async fn real_exit_pending_blocks_admission_and_boot_recovery_preserves_recreated_sources() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     for (mode, code) in [("move", 97), ("purge", 98)] {
         let dir = tempfile::tempdir().unwrap();
         let host = ready(dir.path()).await;
@@ -390,6 +405,9 @@ async fn real_exit_pending_blocks_admission_and_boot_recovery_preserves_recreate
 
 #[tokio::test]
 async fn expired_receipts_cannot_delete_readmitted_objects_and_v1_bootstrap_is_bounded() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     let mut first = None;
@@ -435,6 +453,9 @@ async fn expired_receipts_cannot_delete_readmitted_objects_and_v1_bootstrap_is_b
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_callers_keep_actual_maintenance_and_management_permits_until_completion() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut host = ready(dir.path()).await;
     let digest = host.loader.artifacts.put(bundle()).unwrap().digest;
@@ -481,6 +502,9 @@ async fn cancelled_callers_keep_actual_maintenance_and_management_permits_until_
 
 #[tokio::test]
 async fn v1_cache_pending_can_still_reopen_and_use_its_original_recovery_api() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     host.loader.artifacts.materialize(&bundle()).unwrap();
@@ -531,6 +555,9 @@ async fn v1_cache_pending_can_still_reopen_and_use_its_original_recovery_api() {
 
 #[tokio::test]
 async fn unload_rejects_replaced_roots_and_never_follows_cache_symlinks() {
+    if !crate::loader::platform_skips::require_cache_maintenance() {
+        return;
+    }
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;

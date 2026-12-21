@@ -613,19 +613,30 @@ pub fn validate_safe_runtime_path(path: &Path, private_root: &Path) -> Result<Pa
     nofy_sandbox::fs_util::check_protected_runtime_history(private_root, &canon)
         .map_err(|e| EvalError::Invalid(format!("protected runtime history path: {e}")))?;
 
-    let fs_root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    let fs_root = canon
+        .ancestors()
+        .last()
+        .ok_or_else(|| EvalError::Invalid("verifier host path has no filesystem root".into()))?;
     if canon == fs_root {
         return Err(EvalError::Invalid(
             "verifier host path cannot be filesystem root".into(),
         ));
     }
+    // Check both spellings. On macOS, for example, /etc resolves to
+    // /private/etc, so checking only the resolved request against /etc misses it.
+    let intersects = |candidate: &Path, denied: &Path| {
+        nofy_fs::path::starts_with(candidate, denied)
+            || nofy_fs::path::starts_with(denied, candidate)
+    };
     for sensitive in [
         "etc", "home", "root", "var", "proc", "sys", "dev", "run", "tmp", "boot", "mnt", "media",
         "srv",
     ] {
         let denied = fs_root.join(sensitive);
-        if nofy_fs::path::starts_with(&canon, &denied)
-            || nofy_fs::path::starts_with(&denied, &canon)
+        if intersects(path, &denied)
+            || intersects(&canon, &denied)
+            || std::fs::canonicalize(&denied)
+                .is_ok_and(|resolved_denied| intersects(&canon, &resolved_denied))
         {
             return Err(EvalError::Invalid(format!(
                 "verifier host path `{}` targets a sensitive host directory",
@@ -1418,6 +1429,11 @@ mod tests {
                 assert!(
                     validate_safe_runtime_path(Path::new(denied), &priv_root).is_err(),
                     "{denied} must be rejected"
+                );
+                let canonical = std::fs::canonicalize(denied).unwrap();
+                assert!(
+                    validate_safe_runtime_path(&canonical, &priv_root).is_err(),
+                    "canonical form {canonical:?} must be rejected"
                 );
             }
         }
