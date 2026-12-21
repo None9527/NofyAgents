@@ -1673,7 +1673,6 @@ dependencies = [
  "nofy-tool",
  "reqwest 0.12.24",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1853,6 +1852,7 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "libc",
+ "rustix",
  "tempfile",
  "windows-sys 0.59.0",
 ]

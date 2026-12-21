@@ -878,12 +878,14 @@ async fn handle_cgroup_recover(_state: &Arc<DaemonState>) -> DaemonResponse {
     DaemonResponse::Ok
 }
 
+#[cfg(unix)]
 enum ClientWatch {
     Cancelled,
     Disconnected,
     LeaseExpired,
 }
 
+#[cfg(unix)]
 async fn watch_client_stream(
     reader: &mut tokio::net::unix::OwnedReadHalf,
     lease_ttl: Duration,
@@ -1203,7 +1205,7 @@ async fn handle_process_tree(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 #[allow(clippy::too_many_arguments)]
 async fn handle_process_tree(
     _state: &Arc<DaemonState>,

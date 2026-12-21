@@ -20,12 +20,14 @@
 //! Not here: package paths (always POSIX relative, whatever the host) and JSON
 //! Pointers (which start with `/` as protocol syntax). Neither is a host path.
 
+mod beneath;
 mod identity;
 mod open;
 mod syntax;
 #[cfg(windows)]
 mod windows;
 
+pub use beneath::open_single_link_file_beneath;
 pub use identity::{FileIdentity, FileKind, Timestamp};
 pub use open::{open_no_follow, open_no_follow_nonblocking, pinned_executable_path};
 pub use syntax::{

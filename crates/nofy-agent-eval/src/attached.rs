@@ -34,7 +34,7 @@ impl Exchange {
         }
         let (id, result) = match &env.event {
             RunEvent::ModelStarted { step } if parent => {
-                self.turn = *step as usize;
+                self.turn = *step;
                 return;
             }
             RunEvent::ToolStarted { call } | RunEvent::ToolResumed { call } => {

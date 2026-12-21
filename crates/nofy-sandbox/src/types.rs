@@ -970,3 +970,37 @@ pub fn redact_secrets(stderr: &[u8], truncated: bool, env: &BTreeMap<String, Str
     }
     String::from_utf8_lossy(&redacted).into_owned()
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opened_dependency_is_pinned_and_aliases_cannot_expose_private_state() {
+    use super::LocalMount as Mount;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let private = tempfile::tempdir().unwrap();
+    let public = tempfile::tempdir().unwrap();
+    let path = public.path().join("dependency");
+    let alias = public.path().join("alias");
+    std::fs::write(&path, b"user module").unwrap();
+    let mount = Mount {
+        path: alias.clone(),
+        execute: false,
+    };
+    symlink(&path, &alias).unwrap();
+    let pinned = mount.open(private.path()).unwrap();
+    let inode = pinned.metadata().unwrap().ino();
+    std::fs::remove_file(&alias).unwrap();
+    symlink(private.path(), &alias).unwrap();
+    assert!(mount.open(private.path()).is_err());
+    assert_eq!(pinned.metadata().unwrap().ino(), inode);
+    let pipe = public.path().join("pipe");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(
+        Mount {
+            path: pipe,
+            execute: false
+        }
+        .open(private.path())
+        .is_err()
+    );
+}
