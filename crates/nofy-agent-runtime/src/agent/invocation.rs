@@ -14,6 +14,7 @@ impl Agent {
         let mut budget_guard = None;
         let mut driver_started = false;
         let mut mailbox_cancel = None;
+        let lease_lost = context.capabilities.get::<crate::tasks::LeaseLost>();
         let inherited_board = context.capabilities.get::<crate::tasks::Board>();
         let mut task_owner = None;
         let mut task_scope = None;
@@ -57,6 +58,9 @@ impl Agent {
                 Ok::<(), Error>(())
             });
             services.restore(&mut context)?;
+            if let Some(lease_lost) = lease_lost {
+                context.capabilities.insert_arc(lease_lost);
+            }
             bound?;
             if let Some(journal) = model_journal {
                 context.capabilities.insert_arc(journal);

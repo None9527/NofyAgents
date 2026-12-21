@@ -366,7 +366,7 @@ impl RunSupervisor {
             )
             .await?;
         let cancel = tokio_util::sync::CancellationToken::new();
-        let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lease_lost = tokio_util::sync::CancellationToken::new();
         let result = self
             .run_leased(
                 &lease,
@@ -396,7 +396,7 @@ impl RunSupervisor {
         lease: &Lease,
         _prepared: PreparedAction,
         cancel: tokio_util::sync::CancellationToken,
-        lease_lost: Arc<std::sync::atomic::AtomicBool>,
+        lease_lost: tokio_util::sync::CancellationToken,
     ) -> Result<ManagedActionRecord, Error> {
         let id = record.action.command_id.clone();
         let check = lease.clone();
@@ -647,7 +647,7 @@ impl RunSupervisor {
                 (*result).map_err(|error| error.to_string())
             }
         };
-        if lease_lost.load(std::sync::atomic::Ordering::SeqCst) {
+        if lease_lost.is_cancelled() {
             return Err(Error::Checkpoint("lease fence lost or expired".into()));
         }
         let id = current.action.command_id.clone();

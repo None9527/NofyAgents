@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
@@ -104,7 +105,7 @@ impl RunSupervisor {
         &self,
         lease: &Lease,
         cancel: CancellationToken,
-        lease_lost: Arc<AtomicBool>,
+        lease_lost: CancellationToken,
         future: F,
     ) -> Result<T, Error>
     where
@@ -123,7 +124,7 @@ impl RunSupervisor {
         &self,
         lease: &Lease,
         cancel: CancellationToken,
-        lease_lost: Arc<AtomicBool>,
+        lease_lost: CancellationToken,
         drain_timeout: Duration,
         future: F,
     ) -> Result<T, Error>
@@ -168,7 +169,7 @@ impl RunSupervisor {
                         }
                     };
                     if let Some(error) = renew_error {
-                        lease_lost.store(true, Ordering::SeqCst);
+                        lease_lost.cancel();
                         cancel.cancel();
                         let _ = tokio::time::timeout(drain_timeout, &mut future).await;
                         return Err(error);
@@ -187,7 +188,7 @@ impl RunSupervisor {
     ) -> Result<RunOutcome, Error> {
         context.cancel = context.cancel.child_token();
         let cancel = context.cancel.clone();
-        let lease_lost = Arc::new(AtomicBool::new(false));
+        let lease_lost = CancellationToken::new();
         self.run_leased(lease, cancel, lease_lost.clone(), async {
             match self
                 .execute_leased_inner(compiled, input, context, lease, None, lease_lost)
@@ -208,7 +209,7 @@ impl RunSupervisor {
         context: RunContext,
         lease: &Lease,
         action_settler: ActionSettler,
-        lease_lost: Arc<AtomicBool>,
+        lease_lost: CancellationToken,
     ) -> Result<ManagedActionExecution, Error> {
         self.execute_leased_inner(
             compiled,
@@ -257,7 +258,7 @@ impl RunSupervisor {
         mut context: RunContext,
         lease: &Lease,
         action_settler: Option<ActionSettler>,
-        lease_lost: Arc<AtomicBool>,
+        lease_lost: CancellationToken,
     ) -> Result<ManagedActionExecution, Error> {
         let setup = async {
             let check = lease.clone();
@@ -382,13 +383,16 @@ impl RunSupervisor {
                     ))));
                 }
                 Err(error) => {
-                    if lease_lost.load(Ordering::SeqCst) {
+                    if lease_lost.is_cancelled() {
                         return Err(Error::Checkpoint("lease fence lost or expired".into()));
                     }
                     return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
                 }
             };
         context.cancel = context.cancel.child_token();
+        context
+            .capabilities
+            .insert(crate::tasks::LeaseLost(lease_lost.clone()));
         let guarded = Arc::new(self.store.guarded(lease));
         context
             .capabilities
@@ -443,7 +447,7 @@ impl RunSupervisor {
         }
         .await;
         if let Err(error) = accepted {
-            if lease_lost.load(Ordering::SeqCst) {
+            if lease_lost.is_cancelled() {
                 return Err(Error::Checkpoint("lease fence lost or expired".into()));
             }
             if let Some(previous) = previous_record {
@@ -481,7 +485,7 @@ impl RunSupervisor {
             .invoke(input, context)
             .await;
         let flush_result = crate::events::EventSink::flush(event_sink.as_ref()).await;
-        if lease_lost.load(Ordering::SeqCst) {
+        if lease_lost.is_cancelled() {
             return Err(Error::Checkpoint("lease fence lost or expired".into()));
         }
         let result = match (result, flush_result) {
@@ -568,7 +572,7 @@ mod tests {
             .await
             .unwrap();
         let cancel = CancellationToken::new();
-        let lease_lost = Arc::new(AtomicBool::new(false));
+        let lease_lost = CancellationToken::new();
         let cleaned_up = Arc::new(AtomicBool::new(false));
         let started = Arc::new(tokio::sync::Notify::new());
         let cancel_inner = cancel.clone();
@@ -600,7 +604,7 @@ mod tests {
             matches!(outcome, Err(Error::Checkpoint(ref msg)) if msg.contains("lease fence lost or expired")),
             "{outcome:?}"
         );
-        assert!(lease_lost.load(Ordering::SeqCst));
+        assert!(lease_lost.is_cancelled());
         assert!(cleaned_up.load(Ordering::SeqCst));
 
         // 2. Unresponsive future is bounded by the drain timeout and still returns lease loss.
@@ -610,7 +614,7 @@ mod tests {
             .await
             .unwrap();
         let cancel2 = CancellationToken::new();
-        let lease_lost2 = Arc::new(AtomicBool::new(false));
+        let lease_lost2 = CancellationToken::new();
         let started2 = Arc::new(tokio::sync::Notify::new());
         let started2_inner = started2.clone();
         let clock_trigger2 = clock.clone();
@@ -636,7 +640,7 @@ mod tests {
             matches!(outcome2, Err(Error::Checkpoint(ref msg)) if msg.contains("lease fence lost or expired")),
             "{outcome2:?}"
         );
-        assert!(lease_lost2.load(Ordering::SeqCst));
+        assert!(lease_lost2.is_cancelled());
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

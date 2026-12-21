@@ -30,6 +30,9 @@ pub struct Drivers(pub ToolCatalog);
 /// Cancellation of this attached task ends its lifetime in the owner's journal.
 #[derive(Clone)]
 pub(crate) struct AttachedCancellation(pub CancellationToken);
+/// A lost supervisor fence is not an ordinary user cancellation.
+#[derive(Clone)]
+pub(crate) struct LeaseLost(pub CancellationToken);
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     tasks: BTreeMap<String, Task>,
@@ -71,6 +74,7 @@ pub(crate) struct Owner {
     tasks: Mutex<JoinSet<()>>,
     cancels: Mutex<BTreeMap<String, CancellationToken>>,
     parent_cancel: CancellationToken,
+    lease_lost: Option<Arc<LeaseLost>>,
     failure: Arc<Mutex<Option<String>>>,
 }
 impl Owner {
@@ -82,12 +86,26 @@ impl Owner {
         if self.parent_cancel.is_cancelled() {
             // Children already received the cancellation. Let their terminal budget
             // receipts and journal writes finish before releasing the root lease.
-            let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while tasks.join_next().await.is_some() {}
-            })
-            .await;
-            if drained.is_ok() {
-                return;
+            let lease_lost = async {
+                if let Some(lease) = &self.lease_lost {
+                    lease.0.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                // Once fenced, a child cannot persist new receipts. Abort and
+                // join owned children rather than spending the outer drain
+                // deadline waiting for a cooperative receipt.
+                _ = lease_lost => {}
+                drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while tasks.join_next().await.is_some() {}
+                }) => {
+                    if drained.is_ok() {
+                        return;
+                    }
+                }
             }
         }
         tasks.shutdown().await;
@@ -123,6 +141,7 @@ impl Scope {
             tasks: Mutex::new(JoinSet::new()),
             cancels: Mutex::new(BTreeMap::new()),
             parent_cancel: context.cancel.clone(),
+            lease_lost: context.capabilities.get(),
             failure: Arc::new(Mutex::new(None)),
         });
         let mut drivers = context

@@ -297,10 +297,13 @@ where
             "kind": "uncertain_tool", "call_id": call.id, "operation_id": operation_id
         })));
     }
-    if run.cancel.is_cancelled() && !resumable && !read_only && !held.is_empty() {
+    if run.cancel.is_cancelled() && !resumable && !read_only {
         // A transport abandoning its wait cannot acknowledge a remote write.
         let unconfirmed = match &result {
-            Err(_) => matches!(error_code, Some("cancelled" | "stream_no_terminal")),
+            Err(_) => matches!(
+                error_code,
+                Some("cancelled" | "effect_unknown" | "stream_no_terminal")
+            ),
             Ok(output) => {
                 output
                     .value
@@ -311,8 +314,8 @@ where
             }
         };
         if unconfirmed {
-            // Preserve the cancellation cursor. The dispatched reservation fences
-            // replay until recovery obtains a matching external receipt.
+            // Keep the in-flight checkpoint (and any reservation) until
+            // recovery obtains a matching external receipt.
             return Err(runtime::cancellation(&run));
         }
     }

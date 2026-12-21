@@ -332,7 +332,11 @@ async fn dim3_05_tool_batch_cancel_and_resume_after_cancel() {
     };
     let cursor = env.store.cancel(&addr, "cancel-batch").await.unwrap();
     let cancelled = worker.await.unwrap().unwrap().unwrap();
-    assert!(matches!(cancelled, RunOutcome::Cancelled { .. }));
+    assert!(
+        matches!(cancelled, RunOutcome::Cancelled { ref state }
+        if state.in_flight.as_ref().is_some_and(|call| call.id == "c2")),
+        "{cancelled:?}"
+    );
     assert_eq!(calls1.load(Ordering::SeqCst), 1);
     assert_eq!(calls2.load(Ordering::SeqCst), 1);
 
