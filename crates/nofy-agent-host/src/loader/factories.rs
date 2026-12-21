@@ -1001,7 +1001,14 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert_eq!(error.kind, nofy_tool::runtime::ToolErrorKind::Custom);
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details["code"].as_str()),
+            Some("process_not_started")
+        );
         assert_eq!(
             std::fs::read_dir(dir.path().join("loader/images/trees"))
                 .unwrap()

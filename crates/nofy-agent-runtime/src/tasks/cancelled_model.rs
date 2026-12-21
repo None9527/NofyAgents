@@ -38,11 +38,11 @@ impl SqliteStore {
                 continue;
             };
             if cp.composition != child.composition
-                || !cp
+                || cp
                     .state
                     .pending_model
                     .as_ref()
-                    .is_some_and(|p| p.operation_id == target.ticket.request.operation_id)
+                    .is_none_or(|p| p.operation_id != target.ticket.request.operation_id)
             {
                 continue;
             }

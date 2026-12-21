@@ -272,11 +272,13 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
     let worker_stop = stop.clone();
     let worker_host = host.clone();
     let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
+    let mut expected_lookup_by_request = Vec::new();
     for (id, allowed, limit, status) in [
         ("floor-denied", false, 4, "completed"),
         ("approved-child", true, 4, "completed"),
         ("limited-child", true, 3, "budget_exceeded"),
     ] {
+        let first_request = requests.lock().unwrap().len();
         let source = system(&provider.url, &service.url, allowed, limit);
         let compiled = host
             .control()
@@ -392,9 +394,13 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
                 summary.used
             );
         }
+        let request_count = requests.lock().unwrap().len() - first_request;
+        assert_eq!(request_count as u64, limit);
+        expected_lookup_by_request.extend(std::iter::repeat_n(allowed, request_count));
     }
     let requests = requests.lock().unwrap().clone();
-    for request in requests {
+    assert_eq!(requests.len(), expected_lookup_by_request.len());
+    for (request, allow_lookup) in requests.into_iter().zip(expected_lookup_by_request) {
         let child = request["model"] == "skill-model";
         assert_eq!(
             request["temperature"],
@@ -404,13 +410,24 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
             request["reasoning_effort"],
             if child { "high" } else { "low" }
         );
-        let names = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["function"]["name"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(names, if child { vec!["lookup"] } else { vec!["skill"] });
+        let expected: &[&str] = match (child, allow_lookup) {
+            (true, true) => &["lookup"],
+            (true, false) => &[],
+            (false, _) => &["skill"],
+        };
+        let names = match request.get("tools") {
+            None => Vec::new(),
+            Some(tools) => tools
+                .as_array()
+                .expect("tools must be an array when present")
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+        };
+        assert_eq!(
+            names, expected,
+            "child={child}, allow_lookup={allow_lookup}"
+        );
         if child {
             assert!(
                 request["messages"][0]["content"]
