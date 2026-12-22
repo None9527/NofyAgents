@@ -67,7 +67,10 @@ fn preview_cas_eviction_symlinks_replay_and_new_same_name_cache_are_safe() {
     let tree = loader.artifacts.materialize(&bundle()).unwrap();
     let outside = dir.path().join("outside");
     std::fs::write(&outside, b"keep").unwrap();
-    std::os::unix::fs::symlink(&outside, tree.join("external-link")).unwrap();
+    assert!(crate::loader::test_links::file_symlink(
+        &outside,
+        &tree.join("external-link")
+    ));
     let view = ready(|| loader.cache.inspect("", 1));
     assert!(tree.exists());
     let mut request = command(&view, "collect");
@@ -205,21 +208,32 @@ fn real_exit_after_move_or_purge_resumes_without_deleting_recreated_cache() {
 #[test]
 fn cache_root_replacement_and_invalid_input_never_walk_outside() {
     let (dir, loader) = populated();
-    assert!(loader.cache.inspect("../outside", 8).is_err());
-    assert!(loader.cache.inspect("", 17).is_err());
+    // Check inventory itself: on platforms without a maintenance lease,
+    // inspect() would otherwise refuse before reaching these assertions.
+    assert_eq!(loader.cache.plan("", 8).unwrap().entries.len(), 1);
+    assert!(loader.cache.plan("../outside", 8).is_err());
+    assert!(loader.cache.plan("", 17).is_err());
     let root = &loader.cache.caches[&CacheKind::Image];
     std::fs::remove_dir(root).unwrap();
     let outside = dir.path().join("outside-tree");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("protected"), b"keep").unwrap();
-    std::os::unix::fs::symlink(&outside, root).unwrap();
+    if !crate::loader::test_links::directory_symlink(&outside, root) {
+        return;
+    }
+    assert!(matches!(
+        loader.cache.plan("", 8),
+        Err(HostError::Invalid(ref message)) if message.contains("cache root identity changed")
+    ));
     assert!(loader.cache.inspect("", 8).is_err());
     assert_eq!(std::fs::read(outside.join("protected")).unwrap(), b"keep");
 }
 
-#[cfg(target_arch = "x86_64")]
 #[test]
 fn real_image_quarantine_remains_in_quota_until_interrupted_collection_resumes() {
+    if !crate::loader::platform_skips::require_runtime_image_fixture() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let loader = Loader::open(dir.path()).unwrap();
     let image=images::RuntimeImage::capture(serde_json::from_value(serde_json::json!({"id":"quota","executable":"bin/loader","files":{"bin/loader":"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"}})).unwrap()).unwrap();

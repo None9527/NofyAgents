@@ -1,6 +1,8 @@
 use super::*;
+use crate::loader::test_links::file_symlink;
 use crate::loader::{admission::LoaderAdmission, factories::*};
 use nofy_agent_runtime::{admission::CommitAdmission, registry::*};
+use nofy_test_support::canonical_tempdir;
 use serde_json::{Value, json};
 
 fn declaration(program: &Path, root: &Path) -> Value {
@@ -9,13 +11,14 @@ fn declaration(program: &Path, root: &Path) -> Value {
 
 #[test]
 fn local_environment_build_is_pure_for_both_execution_factories() {
-    let private = tempfile::tempdir().unwrap();
+    let private = canonical_tempdir().unwrap();
     let loader = Loader::open(private.path()).unwrap();
-    loader.set_helper(Path::new("/usr/bin/true")).unwrap();
-    let value = declaration(
-        Path::new("/not-installed/bin/runtime"),
-        Path::new("/not-installed"),
-    );
+    let public = canonical_tempdir().unwrap();
+    let helper = public.path().join("helper");
+    std::fs::write(&helper, b"unused helper fixture").unwrap();
+    loader.set_helper(&helper).unwrap();
+    let absent = public.path().join("not-installed");
+    let value = declaration(&absent.join("bin").join("runtime"), &absent);
     let environment = LocalEnvironmentFactory(loader.clone())
         .build(&value, &Default::default())
         .unwrap();
@@ -73,8 +76,11 @@ fn local_environment_build_is_pure_for_both_execution_factories() {
 
 #[test]
 fn normalized_paths_and_explicit_execution_are_required_not_versions_or_hashes() {
-    let private = tempfile::tempdir().unwrap();
-    let base = declaration(Path::new("/usr/bin/true"), Path::new("/usr"));
+    let private = canonical_tempdir().unwrap();
+    let public = canonical_tempdir().unwrap();
+    let program = public.path().join("runtime");
+    std::fs::write(&program, b"runtime fixture").unwrap();
+    let base = declaration(&program, public.path());
     config(&base, private.path())
         .unwrap()
         .preflight(private.path())
@@ -95,7 +101,10 @@ fn normalized_paths_and_explicit_execution_are_required_not_versions_or_hashes()
         value["paths"][0]["path"] = json!(path);
         assert!(config(&value, private.path()).is_err(), "{path}");
     }
-    for extra in [json!({"path":"/usr"}), json!({"path":"/usr/lib"})] {
+    for extra in [
+        json!({"path":public.path()}),
+        json!({"path":public.path().join("lib")}),
+    ] {
         let mut value = base.clone();
         value["paths"].as_array_mut().unwrap().push(extra);
         assert!(config(&value, private.path()).is_err());
@@ -122,11 +131,14 @@ fn normalized_paths_and_explicit_execution_are_required_not_versions_or_hashes()
 
 #[test]
 fn dependency_files_may_change_and_need_no_installer_or_content_lock() {
-    let private = tempfile::tempdir().unwrap();
-    let public = tempfile::tempdir().unwrap();
+    let private = canonical_tempdir().unwrap();
+    let public = canonical_tempdir().unwrap();
     let dependency = public.path().join("user-package.py");
     std::fs::write(&dependency, b"first user-installed version").unwrap();
-    let mut value = declaration(Path::new("/usr/bin/true"), Path::new("/usr"));
+    let installed = canonical_tempdir().unwrap();
+    let program = installed.path().join("runtime");
+    std::fs::write(&program, b"runtime fixture").unwrap();
+    let mut value = declaration(&program, installed.path());
     value["paths"]
         .as_array_mut()
         .unwrap()
@@ -150,12 +162,11 @@ fn dependency_files_may_change_and_need_no_installer_or_content_lock() {
 
 #[test]
 fn missing_environment_blocks_new_authority_not_receipts_and_inheritance_is_exact() {
-    let private = tempfile::tempdir().unwrap();
+    let private = canonical_tempdir().unwrap();
     let loader = Loader::open(private.path()).unwrap();
-    let value = declaration(
-        Path::new("/not-installed/bin/runtime"),
-        Path::new("/not-installed"),
-    );
+    let public = canonical_tempdir().unwrap();
+    let absent = public.path().join("not-installed");
+    let value = declaration(&absent.join("bin").join("runtime"), &absent);
     let mut module: ModuleDefinition = serde_json::from_value(json!({
         "reference":{"id":"local","version":"1"},"factory":FACTORY,"config":value}))
     .unwrap();
@@ -183,25 +194,27 @@ fn missing_environment_blocks_new_authority_not_receipts_and_inheritance_is_exac
 
 #[test]
 fn an_executable_symlink_cannot_escape_its_execution_roots() {
-    use std::os::unix::fs::symlink;
-    let private = tempfile::tempdir().unwrap();
-    let public = tempfile::tempdir().unwrap();
+    let private = canonical_tempdir().unwrap();
+    let public = canonical_tempdir().unwrap();
+    let other = canonical_tempdir().unwrap();
     let program = public.path().join("program");
-    symlink("/usr/bin/true", &program).unwrap();
+    let external = other.path().join("external");
+    std::fs::write(&external, b"external runtime").unwrap();
+    std::fs::write(&program, b"local runtime").unwrap();
     let value = declaration(&program, public.path());
-    assert!(
-        config(&value, private.path())
-            .unwrap()
-            .preflight(private.path())
-            .is_err()
-    );
+    let config = config(&value, private.path()).unwrap();
+    config.preflight(private.path()).unwrap();
     std::fs::remove_file(&program).unwrap();
-    symlink(private.path().join("secret"), &program).unwrap();
-    std::fs::write(private.path().join("secret"), b"not a runtime").unwrap();
-    assert!(
-        config(&value, private.path())
-            .unwrap()
-            .preflight(private.path())
-            .is_err()
-    );
+    if !file_symlink(&external, &program) {
+        return;
+    }
+    assert!(matches!(
+        config.preflight(private.path()),
+        Err(HostError::Invalid(ref message)) if message.contains("resolves outside its execution grants")
+    ));
+    std::fs::remove_file(&program).unwrap();
+    let secret = private.path().join("secret");
+    std::fs::write(&secret, b"not a runtime").unwrap();
+    assert!(file_symlink(&secret, &program));
+    assert!(config.preflight(private.path()).is_err());
 }

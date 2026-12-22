@@ -558,7 +558,6 @@ async fn unload_rejects_replaced_roots_and_never_follows_cache_symlinks() {
     if !crate::loader::platform_skips::require_cache_maintenance() {
         return;
     }
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
     let artifact = bundle();
@@ -567,7 +566,10 @@ async fn unload_rejects_replaced_roots_and_never_follows_cache_symlinks() {
     let sentinel = outside.path().join("sentinel");
     std::fs::write(&sentinel, b"must survive").unwrap();
     let tree = dir.path().join("loader/artifacts/trees").join(&digest);
-    symlink(outside.path(), &tree).unwrap();
+    assert!(crate::loader::test_links::directory_symlink(
+        outside.path(),
+        &tree
+    ));
     let plan = host
         .plan_unload(UnloadRequest {
             objects: vec![ObjectKey::Artifact {
@@ -585,7 +587,10 @@ async fn unload_rejects_replaced_roots_and_never_follows_cache_symlinks() {
     let objects = dir.path().join("loader/artifacts/objects");
     let saved = dir.path().join("saved-objects");
     std::fs::rename(&objects, &saved).unwrap();
-    symlink(outside.path(), &objects).unwrap();
+    assert!(crate::loader::test_links::directory_symlink(
+        outside.path(),
+        &objects
+    ));
     assert!(
         host.plan_unload(UnloadRequest {
             objects: vec![ObjectKey::Artifact {

@@ -22,6 +22,8 @@ pub(crate) mod runtime_history;
 pub mod scopes;
 pub mod sources;
 mod storage;
+#[cfg(test)]
+mod test_links;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod unload;
