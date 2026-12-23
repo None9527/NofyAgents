@@ -1,5 +1,8 @@
 //! Unified idempotent `RunCommand` execution over `agent_runtime_commands`.
 use super::*;
+use crate::runtime_contract::{
+    ApprovalLifecycle, BudgetAmendTarget, BudgetAmendment, BudgetLifecycle, RunLifecycle,
+};
 
 const MANAGED_ACTION_CAPACITY: u64 = 32_768;
 const MANAGED_ACTION_PRUNE_BATCH: i64 = 512;
@@ -443,14 +446,7 @@ impl RunSupervisor {
                     super::super::replay::cached_outcome(root, &job.submission, &job.digest)?;
                 return Ok(Err(outcome));
             }
-            let check = lease.clone();
-            let clock = self.store.clock.clone();
-            self.store
-                .transaction(move |tx| {
-                    check_lease(tx, &check, clock.now_ms())?;
-                    ensure_thread_open(tx, &check.key)
-                })
-                .await?;
+            self.store.validate_open_thread(lease).await?;
             let input = match &current.action.command {
                 RunCommand::Abandon { .. } => {
                     return Err(Error::Checkpoint(
@@ -484,33 +480,25 @@ impl RunSupervisor {
                             ));
                         }
                     }
-                    let run_id = current.action.run_id.clone();
-                    let command_id = current.action.command_id.clone();
-                    let requested_limits = limits.clone();
-                    let check = lease.clone();
-                    let clock = self.store.clock.clone();
                     self.store
-                        .transaction(move |tx| {
-                            let now = clock.now_ms();
-                            check_lease(tx, &check, now)?;
-                            ensure_thread_open(tx, &check.key)?;
-                            let ledger_root = sessions::budget_root(tx, &run_id, &check.key)?;
-                            for profile in &targets {
-                                let scope = crate::governance::BudgetScope {
-                                    root_run_id: ledger_root.clone(),
-                                    identity: profile.ledger_identity().to_owned(),
-                                };
-                                crate::governance::amend_in_transaction(
-                                    tx,
-                                    &scope,
-                                    profile.ceilings(),
-                                    &requested_limits,
-                                    &command_id,
-                                    now,
-                                )?;
-                            }
-                            Ok(())
-                        })
+                        .amend_managed_budget(
+                            lease,
+                            BudgetAmendment {
+                                run_id: current.action.run_id.clone(),
+                                command_id: current.action.command_id.clone(),
+                                profile_identity: profile_identity.clone(),
+                                requested_limits: limits.clone(),
+                                targets: targets
+                                    .iter()
+                                    .map(|profile| BudgetAmendTarget {
+                                        profile_identity: profile.identity().to_owned(),
+                                        ledger_identity: profile.ledger_identity().to_owned(),
+                                        authority_identity: storage_id.clone(),
+                                        ceilings: profile.ceilings().clone(),
+                                    })
+                                    .collect(),
+                            },
+                        )
                         .await?;
                     RunInput::resume()
                 }
@@ -519,19 +507,15 @@ impl RunSupervisor {
                     allow,
                     scope,
                 } => {
-                    let belongs = request.run_id == current.action.run_id
-                        || self
-                            .store
-                            .children(&current.action.run_id)
-                            .await?
-                            .iter()
-                            .any(|child| child.run_id == request.run_id);
-                    if !belongs {
-                        return Err(Error::Checkpoint(
-                            "approval target does not belong to this root run".into(),
-                        ));
-                    }
-                    self.store.decide_scoped(request, *allow, *scope).await?;
+                    self.store
+                        .decide_fenced_approval(
+                            lease,
+                            &current.action.run_id,
+                            request,
+                            *allow,
+                            *scope,
+                        )
+                        .await?;
                     RunInput::resume()
                 }
                 RunCommand::ReconcileModel { receipt } => {
@@ -704,5 +688,51 @@ impl SqliteStore {
             settle_in_tx(tx, &action, &check, outcome)
         })
         .await
+    }
+}
+
+#[async_trait::async_trait]
+impl BudgetLifecycle for SqliteStore {
+    async fn amend_managed_budget(
+        &self,
+        proof: &Lease,
+        amendment: BudgetAmendment,
+    ) -> Result<(), Error> {
+        if amendment.targets.is_empty()
+            || amendment.targets.iter().any(|target| {
+                target.authority_identity != self.logical_identity()
+                    || amendment
+                        .profile_identity
+                        .as_ref()
+                        .is_some_and(|name| name != &target.profile_identity)
+            })
+        {
+            return Err(Error::Composition(
+                "budget amendment target authority or profile changed".into(),
+            ));
+        }
+        let check = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let now = clock.now_ms();
+            check_lease(tx,&check,now)?;
+            ensure_thread_open(tx,&check.key)?;
+            let current = read(tx,&amendment.command_id)?.ok_or_else(|| Error::Checkpoint("budget amendment command missing".into()))?;
+            let matches = matches!(&current.action.command, RunCommand::AmendBudget {limits,profile_identity}
+                if limits == &amendment.requested_limits && profile_identity == &amendment.profile_identity);
+            if current.finished || current.action.run_id != amendment.run_id || !matches {
+                return Err(Error::Checkpoint("budget amendment original command changed".into()));
+            }
+            let (_,_,saved,_) = load(tx,&amendment.run_id)?.ok_or_else(|| Error::Checkpoint("budget amendment job missing".into()))?;
+            if saved.submission.thread_key() != check.key {
+                return Err(Error::Checkpoint("budget amendment lease belongs to another thread".into()));
+            }
+            let ledger_root = sessions::budget_root(tx,&amendment.run_id,&check.key)?;
+            for profile in &amendment.targets {
+                let scope = crate::governance::BudgetScope {root_run_id: ledger_root.clone(), identity:profile.ledger_identity.clone()};
+                crate::governance::amend_in_transaction(tx,&scope,&profile.ceilings,&amendment.requested_limits,&amendment.command_id,now)?;
+            }
+            Ok(())
+        }).await
     }
 }

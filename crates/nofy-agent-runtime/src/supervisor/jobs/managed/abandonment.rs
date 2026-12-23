@@ -1,6 +1,7 @@
 //! Administrative termination preserves native evidence and seals the original
 //! namespace. It never restores a factory or manufactures a business outcome.
 use super::*;
+use crate::runtime_contract::RunLifecycle;
 
 #[cfg(test)]
 mod tests;
@@ -73,73 +74,9 @@ impl RunSupervisor {
                 self.ttl,
             )
             .await?;
-        let id = record.action.command_id.clone();
-        let check = lease.clone();
-        let clock = self.store.clock.clone();
         let result = self
             .store
-            .transaction(move |tx| {
-                check_lease(tx, &check, clock.now_ms())?;
-                let current = actions::read(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
-                if current.finished {
-                    return Ok(current);
-                }
-                let earlier: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM agent_runtime_commands
-                            WHERE scope = '' AND kind = 'abandon'
-                              AND run_id = ?1 AND sequence < ?2 AND result IS NULL
-                        )",
-                        params![current.action.run_id, current.sequence],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_error)?;
-                if earlier {
-                    return Err(Error::Checkpoint(
-                        "earlier administrative command is pending".into(),
-                    ));
-                }
-                tx.execute_batch("SAVEPOINT administrative_action")
-                    .map_err(db_error)?;
-                let outcome = apply(tx, &check, &current.action, clock.now_ms());
-                let result = match outcome {
-                    Ok(result) => {
-                        tx.execute_batch("RELEASE administrative_action")
-                            .map_err(db_error)?;
-                        result
-                    }
-                    Err(error) => {
-                        tx.execute_batch(
-                            "ROLLBACK TO administrative_action; RELEASE administrative_action",
-                        )
-                        .map_err(db_error)?;
-                        ActionResult {
-                            outcome: None,
-                            error: Some(error.to_string().chars().take(8192).collect()),
-                            abandonment: None,
-                        }
-                    }
-                };
-                check_lease(tx, &check, clock.now_ms())?;
-                let hash = actions::action_digest(&current.action)?;
-                let changed = tx
-                    .execute(
-                        "UPDATE agent_runtime_commands
-                         SET result = ?1
-                         WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL",
-                        params![serde_json::to_string(&result).map_err(db_error)?, id, hash],
-                    )
-                    .map_err(db_error)?;
-                if changed != 1 {
-                    return Err(Error::Checkpoint(
-                        "management command receipt changed".into(),
-                    ));
-                }
-                actions::read(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
-            })
+            .apply_administrative_action(&lease, &record.action.command_id)
             .await;
         let released = self.store.release(&lease).await;
         match result {
@@ -348,4 +285,86 @@ fn apply(
         error: None,
         abandonment: Some(receipt),
     })
+}
+
+impl SqliteStore {
+    pub(in crate::supervisor) async fn apply_administrative_action_native(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+    ) -> Result<ManagedActionRecord, Error> {
+        let id = command_id.to_owned();
+        let check = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &check, clock.now_ms())?;
+            let current = actions::read(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
+            let (_, _, saved, _) = load(tx, &current.action.run_id)?
+                .ok_or_else(|| Error::Checkpoint("administrative job missing".into()))?;
+            if saved.submission.thread_key() != check.key {
+                return Err(Error::Checkpoint(
+                    "administrative command lease belongs to another thread".into(),
+                ));
+            }
+            if current.finished {
+                return Ok(current);
+            }
+            let earlier: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                            SELECT 1 FROM agent_runtime_commands
+                            WHERE scope = '' AND kind = 'abandon'
+                              AND run_id = ?1 AND sequence < ?2 AND result IS NULL
+                        )",
+                    params![current.action.run_id, current.sequence],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if earlier {
+                return Err(Error::Checkpoint(
+                    "earlier administrative command is pending".into(),
+                ));
+            }
+            tx.execute_batch("SAVEPOINT administrative_action")
+                .map_err(db_error)?;
+            let outcome = apply(tx, &check, &current.action, clock.now_ms());
+            let result = match outcome {
+                Ok(result) => {
+                    tx.execute_batch("RELEASE administrative_action")
+                        .map_err(db_error)?;
+                    result
+                }
+                Err(error) => {
+                    tx.execute_batch(
+                        "ROLLBACK TO administrative_action; RELEASE administrative_action",
+                    )
+                    .map_err(db_error)?;
+                    ActionResult {
+                        outcome: None,
+                        error: Some(error.to_string().chars().take(8192).collect()),
+                        abandonment: None,
+                    }
+                }
+            };
+            check_lease(tx, &check, clock.now_ms())?;
+            let hash = actions::action_digest(&current.action)?;
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runtime_commands
+                         SET result = ?1
+                         WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL",
+                    params![serde_json::to_string(&result).map_err(db_error)?, id, hash],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err(Error::Checkpoint(
+                    "management command receipt changed".into(),
+                ));
+            }
+            actions::read(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
+        })
+        .await
+    }
 }

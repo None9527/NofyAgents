@@ -2,17 +2,8 @@
 //! before the job can dispatch.
 use super::*;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Intent {
-    pub session_id: String,
-    pub run_id: String,
-    pub job_digest: String,
-    pub policy_revision: u64,
-    pub policy: Option<policy::Frozen>,
-    pub input: policy::Input,
-    pub proposal: Option<policy::Proposal>,
-}
+pub(super) use crate::runtime_contract::SessionAdmissionIntent as Intent;
+use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::SessionPolicyEpoch;
 
@@ -33,8 +24,14 @@ pub(super) fn read_intent(
     let Some((hash, payload)) = row else {
         return Ok(None);
     };
-    let (Some(hash), Some(payload)) = (hash, payload) else {
-        return Ok(None);
+    let (hash, payload) = match (hash, payload) {
+        (None, None) => return Ok(None),
+        (Some(hash), Some(payload)) => (hash, payload),
+        _ => {
+            return Err(Error::Checkpoint(
+                "session admission metadata incomplete".into(),
+            ));
+        }
     };
     let intent: Intent = serde_json::from_str(&payload).map_err(db_error)?;
     if intent.run_id != run || content_digest(&intent)? != hash {
@@ -255,29 +252,14 @@ impl RunSupervisor {
         run: &str,
         registry: Option<&crate::registry::ModuleRegistry>,
     ) -> Result<(), Error> {
-        let id = run.to_owned();
-        let now = self.store.clock.now_ms();
-        let intent = self
-            .store
-            .transaction(move |tx| {
-                if let Some(intent) = read_intent(tx, &id)? {
-                    return Ok(Some(intent));
-                }
-                let Some((sequence, _, saved, _)) = load(tx, &id)? else {
-                    return Ok(None);
-                };
-                enqueue(tx, &saved, sequence, now)?;
-                read_intent(tx, &id)
-            })
-            .await?;
-        let Some(mut intent) = intent else {
+        let Some(intent) = self.store.prepare_session_admission(run).await? else {
             return Ok(());
         };
         if intent.proposal.is_none() {
-            let result = self
+            let proposal = match self
                 .evaluate_policy(intent.policy.as_ref(), intent.input.clone(), registry)
-                .await;
-            intent.proposal = Some(match result {
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => policy::Proposal {
                     decision: policy::Decision::Deny,
@@ -286,58 +268,13 @@ impl RunSupervisor {
                     display_name: None,
                     archive: false,
                 },
-            });
-            let value = intent.clone();
+            };
             self.store
-                .transaction(move |tx| {
-                    let old = read_intent(tx, &value.run_id)?
-                        .ok_or_else(|| Error::Checkpoint("session intent disappeared".into()))?;
-                    if content_digest(&(&old.input, &old.policy))?
-                        != content_digest(&(&value.input, &value.policy))?
-                    {
-                        return Err(Error::Checkpoint("session intent changed".into()));
-                    }
-                    if old.proposal.is_none() {
-                        save_intent(tx, &value)?;
-                    }
-                    Ok(())
-                })
+                .persist_session_admission_proposal(intent, proposal)
                 .await?;
         }
-        let id = run.to_owned();
-        let clock = self.store.clock.clone();
         self.store
-            .transaction(move |tx| {
-                let intent = read_intent(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("session admission missing".into()))?;
-                let proposal = intent
-                    .proposal
-                    .ok_or_else(|| policy::invalid("policy decision missing"))?;
-                if proposal.decision == policy::Decision::Allow {
-                    return Ok(None);
-                }
-                let (_, hash, saved, _) = load(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("rejected session job missing".into()))?;
-                if intent.job_digest != hash {
-                    return Err(Error::Checkpoint(
-                        "rejected session job identity changed".into(),
-                    ));
-                }
-                let changed = tx
-                    .execute(
-                        "UPDATE agent_runtime_jobs
-                         SET status = 'cancelled'
-                         WHERE run_id = ?1
-                           AND status = 'queued'
-                           AND NOT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id = ?1)",
-                        [&id],
-                    )
-                    .map_err(db_error)?;
-                if changed != 0 {
-                    finish(tx, &saved.submission.thread_key(), clock.now_ms())?;
-                }
-                Ok(Some(proposal.reason))
-            })
+            .finalize_session_admission(run)
             .await?
             .map_or(Ok(()), |reason| {
                 Err(Error::Composition(format!("policy_rejected: {reason}")))
@@ -377,6 +314,88 @@ impl SqliteStore {
                     "proposal": i.proposal,
                 })
             }))
+        })
+        .await
+    }
+}
+
+impl SqliteStore {
+    pub(in crate::supervisor::jobs::managed::sessions) async fn prepare_session_admission_native(
+        &self,
+        run: &str,
+    ) -> Result<Option<Intent>, Error> {
+        let id = run.to_owned();
+        let now = self.clock.now_ms();
+        self.transaction(move |tx| {
+            if let Some(intent) = read_intent(tx, &id)? {
+                return Ok(Some(intent));
+            }
+            let Some((sequence, _, saved, _)) = load(tx, &id)? else {
+                return Ok(None);
+            };
+            enqueue(tx, &saved, sequence, now)?;
+            read_intent(tx, &id)
+        })
+        .await
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn persist_session_admission_proposal_native(
+        &self,
+        original: Intent,
+        proposal: policy::Proposal,
+    ) -> Result<(), Error> {
+        self.transaction(move |tx| {
+            let mut old = read_intent(tx, &original.run_id)?
+                .ok_or_else(|| Error::Checkpoint("session intent disappeared".into()))?;
+            if old.preparation_digest()? != original.preparation_digest()? {
+                return Err(Error::Checkpoint("session intent changed".into()));
+            }
+            if old.proposal.is_none() {
+                proposal.validate(&old.input)?;
+                old.proposal = Some(proposal);
+                save_intent(tx, &old)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn finalize_session_admission_native(
+        &self,
+        run: &str,
+    ) -> Result<Option<String>, Error> {
+        let id = run.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let intent = read_intent(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("session admission missing".into()))?;
+            let proposal = intent
+                .proposal
+                .ok_or_else(|| policy::invalid("policy decision missing"))?;
+            if proposal.decision == policy::Decision::Allow {
+                return Ok(None);
+            }
+            let (_, hash, saved, _) = load(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("rejected session job missing".into()))?;
+            if intent.job_digest != hash {
+                return Err(Error::Checkpoint(
+                    "rejected session job identity changed".into(),
+                ));
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runtime_jobs
+                         SET status = 'cancelled'
+                         WHERE run_id = ?1
+                           AND status = 'queued'
+                           AND NOT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id = ?1)",
+                    [&id],
+                )
+                .map_err(db_error)?;
+            if changed != 0 {
+                finish(tx, &saved.submission.thread_key(), clock.now_ms())?;
+            }
+            Ok(Some(proposal.reason))
         })
         .await
     }

@@ -1241,6 +1241,32 @@ impl SqliteStore {
 
 #[async_trait::async_trait]
 impl SessionLifecycle for SqliteStore {
+    async fn prepare_session_admission(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::runtime_contract::SessionAdmissionIntent>, Error> {
+        self.prepare_session_admission_native(run_id).await
+    }
+    async fn persist_session_admission_proposal(
+        &self,
+        original: crate::runtime_contract::SessionAdmissionIntent,
+        proposal: crate::session_policy::Proposal,
+    ) -> Result<(), Error> {
+        self.persist_session_admission_proposal_native(original, proposal)
+            .await
+    }
+    async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error> {
+        self.finalize_session_admission_native(run_id).await
+    }
+    async fn backfill_titles(&self, after: String) -> Result<Option<String>, Error> {
+        self.backfill_session_title_page(after).await
+    }
+    async fn claim_title(&self) -> Result<(Option<(String, String)>, bool), Error> {
+        self.claim_session_title().await
+    }
+    async fn finish_title(&self, session: String, run: String, title: String) -> Result<(), Error> {
+        self.finish_session_title(session, run, title).await
+    }
     async fn session_now_ms(&self) -> Result<u64, Error> {
         Ok(self.now_ms())
     }

@@ -75,11 +75,49 @@ pub struct PreparedSessionEnrollment {
     pub observed_ms: u64,
 }
 
+/// Exact legacy session admission payload stored beside the original job.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAdmissionIntent {
+    pub session_id: String,
+    pub run_id: String,
+    pub job_digest: String,
+    pub policy_revision: u64,
+    pub policy: Option<policy::Frozen>,
+    pub input: policy::Input,
+    pub proposal: Option<policy::Proposal>,
+}
+impl SessionAdmissionIntent {
+    pub fn preparation_digest(&self) -> Result<String, Error> {
+        crate::system::content_digest(&(
+            &self.session_id,
+            &self.run_id,
+            &self.job_digest,
+            self.policy_revision,
+            &self.policy,
+            &self.input,
+        ))
+    }
+}
+
 /// All commands target the same storage authority as run/job claims. Replay
 /// checks the original request identity; approval/compilation never holds a
 /// database transaction open across an external computation.
 #[async_trait::async_trait]
 pub trait SessionLifecycle: LeaseAuthority {
+    async fn prepare_session_admission(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<SessionAdmissionIntent>, Error>;
+    async fn persist_session_admission_proposal(
+        &self,
+        original: SessionAdmissionIntent,
+        proposal: policy::Proposal,
+    ) -> Result<(), Error>;
+    async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error>;
+    async fn backfill_titles(&self, after: String) -> Result<Option<String>, Error>;
+    async fn claim_title(&self) -> Result<(Option<(String, String)>, bool), Error>;
+    async fn finish_title(&self, session: String, run: String, title: String) -> Result<(), Error>;
     async fn session_now_ms(&self) -> Result<u64, Error>;
     async fn replay_session_operation(
         &self,

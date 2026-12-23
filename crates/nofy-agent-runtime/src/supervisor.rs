@@ -121,29 +121,6 @@ impl crate::composition::ChildObserver for TreeObserver {
 
 pub use crate::runtime_contract::{ApprovalRequest, ChildReconciliation, PendingApproval};
 
-impl ApprovalRequest {
-    fn key(&self) -> Result<String, Error> {
-        if let Some(policy) = &self.policy_id {
-            if policy.len() != 64
-                || !policy
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(Error::Checkpoint("invalid approval policy identity".into()));
-            }
-            return serde_json::to_string(&(
-                &self.run_id,
-                &self.thread_id,
-                self.step,
-                &self.call.id,
-                policy,
-            ))
-            .map_err(db_error);
-        }
-        serde_json::to_string(&(&self.run_id, &self.thread_id, self.step, &self.call.id))
-            .map_err(db_error)
-    }
-}
 #[derive(Clone)]
 pub(crate) struct SupervisedIdentity {
     run_id: String,
@@ -254,21 +231,21 @@ impl Policy for DurableApprovalPolicy {
                 .get::<crate::policy::rules::RuleApprovalHint>()
                 .map(|hint| hint.policy_id.clone()),
         };
-        let (decision, offer) = if let Some(hint) = context
+        let rule = context
             .capabilities
             .get::<crate::policy::rules::RuleApprovalHint>()
-        {
-            self.store
-                .rule_approval(request.clone(), (*root).clone(), (*hint).clone())
-                .await?
-        } else {
-            (
-                self.store
-                    .approval(request.clone(), root.lease.clone())
-                    .await?,
-                serde_json::Value::Null,
-            )
-        };
+            .map(|hint| crate::runtime_contract::RuleApprovalEvidence {
+                policy_id: hint.policy_id.clone(),
+                rule_key: hint.rule_key.clone(),
+                summary: hint.summary.clone(),
+            });
+        let (decision, offer) = crate::runtime_contract::ApprovalLifecycle::request_approval(
+            &self.store,
+            &root.lease,
+            request.clone(),
+            rule,
+        )
+        .await?;
         Ok(match decision {
             Some(true) => {
                 if let Some(approval) = context.capabilities.get::<ToolApprovalState>() {

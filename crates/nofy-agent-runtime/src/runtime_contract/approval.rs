@@ -1,5 +1,5 @@
 //! Approval contracts; proposal/acceptance authority lives in the backend.
-use crate::ToolCall;
+use crate::{Error, ToolCall, lease::LeaseAuthority};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -68,4 +68,69 @@ pub struct ApprovalGrant {
     pub active: bool,
     pub created_at_ms: u64,
     pub revoke_command_id: Option<String>,
+}
+
+impl ApprovalRequest {
+    pub fn key(&self) -> Result<String, Error> {
+        if let Some(policy) = &self.policy_id {
+            if policy.len() != 64
+                || !policy
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::Checkpoint("invalid approval policy identity".into()));
+            }
+            return serde_json::to_string(&(
+                &self.run_id,
+                &self.thread_id,
+                self.step,
+                &self.call.id,
+                policy,
+            ))
+            .map_err(|e| Error::Checkpoint(format!("approval receipt encoding: {e}")));
+        }
+        serde_json::to_string(&(&self.run_id, &self.thread_id, self.step, &self.call.id))
+            .map_err(|e| Error::Checkpoint(format!("approval receipt encoding: {e}")))
+    }
+}
+
+/// Compiled policy evidence passed to the backend. The private policy hint
+/// capability remains distinct; deserializing this data does not authorize it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleApprovalEvidence {
+    pub policy_id: String,
+    pub rule_key: String,
+    pub summary: Value,
+}
+
+#[async_trait::async_trait]
+pub trait ApprovalLifecycle: LeaseAuthority {
+    async fn request_approval(
+        &self,
+        proof: &Self::Proof,
+        request: ApprovalRequest,
+        rule: Option<RuleApprovalEvidence>,
+    ) -> Result<(Option<bool>, Value), Error>;
+    async fn decide_approval(
+        &self,
+        request: &ApprovalRequest,
+        allow: bool,
+        scope: ApprovalScope,
+        continue_root: Option<&str>,
+    ) -> Result<(), Error>;
+    async fn decide_fenced_approval(
+        &self,
+        proof: &Self::Proof,
+        root: &str,
+        request: &ApprovalRequest,
+        allow: bool,
+        scope: ApprovalScope,
+    ) -> Result<(), Error>;
+    async fn revoke_approval(
+        &self,
+        grant_id: &str,
+        revision: u64,
+        command: &str,
+    ) -> Result<ApprovalGrant, Error>;
 }

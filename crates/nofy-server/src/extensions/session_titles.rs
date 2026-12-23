@@ -6,6 +6,7 @@ use nofy_agent_host::{
     Result,
     extension::{ExtensionLifecycle, HostExtension, KernelContext},
 };
+use nofy_agent_runtime::runtime_contract::SessionLifecycle;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +24,7 @@ impl SessionTitleExtension {
             return Ok(());
         };
         let mut after = String::new();
-        while let Some(next) = ctx.store().backfill_session_title_page(after).await? {
+        while let Some(next) = ctx.store().backfill_titles(after).await? {
             after = next;
         }
         Ok(())
@@ -63,7 +64,7 @@ async fn run_session_titles(ctx: KernelContext, shutdown: CancellationToken) {
             let Some(_history) = ctx.try_execution_guard()? else {
                 return Ok(Some(false));
             };
-            let (claimed, waiting_for_model) = ctx.store().claim_session_title().await?;
+            let (claimed, waiting_for_model) = ctx.store().claim_title().await?;
             let Some((session, run)) = claimed else {
                 return Ok(Some(waiting_for_model));
             };
@@ -107,7 +108,11 @@ async fn generate_title(
     changes: &mut tokio::sync::watch::Receiver<nofy_agent_runtime::durable::WorkspaceChanges>,
 ) -> Result<()> {
     let mut observed = changes.borrow_and_update().sessions;
-    if !ctx.store().session_title_is_current(&session).await? {
+    if !ctx
+        .runtime_queries()
+        .session_title_is_current(&session)
+        .await?
+    {
         return Ok(());
     }
     let cancel = ctx.stop_token().child_token();
@@ -125,14 +130,14 @@ async fn generate_title(
                     return Ok(());
                 }
                 let latest = changes.borrow_and_update().sessions;
-                if latest != observed && !ctx.store().session_title_is_current(&session).await? {
+                if latest != observed && !ctx.runtime_queries().session_title_is_current(&session).await? {
                     return Ok(());
                 }
                 observed = latest;
             }
             result = &mut sample => {
                 if let Ok(Ok(Some(title))) = result {
-                    ctx.store().finish_session_title(session, run.clone(), title).await?;
+                    ctx.store().finish_title(session, run.clone(), title).await?;
                 }
                 return Ok(());
             }

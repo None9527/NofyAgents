@@ -27,6 +27,12 @@ pub type EventBatch = Vec<(EventScope, RunEvent, u64)>;
 /// independently implement checkpoint, job, command or mailbox on other DBs.
 #[async_trait::async_trait]
 pub trait RunLifecycle: LeaseAuthority {
+    async fn validate_open_thread(&self, proof: &Self::Proof) -> Result<(), Error>;
+    async fn apply_administrative_action(
+        &self,
+        proof: &Self::Proof,
+        command_id: &str,
+    ) -> Result<ManagedActionRecord, Error>;
     async fn begin_execution(
         &self,
         proof: &Self::Proof,

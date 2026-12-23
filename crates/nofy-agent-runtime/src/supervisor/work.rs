@@ -39,26 +39,11 @@ fn check_work_caller(
     caller: &WorkCallerProof<Lease>,
     now: u64,
 ) -> Result<(), Error> {
-    check_lease(tx, &caller.lease, now)?;
-    let owns: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runtime_runs r JOIN agent_runtime_threads t
-                       ON t.key = r.thread_key AND t.active_run = r.id
-                       WHERE r.id = ?1 AND r.thread_key = ?2)",
-            params![caller.root_run_id, caller.lease.key],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if !owns {
-        return Err(Error::Checkpoint(
-            "work caller lease does not own its original root".into(),
-        ));
-    }
-    Ok(())
+    super::storage::check_supervised_root(tx, &caller.lease, &caller.root_run_id, now)
 }
 
-use ownership::*;
 pub(in crate::supervisor) use ownership::{WorkOwnership, persisted_work_parent};
+use ownership::{logical_id, resolve_run};
 
 pub use crate::runtime_contract::{
     WorkAction, WorkBlocker, WorkCommand, WorkControlReceipt, WorkNode, WorkPage,

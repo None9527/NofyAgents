@@ -119,6 +119,32 @@ pub(super) fn approval_is_open(tx: &rusqlite::Transaction<'_>, run: &str) -> Res
     .map_err(db_error)
 }
 
+/// Verify that this fenced worker owns the original current root, not just
+/// another currently valid thread lease.
+pub(super) fn check_supervised_root(
+    tx: &rusqlite::Transaction<'_>,
+    proof: &Lease,
+    root: &str,
+    now: u64,
+) -> Result<(), Error> {
+    check_lease(tx, proof, now)?;
+    let owns: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_runs r JOIN agent_runtime_threads t
+                         ON t.key = r.thread_key AND t.active_run = r.id
+                       WHERE r.id = ?1 AND r.thread_key = ?2)",
+            params![root, proof.key],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !owns {
+        return Err(Error::Checkpoint(
+            "lease does not own its original root".into(),
+        ));
+    }
+    Ok(())
+}
+
 mod status;
 
 impl SqliteStore {
@@ -409,7 +435,7 @@ impl SqliteStore {
         let clock = self.clock.clone();
         let key = request.key()?;
         self.transaction(move |tx| {
-            check_lease(tx, &lease, clock.now_ms())?;
+            check_supervised_root(tx, &lease, &request.run_id, clock.now_ms())?;
             let call_json = serde_json::to_string(&request.call).map_err(db_error)?;
             let payload = serde_json::to_string(&request).map_err(db_error)?;
             tx.execute(
@@ -637,6 +663,23 @@ use crate::runtime_contract::{ActionClaim, ActionReceiptIdentity, EventBatch, Ru
 
 #[async_trait::async_trait]
 impl RunLifecycle for SqliteStore {
+    async fn validate_open_thread(&self, proof: &Lease) -> Result<(), Error> {
+        let lease = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            jobs::ensure_thread_open(tx, &lease.key)
+        })
+        .await
+    }
+    async fn apply_administrative_action(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+    ) -> Result<jobs::ManagedActionRecord, Error> {
+        self.apply_administrative_action_native(proof, command_id)
+            .await
+    }
     async fn begin_execution(
         &self,
         proof: &Lease,

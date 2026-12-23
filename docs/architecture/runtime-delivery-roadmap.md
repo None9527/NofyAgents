@@ -221,3 +221,19 @@ once. Runtime 118 unit, 67 matrix, Job, durable and Session suites passed;
 actual server kernel-SDK ownership and hostile parent/sibling controls passed
 (3 tests), as did Clippy for Runtime/Host/Eval/Server. Still a local checkpoint,
 not a network-backend delivery.
+
+Internal policy/control batch: frozen queued Session admission preparation and
+proposal settlement now use typed authority commands; a decision can only
+populate an unchanged prepared intent, incomplete persisted metadata fails
+closed, rejecting a queued job and updating session idle metadata remain one
+transaction. Title maintenance uses the same authority. Approval request keys
+and compiled-rule evidence are portable, and managed/unmanaged queued
+approval verifies the original root lease and target membership inside the
+decision transaction. Existing Host-managed continuation has its distinct
+managed-run requirement. Administrative abandonment retains its native
+savepoint and original command receipt; budget amendment verifies command,
+job/thread and profile/authority identity and applies all ledgers together.
+Runtime 118 unit, 67 matrix (including unmanaged approval replay), Job,
+durable, Sessions, permission and budget cases passed; all 75 actual Host
+HTTP tests and Runtime/Host/Eval/Server Clippy passed. No network Runtime
+adapter is claimed by this internal checkpoint.

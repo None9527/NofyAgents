@@ -1,14 +1,14 @@
 //! Scope offers are issued by compiled rules and anchored by the root fence.
 use super::*;
-use crate::policy::rules::RuleApprovalHint;
 pub use crate::runtime_contract::ApprovalScope;
+use crate::runtime_contract::{ApprovalLifecycle, RuleApprovalEvidence};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
-    hint: RuleApprovalHint,
+    hint: RuleApprovalEvidence,
     anchors: BTreeMap<String, String>,
     request_digest: String,
 }
@@ -46,15 +46,17 @@ impl SqliteStore {
     pub(super) async fn rule_approval(
         &self,
         request: ApprovalRequest,
-        identity: SupervisedIdentity,
-        hint: RuleApprovalHint,
+        proof: &Lease,
+        hint: RuleApprovalEvidence,
     ) -> Result<(Option<bool>, Value), Error> {
         let clock = self.clock.clone();
+        let lease = proof.clone();
+        let root = request.run_id.clone();
         self.transaction(move |tx| {
-            check_lease(tx,&identity.lease,clock.now_ms())?;
+            super::storage::check_supervised_root(tx,&lease,&root,clock.now_ms())?;
             if request.policy_id.as_deref()!=Some(&hint.policy_id){return Err(invalid("hint belongs to another compiled policy"));}
-            let mut anchors=BTreeMap::from([("root".to_owned(),format!("root:{}",identity.run_id)),("thread".to_owned(),format!("thread:{}",identity.lease.key))]);
-            let session:Option<String>=tx.query_row("SELECT id FROM agent_runtime_sessions WHERE thread_key=?1",[&identity.lease.key],|r|r.get(0)).optional().map_err(db_error)?;
+            let mut anchors=BTreeMap::from([("root".to_owned(),format!("root:{}",root)),("thread".to_owned(),format!("thread:{}",lease.key))]);
+            let session:Option<String>=tx.query_row("SELECT id FROM agent_runtime_sessions WHERE thread_key=?1",[&lease.key],|r|r.get(0)).optional().map_err(db_error)?;
             if let Some(session)=session{anchors.insert("session".into(),format!("session:{session}"));}
             let offer=Offer{hint,anchors,request_digest:digest(&request)?};let key=request.key()?;
             let call=serde_json::to_string(&request.call).map_err(db_error)?;
@@ -116,7 +118,7 @@ impl SqliteStore {
         allow: bool,
         scope: ApprovalScope,
     ) -> Result<(), Error> {
-        self.record_approval(request, allow, scope, None).await
+        self.decide_approval(request, allow, scope, None).await
     }
 
     /// Persist the decision and its continuation together. The queue resumes
@@ -128,7 +130,7 @@ impl SqliteStore {
         allow: bool,
         scope: ApprovalScope,
     ) -> Result<(), Error> {
-        self.record_approval(request, allow, scope, Some(root_run_id.to_owned()))
+        self.decide_approval(request, allow, scope, Some(root_run_id))
             .await
     }
 
@@ -138,10 +140,14 @@ impl SqliteStore {
         allow: bool,
         scope: ApprovalScope,
         continue_root: Option<String>,
+        fenced_root: Option<(Lease, String)>,
     ) -> Result<(), Error> {
         let request = request.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
+            if let Some((lease,root)) = &fenced_root {
+                super::storage::check_supervised_root(tx, lease, root, clock.now_ms())?;
+            }
             let key = request.key()?;
             let call = serde_json::to_string(&request.call).map_err(db_error)?;
             let row: Option<(String, String, Option<bool>)> = tx
@@ -170,28 +176,28 @@ impl SqliteStore {
             {
                 return Err(invalid("recorded decision scope cannot be changed"));
             }
-            if let Some(root) = &continue_root {
+            if let Some(root) = continue_root.as_ref().or_else(|| fenced_root.as_ref().map(|(_,root)|root)) {
                 let belongs = tx
                     .query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM agent_runtime_jobs m
-                            WHERE m.run_id = ?1 AND m.managed_payload IS NOT NULL
+                            WHERE m.run_id = ?1 AND (?3 = 0 OR m.managed_payload IS NOT NULL)
                               AND (m.run_id = ?2 OR EXISTS(
                                   SELECT 1 FROM agent_runtime_children c
                                   WHERE c.root_id = m.run_id AND c.mode = 'attached' AND c.run_id = ?2
                               ))
                         )",
-                        params![root, request.run_id],
+                        params![root, request.run_id, continue_root.is_some()],
                         |row| row.get::<_, bool>(0),
                     )
                     .map_err(db_error)?;
                 if !belongs {
                     return Err(invalid("approval is outside this managed run tree"));
                 }
-                payload
-                    .as_object_mut()
-                    .ok_or_else(|| invalid("stored approval payload must be a JSON object"))?
-                    .insert("_continue_root".into(), json!(root));
+                if continue_root.is_some() {
+                    payload.as_object_mut().ok_or_else(|| invalid("stored approval payload must be a JSON object"))?
+                        .insert("_continue_root".into(), json!(root));
+                }
             }
             if scope != ApprovalScope::Once {
                 let offer: Offer = serde_json::from_value(
@@ -308,5 +314,62 @@ impl SqliteStore {
             Ok(record)
         })
         .await
+    }
+}
+
+#[async_trait::async_trait]
+impl ApprovalLifecycle for SqliteStore {
+    async fn request_approval(
+        &self,
+        proof: &Lease,
+        request: ApprovalRequest,
+        rule: Option<RuleApprovalEvidence>,
+    ) -> Result<(Option<bool>, Value), Error> {
+        match rule {
+            Some(rule) => self.rule_approval(request, proof, rule).await,
+            None => Ok((self.approval(request, proof.clone()).await?, Value::Null)),
+        }
+    }
+    async fn decide_approval(
+        &self,
+        request: &ApprovalRequest,
+        allow: bool,
+        scope: ApprovalScope,
+        continue_root: Option<&str>,
+    ) -> Result<(), Error> {
+        self.record_approval(
+            request,
+            allow,
+            scope,
+            continue_root.map(str::to_owned),
+            None,
+        )
+        .await
+    }
+    async fn decide_fenced_approval(
+        &self,
+        proof: &Lease,
+        root: &str,
+        request: &ApprovalRequest,
+        allow: bool,
+        scope: ApprovalScope,
+    ) -> Result<(), Error> {
+        self.record_approval(
+            request,
+            allow,
+            scope,
+            None,
+            Some((proof.clone(), root.to_owned())),
+        )
+        .await
+    }
+    async fn revoke_approval(
+        &self,
+        grant_id: &str,
+        revision: u64,
+        command: &str,
+    ) -> Result<ApprovalGrant, Error> {
+        self.revoke_approval_grant(grant_id, revision, command)
+            .await
     }
 }
