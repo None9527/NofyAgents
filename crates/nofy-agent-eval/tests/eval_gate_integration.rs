@@ -15,8 +15,9 @@
 
 use base64::Engine;
 use nofy_agent_eval::{
-    DIAGNOSIS_MAX_BYTES, EvalDiagnosis, EvalGateExtension, EvalRunRequest, EvalStage, EvalSubject,
-    EvalVerdict, FailureClass, GateStatusView, PromotionGateState, STDERR_TAIL_MAX_BYTES,
+    DIAGNOSIS_MAX_BYTES, EvalDiagnosis, EvalGateExtension, EvalRunRequest, EvalStage, EvalStore,
+    EvalSubject, EvalVerdict, FailureClass, GateStatusView, PromotionGateState,
+    STDERR_TAIL_MAX_BYTES,
 };
 use nofy_agent_host::{
     KernelHost,
@@ -571,8 +572,30 @@ impl TestHarness {
         with_daemon_helper: bool,
         hooks: Arc<ModelHooks>,
     ) -> Self {
+        Self::start_in_with_store(
+            temp,
+            state_dir,
+            concurrency,
+            with_daemon_helper,
+            hooks,
+            None,
+        )
+        .await
+    }
+
+    async fn start_in_with_store(
+        temp: tempfile::TempDir,
+        state_dir: PathBuf,
+        concurrency: usize,
+        with_daemon_helper: bool,
+        hooks: Arc<ModelHooks>,
+        store: Option<EvalStore>,
+    ) -> Self {
         let _ = nofy_fs::private::ensure_private_dir(&state_dir).unwrap();
-        let eval_ext = EvalGateExtension::open(&state_dir).unwrap();
+        let eval_ext = match store {
+            Some(store) => EvalGateExtension::with_store(store),
+            None => EvalGateExtension::open(&state_dir).unwrap(),
+        };
         let registry = build_test_registry(hooks.clone());
         let auth = Authorizer::new(vec![
             (
@@ -944,6 +967,11 @@ fn system_doc(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation() {
     let h = TestHarness::start(3, false).await;
+    positive_promotion(&h).await;
+    h.shutdown().await;
+}
+
+async fn positive_promotion(h: &TestHarness) {
     let session_barrier = Barrier::new();
     h.hooks
         .register_barrier("HOLD_INFLIGHT_SESSION", session_barrier.clone());
@@ -1122,8 +1150,6 @@ async fn test_1_positive_promotion_closed_loop_and_in_flight_session_isolation()
     assert!(len2 <= DIAGNOSIS_MAX_BYTES);
     assert_eq!(diag2.verdict, EvalVerdict::Passed);
     assert!(diag2.ab_summary.baseline_cache_hit);
-
-    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1370,6 +1396,11 @@ async fn test_gate_binds_baseline_rejects_unqualified_candidate_and_preflights_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_3_guard_check_failure_triggers_automatic_rollback() {
     let h = TestHarness::start(2, false).await;
+    guard_rollback(&h).await;
+    h.shutdown().await;
+}
+
+async fn guard_rollback(h: &TestHarness) {
     let base_rel = h
         .import_system(system_doc("rb-sys", "MODE=baseline", false, false, false))
         .await;
@@ -1421,13 +1452,16 @@ async fn test_3_guard_check_failure_triggers_automatic_rollback() {
     let active = h.active_system("rb-sys").await;
     assert_eq!(active["release"], base_rel);
     assert_eq!(active["generation"], 3);
-
-    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_4_concurrent_generation_conflict_transitions_to_superseded() {
     let h = TestHarness::start(2, false).await;
+    generation_conflict(&h).await;
+    h.shutdown().await;
+}
+
+async fn generation_conflict(h: &TestHarness) {
     let base_rel = h
         .import_system(system_doc("cas-sys", "MODE=baseline", false, false, false))
         .await;
@@ -1563,8 +1597,6 @@ async fn test_4_concurrent_generation_conflict_transitions_to_superseded() {
     let active_final = h.active_system("cas-sys").await;
     assert_eq!(active_final["release"], cand_rel);
     assert_eq!(active_final["generation"], 4);
-
-    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3678,4 +3710,87 @@ class TestFoo(unittest.TestCase):
     );
 
     h.shutdown().await;
+}
+
+#[cfg(feature = "network-storage")]
+async fn network_host_flow(variable: &str, dialect: nofy_agent_eval::NetworkDialect) {
+    let url = std::env::var(variable).expect("disposable Eval host test database URL required");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("state");
+    let _ = nofy_fs::private::ensure_private_dir(&root).unwrap();
+    let backend = Arc::new(
+        nofy_agent_eval::NetworkEvalBackend::connect(&url)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(backend.dialect(), dialect);
+    let store = EvalStore::with_backend(&root, backend.clone()).unwrap();
+    assert!(store.db_path().is_none());
+    let h =
+        TestHarness::start_in_with_store(dir, root, 3, false, ModelHooks::new(), Some(store)).await;
+    positive_promotion(&h).await;
+    guard_rollback(&h).await;
+    generation_conflict(&h).await;
+    let expected_active = h.active_system("eval-sys").await;
+    let expected_rollback = h.active_system("rb-sys").await;
+    let expected_conflict = h.active_system("cas-sys").await;
+    let (dir, root) = h.shutdown().await;
+    backend.close().await;
+
+    let reopened = Arc::new(
+        nofy_agent_eval::NetworkEvalBackend::connect(&url)
+            .await
+            .unwrap(),
+    );
+    let store = EvalStore::with_backend(&root, reopened.clone()).unwrap();
+    assert!(store.db_path().is_none());
+    assert!(!root.join("eval/eval.sqlite").exists());
+    let h =
+        TestHarness::start_in_with_store(dir, root, 3, false, ModelHooks::new(), Some(store)).await;
+    let accepted = h.inspect_gate("gate-positive-1", 0).await;
+    assert_eq!(accepted.state, PromotionGateState::Accepted);
+    assert!(accepted.apply_receipt.is_some());
+    let rolled = h.inspect_gate("gate-guard-rollback", 0).await;
+    assert_eq!(rolled.state, PromotionGateState::RolledBack);
+    assert!(rolled.rollback_receipt.is_some());
+    assert_eq!(
+        h.inspect_gate("gate-promote-conflict", 0).await.state,
+        PromotionGateState::Superseded
+    );
+    let (diag, _) = h.wait_eval("eval-cache-check").await;
+    assert_eq!(diag.verdict, EvalVerdict::Passed);
+    assert!(diag.ab_summary.baseline_cache_hit);
+    for (system, expected) in [
+        ("eval-sys", expected_active),
+        ("rb-sys", expected_rollback),
+        ("cas-sys", expected_conflict),
+    ] {
+        let current = h.active_system(system).await;
+        assert_eq!(current["release"], expected["release"]);
+        assert_eq!(current["generation"], expected["generation"]);
+    }
+    h.shutdown().await;
+    reopened.close().await;
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a fresh PostgreSQL 17 test database, separate from contract tests"]
+async fn postgres_host_flow() {
+    network_host_flow(
+        "NOFY_TEST_EVAL_POSTGRES_HTTP_URL",
+        nofy_agent_eval::NetworkDialect::Postgres,
+    )
+    .await;
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a fresh MySQL 8.4 test database, separate from contract tests"]
+async fn mysql_host_flow() {
+    network_host_flow(
+        "NOFY_TEST_EVAL_MYSQL_HTTP_URL",
+        nofy_agent_eval::NetworkDialect::MySql,
+    )
+    .await;
 }
