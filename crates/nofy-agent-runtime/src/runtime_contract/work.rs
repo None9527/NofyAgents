@@ -119,3 +119,72 @@ pub struct WorkAdmission {
     pub kind: String,
     pub sequence: u64,
 }
+
+// Both storage authorities derive status/action availability from the same
+// committed projection; only obtaining evidence and the change cursor is
+// backend-specific.
+impl WorkNode {
+    pub fn project_status(&mut self) {
+        self.status = if self.blocked_by.is_some() {
+            "waiting"
+        } else {
+            match self.native_status.as_str() {
+                "paused" => "waiting",
+                "refused" | "truncated" | "abandoned" | "closed" => "failed",
+                status => status,
+            }
+        }
+        .into();
+    }
+    pub fn is_active_projection(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running" | "waiting")
+    }
+    pub fn finish_projection(
+        &mut self,
+        cancellation_pending: bool,
+        change: Option<i64>,
+    ) -> Result<(), crate::Error> {
+        self.project_status();
+        let active = self.is_active_projection();
+        let is_root = self.run_id == self.root_run_id;
+        self.cancellation_pending = active && cancellation_pending;
+        self.actions.clear();
+        if (is_root || self.kind == "agent") && active && !self.cancellation_pending {
+            self.actions.push("cancel");
+        }
+        if is_root
+            && self.native_status == "paused"
+            && self.blocked_by.is_none()
+            && !self.cancellation_pending
+        {
+            self.actions.push("resume");
+        }
+        if matches!(self.blocked_by, Some(WorkBlocker::HumanInput { .. })) {
+            self.actions.push("human");
+        }
+        self.revision.clear();
+        self.revision = crate::system::content_digest(&(&self, change))?;
+        Ok(())
+    }
+}
+
+pub fn reconciliation_reason<'a>(
+    mut pause: &'a serde_json::Value,
+    mut run: &'a str,
+) -> Option<(&'static str, &'a str)> {
+    loop {
+        match pause.get("kind").and_then(serde_json::Value::as_str)? {
+            "budget_uncertain" => return Some(("budget_uncertain", run)),
+            "uncertain_tool" => return Some(("uncertain_tool", run)),
+            "uncertain_hook" => return Some(("uncertain_hook", run)),
+            "child_paused" | "hook_workflow_paused" => {
+                run = pause
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(run);
+                pause = pause.get("reason")?;
+            }
+            _ => return None,
+        }
+    }
+}

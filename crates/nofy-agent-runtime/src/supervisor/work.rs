@@ -428,18 +428,9 @@ fn finish_node(tx: &rusqlite::Transaction<'_>, node: &mut WorkNode) -> Result<()
     if is_root && node.native_status == "paused" && node.blocked_by.is_none() {
         node.blocked_by = reconciliation_blocker(tx, &node.run_id)?;
     }
-    node.status = if node.blocked_by.is_some() {
-        "waiting"
-    } else {
-        match node.native_status.as_str() {
-            "paused" => "waiting",
-            "refused" | "truncated" | "abandoned" | "closed" => "failed",
-            status => status,
-        }
-    }
-    .into();
-    let active = matches!(node.status.as_str(), "queued" | "running" | "waiting");
-    node.cancellation_pending = active
+    node.project_status();
+    let active = node.is_active_projection();
+    let cancellation_pending = active
         && tx
             .query_row(
                 "SELECT EXISTS(
@@ -452,19 +443,6 @@ fn finish_node(tx: &rusqlite::Transaction<'_>, node: &mut WorkNode) -> Result<()
                 |row| row.get(0),
             )
             .map_err(db_error)?;
-    if (is_root || node.kind == "agent") && active && !node.cancellation_pending {
-        node.actions.push("cancel");
-    }
-    if is_root
-        && node.native_status == "paused"
-        && node.blocked_by.is_none()
-        && !node.cancellation_pending
-    {
-        node.actions.push("resume");
-    }
-    if matches!(node.blocked_by, Some(WorkBlocker::HumanInput { .. })) {
-        node.actions.push("human");
-    }
     let change: Option<i64> = tx
         .query_row(
             "SELECT max(cursor) FROM agent_runtime_work_changes WHERE root_id = ?1 AND run_id = ?2",
@@ -472,8 +450,7 @@ fn finish_node(tx: &rusqlite::Transaction<'_>, node: &mut WorkNode) -> Result<()
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    node.revision = content_digest(&(&node, change))?;
-    Ok(())
+    node.finish_projection(cancellation_pending, change)
 }
 
 fn reconciliation_blocker(
@@ -493,7 +470,8 @@ fn reconciliation_blocker(
         return Ok(None);
     };
     let pause: serde_json::Value = serde_json::from_str(&pause).map_err(db_error)?;
-    let Some((reason, candidate)) = reconciliation_reason(&pause, root) else {
+    let Some((reason, candidate)) = crate::runtime_contract::reconciliation_reason(&pause, root)
+    else {
         return Ok(None);
     };
     let is_child = candidate != root
@@ -511,27 +489,6 @@ fn reconciliation_blocker(
         reason,
         run_id: if is_child { candidate } else { root }.into(),
     }))
-}
-
-fn reconciliation_reason<'a>(
-    mut pause: &'a serde_json::Value,
-    mut run: &'a str,
-) -> Option<(&'static str, &'a str)> {
-    loop {
-        match pause.get("kind").and_then(serde_json::Value::as_str)? {
-            "budget_uncertain" => return Some(("budget_uncertain", run)),
-            "uncertain_tool" => return Some(("uncertain_tool", run)),
-            "uncertain_hook" => return Some(("uncertain_hook", run)),
-            "child_paused" | "hook_workflow_paused" => {
-                run = pause
-                    .get("run_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(run);
-                pause = pause.get("reason")?;
-            }
-            _ => return None,
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -835,11 +792,11 @@ mod tests {
             }
         });
         assert_eq!(
-            reconciliation_reason(&pause, "root"),
+            crate::runtime_contract::reconciliation_reason(&pause, "root"),
             Some(("budget_uncertain", "child"))
         );
         assert_eq!(
-            reconciliation_reason(&json!({"kind": "approval"}), "root"),
+            crate::runtime_contract::reconciliation_reason(&json!({"kind": "approval"}), "root"),
             None
         );
     }

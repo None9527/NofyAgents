@@ -141,6 +141,15 @@ it is not yet a RuntimeAuthority and must not be supplied to the Host.
    blocking-lock acquisition on another thread while holding the global job
    sequence; candidate pruning must validate under its owning lock or defer.
    Complete JobLifecycle and WorkLifecycle without unsupported stubs.
+   Work changes use a committed global cursor rail, not per-root event
+   cursors or a database sequence that can become visible out of commit
+   order. Accumulate the changed node records in the owning native command
+   and append the bounded batch after domain locks/mutations; do not acquire
+   additional cross-root locks after the global change cursor. When reading
+   a page, capture the committed watermark and bound changes by that value;
+   a concurrent update after the watermark must be replayable rather than
+   silently skipped. Projection revision includes the node's last change,
+   and observer notifications are hints, never proof of publication.
 2. Administrative abandonment plus model/tool/Hook recovery and their
    coupled ledger/child/checkpoint receipts. Native scope floor locks must be
    acquired in stable order in one transaction. Do not split a compound
