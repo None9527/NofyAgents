@@ -6,7 +6,7 @@ use crate::{
     engine::{EvalEngine, document_uses_resources},
     error::EvalError,
     spec::{EvalRunRequest, GateAbortRequest, GatePromoteRequest, MAX_WAIT_MS, bounded_identifier},
-    store::{EvalSubmitReceipt, GateStatusView},
+    store::{EvalStore, EvalSubmitReceipt, GateStatusView},
 };
 use axum::{
     Json, Router,
@@ -51,7 +51,13 @@ impl EvalGateExtension {
         &self.engine
     }
 
-    pub fn db_path(&self) -> &FsPath {
+    pub fn with_store(store: EvalStore) -> Self {
+        Self {
+            engine: EvalEngine::with_store(store),
+        }
+    }
+
+    pub fn db_path(&self) -> Option<&FsPath> {
         self.engine.store().db_path()
     }
 }
@@ -92,7 +98,7 @@ impl HostExtension for EvalGateExtension {
         let engine_for_bg = self.engine.clone();
         let engine_for_drain = self.engine.clone();
         let engine_for_shutdown = self.engine.clone();
-        let db_path = self.engine.store().db_path().to_path_buf();
+        let db_path = self.engine.store().db_path().map(FsPath::to_path_buf);
 
         let task = Box::pin(async move { engine_for_bg.run_background_loop(ctx, shutdown).await });
 
@@ -105,7 +111,7 @@ impl HostExtension for EvalGateExtension {
             on_shutdown: Some(Arc::new(move || {
                 engine_for_shutdown.shutdown();
             })),
-            managed_sqlite_files: vec![db_path],
+            managed_sqlite_files: db_path.into_iter().collect(),
         }
     }
 }

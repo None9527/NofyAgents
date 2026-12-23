@@ -74,13 +74,16 @@ impl Drop for ActiveStepGuard {
 
 impl EvalEngine {
     pub fn open(state_dir: &Path) -> Result<Self> {
-        let store = EvalStore::open(state_dir)?;
-        Ok(Self {
+        Ok(Self::with_store(EvalStore::open(state_dir)?))
+    }
+
+    pub fn with_store(store: EvalStore) -> Self {
+        Self {
             store,
             active_steps: Arc::new(AtomicUsize::new(0)),
             step_done: Arc::new(Notify::new()),
             engine_stop: CancellationToken::new(),
-        })
+        }
     }
 
     pub fn store(&self) -> &EvalStore {

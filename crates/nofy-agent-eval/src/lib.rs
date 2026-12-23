@@ -32,4 +32,7 @@ pub use spec::{
     GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS, PromotionGateState,
     RelativeCostBounds, STDERR_TAIL_MAX_BYTES, SandboxVerifierSpec, WorkspaceFixture,
 };
-pub use store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord};
+pub use store::{
+    EvalPersistence, EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView,
+    PromotionGateRecord, SqliteEvalBackend,
+};

@@ -2868,7 +2868,7 @@ async fn test_11_state_machine_toctou_crash_recovery_and_shared_eval_isolation()
 
         // Simulate a crash right after `orig_run_id` executed on a now-deleted TempDir
         // and BEFORE `eval_case_results` / completion was written.
-        let db_path = store.db_path().to_path_buf();
+        let db_path = store.db_path().unwrap().to_path_buf();
         let conn = nofy_sqlite_journal::JournalMode::for_db_path(&db_path)
             .open_exact(&db_path)
             .unwrap();
