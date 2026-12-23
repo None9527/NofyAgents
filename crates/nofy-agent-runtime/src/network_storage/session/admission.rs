@@ -41,6 +41,18 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         i: &SessionAdmissionIntent,
     ) -> Result<(), Error> {
+        if tx.managed() {
+            let old = self.read_admission_intent(tx, &i.run_id).await?;
+            let previous = old
+                .as_ref()
+                .and_then(|v| v.policy.as_ref())
+                .map(encode)
+                .transpose()?;
+            let new = i.policy.as_ref().map(encode).transpose()?;
+            if old.is_none() || previous != new {
+                tx.stage_declaration("session_admission", &i.run_id, &encode(i)?)?;
+            }
+        }
         let stmt=self.query("UPDATE nofy_runtime_jobs_v1 SET admission_digest=$1,admission_payload=$2 WHERE run_hash=$3 AND digest=$4","UPDATE nofy_runtime_jobs_v1 SET admission_digest=?,admission_payload=? WHERE run_hash=? AND digest=?");
         sqlx::query(stmt)
             .bind(content_digest(i)?)

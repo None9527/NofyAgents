@@ -22,6 +22,8 @@ pub struct ServerOptions {
     pub loader_helper: Option<PathBuf>,
     pub enable_session_titles: bool,
     pub eval_backend: Option<Arc<dyn EvalPersistence>>,
+    #[cfg(feature = "network-runtime-storage")]
+    runtime_database: Option<zeroize::Zeroizing<String>>,
 }
 
 /// High-level builder that wires `MemoryExtension`, `AuthoringExtension`,
@@ -99,6 +101,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Runtime storage is independently selected from evaluation storage.
+    #[cfg(feature = "network-runtime-storage")]
+    pub fn with_runtime_database(mut self, url: String) -> Self {
+        self.options.runtime_database = Some(zeroize::Zeroizing::new(url));
+        self
+    }
     pub async fn build(self) -> Result<KernelHost> {
         if !self.state_dir.is_absolute() {
             return Err(HostError::Invalid(
@@ -164,6 +172,10 @@ impl ServerBuilder {
         let kernel_sdk_ext = KernelSdkExtension::new(project_store, module_store, templates);
 
         let mut builder = KernelHost::builder(&canonical_state, self.auth);
+        #[cfg(feature = "network-runtime-storage")]
+        if let Some(database) = self.options.runtime_database {
+            builder = builder.with_network_runtime(database.to_string());
+        }
         if let Some(registry) = self.registry {
             builder = builder.with_registry(registry);
         }

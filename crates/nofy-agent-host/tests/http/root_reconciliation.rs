@@ -43,9 +43,10 @@ async fn uncertain_root_process() {
     let server = serve(host.router()).await;
     let release = import_value(&server, document).await;
     post(&server,"/api/v1/runs",json!({"run_id":"root","thread_id":"thread","system":"root-evidence","release":release,"program":"execute"})).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -231,7 +232,7 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
         if let Some(scope) = &scope {
-            let before = host.store().inspect(scope).await.unwrap().unwrap();
+            let before = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
             assert_eq!(before.used.tool_calls, 0);
             assert_eq!(before.reserved.tool_calls, 1);
         }
@@ -254,7 +255,7 @@ async fn real_root_effect_is_reconciled_after_process_exit_with_and_without_budg
         control(&server, "root", same).await;
         assert!(action_result(&server, "root", "same-evidence").await["error"].is_null());
         if let Some(scope) = &scope {
-            let after = host.store().inspect(scope).await.unwrap().unwrap();
+            let after = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
             assert_eq!(after.used.tool_calls, 1);
             assert_eq!(after.reserved.tool_calls, 0);
             assert_eq!(after.active_operations, 0);

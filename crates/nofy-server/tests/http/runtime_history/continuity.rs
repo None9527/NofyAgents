@@ -31,8 +31,8 @@ async fn relocate(
     reverse: bool,
     id: &str,
 ) -> Value {
-    let origin = host.store().path().unwrap();
-    let identity = host.store().logical_identity().to_owned();
+    let origin = host.store().unwrap().path().unwrap();
+    let identity = host.store().unwrap().logical_identity().to_owned();
     let inspected = plan(server, release, reverse).await;
     assert!(
         !host.loader().model_status().stopping,
@@ -60,8 +60,8 @@ async fn relocate(
         !host.loader().model_status().stopping,
         "migration must leave the model executor usable"
     );
-    assert_ne!(host.store().path().unwrap(), origin);
-    assert_eq!(host.store().logical_identity(), identity);
+    assert_ne!(host.store().unwrap().path().unwrap(), origin);
+    assert_eq!(host.store().unwrap().logical_identity(), identity);
     assert_eq!(
         json!(inspect_snapshot(&origin).unwrap()),
         inspected["inventory"]
@@ -101,17 +101,18 @@ async fn scoped(host: &KernelHost, system: &str, root: &str) -> Option<BudgetSco
 }
 async fn budget(host: &KernelHost, scope: &Option<BudgetScope>) -> Option<Value> {
     match scope {
-        Some(scope) => {
-            Some(serde_json::to_value(host.store().inspect(scope).await.unwrap().unwrap()).unwrap())
-        }
+        Some(scope) => Some(
+            serde_json::to_value(host.store().unwrap().inspect(scope).await.unwrap().unwrap())
+                .unwrap(),
+        ),
         None => None,
     }
 }
 async fn expired_leases(host: &KernelHost) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let path = host.store().path().unwrap();
-            let now = host.store().now_ms();
+            let path = host.store().unwrap().path().unwrap();
+            let now = host.store().unwrap().now_ms();
             let live = tokio::task::spawn_blocking(move || {
                 let db = rusqlite::Connection::open_with_flags(
                     path,
@@ -148,12 +149,13 @@ async fn pause_original(host: &KernelHost, system: &str) {
         .document
         .clone();
     let prepared = host.control().prepare(document).unwrap();
-    nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
+    nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(prepared.registry(), "root")
         .await
         .unwrap();
     assert_eq!(
         host.store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()

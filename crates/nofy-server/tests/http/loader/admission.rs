@@ -64,6 +64,7 @@ async fn maintenance_excludes_resource_catalog_and_runtime_commits_without_hidin
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("blocked")
             .await
             .unwrap()
@@ -115,11 +116,12 @@ async fn cached_compilation_cannot_admit_a_missing_image_and_exact_readmission_r
         .join(format!("{digest}.json"));
     let backup = dir.path().join("image-backup");
     std::fs::rename(&object, &backup).unwrap();
-    let supervisor = RunSupervisor::new(kernel.store().clone());
+    let supervisor = RunSupervisor::new(kernel.store().unwrap().clone());
     assert!(supervisor.submit_program(submission.clone()).await.is_err());
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("stale")
             .await
             .unwrap()

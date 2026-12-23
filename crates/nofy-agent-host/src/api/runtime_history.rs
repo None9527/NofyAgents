@@ -2,7 +2,7 @@
 //! for `kind = "runtime_storage"`.
 
 use super::*;
-use crate::loader::runtime_history::{BackendDefinition, HistoryLease, Plan, Receipt, StorageView};
+use crate::loader::runtime_history::{BackendDefinition, HistoryLease, Plan, Receipt};
 use nofy_agent_runtime::registry::ModuleRef;
 
 #[derive(Deserialize)]
@@ -65,11 +65,20 @@ async fn resolve_target(host: &KernelHost, selector: Selector) -> Result<Backend
     BackendDefinition::parse(module.config.get("backend").ok_or(HostError::NotFound)?)
 }
 
-pub(super) async fn inspect_view(host: &KernelHost) -> Result<StorageView> {
-    let controller = host.runtime_history.clone();
-    tokio::task::spawn_blocking(move || controller.view())
+pub(super) async fn inspect_view(host: &KernelHost) -> Result<Value> {
+    #[cfg(feature = "network-runtime-storage")]
+    if let crate::RuntimeBackend::Network(owner) = &host.backend {
+        let pending = owner.core.pending_retirement().await?.is_some();
+        return Ok(
+            json!({"protocol":"nofy.runtime-history/network/v1","backend":{"id":match owner.core.network_dialect(){nofy_agent_runtime::network_storage::NetworkDialect::Postgres=>"postgres",nofy_agent_runtime::network_storage::NetworkDialect::MySql=>"mysql"}},"identity_digest":nofy_agent_runtime::system::content_digest(&owner.core.authority_identity())?,"writable":owner.healthy(),"retirement_pending":pending,"file_transfer_supported":false}),
+        );
+    }
+    let controller = host.sqlite_history()?.clone();
+    let view = tokio::task::spawn_blocking(move || controller.view())
         .await
-        .map_err(|_| HostError::Unavailable("runtime history inspection failed".into()))?
+        .map_err(|_| HostError::Unavailable("runtime history inspection failed".into()))??;
+    serde_json::to_value(view)
+        .map_err(|_| HostError::Unavailable("runtime history view encoding failed".into()))
 }
 
 struct QuiesceLease {
@@ -79,7 +88,7 @@ struct QuiesceLease {
 }
 
 async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
-    let controller = host.runtime_history.clone();
+    let controller = host.sqlite_history()?.clone();
     let lease = tokio::task::spawn_blocking(move || controller.exclusive_execution())
         .await
         .map_err(|_| {
@@ -111,7 +120,7 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
     let workers: Box<dyn std::any::Any + Send> = Box::new((trees?, sessions?));
     core_workers?;
     extensions?;
-    let controller = host.runtime_history.clone();
+    let controller = host.sqlite_history()?.clone();
     let resources = tokio::task::spawn_blocking(move || controller.exclusive_resources())
         .await
         .map_err(|_| HostError::Unavailable("runtime history resource boundary failed".into()))??;
@@ -124,14 +133,14 @@ async fn quiesce(host: &KernelHost) -> Result<QuiesceLease> {
 
 async fn preflight(host: &KernelHost, target: BackendDefinition) -> Result<()> {
     let catalog = host.control.inspect().await?;
-    let controller = host.runtime_history.clone();
+    let controller = host.sqlite_history()?.clone();
     tokio::task::spawn_blocking(move || controller.preflight_grants(&target, catalog))
         .await
         .map_err(|_| HostError::Unavailable("runtime destination grant inspection failed".into()))?
 }
 
 pub(super) async fn transfer_status(host: &KernelHost, id: String) -> Result<Option<Receipt>> {
-    let controller = host.runtime_history.clone();
+    let controller = host.sqlite_history()?.clone();
     tokio::task::spawn_blocking(move || controller.status(&id))
         .await
         .map_err(|_| HostError::Unavailable("runtime transfer receipt unavailable".into()))?
@@ -143,8 +152,8 @@ pub(super) async fn plan_transfer(host: &KernelHost, selection: Selection) -> Re
     let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
     let lease = quiesce(host).await?;
     preflight(host, target.clone()).await?;
-    let controller = host.runtime_history.clone();
-    let now = host.store.now_ms();
+    let controller = host.sqlite_history()?.clone();
+    let now = host.store()?.now_ms();
     tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let _permit = permit;
@@ -170,8 +179,8 @@ pub(super) async fn prepare_transfer(host: &KernelHost, command: Preparation) ->
     let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
     let lease = quiesce(host).await?;
     preflight(host, target.clone()).await?;
-    let controller = host.runtime_history.clone();
-    let store = host.store.clone();
+    let controller = host.sqlite_history()?.clone();
+    let store = host.store()?.clone();
     let receipt = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let _permit = permit;
@@ -197,8 +206,8 @@ pub(super) async fn apply_transfer(host: &KernelHost, command: Command) -> Resul
     }
     let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
     let lease = quiesce(host).await?;
-    let controller = host.runtime_history.clone();
-    let store = host.store.clone();
+    let controller = host.sqlite_history()?.clone();
+    let store = host.store()?.clone();
     let receipt = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let _permit = permit;
@@ -229,7 +238,7 @@ pub(super) async fn abort_transfer(host: &KernelHost, command: Command) -> Resul
     }
     let permit = backpressure::acquire_management_work(host, "runtime history management").await?;
     let lease = quiesce(host).await?;
-    let controller = host.runtime_history.clone();
+    let controller = host.sqlite_history()?.clone();
     let receipt = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         let _permit = permit;

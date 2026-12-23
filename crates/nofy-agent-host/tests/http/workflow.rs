@@ -201,6 +201,7 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     assert_eq!(outcome(&server, "wf-agent").await["status"], "completed");
     assert!(
         host.store()
+            .unwrap()
             .children("wf-agent")
             .await
             .unwrap()
@@ -238,7 +239,13 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
         result(&outcome(&server, "wf-old").await)["value"]["result"],
         14
     );
-    let events = host.store().events("wf-tool", 0, 1000).await.unwrap().len();
+    let events = host
+        .store()
+        .unwrap()
+        .events("wf-tool", 0, 1000)
+        .await
+        .unwrap()
+        .len();
     post(
         &server,
         "/api/v1/runs",
@@ -246,7 +253,12 @@ async fn one_file_loads_reusable_workflow_tools_hooks_and_agents_with_frozen_dep
     )
     .await;
     assert_eq!(
-        host.store().events("wf-tool", 0, 1000).await.unwrap().len(),
+        host.store()
+            .unwrap()
+            .events("wf-tool", 0, 1000)
+            .await
+            .unwrap()
+            .len(),
         events
     );
     stop.cancel();

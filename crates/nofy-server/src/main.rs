@@ -46,6 +46,10 @@ struct ServeArgs {
     /// Requires the network-eval-storage feature; omitted means local SQLite.
     #[arg(long)]
     eval_db_credential: Option<String>,
+    /// Trusted credential reference for the PostgreSQL/MySQL runtime authority.
+    /// Requires network-runtime-storage; omitted means local SQLite.
+    #[arg(long)]
+    runtime_db_credential: Option<String>,
     /// Import/apply a `nofy.deployment/v1` system before listening.
     #[arg(long)]
     system_file: Option<PathBuf>,
@@ -245,6 +249,25 @@ async fn run_server(args: ServeArgs) -> std::result::Result<(), Box<dyn std::err
             let _ = reference;
             return Err(
                 "Eval database selection requires the network-eval-storage build feature".into(),
+            );
+        }
+    }
+    if let Some(reference) = args.runtime_db_credential {
+        #[cfg(feature = "network-runtime-storage")]
+        {
+            use nofy_agent_runtime::credentials::CredentialProvider;
+            let url = credentials
+                .resolve(&reference)
+                .await?
+                .ok_or("Runtime database credential is unavailable")?;
+            builder = builder.with_runtime_database(url);
+        }
+        #[cfg(not(feature = "network-runtime-storage"))]
+        {
+            let _ = reference;
+            return Err(
+                "Runtime database selection requires the network-runtime-storage build feature"
+                    .into(),
             );
         }
     }

@@ -43,6 +43,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     };
     assert!(
         host.store()
+            .unwrap()
             .inspect(&scope("single"))
             .await
             .unwrap()
@@ -66,6 +67,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         host.store()
+            .unwrap()
             .inspect(&scope("single"))
             .await
             .unwrap()
@@ -82,6 +84,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let before = host
         .store()
+        .unwrap()
         .inspect(&scope("limited"))
         .await
         .unwrap()
@@ -108,6 +111,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let after = host
         .store()
+        .unwrap()
         .inspect(&scope("limited"))
         .await
         .unwrap()
@@ -121,6 +125,7 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
     assert!(
         target
             .store()
+            .unwrap()
             .inspect(&scope("single"))
             .await
             .unwrap()

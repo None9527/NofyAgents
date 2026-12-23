@@ -320,9 +320,10 @@ async fn workflow_fact_hook_recovers_against_its_original_graph_checkpoint() {
         .clone();
     let release = import_value(&server, doc).await;
     post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute"})).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     let mut running =
         tokio::spawn(async move { supervisor.execute_submitted(&registry, "root").await });
     tokio::select! {
@@ -366,9 +367,10 @@ async fn effect_exit_process() {
     let host = host(std::path::Path::new(&path), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
     let (registry, _) = submit(&host, &server, &url, unmetered, "before_stop", false).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -433,6 +435,7 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
         );
         let before = host
             .store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()
@@ -459,7 +462,7 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
             })
         };
         if let Some(scope) = &scope {
-            let budget = host.store().inspect(scope).await.unwrap().unwrap();
+            let budget = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
             assert_eq!(budget.used.tool_calls, 0);
             assert_eq!(budget.reserved.tool_calls, 1);
         }
@@ -496,6 +499,7 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
         assert_eq!(control(&server, "root", command).await["record"], finished);
         let current = host
             .store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()
@@ -503,12 +507,18 @@ async fn unknown_hook_effect_is_reconciled_after_real_exit_with_and_without_budg
         assert_eq!(current.thread_id, before.thread_id);
         assert_eq!(current.composition, before.composition);
         if let Some(scope) = scope {
-            let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+            let budget = host
+                .store()
+                .unwrap()
+                .inspect(&scope)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(budget.used.tool_calls, 1);
             assert_eq!(budget.reserved.tool_calls, 0);
             assert_eq!(budget.used.model_calls, 1);
         }
-        let events = host.store().events("root", 0, 100).await.unwrap();
+        let events = host.store().unwrap().events("root", 0, 100).await.unwrap();
         assert!(
             serde_json::to_value(&events)
                 .unwrap()
@@ -545,7 +555,7 @@ async fn known_hook_gate_keeps_its_tool_receipt_and_does_not_repeat_http() {
         let target = page(&server).await;
         assert_eq!(target["targets"][0]["ticket"]["kind"], "gate", "{target}");
         let before = if let Some(scope) = &scope {
-            Some(host.store().inspect(scope).await.unwrap().unwrap())
+            Some(host.store().unwrap().inspect(scope).await.unwrap().unwrap())
         } else {
             None
         };
@@ -555,7 +565,13 @@ async fn known_hook_gate_keeps_its_tool_receipt_and_does_not_repeat_http() {
         assert!(done["outcome"]["Completed"].is_object(), "{done}");
         assert_eq!(values(&counts), [1, 1, 0]);
         if let (Some(scope), Some(before)) = (scope, before) {
-            let after = host.store().inspect(&scope).await.unwrap().unwrap();
+            let after = host
+                .store()
+                .unwrap()
+                .inspect(&scope)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(after.used, before.used);
             assert_eq!(after.reserved, before.reserved);
             assert_eq!(after.operation_count, before.operation_count);
@@ -576,14 +592,15 @@ async fn original_child_hook_effect_settles_and_resumes_its_workflow_without_new
         let server = serve(host.router()).await;
         let (registry, scope) =
             submit(&host, &server, &service.url, unmetered, "before_stop", true).await;
-        let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-            .with_lease_ttl(Duration::from_secs(2))
-            .unwrap();
+        let supervisor =
+            nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+                .with_lease_ttl(Duration::from_secs(2))
+                .unwrap();
         let mut running =
             tokio::spawn(async move { supervisor.execute_submitted(&registry, "root").await });
         tokio::select! {
             () = effect_started(&service.url) => {},
-            result = &mut running => panic!("child stopped before Hook dispatch: {result:?}; child identity sizes: {:?}; events: {:?}", host.store().children("root").await.unwrap().iter().map(|c| (&c.agent_name, c.composition.len(), c.run_id.len(), c.thread_id.len())).collect::<Vec<_>>(), host.store().events("root", 0, 100).await.unwrap()),
+            result = &mut running => panic!("child stopped before Hook dispatch: {result:?}; child identity sizes: {:?}; events: {:?}", host.store().unwrap().children("root").await.unwrap().iter().map(|c| (&c.agent_name, c.composition.len(), c.run_id.len(), c.thread_id.len())).collect::<Vec<_>>(), host.store().unwrap().events("root", 0, 100).await.unwrap()),
         }
         running.abort();
         let _ = running.await;
@@ -596,7 +613,7 @@ async fn original_child_hook_effect_settles_and_resumes_its_workflow_without_new
         }
         assert_eq!(target["targets"].as_array().unwrap().len(), 1, "{target}");
         assert_ne!(target["targets"][0]["event"]["scope"]["run_id"], "root");
-        let before = host.store().children("root").await.unwrap();
+        let before = host.store().unwrap().children("root").await.unwrap();
         control(&server, "root", json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"child-hook","receipt":{"ticket":target["targets"][0]["ticket"],"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let stop = CancellationToken::new();
@@ -607,7 +624,7 @@ async fn original_child_hook_effect_settles_and_resumes_its_workflow_without_new
         assert!(done["error"].is_null(), "{done}");
         assert!(done["outcome"]["Completed"].is_object(), "{done}");
         assert_eq!(values(&counts), [1, 1, 1]);
-        let after = host.store().children("root").await.unwrap();
+        let after = host.store().unwrap().children("root").await.unwrap();
         for original in before {
             let restored = after
                 .iter()
@@ -618,7 +635,13 @@ async fn original_child_hook_effect_settles_and_resumes_its_workflow_without_new
             assert_eq!(restored.checkpoint_key, original.checkpoint_key);
         }
         if let Some(scope) = scope {
-            let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+            let budget = host
+                .store()
+                .unwrap()
+                .inspect(&scope)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(budget.reserved, Default::default());
             assert_eq!(budget.used.model_calls, 1);
         }

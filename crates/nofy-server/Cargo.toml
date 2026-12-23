@@ -55,3 +55,4 @@ workspace = true
 
 [features]
 network-eval-storage = ["nofy-agent-eval/network-storage"]
+network-runtime-storage = ["nofy-agent-host/network-runtime-storage"]

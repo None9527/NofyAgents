@@ -113,7 +113,7 @@ fn start(host: &KernelHost) -> (CancellationToken, tokio::task::JoinHandle<()>) 
 async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_reverse_data() {
     let dir = nofy_test_support::canonical_tempdir().unwrap();
     let host = host(&dir.path().join("host"), Arc::new(AtomicUsize::new(0))).await;
-    let other = host.store().clone();
+    let other = host.store().unwrap().clone();
     let server = serve(host.router()).await;
     let doc = source(&dir.path().join("external"));
     let release = publish_doc(&server, doc).await["release"]
@@ -126,9 +126,9 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
         submission(&release, "queued-original"),
     )
     .await;
-    let origin = host.store().path().unwrap();
+    let origin = host.store().unwrap().path().unwrap();
     let original = inspect_snapshot(&origin).unwrap();
-    let identity = host.store().logical_identity().to_owned();
+    let identity = host.store().unwrap().logical_identity().to_owned();
     let first = plan(&server, &release, false).await;
     assert_eq!(first["inventory"], json!(original));
     let ready = prepare(&server, &release, false, "move", &first).await;
@@ -144,7 +144,14 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     .await;
     assert_eq!(rejected.0, 409, "{}", rejected.1);
     assert_eq!(rejected.1["error"]["code"], "runtime_conflict");
-    assert!(host.store().managed_run("blocked").await.unwrap().is_none());
+    assert!(
+        host.store()
+            .unwrap()
+            .managed_run("blocked")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let moved = post(
         &server,
         "/api/v1/resources/apply",
@@ -156,10 +163,10 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     )
     .await;
     assert_eq!(moved["phase"], "completed");
-    let external = host.store().path().unwrap();
+    let external = host.store().unwrap().path().unwrap();
     assert_ne!(external, origin);
     assert_eq!(other.path().unwrap(), external);
-    assert_eq!(host.store().logical_identity(), identity);
+    assert_eq!(host.store().unwrap().logical_identity(), identity);
     assert_eq!(inspect_snapshot(&external).unwrap(), original);
     let (stop, worker) = start(&host);
     let finished = closed(&server, "queued-original").await;
@@ -183,7 +190,7 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
         }),
     )
     .await;
-    let returned = host.store().path().unwrap();
+    let returned = host.store().unwrap().path().unwrap();
     assert_ne!(returned, origin);
     assert_ne!(returned, external);
     assert_eq!(
@@ -296,10 +303,11 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     let first = plan(&server, &release, false).await;
     let lease = host
         .store()
+        .unwrap()
         .acquire("change", "worker", Duration::from_secs(1))
         .await
         .unwrap();
-    host.store().release(&lease).await.unwrap();
+    host.store().unwrap().release(&lease).await.unwrap();
     let mut stale = selection(&release, false);
     stale["command_id"] = json!("stale");
     stale["fingerprint"] = first["fingerprint"].clone();
@@ -376,7 +384,7 @@ async fn scope_permissions_stale_plans_and_abort_are_explicit() {
     );
     assert_eq!(current(&server).await["writable"], true);
     assert_eq!(
-        host.store().path().unwrap(),
+        host.store().unwrap().path().unwrap(),
         dir.path().join("host/runtime.sqlite")
     );
 }

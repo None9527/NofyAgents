@@ -145,11 +145,12 @@ async fn cached_directory_authority_is_rechecked_before_publication_and_direct_j
             .await
             .is_err()
     );
-    let supervisor = RunSupervisor::new(kernel.store().clone());
+    let supervisor = RunSupervisor::new(kernel.store().unwrap().clone());
     assert!(supervisor.submit_program(submission.clone()).await.is_err());
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("missing-directory")
             .await
             .unwrap()
@@ -526,6 +527,7 @@ print(json.dumps({'committed': True}))
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("directory-unavailable-job")
             .await
             .unwrap()

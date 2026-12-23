@@ -8,7 +8,10 @@ pub mod credentials;
 pub mod extension;
 pub mod loader;
 pub mod native;
+mod runtime_backend;
 mod worker;
+pub use runtime_backend::RuntimeExecutionGuard;
+use runtime_backend::{PreparedStorage, RuntimeBackend, RuntimeSelection};
 
 use auth::Authorizer;
 use extension::{
@@ -75,6 +78,7 @@ pub struct KernelHostBuilder {
     credential_provider: Option<Arc<dyn CredentialProvider>>,
     loader_helper: Option<PathBuf>,
     extensions: Vec<Arc<dyn HostExtension>>,
+    runtime_selection: RuntimeSelection,
 }
 
 impl KernelHostBuilder {
@@ -87,6 +91,7 @@ impl KernelHostBuilder {
             credential_provider: None,
             loader_helper: None,
             extensions: Vec::new(),
+            runtime_selection: RuntimeSelection::default(),
         }
     }
 
@@ -115,6 +120,13 @@ impl KernelHostBuilder {
     /// Pin the standalone `nofy-proc-daemon` helper binary for sandboxed tools.
     pub fn with_loader_helper(mut self, path: impl Into<PathBuf>) -> Self {
         self.loader_helper = Some(path.into());
+        self
+    }
+
+    /// Select a trusted PostgreSQL/MySQL runtime credential. No SQLite fallback.
+    #[cfg(feature = "network-runtime-storage")]
+    pub fn with_network_runtime(mut self, url: String) -> Self {
+        self.runtime_selection = RuntimeSelection::Network(zeroize::Zeroizing::new(url));
         self
     }
 
@@ -148,10 +160,9 @@ impl KernelHostBuilder {
         }
 
         let directory = self.state_dir.clone();
-        let (catalog, store, loader, runtime_history, state_guard) =
+        let selection = self.runtime_selection;
+        let (catalog, loader, prepared, state_guard) =
             tokio::task::spawn_blocking(move || -> Result<_> {
-                // The state directory holds credentials, releases and run history.
-                // It is created owner-only, or an existing one must already be.
                 let state_guard =
                     nofy_fs::private::ensure_private_dir(&directory).map_err(|e| {
                         HostError::Unavailable(format!(
@@ -159,27 +170,87 @@ impl KernelHostBuilder {
                             directory.display()
                         ))
                     })?;
-                let loader = loader::Loader::open(&directory)?;
-                let admission = Arc::new(loader::admission::LoaderAdmission(loader.clone()));
-                let runtime_history = Arc::new(loader::runtime_history::Control::open(
-                    &loader.private_root,
-                    &directory.join("runtime.sqlite"),
-                )?);
-                let catalog = FileCatalogStore::open_with_admission(
-                    directory.join("catalog.json"),
-                    admission.clone(),
-                )?;
-                let store = SqliteStore::open_placed(
-                    &directory.join("runtime.sqlite"),
-                    runtime_history.clone(),
-                    Some(admission),
-                )?;
-                runtime_history.initialize()?;
-                Ok((catalog, store, loader, runtime_history, state_guard))
+                let directory = std::fs::canonicalize(&directory)
+                    .map_err(|e| HostError::Unavailable(e.to_string()))?;
+                match selection {
+                    RuntimeSelection::Sqlite => {
+                        let loader = loader::Loader::open(&directory)?;
+                        let admission =
+                            Arc::new(loader::admission::LoaderAdmission(loader.clone()));
+                        let history = Arc::new(loader::runtime_history::Control::open(
+                            &loader.private_root,
+                            &directory.join("runtime.sqlite"),
+                        )?);
+                        let catalog = FileCatalogStore::open_with_admission(
+                            directory.join("catalog.json"),
+                            admission.clone(),
+                        )?;
+                        let store = SqliteStore::open_placed(
+                            &directory.join("runtime.sqlite"),
+                            history.clone(),
+                            Some(admission),
+                        )?;
+                        history.initialize()?;
+                        Ok((
+                            Some(catalog),
+                            loader,
+                            PreparedStorage::Ready(RuntimeBackend::Sqlite { store, history }),
+                            state_guard,
+                        ))
+                    }
+                    #[cfg(feature = "network-runtime-storage")]
+                    RuntimeSelection::Network(url) => {
+                        let local =
+                            loader::network_runtime::LocalBinding::prepare(&directory, &url)?;
+                        let loader = loader::Loader::open_deferred(&directory)?;
+                        Ok((
+                            None,
+                            loader,
+                            PreparedStorage::Network { local, url },
+                            state_guard,
+                        ))
+                    }
+                }
             })
             .await
             .map_err(|e| HostError::Unavailable(e.to_string()))??;
+        #[cfg(not(feature = "network-runtime-storage"))]
+        let PreparedStorage::Ready(backend) = prepared;
+        #[cfg(feature = "network-runtime-storage")]
+        let backend = match prepared {
+            PreparedStorage::Ready(backend) => backend,
+            #[cfg(feature = "network-runtime-storage")]
+            PreparedStorage::Network { local, url } => {
+                let admission = Arc::new(loader::admission::LoaderAdmission(loader.clone()));
+                RuntimeBackend::Network(
+                    loader::network_runtime::NetworkOwner::open(
+                        local,
+                        &url,
+                        admission,
+                        loader.clone(),
+                    )
+                    .await?,
+                )
+            }
+        };
 
+        // A pending local unload barrier deliberately rejects catalog
+        // admission. In native mode recover the exact matched DB/file
+        // maintenance journal before reopening that same catalog.
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => {
+                let loader = loader.clone();
+                tokio::task::spawn_blocking(move || {
+                    FileCatalogStore::open_with_admission(
+                        loader.private_root.join("catalog.json"),
+                        Arc::new(loader::admission::LoaderAdmission(loader.clone())),
+                    )
+                })
+                .await
+                .map_err(|e| HostError::Unavailable(e.to_string()))??
+            }
+        };
         if let Some(provider) = &self.credential_provider {
             loader.set_source_credentials(provider.clone());
         }
@@ -195,7 +266,7 @@ impl KernelHostBuilder {
             },
         };
 
-        let runtime = RuntimeHandle::erase(store.clone());
+        let runtime = backend.handle();
         registry.register_factory(Arc::new(native::ApprovalFactory(runtime.clone())))?;
         registry.register_factory(Arc::new(loader::runtime_history::BackendFactory))?;
         registry.register_factory(Arc::new(
@@ -213,7 +284,7 @@ impl KernelHostBuilder {
 
         let bootstrap = BootstrapContext::new(
             loader.private_root.clone(),
-            store.clone(),
+            backend.sqlite().ok().cloned(),
             runtime.clone(),
             loader.clone(),
         );
@@ -234,14 +305,13 @@ impl KernelHostBuilder {
             control,
             supervisor,
             runtime,
-            store,
+            backend,
             registry,
             auth: Arc::new(self.auth),
             wake,
             stop,
             credentials: self.credentials,
             loader,
-            runtime_history,
             extensions: Arc::new(self.extensions),
             extension_drains: Arc::new(Vec::new()),
             extension_shutdowns: Arc::new(Vec::new()),
@@ -266,7 +336,7 @@ impl KernelHostBuilder {
             }
             managed_sqlite_files.extend(lifecycle.managed_sqlite_files);
         }
-        host.runtime_history
+        host.backend
             .register_managed_sqlite_files(managed_sqlite_files)?;
         host.extension_drains = Arc::new(drains);
         host.extension_shutdowns = Arc::new(shutdowns);
@@ -279,7 +349,7 @@ impl KernelHostBuilder {
 pub struct KernelHost {
     pub(crate) state_dir: PathBuf,
     pub(crate) control: ControlPlane,
-    pub(crate) store: SqliteStore,
+    pub(crate) backend: RuntimeBackend,
     pub(crate) supervisor: Arc<RunSupervisor<RuntimeHandle>>,
     pub(crate) runtime: RuntimeHandle,
     // Bootstrap metadata is immutable; request/worker clones share its schemas.
@@ -289,7 +359,6 @@ pub struct KernelHost {
     pub(crate) stop: CancellationToken,
     pub(crate) credentials: Option<Arc<credentials::FileCredentials>>,
     pub(crate) loader: loader::Loader,
-    pub(crate) runtime_history: Arc<loader::runtime_history::Control>,
     /// Keeps the checked state directory in place for the life of the host.
     pub(crate) _state_guard: Arc<nofy_fs::private::PrivateDirGuard>,
     pub(crate) extensions: Arc<Vec<Arc<dyn HostExtension>>>,
@@ -329,8 +398,11 @@ impl KernelHost {
     }
 
     /// SQLite-specific maintenance and compatibility. Runtime callers use runtime().
-    pub fn store(&self) -> &SqliteStore {
-        &self.store
+    pub fn store(&self) -> Result<&SqliteStore> {
+        self.backend.sqlite()
+    }
+    pub(crate) fn sqlite_history(&self) -> Result<&Arc<loader::runtime_history::Control>> {
+        self.backend.history()
     }
 
     pub fn supervisor(&self) -> &Arc<RunSupervisor<RuntimeHandle>> {
@@ -503,6 +575,7 @@ impl KernelHost {
         sessions?;
         core_workers?;
         extensions?;
+        self.backend.close().await?;
         result
     }
 }

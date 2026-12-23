@@ -43,7 +43,7 @@ async fn exact_http_events_preserve_u64_resume_and_native_compatibility() {
     // Controlled fixture state, not a production cursor-rewriting operation.
     // Include values above Number.MAX_SAFE_INTEGER and business data at u64::MAX.
     let first = 9_007_199_254_740_993u64;
-    let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(kernel.store().unwrap().path().unwrap()).unwrap();
     for cursor in [first, first + 1] {
         let event = EventEnvelope {
             version: 1,

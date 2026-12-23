@@ -44,5 +44,8 @@ libc = { workspace = true }
 [dev-dependencies]
 nofy-test-support = { workspace = true }
 
+[features]
+network-runtime-storage = ["nofy-agent-runtime/network-storage"]
+
 [lints]
 workspace = true

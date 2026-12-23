@@ -18,6 +18,8 @@ struct Change {
 pub(super) struct Savepoint {
     changes: usize,
     hints: observe::Hints,
+    declarations: usize,
+    identities: usize,
 }
 
 pub(crate) struct NativeTransaction<'a> {
@@ -26,6 +28,8 @@ pub(crate) struct NativeTransaction<'a> {
     changes: Vec<Change>,
     proofs: BTreeMap<String, Lease>,
     hints: observe::Hints,
+    declarations: Vec<admission::Declaration>,
+    identities: Vec<admission::Identity>,
 }
 
 impl<'a> NativeTransaction<'a> {
@@ -36,10 +40,70 @@ impl<'a> NativeTransaction<'a> {
             changes: vec![],
             proofs: BTreeMap::new(),
             hints: observe::Hints::default(),
+            declarations: vec![],
+            identities: vec![],
         }
     }
     pub(super) fn record_proof(&mut self, proof: &Lease) {
         self.proofs.insert(proof.key().into(), proof.clone());
+    }
+    pub(super) fn managed(&self) -> bool {
+        self.core.managed.is_some()
+    }
+    pub(super) fn stage_declaration(
+        &mut self,
+        kind: &'static str,
+        key: &str,
+        payload: &str,
+    ) -> Result<(), Error> {
+        if self.managed() {
+            let bytes = self
+                .declarations
+                .iter()
+                .map(|d| d.payload.len() + d.key.len())
+                .sum::<usize>();
+            if self.declarations.len() >= 1024
+                || bytes
+                    .saturating_add(payload.len())
+                    .saturating_add(key.len())
+                    > 256 * 1024 * 1024
+                || payload.len() > 64 * 1024 * 1024
+                || key.is_empty()
+                || key.len() > 65536
+            {
+                return Err(invalid("declared mutation exceeds limits"));
+            }
+            self.declarations.push(admission::Declaration {
+                kind,
+                key: key.to_owned(),
+                payload: payload.to_owned(),
+            });
+        }
+        Ok(())
+    }
+    pub(super) fn stage_identity(
+        &mut self,
+        kind: &'static str,
+        key: &str,
+        composition: &str,
+        root: Option<&str>,
+    ) -> Result<(), Error> {
+        if self.managed() {
+            if self.identities.len() >= 1024
+                || key.is_empty()
+                || key.len() > 65536
+                || composition.len() > 16 * 1024 * 1024
+            {
+                return Err(invalid("retained identity exceeds limits"));
+            }
+            self.identities.push(admission::Identity {
+                kind,
+                key: key.to_owned(),
+                digest: digest_key(composition),
+                root: root.map(str::to_owned),
+            });
+        }
+        Ok(())
     }
     pub(super) fn work_change(
         &mut self,
@@ -88,6 +152,8 @@ impl<'a> NativeTransaction<'a> {
         Ok(Savepoint {
             changes: self.changes.len(),
             hints: self.hints.clone(),
+            declarations: self.declarations.len(),
+            identities: self.identities.len(),
         })
     }
     pub(super) async fn administrative_finish(
@@ -102,6 +168,8 @@ impl<'a> NativeTransaction<'a> {
                 .map_err(db_error)?;
             self.changes.truncate(marker.changes);
             self.hints = marker.hints;
+            self.declarations.truncate(marker.declarations);
+            self.identities.truncate(marker.identities);
         }
         sqlx::raw_sql("RELEASE SAVEPOINT administrative_action")
             .execute(&mut **self)
@@ -110,6 +178,21 @@ impl<'a> NativeTransaction<'a> {
         Ok(())
     }
     pub(crate) async fn commit(mut self) -> Result<(), Error> {
+        let core = self.core;
+        let declarations = std::mem::take(&mut self.declarations);
+        let identities = std::mem::take(&mut self.identities);
+        let proofs = self.proofs.values().cloned().collect::<Vec<_>>();
+        let retained_mutation = !declarations.is_empty() || !identities.is_empty();
+        // The permit and native shared rail remain held through the original
+        // durable commit. Auxiliary state may only borrow retained roots.
+        let _permit = core
+            .admit_declarations(&mut self, declarations, identities, &proofs)
+            .await?;
+        if retained_mutation {
+            for proof in &proofs {
+                core.check_lease(&mut self, proof).await?;
+            }
+        }
         if !self.changes.is_empty() {
             let core = self.core;
             let changes = std::mem::take(&mut self.changes);
@@ -158,6 +241,7 @@ impl<'a> NativeTransaction<'a> {
                 core.check_lease(&mut self, proof).await?;
             }
         }
+        core.check_scheduler(&mut self.inner, true).await?;
         self.inner.commit().await.map_err(db_error)?;
         // Durable commit has already succeeded. A failed advisory signal is
         // not a failed SQL command; callers poll committed evidence instead.

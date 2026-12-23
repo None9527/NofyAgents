@@ -63,13 +63,32 @@ jobs:
           cargo test --locked -p nofy-agent-runtime --lib history_contract_tests
       - name: Validate SQLite Runtime fencing and durable execution
         run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
+      - name: Provision isolated managed Runtime and Host fixtures
+        run: |
+          for db in nofy_runtime_managed nofy_runtime_host nofy_runtime_retirement; do
+            docker exec ${{ job.services.postgres.id }} createdb -U nofy "$db"
+            docker exec ${{ job.services.mysql.id }} mysql -uroot -proot_test_only -e "CREATE DATABASE $db; GRANT ALL ON $db.* TO 'nofy'@'%'"
+          done
       - name: Validate real PostgreSQL and MySQL Runtime command contracts
         env:
           NOFY_TEST_RUNTIME_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable
           NOFY_TEST_RUNTIME_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_eval?ssl-mode=required
+          NOFY_TEST_RUNTIME_MANAGED_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_runtime_managed?sslmode=disable
+          NOFY_TEST_RUNTIME_MANAGED_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_runtime_managed?ssl-mode=required
         run: |
           cargo test --locked -p nofy-agent-runtime --no-default-features --features network-storage --test network_substrate -- --ignored --test-threads=1
           cargo test --locked -p nofy-agent-runtime --all-features --lib network_storage:: -- --ignored --test-threads=1
+      - name: Run shared SQLite, PostgreSQL and MySQL Host session and maintenance acceptance
+        env:
+          NOFY_TEST_RUNTIME_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable
+          NOFY_TEST_RUNTIME_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_eval?ssl-mode=required
+          NOFY_TEST_RUNTIME_HOST_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_runtime_host?sslmode=disable
+          NOFY_TEST_RUNTIME_HOST_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_runtime_host?ssl-mode=required
+          NOFY_TEST_RUNTIME_RETIREMENT_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_runtime_retirement?sslmode=disable
+          NOFY_TEST_RUNTIME_RETIREMENT_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_runtime_retirement?ssl-mode=required
+        run: |
+          cargo test --locked -p nofy-agent-host --all-features --test http runtime_backends:: -- --include-ignored --test-threads=1
+          cargo test --locked -p nofy-agent-host --all-features --lib native_retirement_recovery -- --ignored --test-threads=1
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
       - name: Run real PostgreSQL and MySQL contract cases

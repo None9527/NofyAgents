@@ -219,7 +219,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
             .control()
             .prepare(serde_json::from_value(release["bundle"]["document"].clone()).unwrap())
             .unwrap();
-        RunSupervisor::new(host.store().clone())
+        RunSupervisor::new(host.store().unwrap().clone())
             .execute_submitted(system.registry(), id)
             .await
             .unwrap();
@@ -242,7 +242,7 @@ async fn native_definitions_are_enumerated_pure_portable_and_keep_old_skill_bodi
         .control()
         .prepare(serde_json::from_value(first["bundle"]["document"].clone()).unwrap())
         .unwrap();
-    RunSupervisor::new(reopened.store().clone())
+    RunSupervisor::new(reopened.store().unwrap().clone())
         .execute_submitted(system.registry(), id)
         .await
         .unwrap();

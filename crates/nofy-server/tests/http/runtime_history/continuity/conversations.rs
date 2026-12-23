@@ -64,7 +64,7 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
         )
         .await;
     }
-    RunSupervisor::new(host.store().clone())
+    RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(&registry, "first")
         .await
         .unwrap();
@@ -123,7 +123,14 @@ async fn queued_session_turns_and_shared_budget_continue_after_forward_and_rever
     assert_eq!(after["created_at_ms"], original["created_at_ms"]);
     let mut foreign = scope.clone().unwrap();
     foreign.root_run_id = "second".into();
-    assert!(host.store().inspect(&foreign).await.unwrap().is_none());
+    assert!(
+        host.store()
+            .unwrap()
+            .inspect(&foreign)
+            .await
+            .unwrap()
+            .is_none()
+    );
     relocate(&host, &server, &storage, true, "session-reverse").await;
     assert_eq!(budget(&host, &scope).await.unwrap(), after);
     let session = read(&server, "/api/v1/sessions/conversation").await;
@@ -167,7 +174,7 @@ fn approval_run(release: &str, id: &str) -> Value {
 }
 fn pending_cancel(host: &KernelHost) -> (u64, bool) {
     let db = rusqlite::Connection::open_with_flags(
-        host.store().path().unwrap(),
+        host.store().unwrap().path().unwrap(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -206,6 +213,7 @@ async fn pending_approval_fifo_mail_and_durable_cancel_keep_original_identity_ac
     let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
     let record = host
         .store()
+        .unwrap()
         .execution_record("approved")
         .await
         .unwrap()
@@ -275,11 +283,14 @@ async fn pending_approval_fifo_mail_and_durable_cancel_keep_original_identity_ac
     );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     for id in input_ids {
-        let status =
-            nofy_agent_runtime::mailbox::MailboxSender::input_status(host.store(), &address, id)
-                .await
-                .unwrap()
-                .unwrap();
+        let status = nofy_agent_runtime::mailbox::MailboxSender::input_status(
+            host.store().unwrap(),
+            &address,
+            id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(serde_json::to_value(status).unwrap()["status"], "delivered");
     }
     post(&server, "/api/v1/runs", approval_run(&release, "cancelled")).await;

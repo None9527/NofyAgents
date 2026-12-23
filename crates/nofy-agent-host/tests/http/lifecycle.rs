@@ -86,6 +86,7 @@ async fn queued_cancel_and_disconnected_event_client_do_not_lose_or_duplicate_li
     .expect("commit fence did not quiesce while the model remained active");
     let record = host
         .store()
+        .unwrap()
         .execution_record("live-cancel")
         .await
         .unwrap()
@@ -128,6 +129,7 @@ async fn queued_cancel_and_disconnected_event_client_do_not_lose_or_duplicate_li
     drop(maintenance);
     let cursor = host
         .store()
+        .unwrap()
         .events("live-cancel", 0, 1000)
         .await
         .unwrap()

@@ -127,6 +127,85 @@ impl NetworkRuntimeCore {
         if self.decode_identity(&marker)? != self.identity {
             return Err(invalid("retention authority identity changed"));
         }
+        self.check_binding(&mut tx).await?;
+        self.check_scheduler(&mut tx, false).await?;
+        let mut certifications = std::collections::BTreeMap::<String, (String, String)>::new();
+        let mut owners =
+            std::collections::BTreeMap::<(String, String), (String, String, String)>::new();
+        let mut root_digests = std::collections::BTreeMap::<String, String>::new();
+        // Account proof sources in the same bounded snapshot. They grant no
+        // coverage until their original declaration/owner has been verified.
+        let limit = scan.limits.max_rows + 1;
+        let query = format!(
+            "SELECT digest,source_kind,CASE WHEN OCTET_LENGTH(source_key)<=65536 THEN source_key ELSE NULL END AS source_key FROM nofy_runtime_compositions_v1 ORDER BY digest LIMIT {limit}"
+        );
+        {
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&mut *tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                let digest: String = row.try_get("digest").map_err(db_error)?;
+                let kind: String = row.try_get("source_kind").map_err(db_error)?;
+                let key: String = row.try_get("source_key").map_err(db_error)?;
+                if digest.len() != 64
+                    || !matches!(kind.as_str(), "job" | "execution" | "session_operation")
+                    || key.is_empty()
+                {
+                    return Err(invalid("invalid composition certificate"));
+                }
+                account(&mut scan, (digest.len() + kind.len()) as u64, key.len())?;
+                for part in [
+                    b"certificate".as_slice(),
+                    digest.as_bytes(),
+                    kind.as_bytes(),
+                    key.as_bytes(),
+                ] {
+                    scan.hash.update((part.len() as u64).to_be_bytes());
+                    scan.hash.update(part);
+                }
+                certifications.insert(digest, (kind, key));
+            }
+        }
+        let limit = scan.limits.max_rows.saturating_sub(scan.coverage.rows) + 1;
+        let query = format!(
+            "SELECT source_kind,source_hash,CASE WHEN OCTET_LENGTH(source_key)<=65536 THEN source_key ELSE NULL END AS source_key,composition_digest,CASE WHEN OCTET_LENGTH(root_id)<=4096 THEN root_id ELSE NULL END AS root_id,root_digest FROM nofy_runtime_retained_owners_v1 ORDER BY source_kind,source_hash LIMIT {limit}"
+        );
+        {
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&mut *tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                let kind: String = row.try_get("source_kind").map_err(db_error)?;
+                let hash: String = row.try_get("source_hash").map_err(db_error)?;
+                let key: String = row.try_get("source_key").map_err(db_error)?;
+                let digest: String = row.try_get("composition_digest").map_err(db_error)?;
+                let root: String = row.try_get("root_id").map_err(db_error)?;
+                let root_digest: String = row.try_get("root_digest").map_err(db_error)?;
+                if !matches!(kind.as_str(), "checkpoint" | "child")
+                    || hash != digest_key(&key)
+                    || digest.len() != 64
+                    || root_digest.len() != 64
+                    || root.is_empty()
+                {
+                    return Err(invalid("invalid retained owner certificate"));
+                }
+                account(
+                    &mut scan,
+                    (kind.len() + hash.len() + digest.len() + root.len() + root_digest.len())
+                        as u64,
+                    key.len(),
+                )?;
+                for part in [
+                    b"owner".as_slice(),
+                    kind.as_bytes(),
+                    hash.as_bytes(),
+                    key.as_bytes(),
+                    digest.as_bytes(),
+                    root.as_bytes(),
+                    root_digest.as_bytes(),
+                ] {
+                    scan.hash.update((part.len() as u64).to_be_bytes());
+                    scan.hash.update(part);
+                }
+                owners.insert((kind, key), (digest, root, root_digest));
+            }
+        }
         for &(kind, table, key, order, payload, filter) in SOURCES {
             scan.check()?;
             let row_limit = scan.limits.max_rows.saturating_sub(scan.coverage.rows) + 1;
@@ -172,11 +251,61 @@ impl NetworkRuntimeCore {
                     key: format!("sha256:{}", digest_key(&key)),
                     slot: String::new(),
                 };
+                let opaque = scan.coverage.opaque_compositions;
+                scan.produced_compositions.clear();
                 retention_decode::record(kind, &payload, &origin, &mut scan, |origin, defs| {
                     visit(&mut value, origin, defs)
                 })?;
+                for digest in &scan.produced_compositions {
+                    if certifications
+                        .get(digest)
+                        .is_some_and(|(k, id)| k == kind && id == &key)
+                    {
+                        certifications.remove(digest);
+                    }
+                }
+                if self.managed.is_some() && kind == "execution" {
+                    #[derive(serde::Deserialize)]
+                    struct Original {
+                        run_id: String,
+                        composition: String,
+                    }
+                    let original: Original = decode(&payload)?;
+                    if original.run_id != key {
+                        return Err(invalid("retained execution identity mismatch"));
+                    }
+                    root_digests.insert(key.clone(), digest_key(&original.composition));
+                }
+                if let Some((digest, root, root_digest)) =
+                    owners.remove(&(kind.to_owned(), key.clone()))
+                {
+                    #[derive(serde::Deserialize)]
+                    struct Composition {
+                        composition: String,
+                    }
+                    let identity: Composition = decode(&payload)?;
+                    if digest != digest_key(&identity.composition)
+                        || root_digests.get(&root) != Some(&root_digest)
+                        || !scan.known_compositions.contains_key(&root_digest)
+                    {
+                        return Err(invalid(
+                            "retained owner does not match its source and frozen root",
+                        ));
+                    }
+                    if scan.coverage.opaque_compositions > opaque {
+                        scan.coverage.covered_compositions +=
+                            scan.coverage.opaque_compositions - opaque;
+                        scan.coverage.opaque_compositions = opaque;
+                        if scan.coverage.opaque_samples.last() == Some(&origin) {
+                            scan.coverage.opaque_samples.pop();
+                        }
+                    }
+                }
                 scan.check()?;
             }
+        }
+        if !owners.is_empty() || !certifications.is_empty() {
+            return Err(invalid("retained proof source missing from snapshot"));
         }
         tx.commit().await.map_err(db_error)?;
         scan.coverage.fingerprint = format!("{:x}", scan.hash.finalize());

@@ -72,6 +72,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     assert_eq!(first["outcome"]["message_count"], 0);
     let record = host
         .store()
+        .unwrap()
         .execution_record("event-data")
         .await
         .unwrap()
@@ -87,6 +88,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     );
     let events = host
         .store()
+        .unwrap()
         .events("event-data", 0, 1000)
         .await
         .unwrap()
@@ -97,6 +99,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     );
     assert_eq!(
         host.store()
+            .unwrap()
             .events("event-data", 0, 1000)
             .await
             .unwrap()
@@ -113,6 +116,7 @@ async fn one_file_declares_business_event_and_source_hook_then_migrates_its_lock
     );
     assert!(
         host.store()
+            .unwrap()
             .managed_run("bad-event")
             .await
             .unwrap()

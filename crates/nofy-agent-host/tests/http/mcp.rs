@@ -44,6 +44,7 @@ async fn budget(host: &KernelHost, document: &Value) -> Value {
     };
     json!(
         host.store()
+            .unwrap()
             .inspect(&BudgetScope {
                 root_run_id: "root".into(),
                 identity: profile.identity().into()
@@ -57,7 +58,7 @@ async fn execute(host: &KernelHost, document: &Value) {
         .control()
         .prepare(serde_json::from_value(document.clone()).unwrap())
         .unwrap();
-    RunSupervisor::new(host.store().clone())
+    RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(prepared.registry(), "root")
         .await
         .unwrap();
@@ -209,7 +210,7 @@ async fn uncertain_mcp_process() {
         .control()
         .prepare(serde_json::from_value(document).unwrap())
         .unwrap();
-    let supervisor = RunSupervisor::new(kernel.store().clone())
+    let supervisor = RunSupervisor::new(kernel.store().unwrap().clone())
         .with_lease_ttl(Duration::from_secs(2))
         .unwrap();
     tokio::spawn(async move {

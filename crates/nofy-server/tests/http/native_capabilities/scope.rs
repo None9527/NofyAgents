@@ -199,6 +199,7 @@ async fn resident_scoped_substitution_failure_does_not_start_child_or_reset_root
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert!(
         host.store()
+            .unwrap()
             .children("scoped-expansion")
             .await
             .unwrap()
@@ -217,7 +218,13 @@ async fn resident_scoped_substitution_failure_does_not_start_child_or_reset_root
         recovery["approvals"].as_array().unwrap().is_empty(),
         "{recovery}"
     );
-    let summary = host.store().inspect(&scope).await.unwrap().unwrap();
+    let summary = host
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(summary.used.model_calls, 2);
     assert_eq!(summary.used.tool_calls, 1);
     assert_eq!(summary.used.child_calls, 0);
@@ -367,11 +374,17 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
         if !allowed {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
-        let summary = host.store().inspect(&scope).await.unwrap().unwrap();
+        let summary = host
+            .store()
+            .unwrap()
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(summary.used.model_calls, limit);
         assert_eq!(summary.used.child_calls, 1);
         assert_eq!(writes.load(Ordering::SeqCst), 0);
-        let children = host.store().children(id).await.unwrap();
+        let children = host.store().unwrap().children(id).await.unwrap();
         assert!(
             children
                 .iter()
@@ -390,7 +403,13 @@ async fn native_skill_child_keeps_model_scope_parent_floor_approval_budget_and_c
             assert_eq!(requests.lock().unwrap().len(), before);
             assert_eq!(calls.load(Ordering::SeqCst), effects);
             assert_eq!(
-                host.store().inspect(&scope).await.unwrap().unwrap().used,
+                host.store()
+                    .unwrap()
+                    .inspect(&scope)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .used,
                 summary.used
             );
         }

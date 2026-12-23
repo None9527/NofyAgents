@@ -146,12 +146,13 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
                 422
             );
             let before = if let Some(scope) = &scope {
-                Some(content_digest(&host.store().inspect(scope).await.unwrap()).unwrap())
+                Some(content_digest(&host.store().unwrap().inspect(scope).await.unwrap()).unwrap())
             } else {
                 None
             };
             let original = host
                 .store()
+                .unwrap()
                 .execution_record("root")
                 .await
                 .unwrap()
@@ -177,6 +178,7 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             assert_eq!(view["status"], "abandoned");
             let current_record = host
                 .store()
+                .unwrap()
                 .execution_record("root")
                 .await
                 .unwrap()
@@ -203,6 +205,7 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             );
             let orig_req = host
                 .store()
+                .unwrap()
                 .managed_run("root")
                 .await
                 .unwrap()
@@ -239,7 +242,10 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             );
             if let Some(scope) = &scope {
                 assert_eq!(
-                    Some(content_digest(&host.store().inspect(scope).await.unwrap()).unwrap()),
+                    Some(
+                        content_digest(&host.store().unwrap().inspect(scope).await.unwrap())
+                            .unwrap()
+                    ),
                     before
                 );
             }
@@ -253,6 +259,7 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             assert_eq!(
                 reopened
                     .store()
+                    .unwrap()
                     .abandonment("root")
                     .await
                     .unwrap()
@@ -263,6 +270,7 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
             assert_eq!(
                 reopened
                     .store()
+                    .unwrap()
                     .managed_action("abandon")
                     .await
                     .unwrap()

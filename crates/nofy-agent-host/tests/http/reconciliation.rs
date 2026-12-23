@@ -29,9 +29,10 @@ async fn uncertain_child_process() {
     let server = serve(host.router()).await;
     let release = import_value(&server, source(&url)).await;
     post(&server, "/api/v1/runs", json!({"run_id":"uncertain-root","thread_id":"thread","system":"recover-effect","release":release,"program":"execute"})).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "uncertain-root")
@@ -169,6 +170,7 @@ async fn operator_child_evidence_continues_original_workflow_after_real_process_
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let marker = host
         .store()
+        .unwrap()
         .children("uncertain-root")
         .await
         .unwrap()

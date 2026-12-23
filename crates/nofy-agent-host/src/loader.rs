@@ -12,6 +12,8 @@ pub mod lifecycle;
 mod local;
 pub mod models;
 mod module_walk;
+#[cfg(feature = "network-runtime-storage")]
+pub(crate) mod network_runtime;
 #[cfg(test)]
 mod platform_skips;
 pub mod process_sessions;
@@ -68,7 +70,23 @@ pub struct Loader {
 }
 
 impl Loader {
+    pub(crate) fn network_binding_exists(state_dir: &Path) -> Result<bool> {
+        state_dir
+            .join("loader/network-runtime/binding.json")
+            .try_exists()
+            .map_err(storage::unavailable)
+    }
     pub fn open(state_dir: &Path) -> Result<Self> {
+        if Self::network_binding_exists(state_dir)? {
+            return Err(HostError::Invalid(
+                "network runtime state requires explicit matching backend selection".into(),
+            ));
+        }
+        let loader = Self::open_deferred(state_dir)?;
+        loader.recover_objects()?;
+        Ok(loader)
+    }
+    pub(crate) fn open_deferred(state_dir: &Path) -> Result<Self> {
         let private_root = std::fs::canonicalize(state_dir).map_err(storage::unavailable)?;
         let root = storage::directory(&private_root.join("loader"))?;
         let cache = lifecycle::CacheLifecycle::open(&root)?;
@@ -107,7 +125,6 @@ impl Loader {
             source_credentials: tokio::sync::watch::channel(None).0,
             acquisition_stop,
         };
-        loader.recover_objects()?;
         Ok(loader)
     }
 

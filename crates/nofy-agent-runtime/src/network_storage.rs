@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row, any::AnyPoolOptions};
 use std::time::Duration;
 mod abandonment;
+mod admission;
 mod approval;
 mod budget;
 mod events;
@@ -18,12 +19,15 @@ mod observe;
 mod queries;
 mod recovery;
 mod retention;
+mod scheduler;
 mod schema;
 mod session;
 #[cfg(test)]
 mod test_fixture;
 mod transaction;
 mod work;
+pub use admission::NativeRetirementToken;
+pub use scheduler::NativeScheduler;
 pub(crate) use transaction::NativeTransaction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +114,8 @@ pub struct NetworkRuntimeCore {
     pub(crate) pool: AnyPool,
     pub(crate) dialect: NetworkDialect,
     identity: String,
+    managed: Option<admission::Managed>,
+    scheduler: Option<Lease>,
     observer: std::sync::Arc<observe::Observer>,
     inventory_work: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -129,6 +135,36 @@ struct LeaseRow {
 
 impl NetworkRuntimeCore {
     pub async fn connect(url: &str) -> Result<Self, Error> {
+        Self::open(url, None, None).await
+    }
+
+    /// Bind a fresh native runtime to one durable deployment and the exact
+    /// commit admission policy. Reconnecting requires the same identities.
+    pub async fn connect_managed(
+        url: &str,
+        deployment: String,
+        policy: std::sync::Arc<dyn crate::admission::CommitAdmission>,
+    ) -> Result<Self, Error> {
+        let managed = admission::Managed::new(deployment, policy)?;
+        Self::open(url, Some(managed), None).await
+    }
+
+    /// Reopen only the previously selected authority. An unavailable/missing
+    /// database must not create a replacement runtime on this path.
+    pub async fn reopen_managed(
+        url: &str,
+        deployment: String,
+        policy: std::sync::Arc<dyn crate::admission::CommitAdmission>,
+        expected: &str,
+    ) -> Result<Self, Error> {
+        let managed = admission::Managed::new(deployment, policy)?;
+        Self::open(url, Some(managed), Some(expected)).await
+    }
+    async fn open(
+        url: &str,
+        managed: Option<admission::Managed>,
+        expected: Option<&str>,
+    ) -> Result<Self, Error> {
         let dialect = NetworkDialect::from_url(url)?;
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
@@ -153,22 +189,28 @@ impl NetworkRuntimeCore {
             pool,
             dialect,
             identity: String::new(),
+            managed,
+            scheduler: None,
             observer: std::sync::Arc::new(observe::Observer::new()),
             inventory_work: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         };
-        core.initialize().await?;
+        core.initialize(expected).await?;
+        core.bind_admission().await?;
         Ok(core)
     }
 
     pub fn authority_identity(&self) -> &str {
         &self.identity
     }
+    pub fn network_dialect(&self) -> NetworkDialect {
+        self.dialect
+    }
 
     pub(crate) fn query(&self, pg: &'static str, mysql: &'static str) -> &'static str {
         self.dialect.choose(pg, mysql)
     }
 
-    async fn initialize(&mut self) -> Result<(), Error> {
+    async fn initialize(&mut self, expected: Option<&str>) -> Result<(), Error> {
         let ddl: &[&str] = match self.dialect {
             NetworkDialect::Postgres => &[
                 "CREATE TABLE IF NOT EXISTS nofy_runtime_authority_v1 (slot BIGINT PRIMARY KEY, version BIGINT NOT NULL, identity VARCHAR(36) NOT NULL)",
@@ -192,10 +234,12 @@ impl NetworkRuntimeCore {
         let (meta_ddl, domain_ddl) = ddl
             .split_first()
             .ok_or_else(|| invalid("missing schema definition"))?;
-        sqlx::query(*meta_ddl)
-            .execute(&self.pool)
-            .await
-            .map_err(db_error)?;
+        if expected.is_none() {
+            sqlx::query(*meta_ddl)
+                .execute(&self.pool)
+                .await
+                .map_err(db_error)?;
+        }
         let marker =
             sqlx::query("SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1")
                 .fetch_optional(&self.pool)
@@ -203,6 +247,9 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
         if let Some(marker) = marker {
             self.identity = self.decode_identity(&marker)?;
+            if expected.is_some_and(|id| id != self.identity) {
+                return Err(invalid("selected runtime authority changed"));
+            }
             for stmt in [
                 "SELECT key_hash FROM nofy_runtime_leases_v1 LIMIT 0",
                 "SELECT key_hash FROM nofy_runtime_checkpoints_v1 LIMIT 0",
@@ -219,6 +266,9 @@ impl NetworkRuntimeCore {
                     .map_err(db_error)?;
             }
             return Ok(());
+        }
+        if expected.is_some() {
+            return Err(invalid("previous runtime authority is missing"));
         }
         let execution_ddl = match self.dialect {
             NetworkDialect::Postgres => schema::PG,
@@ -306,6 +356,8 @@ impl NetworkRuntimeCore {
         if self.decode_identity(&row)? != self.identity {
             return Err(invalid("authority identity changed"));
         }
+        self.check_binding(&mut tx).await?;
+        self.check_scheduler(&mut tx, true).await?;
         Ok(NativeTransaction::new(self, tx))
     }
 
@@ -361,6 +413,9 @@ impl NetworkRuntimeCore {
         if proof.authority() != self.identity {
             return Err(invalid("lease belongs to a different storage authority"));
         }
+        if self.managed.is_some() && self.scheduler.is_none() && proof.key() != scheduler::KEY {
+            return Err(invalid("managed execution requires an active scheduler"));
+        }
         let row = self
             .lock_lease(tx, proof.key())
             .await?
@@ -376,6 +431,17 @@ impl NetworkRuntimeCore {
     }
 
     pub async fn acquire_lease(
+        &self,
+        key: String,
+        owner: String,
+        ttl: Duration,
+    ) -> Result<Lease, Error> {
+        if key == scheduler::KEY || self.managed.is_some() && self.scheduler.is_none() {
+            return Err(invalid("managed execution requires an active scheduler"));
+        }
+        self.acquire_lease_inner(key, owner, ttl).await
+    }
+    async fn acquire_lease_inner(
         &self,
         key: String,
         owner: String,
@@ -459,6 +525,9 @@ impl NetworkRuntimeCore {
     }
 
     pub async fn release_lease(&self, proof: &Lease) -> Result<(), Error> {
+        if self.managed.is_some() && self.scheduler.is_none() && proof.key() != scheduler::KEY {
+            return Err(invalid("managed execution requires an active scheduler"));
+        }
         if proof.authority() != self.identity {
             return Err(invalid("lease belongs to a different storage authority"));
         }
@@ -561,6 +630,12 @@ impl NetworkRuntimeCore {
             if existing.as_ref().map(|p| p.revision) != Some(expected) {
                 return Err(invalid("concurrent thread update"));
             }
+            if existing
+                .as_ref()
+                .is_some_and(|old| old.composition != cp.composition)
+            {
+                tx.stage_identity("checkpoint", key, &cp.composition, None)?;
+            }
             let stmt = self.query(
                 "UPDATE nofy_runtime_checkpoints_v1 SET revision=$1,payload=$2 WHERE key_hash=$3 AND revision=$4",
                 "UPDATE nofy_runtime_checkpoints_v1 SET revision=?,payload=? WHERE key_hash=? AND revision=?",
@@ -580,6 +655,7 @@ impl NetworkRuntimeCore {
                 return Err(invalid("concurrent thread update"));
             }
         } else {
+            tx.stage_identity("checkpoint", key, &cp.composition, None)?;
             let stmt = self.query(
                 "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES($1,$2,$3,$4)",
                 "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES(?,?,?,?)",

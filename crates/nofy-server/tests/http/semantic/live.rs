@@ -34,6 +34,7 @@ async fn budget_suspension_keeps_the_original_source_plan_and_successful_embeddi
     assert!(wire.chats.lock().unwrap().is_empty());
     let before = host
         .store()
+        .unwrap()
         .load("18:semantic-assistantroot")
         .await
         .unwrap()
@@ -63,7 +64,13 @@ async fn budget_suspension_keeps_the_original_source_plan_and_successful_embeddi
         root_run_id: "root".into(),
         identity: profile.identity().into(),
     };
-    let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+    let budget = host
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(budget.used.model_calls, 1);
     post(
         &server,
@@ -83,7 +90,13 @@ async fn budget_suspension_keeps_the_original_source_plan_and_successful_embeddi
     );
     assert_eq!(wire.embeddings.lock().unwrap().len(), 2);
     assert_eq!(wire.chats.lock().unwrap().len(), 1);
-    let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+    let budget = host
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(budget.used.model_calls, 3);
     assert_eq!(budget.reserved.model_calls, 0);
     stop.cancel();

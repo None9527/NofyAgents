@@ -79,9 +79,10 @@ async fn uncertain_model_process() {
         run["attachments"] = json!([]);
     }
     post(&server, "/api/v1/runs", run).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -320,7 +321,7 @@ async fn real_model_intent_reconciles_root_or_workflow_child_without_repeating_t
             control(&server, "root", same).await;
             assert!(action_result(&server, "root", "same-response").await["error"].is_null());
             if let Some(scope) = &scope {
-                let summary = host.store().inspect(scope).await.unwrap().unwrap();
+                let summary = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
                 assert_eq!(summary.used.model_calls, if child { 1 } else { 2 });
                 // The root flow also receives the one-word SSE follow-up (10 in, 1 out).
                 assert_eq!(

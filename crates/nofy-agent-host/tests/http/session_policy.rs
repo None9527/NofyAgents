@@ -97,7 +97,7 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
         .0,
         403
     );
-    RunSupervisor::new(kernel.store().clone())
+    RunSupervisor::new(kernel.store().unwrap().clone())
         .execute_submitted(&registry, "first")
         .await
         .unwrap();
@@ -251,6 +251,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("first")
             .await
             .unwrap()
@@ -259,6 +260,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
     assert!(
         kernel
             .store()
+            .unwrap()
             .session("conversation")
             .await
             .unwrap()
@@ -305,7 +307,7 @@ async fn rejected_turn_releases_fifo_from_its_receipt() {
         body
     };
     post(&server, "/api/v1/runs", submit("policy-denied")).await;
-    let store = kernel.store();
+    let store = kernel.store().unwrap();
     let supervisor = RunSupervisor::new(store.clone());
     supervisor
         .execute_submitted(&registry, "first")
@@ -371,7 +373,7 @@ async fn session_titles_skip_governed_models_and_require_a_completed_response() 
             .clone();
         let release = import(&server, &doc).await;
         post(&server, "/api/v1/sessions/send", start(&release, "start")).await;
-        let store = kernel.store();
+        let store = kernel.store().unwrap();
         let supervisor = RunSupervisor::new(store.clone());
         supervisor
             .execute_submitted(&registry, "first")

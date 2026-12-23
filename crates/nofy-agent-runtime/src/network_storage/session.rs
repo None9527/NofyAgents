@@ -240,6 +240,9 @@ impl NetworkRuntimeCore {
         b: &SessionBinding,
     ) -> Result<(), Error> {
         let s = &b.session;
+        if tx.managed() {
+            tx.stage_declaration("session", &s.id, &encode(b)?)?;
+        }
         let p = &b.profile;
         let stmt=self.query("INSERT INTO nofy_runtime_sessions_v1(session_hash,session_id,thread_hash,thread_key,active_release,pin_mode,parent_session_id,fork_turn_id,fork_msg_idx,revision,lifecycle,archived,display_name,labels,policy_json,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)","INSERT INTO nofy_runtime_sessions_v1(session_hash,session_id,thread_hash,thread_key,active_release,pin_mode,parent_session_id,fork_turn_id,fork_msg_idx,revision,lifecycle,archived,display_name,labels,policy_json,digest,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         sqlx::query(stmt)
@@ -273,6 +276,21 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let p = &b.profile;
         let s = &b.session;
+        if tx.managed() {
+            let stmt = self.query(
+                "SELECT policy_json FROM nofy_runtime_sessions_v1 WHERE session_hash=$1",
+                "SELECT policy_json FROM nofy_runtime_sessions_v1 WHERE session_hash=?",
+            );
+            let old = sqlx::query_scalar::<_, Option<String>>(stmt)
+                .bind(digest_key(&s.id))
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_error)?;
+            let new = p.policy.as_ref().map(encode).transpose()?;
+            if old != new {
+                tx.stage_declaration("session", &s.id, &encode(b)?)?;
+            }
+        }
         let stmt=self.query("UPDATE nofy_runtime_sessions_v1 SET active_release=$1,pin_mode=$2,revision=$3,lifecycle=$4,archived=$5,display_name=$6,labels=$7,policy_json=$8,digest=$9,payload=$10 WHERE session_hash=$11","UPDATE nofy_runtime_sessions_v1 SET active_release=?,pin_mode=?,revision=?,lifecycle=?,archived=?,display_name=?,labels=?,policy_json=?,digest=?,payload=? WHERE session_hash=?");
         sqlx::query(stmt)
             .bind(&s.release)

@@ -142,11 +142,12 @@ async fn prepared_image_manifests_are_rechecked_at_publication_and_direct_runtim
             .await
             .is_err()
     );
-    let supervisor = RunSupervisor::new(kernel.store().clone());
+    let supervisor = RunSupervisor::new(kernel.store().unwrap().clone());
     assert!(supervisor.submit_program(submission.clone()).await.is_err());
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_job("stale-image")
             .await
             .unwrap()

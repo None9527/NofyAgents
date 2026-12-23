@@ -121,7 +121,7 @@ fn validate_objects(objects: &[ObjectKey]) -> Result<()> {
     Ok(())
 }
 impl UnloadCommand {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         sources::name(&self.command_id)?;
         storage::digest(&self.fingerprint)?;
         validate_objects(&self.objects)
@@ -358,7 +358,9 @@ impl KernelHost {
             })
             .await
             .map_err(storage::unavailable)??;
-            if let Some(receipt) = complete {
+            if let Some(receipt) = complete
+                && !host.backend.native()
+            {
                 return Ok(receipt);
             }
             let loader = host.loader.clone();
@@ -367,49 +369,81 @@ impl KernelHost {
                     .await
                     .map_err(storage::unavailable)??,
             );
-            let store = host.loader.unload.clone();
-            let candidate = command.clone();
-            let guard = lease.clone();
-            let replay = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                store.replay(&candidate)
-            })
-            .await
-            .map_err(storage::unavailable)??;
-            if let Some(receipt) = replay {
-                if receipt.state == UnloadState::Complete {
-                    let store = host.loader.unload.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _lease = lease;
-                        store.settle_barrier(&store.read()?)
-                    })
-                    .await
-                    .map_err(storage::unavailable)??;
-                    return Ok(receipt);
-                }
-            } else {
-                let plan = host
-                    .unload_plan_inner(command.objects.clone(), &lease)
-                    .await?;
-                if !plan.eligible
-                    || plan.fingerprint != command.fingerprint
-                    || plan.revision != command.expected_revision
-                {
-                    return Err(HostError::Control(ControlError::CommandConflict));
-                }
+            #[cfg(feature = "network-runtime-storage")]
+            let native = match &host.backend {
+                crate::RuntimeBackend::Network(owner) => Some((
+                    owner.clone(),
+                    owner.prepare_retirement(command.clone()).await?,
+                )),
+                _ => None,
+            };
+            let result: Result<UnloadReceipt> = async {
                 let store = host.loader.unload.clone();
+                let candidate = command.clone();
                 let guard = lease.clone();
-                tokio::task::spawn_blocking(move || {
+                let replay = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
-                    store.begin(command, plan)
+                    store.replay(&candidate)
                 })
                 .await
                 .map_err(storage::unavailable)??;
-            }
-            let loader = host.loader.clone();
-            tokio::task::spawn_blocking(move || loader.unload.resume(loader.unload.read()?, &lease))
+                if let Some(receipt) = replay {
+                    if receipt.state == UnloadState::Complete {
+                        let store = host.loader.unload.clone();
+                        let guard = lease.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _lease = guard;
+                            store.settle_barrier(&store.read()?)
+                        })
+                        .await
+                        .map_err(storage::unavailable)??;
+                        return Ok(receipt);
+                    }
+                } else {
+                    let plan = host
+                        .unload_plan_inner(command.objects.clone(), &lease)
+                        .await?;
+                    if !plan.eligible
+                        || plan.fingerprint != command.fingerprint
+                        || plan.revision != command.expected_revision
+                    {
+                        return Err(HostError::Control(ControlError::CommandConflict));
+                    }
+                    let store = host.loader.unload.clone();
+                    let guard = lease.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        store.begin(command, plan)
+                    })
+                    .await
+                    .map_err(storage::unavailable)??;
+                }
+                let loader = host.loader.clone();
+                let guard = lease.clone();
+                tokio::task::spawn_blocking(move || {
+                    loader.unload.resume(loader.unload.read()?, &guard)
+                })
                 .await
                 .map_err(storage::unavailable)?
+            }
+            .await;
+            #[cfg(feature = "network-runtime-storage")]
+            if let Some((owner, intent)) = native {
+                match owner
+                    .finish_retirement_if_settled(&host.loader, &intent)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) if result.is_err() => {} // exact durable intent remains recoverable
+                    Ok(false) => {
+                        return Err(HostError::Unavailable(
+                            "native retirement journal remains pending".into(),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            result
         })
         .await
         .map_err(storage::unavailable)?

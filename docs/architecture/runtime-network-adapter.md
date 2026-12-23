@@ -299,3 +299,77 @@ admission and consistent retention proof before enabling execution.
   and declaration commits must fail closed or commit against the exact same
   reference cut. Verify that normal execution recovery can still settle an
   effect while loader retirement is unavailable. Test both real engines.
+
+## Managed native Host assembly
+
+The native authority now has a durable deployment/admission binding and a
+separate declaration-maintenance rail. An unbound populated authority cannot
+be adopted implicitly. Previously opened standalone pools recheck the binding
+on every transaction, and a Host reconnect verifies the original identity
+before opening a replacement schema. The managed scheduler has one durable
+lease generation with database-clock expiry. Producer-only managed
+connections may submit and read, but cannot claim an execution lease; the
+active Host core rechecks its scheduler generation inside each transaction.
+This is not multi-Host scheduling or cross-host catalog relocation.
+
+New configuration-bearing writes stage their declarations in the owning
+SQL transaction. The loader commit permit and native shared declaration rail
+survive until SQL commit; denial rolls back the original job, sequence and
+certifications. Session metadata and stable receipt updates do not reenter
+the resource admission path. Exact frozen composition certifications and
+lease-verified inherited auxiliary ownership are included in consistent
+retention snapshots; unowned or contradictory proofs do not establish
+absence. This is a trusted application boundary, not a restriction on a
+database administrator issuing arbitrary SQL.
+
+Persistent object retirement now has a crash-safe native/local handshake:
+the Host first journals a unique command/token in its private local catalog
+directory, then durably excludes new database declaration commits. It holds
+the existing loader usage/commit locks, recomputes the retention cut and
+physical plan, journals physical side effects and finishes the original
+database token only after the local journal settles. A failed plan releases
+the token only when no physical operation is pending. The exact token is
+replayable after a lost SQL acknowledgement. On startup the Host verifies the
+selected database and matching durable token before resuming physical removal,
+and recovers the local journal before reopening catalog admission. Unmatched
+pending proof fails closed; merely dropping a database connection never
+unblocks declarations. Stable control, receipts and inherited state do not
+wait on this declaration rail.
+
+Host assembly selects one RuntimeHandle and a separate backend-specific
+maintenance capability. A native Host creates no runtime.sqlite and will not
+fall back to one after an unavailable or incorrect database selection.
+SQLite placement/file transfer retains its original implementation; native
+file relocation is explicitly unsupported. The local binding contains the
+deployment and logical database authority, not a connection secret. Existing
+SQLite runtime files are not automatically migrated. Compatibility
+`KernelHost::store()` and its extension equivalents are fallible SQLite-only
+accessors; normal consumers use `runtime()`.
+
+The daemon build feature is `network-runtime-storage`; the trusted
+`--runtime-db-credential` selection resolves a PostgreSQL/MySQL URL separately
+from Eval storage. Omitted selection retains local SQLite. The same typed
+Host acceptance exercises session start/replay, budget continuity over
+restart, workflow and human gates, exact approval/resume, external-effect
+counts, reference reads, and native persistent unload/replay. Native-specific
+fault fixtures cover an interrupted retirement before physical intent and
+after both journals are persisted. The CI workflow provisions fresh isolated
+databases for these managed scenarios. PostgreSQL 17 CI and the final
+three-platform result remain independent from local WSL evidence.
+
+### Local acceptance cut (2026-12-23)
+
+| Scenario group | SQLite | PostgreSQL 18.7 | MySQL 8.4.13 |
+| --- | --- | --- | --- |
+| Durable execution, fencing, queue/session/work, cancellation, recovery and budgets | existing shared regression suite | native command/integration suite | native command/integration suite |
+| Managed authority binding, rejected declaration rollback, scheduler takeover after expiry, retirement exclusion | existing admission | pass | pass |
+| Identical assembled Host HTTP lifecycle: continuous multi-turn/restart, budget exhaustion, direct/attached workflow and human responses, exact approval and external effects, live streaming/interjection/cancel | pass | pass | pass |
+| Retained declaration snapshot and persistent unload, stale plan and exact replay | existing SQLite suite | pass | pass |
+| Restart after native retirement intent, before/after local durable removal intent | existing SQLite local journal suite | pass | pass |
+
+The grouped WSL run passed 14 native library cases, 13 native integration
+cases, the three assembled-Host scenarios and two native retirement
+restart cases (32 cases overall). The static platform and framework-boundary
+ratchets passed. PG17 and Windows/macOS CI are required release evidence.
+This is one selected runtime per Host, not transactional writes distributed
+across unrelated stores.

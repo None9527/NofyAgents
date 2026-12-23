@@ -34,7 +34,7 @@ pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
 /// Bootstrap-time context passed to [`HostExtension::register_factories`].
 pub struct BootstrapContext {
     state_dir: PathBuf,
-    store: SqliteStore,
+    store: Option<SqliteStore>,
     runtime: RuntimeHandle,
     loader: loader::Loader,
 }
@@ -42,7 +42,7 @@ pub struct BootstrapContext {
 impl BootstrapContext {
     pub(crate) fn new(
         state_dir: PathBuf,
-        store: SqliteStore,
+        store: Option<SqliteStore>,
         runtime: RuntimeHandle,
         loader: loader::Loader,
     ) -> Self {
@@ -58,8 +58,10 @@ impl BootstrapContext {
         &self.state_dir
     }
 
-    pub fn store(&self) -> &SqliteStore {
-        &self.store
+    pub fn store(&self) -> Result<&SqliteStore> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| HostError::Invalid("selected runtime has no SQLite storage file".into()))
     }
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
@@ -94,8 +96,8 @@ impl KernelContext {
         &self.host.control
     }
 
-    pub fn store(&self) -> &SqliteStore {
-        &self.host.store
+    pub fn store(&self) -> Result<&SqliteStore> {
+        self.host.store()
     }
 
     pub fn runtime(&self) -> &RuntimeHandle {
@@ -142,8 +144,8 @@ impl KernelContext {
     }
 
     /// Acquire a shared runtime-history execution guard when history is writable.
-    pub fn try_execution_guard(&self) -> Result<Option<loader::runtime_history::ExecutionGuard>> {
-        self.host.runtime_history.execution_guard()
+    pub fn try_execution_guard(&self) -> Result<Option<crate::RuntimeExecutionGuard>> {
+        self.host.backend.execution()
     }
 
     /// Run admission checks across all installed extensions for a compiled program.

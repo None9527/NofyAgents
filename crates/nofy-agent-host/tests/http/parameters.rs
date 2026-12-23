@@ -56,8 +56,22 @@ async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_chang
         let (status, _) =
             request(&server, reqwest::Method::POST, "/api/v1/runs", ADMIN, body).await;
         assert_eq!(status, 422, "{id}");
-        assert!(host.store().managed_run(id).await.unwrap().is_none());
-        assert!(host.store().execution_job(id).await.unwrap().is_none());
+        assert!(
+            host.store()
+                .unwrap()
+                .managed_run(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host.store()
+                .unwrap()
+                .execution_job(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
@@ -104,6 +118,7 @@ async fn one_release_accepts_distinct_tool_and_workflow_parameters_without_chang
         assert_eq!(result(&outcome(&server, id).await)["value"], value);
         assert_eq!(
             host.store()
+                .unwrap()
                 .managed_run(id)
                 .await
                 .unwrap()

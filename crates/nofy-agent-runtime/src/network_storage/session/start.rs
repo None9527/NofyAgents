@@ -93,6 +93,9 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let r = &op.receipt;
         verify_operation(op, &r.command_id)?;
+        if tx.managed() && op.prepared.is_some() {
+            tx.stage_declaration("session_operation", &r.command_id, &encode(op)?)?;
+        }
         let stmt=self.query("INSERT INTO nofy_runtime_session_ops_v1(command_hash,command_id,session_hash,session_id,operation,phase,run_hash,run_id,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(command_hash) DO NOTHING","INSERT INTO nofy_runtime_session_ops_v1(command_hash,command_id,session_hash,session_id,operation,phase,run_hash,run_id,digest,payload) VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE command_hash=command_hash");
         sqlx::query(stmt)
             .bind(digest_key(&r.command_id))
@@ -117,6 +120,27 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let r = &op.receipt;
         verify_operation(op, &r.command_id)?;
+        if tx.managed() {
+            let old = self
+                .read_session_operation(tx, &r.command_id, false)
+                .await?
+                .ok_or_else(|| invalid("session operation missing"))?;
+            let declaration = |o: &SessionOperation| -> Result<Option<String>, Error> {
+                o.prepared
+                    .as_ref()
+                    .map(|p| {
+                        encode(&(
+                            &p.submission.snapshot,
+                            &p.submission.composition_digest,
+                            &p.policy,
+                        ))
+                    })
+                    .transpose()
+            };
+            if declaration(&old)? != declaration(op)? {
+                tx.stage_declaration("session_operation", &r.command_id, &encode(op)?)?;
+            }
+        }
         let stmt=self.query("UPDATE nofy_runtime_session_ops_v1 SET phase=$1,digest=$2,payload=$3 WHERE command_hash=$4","UPDATE nofy_runtime_session_ops_v1 SET phase=?,digest=?,payload=? WHERE command_hash=?");
         sqlx::query(stmt)
             .bind(&r.phase)

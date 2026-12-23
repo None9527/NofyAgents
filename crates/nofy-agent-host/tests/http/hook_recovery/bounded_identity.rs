@@ -79,9 +79,10 @@ async fn original_large_governed_agent_hook_and_long_input_recover_without_expan
             scheme == IdentityScheme::HashedV2,
         )
         .await;
-        let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-            .with_lease_ttl(Duration::from_secs(2))
-            .unwrap();
+        let supervisor =
+            nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+                .with_lease_ttl(Duration::from_secs(2))
+                .unwrap();
         let mut running =
             tokio::spawn(async move { supervisor.execute_submitted(&registry, "root").await });
         tokio::select! {
@@ -90,7 +91,7 @@ async fn original_large_governed_agent_hook_and_long_input_recover_without_expan
         }
         running.abort();
         let _ = running.await;
-        let before = host.store().children("root").await.unwrap();
+        let before = host.store().unwrap().children("root").await.unwrap();
         let leaf = before
             .iter()
             .find(|c| c.kind.as_deref() == Some("agent"))
@@ -112,7 +113,13 @@ async fn original_large_governed_agent_hook_and_long_input_recover_without_expan
             assert!(leaf.run_id.starts_with("child-hash-v2:"));
         }
         assert_eq!(values(&counts), [1, 1, 0]);
-        let reserved = host.store().inspect(&scope).await.unwrap().unwrap();
+        let reserved = host
+            .store()
+            .unwrap()
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(reserved.used.model_calls, 1);
         assert_eq!(reserved.used.child_calls, 0);
         assert_eq!(reserved.reserved.child_calls, 1);
@@ -124,14 +131,20 @@ async fn original_large_governed_agent_hook_and_long_input_recover_without_expan
         );
         resolve(&host, &server, target["targets"][0]["ticket"].clone()).await;
         assert_eq!(values(&counts), [1, 1, 1]);
-        let current = host.store().children("root").await.unwrap();
+        let current = host.store().unwrap().children("root").await.unwrap();
         for child in before {
             let restored = current.iter().find(|c| c.run_id == child.run_id).unwrap();
             assert_eq!(restored.thread_id, child.thread_id);
             assert_eq!(restored.composition, child.composition);
             assert_eq!(restored.checkpoint_key, child.checkpoint_key);
         }
-        let completed = host.store().inspect(&scope).await.unwrap().unwrap();
+        let completed = host
+            .store()
+            .unwrap()
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(completed.used.model_calls, 1);
         assert_eq!(completed.used.child_calls, 1);
         assert_eq!(completed.reserved, Default::default());
@@ -149,9 +162,10 @@ async fn bounded_child_exit_process() {
     let host = host(std::path::Path::new(&path), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
     let (registry, _) = start(&host, &server, &url, IdentityScheme::HashedV2, true).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -199,7 +213,7 @@ async fn v2_snapshot_and_original_child_effect_survive_real_process_exit() {
     assert_eq!(values(&counts), [1, 1, 0]);
     let host = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(host.router()).await;
-    let before = host.store().children("root").await.unwrap();
+    let before = host.store().unwrap().children("root").await.unwrap();
     let target = page(&server).await;
     let ticket = serde_json::from_slice::<Value>(
         &std::fs::read(directory.path().join("bounded-ticket.json")).unwrap(),
@@ -208,7 +222,7 @@ async fn v2_snapshot_and_original_child_effect_survive_real_process_exit() {
     assert_eq!(target["targets"][0]["ticket"], ticket);
     resolve(&host, &server, ticket).await;
     assert_eq!(values(&counts), [1, 1, 1]);
-    let after = host.store().children("root").await.unwrap();
+    let after = host.store().unwrap().children("root").await.unwrap();
     for child in before {
         let recovered = after.iter().find(|r| r.run_id == child.run_id).unwrap();
         assert_eq!(recovered.composition, child.composition);

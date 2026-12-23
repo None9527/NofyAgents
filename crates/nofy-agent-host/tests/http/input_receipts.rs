@@ -60,7 +60,13 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     // Populate only fixture execution facts from the actual admitted jobs.
     // No evaluator, worker, model request or confinement probe is needed.
     for id in ["receipt-root", "other-root"] {
-        let job = kernel.store().execution_job(id).await.unwrap().unwrap();
+        let job = kernel
+            .store()
+            .unwrap()
+            .execution_job(id)
+            .await
+            .unwrap()
+            .unwrap();
         let record = nofy_agent_runtime::supervisor::ExecutionRecord {
             submission: Some(job.digest),
             run_id: id.into(),
@@ -73,7 +79,8 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
             model_failure: None,
         };
         let key = format!("fixture:{id}");
-        let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
+        let connection =
+            rusqlite::Connection::open(kernel.store().unwrap().path().unwrap()).unwrap();
         connection
             .execute(
                 "INSERT INTO agent_runtime_runs(id,thread_key,payload) VALUES(?1,?2,?3)",
@@ -89,6 +96,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     }
     let record = kernel
         .store()
+        .unwrap()
         .execution_record("receipt-root")
         .await
         .unwrap()
@@ -110,6 +118,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     let url = receipt_url(&server, "receipt-root", input_id);
     let before_events = kernel
         .store()
+        .unwrap()
         .events("receipt-root", 0, 1000)
         .await
         .unwrap();
@@ -120,6 +129,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     }
     let after_events = kernel
         .store()
+        .unwrap()
         .events("receipt-root", 0, 1000)
         .await
         .unwrap();
@@ -180,7 +190,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
         workflow_ref: None,
         node_id: None,
     };
-    let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(kernel.store().unwrap().path().unwrap()).unwrap();
     connection
         .execute(
             "INSERT INTO agent_runtime_children(key,root_id,mode,run_id,payload) VALUES(?1,?2,'attached',?3,?4)",
@@ -251,7 +261,7 @@ async fn input_receipt_http_is_read_only_scoped_and_payload_bound() {
     assert_eq!(lookup(url.clone(), Some(VIEW)).await.1, accepted);
     let _ = record;
     // No active-thread ownership requirement is added to historical reads.
-    let connection = rusqlite::Connection::open(kernel.store().path().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(kernel.store().unwrap().path().unwrap()).unwrap();
     connection.execute(
         "UPDATE agent_runtime_threads SET active_run='newer-turn' WHERE active_run='receipt-root'", [],
     ).unwrap();

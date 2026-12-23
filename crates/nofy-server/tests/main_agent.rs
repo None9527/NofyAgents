@@ -620,7 +620,7 @@ fn omni_root_floor_blocks_child_effect_and_budget_is_shared() {
             let document = system(&omni_source(&registry, true, allowed, budget), &registry);
             submit(&server, document.clone(), id).await;
             let execution_registry = prepared_registry(&host, &document);
-            let supervisor = RunSupervisor::new(host.store().clone());
+            let supervisor = RunSupervisor::new(host.store().unwrap().clone());
             let outcome = tokio::time::timeout(
                 Duration::from_secs(20),
                 supervisor.execute_submitted(&execution_registry, id),
@@ -734,7 +734,7 @@ fn omni_executes_model_authored_child_and_workflow_with_existing_host() {
         let server = serve(&host).await;
         submit(&server, document.clone(), "constructed-omni").await;
         let registry = prepared_registry(&host, &document);
-        let supervisor = RunSupervisor::new(host.store().clone());
+        let supervisor = RunSupervisor::new(host.store().unwrap().clone());
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
             supervisor.execute_submitted(&registry, "constructed-omni"),
@@ -798,7 +798,7 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
         let server = serve(&host).await;
         submit(&server, document.clone(), "omni-human").await;
         let execution_registry = prepared_registry(&host, &document);
-        let supervisor = RunSupervisor::new(host.store().clone());
+        let supervisor = RunSupervisor::new(host.store().unwrap().clone());
         let first = tokio::time::timeout(
             Duration::from_secs(30),
             supervisor.execute_submitted(&execution_registry, "omni-human"),
@@ -860,7 +860,7 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
         );
         post(&server, "/api/v1/runs/omni-human/control", action.clone()).await;
         let registry = prepared_registry(&host, &document);
-        let supervisor = RunSupervisor::new(host.store().clone());
+        let supervisor = RunSupervisor::new(host.store().unwrap().clone());
         let receipt = tokio::time::timeout(
             Duration::from_secs(30),
             supervisor.execute_managed_action(&registry, "answer-omni"),

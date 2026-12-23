@@ -115,13 +115,19 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
         assert_eq!(completed_output(&finished), "history-verified");
         assert_eq!(wire.effects.load(Ordering::SeqCst), 1);
         assert_eq!(wire.requests.lock().unwrap().len(), 2);
-        let budget = host.store().inspect(&scope).await.unwrap().unwrap();
+        let budget = host
+            .store()
+            .unwrap()
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(budget.used.model_calls, 2);
         assert_eq!(budget.used.tool_calls, 1);
 
         let name = "memory-transfer-agent";
         let key = format!("{}:{name}root", name.len());
-        let before = host.store().load(&key).await.unwrap().unwrap();
+        let before = host.store().unwrap().load(&key).await.unwrap().unwrap();
         assert!(before.state.complete);
 
         let first = plan(&server, &release, false).await;
@@ -140,7 +146,7 @@ async fn settled_root_transfers_memory_and_rolls_back_while_in_flight_is_blocked
             prepare(&server, &release, true, "reverse-live", &reverse).await;
             apply(&server, "reverse-live", &reverse).await;
         }
-        let after = host.store().load(&key).await.unwrap().unwrap();
+        let after = host.store().unwrap().load(&key).await.unwrap().unwrap();
         assert_eq!(
             content_digest(&before.state).unwrap(),
             content_digest(&after.state).unwrap()

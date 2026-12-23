@@ -153,9 +153,10 @@ async fn parent_exit_fixture() {
         .await
         .unwrap();
     post(&server, "/api/v1/runs", run(release, "root")).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(kernel.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(kernel.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(prepared.registry(), "root")

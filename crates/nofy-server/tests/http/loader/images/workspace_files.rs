@@ -863,6 +863,7 @@ if __name__ == '__main__':
         assert_eq!(digest, if published { after } else { before });
         let summary = kernel
             .store()
+            .unwrap()
             .budget_page("", 64)
             .await
             .unwrap()

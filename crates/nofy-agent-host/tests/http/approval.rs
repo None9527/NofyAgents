@@ -32,7 +32,7 @@ async fn exact_approval_and_durable_resume_execute_one_http_effect_through_the_o
     post(&server,"/api/v1/runs",json!({"run_id":"approval-run","thread_id":"approval-thread","system":"managed-http-tool","release":release,"program":"execute"})).await;
     let stop = CancellationToken::new();
     let worker_stop = stop.clone();
-    let store = host.store().clone();
+    let store = host.store().unwrap().clone();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await.unwrap() });
     assert_eq!(outcome(&server, "approval-run").await["status"], "paused");
     assert_eq!(calls.load(Ordering::SeqCst), 0);

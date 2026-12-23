@@ -83,6 +83,7 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
         .unwrap();
     let before = host
         .store()
+        .unwrap()
         .load("18:semantic-assistantroot")
         .await
         .unwrap()
@@ -104,6 +105,7 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
     assert_eq!(outcome(&server, "root").await["status"], "cancelled");
     let after = host
         .store()
+        .unwrap()
         .load("18:semantic-assistantroot")
         .await
         .unwrap()
@@ -141,6 +143,7 @@ async fn cancelling_an_embedding_and_explicitly_resuming_retires_its_original_pl
     );
     let final_state = host
         .store()
+        .unwrap()
         .load("18:semantic-assistantroot")
         .await
         .unwrap()

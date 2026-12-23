@@ -1,6 +1,9 @@
 //! Private native schema statements. Index keys are digests of arbitrary
 //! UTF-8 identifiers; original identities and payloads remain authoritative.
 pub(super) const PG: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_binding_v1 (slot BIGINT PRIMARY KEY, deployment VARCHAR(128) NOT NULL, admission_id VARCHAR(128) NOT NULL, retirement_token VARCHAR(36))",
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_compositions_v1 (digest VARCHAR(64) PRIMARY KEY, source_kind VARCHAR(32) NOT NULL, source_key TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_retained_owners_v1 (source_kind VARCHAR(32) NOT NULL, source_hash VARCHAR(64) NOT NULL, source_key TEXT NOT NULL, composition_digest VARCHAR(64) NOT NULL, root_id TEXT NOT NULL, root_digest VARCHAR(64) NOT NULL, PRIMARY KEY(source_kind,source_hash))",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_hook_effects_v1 (effect_id VARCHAR(64) PRIMARY KEY, root_hash VARCHAR(64) NOT NULL, root_id TEXT NOT NULL, checkpoint_key TEXT NOT NULL, intent_digest VARCHAR(64) NOT NULL)",
     "CREATE INDEX IF NOT EXISTS nofy_runtime_hook_effects_root_v1 ON nofy_runtime_hook_effects_v1(root_hash,effect_id)",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_reconciliations_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, root_hash VARCHAR(64) NOT NULL, root_id TEXT NOT NULL, child_hash VARCHAR(64) NOT NULL, child_id TEXT NOT NULL, call_id TEXT NOT NULL, digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL, rejection TEXT)",
@@ -37,6 +40,9 @@ pub(super) const PG: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS nofy_runtime_session_ops_run_v1 ON nofy_runtime_session_ops_v1(session_hash,run_hash,operation,phase)",
 ];
 pub(super) const MYSQL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_binding_v1 (slot BIGINT PRIMARY KEY, deployment VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, admission_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, retirement_token VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_compositions_v1 (digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, source_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, source_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_retained_owners_v1 (source_kind VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, source_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, source_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, composition_digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, root_digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, PRIMARY KEY(source_kind,source_hash)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_hook_effects_v1 (effect_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, checkpoint_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, intent_digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, INDEX nofy_runtime_hook_effects_root_v1(root_hash,effect_id)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_reconciliations_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, child_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, child_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, call_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, rejection LONGTEXT CHARACTER SET utf8mb4,INDEX nofy_runtime_reconcile_root_v1(root_hash,child_hash)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_approvals_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, run_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, run_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, call_json LONGTEXT CHARACTER SET utf8mb4 NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, decision BIGINT, INDEX nofy_runtime_approvals_run_v1(run_hash,decision)) ENGINE=InnoDB",
@@ -59,6 +65,9 @@ pub(super) const MYSQL: &[&str] = &[
 ];
 
 pub(super) const PROBE_EMPTY: &[&str] = &[
+    "SELECT slot FROM nofy_runtime_binding_v1 LIMIT 0",
+    "SELECT digest FROM nofy_runtime_compositions_v1 LIMIT 0",
+    "SELECT source_hash FROM nofy_runtime_retained_owners_v1 LIMIT 0",
     "SELECT key_hash FROM nofy_runtime_approvals_v1 LIMIT 0",
     "SELECT key_hash FROM nofy_runtime_reconciliations_v1 LIMIT 0",
     "SELECT effect_id FROM nofy_runtime_hook_effects_v1 LIMIT 0",
@@ -81,6 +90,9 @@ pub(super) const PROBE_EMPTY: &[&str] = &[
 ];
 
 pub(super) const PROBE_POPULATED: &[&str] = &[
+    "SELECT slot FROM nofy_runtime_binding_v1 LIMIT 1",
+    "SELECT digest FROM nofy_runtime_compositions_v1 LIMIT 1",
+    "SELECT source_hash FROM nofy_runtime_retained_owners_v1 LIMIT 1",
     "SELECT key_hash FROM nofy_runtime_approvals_v1 LIMIT 1",
     "SELECT key_hash FROM nofy_runtime_reconciliations_v1 LIMIT 1",
     "SELECT effect_id FROM nofy_runtime_hook_effects_v1 LIMIT 1",

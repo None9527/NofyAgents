@@ -168,11 +168,6 @@ impl Drop for HistoryLease {
     }
 }
 
-/// Opaque shared execution guard handed to extensions through `KernelContext`.
-pub struct ExecutionGuard {
-    _lease: Arc<HistoryLease>,
-}
-
 #[derive(Clone)]
 pub(crate) struct Control {
     root: PathBuf,
@@ -380,11 +375,6 @@ impl Control {
             return Ok(None);
         }
         Ok(Some(Arc::new(lease)))
-    }
-    pub(crate) fn execution_guard(&self) -> Result<Option<ExecutionGuard>> {
-        Ok(self
-            .execution()?
-            .map(|lease| ExecutionGuard { _lease: lease }))
     }
     pub(crate) fn register_managed_sqlite_files(&self, files: Vec<PathBuf>) -> Result<()> {
         let mut guard = self

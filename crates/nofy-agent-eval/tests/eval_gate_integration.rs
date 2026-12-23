@@ -3230,6 +3230,7 @@ async fn test_13_effect_approval_policy_floor_auto_approve_human_reject_and_fail
         .host
         .context()
         .store()
+        .unwrap()
         .recorded_approvals(effect_run_id)
         .await
         .unwrap();

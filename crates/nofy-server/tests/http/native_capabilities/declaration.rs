@@ -254,6 +254,7 @@ async fn declared_rules_preserve_approval_and_success_receipts_after_reopen_and_
     assert_eq!(calls.lock().unwrap()[0]["file_path"], "src/lib.rs");
     let used = reopened
         .store()
+        .unwrap()
         .inspect(&scope)
         .await
         .unwrap()
@@ -528,7 +529,14 @@ async fn declared_cwd_conflicts_stop_before_child_model_and_native_scope_cannot_
         }
         assert_eq!(effects.load(Ordering::SeqCst), 0);
         assert!(pending(&server, id).await.as_array().unwrap().is_empty());
-        let used = host.store().inspect(&scope).await.unwrap().unwrap().used;
+        let used = host
+            .store()
+            .unwrap()
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .used;
         assert_eq!(used.model_calls, models as u64);
         assert_eq!(used.child_calls, 1);
     }

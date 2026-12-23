@@ -1666,6 +1666,7 @@ async fn background_worker_cannot_control_or_inject_parent_or_sibling() {
         .expect("grandchild started");
     let grandchild_managed = kernel
         .store()
+        .unwrap()
         .managed_run(&grandchild_id)
         .await
         .unwrap()

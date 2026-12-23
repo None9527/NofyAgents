@@ -210,7 +210,7 @@ async fn preview_before_publication_cannot_delete_unapplied_release_queued_job_o
     .await;
     let queued = preview(&server, objects.clone()).await;
     assert_eq!(queued["references"]["references"][0]["counts"]["job"], 1);
-    let supervisor = RunSupervisor::new(host.store().clone());
+    let supervisor = RunSupervisor::new(host.store().unwrap().clone());
     supervisor
         .execute_submitted(compiled.registry(), "retained-history")
         .await
@@ -283,7 +283,7 @@ async fn exclusive_commit_maintenance_keeps_run_views_and_cancel_acceptance_avai
     .await
     .unwrap();
     drop(held);
-    let supervisor = RunSupervisor::new(host.store().clone());
+    let supervisor = RunSupervisor::new(host.store().unwrap().clone());
     let result = supervisor
         .execute_submitted(compiled.registry(), "cancel-maintenance")
         .await
@@ -300,6 +300,7 @@ async fn exclusive_commit_maintenance_keeps_run_views_and_cancel_acceptance_avai
     assert_eq!(status, 200, "{view}");
     assert!(matches!(
         host.store()
+            .unwrap()
             .execution_job("cancel-maintenance")
             .await
             .unwrap()
@@ -354,7 +355,7 @@ async fn unloading_an_unused_artifact_keeps_an_old_release_immediately_usable_wi
         .control()
         .prepare(serde_json::from_value(source).unwrap())
         .unwrap();
-    RunSupervisor::new(host.store().clone())
+    RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(compiled.registry(), "after-unload")
         .await
         .unwrap();

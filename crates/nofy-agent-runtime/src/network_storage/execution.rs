@@ -445,6 +445,7 @@ impl NetworkRuntimeCore {
         {
             return Err(invalid("thread job queue capacity exceeded"));
         }
+        tx.stage_declaration("job", &saved.submission.run_id, &payload)?;
         let sequence = self.checked_sequence(tx, "job").await?;
         if managed.is_some() {
             self.ensure_managed_capacity(tx, 10_000).await?;
@@ -835,8 +836,12 @@ impl NetworkRuntimeCore {
             "INSERT INTO nofy_runtime_runs_v1(payload,run_hash,thread_hash,run_id,thread_key) VALUES(?,?,?,?,?)",
         )
         };
+        let payload = encode(&record)?;
+        if previous.is_none() {
+            tx.stage_declaration("execution", &record.run_id, &payload)?;
+        }
         let mut query = sqlx::query(stmt)
-            .bind(encode(&record)?)
+            .bind(payload)
             .bind(digest_key(&record.run_id))
             .bind(digest_key(lease.key()));
         if previous.is_none() {
@@ -1054,6 +1059,14 @@ impl NetworkRuntimeCore {
         } else {
             self.query("INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES($1,$2,$3,$4,$5,'attached',$6)","INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES(?,?,?,?,?,'attached',?)")
         };
+        if old.is_none() {
+            let key = format!(
+                "{}:{}",
+                digest_key(&value.root_run_id),
+                digest_key(&value.run_id)
+            );
+            tx.stage_identity("child", &key, &value.composition, Some(&value.root_run_id))?;
+        }
         let mut q = sqlx::query(stmt).bind(encode(value)?);
         if old.is_some() {
             q = q.bind(&value.kind);

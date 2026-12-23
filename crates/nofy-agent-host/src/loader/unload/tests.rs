@@ -291,7 +291,14 @@ async fn legacy_opaque_state_does_not_become_a_deletion_permission() {
             .is_err()
     );
     assert!(host.loader.artifacts.get(&digest).is_ok());
-    assert!(host.store().load("legacy").await.unwrap().is_some());
+    assert!(
+        host.store()
+            .unwrap()
+            .load("legacy")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -375,6 +382,7 @@ async fn real_exit_pending_blocks_admission_and_boot_recovery_preserves_recreate
         assert!(host.loader.cache.inspect("", 8).is_err());
         assert!(
             host.store()
+                .unwrap()
                 .execution_job("not-admitted")
                 .await
                 .unwrap()
@@ -602,4 +610,112 @@ async fn unload_rejects_replaced_roots_and_never_follows_cache_symlinks() {
     );
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"must survive");
     assert!(saved.join(format!("{digest}.json")).exists());
+}
+
+#[cfg(feature = "network-runtime-storage")]
+async fn native_ready(path: &Path, url: &str) -> KernelHost {
+    #[cfg(unix)]
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    KernelHost::builder(
+        path,
+        crate::auth::Authorizer::new(vec![(
+            "native-unload-administrator-token-00000000000001".into(),
+            [crate::auth::Scope::Read, crate::auth::Scope::Resources].into(),
+        )])
+        .unwrap(),
+    )
+    .with_registry(crate::native::registry(Arc::new(Credentials)).unwrap())
+    .with_network_runtime(url.to_owned())
+    .build()
+    .await
+    .unwrap()
+}
+#[cfg(feature = "network-runtime-storage")]
+async fn native_retirement_recovery(url: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = native_ready(dir.path(), url).await;
+    let artifact = bundle();
+    let digest = host.loader.artifacts.put(artifact.clone()).unwrap().digest;
+    let tree = host.loader.artifacts.materialize(&artifact).unwrap();
+    let plan = host
+        .plan_unload(UnloadRequest {
+            objects: vec![ObjectKey::Artifact {
+                digest: digest.clone(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(plan.eligible);
+    let cmd = command(&plan, "test-native-retirement-intent");
+    {
+        let crate::RuntimeBackend::Network(owner) = &host.backend else {
+            panic!("native owner")
+        };
+        let _guard = host.loader.unload_lease().unwrap();
+        let _intent = owner.prepare_retirement(cmd).await.unwrap();
+        assert!(owner.core.pending_retirement().await.unwrap().is_some());
+        // Simulate loss before the physical side effect journal begins.
+    }
+    host.backend.close().await.unwrap();
+    drop(host);
+    let host = native_ready(dir.path(), url).await;
+    assert!(tree.exists());
+    assert!(host.loader.artifacts.get(&digest).is_ok());
+    let crate::RuntimeBackend::Network(owner) = &host.backend else {
+        panic!("native owner")
+    };
+    assert!(owner.core.pending_retirement().await.unwrap().is_none());
+    let plan = host
+        .plan_unload(UnloadRequest {
+            objects: vec![ObjectKey::Artifact {
+                digest: digest.clone(),
+            }],
+        })
+        .await
+        .unwrap();
+    let cmd = command(&plan, "test-native-retirement-pending");
+    {
+        let _guard = host.loader.unload_lease().unwrap();
+        let _intent = owner.prepare_retirement(cmd.clone()).await.unwrap();
+        host.loader.unload.begin(cmd.clone(), plan).unwrap();
+        assert!(host.loader.unload.status().unwrap().pending.is_some());
+        // Simulate process loss after the native and local intents are durable,
+        // before any physical deletion. Startup must recover the exact command.
+    }
+    host.backend.close().await.unwrap();
+    drop(host);
+    let reopened = native_ready(dir.path(), url).await;
+    assert!(!tree.exists());
+    assert!(reopened.loader.artifacts.get(&digest).is_err());
+    let receipt = reopened.loader.unload.receipt(1).unwrap();
+    assert_eq!(receipt.state, UnloadState::Complete);
+    assert_eq!(receipt.command, cmd);
+    let crate::RuntimeBackend::Network(owner) = &reopened.backend else {
+        panic!("native owner")
+    };
+    assert!(owner.core.pending_retirement().await.unwrap().is_none());
+    assert_eq!(
+        owner.core.authority_identity(),
+        nofy_agent_runtime::lease::LeaseAuthority::authority_identity(reopened.runtime())
+    );
+    reopened.backend.close().await.unwrap();
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated fresh native Host retirement database"]
+async fn postgres_native_retirement_recovery() {
+    native_retirement_recovery(
+        &std::env::var("NOFY_TEST_RUNTIME_RETIREMENT_POSTGRES_URL").unwrap(),
+    )
+    .await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated fresh native Host retirement database"]
+async fn mysql_native_retirement_recovery() {
+    native_retirement_recovery(&std::env::var("NOFY_TEST_RUNTIME_RETIREMENT_MYSQL_URL").unwrap())
+        .await;
 }

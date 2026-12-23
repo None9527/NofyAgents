@@ -305,7 +305,7 @@ async fn malformed_vectors_fail_before_main_inference_and_no_receipt_authority_i
         .restore(prepared.registry())
         .unwrap()
         .agent
-        .with_checkpointer(Arc::new(host.store().clone()));
+        .with_checkpointer(Arc::new(host.store().unwrap().clone()));
     let release = publish_doc(&server, source(&remote.url, false, false)).await["release"]
         .as_str()
         .unwrap()

@@ -183,6 +183,7 @@ impl NetworkRuntimeCore {
                 ..Default::default()
             },
         };
+        tx.stage_identity("checkpoint", &key, &cp.composition, None)?;
         let stmt=self.query("INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES($1,$2,0,$3)","INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES(?,?,0,?)");
         sqlx::query(stmt)
             .bind(digest_key(&key))

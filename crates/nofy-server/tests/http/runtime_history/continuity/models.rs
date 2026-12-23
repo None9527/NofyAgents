@@ -114,6 +114,7 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
             assert_eq!(paused["status"], "paused");
             let target = if child {
                 host.store()
+                    .unwrap()
                     .children("root")
                     .await
                     .unwrap()
@@ -188,7 +189,7 @@ async fn original_root_and_child_model_tickets_preserve_claims_and_history_acros
             assert_eq!(followups.load(Ordering::SeqCst), if child { 0 } else { 1 });
             assert_eq!(effects.load(Ordering::SeqCst), 1);
             if let Some(scope) = &scope {
-                let after = host.store().inspect(scope).await.unwrap().unwrap();
+                let after = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
                 assert_eq!(after.used.model_calls, if child { 1 } else { 2 });
                 assert_eq!(
                     after.reserved,
@@ -293,9 +294,10 @@ async fn uncertain_model_process() {
         run["attachments"] = json!([]);
     }
     post(&server, "/api/v1/runs", run).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")

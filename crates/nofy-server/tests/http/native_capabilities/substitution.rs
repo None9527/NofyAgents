@@ -60,7 +60,7 @@ async fn resident_plain_skill_rejects_expansion_and_utf8_byte_overflow_then_runs
             );
             assert!(!output.to_string().contains("xxxx"));
         }
-        assert!(host.store().children(id).await.unwrap().is_empty());
+        assert!(host.store().unwrap().children(id).await.unwrap().is_empty());
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(host.loader().prompt_status().started, 0);

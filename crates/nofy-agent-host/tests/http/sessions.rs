@@ -121,11 +121,17 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
         .unwrap()
         .registry()
         .clone();
-    nofy_agent_runtime::supervisor::RunSupervisor::new(original.store().clone())
+    nofy_agent_runtime::supervisor::RunSupervisor::new(original.store().unwrap().clone())
         .execute_submitted(&registry, "first")
         .await
         .unwrap();
-    let before = original.store().inspect(&scope).await.unwrap().unwrap();
+    let before = original
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(before.used.model_calls, 1);
     drop(server);
     drop(original);
@@ -168,7 +174,13 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     let second_request = requests.lock().unwrap()[1].clone();
     let transcript = second_request["messages"].to_string();
     assert!(transcript.contains("first") && transcript.contains("second"));
-    let after = reopened.store().inspect(&scope).await.unwrap().unwrap();
+    let after = reopened
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(after.used.model_calls, 2);
     assert_eq!(after.deadline_ms, before.deadline_ms);
     assert_eq!(after.created_at_ms, before.created_at_ms);
@@ -177,6 +189,7 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     assert!(
         reopened
             .store()
+            .unwrap()
             .inspect(&second_scope)
             .await
             .unwrap()
@@ -272,9 +285,10 @@ async fn session_host_process() {
         )
         .await;
     }
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     supervisor
         .execute_submitted(&registry, "first")
         .await
@@ -374,7 +388,13 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let reopened = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
     let scope = scope(&reopened, &source(&provider.url));
-    let before = reopened.store().inspect(&scope).await.unwrap().unwrap();
+    let before = reopened
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(before.used.model_calls, 1);
     assert_eq!(before.reserved.model_calls, 1);
     let server = serve(reopened.router()).await;
@@ -416,7 +436,13 @@ async fn hard_exit_during_a_later_root_reconciles_against_original_session_reser
     assert_eq!(action["outcome"]["Completed"]["output"], "recovered answer");
     assert_eq!(outcome(&server, "third").await["status"], "budget_exceeded");
     assert_eq!(count.load(Ordering::SeqCst), 2);
-    let after = reopened.store().inspect(&scope).await.unwrap().unwrap();
+    let after = reopened
+        .store()
+        .unwrap()
+        .inspect(&scope)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(after.used.model_calls, 2);
     assert_eq!(after.reserved.model_calls, 0);
     assert_eq!(after.created_at_ms, before.created_at_ms);
@@ -552,6 +578,7 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     assert_eq!(
         reopened
             .store()
+            .unwrap()
             .session("pin-http")
             .await
             .unwrap()

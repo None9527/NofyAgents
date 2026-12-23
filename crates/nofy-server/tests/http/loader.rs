@@ -149,6 +149,7 @@ async fn loader_rejects_invalid_packages_slots_bindings_and_tampered_metadata_wi
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()
@@ -211,6 +212,7 @@ async fn artifact_process_loader_runs_versions_without_restarting_and_exports_a_
     assert!(
         kernel
             .store()
+            .unwrap()
             .execution_record("one")
             .await
             .unwrap()

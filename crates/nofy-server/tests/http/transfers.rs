@@ -200,7 +200,7 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
     )
     .await;
     assert!(erased["error"].is_null(), "{erased}");
-    let supervisor = RunSupervisor::new(host.store().clone());
+    let supervisor = RunSupervisor::new(host.store().unwrap().clone());
     assert!(
         cached_list(&supervisor, &compiled, "warm-cached-source")
             .await
@@ -308,7 +308,14 @@ async fn real_history_moves_back_with_latest_writes_undo_and_retained_compilatio
             .0,
             503
         );
-        assert!(host.store().managed_run(id).await.unwrap().is_none());
+        assert!(
+            host.store()
+                .unwrap()
+                .managed_run(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     assert_eq!(
         prepare(&server, &release, false, "forward", &first).await,
@@ -428,7 +435,7 @@ async fn queued_roots_block_migration_and_abort_reopens_only_original_ownership(
         submission(&release, "seed", "remember"),
     )
     .await;
-    RunSupervisor::new(host.store().clone())
+    RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(&registry, "seed")
         .await
         .unwrap();

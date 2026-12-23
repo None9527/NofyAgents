@@ -98,7 +98,7 @@ async fn unknown_root_effect_and_accepted_recovery_move_without_redispatch_with_
                 .is_null()
         );
         if let Some(scope) = &scope {
-            let after = host.store().inspect(scope).await.unwrap().unwrap();
+            let after = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
             assert_eq!(after.used.tool_calls, 1);
             assert_eq!(after.reserved.tool_calls, 0);
             assert_eq!(after.active_operations, 0);
@@ -147,9 +147,10 @@ async fn uncertain_root_process() {
     let server = serve(host.router()).await;
     let release = publish_doc(&server, document).await["release"].clone();
     post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"root-evidence","release":release,"program":"execute"})).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -202,9 +203,10 @@ async fn effect_exit_process() {
         .clone();
     let release = publish_doc(&server, doc).await["release"].clone();
     post(&server, "/api/v1/runs", json!({"run_id":"root","thread_id":"thread","system":"model-evidence","release":release,"program":"execute","text":"finish","attachments":[]})).await;
-    let supervisor = nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
-        .with_lease_ttl(Duration::from_secs(2))
-        .unwrap();
+    let supervisor =
+        nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
+            .with_lease_ttl(Duration::from_secs(2))
+            .unwrap();
     tokio::spawn(async move {
         supervisor
             .execute_submitted(&registry, "root")
@@ -303,6 +305,7 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
         let before = budget(&host, &scope).await;
         let record = host
             .store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()
@@ -344,6 +347,7 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
         );
         let completed = host
             .store()
+            .unwrap()
             .execution_record("root")
             .await
             .unwrap()
@@ -351,7 +355,7 @@ async fn original_hook_ticket_and_pending_budget_settle_after_migration_and_reve
         assert_eq!(completed.composition, record.composition);
         assert_eq!(completed.thread_id, record.thread_id);
         if let Some(scope) = &scope {
-            let ledger = host.store().inspect(scope).await.unwrap().unwrap();
+            let ledger = host.store().unwrap().inspect(scope).await.unwrap().unwrap();
             assert_eq!(ledger.used.model_calls, 1);
             assert_eq!(ledger.used.tool_calls, 1);
             assert_eq!(ledger.reserved.tool_calls, 0);

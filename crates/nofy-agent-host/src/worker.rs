@@ -60,7 +60,7 @@ pub(crate) async fn run(
         }
         seen_runs = changes.borrow_and_update().runs;
         retry.retain(|_, at| *at > Instant::now());
-        let Some(history) = host.runtime_history.execution()? else {
+        let Some(history) = host.backend.execution()? else {
             continue;
         };
         let mut cursor = 0;

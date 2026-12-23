@@ -256,7 +256,7 @@ impl KernelHost {
             );
         }
         let inspected = self
-            .store
+            .backend
             .inspect_retained_modules(
                 RetentionLimits::default(),
                 collector,

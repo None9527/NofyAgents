@@ -236,7 +236,7 @@ async fn human_accept_then_exit_child() {
         run(&release, "restart-human", "module"),
     )
     .await;
-    nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().clone())
+    nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
         .execute_submitted(&registry, "restart-human")
         .await
         .unwrap();

@@ -1,6 +1,6 @@
 # Runtime storage authority: backend migration plan
 
-Status: SQLite, PostgreSQL and MySQL implement the complete typed RuntimeAuthorityPort. The native adapters execute the shared Supervisor through RuntimeHandle in real-service tests; SQLite remains the only supported production Host storage until matching admission, maintenance, selection and acceptance are complete. Network Eval storage is separate.
+Status: SQLite, PostgreSQL and MySQL implement the complete typed RuntimeAuthorityPort and the same Host assembly. The native Host is explicitly selected with a trusted database credential and separately bound deployment/catalog identity. Native scheduler fencing, declaration admission and durable retirement recovery have local real-service acceptance; the release remains gated on CI including PG17, MySQL8.4 and platform verification. Native physical relocation and distributed multi-Host scheduling are not supported. Network Eval storage is separate.
 
 ## Boundary discovered in source
 
@@ -82,9 +82,14 @@ publishes observer notifications. Dropping any is a semantic change.
   compound budget amendment, bounded governance queries and commit-only
   notification hints are implemented. Real dual-engine tests include
   shared-Supervisor execution through RuntimeHandle.
-- Remaining: portable maintenance and declaration admission, backend
-  selection and full real-backend Host acceptance. Do not confuse adapter
-  parity with completion of Storage Runtime 1.0.
+- Native declaration admission, durable retained-owner evidence, maintenance
+  exclusion, local/DB retirement recovery and explicit Host backend
+  selection now use the same authority. Real Host tests exercise identical
+  HTTP session/replay, budget continuity, workflow and approval flows.
+  Existing SQLite behavior remains separate from physical native database
+  placement. Remaining: the release CI/platform gate and explicitly deferred
+  native relocation/cluster support. Do not infer a released milestone from
+  local results alone.
 
 ## Implementation order
 

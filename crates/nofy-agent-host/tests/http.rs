@@ -70,6 +70,8 @@ mod reconciliation;
 mod root_reconciliation;
 #[path = "http/run_status.rs"]
 mod run_status;
+#[path = "http/runtime_backends.rs"]
+mod runtime_backends;
 #[path = "http/session_policy.rs"]
 mod session_policy;
 #[path = "http/sessions.rs"]
