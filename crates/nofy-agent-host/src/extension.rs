@@ -208,6 +208,11 @@ impl KernelContext {
         self.host.control.import(bundle).await.map_err(Into::into)
     }
 
+    /// Compact release projections share identical semantics with the public HTTP entry.
+    pub fn project_release_view(&self, value: Value, include_bundle: bool) -> Value {
+        crate::api::bundle_projection(value, include_bundle)
+    }
+
     /// Collect optional discovery metadata contributed by mounted extensions.
     pub async fn describe_extensions_metadata(
         &self,

@@ -751,6 +751,9 @@ pub enum ReleaseCheckMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseCheckInput {
+    /// Include full locked bundle in the response (default true for external callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_bundle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ReleaseCheckMode>,
     pub source: ReleaseSource,
@@ -769,6 +772,9 @@ pub enum ReleaseDeployMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseDeployInput {
+    /// Include full locked bundle in the response (default true for external callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_bundle: Option<bool>,
     /// Exact artifact digest returned by release.check; reject stale source before publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_release: Option<String>,

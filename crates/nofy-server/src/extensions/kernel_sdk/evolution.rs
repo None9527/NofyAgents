@@ -31,6 +31,8 @@ pub struct EvolutionProfile {
     pub change_policy: ChangePolicy,
     pub guard_cases: Vec<EvalCaseSpec>,
     pub guard_thresholds: EvalThresholds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<EvalApprovalPolicy>,
     #[serde(default)]
     pub allow_promotion: bool,
 }
@@ -40,9 +42,25 @@ struct Profile {
 }
 impl Profile {
     fn new(mut spec: EvolutionProfile) -> Result<Self> {
-        for case in spec.cases.iter_mut().chain(&mut spec.guard_cases) {
-            case.approval_policy = Some(EvalApprovalPolicy::FailOnPause);
+        let approval = spec
+            .approval_policy
+            .unwrap_or(EvalApprovalPolicy::FailOnPause);
+        if approval == EvalApprovalPolicy::AutoApproveEffects
+            && spec
+                .cases
+                .iter()
+                .chain(&spec.guard_cases)
+                .any(|c| c.workspace.is_none())
+        {
+            return Err(HostError::Invalid(
+                "automatic evaluation effect approval requires an isolated workspace fixture for every case".into(),
+            ));
         }
+        for case in spec.cases.iter_mut().chain(&mut spec.guard_cases) {
+            case.approval_policy = Some(approval);
+        }
+        // Preserve the existing canonical profile identity for the default policy.
+        spec.approval_policy = (approval != EvalApprovalPolicy::FailOnPause).then_some(approval);
         for id in [&spec.id, &spec.system, &spec.program] {
             validate_target_token(id, "evolution profile identity")?;
         }
@@ -119,7 +137,11 @@ impl Profile {
             thresholds: self.spec.thresholds.clone(),
             use_baseline_cache: false,
             case_timeout_ms: None,
-            approval_policy: Some(EvalApprovalPolicy::FailOnPause),
+            approval_policy: Some(
+                self.spec
+                    .approval_policy
+                    .unwrap_or(EvalApprovalPolicy::FailOnPause),
+            ),
             idempotency_key: Some(format!("rsi-generation-{generation}")),
         }
     }

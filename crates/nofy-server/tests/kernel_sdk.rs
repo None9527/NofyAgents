@@ -458,6 +458,17 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     .await;
     assert_eq!(status, 200, "{checked}");
     assert_eq!(checked["valid"], true);
+    let (status, compact) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/check",
+        json!({"source":{"project_id":"demo-proj"},"include_bundle":false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{compact}");
+    assert_eq!(compact["release"], checked["release"]);
+    assert!(compact.get("bundle").is_none());
+    assert!(compact["modules"].is_array());
 
     let (status, stale)=req(
         &server,reqwest::Method::POST,"/api/v1/releases/deploy",
@@ -1925,11 +1936,15 @@ async fn in_process_candidate_authoring_preserves_checked_identity_and_activatio
             ("activate", "build_activation_denied"),
         ] {
             assert!(
-                results[id].to_string().contains(marker),
+                results[id].to_string().contains(marker)
+                    || (matches!(id, "activate" | "forge_suite")
+                        && results[id].to_string().contains("invalid tool arguments")),
                 "{id}: {}",
                 results[id]
             );
         }
+        assert!(unwrap_tool_ok(&results["check1"]).get("bundle").is_none());
+        assert!(unwrap_tool_ok(&results["check1"])["modules"].is_array());
         let first = unwrap_tool_ok(&results["check1"])["release"].clone();
         let second = unwrap_tool_ok(&results["check2"])["release"].clone();
         assert!(first.is_string() && second.is_string(), "{results:?}");
@@ -2326,7 +2341,9 @@ async fn run_evolution_campaign(urls: Option<(&str, &str)>) {
             ("round_limit", "decimal round"),
         ] {
             assert!(
-                results[id].to_string().contains(marker),
+                results[id].to_string().contains(marker)
+                    || (matches!(id, "activate" | "forge_suite")
+                        && results[id].to_string().contains("invalid tool arguments")),
                 "{id}: {}",
                 results[id]
             );

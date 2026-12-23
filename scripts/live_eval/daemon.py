@@ -175,6 +175,8 @@ class NofyDaemonManager:
         concurrency: int = 4,
         keep_state: bool = False,
         extra_env: dict[str, str] | None = None,
+        evolution_profiles: list[dict[str, Any]] | None = None,
+        load_authoring_registries: bool = True,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.nofyd_bin = nofyd_bin.resolve()
@@ -190,6 +192,9 @@ class NofyDaemonManager:
         self.concurrency = max(1, int(concurrency))
         self.keep_state = keep_state
         self.extra_env = dict(extra_env or {})
+        self.evolution_profiles = evolution_profiles
+        self.load_authoring_registries = load_authoring_registries
+
 
         self.token = f"nofy-live-eval-{secrets.token_hex(24)}"
         self.scrubber.register(self.token)
@@ -371,10 +376,14 @@ class NofyDaemonManager:
             "--concurrency",
             str(self.concurrency),
         ]
-        if preset_dir.is_dir():
+        if self.load_authoring_registries and preset_dir.is_dir():
             cmd.extend(["--preset-dir", str(preset_dir)])
-        if modules_dir.is_dir():
+        if self.load_authoring_registries and modules_dir.is_dir():
             cmd.extend(["--module-dir", f"nofy={modules_dir}"])
+        if self.evolution_profiles is not None:
+            profile_file = self.work_dir / "evolution-profiles.json"
+            _write_private_file(profile_file, json.dumps(self.evolution_profiles) + "\n")
+            cmd.extend(["--evolution-profile-file", str(profile_file)])
 
         image = self.proc_daemon_bin.stat()
         self._helper_images.add((image.st_dev, image.st_ino))

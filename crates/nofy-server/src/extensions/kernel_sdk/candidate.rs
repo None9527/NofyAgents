@@ -75,8 +75,20 @@ impl BuildTargetConfig {
                 "project resolves to an unauthorized system",
             ));
         }
-        if document.required_policies != self.required_policies
-            || document.required_governance != self.required_governance
+        // compile_system canonicalizes and unions floors with immutable host
+        // requirements. Compare that exact effective set, not raw vector order.
+        let policy_floor: BTreeSet<_> = document
+            .required_policies
+            .iter()
+            .chain(ctx.registry().required_policies())
+            .collect();
+        let governance_floor: BTreeSet<_> = document
+            .required_governance
+            .iter()
+            .chain(ctx.registry().required_governance())
+            .collect();
+        if policy_floor != self.required_policies.iter().collect()
+            || governance_floor != self.required_governance.iter().collect()
         {
             return Err(forbidden(
                 "build_floor_denied",
@@ -229,10 +241,10 @@ pub(super) async fn check(
 ) -> Result<Value> {
     let bundle = prepare(ctx, targets, request.source, request.system.as_deref(), run).await?;
     let system = &bundle.document.name;
-    match request.mode.unwrap_or_default() {
-        ReleaseCheckMode::Validate => Ok(
-            json!({"mode":"validate","valid":true,"system":system,"release":bundle.digest,"bundle":bundle}),
-        ),
+    let view = match request.mode.unwrap_or_default() {
+        ReleaseCheckMode::Validate => {
+            json!({"mode":"validate","valid":true,"system":system,"release":bundle.digest,"bundle":bundle})
+        }
         ReleaseCheckMode::Plan => {
             let previous = ctx.control().inspect().await?.and_then(|catalog| {
                 catalog
@@ -243,11 +255,10 @@ pub(super) async fn check(
                     .map(|p| p.bundle.clone())
             });
             let diff = bundle.diff(previous.as_ref())?;
-            Ok(
-                json!({"mode":"plan","system":system,"release":bundle.digest,"diff":diff,"bundle":bundle}),
-            )
+            json!({"mode":"plan","system":system,"release":bundle.digest,"diff":diff,"bundle":bundle})
         }
-    }
+    };
+    Ok(ctx.project_release_view(view, request.include_bundle.unwrap_or(false)))
 }
 
 pub(super) async fn publish(
@@ -273,7 +284,8 @@ pub(super) async fn publish(
     let bundle = prepare(ctx, targets, request.source, request.system.as_deref(), run).await?;
     let publication = ctx.publish_checked_candidate(expected, bundle).await?;
     let bundle = publication.bundle;
-    Ok(
+    Ok(ctx.project_release_view(
         json!({"mode":"publish","system":bundle.document.name,"release":bundle.digest,"created_revision":ExactU64::new(publication.created_revision),"bundle":bundle}),
-    )
+        request.include_bundle.unwrap_or(false),
+    ))
 }

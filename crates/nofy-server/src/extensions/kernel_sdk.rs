@@ -10,6 +10,7 @@
 
 mod candidate;
 mod evolution;
+mod scoped_schema;
 pub use candidate::BuildTargetConfig;
 pub use evolution::EvolutionProfile;
 use evolution::EvolutionService;
@@ -491,7 +492,7 @@ impl ModuleFactory for KernelSdkFactory {
 
         let mut catalog = ToolCatalog::new();
         for (spec, mcp_tool) in specs {
-            let schema = spec.input_schema();
+            let schema = scoped_schema::input_schema(spec);
             let validator = Arc::new(compile_validator(&schema)?);
             let dispatch = Arc::new(KernelSdkDispatch {
                 service: Arc::clone(&self.service),
@@ -499,8 +500,9 @@ impl ModuleFactory for KernelSdkFactory {
                 validator,
                 policy: Arc::clone(&policy),
             });
+            let description = scoped_schema::description(spec);
             catalog.insert(ToolEntry {
-                definition: ToolDefinition::function(mcp_tool, Some(spec.summary), schema),
+                definition: ToolDefinition::function(mcp_tool, Some(description), schema),
                 dispatch,
             })?;
         }
@@ -689,7 +691,21 @@ impl KernelSdkDispatch {
             "schema" => {
                 let ctx = self.service.upgrade_context()?;
                 let req: SchemaInput = parse_dto(args)?;
-                ctx.schema_for_request(&HeaderMap::new(), &req).await
+                let mut result = ctx.schema_for_request(&HeaderMap::new(), &req).await?;
+                if let Some(operation) = req.operation.as_deref()
+                    && self
+                        .policy
+                        .allow_operations
+                        .iter()
+                        .any(|op| op == operation)
+                    && scoped_schema::is_scoped(operation)
+                    && let Some(spec) = nofy_protocol::lookup_operation(operation)
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert("input_schema".into(), scoped_schema::input_schema(spec));
+                    obj.insert("summary".into(), json!(scoped_schema::description(spec)));
+                }
+                Ok(result)
             }
             "run.start" => self.handle_run_start(args, &run_ctx, &tool_ctx).await,
             "run.list" => self.handle_run_list(args, &run_ctx, &tool_ctx).await,
@@ -915,7 +931,13 @@ impl KernelSdkDispatch {
             .policy
             .allow_operations
             .iter()
-            .filter_map(|op| nofy_protocol::lookup_operation(op).map(OperationSpec::to_export))
+            .filter_map(|op| {
+                nofy_protocol::lookup_operation(op).map(|spec| {
+                    let mut exported = spec.to_export();
+                    exported.summary = scoped_schema::description(spec).to_owned();
+                    exported
+                })
+            })
             .collect();
         if let Some(obj) = protocol.as_object_mut() {
             obj.insert("operations".into(), json!(operations));

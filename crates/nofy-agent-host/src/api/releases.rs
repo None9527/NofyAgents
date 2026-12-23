@@ -195,6 +195,7 @@ async fn check(
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Read)?;
     let mode = input.mode.unwrap_or(ReleaseCheckMode::Validate);
+    let include_bundle = input.include_bundle.unwrap_or(true);
     let bundle = match resolve_source(&host, input.source).await? {
         ResolvedSource::Deployment(deployment) => {
             prepare_release_bundle(&host, deployment, false).await?
@@ -216,14 +217,14 @@ async fn check(
         ));
     }
     let system_name = bundle.document.name.clone();
-    match mode {
-        ReleaseCheckMode::Validate => Ok(Json(json!({
+    let result = match mode {
+        ReleaseCheckMode::Validate => json!({
             "mode": "validate",
             "valid": true,
             "system": system_name,
             "release": bundle.digest,
             "bundle": bundle,
-        }))),
+        }),
         ReleaseCheckMode::Plan => {
             let previous = host.control.inspect().await?.and_then(|catalog| {
                 catalog
@@ -234,15 +235,33 @@ async fn check(
                     .map(|pub_| pub_.bundle.clone())
             });
             let diff = bundle.diff(previous.as_ref())?;
-            Ok(Json(json!({
+            json!({
                 "mode": "plan",
                 "system": system_name,
                 "release": bundle.digest,
                 "diff": diff,
                 "bundle": bundle,
-            })))
+            })
         }
+    };
+    Ok(Json(bundle_projection(result, include_bundle)))
+}
+
+pub(crate) fn bundle_projection(mut result: Value, include_bundle: bool) -> Value {
+    if !include_bundle
+        && let Some(obj) = result.as_object_mut()
+        && let Some(bundle) = obj.remove("bundle")
+        && let Some(mods) = bundle
+            .pointer("/document/modules")
+            .and_then(Value::as_array)
+    {
+        let modules: Vec<_> = mods
+            .iter()
+            .map(|m| json!({"reference":m.get("reference"),"factory":m.get("factory")}))
+            .collect();
+        obj.insert("modules".into(), json!(modules));
     }
+    result
 }
 
 pub(crate) fn verify_expected_release(expected: &str, bundle: &SystemBundle) -> Result<()> {
@@ -329,13 +348,16 @@ async fn deploy(
     }
 
     if mode == ReleaseDeployMode::Publish {
-        return Ok(Json(json!({
-            "mode": "publish",
-            "system": bundle.document.name,
-            "release": bundle.digest,
-            "created_revision": ExactU64::new(publication_revision),
-            "bundle": bundle,
-        })));
+        return Ok(Json(bundle_projection(
+            json!({
+                "mode": "publish",
+                "system": bundle.document.name,
+                "release": bundle.digest,
+                "created_revision": ExactU64::new(publication_revision),
+                "bundle": bundle,
+            }),
+            input.include_bundle.unwrap_or(true),
+        )));
     }
 
     let system = bundle.document.name.clone();
