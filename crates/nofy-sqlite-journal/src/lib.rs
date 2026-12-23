@@ -6,11 +6,17 @@
 //! several machines at once, a peer host truncating/rebuilding the `-shm`
 //! during WAL recovery or close rips the backing out from under our mapping
 //! and the next wal-index read dies with SIGBUS. On such mounts we use a
-//! rollback journal instead (SQLite's documented "WAL does not work over a
-//! network filesystem" limitation), and each host opens its own per-host DB
-//! file (see [`JournalMode::effective_db_path`]) so no peer — including
-//! pre-fix binaries that would flip a shared DB back to WAL — ever shares
-//! the file.
+//! rollback journal instead. Rebuildable indexes can use per-host files;
+//! authoritative durable databases retain the exact canonical pathname.
+//!
+//! Every peer of an authoritative database must select the same mode and
+//! enter through the mode-aware open/apply APIs. Unlike WAL, TRUNCATE is
+//! connection-local; a raw SQLite writer can default to DELETE and try to
+//! unlink a live rollback journal, notably failing with a sharing violation
+//! on Windows. Standalone snapshot targets are a separate DELETE-mode case.
+//! For a database reached through different mount types, configure the same
+//! journal mode for every host; local automatic detection alone cannot establish
+//! a shared storage contract.
 
 use std::path::{Path, PathBuf};
 
@@ -1039,16 +1045,36 @@ mod tests {
         // Convert WAL -> TRUNCATE on conn1 and keep conn1 idle WITHOUT running
         // any follow-up SQL query on conn1.
         let conn1 = JournalMode::Truncate.open_exact(&path).unwrap();
-        assert_eq!(journal_mode(&conn1), "truncate");
-
-        // A peer connection with zero busy timeout must immediately read and
-        // write without hitting SQLITE_BUSY from a lingering EXCLUSIVE lock.
+        // First test the mode-aware apply path with zero timeout from the
+        // outset: no retry is allowed to hide a lingering EXCLUSIVE lock.
         let peer = rusqlite::Connection::open(&path).unwrap();
         peer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        JournalMode::Truncate.apply(&peer).unwrap();
+        assert_eq!(journal_mode(&peer), "truncate");
         let val: String = peer.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
         assert_eq!(val, "seed");
-        peer.execute("INSERT INTO t VALUES ('peer')", []).unwrap();
+        assert_eq!(
+            peer.execute("INSERT INTO t VALUES ('peer')", []).unwrap(),
+            1
+        );
         drop(peer);
+
+        // Repeat via the public authoritative-store connection entry point.
+        let peer = JournalMode::Truncate.open_exact_existing(&path).unwrap();
+        peer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert_eq!(journal_mode(&peer), "truncate");
+        assert_eq!(
+            peer.execute("INSERT INTO t VALUES ('second')", []).unwrap(),
+            1
+        );
+        drop(peer);
+        // Neither peer depended on follow-up SQL on the idle owner.
+        assert_eq!(journal_mode(&conn1), "truncate");
         drop(conn1);
+        let reopened = JournalMode::Truncate.open_exact_existing(&path).unwrap();
+        let count: i64 = reopened
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
     }
 }

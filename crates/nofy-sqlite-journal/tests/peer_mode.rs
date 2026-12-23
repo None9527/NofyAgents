@@ -1,5 +1,5 @@
 //! Isolate the process-global SQLite logger from the parallel library suite.
-//! The original raw-peer regression remains in lib.rs.
+//! The managed-peer acceptance test is in lib.rs; this compares raw modes.
 use nofy_sqlite_journal::JournalMode;
 use rusqlite::Connection;
 use std::{io::Write, time::Duration};
@@ -61,8 +61,11 @@ fn compare_raw_default_and_explicit_truncate_peer_after_wal_conversion() {
             assert_eq!(rows, 2);
         } else if write.is_ok() {
             assert_eq!(rows, 2);
+        } else {
+            // A failed mixed-mode write must not become a committed row.
+            assert_eq!(rows, 1);
         }
-        // The default peer behavior is diagnostic here, not a replacement for
-        // the unchanged raw-peer acceptance test in the library unit suite.
+        // Mixed-mode interoperability is not a supported writer contract.
+        // The same-mode managed peer must succeed independently in lib.rs.
     }
 }
