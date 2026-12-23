@@ -35,6 +35,18 @@ pub struct EvolutionProfile {
     pub approval_policy: Option<EvalApprovalPolicy>,
     #[serde(default)]
     pub allow_promotion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_host: Option<String>,
+}
+impl EvolutionProfile {
+    /// Exact immutable round identity usable by trusted independent case assertions.
+    pub fn gate_id_for_round(&self, round: u16) -> Result<String> {
+        let profile = Profile::new(self.clone())?;
+        if !(1..=profile.spec.round_limit).contains(&round) {
+            return Err(HostError::Invalid("evolution round outside profile".into()));
+        }
+        Ok(profile.gate_id(round))
+    }
 }
 struct Profile {
     spec: EvolutionProfile,
@@ -136,6 +148,7 @@ impl Profile {
             cases: self.spec.cases.clone(),
             thresholds: self.spec.thresholds.clone(),
             use_baseline_cache: false,
+            case_host: self.spec.case_host.clone(),
             case_timeout_ms: None,
             approval_policy: Some(
                 self.spec
@@ -159,6 +172,12 @@ impl EvolutionService {
         let mut map = BTreeMap::new();
         for profile in profiles {
             let profile = Profile::new(profile)?;
+            engine
+                .validate_case_host(profile.spec.case_host.as_deref(), &profile.spec.cases)
+                .map_err(|e| e.into_host_error())?;
+            engine
+                .validate_case_host(profile.spec.case_host.as_deref(), &profile.spec.guard_cases)
+                .map_err(|e| e.into_host_error())?;
             if map.insert(profile.spec.id.clone(), profile).is_some() {
                 return Err(HostError::Invalid("duplicate evolution profile".into()));
             }
@@ -278,6 +297,7 @@ impl EvolutionService {
             || input.thresholds.is_some()
             || input.change_policy.is_some()
             || input.use_baseline_cache.is_some()
+            || input.case_host.is_some()
             || input.case_timeout_ms.is_some()
             || input.approval_policy.is_some()
             || input.idempotency_key.is_some()
@@ -342,7 +362,9 @@ impl EvolutionService {
             ));
         }
         let published = ctx.control().export(&bundle.digest).await?;
-        reject_live_authoring(&published)?;
+        if p.spec.case_host.is_none() {
+            reject_live_authoring(&published)?;
+        }
         let active = Self::baseline(ctx, &input.system).await?;
         let generation = active.as_ref().map(|v| v.1).unwrap_or(0);
         let baseline = active.map(|v| v.0);
@@ -356,7 +378,9 @@ impl EvolutionService {
                 "baseline is no longer active",
             ));
         }
-        if let Some(base) = &baseline {
+        if p.spec.case_host.is_none()
+            && let Some(base) = &baseline
+        {
             reject_live_authoring(&ctx.control().export(base).await?)?;
         }
         let request = p.eval_request(round, bundle.digest, baseline, generation);

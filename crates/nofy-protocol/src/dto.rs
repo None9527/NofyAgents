@@ -942,6 +942,8 @@ pub struct EvalRunInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_baseline_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<EvalApprovalPolicy>,

@@ -6,6 +6,7 @@
 //! managed via `nofy-sqlite-journal` and `ExtensionLifecycle::managed_sqlite_files`.
 
 mod attached;
+pub mod case_host;
 pub mod diagnosis;
 pub mod engine;
 pub mod error;
@@ -17,6 +18,9 @@ pub mod store;
 pub mod trace;
 pub mod verifier;
 
+pub use case_host::{
+    CaseEvidenceLocation, CaseGateObservation, CaseHostLease, CaseHostProvider, CaseHostRequest,
+};
 pub use diagnosis::{
     AbSummary, AggregateMetrics, AssertionDiff, CaseClassification, CaseExecutionResult,
     CostRatios, CursorRange, EvalDiagnosis, EvalStage, EvalSubject, EvalVerdict,
@@ -27,10 +31,11 @@ pub use error::{EvalError, Result};
 pub use extension::EvalGateExtension;
 pub use policy::{PolicyPreflightReport, check_change_policy};
 pub use spec::{
-    CaseAssertions, ChangePolicy, DIAGNOSIS_MAX_BYTES, EVAL_REPORT_PROTOCOL, EVAL_SPEC_PROTOCOL,
-    EvalApprovalPolicy, EvalCaseSpec, EvalRunRequest, EvalThresholds, GateAbortRequest,
-    GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS, PromotionGateState,
-    RelativeCostBounds, STDERR_TAIL_MAX_BYTES, SandboxVerifierSpec, WorkspaceFixture,
+    CaseAssertions, CaseGateAssertion, ChangePolicy, DIAGNOSIS_MAX_BYTES, EVAL_REPORT_PROTOCOL,
+    EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec, EvalRunRequest, EvalThresholds,
+    GateAbortRequest, GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS,
+    PromotionGateState, RelativeCostBounds, STDERR_TAIL_MAX_BYTES, SandboxVerifierSpec,
+    WorkspaceFixture,
 };
 pub use store::{
     EvalPersistence, EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView,

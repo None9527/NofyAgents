@@ -275,6 +275,15 @@ pub struct ReadFallback {
     pub fallback_path: String,
 }
 
+/// Trusted assertion about the actual child control-plane authority. A
+/// successful textual response is insufficient to satisfy this contract.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CaseGateAssertion {
+    pub gate_id: String,
+    pub system: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaseAssertions {
@@ -297,10 +306,16 @@ pub struct CaseAssertions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_fallback: Option<ReadFallback>,
     pub forbid_tool_calls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case_gate: Option<CaseGateAssertion>,
 }
 
 impl CaseAssertions {
     pub fn validate(&self) -> Result<()> {
+        if let Some(gate) = &self.case_gate {
+            bounded_identifier(&gate.gate_id, "case gate ID")?;
+            bounded_identifier(&gate.system, "case gate system")?;
+        }
         if let Some(read) = &self.read_fallback {
             validate_relative_path(&read.missing_path)?;
             validate_relative_path(&read.fallback_path)?;
@@ -612,6 +627,9 @@ pub struct EvalRunRequest {
     pub thresholds: EvalThresholds,
     #[serde(default = "default_true")]
     pub use_baseline_cache: bool,
+    /// Exact operator-configured independent environment identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +666,14 @@ impl EvalRunRequest {
         validate_release_digest(&self.candidate_release, "candidate_release")?;
         if let Some(base) = &self.baseline_release {
             validate_release_digest(base, "baseline_release")?;
+        }
+        if let Some(profile) = &self.case_host {
+            bounded_identifier(profile, "case_host")?;
+            if self.use_baseline_cache {
+                return Err(EvalError::Invalid(
+                    "independent case Hosts require a fresh paired baseline".into(),
+                ));
+            }
         }
         self.change_policy.validate()?;
         self.thresholds.validate()?;

@@ -1,0 +1,403 @@
+//! Standard independent Eval Host provider. The caller supplies a versioned
+//! trusted blueprint, not a clone of the parent's compiled registry or stores.
+pub mod config;
+use crate::ServerBuilder;
+use nofy_agent_eval::{
+    CaseEvidenceLocation, CaseHostLease, CaseHostProvider, CaseHostRequest, EvalError,
+    case_host::now_ms,
+};
+use nofy_agent_host::{
+    KernelHost,
+    auth::{Authorizer, Scope},
+};
+use nofy_agent_runtime::{
+    registry::{ModuleDefinition, ModuleRegistry},
+    system::{ProgramDefinition, SystemBundle, content_digest},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Trusted setup code is fixture-local and idempotent across a crash before the
+/// durable setup receipt. The revision must change when fixture/registry changes.
+#[async_trait::async_trait]
+pub trait CaseHostSetup: Send + Sync {
+    fn identity(&self) -> &str;
+    fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        Ok(None)
+    }
+    fn evolution_profiles(&self) -> Vec<crate::extensions::EvolutionProfile> {
+        Vec::new()
+    }
+    async fn seed(&self, _host: &KernelHost) -> nofy_agent_host::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndependentCaseBlueprint {
+    pub pinned_module_digests: BTreeSet<String>,
+    #[serde(default)]
+    pub allow_prompt_changes: bool,
+}
+
+/// An operator-owned environment, currently limited to in-process workloads.
+/// All executable module definitions are exact pins except pure static prompts.
+/// No parent credential authority or authoring registry is inherited.
+pub struct IndependentCaseHostProvider {
+    root: PathBuf,
+    profile: String,
+    blueprint: IndependentCaseBlueprint,
+    setup: Arc<dyn CaseHostSetup>,
+    child_profiles: Vec<crate::extensions::EvolutionProfile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    evidence: CaseEvidenceLocation,
+    deadline_unix_ms: u64,
+}
+
+fn io_err(err: impl std::fmt::Display) -> EvalError {
+    EvalError::Unavailable(format!("independent case state: {err}"))
+}
+fn digest_valid(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl IndependentCaseHostProvider {
+    pub fn new(
+        root: PathBuf,
+        blueprint: IndependentCaseBlueprint,
+        setup: Arc<dyn CaseHostSetup>,
+    ) -> nofy_agent_eval::Result<Self> {
+        if !root.is_absolute()
+            || blueprint.pinned_module_digests.len() > 4096
+            || blueprint
+                .pinned_module_digests
+                .iter()
+                .any(|s| !digest_valid(s))
+            || setup.identity().is_empty()
+            || setup.identity().len() > 1024
+        {
+            return Err(EvalError::Invalid(
+                "invalid independent case Host blueprint".into(),
+            ));
+        }
+        let child_profiles = setup.evolution_profiles();
+        if child_profiles.iter().any(|p| p.case_host.is_some()) {
+            return Err(EvalError::Invalid(
+                "nested independent case Hosts are not enabled".into(),
+            ));
+        }
+        let profile = content_digest(&(
+            "nofy-independent-case-host/v1",
+            &blueprint,
+            setup.identity(),
+            &child_profiles,
+        ))?;
+        Ok(Self {
+            root,
+            profile,
+            blueprint,
+            setup,
+            child_profiles,
+        })
+    }
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    fn validate_bundle(&self, bundle: &SystemBundle) -> nofy_agent_eval::Result<()> {
+        bundle.validate()?;
+        let mut stack = bundle.document.modules.clone();
+        for program in bundle.document.programs.values() {
+            if let ProgramDefinition::Workflow { document, .. } = program {
+                stack.extend(document.modules.iter().cloned());
+            }
+        }
+        self.blueprint.validate_modules(stack)
+    }
+}
+
+impl IndependentCaseBlueprint {
+    fn validate_modules(&self, mut stack: Vec<ModuleDefinition>) -> nofy_agent_eval::Result<()> {
+        let mut count = 0;
+        while let Some(module) = stack.pop() {
+            count += 1;
+            if count > 4096 {
+                return Err(EvalError::Invalid(
+                    "independent case module traversal limit".into(),
+                ));
+            }
+            if matches!(
+                module.factory.as_str(),
+                "resource.directory"
+                    | "binding.cwd"
+                    | "resource.scope_program"
+                    | "resource.process_sandbox"
+                    | "tool.process"
+                    | "tool.dynamic_assembly"
+                    | "resource.http"
+                    | "hook.executor"
+                    | "context.programmed"
+            ) || module.factory.starts_with("resource.process_")
+                || module.factory.starts_with("resource.mcp")
+                || module.factory.starts_with("tool.http")
+                || module.factory.starts_with("tool.mcp")
+                || (module.factory == "resource.artifact" && module.config.get("bundle").is_none())
+            {
+                return Err(EvalError::Invalid("independent case Host does not grant workspace/process/dynamic assembly resources".into()));
+            }
+            let digest = content_digest(&module)?;
+            if !(self.pinned_module_digests.contains(&digest)
+                || (self.allow_prompt_changes && module.factory == "prompt.static"))
+            {
+                return Err(EvalError::Invalid(format!(
+                    "ungranted case module: {}",
+                    module.reference.id
+                )));
+            }
+            if module.factory == "tool.kernel_sdk" {
+                let config: crate::extensions::kernel_sdk::KernelSdkConfig =
+                    serde_json::from_value(module.config.clone()).map_err(io_err)?;
+                // An authoring-enabled candidate must have explicit scoped targets;
+                // those targets cannot introduce a new capability beyond this blueprint.
+                let writes = config.allow_operations.iter().any(|op| {
+                    op.starts_with("project.")
+                        || op.starts_with("release.")
+                        || op.starts_with("eval.")
+                        || op.starts_with("gate.")
+                });
+                if (writes && config.build_targets.is_empty())
+                    || config
+                        .allow_operations
+                        .iter()
+                        .any(|op| op.starts_with("package."))
+                    || config.build_targets.iter().any(|target| {
+                        target
+                            .pinned_module_digests
+                            .iter()
+                            .any(|pin| !self.pinned_module_digests.contains(pin))
+                            || target
+                                .mutable_factories
+                                .iter()
+                                .any(|name| name != "prompt.static" || !self.allow_prompt_changes)
+                    })
+                {
+                    return Err(EvalError::Invalid(
+                        "independent case SDK capability exceeds fixture grant".into(),
+                    ));
+                }
+            }
+            if module.factory == "resource.workflow" {
+                let children = module
+                    .config
+                    .get("document")
+                    .and_then(|v| v.get("modules"))
+                    .cloned()
+                    .ok_or_else(|| EvalError::Invalid("missing case workflow modules".into()))?;
+                stack.extend(
+                    serde_json::from_value::<Vec<ModuleDefinition>>(children).map_err(io_err)?,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Revalidate every program admitted inside a case Host, including programs
+/// built by the optimizer and later evaluated by its fixture-local EvalEngine.
+pub(crate) struct CaseAuthorityAdmission(pub IndependentCaseBlueprint);
+#[async_trait::async_trait]
+impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
+    fn name(&self) -> &'static str {
+        "independent_case_authority"
+    }
+    async fn admit(
+        &self,
+        target: nofy_agent_host::extension::AdmissionTarget<'_>,
+    ) -> nofy_agent_host::Result<Option<nofy_agent_host::extension::AdmissionLease>> {
+        use nofy_agent_host::extension::AdmissionTarget;
+        use nofy_agent_runtime::program::ProgramSnapshot;
+        if let AdmissionTarget::Program(program) = target {
+            let modules = match &program.snapshot.program {
+                ProgramSnapshot::Agent { snapshot } => &snapshot.modules,
+                ProgramSnapshot::Tool { snapshot, .. } => &snapshot.modules,
+                ProgramSnapshot::Event { snapshot } => &snapshot.modules,
+                ProgramSnapshot::Workflow { snapshot, .. } => &snapshot.modules,
+            };
+            let mut definitions: Vec<_> = modules.iter().map(|m| m.definition.clone()).collect();
+            match &program.snapshot.program {
+                ProgramSnapshot::Workflow { snapshot, .. } => {
+                    definitions.extend(snapshot.document.modules.iter().cloned())
+                }
+                ProgramSnapshot::Event { snapshot } => {
+                    definitions.extend(snapshot.host.modules.iter().map(|m| m.definition.clone()))
+                }
+                _ => {}
+            }
+            self.0
+                .validate_modules(definitions)
+                .map_err(EvalError::into_host_error)?;
+        }
+        Ok(None)
+    }
+}
+
+fn write_receipt(path: &Path, value: &impl Serialize) -> nofy_agent_eval::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| EvalError::Invalid("case receipt path".into()))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io_err)?;
+    serde_json::to_writer(&mut file, value).map_err(io_err)?;
+    file.flush().map_err(io_err)?;
+    file.as_file().sync_all().map_err(io_err)?;
+    nofy_fs::durable::persist_new_file(file, path).map_err(io_err)?;
+    nofy_fs::durable::sync_directory(dir).map_err(io_err)
+}
+
+#[async_trait::async_trait]
+impl CaseHostProvider for IndependentCaseHostProvider {
+    fn validate_profile(&self, profile: &str) -> nofy_agent_eval::Result<()> {
+        if profile != self.profile {
+            return Err(EvalError::Invalid(
+                "independent case Host profile is not installed".into(),
+            ));
+        }
+        Ok(())
+    }
+    async fn open(&self, request: CaseHostRequest) -> nofy_agent_eval::Result<CaseHostLease> {
+        self.validate_profile(&request.evidence().profile)?;
+        self.validate_bundle(request.bundle())?;
+        if request.evidence().release != request.bundle().digest
+            || !digest_valid(&request.evidence().authority)
+        {
+            return Err(EvalError::Invalid(
+                "independent case authority identity mismatch".into(),
+            ));
+        }
+        let root = self.root.clone();
+        let evidence = request.evidence().clone();
+        let timeout = request.timeout_ms();
+        let (path, manifest, guard) =
+            tokio::task::spawn_blocking(move || -> nofy_agent_eval::Result<_> {
+                let root_guard = nofy_fs::private::ensure_private_dir(&root).map_err(io_err)?;
+                let root = std::fs::canonicalize(root).map_err(io_err)?;
+                let path = root.join(&evidence.authority);
+                let case_guard = nofy_fs::private::ensure_private_dir(&path).map_err(io_err)?;
+                nofy_fs::durable::sync_directory(&root).map_err(io_err)?;
+                let lock = nofy_fs::private::open_private_lock_file(&path.join("case.lock"))
+                    .map_err(io_err)?;
+                fs2::FileExt::try_lock_exclusive(&lock).map_err(io_err)?;
+                let manifest_path = path.join("case.json");
+                let manifest = if manifest_path.exists() {
+                    let manifest: Manifest =
+                        serde_json::from_slice(&std::fs::read(&manifest_path).map_err(io_err)?)
+                            .map_err(io_err)?;
+                    if manifest.evidence != evidence {
+                        return Err(EvalError::Invalid(
+                            "case Host manifest identity conflict".into(),
+                        ));
+                    }
+                    manifest
+                } else {
+                    let manifest = Manifest {
+                        evidence,
+                        deadline_unix_ms: now_ms().saturating_add(timeout),
+                    };
+                    write_receipt(&manifest_path, &manifest)?;
+                    manifest
+                };
+                Ok((path, manifest, (root_guard, case_guard, lock)))
+            })
+            .await
+            .map_err(io_err)??;
+
+        // No listener and no credential provider; no parent-scoped authorizer.
+        // The random setup key is never handed to the candidate.
+        let auth = Authorizer::new(vec![(
+            format!("case-{}", uuid::Uuid::new_v4().simple()),
+            BTreeSet::from([Scope::Read]),
+        )])?;
+        let mut builder = ServerBuilder::new(path.join("host"), auth)
+            .with_session_titles(false)
+            .with_evolution_profiles(self.child_profiles.clone())
+            .with_case_authority_admission(self.blueprint.clone());
+        if let Some(registry) = self.setup.registry()? {
+            builder = builder.with_registry(registry);
+        }
+        let host = builder.build().await?;
+        let setup_receipt = path.join("seeded.json");
+        if !setup_receipt.exists() {
+            self.setup.seed(&host).await?;
+            let receipt = self.profile.clone();
+            tokio::task::spawn_blocking(move || write_receipt(&setup_receipt, &receipt))
+                .await
+                .map_err(io_err)??;
+        } else {
+            let receipt: String =
+                serde_json::from_slice(&std::fs::read(&setup_receipt).map_err(io_err)?)
+                    .map_err(io_err)?;
+            if receipt != self.profile {
+                return Err(EvalError::Invalid("case seed identity changed".into()));
+            }
+        }
+        // Import exact bundle through the ordinary child ControlPlane. Restoring
+        // it against child registry is mandatory; there is no parent fallback.
+        host.control().import(request.into_bundle()).await?;
+        let child_root = host.state_dir().to_path_buf();
+        let child_eval =
+            tokio::task::spawn_blocking(move || nofy_agent_eval::EvalStore::open(&child_root))
+                .await
+                .map_err(io_err)??;
+        CaseHostLease::start(
+            host,
+            manifest.evidence,
+            manifest.deadline_unix_ms,
+            child_eval,
+            Box::new(guard),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn exact_pins_do_not_override_the_case_authority_effect_boundary() {
+        let module = |factory: &str, config: serde_json::Value| -> ModuleDefinition {
+            serde_json::from_value(json!({"reference":{"id":"fixture","version":"1"},
+                "factory":factory,"config":config}))
+            .unwrap()
+        };
+        let direct = module(
+            "resource.directory",
+            json!({"path":"other-authority","access":"read_write"}),
+        );
+        let source = module(
+            "resource.artifact",
+            json!({"bundle":{"schema_version":1,"files":{"main.rhai":"42"}}}),
+        );
+        let external = module("resource.artifact", json!({"digest":"a".repeat(64)}));
+        let policy = IndependentCaseBlueprint {
+            pinned_module_digests: [&direct, &source, &external]
+                .into_iter()
+                .map(|module| content_digest(module).unwrap())
+                .collect(),
+            allow_prompt_changes: false,
+        };
+        assert!(policy.validate_modules(vec![direct]).is_err());
+        assert!(policy.validate_modules(vec![external]).is_err());
+        assert!(policy.validate_modules(vec![source]).is_ok());
+    }
+}

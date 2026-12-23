@@ -1,6 +1,6 @@
 # Design: independent case Hosts for authoring-capable Agent evaluation
 
-Status: architecture proposal after the first trusted RSI campaign vertical slice (be0d3c3c). It is not an implementation or acceptance claim.
+Status: the in-process independent case Host slice is implemented below; the original design describes the broader target, including workspace and process isolation work that remains.
 
 ## Why this boundary is needed
 
@@ -32,3 +32,39 @@ Before discarding an independent Host, retain the original event/cursor evidence
 - For accepted releases, export the exact immutable Gate-accepted deployment, then import and run on a separately configured Host. Test locked process locators on clean cache, absence of source authorization as a controlled failure, and never embed raw API credentials. Source archive is a separate deliverable.
 
 Do not put optimizer policy, decisions about what to evolve or a canonical Agent loop into Runtime. The next coherent work package is this execution/evidence port plus a concrete independent-Host provider and fault-injection tests, followed by matched-condition actual LLM task trials. The existing scripted campaign is a lifecycle control, not proof of semantic improvement.
+
+## Implemented first slice: in-process independent experimental authority
+
+The opt-in `EvalRunRequest.case_host` selects an immutable operator-owned profile ID. Shared evaluation remains the default. The provider port receives a content-addressed case identity, locked bundle and timeout, never a parent KernelContext. Shared and independent arms use the existing EvalEngine scoring and gate transitions. Independent profiles require a fresh paired baseline; the guard inherits the exact admitted evaluation profile, not a model-controlled override. A missing profile fails closed at admission and recovery. Scoped EvolutionProfile configuration can reference a case Host; the model-facing schema still does not offer that selection.
+
+`IndependentCaseHostProvider` creates a private child state root from the immutable case identity, locks it over setup and worker drain, persists an identity/deadline manifest before admission and a separate idempotent seed receipt, and uses ServerBuilder to rebuild child ProjectStore, module registry, Runtime, Eval and KernelSdkExtension. No live parent SDK factory, project store, control handle, credential store or database is cloned. Each arm and withheld guard uses a distinct child SQLite authority. The deterministic child run/thread identity is bound to that authority, so completed work is reused when parent case scoring was not persisted. Retained root history is not deleted on success; the parent result includes the authority identity, run ID, exact release, cursor range and SHA-256 digest of committed root events and execution record. The original child catalog, Runtime and Eval databases remain in the retained private authority. No public listener is opened.
+
+For authoring-capable cases, `assertions.case_gate = {"gate_id":"...","system":"..."}` requires the specified real child gate to be accepted, backed by a passed child evaluation and an actual apply receipt, with its candidate still active. Observation runs after the child worker drains, with the same exclusive authority lease held through the read. A model's completion text alone cannot pass. The observation records the child gate state, candidate/active release and receipt content digest. Shared-Host evaluation rejects this assertion. The gate ID for an authorized inner profile/round is obtainable through `EvolutionProfile::gate_id_for_round`.
+
+### Daemon operator setup
+
+The optional `nofyd --case-host-profile-file FILE` loads a single versioned fixture blueprint. Compute its stable ID without starting the daemon using `nofyd case-host-profile-id --file FILE`; reference the resulting ID in the outer trusted EvolutionProfile's `case_host` field. Example structural configuration (pin actual canonical ModuleDefinition digests, not release or model names):
+
+```json
+{
+  "blueprint": {"pinned_module_digests": [], "allow_prompt_changes": true},
+  "credential_authority": "local",
+  "credential_env": {},
+  "seed_projects": {},
+  "evolution_profiles": []
+}
+```
+
+This empty sample intentionally authorizes no executable model or SDK modules. Fill the blueprint with exact operator-selected pins, fixture project Source values, and fixture-local evolution profiles. Test model references can resolve only explicitly mapped `NOFY_CASE_SECRET_*` environment variables. Use the logical credential authority required by the locked bundle, not the live credential store; no raw secret belongs in the file. The complete configuration and child profiles form the identity. Seed setup is trusted and must be idempotent. The SDK factory only grants exact declared fixture build targets and pins; mutable module types are restricted to static prompts in this slice.
+
+### Actual limitations and next acceptance
+
+This is independent **in-process Host/store authority**, not a general OS sandbox for arbitrary native code or unrestricted external effects. Workspace/verifier cases, unpinned capabilities, direct workspace/process/dynamic assembly resources, and nested independent case Hosts are explicitly refused for now. Resource-bearing releases must not be considered portable yet. Next: an atomically persisted fixture workspace and readonly evidence manifest; rebind before effectful admission to child-only resources, preserve verifier/deadline/cancellation evidence across restart, and evaluate dedicated code-repair tasks with a mixed held-out suite. A separate process boundary and least-privilege external resource contracts must be validated before broadening the capability set.
+
+## Entry-point and evidence validation
+
+The ordinary child program admission hook rechecks the pinned module grant for all admitted child programs, rather than only the original optimizer bundle. The initial effect boundary rejects direct workspace, process, dynamic assembly, HTTP tool/MCP and executable-hook capabilities even when their module digest is pinned. Inline, pinned source artifacts remain available for the model protocol; external artifact acquisition is not silently inherited.
+
+A real daemon smoke test is reproducible with `python3 scripts/run-case-host-smoke.py --nofyd-bin PATH --nofy-bin PATH --out REPORT.json` (default local SSE fixture; it requires exactly one child-credential-authenticated call while the parent credential reference is empty). The local mock returned the expected label with measured confirmed usage 42/1 input/output tokens. The explicit real DeepSeek-V4.1-Flash-1214 mode returned the same required label on one independently hosted call, 49 input + 15 output tokens, with a retained-authority evidence digest and a passed Eval. The first shorter-idle-timeout live attempt failed without confirmed usage, so no improvement claim or repeated large paid trial follows from this smoke. This establishes real model transport and fixture-local credentials in the actual daemon entry point. It does **not** establish autonomous real-model self-evolution or portable code/workspace deployment.
+
+The integration test exercises an authoring optimizer with independently configured child registries, paired training arms and a guard. It performs actual four-round child candidate authoring, rejection, promotion and rollback, asserts the child accepted gate/active release, and rejects a case with matching text but a nonexistent gate. It pre-completes a child run before parent evaluation starts and reopens that exact durable case authority; the parent reuses its run ID, output and content digest rather than re-executing it. An overlapping attempt cannot acquire the case lease. The same-named parent project remains unchanged. Parent SQLite/PostgreSQL/MySQL contracts run against independently provisioned databases. A real kill/restart at intermediate execution checkpoints is a remaining stronger fault-injection gate, distinct from the tested completed-child replay.

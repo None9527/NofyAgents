@@ -57,6 +57,11 @@ impl EvalGateExtension {
         }
     }
 
+    pub fn with_case_host_provider(mut self, provider: Arc<dyn crate::CaseHostProvider>) -> Self {
+        self.engine = self.engine.with_case_host_provider(provider);
+        self
+    }
+
     pub fn db_path(&self) -> Option<&FsPath> {
         self.engine.store().db_path()
     }
@@ -129,7 +134,7 @@ async fn submit_eval(
     Json(request): Json<EvalRunRequest>,
 ) -> Result<(StatusCode, Json<EvalSubmitReceipt>)> {
     state.ctx.auth().require(&headers, Scope::Execute)?;
-    if request.has_any_verifier() {
+    if request.has_any_verifier() || request.case_host.is_some() {
         state.ctx.auth().require(&headers, Scope::Resources)?;
     }
     request.validate().map_err(EvalError::into_host_error)?;
@@ -183,6 +188,9 @@ async fn case_view(
         .map_err(EvalError::into_host_error)?;
     let cases: Vec<_> = results.values().map(|r| serde_json::json!({
             "case_id": r.case_id, "run_id": r.run_id, "status": r.status, "passed": r.passed,
+            "case_evidence": r.case_evidence,
+            "case_evidence_digest": r.case_evidence_digest,
+            "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
             "scoring_version": r.scoring_version,
             "read_fallback_errors": (r.scoring_version == crate::diagnosis::SCORING_VERSION).then(|| r.assertion_diffs.iter().filter(|d| d.kind == "read_fallback").map(|d| &d.actual).collect::<Vec<_>>()),
@@ -203,7 +211,21 @@ async fn submit_gate(
 ) -> Result<(StatusCode, Json<GateStatusView>)> {
     state.ctx.auth().require(&headers, Scope::Publish)?;
     state.ctx.auth().require(&headers, Scope::Execute)?;
-    if request.has_any_verifier() {
+    let independent = if let Some(eval_id) = &request.eval_id {
+        state
+            .engine
+            .store()
+            .get_eval_run(eval_id)
+            .await
+            .map_err(EvalError::into_host_error)?
+            .is_some_and(|record| record.request.case_host.is_some())
+    } else {
+        request
+            .eval
+            .as_ref()
+            .is_some_and(|eval| eval.case_host.is_some())
+    };
+    if request.has_any_verifier() || independent {
         state.ctx.auth().require(&headers, Scope::Resources)?;
     }
     request.validate().map_err(EvalError::into_host_error)?;

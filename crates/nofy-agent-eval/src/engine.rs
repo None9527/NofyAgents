@@ -2,6 +2,7 @@
 //! and crash-recovery background worker.
 
 use crate::{
+    case_host::{CaseHostProvider, CaseHostRequest},
     diagnosis::{
         AbSummary, CaseClassification, CaseExecutionResult, EvalDiagnosis, EvalStage, EvalSubject,
         EvalVerdict, FailureClass, VerifierOutcome, truncate_utf8_prefix, truncate_utf8_tail,
@@ -15,7 +16,7 @@ use crate::{
         parse_case_input,
     },
     store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord},
-    trace::{evaluate_ab_gate, extract_run_trace, score_case_execution},
+    trace::{evaluate_ab_gate, extract_run_trace_with_evidence, score_case_execution},
     verifier::{
         PreparedWorkspace, VerifierAgentContext, build_tamper_verifier_outcome,
         run_sandbox_verifier, validate_verifier_paths_eager, validate_workspace_fixture_eager,
@@ -59,6 +60,7 @@ pub struct EvalEngine {
     active_steps: Arc<AtomicUsize>,
     step_done: Arc<Notify>,
     engine_stop: CancellationToken,
+    case_hosts: Option<Arc<dyn CaseHostProvider>>,
 }
 
 struct ActiveStepGuard {
@@ -85,7 +87,46 @@ impl EvalEngine {
             active_steps: Arc::new(AtomicUsize::new(0)),
             step_done: Arc::new(Notify::new()),
             engine_stop: CancellationToken::new(),
+            case_hosts: None,
         }
+    }
+
+    pub fn with_case_host_provider(mut self, provider: Arc<dyn CaseHostProvider>) -> Self {
+        self.case_hosts = Some(provider);
+        self
+    }
+
+    fn case_host_provider(&self, profile: &str) -> Result<&dyn CaseHostProvider> {
+        let provider = self.case_hosts.as_deref().ok_or_else(|| {
+            EvalError::Invalid(
+                "independent case Host requested but there is no trusted provider".into(),
+            )
+        })?;
+        provider.validate_profile(profile)?;
+        Ok(provider)
+    }
+
+    pub fn validate_case_host(&self, profile: Option<&str>, cases: &[EvalCaseSpec]) -> Result<()> {
+        if profile.is_none() && cases.iter().any(|c| c.assertions.case_gate.is_some()) {
+            return Err(EvalError::Invalid(
+                "case_gate assertions require an independent case Host".into(),
+            ));
+        }
+        if let Some(profile) = profile {
+            self.case_host_provider(profile)?;
+            // Until workspace materialization and verifier identity are durable
+            // across case Host recovery, deny them rather than silently sharing
+            // parent resources or rerunning against a fresh temporary workspace.
+            if cases
+                .iter()
+                .any(|c| c.workspace.is_some() || c.verifier.is_some())
+            {
+                return Err(EvalError::Invalid(
+                    "independent case Host workspace/verifier not supported".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn store(&self) -> &EvalStore {
@@ -131,6 +172,7 @@ impl EvalEngine {
         request: EvalRunRequest,
     ) -> Result<(EvalSubmitReceipt, bool)> {
         request.validate()?;
+        self.validate_case_host(request.case_host.as_deref(), &request.cases)?;
         validate_cases_eager(&request.cases, ctx.state_dir()).await?;
         let candidate_bundle =
             load_release_for_system(ctx, &request.system, &request.candidate_release).await?;
@@ -329,6 +371,7 @@ impl EvalEngine {
                     "referenced eval baseline_release does not match gate baseline_release".into(),
                 ));
             }
+            self.validate_case_host(eval_rec.request.case_host.as_deref(), &request.guard_cases)?;
             resolved_baseline = eval_rec.baseline_release.clone();
             (existing_eval_id.clone(), eval_rec.program, None)
         } else if let Some(mut eval_req) = request.eval.clone() {
@@ -339,6 +382,8 @@ impl EvalEngine {
                 eval_req.baseline_release = resolved_baseline.clone();
             }
             eval_req.validate()?;
+            self.validate_case_host(eval_req.case_host.as_deref(), &eval_req.cases)?;
+            self.validate_case_host(eval_req.case_host.as_deref(), &request.guard_cases)?;
             validate_cases_eager(&eval_req.cases, ctx.state_dir()).await?;
             if !candidate_bundle
                 .document
@@ -1004,7 +1049,24 @@ impl EvalEngine {
         };
 
         let bundle = load_release_for_system(ctx, &gate.system, &gate.candidate_release).await?;
-        let compiled = compile_bundle(ctx, bundle).await?;
+        let guard_profile = if let Some(eval_id) = &gate.eval_id {
+            self.store
+                .get_eval_run(eval_id)
+                .await?
+                .ok_or_else(|| EvalError::Invalid("guard evaluation record missing".into()))?
+                .request
+                .case_host
+        } else {
+            return Err(EvalError::Invalid(
+                "guard evaluation identity missing".into(),
+            ));
+        };
+        self.validate_case_host(guard_profile.as_deref(), &gate.request.guard_cases)?;
+        let shared_guard = if guard_profile.is_none() {
+            Some(compile_bundle(ctx, bundle.clone()).await?)
+        } else {
+            None
+        };
         let guard_eval_key = format!("guard-{}", gate.gate_id);
         let mut results = self
             .store
@@ -1030,13 +1092,15 @@ impl EvalEngine {
                     ctx,
                     &guard_eval_key,
                     "guard",
-                    &compiled,
+                    &bundle,
+                    shared_guard.as_ref(),
                     &program,
                     case,
                     CaseRunOptions {
                         default_timeout_ms: DEFAULT_CASE_TIMEOUT_MS,
                         approval_policy: case.approval_policy.unwrap_or_default(),
                         gate_id: Some(&gate.gate_id),
+                        case_host: guard_profile.as_deref(),
                     },
                     shutdown,
                 )
@@ -1152,6 +1216,7 @@ impl EvalEngine {
     ) -> Result<()> {
         let eval_id = record.eval_id.clone();
         let req = record.request.clone();
+        self.validate_case_host(req.case_host.as_deref(), &req.cases)?;
         let candidate_bundle =
             load_release_for_system(ctx, &req.system, &req.candidate_release).await?;
         // None is the recorded single-arm comparison, including across restart.
@@ -1247,7 +1312,11 @@ impl EvalEngine {
             {
                 (Some(cached), true)
             } else {
-                let compiled_base = compile_bundle(ctx, base_bundle.clone()).await?;
+                let shared_base = if req.case_host.is_none() {
+                    Some(compile_bundle(ctx, base_bundle.clone()).await?)
+                } else {
+                    None
+                };
                 let mut results = self.store.load_case_results(&eval_id, "baseline").await?;
                 for case in &req.cases {
                     if let Some(gid) = gate_id
@@ -1264,13 +1333,15 @@ impl EvalEngine {
                             ctx,
                             &eval_id,
                             "baseline",
-                            &compiled_base,
+                            base_bundle,
+                            shared_base.as_ref(),
                             &req.program,
                             case,
                             CaseRunOptions {
                                 default_timeout_ms: default_timeout,
                                 approval_policy: req.effective_approval_policy(case),
                                 gate_id,
+                                case_host: req.case_host.as_deref(),
                             },
                             shutdown,
                         )
@@ -1315,7 +1386,11 @@ impl EvalEngine {
         };
 
         // Stage 3: Candidate arm.
-        let compiled_cand = compile_bundle(ctx, candidate_bundle).await?;
+        let shared_candidate = if req.case_host.is_none() {
+            Some(compile_bundle(ctx, candidate_bundle.clone()).await?)
+        } else {
+            None
+        };
         let mut candidate_results = self.store.load_case_results(&eval_id, "candidate").await?;
         for case in &req.cases {
             if let Some(gid) = gate_id
@@ -1332,13 +1407,15 @@ impl EvalEngine {
                     ctx,
                     &eval_id,
                     "candidate",
-                    &compiled_cand,
+                    &candidate_bundle,
+                    shared_candidate.as_ref(),
                     &req.program,
                     case,
                     CaseRunOptions {
                         default_timeout_ms: default_timeout,
                         approval_policy: req.effective_approval_policy(case),
                         gate_id,
+                        case_host: req.case_host.as_deref(),
                     },
                     shutdown,
                 )
@@ -1395,6 +1472,116 @@ impl EvalEngine {
     #[allow(clippy::too_many_arguments)]
     async fn execute_single_case(
         &self,
+        parent: &KernelContext,
+        eval_id: &str,
+        arm: &str,
+        bundle: &SystemBundle,
+        shared: Option<&CompiledSystem>,
+        program: &str,
+        case: &EvalCaseSpec,
+        options: CaseRunOptions<'_>,
+        shutdown: &CancellationToken,
+    ) -> Result<CaseExecutionResult> {
+        if let Some(profile) = options.case_host {
+            let provider = self.case_host_provider(profile)?;
+            let timeout_ms = case.timeout_ms.unwrap_or(options.default_timeout_ms);
+            let request = CaseHostRequest::new(
+                profile,
+                eval_id,
+                arm,
+                &case.id,
+                program,
+                &content_digest(case)?,
+                bundle,
+                timeout_ms,
+            )?;
+            let expected = request.evidence().clone();
+            let mut lease = provider.open(request).await?;
+            let result = async {
+                if lease.evidence() != &expected
+                    || lease.context().state_dir() == parent.state_dir()
+                {
+                    return Err(EvalError::Invalid(
+                        "case Host provider returned the wrong authority".into(),
+                    ));
+                }
+                let compiled = compile_bundle(lease.context(), bundle.clone()).await?;
+                let mut result = self
+                    .execute_case_on_host(
+                        lease.context(),
+                        eval_id,
+                        arm,
+                        &compiled,
+                        program,
+                        case,
+                        options,
+                        shutdown,
+                        Some((&expected, lease.deadline_unix_ms())),
+                    )
+                    .await?;
+                result.case_evidence = Some(expected.clone());
+                Ok(result)
+            }
+            .await;
+            // Always join the isolated worker before accepting a result. The
+            // underlying private authority is retained for recovery/evidence.
+            let closed = lease.quiesce().await;
+            let mut result = match (result, closed) {
+                (Ok(result), Ok(())) => result,
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+            };
+            if let Some(assertion) = &case.assertions.case_gate {
+                let observation = lease.observe_gate(assertion).await?;
+                result.business_passed =
+                    Some(result.business_passed.unwrap_or(true) && observation.passed);
+                if !observation.passed {
+                    result.passed = false;
+                    result.business_passed = Some(false);
+                    if result.failure_class.is_none() {
+                        result.failure_class = Some(FailureClass::AssertionFailed);
+                    }
+                    result
+                        .assertion_diffs
+                        .push(crate::diagnosis::AssertionDiff {
+                            kind: "case_gate".into(),
+                            expected: format!(
+                                "gate {} accepted with its candidate active",
+                                assertion.gate_id
+                            ),
+                            actual: format!(
+                                "state={:?}, active={:?}",
+                                observation.state, observation.active_release
+                            ),
+                        });
+                    result.actionable_hints.push(
+                        "verify the child gate receipt, not the model's completion text".into(),
+                    );
+                }
+                result.case_gate_observation = Some(observation);
+            }
+            if !result.passed {
+                result
+                    .actionable_hints
+                    .retain(|hint| !hint.starts_with("inspect run "));
+                result.actionable_hints.push(format!(
+                    "inspect retained case authority {} run {}",
+                    expected.authority, result.run_id
+                ));
+            }
+            Ok(result)
+        } else {
+            let compiled = shared
+                .ok_or_else(|| EvalError::Invalid("shared case Host compilation missing".into()))?;
+            self.execute_case_on_host(
+                parent, eval_id, arm, compiled, program, case, options, shutdown, None,
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_case_on_host(
+        &self,
         ctx: &KernelContext,
         eval_id: &str,
         arm: &str,
@@ -1403,6 +1590,7 @@ impl EvalEngine {
         case: &EvalCaseSpec,
         options: CaseRunOptions<'_>,
         shutdown: &CancellationToken,
+        independent: Option<(&crate::CaseEvidenceLocation, u64)>,
     ) -> Result<CaseExecutionResult> {
         let workspace = match &case.workspace {
             Some(fixture) => {
@@ -1438,7 +1626,9 @@ impl EvalEngine {
             .as_ref()
             .map(|v| substitute_workspace_value(v, ws_path_str.as_deref()));
 
-        let (run_id, thread_id) = if workspace.is_some() {
+        let (run_id, thread_id) = if let Some((identity, _)) = independent {
+            (identity.run_id(), identity.thread_id())
+        } else if workspace.is_some() {
             // Workspace cases are tied to this freshly materialized TempDir; if a
             // prior host crashed mid-case before persisting `eval_case_results`,
             // allocate a fresh attempt run_id instead of reusing a stale run that
@@ -1473,6 +1663,11 @@ impl EvalEngine {
 
         // Idempotent submit: if already submitted prior to host restart, wait for completion.
         if ctx.runtime_queries().managed_run(&run_id).await?.is_none() {
+            if independent.is_some_and(|(_, deadline)| deadline <= crate::case_host::now_ms()) {
+                return Err(EvalError::Invalid(
+                    "case Host deadline expired before admission".into(),
+                ));
+            }
             let compiled_program = effective_compiled.program(program)?;
             let _admitted = ctx.admit_program(compiled_program).await?;
             let request = ManagedRunRequest {
@@ -1493,7 +1688,11 @@ impl EvalEngine {
             ctx.wake().notify_one();
         }
 
-        let timeout = Duration::from_millis(case.timeout_ms.unwrap_or(options.default_timeout_ms));
+        let timeout = Duration::from_millis(
+            independent
+                .map(|(_, deadline)| deadline.saturating_sub(crate::case_host::now_ms()))
+                .unwrap_or_else(|| case.timeout_ms.unwrap_or(options.default_timeout_ms)),
+        );
         let started = Instant::now();
         let wait_outcome = self
             .wait_for_managed_run(
@@ -1508,11 +1707,12 @@ impl EvalEngine {
             .await?;
         let measured_wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
-        let mut trace = extract_run_trace(
+        let mut trace = extract_run_trace_with_evidence(
             ctx.history(),
             &run_id,
             wait_outcome.execution.as_ref(),
             measured_wall_ms,
+            independent.is_some(),
         )
         .await?;
 
@@ -1524,7 +1724,11 @@ impl EvalEngine {
             trace.read_fallback_passed =
                 Some(crate::read_fallback::verify(ctx.history(), &run_id, contract).await?);
         }
-        let verifier_outcome = if wait_outcome.timed_out {
+        let timed_out = wait_outcome.timed_out
+            || independent.is_some_and(|(_, deadline)| {
+                trace.last_event_ms.is_none_or(|last| last > deadline)
+            });
+        let verifier_outcome = if timed_out {
             None
         } else if let Some(verifier_spec) = &case.verifier {
             let agent_ctx = VerifierAgentContext {
@@ -1575,14 +1779,8 @@ impl EvalEngine {
             None
         };
 
-        let mut scored = score_case_execution(
-            case,
-            run_id,
-            trace,
-            verifier_outcome,
-            wait_outcome.timed_out,
-        );
-        if wait_outcome.timed_out
+        let mut scored = score_case_execution(case, run_id, trace, verifier_outcome, timed_out);
+        if timed_out
             && let (Some(ws), Some(fixture)) = (workspace.as_ref(), case.workspace.as_ref())
         {
             let root = ws.root().to_owned();
@@ -2013,6 +2211,7 @@ struct CaseRunOptions<'a> {
     default_timeout_ms: u64,
     approval_policy: EvalApprovalPolicy,
     gate_id: Option<&'a str>,
+    case_host: Option<&'a str>,
 }
 
 struct WaitRunOutcome {

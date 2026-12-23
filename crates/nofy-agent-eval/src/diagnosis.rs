@@ -321,6 +321,8 @@ pub struct FailedCaseDiagnosis {
     pub classification: CaseClassification,
     pub failure_class: FailureClass,
     pub candidate_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_evidence: Option<crate::case_host::CaseEvidenceLocation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,6 +600,12 @@ pub struct CaseExecutionResult {
     pub case_id: String,
     pub tags: Vec<String>,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_evidence: Option<crate::case_host::CaseEvidenceLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_evidence_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_gate_observation: Option<crate::CaseGateObservation>,
     pub status: String,
     pub passed: bool,
     /// None means the required business evidence was not obtained.
@@ -632,6 +640,7 @@ mod tests {
         let mut failed_cases = Vec::new();
         for idx in 0..80 {
             failed_cases.push(FailedCaseDiagnosis {
+                case_evidence: None,
                 case_id: format!("case-{idx:03}"),
                 tags: vec!["critical".into(), "regression".into()],
                 classification: if idx % 2 == 0 {
@@ -727,6 +736,7 @@ mod tests {
         let mut failed_cases = Vec::new();
         for idx in 0..24 {
             failed_cases.push(FailedCaseDiagnosis {
+                case_evidence: None,
                 case_id: format!("用例-{idx:02}"),
                 tags: vec!["核心回归".into()],
                 classification: CaseClassification::Regressed,

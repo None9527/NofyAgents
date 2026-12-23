@@ -176,6 +176,7 @@ class NofyDaemonManager:
         keep_state: bool = False,
         extra_env: dict[str, str] | None = None,
         evolution_profiles: list[dict[str, Any]] | None = None,
+        case_host_profile: dict[str, Any] | None = None,
         load_authoring_registries: bool = True,
     ) -> None:
         self.repo_root = repo_root.resolve()
@@ -193,6 +194,7 @@ class NofyDaemonManager:
         self.keep_state = keep_state
         self.extra_env = dict(extra_env or {})
         self.evolution_profiles = evolution_profiles
+        self.case_host_profile = case_host_profile
         self.load_authoring_registries = load_authoring_registries
 
 
@@ -384,6 +386,11 @@ class NofyDaemonManager:
             profile_file = self.work_dir / "evolution-profiles.json"
             _write_private_file(profile_file, json.dumps(self.evolution_profiles) + "\n")
             cmd.extend(["--evolution-profile-file", str(profile_file)])
+
+        if self.case_host_profile is not None:
+            case_profile_file = self.work_dir / "case-host-profile.json"
+            _write_private_file(case_profile_file, json.dumps(self.case_host_profile) + "\n")
+            cmd.extend(["--case-host-profile-file", str(case_profile_file)])
 
         image = self.proc_daemon_bin.stat()
         self._helper_images.add((image.st_dev, image.st_ino))

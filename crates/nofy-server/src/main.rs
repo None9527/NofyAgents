@@ -49,6 +49,9 @@ struct ServeArgs {
     /// Trusted operator-owned JSON array of independent evolution campaign profiles.
     #[arg(long)]
     evolution_profile_file: Option<PathBuf>,
+    /// Trusted declarative independent case Host blueprint; no parent credentials or projects are inherited.
+    #[arg(long)]
+    case_host_profile_file: Option<PathBuf>,
     /// Trusted credential reference for the PostgreSQL/MySQL runtime authority.
     /// Requires network-runtime-storage; omitted means local SQLite.
     #[arg(long)]
@@ -69,6 +72,11 @@ struct ServeArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the immutable identity of a trusted case Host profile without starting a Host.
+    CaseHostProfileId {
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Capture or sign deterministic runtime dependency images.
     Image {
         #[command(subcommand)]
@@ -179,6 +187,13 @@ async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Erro
             origin,
         }) => run_dev_proxy(upstream, token_env, dist, listen, origin).await,
         Some(Command::Image { .. }) => Ok(()),
+        Some(Command::CaseHostProfileId { file }) => {
+            let config: nofy_server::case_host::config::CaseHostFile =
+                serde_json::from_slice(&tokio::fs::read(file).await?)?;
+            let provider = config.into_provider(std::env::current_dir()?.join("case-hosts"))?;
+            println!("{}", provider.profile());
+            Ok(())
+        }
         None => run_server(cli.serve).await,
     }
 }
@@ -236,6 +251,13 @@ async fn run_server(args: ServeArgs) -> std::result::Result<(), Box<dyn std::err
     let mut builder = ServerBuilder::new(&state_dir, auth)
         .with_registry(registry)
         .with_credentials(credentials.clone());
+    if let Some(path) = args.case_host_profile_file {
+        let config: nofy_server::case_host::config::CaseHostFile =
+            serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        let provider = config.into_provider(state_dir.join("eval").join("case-hosts"))?;
+        eprintln!("Independent case Host profile: {}", provider.profile());
+        builder = builder.with_case_host_provider(Arc::new(provider));
+    }
     if let Some(path) = args.evolution_profile_file {
         let profiles: Vec<nofy_server::extensions::EvolutionProfile> =
             serde_json::from_slice(&tokio::fs::read(path).await?)?;

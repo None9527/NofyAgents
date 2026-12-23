@@ -29,6 +29,8 @@ pub struct ExtractedTrace {
     pub refusal: Option<String>,
     pub metrics: AggregateMetrics,
     pub cursor_range: Option<CursorRange>,
+    pub last_event_ms: Option<u64>,
+    pub root_evidence_digest: Option<String>,
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
     pub successful_root_tools: BTreeSet<String>,
@@ -46,6 +48,22 @@ pub async fn extract_run_trace(
     execution: Option<&ExecutionRecord>,
     measured_wall_ms: u64,
 ) -> Result<ExtractedTrace> {
+    extract_run_trace_with_evidence(store, run_id, execution, measured_wall_ms, false).await
+}
+
+pub async fn extract_run_trace_with_evidence(
+    store: &dyn EventHistoryReader,
+    run_id: &str,
+    execution: Option<&ExecutionRecord>,
+    measured_wall_ms: u64,
+    preserve_evidence: bool,
+) -> Result<ExtractedTrace> {
+    use sha2::{Digest, Sha256};
+    let mut evidence = preserve_evidence.then(|| {
+        let mut hash = Sha256::new();
+        hash.update(b"nofy-case-root-evidence/v1");
+        hash
+    });
     let mut trace = ExtractedTrace::default();
     let mut after: u64 = 0;
     let mut first_ts: Option<u64> = None;
@@ -65,6 +83,9 @@ pub async fn extract_run_trace(
         }
         let page_len = page.len();
         for env in &page {
+            if let Some(hash) = &mut evidence {
+                hash.update(nofy_agent_runtime::system::content_digest(env)?.as_bytes());
+            }
             after = env.cursor;
             total_events = total_events.saturating_add(1);
             if first_cursor.is_none() {
@@ -131,6 +152,11 @@ pub async fn extract_run_trace(
         .confirmed_input_tokens
         .saturating_add(trace.metrics.confirmed_output_tokens);
 
+    trace.last_event_ms = last_ts;
+    if let Some(mut hash) = evidence {
+        hash.update(nofy_agent_runtime::system::content_digest(&execution)?.as_bytes());
+        trace.root_evidence_digest = Some(format!("{:x}", hash.finalize()));
+    }
     let event_wall = match (first_ts, last_ts) {
         (Some(s), Some(e)) => e.saturating_sub(s),
         _ => 0,
@@ -558,6 +584,9 @@ pub fn score_case_execution(
     let passed = !timed_out && diffs.is_empty() && verifier_ok && !missing_verifier;
 
     CaseExecutionResult {
+        case_evidence: None,
+        case_evidence_digest: trace.root_evidence_digest,
+        case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
         scoring_version: crate::diagnosis::SCORING_VERSION,
         case_id: case.id.clone(),
@@ -762,6 +791,7 @@ pub fn evaluate_ab_gate(
                 classification: CaseClassification::StillFailing,
                 failure_class: FailureClass::RunFailed,
                 candidate_run_id: String::new(),
+                case_evidence: None,
                 baseline_run_id: None,
                 event_cursor_range: None,
                 assertion_diffs: Vec::new(),
@@ -839,6 +869,7 @@ pub fn evaluate_ab_gate(
                 classification: class,
                 failure_class: fclass,
                 candidate_run_id: cand.run_id.clone(),
+                case_evidence: cand.case_evidence.clone(),
                 baseline_run_id: base.map(|b| b.run_id.clone()),
                 event_cursor_range: cand.event_cursor_range.clone(),
                 assertion_diffs: cand.assertion_diffs.clone(),
@@ -1237,6 +1268,9 @@ mod tests {
         let base_res = BTreeMap::from([(
             "c1".into(),
             CaseExecutionResult {
+                case_evidence: None,
+                case_evidence_digest: None,
+                case_gate_observation: None,
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
                 timeout_workspace_files: BTreeMap::new(),
@@ -1266,6 +1300,9 @@ mod tests {
         let cand_res = BTreeMap::from([(
             "c1".into(),
             CaseExecutionResult {
+                case_evidence: None,
+                case_evidence_digest: None,
+                case_gate_observation: None,
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
                 timeout_workspace_files: BTreeMap::new(),

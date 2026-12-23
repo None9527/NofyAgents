@@ -672,6 +672,12 @@ impl Model for ScriptModel {
         request: ModelRequest,
         run_ctx: &RunContext,
     ) -> Result<ModelResponse, RuntimeError> {
+        if request.tools.is_empty() {
+            return Ok(ModelResponse {
+                output: "SDK fixture session".into(),
+                ..Default::default()
+            });
+        }
         *self.evidence.own_run_id.lock().unwrap() = Some(run_ctx.run_id.clone());
         let start = request
             .tools
@@ -2525,6 +2531,462 @@ async fn run_evolution_campaign(urls: Option<(&str, &str)>) {
     assert_eq!(result["outcome"]["output"], "accepted", "{result}");
     target_stop.cancel();
     target_worker.await.unwrap();
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+// Authoring-enabled optimizer is itself subject to Eval and withheld guard.
+struct CaseSetup {
+    profile: nofy_server::extensions::EvolutionProfile,
+    seeds: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl nofy_server::case_host::CaseHostSetup for CaseSetup {
+    fn identity(&self) -> &str {
+        "kernel-sdk-child-campaign-fixture/v1"
+    }
+    fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        let mut registry = native::registry(Arc::new(NoCredentials))?;
+        registry.register_factory(Arc::new(CandidateScriptFactory(Arc::new(Mutex::new(
+            BTreeMap::new(),
+        )))))?;
+        Ok(Some(registry))
+    }
+    fn evolution_profiles(&self) -> Vec<nofy_server::extensions::EvolutionProfile> {
+        vec![self.profile.clone()]
+    }
+    async fn seed(&self, _: &nofy_server::KernelHost) -> nofy_agent_host::Result<()> {
+        self.seeds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn isolated_optimizer_eval_and_guard_recover_exact_authority() {
+    run_isolated_optimizer(None).await;
+}
+#[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runtime and Eval databases"]
+async fn postgres_isolated_optimizer_eval_and_guard_recover_exact_authority() {
+    let rt = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_RUNTIME_URL").unwrap();
+    let ev = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL").unwrap();
+    run_isolated_optimizer(Some((&rt, &ev))).await;
+}
+#[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
+#[tokio::test]
+#[ignore = "requires disposable MySQL runtime and Eval databases"]
+async fn mysql_isolated_optimizer_eval_and_guard_recover_exact_authority() {
+    let rt = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_RUNTIME_URL").unwrap();
+    let ev = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL").unwrap();
+    run_isolated_optimizer(Some((&rt, &ev))).await;
+}
+
+async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
+    use nofy_agent_eval::{CaseHostProvider, CaseHostRequest, EvalCaseSpec};
+    use nofy_agent_runtime::{
+        supervisor::jobs::ManagedRunRequest,
+        system::{SystemDocument, content_digest},
+    };
+    use nofy_server::case_host::{IndependentCaseBlueprint, IndependentCaseHostProvider};
+    let parent_dir = private_tempdir();
+    let case_dir = private_tempdir();
+    let mut registry = native::registry(Arc::new(NoCredentials)).unwrap();
+    registry
+        .register_factory(Arc::new(CandidateScriptFactory(Arc::new(Mutex::new(
+            BTreeMap::new(),
+        )))))
+        .unwrap();
+    let kinds = registry
+        .descriptors()
+        .into_iter()
+        .map(|d| {
+            (
+                d.factory,
+                serde_json::to_value(d.kind)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let mut draft = nofy_agent_project::Source::empty("main", "candidate").unwrap();
+    let ops = serde_json::from_value::<Vec<nofy_protocol::PatchOp>>(candidate_module_ops(
+        "first candidate",
+    ))
+    .unwrap();
+    nofy_agent_project::patch(&mut draft, &ops, &kinds, |_, _, _| unreachable!()).unwrap();
+    let target_doc: SystemDocument =
+        serde_json::from_value(nofy_agent_project::build_document(&draft, &kinds).unwrap())
+            .unwrap();
+    let target_pin = content_digest(
+        target_doc
+            .modules
+            .iter()
+            .find(|m| m.factory == "host.candidate_script_model")
+            .unwrap(),
+    )
+    .unwrap();
+    let inner_profile = serde_json::from_value(json!({
+        "id":"campaign-one","system":"candidate","program":"main","round_limit":4,"allow_promotion":true,
+        "cases":[{"id":"train-classify","input":"classify nominal input","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+        "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":true},
+        "change_policy":{"forbid_new_resources":true},
+        "guard_cases":[{"id":"held-out","input":"withheld guard input","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+        "guard_thresholds":{"min_pass_rate":1.0}
+    })).unwrap();
+    let setup = Arc::new(CaseSetup {
+        profile: inner_profile,
+        seeds: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let r = |id: &str| json!({"id":id,"version":"1"});
+    let raw = json!({"schema_version":1,"name":"optimizer","modules":[
+        {"reference":r("model"),"factory":"host.candidate_script_model","config":{}},
+        {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"Construct an agent and improve it."}},
+        {"reference":r("sdk"),"factory":"tool.kernel_sdk","config":{
+            "allow_operations":["describe","project.create","project.patch","release.check","release.deploy","release.inspect","eval.run","eval.inspect","gate.promote","gate.status"],
+            "build_targets":[{"project_id":"candidate","system":"candidate","evaluation_profile":"campaign-one","mutable_factories":["prompt.static"],"pinned_module_digests":[target_pin]}]
+        }}
+    ],"programs":{"main":{"kind":"agent","definition":{"name":"main","model":r("model"),"prompt":r("prompt"),"tool_packs":[r("sdk")],"settings":{"max_steps":64}}}}});
+    let doc: SystemDocument = serde_json::from_value(raw.clone()).unwrap();
+    let mut pins = std::collections::BTreeSet::from([target_pin]);
+    for m in &doc.modules {
+        if m.factory != "prompt.static" {
+            pins.insert(content_digest(m).unwrap());
+        }
+    }
+    let provider = Arc::new(
+        IndependentCaseHostProvider::new(
+            case_dir.path().into(),
+            IndependentCaseBlueprint {
+                pinned_module_digests: pins,
+                allow_prompt_changes: true,
+            },
+            setup.clone(),
+        )
+        .unwrap(),
+    );
+    let parent = build_campaign_host(
+        ServerBuilder::new(parent_dir.path(), auth())
+            .with_registry(registry)
+            .with_evolution_profiles(vec![setup.profile.clone()])
+            .with_case_host_provider(provider.clone()),
+        urls,
+    )
+    .await;
+    let inner_gate_id = setup.profile.gate_id_for_round(2).unwrap();
+    let server = serve(parent.router()).await;
+    let (status, created) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/projects",
+        json!({"project_id":"candidate","agent":"main"}),
+    )
+    .await;
+    assert!(matches!(status, 200 | 201), "{created}");
+    let (status, base) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","source":{"document":raw}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{base}");
+    let mut variant = doc;
+    variant
+        .modules
+        .iter_mut()
+        .find(|m| m.factory == "prompt.static")
+        .unwrap()
+        .config = json!({"text":"Construct an agent and improve it using trusted evidence."});
+    let (status, cand) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        json!({"mode":"publish","source":{"document":variant}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{cand}");
+    let case: EvalCaseSpec = serde_json::from_value(
+        json!({"id":"self-train","input":"build classifier","timeout_ms":90000,
+         "assertions":{"expected_status":"completed","output_equals":"evolution-script-complete","case_gate":{"gate_id":inner_gate_id,"system":"candidate"}}}),
+    )
+    .unwrap();
+    let eval = json!({"eval_id":"outer-self","system":"optimizer","program":"main","candidate_release":cand["release"],"baseline_release":base["release"],
+        "cases":[case],"case_host":provider.profile(),"use_baseline_cache":false,"thresholds":{"min_pass_rate":1.0,"forbid_any_regression":true}});
+    let mut invalid = eval.clone();
+    invalid["case_host"] = json!("not-installed");
+    let (status, denied) = req(&server, reqwest::Method::POST, "/api/v1/evals", invalid).await;
+    assert_eq!(status, 422, "{denied}");
+    assert!(denied.to_string().contains("profile is not installed"));
+    let mut shared = eval.clone();
+    shared.as_object_mut().unwrap().remove("case_host");
+    let (status, denied) = req(&server, reqwest::Method::POST, "/api/v1/evals", shared).await;
+    assert_eq!(status, 422, "{denied}");
+    assert!(denied.to_string().contains("case_gate assertions require"));
+
+    // Simulate recovery after the candidate Host completed but before the parent
+    // Eval persisted case evidence. The identical authority must not run twice.
+    let bundle = parent
+        .control()
+        .export(cand["release"].as_str().unwrap())
+        .await
+        .unwrap();
+    let request = CaseHostRequest::new(
+        provider.profile(),
+        "outer-self",
+        "candidate",
+        "self-train",
+        "main",
+        &content_digest(&case).unwrap(),
+        &bundle,
+        90000,
+    )
+    .unwrap();
+    let evidence = request.evidence().clone();
+    let mut lease = provider.open(request.clone()).await.unwrap();
+    assert!(
+        provider.open(request.clone()).await.is_err(),
+        "concurrent case authority opened"
+    );
+    let compiled = bundle.restore(lease.context().registry()).unwrap();
+    let run_id = evidence.run_id();
+    lease
+        .context()
+        .supervisor()
+        .submit_managed(
+            ManagedRunRequest {
+                approval_mode: None,
+                run_id: run_id.clone(),
+                thread_id: evidence.thread_id(),
+                system: "optimizer".into(),
+                release: bundle.digest.clone(),
+                program: "main".into(),
+                input: nofy_agent_eval::spec::parse_case_input(case.input.as_ref()).unwrap(),
+                parameters: None,
+            },
+            &compiled,
+        )
+        .await
+        .unwrap();
+    lease.context().wake().notify_one();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            if let Some(job) = lease
+                .context()
+                .runtime_queries()
+                .managed_run(&run_id)
+                .await
+                .unwrap()
+            {
+                if job.status == nofy_agent_runtime::supervisor::jobs::JobStatus::Closed {
+                    break;
+                }
+                assert_ne!(
+                    job.status,
+                    nofy_agent_runtime::supervisor::jobs::JobStatus::Failed
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let execution = lease
+        .context()
+        .history()
+        .execution_record(&run_id)
+        .await
+        .unwrap();
+    let pre_recovery = nofy_agent_eval::trace::extract_run_trace_with_evidence(
+        lease.context().history(),
+        &run_id,
+        execution.as_ref(),
+        0,
+        true,
+    )
+    .await
+    .unwrap()
+    .root_evidence_digest
+    .unwrap();
+    lease.quiesce().await.unwrap();
+    assert!(
+        provider.open(request).await.is_err(),
+        "case observation lost its authority fence"
+    );
+    let forged = nofy_agent_eval::CaseGateAssertion {
+        gate_id: "forged-receipt".into(),
+        system: "candidate".into(),
+    };
+    assert!(!lease.observe_gate(&forged).await.unwrap().passed);
+    lease.close().await.unwrap();
+
+    let (status, receipt) = req(&server, reqwest::Method::POST, "/api/v1/evals", eval).await;
+    assert_eq!(status, 202, "{receipt}");
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn({
+        let host = parent.clone();
+        let token = stop.clone();
+        async move { host.run_worker(token, 4).await.unwrap() }
+    });
+    let mut report = Value::Null;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let (status, d) = req(
+                &server,
+                reqwest::Method::GET,
+                "/api/v1/evals/outer-self?wait_ms=10000",
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, 200, "{d}");
+            report = d;
+            if !matches!(report["verdict"].as_str(), Some("queued" | "running")) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report["verdict"], "passed", "{report}");
+    let (_, cases) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/evals/outer-self?include_cases=true",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(cases["cases"][0]["run_id"], run_id);
+    assert_eq!(cases["cases"][0]["case_evidence_digest"], pre_recovery);
+    assert_eq!(
+        cases["cases"][0]["case_gate_observation"]["passed"], true,
+        "{cases}"
+    );
+    assert_eq!(
+        cases["cases"][0]["case_gate_observation"]["state"],
+        "accepted"
+    );
+    assert_eq!(
+        cases["cases"][0]["case_evidence"]["authority"],
+        evidence.authority
+    );
+    assert!(
+        parent
+            .runtime_queries()
+            .managed_run(&run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (status,gate)=req(&server,reqwest::Method::POST,"/api/v1/gates",json!({"gate_id":"outer-gate","system":"optimizer",
+        "candidate_release":cand["release"],"baseline_release":base["release"],"expected_revision":"1","eval_id":"outer-self",
+        "guard_cases":[{"id":"self-guard","input":"held out build","timeout_ms":90000,"assertions":{"expected_status":"completed","output_equals":"evolution-script-complete","case_gate":{"gate_id":inner_gate_id,"system":"candidate"}}}],
+        "guard_thresholds":{"min_pass_rate":1.0}})).await;
+    assert!(matches!(status, 200 | 202), "{gate}");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let (_, g) = req(
+                &server,
+                reqwest::Method::GET,
+                "/api/v1/gates/outer-gate?wait_ms=10000",
+                Value::Null,
+            )
+            .await;
+            if g["state"] == "accepted" {
+                break;
+            }
+            assert!(
+                !matches!(
+                    g["state"].as_str(),
+                    Some("rejected" | "rolled_back" | "aborted" | "error")
+                ),
+                "{g}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(setup.seeds.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // An optimizer that returns precisely the expected text without the
+    // specified durable child receipt must never pass the outer evaluator.
+    let (status,queued)=req(&server,reqwest::Method::POST,"/api/v1/evals",json!({
+        "eval_id":"outer-false-receipt","system":"optimizer","program":"main",
+        "candidate_release":cand["release"],"baseline_release":base["release"],
+        "cases":[{"id":"false-gate","input":"build classifier","timeout_ms":90000,
+          "assertions":{"expected_status":"completed","output_equals":"evolution-script-complete",
+          "case_gate":{"gate_id":"nonexistent-gate","system":"candidate"}}}],
+        "case_host":provider.profile(),"use_baseline_cache":false,"thresholds":{"min_pass_rate":1.0}
+    })).await;
+    assert_eq!(status, 202, "{queued}");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let (_, d) = req(
+                &server,
+                reqwest::Method::GET,
+                "/api/v1/evals/outer-false-receipt?wait_ms=10000",
+                Value::Null,
+            )
+            .await;
+            if d["verdict"] == "rejected" {
+                break;
+            }
+            assert_eq!(d["verdict"], "running", "{d}");
+        }
+    })
+    .await
+    .unwrap();
+    let (_, failed_cases) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/evals/outer-false-receipt?include_cases=true",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(failed_cases["cases"][0]["status"], "completed");
+    assert_eq!(failed_cases["cases"][0]["passed"], false, "{failed_cases}");
+    assert_eq!(
+        failed_cases["cases"][0]["case_gate_observation"]["passed"],
+        false
+    );
+    let (_, unchanged) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/projects/candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(unchanged["revision"], created["revision"], "{unchanged}");
+    let (_, active) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=active&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert!(active["active"].is_null(), "{active}");
+    let child = case_dir.path().join(&evidence.authority).join("host");
+    let child_eval = rusqlite::Connection::open_with_flags(
+        child.join("eval/eval.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count: i64 = child_eval
+        .query_row(
+            "SELECT COUNT(*) FROM promotion_gates WHERE state = 'accepted'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let count: i64 = child_eval
+        .query_row(
+            "SELECT COUNT(*) FROM promotion_gates WHERE state = 'rolled_back'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
     stop.cancel();
     worker.await.unwrap();
 }

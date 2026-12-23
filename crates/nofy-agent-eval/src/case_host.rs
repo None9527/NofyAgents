@@ -1,0 +1,234 @@
+//! Trusted per-case Host boundary. The Eval engine owns scoring, not the
+//! implementation or configuration of the isolated execution authority.
+use crate::{
+    EvalError, EvalStore, Result,
+    spec::{CaseGateAssertion, PromotionGateState},
+};
+use nofy_agent_host::{KernelHost, extension::KernelContext};
+use nofy_agent_runtime::system::{SystemBundle, content_digest};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseEvidenceLocation {
+    pub profile: String,
+    pub authority: String,
+    pub release: String,
+}
+
+impl CaseEvidenceLocation {
+    pub fn run_id(&self) -> String {
+        format!("case-run-{}", self.authority)
+    }
+    pub fn thread_id(&self) -> String {
+        format!("case-thread-{}", self.authority)
+    }
+}
+
+/// Identity of one durable trial on an independent authority. No parent Host
+/// handle or withheld assertion content is passed to the provider.
+#[derive(Clone)]
+pub struct CaseHostRequest {
+    evidence: CaseEvidenceLocation,
+    bundle: SystemBundle,
+    timeout_ms: u64,
+}
+impl CaseHostRequest {
+    pub fn evidence(&self) -> &CaseEvidenceLocation {
+        &self.evidence
+    }
+    pub fn bundle(&self) -> &SystemBundle {
+        &self.bundle
+    }
+    pub fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+    pub fn into_bundle(self) -> SystemBundle {
+        self.bundle
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        profile: &str,
+        eval: &str,
+        arm: &str,
+        case: &str,
+        program: &str,
+        case_digest: &str,
+        bundle: &SystemBundle,
+        timeout_ms: u64,
+    ) -> Result<Self> {
+        let authority = content_digest(&(
+            "nofy-case-host/v1",
+            profile,
+            eval,
+            arm,
+            case,
+            program,
+            case_digest,
+            &bundle.digest,
+            timeout_ms,
+        ))?;
+        Ok(Self {
+            evidence: CaseEvidenceLocation {
+                profile: profile.into(),
+                authority,
+                release: bundle.digest.clone(),
+            },
+            bundle: bundle.clone(),
+            timeout_ms,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+pub trait CaseHostProvider: Send + Sync {
+    /// Validate the immutable operator-selected environment identity. Missing
+    /// configuration must never fall back to the live Host.
+    fn validate_profile(&self, profile: &str) -> Result<()>;
+    async fn open(&self, request: CaseHostRequest) -> Result<CaseHostLease>;
+}
+
+/// Read-only projection of the independent authority, not model-provided prose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseGateObservation {
+    pub gate_id: String,
+    pub system: String,
+    pub passed: bool,
+    pub state: Option<PromotionGateState>,
+    pub candidate_release: Option<String>,
+    pub active_release: Option<String>,
+    pub eval_verdict: Option<String>,
+    pub gate_record_digest: Option<String>,
+}
+
+/// Owns a separately built Host, its worker, and the retained evidence source.
+/// The provider persists its state before starting the worker.
+pub struct CaseHostLease {
+    ctx: KernelContext,
+    evidence: CaseEvidenceLocation,
+    deadline_unix_ms: u64,
+    eval_store: EvalStore,
+    stop: CancellationToken,
+    worker: Option<JoinHandle<nofy_agent_host::Result<()>>>,
+    _authority_guard: Arc<dyn Send + Sync>,
+}
+impl CaseHostLease {
+    pub fn start(
+        host: KernelHost,
+        evidence: CaseEvidenceLocation,
+        deadline_unix_ms: u64,
+        eval_store: EvalStore,
+        authority_guard: Box<dyn Send + Sync + 'static>,
+    ) -> Result<Self> {
+        let ctx = host.context();
+        if eval_store.db_path() != Some(ctx.state_dir().join("eval").join("eval.sqlite").as_path())
+        {
+            return Err(EvalError::Invalid(
+                "case Host Eval store does not belong to the independent authority".into(),
+            ));
+        }
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let authority_guard: Arc<dyn Send + Sync> = Arc::from(authority_guard);
+        let worker_guard = authority_guard.clone();
+        let worker = tokio::spawn(async move {
+            let _authority_guard = worker_guard;
+            host.run_worker(worker_stop, 2).await
+        });
+        Ok(Self {
+            ctx,
+            evidence,
+            deadline_unix_ms,
+            eval_store,
+            stop,
+            worker: Some(worker),
+            _authority_guard: authority_guard,
+        })
+    }
+    pub async fn observe_gate(&self, assertion: &CaseGateAssertion) -> Result<CaseGateObservation> {
+        if self.worker.is_some() {
+            return Err(EvalError::Invalid(
+                "case gate observation requires a quiesced authority".into(),
+            ));
+        }
+        let gate = self.eval_store.get_gate(&assertion.gate_id).await?;
+        let active = self
+            .ctx
+            .control()
+            .inspect()
+            .await?
+            .and_then(|catalog| catalog.data.active.get(&assertion.system).cloned());
+        let mut observation = CaseGateObservation {
+            gate_id: assertion.gate_id.clone(),
+            system: assertion.system.clone(),
+            passed: false,
+            state: gate.as_ref().map(|g| g.state),
+            candidate_release: gate.as_ref().map(|g| g.candidate_release.clone()),
+            active_release: active.map(|a| a.release),
+            eval_verdict: None,
+            gate_record_digest: gate.as_ref().map(content_digest).transpose()?,
+        };
+        if let Some(gate) = gate {
+            if let Some(eval_id) = &gate.eval_id {
+                observation.eval_verdict =
+                    self.eval_store.get_eval_run(eval_id).await?.and_then(|r| {
+                        if r.system == gate.system && r.candidate_release == gate.candidate_release
+                        {
+                            r.verdict
+                        } else {
+                            None
+                        }
+                    });
+            }
+            observation.passed = gate.system == assertion.system
+                && gate.state == PromotionGateState::Accepted
+                && observation.eval_verdict.as_deref() == Some("passed")
+                && gate
+                    .apply_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.active.release == gate.candidate_release)
+                && observation.active_release.as_deref() == Some(gate.candidate_release.as_str());
+        }
+        Ok(observation)
+    }
+    pub fn context(&self) -> &KernelContext {
+        &self.ctx
+    }
+    pub fn evidence(&self) -> &CaseEvidenceLocation {
+        &self.evidence
+    }
+    pub fn deadline_unix_ms(&self) -> u64 {
+        self.deadline_unix_ms
+    }
+    pub fn remaining_ms(&self) -> u64 {
+        self.deadline_unix_ms.saturating_sub(now_ms())
+    }
+    pub async fn close(mut self) -> Result<()> {
+        self.quiesce().await
+    }
+    pub async fn quiesce(&mut self) -> Result<()> {
+        self.stop.cancel();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .await
+                .map_err(|e| EvalError::Unavailable(format!("case Host worker join: {e}")))??;
+        }
+        Ok(())
+    }
+}
+impl Drop for CaseHostLease {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}

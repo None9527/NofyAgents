@@ -4,7 +4,7 @@ use crate::extensions::{
     AuthoringExtension, EvolutionProfile, KernelSdkExtension, MemoryExtension,
     SessionTitleExtension,
 };
-use nofy_agent_eval::{EvalGateExtension, EvalPersistence, EvalStore};
+use nofy_agent_eval::{CaseHostProvider, EvalGateExtension, EvalPersistence, EvalStore};
 use nofy_agent_host::{
     HostError, KernelHost, Result, auth::Authorizer, credentials::FileCredentials,
 };
@@ -24,6 +24,8 @@ pub struct ServerOptions {
     pub enable_session_titles: bool,
     pub eval_backend: Option<Arc<dyn EvalPersistence>>,
     pub evolution_profiles: Vec<EvolutionProfile>,
+    pub case_host_provider: Option<Arc<dyn CaseHostProvider>>,
+    case_authority: Option<crate::case_host::IndependentCaseBlueprint>,
     #[cfg(feature = "network-runtime-storage")]
     runtime_database: Option<zeroize::Zeroizing<String>>,
 }
@@ -109,6 +111,19 @@ impl ServerBuilder {
         self
     }
 
+    pub fn with_case_host_provider(mut self, provider: Arc<dyn CaseHostProvider>) -> Self {
+        self.options.case_host_provider = Some(provider);
+        self
+    }
+
+    pub(crate) fn with_case_authority_admission(
+        mut self,
+        blueprint: crate::case_host::IndependentCaseBlueprint,
+    ) -> Self {
+        self.options.case_authority = Some(blueprint);
+        self
+    }
+
     /// Runtime storage is independently selected from evaluation storage.
     #[cfg(feature = "network-runtime-storage")]
     pub fn with_runtime_database(mut self, url: String) -> Self {
@@ -177,6 +192,10 @@ impl ServerBuilder {
             .map_err(|e| HostError::Unavailable(e.to_string()))??
         };
 
+        let eval_gate_ext = match self.options.case_host_provider {
+            Some(provider) => eval_gate_ext.with_case_host_provider(provider),
+            None => eval_gate_ext,
+        };
         let kernel_sdk_ext = KernelSdkExtension::new(project_store, module_store, templates)
             .with_evolution(
                 eval_gate_ext.engine().clone(),
@@ -204,6 +223,9 @@ impl ServerBuilder {
             .with_extension(authoring_ext)
             .with_extension(eval_gate_ext)
             .with_extension(kernel_sdk_ext);
+        if let Some(blueprint) = self.options.case_authority {
+            builder = builder.with_extension(crate::case_host::CaseAuthorityAdmission(blueprint));
+        }
         if self.options.enable_session_titles {
             builder = builder.with_extension(SessionTitleExtension::new());
         }

@@ -12,6 +12,7 @@
 //! [`image_cli`] runtime image capture/sign subcommands.
 
 pub mod assembly;
+pub mod case_host;
 pub mod dev_proxy;
 pub mod extensions;
 pub mod image_cli;

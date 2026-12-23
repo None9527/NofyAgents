@@ -75,7 +75,7 @@ jobs:
           # trigger. MySQL enables binary logging by default; allow the test
           # schema owner to create that trigger without granting runtime SUPER.
           docker exec ${{ job.services.mysql.id }} mysql -uroot -proot_test_only -e "SET GLOBAL log_bin_trust_function_creators = 1"
-          for db in nofy_runtime_managed nofy_runtime_host nofy_runtime_retirement nofy_rsi_runtime nofy_rsi_eval; do
+          for db in nofy_runtime_managed nofy_runtime_host nofy_runtime_retirement nofy_rsi_runtime nofy_rsi_eval nofy_case_host_runtime nofy_case_host_eval; do
             docker exec ${{ job.services.postgres.id }} createdb -U nofy "$db"
             docker exec ${{ job.services.mysql.id }} mysql -uroot -proot_test_only -e "CREATE DATABASE $db; GRANT ALL ON $db.* TO 'nofy'@'%'"
           done
@@ -99,12 +99,16 @@ jobs:
         run: |
           cargo test --locked -p nofy-agent-host --all-features --test http runtime_backends:: -- --include-ignored --test-threads=1
           cargo test --locked -p nofy-agent-host --all-features --lib native_retirement_recovery -- --ignored --test-threads=1
-      - name: Validate trusted RSI campaign, rollback, restart and independent release handoff
+      - name: Validate RSI campaigns, isolated case Hosts and independent release handoff
         env:
           NOFY_TEST_RSI_POSTGRES_RUNTIME_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_rsi_runtime?sslmode=disable
           NOFY_TEST_RSI_POSTGRES_EVAL_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_rsi_eval?sslmode=disable
           NOFY_TEST_RSI_MYSQL_RUNTIME_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_rsi_runtime?ssl-mode=required
           NOFY_TEST_RSI_MYSQL_EVAL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_rsi_eval?ssl-mode=required
+          NOFY_TEST_CASE_HOST_POSTGRES_RUNTIME_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_case_host_runtime?sslmode=disable
+          NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_case_host_eval?sslmode=disable
+          NOFY_TEST_CASE_HOST_MYSQL_RUNTIME_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_case_host_runtime?ssl-mode=required
+          NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_case_host_eval?ssl-mode=required
         run: cargo test --locked -p nofy-server --all-features --test kernel_sdk -- --include-ignored --test-threads=1
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
