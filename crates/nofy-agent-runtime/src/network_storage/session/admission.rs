@@ -358,20 +358,28 @@ impl NetworkRuntimeCore {
     }
     pub async fn session_budget_root(&self, lease: &Lease, run: &str) -> Result<String, Error> {
         let mut tx = self.begin().await?;
-        self.check_root(&mut tx, lease, run).await?;
-        let root = if let Some(b) = self.session_on_thread(&mut tx, lease.key()).await? {
-            let job = self
-                .read_job(&mut tx, run, false)
-                .await?
-                .ok_or_else(|| invalid("budget session job missing"))?;
-            self.session_turn_authorized(&mut tx, &b, &job).await?;
-            self.verify_session_member(&mut tx, &b, &job).await?;
-            b.session.budget_root_run_id
-        } else {
-            run.into()
-        };
+        let root = self.budget_root_in_tx(&mut tx, lease, run).await?;
         self.check_lease(&mut tx, lease).await?;
         tx.commit().await?;
         Ok(root)
+    }
+    pub(in crate::network_storage) async fn budget_root_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        lease: &Lease,
+        run: &str,
+    ) -> Result<String, Error> {
+        self.check_root(tx, lease, run).await?;
+        if let Some(b) = self.session_on_thread(tx, lease.key()).await? {
+            let job = self
+                .read_job(tx, run, false)
+                .await?
+                .ok_or_else(|| invalid("budget session job missing"))?;
+            self.session_turn_authorized(tx, &b, &job).await?;
+            self.verify_session_member(tx, &b, &job).await?;
+            Ok(b.session.budget_root_run_id)
+        } else {
+            Ok(run.into())
+        }
     }
 }

@@ -426,3 +426,39 @@ impl BudgetStore for NetworkFencedState {
         events(&self.core, Some(&self.proof), scope, after, limit).await
     }
 }
+
+/// The original root floor and amendment event share the enclosing managed
+/// action transaction. A caller must provide the native transaction, not open
+/// an independent ledger connection for each floor.
+pub(crate) async fn amend_in_tx(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    scope: &BudgetScope,
+    ceilings: &BudgetLimits,
+    requested: &BudgetLimits,
+    command: &str,
+    now: u64,
+) -> Result<(), Error> {
+    let root = locked_root(core, tx, scope)
+        .await?
+        .ok_or_else(|| invalid("budget ledger is missing"))?;
+    let limits = super::merge_amended_limits(&root.summary.spec.limits, requested, ceilings)?;
+    let stmt=core.query("SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND (payload::jsonb->>'kind')='limits_amended' AND (payload::jsonb->>'operation_id')=$2","SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 WHERE root_hash=? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind'))='limits_amended' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.operation_id'))=BINARY ?");
+    let already: i64 = sqlx::query_scalar(stmt)
+        .bind(digest_key(&scope.key()))
+        .bind(command)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    if already > 0 {
+        if root.summary.spec.limits != limits {
+            return Err(invalid(
+                "budget amendment command ID reused with different limits",
+            ));
+        }
+        return Ok(());
+    }
+    let before = root.summary.spec.clone();
+    let transition = engine::amend(root.summary, &before, &limits, command, now)?;
+    write_transition(core, tx, scope, command, root.cursor, &transition).await
+}

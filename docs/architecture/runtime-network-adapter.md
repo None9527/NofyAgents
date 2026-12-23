@@ -26,12 +26,14 @@ command and the shared integration suite.
 - SQL is private to the adapter. The public RuntimeHandle and Supervisor
   select no SQL dialect and receive no transaction or pool. SQL errors omit
   credentials and data values.
-- Local WSL real-service validation passed all nine contract cases against
+- Local WSL real-service validation passed all thirteen integration contract cases plus two targeted native retention cases against
   PostgreSQL 18.7 and MySQL 8.4.13 (independent actual DBs), including lease,
   checkpoint CAS, budget receipt replay, cross-engine authority isolation,
   plain Program FIFO/run/mailbox/events, managed approval/action
   receipt transactions, and native session preparation, admission, policy,
-  release adoption, branching, title claims and ledger-root continuity.
+  release adoption, branching, title claims, ledger-root continuity, native
+  Work control/retention, administrative abandonment, tool recovery and
+  multi-floor budget amendment.
   MySQL uses TLS for fresh caching_sha2_password authentication: a warm auth
   cache is not evidence that plaintext full authentication works. CI uses
   TLS-required for this disposable service; production must configure
@@ -148,19 +150,53 @@ command and the shared integration suite.
   safe candidate remains, admission fails closed. This does not complete
   Host acceptance.
 
-## Next indivisible command group: administrative closure + original recovery
+## Native administrative closure, run views and original tool evidence
+
+- Administrative abandonment checks the live original lease, frozen
+  job/root/checkpoint, and action identity. Within a savepoint it rejects
+  pending/claimed input with original receipt + event, cancels queued
+  successors, supersedes other unresolved management commands, records the
+  exact checkpoint digest, and seals the thread. It preserves all original
+  checkpoints, child records and uncertain budget reservations. A rejected
+  administrative mutation rolls back the SQL changes and staged work-change
+  batch before persisting the rejection receipt.
+- Native MySQL savepoint commands use the driver's unprepared SQL path
+  (prepared transaction-control syntax failed on the real server). Both
+  engines verify concurrent original abandonment replay, lease fencing,
+  retained input/child/budget evidence and rejection of new work on the
+  sealed thread.
+- RunLifecycle and RunQueries are implemented. Queue-head reads are advisory
+  and recheck actual FIFO and original approved/cancelled continuation under
+  the root thread lock; worker claim remains authoritative. Execution status
+  projects bounded native JSON fields rather than transferring snapshots.
+- Original tool reconciliation retains immutable root/child/epoch/call
+  evidence with exact receipt replay, rejection, original checkpoint
+  validation and cancellation cursor checks. Recovery targets are bounded
+  advisory pages; accepting a receipt never executes the external effect.
+  The native recovery receipt rail protects source roots from retirement.
+- Budget amendments sort original scope floors and commit all requested
+  limits/immutable ledger events in one native transaction, honoring
+  original session ledger ownership, ceilings, usage and elapsed deadlines.
+  The shared pure amendment engine remains the only transition logic.
+  The local dual-backend test rejects the second floor's ceiling and confirms
+  the first floor was rolled back; a valid retry commits both floors and
+  replays without manufacturing another event.
+
+## Next indivisible command group: compound model/Hook recovery and Host acceptance
 
 The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
 MailboxSender, BudgetStore, ExecutionHistoryReader, ApprovalLifecycle,
 SessionLifecycle and SessionQueries;
 it is not yet a RuntimeAuthority and must not be supplied to the Host.
 
-1. Administrative abandonment plus model/tool/Hook recovery and their
-   coupled ledger/child/checkpoint receipts. Native scope floor locks must be
+1. Complete cancelled attached-model and primitive Hook recovery and their
+   coupled ledger/child/checkpoint receipts; original tool evidence and
+   administrative sealing are implemented. Native scope floor locks must be
    acquired in stable order in one transaction. Do not split a compound
    effect settlement across independent driver transactions.
-2. Complete RunLifecycle, RecoveryLifecycle, remaining read/query
-   projections and committed cross-process notification hints. Then implement
+2. Complete RecoveryLifecycle, FencedHookEffects, GovernanceQueries
+   (including evidence-derived numeric model usage), and committed
+   cross-process notification hints. Then implement
    matching maintenance ownership, retention, backend selection and the full
    Host acceptance suites.
 

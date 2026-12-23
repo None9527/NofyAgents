@@ -1,6 +1,8 @@
 //! Private native schema statements. Index keys are digests of arbitrary
 //! UTF-8 identifiers; original identities and payloads remain authoritative.
 pub(super) const PG: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_reconciliations_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, root_hash VARCHAR(64) NOT NULL, root_id TEXT NOT NULL, child_hash VARCHAR(64) NOT NULL, child_id TEXT NOT NULL, call_id TEXT NOT NULL, digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL, rejection TEXT)",
+    "CREATE INDEX IF NOT EXISTS nofy_runtime_reconcile_root_v1 ON nofy_runtime_reconciliations_v1(root_hash,child_hash)",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_approvals_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, root_hash VARCHAR(64) NOT NULL, root_id TEXT NOT NULL, run_hash VARCHAR(64) NOT NULL, run_id TEXT NOT NULL, call_json TEXT NOT NULL, payload TEXT NOT NULL, decision BIGINT)",
     "CREATE INDEX IF NOT EXISTS nofy_runtime_approvals_run_v1 ON nofy_runtime_approvals_v1(run_hash,decision)",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_grants_v1 (grant_id VARCHAR(64) PRIMARY KEY, anchor_hash VARCHAR(64) NOT NULL, policy_hash VARCHAR(64) NOT NULL, rule_hash VARCHAR(64) NOT NULL, anchor TEXT NOT NULL, policy_id TEXT NOT NULL, rule_key TEXT NOT NULL, active BIGINT NOT NULL, allowed BIGINT NOT NULL, digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL)",
@@ -33,6 +35,7 @@ pub(super) const PG: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS nofy_runtime_session_ops_run_v1 ON nofy_runtime_session_ops_v1(session_hash,run_hash,operation,phase)",
 ];
 pub(super) const MYSQL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS nofy_runtime_reconciliations_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, child_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, child_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, call_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, rejection LONGTEXT CHARACTER SET utf8mb4,INDEX nofy_runtime_reconcile_root_v1(root_hash,child_hash)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_approvals_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, root_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, run_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, run_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, call_json LONGTEXT CHARACTER SET utf8mb4 NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, decision BIGINT, INDEX nofy_runtime_approvals_run_v1(run_hash,decision)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_grants_v1 (grant_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, anchor_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, policy_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, rule_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, anchor LONGTEXT CHARACTER SET utf8mb4 NOT NULL, policy_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, rule_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, active BIGINT NOT NULL, allowed BIGINT NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, INDEX nofy_runtime_grants_match_v1(anchor_hash,policy_hash,rule_hash,active,allowed,grant_id)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS nofy_runtime_run_ids_v1 (run_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, run_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, thread_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB",
@@ -54,6 +57,7 @@ pub(super) const MYSQL: &[&str] = &[
 
 pub(super) const PROBE_EMPTY: &[&str] = &[
     "SELECT key_hash FROM nofy_runtime_approvals_v1 LIMIT 0",
+    "SELECT key_hash FROM nofy_runtime_reconciliations_v1 LIMIT 0",
     "SELECT grant_id FROM nofy_runtime_grants_v1 LIMIT 0",
     "SELECT run_hash FROM nofy_runtime_run_ids_v1 LIMIT 0",
     "SELECT session_hash FROM nofy_runtime_sessions_v1 LIMIT 0",
@@ -74,6 +78,7 @@ pub(super) const PROBE_EMPTY: &[&str] = &[
 
 pub(super) const PROBE_POPULATED: &[&str] = &[
     "SELECT key_hash FROM nofy_runtime_approvals_v1 LIMIT 1",
+    "SELECT key_hash FROM nofy_runtime_reconciliations_v1 LIMIT 1",
     "SELECT grant_id FROM nofy_runtime_grants_v1 LIMIT 1",
     "SELECT run_hash FROM nofy_runtime_run_ids_v1 LIMIT 1",
     "SELECT session_hash FROM nofy_runtime_sessions_v1 LIMIT 1",

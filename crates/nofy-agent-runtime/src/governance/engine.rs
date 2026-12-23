@@ -376,7 +376,7 @@ pub(super) fn claim(
         decision,
     ))
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(super) fn amend(
     mut summary: BudgetSummary,
     before: &BudgetSpec,

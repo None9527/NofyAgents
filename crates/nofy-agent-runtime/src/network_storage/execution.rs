@@ -609,7 +609,7 @@ impl NetworkRuntimeCore {
         Ok(Some(ClaimedJob { saved, initialized }))
     }
 
-    async fn paused_root_runnable(
+    pub(super) async fn paused_root_runnable(
         &self,
         tx: &mut NativeTransaction<'_>,
         thread: &ThreadRow,

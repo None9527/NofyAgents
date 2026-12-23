@@ -83,7 +83,7 @@ pub async fn await_resource<T>(
     }
 }
 #[cfg(feature = "network-storage")]
-mod network;
+pub(crate) mod network;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 pub use memory::InMemoryBudgetStore;
@@ -216,7 +216,7 @@ pub(crate) fn effective_limits(
     apply!(max_duration_ms);
     Ok(effective)
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn merge_amended_limits(
     current: &BudgetLimits,
     requested: &BudgetLimits,

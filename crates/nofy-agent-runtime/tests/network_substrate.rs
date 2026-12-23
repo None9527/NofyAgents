@@ -357,3 +357,9 @@ mod managed;
 
 #[path = "network_substrate/session.rs"]
 mod session;
+
+#[path = "network_substrate/abandonment.rs"]
+mod abandonment;
+
+#[path = "network_substrate/recovery.rs"]
+mod recovery;

@@ -342,6 +342,81 @@ impl NetworkRuntimeCore {
     }
 }
 
+impl NetworkRuntimeCore {
+    pub(super) async fn reject_root_inputs_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        root: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<u64, Error> {
+        let stmt=self.query("SELECT address_hash,address_key,input_hash,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE root_hash=$1 AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 FOR UPDATE","SELECT address_hash,address_key,input_hash,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE root_hash=? AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 FOR UPDATE");
+        let rows = sqlx::query(stmt)
+            .bind(digest_key(root))
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        if rows.len() > 32768 {
+            return Err(invalid(
+                "abandoned input journal exceeds native batch limit",
+            ));
+        }
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let e: MailEnvelope = decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
+            let addr = &e.address;
+            if addr.root_run_id != root
+                || row.try_get::<String, _>("address_hash").map_err(db_error)?
+                    != digest_key(&addr.key()?)
+                || row.try_get::<String, _>("input_hash").map_err(db_error)?
+                    != digest_key(&e.input_id)
+            {
+                return Err(invalid("abandonment input identity changed"));
+            }
+            let d = decode_delivery(&row, addr, Some(&e.input_id))?;
+            let seq =
+                i64::try_from(d.sequence).map_err(|_| invalid("input sequence out of range"))?;
+            let stmt=self.query("UPDATE nofy_runtime_mailbox_v1 SET status='rejected',reason=$1 WHERE mail_seq=$2 AND status IN('pending','claimed')","UPDATE nofy_runtime_mailbox_v1 SET status='rejected',reason=? WHERE mail_seq=? AND status IN('pending','claimed')");
+            let changed = sqlx::query(stmt)
+                .bind(reason)
+                .bind(seq)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected();
+            if changed != 1 {
+                return Err(invalid("abandonment input changed"));
+            }
+            events.push((
+                crate::events::EventEnvelope {
+                    version: 1,
+                    cursor: 0,
+                    timestamp_ms: now,
+                    scope: crate::events::EventScope {
+                        root_run_id: root.into(),
+                        run_id: addr.run_id.clone(),
+                        thread_id: addr.thread_id.clone(),
+                        parent_run_id: None,
+                        node_id: None,
+                        agent: addr.agent.clone(),
+                    },
+                    event: crate::events::RunEvent::Input {
+                        input_id: e.input_id,
+                        sequence: d.sequence,
+                        kind: e.input.kind(),
+                        status: InputStatus::Rejected,
+                        reason: Some(reason.into()),
+                    },
+                },
+                None,
+            ));
+        }
+        let count = events.len() as u64;
+        self.append_events_in_tx(tx, root, events).await?;
+        Ok(count)
+    }
+}
+
 #[async_trait::async_trait]
 impl InputInbox for NetworkFencedState {
     fn identity(&self) -> String {

@@ -438,9 +438,25 @@ impl NetworkRuntimeCore {
             return Err(invalid("management command receipt changed"));
         }
         let result = SavedActionResult::from_execution(outcome);
+        self.write_action_result_in_tx(tx, &current, &result).await
+    }
+    pub(super) async fn write_action_result_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        current: &ManagedActionRecord,
+        result: &SavedActionResult,
+    ) -> Result<ManagedActionRecord, Error> {
+        if current.finished {
+            return Err(invalid("management command already settled"));
+        }
+        let identity = ActionReceiptIdentity {
+            root_run_id: current.action.run_id.clone(),
+            command_id: current.action.command_id.clone(),
+            request_digest: managed_action_digest(&current.action)?,
+        };
         let stmt=self.query("UPDATE nofy_runtime_commands_v1 SET result=$1 WHERE scope_hash=$2 AND command_hash=$3 AND digest=$4 AND root_hash=$5 AND result IS NULL","UPDATE nofy_runtime_commands_v1 SET result=? WHERE scope_hash=? AND command_hash=? AND digest=? AND root_hash=? AND result IS NULL");
         let changed = sqlx::query(stmt)
-            .bind(encode(&result)?)
+            .bind(encode(result)?)
             .bind(digest_key(""))
             .bind(digest_key(&identity.command_id))
             .bind(&identity.request_digest)

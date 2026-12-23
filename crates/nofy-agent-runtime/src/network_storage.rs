@@ -6,11 +6,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row, any::AnyPoolOptions};
 use std::time::Duration;
+mod abandonment;
 mod approval;
+mod budget;
 mod events;
 mod execution;
 mod mailbox;
 mod managed;
+mod queries;
+mod recovery;
 mod retention;
 mod schema;
 mod session;
@@ -50,7 +54,16 @@ pub(crate) fn invalid(message: &str) -> Error {
 pub(crate) fn db_error(error: sqlx::Error) -> Error {
     let detail = match &error {
         sqlx::Error::Database(e) => {
-            format!("database code {}", e.code().as_deref().unwrap_or("unknown"))
+            let code = e.code();
+            if let Some(mysql) = e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+                format!(
+                    "database code {} ({})",
+                    code.as_deref().unwrap_or("unknown"),
+                    mysql.number()
+                )
+            } else {
+                format!("database code {}", code.as_deref().unwrap_or("unknown"))
+            }
         }
         sqlx::Error::PoolTimedOut => "pool timeout".into(),
         sqlx::Error::PoolClosed => "pool closed".into(),

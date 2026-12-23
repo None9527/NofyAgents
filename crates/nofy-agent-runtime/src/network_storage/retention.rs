@@ -187,6 +187,19 @@ impl NetworkRuntimeCore {
                 return Ok(None);
             }
         }
+        let stmt = self.query(
+            "SELECT COUNT(*) FROM nofy_runtime_reconciliations_v1 WHERE root_hash=$1",
+            "SELECT COUNT(*) FROM nofy_runtime_reconciliations_v1 WHERE root_hash=?",
+        );
+        if sqlx::query_scalar::<_, i64>(stmt)
+            .bind(&hash)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?
+            != 0
+        {
+            return Ok(None);
+        }
         // Any recorded background descendant is a lineage reference, not
         // merely a currently active slot. Prune leaves before their parents.
         let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE origin_hash=$1 AND mode='background'","SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE origin_hash=? AND mode='background'");

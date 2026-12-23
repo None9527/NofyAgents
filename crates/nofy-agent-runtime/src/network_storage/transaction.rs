@@ -59,6 +59,31 @@ impl<'a> NativeTransaction<'a> {
         });
         Ok(())
     }
+    pub(super) async fn administrative_savepoint(&mut self) -> Result<usize, Error> {
+        sqlx::raw_sql("SAVEPOINT administrative_action")
+            .execute(&mut **self)
+            .await
+            .map_err(db_error)?;
+        Ok(self.changes.len())
+    }
+    pub(super) async fn administrative_finish(
+        &mut self,
+        marker: usize,
+        accepted: bool,
+    ) -> Result<(), Error> {
+        if !accepted {
+            sqlx::raw_sql("ROLLBACK TO SAVEPOINT administrative_action")
+                .execute(&mut **self)
+                .await
+                .map_err(db_error)?;
+            self.changes.truncate(marker);
+        }
+        sqlx::raw_sql("RELEASE SAVEPOINT administrative_action")
+            .execute(&mut **self)
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
     pub(crate) async fn commit(mut self) -> Result<(), Error> {
         if !self.changes.is_empty() {
             let core = self.core;
