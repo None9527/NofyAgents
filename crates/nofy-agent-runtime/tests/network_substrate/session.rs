@@ -982,6 +982,295 @@ async fn native_session_contract(url: &str) {
             .unwrap()
             .is_none()
     );
+
+    // Native projection, exact CAS and atomic work control receipts.
+    let page = b.session_work_list(&title_session, None, 64).await.unwrap();
+    assert!(page.items.iter().any(|x| x.work_id == owned.work_id));
+    assert!(page.items.iter().any(|x| x.run_id == child.run_id));
+    let all_changes = a
+        .wait_work(true, &title_session, None, vec![], 64, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        all_changes
+            .changes
+            .iter()
+            .any(|x| x.kind == "run" && x.work_id == owned.work_id)
+    );
+    assert!(
+        all_changes
+            .changes
+            .iter()
+            .any(|x| x.native_status.as_deref() == Some("cancelled"))
+    );
+    let sibling_run = &sibling.0.run_id;
+    let sibling_page = b.work_list(sibling_run, None, 64).await.unwrap().unwrap();
+    assert_eq!(sibling_page.root.native_status, "queued");
+    let mut cancel = WorkCommand {
+        work_id: sibling.2.work_id.clone(),
+        command_id: format!("{base}-cancel-sibling"),
+        expected_revision: "stale".into(),
+        action: WorkAction::Cancel,
+    };
+    let caller = WorkCallerProof {
+        root_run_id: title_root.clone(),
+        lease: lease.clone(),
+    };
+    assert!(
+        a.apply_work_control(
+            "test-scope",
+            sibling_run,
+            cancel.clone(),
+            Some(caller.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        b.wait_work(
+            false,
+            sibling_run,
+            Some(sibling_page.watermark.clone()),
+            vec![],
+            8,
+            Duration::ZERO
+        )
+        .await
+        .unwrap()
+        .changes
+        .is_empty()
+    );
+    cancel.expected_revision = sibling_page.root.revision;
+    let (x, y) = tokio::join!(
+        a.apply_work_control(
+            "test-scope",
+            sibling_run,
+            cancel.clone(),
+            Some(caller.clone())
+        ),
+        b.apply_work_control(
+            "test-scope",
+            sibling_run,
+            cancel.clone(),
+            Some(caller.clone())
+        )
+    );
+    let receipt = x.unwrap();
+    assert_eq!(receipt, y.unwrap());
+    assert_eq!(receipt["phase"], "settled");
+    let change = b
+        .wait_work(
+            false,
+            sibling_run,
+            Some(sibling_page.watermark),
+            vec![sibling.2.work_id.clone()],
+            8,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(change.changes.len(), 1);
+    assert_eq!(
+        change.changes.first().unwrap().native_status.as_deref(),
+        Some("cancelled")
+    );
+    assert!(
+        a.wait_work(
+            false,
+            sibling_run,
+            Some(change.watermark.clone()),
+            vec![],
+            8,
+            Duration::ZERO
+        )
+        .await
+        .unwrap()
+        .changes
+        .is_empty()
+    );
+    assert!(
+        a.wait_work(
+            false,
+            &request.run_id,
+            Some(change.watermark),
+            vec![],
+            8,
+            Duration::ZERO
+        )
+        .await
+        .is_err()
+    );
+
+    // A recorded child shares the root's tree but is not the background root.
+    let attached = format!("{base}-attached");
+    let attached_record = nofy_agent_runtime::history::ChildRunRecord {
+        root_run_id: request.run_id.clone(),
+        parent_run_id: request.run_id.clone(),
+        run_id: attached.clone(),
+        thread_id: format!("{base}-attached-thread"),
+        agent_name: compiled.snapshot.name().into(),
+        composition: compiled.composition_identity().into(),
+        status: "running".into(),
+        kind: Some("agent".into()),
+        checkpoint_key: None,
+        node_id: None,
+        workflow_ref: None,
+        error: None,
+    };
+    a.begin_attached_child(&work_lease, attached_record)
+        .await
+        .unwrap();
+    let root_page = a
+        .work_list(&request.run_id, None, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root_page.items.len(), 1);
+    assert_eq!(
+        root_page.items.first().unwrap().parent_work_id.as_deref(),
+        Some(owned.work_id.as_str())
+    );
+    assert_eq!(
+        b.locate_work(&attached).await.unwrap().as_deref(),
+        Some(request.run_id.as_str())
+    );
+    let child_node = root_page.items.first().unwrap();
+    let child_cancel = WorkCommand {
+        work_id: attached.clone(),
+        command_id: format!("{base}-cancel-attached"),
+        expected_revision: child_node.revision.clone(),
+        action: WorkAction::Cancel,
+    };
+    let embedded = WorkCallerProof {
+        root_run_id: request.run_id.clone(),
+        lease: work_lease.clone(),
+    };
+    let child_receipt = b
+        .apply_work_control(
+            "test-scope",
+            &request.run_id,
+            child_cancel.clone(),
+            Some(embedded.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(child_receipt["cancellation_cursor"].as_str().is_some());
+    let child_change = a
+        .wait_work(
+            false,
+            &request.run_id,
+            Some(root_page.watermark.clone()),
+            vec![attached.clone()],
+            32,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_change.changes.len(), 1);
+    assert_eq!(
+        child_change.changes.first().unwrap().kind,
+        "cancel_requested"
+    );
+    assert!(
+        b.work_inspect(&request.run_id, &attached)
+            .await
+            .unwrap()
+            .unwrap()
+            .cancellation_pending
+    );
+    assert_eq!(
+        a.apply_work_control(
+            "test-scope",
+            &request.run_id,
+            child_cancel,
+            Some(embedded.clone())
+        )
+        .await
+        .unwrap(),
+        child_receipt
+    );
+
+    let node = a
+        .work_inspect(&request.run_id, &owned.work_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(node.actions.contains(&"cancel"));
+    let root_cancel = WorkCommand {
+        work_id: owned.work_id.clone(),
+        command_id: format!("{base}-cancel-work-root"),
+        expected_revision: node.revision,
+        action: WorkAction::Cancel,
+    };
+    assert!(
+        b.apply_work_control(
+            "test-scope",
+            &request.run_id,
+            root_cancel.clone(),
+            Some(embedded)
+        )
+        .await
+        .is_err()
+    );
+    // A real independent reader waits on the committed journal, not a process-local hint.
+    let watermark = b
+        .work_list(&request.run_id, None, 64)
+        .await
+        .unwrap()
+        .unwrap()
+        .watermark;
+    let (changes, receipt) = tokio::join!(
+        a.wait_work(
+            false,
+            &request.run_id,
+            Some(watermark),
+            vec![owned.work_id.clone()],
+            8,
+            Duration::from_secs(5)
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            b.apply_work_control("test-scope", &request.run_id, root_cancel, Some(caller))
+                .await
+        }
+    );
+    let changes = changes.unwrap();
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes.first().unwrap().kind, "cancel_requested");
+    let receipt = receipt.unwrap();
+    let through = receipt["cancellation_cursor"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let address = nofy_agent_runtime::mailbox::InputAddress {
+        root_run_id: request.run_id.clone(),
+        run_id: request.run_id.clone(),
+        thread_id: request.thread_id.clone(),
+        agent: compiled.snapshot.name().into(),
+    };
+    let state = a.fenced_state(&work_lease).unwrap();
+    use nofy_agent_runtime::mailbox::InputInbox;
+    state.acknowledge_cancel(&address, through).await.unwrap();
+    let ack = b
+        .wait_work(
+            false,
+            &request.run_id,
+            Some(changes.watermark),
+            vec![owned.work_id.clone()],
+            8,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack.changes.first().unwrap().kind, "cancel_acknowledged");
+    assert!(
+        !b.work_inspect(&request.run_id, &owned.work_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cancellation_pending
+    );
     b.release_lease(&work_lease).await.unwrap();
     a.release_lease(&lease).await.unwrap();
 }

@@ -2,7 +2,7 @@ use super::*;
 impl NetworkRuntimeCore {
     async fn latest_session_job(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<(ProgramJobRecord, String), Error> {
         let stmt=self.query("SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND managed_payload IS NOT NULL AND status NOT IN('cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1","SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND managed_payload IS NOT NULL AND status NOT IN('cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1");
@@ -32,7 +32,7 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn enroll_existing_session(
@@ -50,7 +50,7 @@ impl NetworkRuntimeCore {
             if b.session.root_run_id != e.request.root_run_id || b.thread_key != lease.key() {
                 return Err(invalid("session ID reused with another root"));
             }
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(b.view((!thread.active.is_empty()).then_some(thread.active)));
         }
         if thread.abandoned.is_some()
@@ -101,7 +101,7 @@ impl NetworkRuntimeCore {
             )
             .await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(b.view((!thread.active.is_empty()).then_some(thread.active)))
     }
     pub async fn session_turn_basis(
@@ -144,7 +144,7 @@ impl NetworkRuntimeCore {
             latest_submission: latest.submission,
             latest_release: release,
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(basis)
     }
     pub async fn commit_session_turn(
@@ -185,7 +185,7 @@ impl NetworkRuntimeCore {
             .matching_session_operation(&mut tx, &request.command_id, &hash, true)
             .await?
         {
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(op.receipt);
         }
         let mut b = self
@@ -273,13 +273,13 @@ impl NetworkRuntimeCore {
         )
         .await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(receipt)
     }
 
     pub(in crate::network_storage) async fn adopt_session_composition(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         job: Option<&ProgramJobRecord>,
         record: &crate::history::ExecutionRecord,

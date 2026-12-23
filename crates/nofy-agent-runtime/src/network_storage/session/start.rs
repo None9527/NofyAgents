@@ -36,7 +36,7 @@ fn verify_operation(op: &SessionOperation, id: &str) -> Result<(), Error> {
 impl NetworkRuntimeCore {
     pub(super) async fn read_session_operation(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
         locked: bool,
     ) -> Result<Option<SessionOperation>, Error> {
@@ -88,7 +88,7 @@ impl NetworkRuntimeCore {
     }
     pub(super) async fn insert_session_operation(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         op: &SessionOperation,
     ) -> Result<(), Error> {
         let r = &op.receipt;
@@ -112,7 +112,7 @@ impl NetworkRuntimeCore {
     }
     async fn update_session_operation(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         op: &SessionOperation,
     ) -> Result<(), Error> {
         let r = &op.receipt;
@@ -130,7 +130,7 @@ impl NetworkRuntimeCore {
     }
     pub(super) async fn matching_session_operation(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
         digest: &str,
         locked: bool,
@@ -156,7 +156,7 @@ impl NetworkRuntimeCore {
             .await?
             .map(|op| op.receipt)
             .filter(|r| !terminal_only || r.phase != "prepared");
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(r)
     }
     pub async fn prepare_session_start(
@@ -228,7 +228,7 @@ impl NetworkRuntimeCore {
             .matching_session_operation(&mut tx, &r.command_id, &r.request_digest, true)
             .await?
             .ok_or_else(|| invalid("session start intent missing"))?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(op)
     }
     pub async fn save_session_start_proposal(
@@ -253,7 +253,7 @@ impl NetworkRuntimeCore {
                 self.update_session_operation(&mut tx, &op).await?;
             }
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(op)
     }
     pub async fn reject_session_start(
@@ -276,7 +276,7 @@ impl NetworkRuntimeCore {
             });
             self.update_session_operation(&mut tx, &op).await?;
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(op.receipt)
     }
     pub async fn apply_session_start(
@@ -291,7 +291,7 @@ impl NetworkRuntimeCore {
             .await?
             .ok_or_else(|| invalid("session start intent missing"))?;
         if initial.receipt.phase != "prepared" {
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(initial.receipt);
         }
         self.check_lease(&mut tx, lease).await?;
@@ -311,7 +311,7 @@ impl NetworkRuntimeCore {
             .await?
             .ok_or_else(|| invalid("session intent disappeared"))?;
         if op.receipt.phase != "prepared" {
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(op.receipt);
         }
         let p = op
@@ -381,13 +381,13 @@ impl NetworkRuntimeCore {
         op.receipt.session = Some(self.session_state_in_tx(&mut tx, &binding).await?);
         self.update_session_operation(&mut tx, &op).await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(op.receipt)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn enroll_session_binding(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         lease: &Lease,
         id: &str,
         job: &ProgramJobRecord,

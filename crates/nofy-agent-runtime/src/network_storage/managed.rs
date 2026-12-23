@@ -41,7 +41,7 @@ fn decode_request(row: &sqlx::any::AnyRow, run: &str) -> Result<Option<ManagedRu
 impl NetworkRuntimeCore {
     pub(super) async fn managed_request_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         locked: bool,
     ) -> Result<Option<ManagedRunRequest>, Error> {
@@ -86,7 +86,7 @@ impl NetworkRuntimeCore {
         let job = self
             .enqueue_job_in_tx(&mut tx, submission, Some((&request, &hash)), false)
             .await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(ManagedAdmission {
             run: ManagedRun {
                 sequence: job.sequence,
@@ -105,7 +105,7 @@ impl NetworkRuntimeCore {
             .await
             .map_err(db_error)?;
         let run = row.map(|r| decode_managed(&r, id)).transpose()?.flatten();
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(run)
     }
     pub async fn managed_runs(&self, after: u64, limit: usize) -> Result<Vec<ManagedRun>, Error> {
@@ -131,7 +131,7 @@ impl NetworkRuntimeCore {
             }
             values.push(item);
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(values)
     }
     pub async fn execution_approval_mode(
@@ -153,13 +153,13 @@ impl NetworkRuntimeCore {
             .await?
             .and_then(|request| request.approval_mode);
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(mode)
     }
 
-    async fn read_action(
+    pub(super) async fn read_action(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
         locked: bool,
     ) -> Result<Option<ManagedActionRecord>, Error> {
@@ -190,23 +190,32 @@ impl NetworkRuntimeCore {
         &self,
         action: ManagedAction,
     ) -> Result<ManagedActionRecord, Error> {
-        let hash = managed_action_digest(&action)?;
         let mut tx = self.begin().await?;
-        if let Some(old) = self.read_action(&mut tx, &action.command_id, false).await? {
+        let result = self.enqueue_action_in_tx(&mut tx, action).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+    pub(super) async fn enqueue_action_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        action: ManagedAction,
+    ) -> Result<ManagedActionRecord, Error> {
+        let hash = managed_action_digest(&action)?;
+        if let Some(old) = self.read_action(tx, &action.command_id, false).await? {
             if managed_action_digest(&old.action)? != hash {
                 return Err(invalid("management command ID reused"));
             }
             return Ok(old);
         }
         let initial = self
-            .read_job(&mut tx, &action.run_id, false)
+            .read_job(tx, &action.run_id, false)
             .await?
             .ok_or_else(|| invalid("managed run not found"))?;
-        self.lock_thread(&mut tx, &initial.submission.thread_key(), false)
+        self.lock_thread(tx, &initial.submission.thread_key(), false)
             .await?
             .ok_or_else(|| invalid("managed thread missing"))?;
         let job = self
-            .read_job(&mut tx, &action.run_id, true)
+            .read_job(tx, &action.run_id, true)
             .await?
             .ok_or_else(|| invalid("managed run not found"))?;
         if job.digest != initial.digest {
@@ -217,15 +226,11 @@ impl NetworkRuntimeCore {
         {
             return Err(invalid("run was abandoned; its thread is sealed"));
         }
-        if self
-            .read_run(&mut tx, &action.run_id, true)
-            .await?
-            .is_none()
-        {
+        if self.read_run(tx, &action.run_id, true).await?.is_none() {
             return Err(invalid("managed run has not initialized"));
         }
-        let sequence = self.checked_sequence(&mut tx, "command").await?;
-        if let Some(old) = self.read_action(&mut tx, &action.command_id, true).await? {
+        let sequence = self.checked_sequence(tx, "command").await?;
+        if let Some(old) = self.read_action(tx, &action.command_id, true).await? {
             if managed_action_digest(&old.action)? != hash {
                 return Err(invalid("management command ID reused"));
             }
@@ -239,7 +244,7 @@ impl NetworkRuntimeCore {
         );
         let count: i64 = sqlx::query_scalar(count)
             .bind(&scope)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
         if count >= ACTION_CAPACITY {
@@ -251,7 +256,7 @@ impl NetworkRuntimeCore {
             let keys = sqlx::query_scalar::<_, String>(stmt)
                 .bind(&scope)
                 .bind(need)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await
                 .map_err(db_error)?;
             let delete=self.query("DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 AND result IS NOT NULL","DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? AND result IS NOT NULL");
@@ -260,7 +265,7 @@ impl NetworkRuntimeCore {
                 let result = sqlx::query(delete)
                     .bind(&scope)
                     .bind(key)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await
                     .map_err(db_error)?;
                 pruned = pruned.saturating_add(result.rows_affected() as i64);
@@ -283,20 +288,25 @@ impl NetworkRuntimeCore {
             .bind(action.command.kind_str())
             .bind(&hash)
             .bind(encode(&action)?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_error)?;
         let record = self
-            .read_action(&mut tx, &action.command_id, true)
+            .read_action(tx, &action.command_id, true)
             .await?
             .ok_or_else(|| invalid("management command disappeared"))?;
-        tx.commit().await.map_err(db_error)?;
+        tx.work_change(
+            &action.run_id,
+            action_target(&action),
+            "command_accepted",
+            None,
+        )?;
         Ok(record)
     }
     pub async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error> {
         let mut tx = self.begin().await?;
         let action = self.read_action(&mut tx, id, false).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(action)
     }
     pub async fn managed_action_heads(
@@ -309,7 +319,7 @@ impl NetworkRuntimeCore {
             i64::try_from(after).map_err(|_| invalid("management action cursor out of range"))?;
         let mut tx = self.begin().await?;
         let records = self.ready_actions(&mut tx, after, limit).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(records
             .into_iter()
             .map(|r| (r.sequence, r.action.run_id, r.action.command_id))
@@ -322,12 +332,12 @@ impl NetworkRuntimeCore {
         let limit = bounded_page(limit)?;
         let mut tx = self.begin().await?;
         let result = self.ready_actions(&mut tx, 0, limit).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     async fn ready_actions(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         after: i64,
         limit: i64,
     ) -> Result<Vec<ManagedActionRecord>, Error> {
@@ -398,7 +408,7 @@ impl NetworkRuntimeCore {
             return Err(invalid("earlier management command is pending"));
         }
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(ActionClaim {
             record: current,
             job_closed: job.status == JobStatus::Closed,
@@ -407,7 +417,7 @@ impl NetworkRuntimeCore {
 
     async fn settle_action_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         lease: &Lease,
         identity: &ActionReceiptIdentity,
         outcome: Result<RunOutcome, String>,
@@ -442,6 +452,12 @@ impl NetworkRuntimeCore {
         if changed != 1 {
             return Err(invalid("management command receipt changed"));
         }
+        tx.work_change(
+            &identity.root_run_id,
+            action_target(&current.action),
+            "command_finished",
+            None,
+        )?;
         self.read_action(tx, &identity.command_id, true)
             .await?
             .ok_or_else(|| invalid("management command disappeared"))
@@ -461,7 +477,7 @@ impl NetworkRuntimeCore {
             .settle_action_in_tx(&mut tx, lease, &identity, outcome)
             .await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn finish_execution_with_action(
@@ -489,8 +505,16 @@ impl NetworkRuntimeCore {
             .settle_action_in_tx(&mut tx, lease, &identity, outcome)
             .await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
+    }
+}
+
+fn action_target(action: &ManagedAction) -> &str {
+    match &action.command {
+        #[cfg(feature = "workflow")]
+        RunCommand::Human { target_run_id, .. } => target_run_id,
+        _ => &action.run_id,
     }
 }
 

@@ -1,6 +1,10 @@
 //! Background work uses the same managed-job admission transaction and native
 //! child ownership rail. A session turn is not a parent/supervisor thread.
 use super::*;
+mod changes;
+mod contracts;
+mod control;
+mod projection;
 use crate::{
     runtime_contract::{
         ManagedAdmission, ManagedRun, ManagedRunRequest, OwnedWorkAdmission, ProgramJobRecord,
@@ -49,7 +53,7 @@ fn validate_background(row: &sqlx::any::AnyRow) -> Result<BackgroundOwner, Error
 impl NetworkRuntimeCore {
     async fn background_by_run(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<BackgroundOwner>, Error> {
         let stmt=self.query("SELECT * FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='background'","SELECT * FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='background'");
@@ -75,7 +79,7 @@ impl NetworkRuntimeCore {
     }
     async fn work_membership(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<(String, Option<u64>)>, Error> {
         let stmt = self.query(
@@ -218,7 +222,7 @@ impl NetworkRuntimeCore {
             if let Some(caller) = &work.caller {
                 self.check_lease(&mut tx, &caller.lease).await?;
             }
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(ManagedAdmission {
                 run: ManagedRun {
                     sequence: job.sequence,
@@ -294,7 +298,7 @@ impl NetworkRuntimeCore {
         if let Some(caller) = &work.caller {
             self.check_lease(&mut tx, &caller.lease).await?;
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(ManagedAdmission {
             run: ManagedRun {
                 sequence: job.sequence,
@@ -308,7 +312,7 @@ impl NetworkRuntimeCore {
         bounded_name(run)?;
         let mut tx = self.begin().await?;
         let result = self.work_membership(&mut tx, run).await?.map(|m| m.0);
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn work_root_run(&self, id: &str) -> Result<String, Error> {
@@ -332,7 +336,7 @@ impl NetworkRuntimeCore {
         } else {
             id.into()
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(root)
     }
     pub async fn work_scope_allows(&self, caller: &str, root: &str) -> Result<bool, Error> {
@@ -351,12 +355,12 @@ impl NetworkRuntimeCore {
             },
             _ => false,
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(allows)
     }
     pub(super) async fn can_control_work_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         caller: &str,
         target: &str,
     ) -> Result<bool, Error> {
@@ -399,7 +403,7 @@ impl NetworkRuntimeCore {
         bounded_name(target)?;
         let mut tx = self.begin().await?;
         let result = self.can_control_work_in_tx(&mut tx, caller, target).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 }

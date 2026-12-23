@@ -82,7 +82,7 @@ fn verify_binding_row(row: &sqlx::any::AnyRow, id: &str) -> Result<SessionBindin
 impl NetworkRuntimeCore {
     pub(super) async fn session_by_id(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
     ) -> Result<Option<SessionBinding>, Error> {
         let stmt = self.query(
@@ -179,7 +179,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn session_on_thread(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
     ) -> Result<Option<SessionBinding>, Error> {
         let stmt = self.query(
@@ -206,7 +206,7 @@ impl NetworkRuntimeCore {
 
     async fn lock_session(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
     ) -> Result<Option<SessionBinding>, Error> {
         let stmt = self.query(
@@ -236,7 +236,7 @@ impl NetworkRuntimeCore {
 
     async fn insert_session(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<(), Error> {
         let s = &b.session;
@@ -267,7 +267,7 @@ impl NetworkRuntimeCore {
     }
     async fn update_session(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<(), Error> {
         let p = &b.profile;
@@ -292,7 +292,7 @@ impl NetworkRuntimeCore {
     }
     async fn session_state_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<SessionState, Error> {
         let thread = self
@@ -326,13 +326,13 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(state)
     }
     pub async fn session_now_ms(&self) -> Result<u64, Error> {
         let mut tx = self.begin().await?;
         let now = self.now(&mut tx).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         u64::try_from(now).map_err(|_| invalid("negative database time"))
     }
 }

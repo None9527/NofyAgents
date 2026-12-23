@@ -3,7 +3,7 @@ use super::*;
 impl NetworkRuntimeCore {
     pub(super) async fn read_admission_intent(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<SessionAdmissionIntent>, Error> {
         let stmt=self.query("SELECT run_id,admission_digest,admission_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=$1","SELECT run_id,admission_digest,admission_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=?");
@@ -38,7 +38,7 @@ impl NetworkRuntimeCore {
     }
     pub(super) async fn save_admission_intent(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         i: &SessionAdmissionIntent,
     ) -> Result<(), Error> {
         let stmt=self.query("UPDATE nofy_runtime_jobs_v1 SET admission_digest=$1,admission_payload=$2 WHERE run_hash=$3 AND digest=$4","UPDATE nofy_runtime_jobs_v1 SET admission_digest=?,admission_payload=? WHERE run_hash=? AND digest=?");
@@ -61,7 +61,7 @@ impl NetworkRuntimeCore {
     }
     pub(in crate::network_storage) async fn enqueue_session_intent(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         job: &ProgramJobRecord,
         now: u64,
     ) -> Result<(), Error> {
@@ -115,7 +115,7 @@ impl NetworkRuntimeCore {
     }
     pub(in crate::network_storage) async fn finish_session_idle(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         now: u64,
     ) -> Result<(), Error> {
@@ -131,7 +131,7 @@ impl NetworkRuntimeCore {
     }
     async fn lock_job_session(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<(ProgramJobRecord, SessionBinding)>, Error> {
         let Some(job) = self.read_job(tx, run, false).await? else {
@@ -170,7 +170,7 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(i)
     }
     pub async fn persist_session_admission_proposal(
@@ -194,7 +194,7 @@ impl NetworkRuntimeCore {
             old.proposal = Some(proposal);
             self.save_admission_intent(&mut tx, &old).await?;
         }
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     pub async fn finalize_session_admission(&self, run: &str) -> Result<Option<String>, Error> {
         let mut tx = self.begin().await?;
@@ -227,12 +227,12 @@ impl NetworkRuntimeCore {
             }
             Some(p.reason)
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(reason)
     }
     pub(in crate::network_storage) async fn session_turn_authorized(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         job: &ProgramJobRecord,
     ) -> Result<(), Error> {
@@ -265,7 +265,7 @@ impl NetworkRuntimeCore {
     }
     pub(super) async fn record_session_member(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         job: &ProgramJobRecord,
         now: u64,
@@ -289,7 +289,7 @@ impl NetworkRuntimeCore {
     }
     pub(in crate::network_storage) async fn verify_session_member(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         job: &ProgramJobRecord,
     ) -> Result<(), Error> {
@@ -314,7 +314,7 @@ impl NetworkRuntimeCore {
     }
     pub(in crate::network_storage) async fn bind_session_execution(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         record: &crate::history::ExecutionRecord,
         job: Option<&ProgramJobRecord>,
@@ -371,7 +371,7 @@ impl NetworkRuntimeCore {
             run.into()
         };
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(root)
     }
 }

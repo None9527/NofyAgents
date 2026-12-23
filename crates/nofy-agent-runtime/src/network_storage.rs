@@ -4,7 +4,7 @@
 use crate::{Checkpoint, Checkpointer, Error, lease::Lease};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use sqlx::{Any, AnyPool, Row, Transaction, any::AnyPoolOptions};
+use sqlx::{AnyPool, Row, any::AnyPoolOptions};
 use std::time::Duration;
 mod approval;
 mod events;
@@ -13,7 +13,9 @@ mod mailbox;
 mod managed;
 mod schema;
 mod session;
+mod transaction;
 mod work;
+pub(crate) use transaction::NativeTransaction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDialect {
@@ -270,7 +272,7 @@ impl NetworkRuntimeCore {
 
     /// Metadata is shared-locked for the lifetime of a native transaction.
     /// All lease/checkpoint commands use this path, including dedicated reads.
-    pub(crate) async fn begin(&self) -> Result<Transaction<'_, Any>, Error> {
+    pub(crate) async fn begin(&self) -> Result<NativeTransaction<'_>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         // Never substitute local process time or trust a stale pool identity.
         let row = sqlx::query(
@@ -282,10 +284,10 @@ impl NetworkRuntimeCore {
         if self.decode_identity(&row)? != self.identity {
             return Err(invalid("authority identity changed"));
         }
-        Ok(tx)
+        Ok(NativeTransaction::new(self, tx))
     }
 
-    pub(crate) async fn now(&self, tx: &mut Transaction<'_, Any>) -> Result<i64, Error> {
+    pub(crate) async fn now(&self, tx: &mut NativeTransaction<'_>) -> Result<i64, Error> {
         let stmt = self.query(
             "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000) AS BIGINT) AS now_ms",
             "SELECT CAST(FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) AS SIGNED) AS now_ms",
@@ -302,7 +304,7 @@ impl NetworkRuntimeCore {
 
     async fn lock_lease(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
     ) -> Result<Option<LeaseRow>, Error> {
         let stmt = self.query(
@@ -331,7 +333,7 @@ impl NetworkRuntimeCore {
 
     pub(crate) async fn check_lease(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         proof: &Lease,
     ) -> Result<(), Error> {
         if proof.authority() != self.identity {
@@ -347,6 +349,7 @@ impl NetworkRuntimeCore {
         {
             return Err(invalid("lease fence lost or expired"));
         }
+        tx.record_proof(proof);
         Ok(())
     }
 
@@ -401,7 +404,7 @@ impl NetworkRuntimeCore {
         }
         let proof = Lease::issued(self.identity.clone(), key, owner, fence)?;
         self.check_lease(&mut tx, &proof).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(proof)
     }
 
@@ -423,7 +426,7 @@ impl NetworkRuntimeCore {
             .await
             .map_err(db_error)?;
         self.check_lease(&mut tx, proof).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 
     pub async fn release_lease(&self, proof: &Lease) -> Result<(), Error> {
@@ -447,7 +450,7 @@ impl NetworkRuntimeCore {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 
     pub fn fenced_state(&self, proof: &Lease) -> Result<NetworkFencedState, Error> {
@@ -462,7 +465,7 @@ impl NetworkRuntimeCore {
 
     pub(crate) async fn load_checkpoint(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         locked: bool,
     ) -> Result<Option<Checkpoint>, Error> {
@@ -508,7 +511,7 @@ impl NetworkRuntimeCore {
 
     pub(crate) async fn save_checkpoint(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         expected: Option<u64>,
         cp: Checkpoint,
@@ -584,7 +587,7 @@ impl NetworkRuntimeCore {
         if let Some(proof) = proof {
             self.check_lease(&mut tx, proof).await?;
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(cp)
     }
 
@@ -603,7 +606,7 @@ impl NetworkRuntimeCore {
         if let Some(proof) = proof {
             self.check_lease(&mut tx, proof).await?;
         }
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 }
 

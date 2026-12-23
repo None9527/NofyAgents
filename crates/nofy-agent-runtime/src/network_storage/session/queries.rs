@@ -20,7 +20,7 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn session_states(
@@ -44,7 +44,7 @@ impl NetworkRuntimeCore {
             .map_err(db_error)?;
         // Snapshot the bounded page in one read transaction. No thread lock is
         // held across multiple roots; each state is re-read independently.
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(s) = self.session_state(&id).await?
@@ -100,7 +100,7 @@ impl NetworkRuntimeCore {
                 status: job.status,
             });
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn session_command_receipt(
@@ -116,7 +116,7 @@ impl NetworkRuntimeCore {
             .await?
             .map(|o| o.receipt)
             .filter(|r| r.session_id == id);
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(r)
     }
     pub async fn session_turn_receipt(
@@ -142,7 +142,7 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(r)
     }
     pub async fn session_policy_view(&self, id: &str) -> Result<Option<serde_json::Value>, Error> {
@@ -156,7 +156,7 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<serde_json::Value>, Error> {
         let mut tx = self.begin().await?;
         let i = self.read_admission_intent(&mut tx, run).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(i.filter(|i|i.session_id==id).map(|i|serde_json::json!({
             "protocol":"nofy.session.admission/v1","session_id":i.session_id,"run_id":i.run_id,"job_digest":i.job_digest,
             "session_revision":i.input.session.as_ref().map(|s|s.session_revision.clone()).unwrap_or_else(||"0".into()),

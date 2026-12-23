@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 impl NetworkRuntimeCore {
     async fn branch_source(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         source: &ForkSource,
     ) -> Result<(crate::history::ExecutionRecord, SessionBinding), Error> {
         bounded_name(&source.source_session_id)?;
@@ -91,12 +91,12 @@ impl NetworkRuntimeCore {
             messages,
             policy: b.profile.policy,
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(seed)
     }
     async fn lineage_root(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         session: &str,
     ) -> Result<(String, usize), Error> {
         let mut current = session.to_owned();
@@ -119,7 +119,7 @@ impl NetworkRuntimeCore {
     }
     pub(super) async fn install_branch(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         seed: &SessionBranchSeed,
         prep: &SessionStartPreparation,
         id: &str,
@@ -250,7 +250,7 @@ impl NetworkRuntimeCore {
                 })
                 .collect();
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(
             serde_json::json!({"protocol":"nofy.session-tree/v1","root_session_id":root,"selected_session_id":id,"branches":result,"rewind_effects":"preserved","budget":"each operator-created branch has an independent root; original ledger is unchanged"}),
         )

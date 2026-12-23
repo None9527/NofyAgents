@@ -38,7 +38,7 @@ impl NetworkRuntimeCore {
     /// thread row. A producer never grabs a run/child lock before the thread.
     pub(super) async fn lock_thread(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         create: bool,
     ) -> Result<Option<ThreadRow>, Error> {
@@ -81,7 +81,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn read_run(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         locked: bool,
     ) -> Result<Option<RunRow>, Error> {
@@ -126,7 +126,7 @@ impl NetworkRuntimeCore {
     /// then take the thread lock and reread the original run as a current row.
     pub(super) async fn lock_run_thread(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
     ) -> Result<(ThreadRow, RunRow), Error> {
         let before = self
@@ -149,7 +149,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn check_root(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         lease: &Lease,
         root: &str,
     ) -> Result<RunRow, Error> {
@@ -177,7 +177,7 @@ impl NetworkRuntimeCore {
     /// enqueue vs direct execution of the same ID.
     async fn lock_run_identity(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         thread: &str,
     ) -> Result<(), Error> {
@@ -209,7 +209,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn checked_sequence(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         rail: &'static str,
     ) -> Result<i64, Error> {
         let insert = self.query(
@@ -255,7 +255,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn read_job(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         run: &str,
         locked: bool,
     ) -> Result<Option<ProgramJobRecord>, Error> {
@@ -283,7 +283,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn job_on_thread(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         thread: &str,
         head: bool,
     ) -> Result<Option<ProgramJobRecord>, Error> {
@@ -319,7 +319,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn update_job_status(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         job: &ProgramJobRecord,
         status: JobStatus,
     ) -> Result<(), Error> {
@@ -338,6 +338,22 @@ impl NetworkRuntimeCore {
         if changed != 1 && job.status != status {
             return Err(invalid("job state changed"));
         }
+        if job.status != status
+            && (matches!(
+                status,
+                JobStatus::Cancelled | JobStatus::Abandoned | JobStatus::Running
+            ) || self
+                .read_run(tx, &job.submission.run_id, false)
+                .await?
+                .is_none())
+        {
+            tx.work_change(
+                &job.submission.run_id,
+                &job.submission.run_id,
+                "job",
+                Some(status.storage_name()),
+            )?;
+        }
         Ok(())
     }
 
@@ -351,13 +367,13 @@ impl NetworkRuntimeCore {
         let result = self
             .enqueue_job_in_tx(&mut tx, submission, None, false)
             .await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 
     pub(super) async fn enqueue_job_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         submission: ProgramSubmission,
         managed: Option<(&crate::runtime_contract::ManagedRunRequest, &str)>,
         allow_session_adoption: bool,
@@ -472,13 +488,21 @@ impl NetworkRuntimeCore {
         let now =
             u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
         self.enqueue_session_intent(tx, &job, now).await?;
+        if managed.is_some() {
+            tx.work_change(
+                &job.submission.run_id,
+                &job.submission.run_id,
+                "run",
+                Some("queued"),
+            )?;
+        }
         Ok(job)
     }
 
     pub async fn execution_job(&self, run: &str) -> Result<Option<ProgramJobRecord>, Error> {
         let mut tx = self.begin().await?;
         let job = self.read_job(&mut tx, run, false).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(job)
     }
 
@@ -491,7 +515,7 @@ impl NetworkRuntimeCore {
                 .await?
                 .map(|j| j.submission.run_id)
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
 
@@ -510,7 +534,7 @@ impl NetworkRuntimeCore {
             return Err(invalid("job lease belongs to another thread"));
         }
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(job)
     }
 
@@ -591,13 +615,13 @@ impl NetworkRuntimeCore {
                 .await?;
         }
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(Some(ClaimedJob { saved, initialized }))
     }
 
     async fn paused_root_runnable(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         thread: &ThreadRow,
         root: &str,
     ) -> Result<bool, Error> {
@@ -656,16 +680,24 @@ impl NetworkRuntimeCore {
 
     pub async fn cancel_queued_job(&self, run: &str) -> Result<(), Error> {
         let mut tx = self.begin().await?;
+        self.cancel_queued_job_in_tx(&mut tx, run).await?;
+        tx.commit().await
+    }
+    pub(super) async fn cancel_queued_job_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        run: &str,
+    ) -> Result<(), Error> {
         let before = self
-            .read_job(&mut tx, run, false)
+            .read_job(tx, run, false)
             .await?
             .ok_or_else(|| invalid("job does not exist"))?;
         let thread = before.submission.thread_key();
-        self.lock_thread(&mut tx, &thread, false)
+        self.lock_thread(tx, &thread, false)
             .await?
             .ok_or_else(|| invalid("job thread missing"))?;
         let job = self
-            .read_job(&mut tx, run, true)
+            .read_job(tx, run, true)
             .await?
             .ok_or_else(|| invalid("job does not exist"))?;
         if job.digest != before.digest || job.submission.thread_key() != thread {
@@ -674,15 +706,15 @@ impl NetworkRuntimeCore {
         if job.status == JobStatus::Cancelled {
             return Ok(());
         }
-        if job.status != JobStatus::Queued || self.read_run(&mut tx, run, true).await?.is_some() {
+        if job.status != JobStatus::Queued || self.read_run(tx, run, true).await?.is_some() {
             return Err(invalid("job already has a worker; cancel its run instead"));
         }
-        self.update_job_status(&mut tx, &job, JobStatus::Cancelled)
+        self.update_job_status(tx, &job, JobStatus::Cancelled)
             .await?;
-        let now = u64::try_from(self.now(&mut tx).await?)
-            .map_err(|_| invalid("negative database time"))?;
-        self.finish_session_idle(&mut tx, &thread, now).await?;
-        tx.commit().await.map_err(db_error)
+        let now =
+            u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
+        self.finish_session_idle(tx, &thread, now).await?;
+        Ok(())
     }
 
     /// Plain Program root admission. All validation, identity pinning and the
@@ -821,6 +853,12 @@ impl NetworkRuntimeCore {
             query = query.bind(&record.run_id).bind(lease.key());
         }
         query.execute(&mut *tx).await.map_err(db_error)?;
+        if previous
+            .as_ref()
+            .is_none_or(|old| old.record.status != record.status)
+        {
+            tx.work_change(&record.run_id, &record.run_id, "run", Some(&record.status))?;
+        }
         let active = self.query(
             "UPDATE nofy_runtime_threads_v1 SET active_run=$1 WHERE key_hash=$2",
             "UPDATE nofy_runtime_threads_v1 SET active_run=? WHERE key_hash=?",
@@ -832,7 +870,7 @@ impl NetworkRuntimeCore {
             .await
             .map_err(db_error)?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(budget_root)
     }
 
@@ -869,7 +907,7 @@ impl NetworkRuntimeCore {
                 .await?;
         }
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 
     pub async fn finish_execution(
@@ -879,11 +917,11 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let mut tx = self.begin().await?;
         self.finish_execution_in_tx(&mut tx, lease, record).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     pub(super) async fn finish_execution_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         lease: &Lease,
         record: ExecutionRecord,
     ) -> Result<(), Error> {
@@ -934,6 +972,9 @@ impl NetworkRuntimeCore {
         let now =
             u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
         self.finish_session_idle(tx, lease.key(), now).await?;
+        if old.status != record.status {
+            tx.work_change(&record.run_id, &record.run_id, "run", Some(&record.status))?;
+        }
         self.check_lease(tx, lease).await?;
         Ok(())
     }
@@ -965,13 +1006,13 @@ impl NetworkRuntimeCore {
         }
         let result = cached_job_outcome(root, &job.submission, &job.digest)?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(Some(result))
     }
 
     pub(super) async fn read_child(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         child: &str,
     ) -> Result<Option<ChildRunRecord>, Error> {
@@ -987,7 +1028,7 @@ impl NetworkRuntimeCore {
 
     async fn write_child(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         value: &ChildRunRecord,
         strict: bool,
     ) -> Result<(), Error> {
@@ -1034,6 +1075,14 @@ impl NetworkRuntimeCore {
                 .bind(&value.kind);
         }
         q.execute(&mut **tx).await.map_err(db_error)?;
+        if old.as_ref().is_none_or(|x| x.status != value.status) {
+            tx.work_change(
+                &value.root_run_id,
+                &value.run_id,
+                "child",
+                Some(&value.status),
+            )?;
+        }
         Ok(())
     }
 
@@ -1046,7 +1095,7 @@ impl NetworkRuntimeCore {
         self.check_root(&mut tx, lease, &record.root_run_id).await?;
         self.write_child(&mut tx, &record, false).await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     pub async fn record_control_node(
         &self,
@@ -1057,7 +1106,7 @@ impl NetworkRuntimeCore {
         self.check_root(&mut tx, lease, &record.root_run_id).await?;
         self.write_child(&mut tx, &record, true).await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     pub async fn end_attached_child(
         &self,
@@ -1077,7 +1126,7 @@ impl NetworkRuntimeCore {
         record.error = error;
         self.write_child(&mut tx, &record, false).await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 }
 
@@ -1133,7 +1182,7 @@ impl ExecutionHistoryReader for NetworkRuntimeCore {
             .read_run(&mut tx, root, false)
             .await?
             .map(|row| row.record);
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     async fn children(&self, root: &str) -> Result<Vec<ChildRunRecord>, Error> {
@@ -1149,7 +1198,7 @@ impl ExecutionHistoryReader for NetworkRuntimeCore {
             .map(|row| decode_child(row, root, None))
             .collect::<Result<Vec<_>, _>>()?;
         values.sort_by(|a, b| a.run_id.cmp(&b.run_id));
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(values)
     }
 }

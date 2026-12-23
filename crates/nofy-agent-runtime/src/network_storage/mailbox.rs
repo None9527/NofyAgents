@@ -10,7 +10,7 @@ fn terminal(status: &str) -> bool {
 }
 async fn recipient(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     address: &InputAddress,
     active: bool,
     mail: bool,
@@ -97,7 +97,7 @@ fn decode_delivery(
 }
 async fn verify_address(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     address: &InputAddress,
     create: bool,
 ) -> Result<bool, Error> {
@@ -131,7 +131,7 @@ async fn verify_address(
 }
 async fn read_delivery(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     address: &InputAddress,
     id: &str,
 ) -> Result<Option<MailDelivery>, Error> {
@@ -147,7 +147,7 @@ async fn read_delivery(
 }
 async fn require_fenced_recipient(
     state: &NetworkFencedState,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     address: &InputAddress,
     mail: bool,
 ) -> Result<(), Error> {
@@ -177,7 +177,7 @@ impl MailboxSender for NetworkRuntimeCore {
             if old.digest != digest {
                 return Err(invalid("input ID reused with different payload"));
             }
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(old);
         }
         let (_, status) = recipient(self, &mut tx, &envelope.address, true, true).await?;
@@ -224,7 +224,7 @@ impl MailboxSender for NetworkRuntimeCore {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(MailDelivery {
             sequence: sequence as u64,
             digest,
@@ -244,20 +244,20 @@ impl MailboxSender for NetworkRuntimeCore {
             return Ok(None);
         }
         let result = read_delivery(self, &mut tx, address, input_id).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     async fn cancel(&self, address: &InputAddress, command_id: &str) -> Result<u64, Error> {
         let mut tx = self.begin().await?;
         let cursor = self.cancel_in_tx(&mut tx, address, command_id).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(cursor)
     }
 }
 impl NetworkRuntimeCore {
     pub(super) async fn cancel_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         address: &InputAddress,
         command_id: &str,
     ) -> Result<u64, Error> {
@@ -332,6 +332,12 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        tx.work_change(
+            &address.root_run_id,
+            &address.run_id,
+            "cancel_requested",
+            None,
+        )?;
         Ok(sequence as u64)
     }
 }
@@ -391,7 +397,7 @@ impl InputInbox for NetworkFencedState {
             }
         }
         self.core.check_lease(&mut tx, &self.proof).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(selected)
     }
     async fn acknowledge(
@@ -447,7 +453,7 @@ impl InputInbox for NetworkFencedState {
             return Err(invalid("mailbox receipt changed"));
         }
         self.core.check_lease(&mut tx, &self.proof).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     async fn pending_cancel(&self, address: &InputAddress) -> Result<Option<u64>, Error> {
         let mut tx = self.core.begin().await?;
@@ -473,7 +479,7 @@ impl InputInbox for NetworkFencedState {
             })
             .transpose()?;
         self.core.check_lease(&mut tx, &self.proof).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     async fn acknowledge_cancel(&self, address: &InputAddress, through: u64) -> Result<(), Error> {
@@ -497,14 +503,23 @@ impl InputInbox for NetworkFencedState {
         if original.as_deref() != Some(&key) {
             return Err(invalid("cancel recipient identity changed"));
         }
-        let stmt=self.core.query("UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=$1 AND command_seq<=$2","UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=? AND command_seq<=?");
-        sqlx::query(stmt)
+        let stmt=self.core.query("UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=$1 AND command_seq<=$2 AND acknowledged=0","UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=? AND command_seq<=? AND acknowledged=0");
+        let changed = sqlx::query(stmt)
             .bind(hash)
             .bind(through)
             .execute(&mut *tx)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .rows_affected();
+        for _ in 0..changed {
+            tx.work_change(
+                &address.root_run_id,
+                &address.run_id,
+                "cancel_acknowledged",
+                None,
+            )?;
+        }
         self.core.check_lease(&mut tx, &self.proof).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 }

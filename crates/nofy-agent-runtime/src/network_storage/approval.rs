@@ -81,7 +81,7 @@ fn scope_offer(payload: &Value, request: &ApprovalRequest) -> Result<Value, Erro
 impl NetworkRuntimeCore {
     async fn read_approval(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         locked: bool,
     ) -> Result<Option<ApprovalRow>, Error> {
@@ -109,11 +109,21 @@ impl NetworkRuntimeCore {
 
     async fn write_approval(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         key: &str,
         row: &ApprovalRow,
         exists: bool,
     ) -> Result<(), Error> {
+        let previous = if exists {
+            Some(
+                self.read_approval(tx, key, false)
+                    .await?
+                    .ok_or_else(|| bad("approval disappeared"))?
+                    .decision,
+            )
+        } else {
+            None
+        };
         let stmt = if exists {
             self.query(
                 "UPDATE nofy_runtime_approvals_v1 SET payload=$1,decision=$2 WHERE key_hash=$3",
@@ -139,12 +149,21 @@ impl NetworkRuntimeCore {
                 .bind(&row.call);
         }
         q.execute(&mut **tx).await.map_err(db_error)?;
+        match previous {
+            None if row.decision.is_none() => {
+                tx.work_change(&row.root, &row.request.run_id, "approval_requested", None)?
+            }
+            Some(old) if old != row.decision => {
+                tx.work_change(&row.root, &row.request.run_id, "approval_decided", None)?
+            }
+            _ => {}
+        }
         Ok(())
     }
 
     async fn read_grant(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         id: &str,
         locked: bool,
     ) -> Result<Option<ApprovalGrant>, Error> {
@@ -171,7 +190,7 @@ impl NetworkRuntimeCore {
     }
     async fn matching_grant(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         offer: &ApprovalRuleOffer,
     ) -> Result<Option<(bool, String)>, Error> {
         let stmt=self.query(
@@ -207,7 +226,7 @@ impl NetworkRuntimeCore {
     }
     async fn write_grant(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         grant: &ApprovalGrant,
         exists: bool,
     ) -> Result<(), Error> {
@@ -243,7 +262,7 @@ impl NetworkRuntimeCore {
 
     async fn approval_open(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         thread: &super::execution::ThreadRow,
         run: &super::execution::RunRow,
         request: &ApprovalRequest,
@@ -297,7 +316,7 @@ impl NetworkRuntimeCore {
 
     async fn decide_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         proof: Option<(&Lease, &str)>,
         request: &ApprovalRequest,
         allow: bool,
@@ -422,7 +441,7 @@ impl NetworkRuntimeCore {
 
     pub(super) async fn approval_continue_ready(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         reason: &Value,
     ) -> Result<bool, Error> {
@@ -442,6 +461,34 @@ impl NetworkRuntimeCore {
             && content(&row.request)? == content(&request)?)
     }
 
+    pub(super) async fn pending_work_approval(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        root: &str,
+        run: &str,
+    ) -> Result<Option<String>, Error> {
+        let stmt=self.query("SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE root_hash=$1 AND run_hash=$2 AND decision IS NULL ORDER BY original_key COLLATE \"C\" LIMIT 1","SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE root_hash=? AND run_hash=? AND decision IS NULL ORDER BY BINARY original_key LIMIT 1");
+        let row = sqlx::query(stmt)
+            .bind(digest_key(root))
+            .bind(digest_key(run))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        if let Some(row) = row {
+            let pending = decode_approval(&row, None)?;
+            if pending.root != root || pending.request.run_id != run {
+                return Err(bad("work approval identity changed"));
+            }
+            let (thread, record) = self.lock_run_thread(tx, root).await?;
+            if self
+                .approval_open(tx, &thread, &record, &pending.request)
+                .await?
+            {
+                return Ok(Some(pending.request.call.id));
+            }
+        }
+        Ok(None)
+    }
     async fn approval_rows(&self, run: &str, pending: bool) -> Result<Vec<ApprovalRow>, Error> {
         let stmt = match (self.dialect, pending) {
             (NetworkDialect::Postgres, true) => {
@@ -499,7 +546,7 @@ impl NetworkRuntimeCore {
             }
             result = open;
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(result)
     }
     pub async fn pending_approvals(&self, run: &str) -> Result<Vec<ApprovalRequest>, Error> {
@@ -576,7 +623,7 @@ impl NetworkRuntimeCore {
             .iter()
             .map(|row| decode_grant(row, None))
             .collect::<Result<Vec<_>, _>>()?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(grants)
     }
 }
@@ -689,7 +736,7 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
         };
         self.write_approval(&mut tx, &key, &row, exists).await?;
         self.check_lease(&mut tx, proof).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok((row.decision, public))
     }
     async fn decide_approval(
@@ -702,7 +749,7 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
         let mut tx = self.begin().await?;
         self.decide_in_tx(&mut tx, None, request, allow, scope, continue_root)
             .await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     async fn decide_fenced_approval(
         &self,
@@ -717,7 +764,7 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
         self.decide_in_tx(&mut tx, Some((proof, root)), request, allow, scope, None)
             .await?;
         self.check_lease(&mut tx, proof).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
     async fn revoke_approval(
         &self,
@@ -750,7 +797,7 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
             .ok_or_else(|| bad("grant revision exhausted"))?;
         record.revoke_command_id = Some(command.into());
         self.write_grant(&mut tx, &record, true).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(record)
     }
 }

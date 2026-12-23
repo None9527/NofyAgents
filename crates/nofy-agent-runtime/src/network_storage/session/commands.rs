@@ -2,7 +2,7 @@ use super::*;
 impl NetworkRuntimeCore {
     async fn require_idle_session(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<(), Error> {
         let state = self.session_state_in_tx(tx, b).await?;
@@ -20,7 +20,7 @@ impl NetworkRuntimeCore {
     }
     async fn closed_session_source(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         run: &str,
         expected: u64,
@@ -83,7 +83,7 @@ impl NetworkRuntimeCore {
     }
     async fn check_session_change(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         change: &SessionChange,
         frozen: Option<&policy::Frozen>,
@@ -155,7 +155,7 @@ impl NetworkRuntimeCore {
             idle_since_ms: b.profile.idle_since_ms,
             blocking_reasons: result.err().map(|e| e.to_string()).into_iter().collect(),
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(basis)
     }
     pub async fn apply_session_change(
@@ -174,7 +174,7 @@ impl NetworkRuntimeCore {
             .matching_session_operation(&mut tx, &request.command_id, &hash, false)
             .await?
         {
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(old.receipt);
         }
         let mut b = self
@@ -185,7 +185,7 @@ impl NetworkRuntimeCore {
             .matching_session_operation(&mut tx, &request.command_id, &hash, true)
             .await?
         {
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
             return Ok(old.receipt);
         }
         if b.profile.revision != expected {
@@ -248,12 +248,12 @@ impl NetworkRuntimeCore {
             },
         )
         .await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(receipt)
     }
     pub(super) async fn commit_session_operation(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         op: SessionOperation,
     ) -> Result<(), Error> {
         let r = &op.receipt;

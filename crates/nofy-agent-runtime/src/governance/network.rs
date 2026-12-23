@@ -5,10 +5,11 @@ use super::{engine::*, *};
 use crate::{
     lease::Lease,
     network_storage::{
-        NetworkFencedState, NetworkRuntimeCore, db_error, decode, digest_key, encode,
+        NativeTransaction, NetworkFencedState, NetworkRuntimeCore, db_error, decode, digest_key,
+        encode,
     },
 };
-use sqlx::{Any, Row, Transaction};
+use sqlx::Row;
 
 struct LockedRoot {
     summary: BudgetSummary,
@@ -16,7 +17,7 @@ struct LockedRoot {
 }
 async fn locked_root(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     scope: &BudgetScope,
 ) -> Result<Option<LockedRoot>, Error> {
     let stmt = core.query(
@@ -44,7 +45,7 @@ async fn locked_root(
 
 async fn create_or_lock(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     spec: &BudgetSpec,
 ) -> Result<LockedRoot, Error> {
     let now = core.now(tx).await? as u64;
@@ -69,7 +70,7 @@ async fn create_or_lock(
 
 async fn operation(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     scope: &BudgetScope,
     id: &str,
 ) -> Result<Option<Operation>, Error> {
@@ -96,7 +97,7 @@ async fn operation(
 
 async fn write_transition(
     core: &NetworkRuntimeCore,
-    tx: &mut Transaction<'_, Any>,
+    tx: &mut NativeTransaction<'_>,
     scope: &BudgetScope,
     id: &str,
     cursor: i64,
@@ -165,7 +166,7 @@ async fn write_transition(
 async fn begin<'a>(
     core: &'a NetworkRuntimeCore,
     proof: Option<&Lease>,
-) -> Result<Transaction<'a, Any>, Error> {
+) -> Result<NativeTransaction<'a>, Error> {
     let mut tx = core.begin().await?;
     if let Some(proof) = proof {
         core.check_lease(&mut tx, proof).await?;
@@ -174,13 +175,13 @@ async fn begin<'a>(
 }
 async fn finish(
     core: &NetworkRuntimeCore,
-    mut tx: Transaction<'_, Any>,
+    mut tx: NativeTransaction<'_>,
     proof: Option<&Lease>,
 ) -> Result<(), Error> {
     if let Some(proof) = proof {
         core.check_lease(&mut tx, proof).await?;
     }
-    tx.commit().await.map_err(db_error)
+    tx.commit().await
 }
 
 async fn enroll(

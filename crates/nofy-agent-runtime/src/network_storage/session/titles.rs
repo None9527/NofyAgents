@@ -4,7 +4,7 @@ use crate::runtime_contract::session_title::normalize;
 impl NetworkRuntimeCore {
     pub(super) async fn register_session_title(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
         job: &ProgramJobRecord,
         automatic: bool,
@@ -65,7 +65,7 @@ impl NetworkRuntimeCore {
                 r.display_name = row.try_get("title_text").map_err(db_error)?;
             }
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(rows)
     }
     pub async fn backfill_titles(&self, after: String) -> Result<Option<String>, Error> {
@@ -76,7 +76,7 @@ impl NetworkRuntimeCore {
             .fetch_all(&mut *tx)
             .await
             .map_err(db_error)?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         for id in &ids {
             let mut tx = self.begin().await?;
             if let Some(b) = self.lock_session(&mut tx, id).await? {
@@ -96,7 +96,7 @@ impl NetworkRuntimeCore {
                     }
                 }
             }
-            tx.commit().await.map_err(db_error)?;
+            tx.commit().await?;
         }
         Ok(ids.into_iter().last())
     }
@@ -138,7 +138,7 @@ impl NetworkRuntimeCore {
         } else {
             false
         };
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok((claim, waiting))
     }
     pub async fn session_title_is_current(&self, id: &str) -> Result<bool, Error> {
@@ -150,7 +150,7 @@ impl NetworkRuntimeCore {
             .await
             .map_err(db_error)?
             != 0;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(exists)
     }
     pub async fn finish_title(&self, id: String, run: String, title: String) -> Result<(), Error> {
@@ -163,6 +163,6 @@ impl NetworkRuntimeCore {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 }

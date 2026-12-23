@@ -11,7 +11,7 @@ use crate::{
 impl NetworkRuntimeCore {
     pub(super) async fn append_events_in_tx(
         &self,
-        tx: &mut Transaction<'_, Any>,
+        tx: &mut NativeTransaction<'_>,
         root: &str,
         events: Vec<(EventEnvelope, Option<(String, String)>)>,
     ) -> Result<Vec<u64>, Error> {
@@ -144,7 +144,7 @@ impl NetworkRuntimeCore {
             .collect();
         let cursors = self.append_events_in_tx(&mut tx, root, envelopes).await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(cursors)
     }
 
@@ -183,7 +183,7 @@ impl NetworkRuntimeCore {
         )
         .await?;
         self.check_lease(&mut tx, lease).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await
     }
 }
 
@@ -225,7 +225,7 @@ impl EventHistoryReader for NetworkRuntimeCore {
             previous = cursor;
             events.push(envelope);
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await?;
         Ok(events)
     }
 }
