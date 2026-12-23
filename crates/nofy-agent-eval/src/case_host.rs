@@ -9,6 +9,7 @@ use nofy_agent_host::{KernelHost, extension::KernelContext};
 use nofy_agent_runtime::system::{SystemBundle, content_digest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub mod admission_intent;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +37,8 @@ pub struct CaseHostRequest {
     bundle: SystemBundle,
     timeout_ms: u64,
     workspace: Option<WorkspaceFixture>,
+    protected_parent_root: Option<std::path::PathBuf>,
+    expected_admission: Option<admission_intent::CaseAdmissionIntent>,
 }
 impl CaseHostRequest {
     pub fn evidence(&self) -> &CaseEvidenceLocation {
@@ -68,6 +71,35 @@ impl CaseHostRequest {
             self.workspace = Some(fixture.clone());
         }
         Ok(self)
+    }
+
+    /// Execution providers may protect the live Host path against explicit
+    /// local runtime mount grants; this is never an inherited mount.
+    pub fn with_protected_parent_root(mut self, root: &std::path::Path) -> Self {
+        self.protected_parent_root = Some(root.to_owned());
+        self
+    }
+    pub fn protected_parent_root(&self) -> Option<&std::path::Path> {
+        self.protected_parent_root.as_deref()
+    }
+
+    pub fn with_expected_admission(
+        mut self,
+        expected: Option<admission_intent::CaseAdmissionIntent>,
+    ) -> Result<Self> {
+        if expected
+            .as_ref()
+            .is_some_and(|intent| intent.evidence != self.evidence)
+        {
+            return Err(EvalError::Conflict(
+                "case admission identity mismatch".into(),
+            ));
+        }
+        self.expected_admission = expected;
+        Ok(self)
+    }
+    pub fn expected_admission(&self) -> Option<&admission_intent::CaseAdmissionIntent> {
+        self.expected_admission.as_ref()
     }
 
     pub fn into_bundle(self) -> SystemBundle {
@@ -105,6 +137,8 @@ impl CaseHostRequest {
             bundle: bundle.clone(),
             timeout_ms,
             workspace: None,
+            protected_parent_root: None,
+            expected_admission: None,
         })
     }
 }
@@ -138,6 +172,7 @@ pub struct CaseHostLease {
     deadline_unix_ms: u64,
     eval_store: EvalStore,
     workspace: Option<PreparedWorkspace>,
+    effective_bundle: Option<SystemBundle>,
     stop: CancellationToken,
     worker: Option<JoinHandle<nofy_agent_host::Result<()>>>,
     _authority_guard: Arc<dyn Send + Sync>,
@@ -151,6 +186,35 @@ impl CaseHostLease {
         authority_guard: Box<dyn Send + Sync + 'static>,
         workspace: Option<PreparedWorkspace>,
     ) -> Result<Self> {
+        Self::start_bound(
+            host,
+            evidence,
+            deadline_unix_ms,
+            eval_store,
+            authority_guard,
+            workspace,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_bound(
+        host: KernelHost,
+        evidence: CaseEvidenceLocation,
+        deadline_unix_ms: u64,
+        eval_store: EvalStore,
+        authority_guard: Box<dyn Send + Sync + 'static>,
+        workspace: Option<PreparedWorkspace>,
+        effective_bundle: Option<SystemBundle>,
+    ) -> Result<Self> {
+        if let Some(bundle) = &effective_bundle {
+            bundle.validate()?;
+            if workspace.is_none() {
+                return Err(EvalError::Invalid(
+                    "bound case requires retained workspace".into(),
+                ));
+            }
+        }
         let ctx = host.context();
         if eval_store.db_path() != Some(ctx.state_dir().join("eval").join("eval.sqlite").as_path())
         {
@@ -172,11 +236,16 @@ impl CaseHostLease {
             deadline_unix_ms,
             eval_store,
             workspace,
+            effective_bundle,
             stop,
             worker: Some(worker),
             _authority_guard: authority_guard,
         })
     }
+    pub fn effective_bundle(&self) -> Option<&SystemBundle> {
+        self.effective_bundle.as_ref()
+    }
+
     /// Independent verifier runs under the parent's trusted sandbox service,
     /// never under the candidate's SDK/credential authority. The case guard
     /// stays held across both dispatch and publication of its receipt.

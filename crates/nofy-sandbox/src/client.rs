@@ -155,6 +155,11 @@ impl HelperBinding {
         self.0.get().is_some()
     }
 
+    /// Content identity of the actual pinned helper, not a path-only check.
+    pub fn digest(&self) -> Option<&str> {
+        self.0.get().map(|helper| helper.digest.as_str())
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
         let installed = self.0.get().ok_or_else(|| {
             SandboxError::Invalid("isolated process helper is not installed".into())
@@ -413,6 +418,10 @@ impl DaemonClient {
 
     pub fn helper_ready(&self) -> bool {
         self.0.helper.bound()
+    }
+
+    pub fn helper_digest(&self) -> Option<&str> {
+        self.0.helper.digest()
     }
 
     fn resolve_helper_path(&self) -> Result<PathBuf> {

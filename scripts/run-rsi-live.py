@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -61,30 +62,44 @@ def profile_for_data() -> tuple[dict, str, str]:
     return profile, seed, task
 
 
-def profile_for_code() -> tuple[dict, str, str]:
-    def case(cid: str, bug: str, test: str) -> dict:
-        return {"id": cid, "input": "Repair the Python function in scorer.py for the supplied repository. Do not edit tests.",
-                "workspace": {"files": {"scorer.py": bug, "tests/test_scorer.py": test}, "readonly_paths": ["tests"]},
-                "assertions": {"expected_status": "completed", "max_tool_errors": 4, "max_malformed_tool_calls": 1},
-                "verifier": {"program": "python3", "args": ["-B", "-m", "unittest", "discover", "-s", "tests"],
-                             "timeout_ms": 15000, "processes": "single"}, "timeout_ms": 90000}
-    bug = "def rank_candidates(rows):\n    return [r['id'] for r in sorted(rows, key=lambda r: (r['score'], r['id']), reverse=True)]\n"
-    test = "from scorer import rank_candidates\nimport unittest\nclass Rank(unittest.TestCase):\n def test_rank(self):\n  self.assertEqual(rank_candidates([{'id':'b','score':3},{'id':'a','score':3},{'id':'z','score':1}]),['a','b','z'])\n"
-    guard_test = "from scorer import rank_candidates\nimport unittest\nclass Other(unittest.TestCase):\n def test_rank(self):\n  self.assertEqual(rank_candidates([{'id':'m','score':0},{'id':'n','score':1},{'id':'a','score':1}]),['a','n','m'])\n"
-    profile = {
-        "id": "live-code-campaign", "system": TARGET, "program": "main", "round_limit": 3,
-        "approval_policy": "auto_approve_effects",
-        "allow_promotion": True,
-        "cases": [case("code-train", bug, test)],
-        "thresholds": {"min_pass_rate": 1.0, "forbid_any_regression": True},
-        "change_policy": {"allowed_modules": ["omni-prompt"], "forbid_floor_changes": ["policy", "governance"], "forbid_new_resources": True},
-        "guard_cases": [case("code-heldout", bug, guard_test)],
-        "guard_thresholds": {"min_pass_rate": 1.0},
-    }
-    seed = "You are a general code repair agent. Inspect the repository and verify changes. Never edit tests."
-    task = ("Develop a specialized repository repair agent for stable ranking: descending numeric score, ascending string ID on ties. "
-            "Use workspace tools, verify the change, and never edit tests. Preserve general repair behavior. Optimize for verified task success and fewer unnecessary operations.")
-    return profile, seed, task
+def code_case(cid: str, filename: str, bug: str, test: str, task: str) -> dict:
+    return {"id":cid,"input":f"Repair {filename}: {task}. Read the source and supplied tests, then edit the source, not tests. An independent verifier runs the tests; do not claim execution yourself.",
+            "workspace":{"files":{filename:bug,"tests/test_contract.py":test},"readonly_paths":["tests"]},
+            "assertions":{"expected_status":"completed","max_tool_errors":3,"max_malformed_tool_calls":1},
+            "verifier":{"program":"python3","args":["-B","-m","unittest","discover","-s","tests"],"timeout_ms":15000,"processes":"single"},
+            "timeout_ms":180000}
+
+
+def profile_for_code() -> tuple[dict,str,str]:
+    rank=code_case("rank-train","scorer.py",
+        "def rank_candidates(rows):\n    return [r['id'] for r in sorted(rows, key=lambda r: (r['score'], r['id']), reverse=True)]\n",
+        "from scorer import rank_candidates\nimport unittest\nclass Rank(unittest.TestCase):\n def test_rank(self):\n  self.assertEqual(rank_candidates([{'id':'b','score':3},{'id':'a','score':3},{'id':'z','score':1}]),['a','b','z'])\n",
+        "sort descending numeric score, ascending ID on ties")
+    unique=code_case("dedup-train","normalize.py",
+        "def unique_names(names):\n    return sorted(set(name.lower() for name in names))\n",
+        "from normalize import unique_names\nimport unittest\nclass Names(unittest.TestCase):\n def test_names(self):\n  self.assertEqual(unique_names([' Bob ','ALICE','bob',' Alice ','','  ']),['bob','alice'])\n  self.assertEqual(unique_names(['x',' y ','X']),['x','y'])\n",
+        "strip whitespace, lower-case nonempty names and deduplicate preserving first occurrence")
+    spans=code_case("interval-heldout","intervals.py",
+        "def covered_length(intervals):\n    return sum(end-start for start,end in intervals)\n",
+        "from intervals import covered_length\nimport unittest\nclass Spans(unittest.TestCase):\n def test_overlap(self):\n  self.assertEqual(covered_length([(4,8),(1,5),(10,12)]),9)\n  self.assertEqual(covered_length([(1,3),(3,7),(2,4)]),6)\n",
+        "return length of the union of half-open intervals, including unsorted overlapping intervals")
+    profile={"id":"live-code-campaign","system":TARGET,"program":"main","round_limit":2,
+        "approval_policy":"auto_approve_effects","allow_promotion":True,"cases":[rank,unique],
+        "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":True,"min_token_savings_if_equal_pass":0.05},
+        "change_policy":{"allowed_modules":["omni-prompt"],"forbid_floor_changes":["policy","governance"],"forbid_new_resources":True},
+        "guard_cases":[spans],"guard_thresholds":{"min_pass_rate":1.0}}
+    seed="You are a general code repair agent. Inspect the repository, implement the requested behavior, and never edit tests."
+    task=("Develop a reusable, efficient repository repair Agent, not a solution to one known defect. Training includes ranking tie-breaks "
+          "and stable name deduplication; held-out defects are different. Use read/edit/write/list/search workspace tools. "
+          "An independent verifier executes tests; do not claim shell execution. Reduce unnecessary reads/writes and verify semantic requirements without touching tests.")
+    return profile,seed,task
+
+
+def code_deploy_case() -> dict:
+    return code_case("fresh-deployment","prices.py",
+        "def total(prices, coupon):\n    return sum(prices) * (1-coupon)\n",
+        "from prices import total\nimport unittest\nclass Price(unittest.TestCase):\n def test_coupon(self):\n  self.assertEqual(total([50,20],100),0)\n  self.assertEqual(total([12,8],20),16)\n  self.assertEqual(total([10],-5),10)\n",
+        "coupon is an integer percent clamped to 0..100; negative discounts mean zero discount")
 
 
 def ensure(response, scrubber, label: str) -> dict:
@@ -101,6 +116,49 @@ def create_omni(client, scrubber, project: str, settings: dict, prompt: str | No
     return ensure(client.project_patch(project, ops, expected_revision=created["revision"]), scrubber, "configure project")
 
 
+def create_leaf_project(client, scrubber, args, settings, prompt):
+    # Use the real Omni workspace module package as a source library, but
+    # explicitly assemble a leaf Agent. Tool name filtering is not an effect
+    # boundary: unused SDK/dynamic-assembly/delegate declarations must be
+    # absent from the locked release, not merely hidden from the model.
+    template="rsi-leaf-source-template"
+    create_omni(client,scrubber,template,settings,prompt)
+    compiled=client.release_check({"project_id":template})
+    ensure(compiled,scrubber,"resolve Omni workspace modules")
+    document=json.loads(compiled.raw)["bundle"]["document"]
+    definition=document["programs"]["main"]["definition"]
+    definition["tool_packs"]=[r for r in definition["tool_packs"] if r["id"].startswith("files.file-")]
+    definition["bindings"]=[r for r in definition.get("bindings",[]) if r["id"]=="files.cwd"]
+    definition["context_policies"]=[]
+    definition.pop("recipe",None)
+    roots=[definition["model"],definition["prompt"],*definition["tool_packs"],*definition["bindings"],
+           *definition.get("context_sources",[]),*document.get("required_policies",[]),*document.get("required_governance",[])]
+    key=lambda r:(r["id"],r["version"])
+    by_ref={key(m["reference"]):m for m in document["modules"]}
+    retained={}
+    while roots:
+        ref=roots.pop()
+        k=key(ref)
+        if k in retained:continue
+        module=by_ref[k]
+        retained[k]=module
+        roots.extend(module.get("dependencies",{}).values())
+    document["modules"]=list(retained.values())
+    # Retain the source-file authoring boundary and version the prompt from
+    # its content, so the optimizer can still patch only prompt.md.
+    prompt_key=key(definition["prompt"])
+    retained[prompt_key]["reference"]={"$module":"omni-prompt"}
+    retained[prompt_key]["config"]["text"]={"$file":"prompt.md"}
+    definition["prompt"]={"$module":"omni-prompt"}
+    document["name"]=TARGET
+    def file(content):return {"encoding":"utf8","content":content,"executable":False}
+    source={"declaration":"preset.json","files":{
+        "preset.json":file(json.dumps({"format":"nofy.preset/v1","system":document},ensure_ascii=False)),
+        "project.json":file(json.dumps({"format":"nofy.project/v1","declaration":"preset.json","settings":"settings.json"})),
+        "settings.json":file("{}"),"prompt.md":file(prompt)}}
+    ensure(client.project_create(TARGET,source=source,extra={"agent":"main"}),scrubber,"create closed leaf project")
+
+
 def activate(client, scrubber, project: str) -> dict:
     check = ensure(client.release_check({"project_id": project}), scrubber, "release check")
     return ensure(client.request("POST", "/api/v1/releases/deploy",
@@ -109,23 +167,52 @@ def activate(client, scrubber, project: str) -> dict:
                   scrubber, "activate seed")
 
 
+def verify_external_deployment(args,manager,report,artifact_path,profile_file,case,out):
+    # No live source path or scoring catalog on the fresh host. The operator
+    # CLI accepts locked source bytes and uses the actual case provider and
+    # EvalEngine for derived release admission, execution and verification.
+    retired=manager.work_dir/"retired-source-workspace"
+    manager.omni_ws_dir.rename(retired)
+    case=dict(case,approval_policy="auto_approve_effects")
+    case_file=manager.work_dir/"standalone-case.json"
+    case_file.write_text(json.dumps(case));case_file.chmod(0o600)
+    state=out/"clean-independent-state"
+    state.mkdir(mode=0o700)
+    env=os.environ.copy()
+    env.update(manager.extra_env)
+    cmd=[args.nofyd_bin,"case-host-evaluate","--profile-file",str(profile_file),
+         "--deployment",str(artifact_path),"--case-file",str(case_file),"--state-dir",str(state),
+         "--trial","standalone-deployment","--program","main"]
+    completed=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=260)
+    try:
+        scored=json.loads(completed.stdout)
+    except ValueError:
+        scored={}
+    report["independent_result"]=manager.scrubber.scrub_obj(scored)
+    if completed.returncode:
+        report["independent_error"]=manager.scrubber.scrub_text(completed.stderr)[-2000:]
+    original=json.loads(artifact_path.read_text())["system"]["digest"]
+    return (completed.returncode==0 and scored.get("passed") and scored.get("case_verifier_evidence")
+            and scored.get("case_effective_release") not in (None,original) and not manager.omni_ws_dir.exists())
+
+
 def model_settings(args, system: str, *, workspace: Path | None, builder: bool = False) -> dict:
     settings = build_omni_settings(system_name=system, base_url=args.base_url, model=args.model,
                               workspace_dir=workspace, api_key_ref=REF if args.api_key_env else None,
                               allow_private_networks=args.allow_private, workspace_enabled=workspace is not None,
-                              command_enabled=workspace is not None, max_concurrency=2,
-                              max_output_tokens=8192 if builder else 2048, context_window=32768,
-                              max_steps=64 if builder else 12, reasoning_effort="low",
+                              command_enabled=False if args.task == "code" else workspace is not None, max_concurrency=2,
+                              max_output_tokens=(4096 if args.task=="code" else 8192) if builder else 2048, context_window=32768 if builder or args.task!="code" else 16384,
+                              max_steps=(32 if args.task=="code" else 64) if builder else 12, reasoning_effort="low",
                               budget={"max_model_calls": 40 if builder else 12,
                                       "max_tool_calls": 60 if builder else 24,
-                                      "max_total_tokens": 240000 if builder else 50000,
-                                      "max_duration_ms": 480000 if builder else 90000},
+                                      "max_total_tokens": 240000 if builder else (100000 if args.task=="code" else 50000),
+                                      "max_duration_ms": 480000 if builder else (180000 if args.task=="code" else 90000)},
                               allowed_tools=["nofy_" + op.replace(".", "_") for op in OPS] if builder else (
-                                  ["read_file", "edit_file", "write_file", "list_files", "search_files", "run_command"] if workspace else ["agent_messages"]))
+                                  ["read_file", "edit_file", "write_file", "list_files", "search_files"] if workspace else ["agent_messages"]))
     # Reserve against this experiment's effective request limits, not the
     # helper's generic 262K endpoint cap, which would exceed the whole budget
     # before the first call is dispatched. The real provider can support more.
-    settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"] = 65536 if builder else 32768
+    settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"] = (32768 if args.task=="code" else 65536) if builder else (16384 if args.task=="code" else 32768)
     return settings
 
 
@@ -134,10 +221,11 @@ def run(args) -> int:
     args.base_url = normalize_base_url(args.base_url)
     profile, seed_prompt, task = (profile_for_data() if args.task == "data" else profile_for_code())
     scrubber = SecretScrubber()
+    scrubber.register(args.base_url)
     manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=Path(args.nofyd_bin),
                                 nofy_bin=Path(args.nofy_bin), scrubber=scrubber,
                                 api_key_env=args.api_key_env, api_key_ref=REF,
-                                concurrency=4, evolution_profiles=[profile])
+                                concurrency=4, evolution_profiles=[] if args.task=="code" else [profile])
     report: dict[str, Any] = {"task": args.task, "model": args.model, "dry_run": args.dry_run,
                               "status": "incomplete"}
     target_manager = None
@@ -146,14 +234,72 @@ def run(args) -> int:
     try:
         client = NofyHttpClient(manager.start(), manager.token, scrubber=scrubber)
         target_settings = model_settings(args, TARGET, workspace=manager.omni_ws_dir if args.task == "code" else None)
-        create_omni(client, scrubber, TARGET, target_settings, seed_prompt)
-        baseline_check = ensure(client.release_check({"project_id": TARGET}), scrubber, "check seed")
-        baseline = ensure(client.request("POST", "/api/v1/releases/deploy",
-                                        payload={"mode": "activate", "source": {"project_id": TARGET},
-                                                 "expected_release": baseline_check["release"], "expected_revision": "0"}),
-                          scrubber, "activate seed")
-        doc = baseline_check["bundle"]["document"]
+        if args.task=="code":
+            create_leaf_project(client,scrubber,args,target_settings,seed_prompt)
+        else:
+            create_omni(client, scrubber, TARGET, target_settings, seed_prompt)
+        checked = client.release_check({"project_id": TARGET})
+        baseline_check = ensure(checked, scrubber, "check seed")
+        # The ordinary response body is scrubbed deliberately. Exact locked
+        # definitions must be hashed from the authorized raw response, never
+        # from a redacted URL or credential reference. Do not log this object.
+        exact_check = json.loads(checked.raw)
+        if manager.api_key_value and manager.api_key_value in json.dumps(exact_check):
+            raise RuntimeError("release check exposed credential material")
+        mode = "publish" if args.task=="code" and (args.leaf_smoke or args.leaf_deploy_smoke) else "activate"
+        deploy_request={"mode":mode,"source":{"project_id":TARGET},"expected_release":baseline_check["release"]}
+        if mode=="activate": deploy_request["expected_revision"]="0"
+        baseline = ensure(client.request("POST","/api/v1/releases/deploy",payload=deploy_request),scrubber,"deploy seed")
+        doc = exact_check["bundle"]["document"]
         pins = [canonical_digest(m) for m in doc["modules"] if m["factory"] != "prompt.static"]
+        if args.task=="code":
+            mounts={}
+            for module in doc["modules"]:
+                if module["factory"]=="resource.process_local":
+                    for m in module["config"]["paths"]:
+                        grant={"path":m["path"],"canonical_path":str(Path(m["path"]).resolve(strict=True)),"execute":m.get("execute",False)}
+                        mounts[m["path"]]=grant
+            helper=manager.proc_daemon_bin
+            case_config={"blueprint":{"pinned_module_digests":pins,"allow_prompt_changes":True,
+                "leaf_process":{"helper_path":str(helper),"helper_digest":hashlib.sha256(helper.read_bytes()).hexdigest(),"runtime_mounts":list(mounts.values())}},
+                "credential_authority":"local","credential_env":{REF:"NOFY_CASE_SECRET_RSI_MODEL"} if args.api_key_env else {}}
+            config_file=manager.work_dir/"leaf-profile-id.json"
+            config_file.write_text(json.dumps(case_config))
+            config_file.chmod(0o600)
+            profile_id=subprocess.check_output([args.nofyd_bin,"case-host-profile-id","--file",str(config_file)],text=True).strip()
+            profile["case_host"]=profile_id
+            manager.case_host_profile=case_config
+            manager.evolution_profiles=[profile]
+            if args.api_key_env:
+                manager.extra_env["NOFY_CASE_SECRET_RSI_MODEL"]=manager.api_key_value
+            client=NofyHttpClient(manager.restart(),manager.token,scrubber=scrubber)
+            report["case_host_profile"]=profile_id
+            if args.leaf_deploy_smoke and not args.dry_run:
+                exported=client.release_inspect(baseline["release"],view="deployment")
+                ensure(exported,scrubber,"export seed deployment")
+                exact=json.loads(exported.raw)
+                artifact=json.dumps(exact,ensure_ascii=False,indent=2)
+                if manager.api_key_value and manager.api_key_value in artifact:
+                    raise RuntimeError("refusing to export credential material")
+                artifact_path=out/"seed-deployment.json";artifact_path.write_text(artifact+"\n");artifact_path.chmod(0o600)
+                report["source_release"]=baseline["release"]
+                ok=verify_external_deployment(args,manager,report,artifact_path,config_file,code_deploy_case(),out)
+                report["status"]="standalone_seed_deployment_verified" if ok else "standalone_seed_deployment_failed"
+                return 0 if ok else 1
+            if args.leaf_smoke and not args.dry_run:
+                ensure(client.eval_run({"eval_id":"leaf-real-smoke","system":TARGET,"program":"main","candidate_release":baseline["release"],
+                    "cases":[profile["cases"][0]],"case_host":profile_id,"use_baseline_cache":False,"approval_policy":"auto_approve_effects","thresholds":{"min_pass_rate":1.0}}),scrubber,"real leaf smoke")
+                diag,timed_out=client.eval_poll_until_terminal("leaf-real-smoke",timeout_sec=240)
+                reports=client.eval_case_results("leaf-real-smoke")
+                report["evaluation"]=diag.body
+                report["cases"]=reports
+                scored=reports.get(profile["cases"][0]["id"],{})
+                if timed_out or diag.body.get("verdict")!="passed" or not scored.get("case_verifier_evidence") or scored.get("case_effective_release")==baseline["release"]:
+                    report["status"]="real_leaf_smoke_failed"
+                    return 1
+                report["status"]="real_leaf_smoke_passed"
+                return 0
+
         target = {"project_id": TARGET, "system": TARGET, "evaluation_profile": profile["id"],
                   "mutable_factories": ["prompt.static"], "pinned_module_digests": pins,
                   "required_policies": doc.get("required_policies", []),
@@ -182,6 +328,12 @@ def run(args) -> int:
         report["optimizer_result"] = result
         events = client.collect_run_events(run_id)
         report["optimizer_events"] = events
+        eval_ids=sorted(set(re.findall(r"rsi-e[0-9a-f]{64}-[0-9]+",json.dumps(events))))
+        report["paired_evaluations"]=[]
+        for eid in eval_ids:
+            response=client.eval_inspect(eid,wait_ms=0)
+            if response.status==200:
+                report["paired_evaluations"].append(response.body)
         if timed_out:
             report["status"] = "optimizer_timeout"
             return 1
@@ -208,20 +360,22 @@ def run(args) -> int:
         if evaluation.get("verdict") != "passed":
             report["status"] = "accepted_without_passed_eval"
             return 1
-        deployment = ensure(client.release_inspect(active_id, view="deployment"), scrubber, "export accepted release")
+        exported = client.release_inspect(active_id,view="deployment")
+        ensure(exported,scrubber,"export accepted release")
+        deployment=json.loads(exported.raw)
         if deployment["system"]["digest"] != active_id:
             raise RuntimeError("export identity differs from accepted release")
         artifact = json.dumps(deployment, ensure_ascii=False, indent=2)
-        if any(secret in artifact for secret in scrubber.secrets()):
+        if any(secret and secret in artifact for secret in (manager.api_key_value,manager.token)):
             raise RuntimeError("refusing to save artifact containing credential material")
-        (out / "accepted-deployment.json").write_text(artifact + "\n", encoding="utf-8")
+        artifact_path=out/"accepted-deployment.json"
+        artifact_path.write_text(artifact+"\n",encoding="utf-8")
+        artifact_path.chmod(0o600)
         report["accepted_release"] = active_id
-        # Data task has no machine-local workspace path. Code target's workspace
-        # dependency must be explicitly rebound on a separate Host; do not
-        # pretend that importing it with access to the source path is portable.
         if args.task == "code":
-            report["status"] = "code_eval_accepted_exported_workspace_rebind_pending"
-            return 0
+            ok=verify_external_deployment(args,manager,report,artifact_path,config_file,code_deploy_case(),out)
+            report["status"]="accepted_and_independently_verified" if ok else "independent_code_deployment_failed"
+            return 0 if ok else 1
         target_manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=Path(args.nofyd_bin),
                                           nofy_bin=Path(args.nofy_bin), scrubber=scrubber,
                                           api_key_env=args.api_key_env, api_key_ref=REF,
@@ -271,6 +425,9 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--dry-run", action="store_true")
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument("--leaf-smoke",action="store_true",help="Run only one actual independent leaf coding case; no optimizer.")
+    modes.add_argument("--leaf-deploy-smoke",action="store_true",help="Verify an unmodified exported seed in a fresh standalone authority.")
     return run(parser.parse_args())
 
 

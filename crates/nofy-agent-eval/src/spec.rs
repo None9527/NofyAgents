@@ -561,6 +561,10 @@ pub struct EvalThresholds {
     pub min_pass_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_pass_rate_delta: Option<f64>,
+    /// Require a strict pass gain without regression, or equal pass rate with
+    /// this fractional saving in fully evidenced confirmed model tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_token_savings_if_equal_pass: Option<f64>,
     pub zero_regression_tags: Vec<String>,
     pub forbid_any_regression: bool,
     pub relative_cost_bounds: RelativeCostBounds,
@@ -583,6 +587,15 @@ impl EvalThresholds {
                 "min_pass_rate_delta must be within -1.0..=1.0".into(),
             ));
         }
+        if self
+            .min_token_savings_if_equal_pass
+            .is_some_and(|v| !v.is_finite() || v <= 0.0 || v >= 1.0)
+        {
+            return Err(EvalError::Invalid(
+                "min_token_savings_if_equal_pass requires a fraction strictly between zero and one"
+                    .into(),
+            ));
+        }
         if self.zero_regression_tags.len() > 32 {
             return Err(EvalError::Invalid(
                 "zero_regression_tags exceeds maximum count".into(),
@@ -599,6 +612,7 @@ impl EvalThresholds {
         Self {
             min_pass_rate: Some(1.0),
             min_pass_rate_delta: None,
+            min_token_savings_if_equal_pass: None,
             zero_regression_tags: Vec::new(),
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds::default(),

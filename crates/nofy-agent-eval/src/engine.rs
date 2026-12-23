@@ -98,6 +98,51 @@ impl EvalEngine {
         self
     }
 
+    /// Run one externally supplied locked release using the exact same
+    /// independent case machinery as a paired Eval. The source need never
+    /// be installed into the scoring Host catalog or have its original
+    /// workspace path available. Durable case admission/recovery receipts are
+    /// retained; this standalone trial is not a promotion or a paired Eval.
+    pub async fn evaluate_locked_case(
+        &self,
+        parent: &KernelContext,
+        profile: &str,
+        trial: &str,
+        bundle: &SystemBundle,
+        program: &str,
+        case: &EvalCaseSpec,
+        shutdown: &CancellationToken,
+    ) -> Result<CaseExecutionResult> {
+        crate::spec::bounded_identifier(trial, "standalone case trial")?;
+        crate::spec::bounded_identifier(program, "standalone case program")?;
+        case.validate()?;
+        bundle.validate()?;
+        if !bundle.lock.programs.contains_key(program) {
+            return Err(EvalError::Invalid(
+                "standalone case program missing from locked release".into(),
+            ));
+        }
+        self.validate_case_host(Some(profile), std::slice::from_ref(case))?;
+        validate_cases_eager(std::slice::from_ref(case), parent.state_dir()).await?;
+        self.execute_single_case(
+            parent,
+            trial,
+            "standalone",
+            bundle,
+            None,
+            program,
+            case,
+            CaseRunOptions {
+                default_timeout_ms: DEFAULT_CASE_TIMEOUT_MS,
+                approval_policy: case.approval_policy.unwrap_or_default(),
+                gate_id: None,
+                case_host: Some(profile),
+            },
+            shutdown,
+        )
+        .await
+    }
+
     fn case_host_provider(&self, profile: &str) -> Result<&dyn CaseHostProvider> {
         let provider = self.case_hosts.as_deref().ok_or_else(|| {
             EvalError::Invalid(
@@ -1486,9 +1531,20 @@ impl EvalEngine {
                 bundle,
                 timeout_ms,
             )?
-            .with_workspace(case.workspace.as_ref())?;
+            .with_workspace(case.workspace.as_ref())?
+            .with_protected_parent_root(parent.state_dir());
             let expected = request.evidence().clone();
-            let mut lease = provider.open(request).await?;
+            let parent_root = parent.state_dir().to_path_buf();
+            let lookup_root = parent_root.clone();
+            let lookup_evidence = expected.clone();
+            let prior = tokio::task::spawn_blocking(move || {
+                crate::case_host::admission_intent::lookup(&lookup_root, &lookup_evidence)
+            })
+            .await
+            .map_err(|e| EvalError::Unavailable(format!("case admission lookup task: {e}")))??;
+            let mut lease = provider
+                .open(request.with_expected_admission(prior)?)
+                .await?;
             let result = async {
                 if lease.evidence() != &expected
                     || lease.context().state_dir() == parent.state_dir()
@@ -1498,7 +1554,21 @@ impl EvalEngine {
                         "case Host provider returned the wrong authority".into(),
                     ));
                 }
-                let compiled = compile_bundle(lease.context(), bundle.clone()).await?;
+                let effective = lease.effective_bundle().unwrap_or(bundle);
+                let intent = crate::case_host::admission_intent::CaseAdmissionIntent::bound(
+                    expected.clone(),
+                    effective.digest.clone(),
+                    lease.deadline_unix_ms(),
+                    lease.workspace(),
+                )?;
+                tokio::task::spawn_blocking(move || {
+                    crate::case_host::admission_intent::persist(&parent_root, &intent)
+                })
+                .await
+                .map_err(|e| {
+                    EvalError::Unavailable(format!("case admission persist task: {e}"))
+                })??;
+                let compiled = compile_bundle(lease.context(), effective.clone()).await?;
                 self.execute_case_on_host(
                     lease.context(),
                     eval_id,
@@ -1508,7 +1578,12 @@ impl EvalEngine {
                     case,
                     options,
                     shutdown,
-                    Some((&expected, lease.deadline_unix_ms(), lease.workspace())),
+                    Some((
+                        &expected,
+                        lease.deadline_unix_ms(),
+                        lease.workspace(),
+                        parent.state_dir(),
+                    )),
                 )
                 .await
             }
@@ -1524,6 +1599,8 @@ impl EvalEngine {
                 .score_observation(parent, case, observation, Some(&lease), shutdown)
                 .await?;
             result.case_evidence = Some(expected.clone());
+            result.case_effective_release =
+                Some(lease.effective_bundle().unwrap_or(bundle).digest.clone());
             if let Some(ws) = lease.workspace() {
                 result.case_workspace_identity = Some(
                     ws.durable_identity()
@@ -1600,6 +1677,7 @@ impl EvalEngine {
             &crate::CaseEvidenceLocation,
             u64,
             Option<&PreparedWorkspace>,
+            &Path,
         )>,
     ) -> Result<CaseRunObservation> {
         let temporary_workspace = match (&case.workspace, independent) {
@@ -1617,7 +1695,7 @@ impl EvalEngine {
             _ => None,
         };
         let workspace = independent
-            .and_then(|(_, _, w)| w)
+            .and_then(|(_, _, w, _)| w)
             .or(temporary_workspace.as_ref());
         let ws_path_str = workspace.and_then(|w| w.root().to_str()).map(str::to_owned);
 
@@ -1643,7 +1721,7 @@ impl EvalEngine {
             .as_ref()
             .map(|v| substitute_workspace_value(v, ws_path_str.as_deref()));
 
-        let (run_id, thread_id) = if let Some((identity, _, _)) = independent {
+        let (run_id, thread_id) = if let Some((identity, _, _, _)) = independent {
             (identity.run_id(), identity.thread_id())
         } else if workspace.is_some() {
             // Workspace cases are tied to this freshly materialized TempDir; if a
@@ -1690,32 +1768,56 @@ impl EvalEngine {
             input: parse_case_input(substituted_input.as_ref())?,
             parameters: substituted_params,
         };
-        if let Some(existing) = ctx.runtime_queries().managed_run(&run_id).await? {
-            if independent.is_some()
-                && content_digest(&existing.request)? != content_digest(&request)?
+        let existing = ctx.runtime_queries().managed_run(&run_id).await?;
+        if let Some(existing) = &existing
+            && independent.is_some()
+            && content_digest(&existing.request)? != content_digest(&request)?
+        {
+            return Err(EvalError::Conflict(
+                "retained case run request differs from its authority binding".into(),
+            ));
+        }
+        let _admitted = if existing.is_none() {
+            if independent.is_some_and(|(_, deadline, _, _)| deadline <= crate::case_host::now_ms())
             {
-                return Err(EvalError::Conflict(
-                    "retained case run request differs from its authority binding".into(),
-                ));
-            }
-            ctx.wake().notify_one();
-        } else {
-            if independent.is_some_and(|(_, deadline, _)| deadline <= crate::case_host::now_ms()) {
                 return Err(EvalError::Invalid(
                     "case Host deadline expired before admission".into(),
                 ));
             }
-            let compiled_program = effective_compiled.program(program)?;
-            let _admitted = ctx.admit_program(compiled_program).await?;
+            Some(
+                ctx.admit_program(effective_compiled.program(program)?)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        if let Some((identity, _, _, parent_root)) = independent {
+            let identity = identity.clone();
+            let parent_root = parent_root.to_path_buf();
+            let request_digest = content_digest(&request)?;
+            let already_admitted = existing.is_some();
+            tokio::task::spawn_blocking(move || {
+                crate::case_host::admission_intent::fence_dispatch(
+                    &parent_root,
+                    &identity,
+                    &request_digest,
+                    already_admitted,
+                )
+            })
+            .await
+            .map_err(|e| EvalError::Unavailable(format!("case dispatch fence task: {e}")))??;
+        }
+        if existing.is_none() {
             ctx.supervisor()
                 .submit_managed(request, effective_compiled)
                 .await?;
-            ctx.wake().notify_one();
         }
+        ctx.wake().notify_one();
+        drop(_admitted);
 
         let timeout = Duration::from_millis(
             independent
-                .map(|(_, deadline, _)| deadline.saturating_sub(crate::case_host::now_ms()))
+                .map(|(_, deadline, _, _)| deadline.saturating_sub(crate::case_host::now_ms()))
                 .unwrap_or_else(|| case.timeout_ms.unwrap_or(options.default_timeout_ms)),
         );
         let started = Instant::now();
@@ -1750,7 +1852,7 @@ impl EvalEngine {
                 Some(crate::read_fallback::verify(ctx.history(), &run_id, contract).await?);
         }
         let timed_out = wait_outcome.timed_out
-            || independent.is_some_and(|(_, deadline, _)| {
+            || independent.is_some_and(|(_, deadline, _, _)| {
                 trace.last_event_ms.is_none_or(|last| last > deadline)
             });
         Ok(CaseRunObservation {
@@ -2542,7 +2644,7 @@ async fn rebind_compiled_workspace(
     Ok(Some(rebound))
 }
 
-fn rebind_document_workspace(document: &mut SystemDocument, ws_root: &str) -> Result<bool> {
+pub fn rebind_document_workspace(document: &mut SystemDocument, ws_root: &str) -> Result<bool> {
     let mut count = 0usize;
     let mut changed = false;
     for module in &mut document.modules {

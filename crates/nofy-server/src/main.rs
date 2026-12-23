@@ -77,6 +77,22 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Execute an exported locked deployment in an independent retained fixture
+    /// without importing its original machine-local workspace into this Host.
+    CaseHostEvaluate {
+        #[arg(long)]
+        profile_file: PathBuf,
+        #[arg(long)]
+        deployment: PathBuf,
+        #[arg(long)]
+        case_file: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        trial: String,
+        #[arg(long)]
+        program: String,
+    },
     /// Capture or sign deterministic runtime dependency images.
     Image {
         #[command(subcommand)]
@@ -194,8 +210,132 @@ async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Erro
             println!("{}", provider.profile());
             Ok(())
         }
+        Some(Command::CaseHostEvaluate {
+            profile_file,
+            deployment,
+            case_file,
+            state_dir,
+            trial,
+            program,
+        }) => {
+            run_locked_case(
+                profile_file,
+                deployment,
+                case_file,
+                state_dir,
+                trial,
+                program,
+            )
+            .await
+        }
         None => run_server(cli.serve).await,
     }
+}
+
+async fn run_locked_case(
+    profile_file: PathBuf,
+    deployment: PathBuf,
+    case_file: PathBuf,
+    state_dir: PathBuf,
+    trial: String,
+    program: String,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use nofy_agent_eval::{EvalCaseSpec, EvalEngine};
+    use nofy_agent_host::{auth::Scope, loader::deployment::DeploymentFile};
+    use nofy_agent_runtime::system::SystemFile;
+    use nofy_server::case_host::config::CaseHostFile;
+    use std::{collections::BTreeSet, io::Read, path::Path};
+    fn bounded(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+        let file = nofy_fs::path::open_no_follow_nonblocking(
+            std::fs::OpenOptions::new().read(true),
+            path,
+        )?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "standalone input must be a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "standalone input exceeds bound",
+            ));
+        }
+        Ok(bytes)
+    }
+    let profile: CaseHostFile = serde_json::from_slice(&bounded(&profile_file, 4 * 1024 * 1024)?)?;
+    let case: EvalCaseSpec = serde_json::from_slice(&bounded(&case_file, 32 * 1024 * 1024)?)?;
+    let deployment = DeploymentFile::from_json(&bounded(&deployment, 32 * 1024 * 1024)?)?;
+    if !deployment.runtime_sources.is_empty() {
+        return Err("standalone case does not grant external runtime acquisition".into());
+    }
+    let SystemFile::Locked(bundle) = deployment.system else {
+        return Err("standalone case requires a locked exported release".into());
+    };
+    let state = state_dir.canonicalize().or_else(|_| {
+        nofy_fs::private::ensure_private_dir(&state_dir)?;
+        state_dir.canonicalize()
+    })?;
+    let provider = Arc::new(profile.into_provider(state.join("eval").join("case-hosts"))?);
+    let auth = Authorizer::new(vec![(
+        format!("case-local-{}", uuid::Uuid::new_v4().simple()),
+        BTreeSet::from([Scope::Read]),
+    )])?;
+    let mut builder = ServerBuilder::new(&state, auth).with_session_titles(false);
+    if let Some(helper) = assembly::locate_daemon_helper() {
+        builder = builder.with_loader_helper(helper);
+    }
+    let host = builder.build().await?;
+    if host
+        .control()
+        .inspect()
+        .await?
+        .is_some_and(|v| !v.data.publications.is_empty())
+    {
+        return Err("standalone case requires a scoring Host without imported releases".into());
+    }
+    let engine = EvalEngine::open(host.state_dir())?.with_case_host_provider(provider.clone());
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let ctx = host.context();
+    let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await });
+    let result = engine
+        .evaluate_locked_case(
+            &ctx,
+            provider.profile(),
+            &trial,
+            &bundle,
+            &program,
+            &case,
+            &stop,
+        )
+        .await;
+    stop.cancel();
+    worker.await??;
+    let result = result?;
+    if nofy_sandbox::platform_supported() && result.passed {
+        // This command owns a non-listening, dedicated scoring authority.
+        // Ask the idle helpers to stop without forcing any retained work.
+        ctx.loader().daemon.shutdown_daemon(false).await?;
+        if let Some(evidence) = &result.case_evidence {
+            let child = state
+                .join("eval")
+                .join("case-hosts")
+                .join(&evidence.authority)
+                .join("host");
+            nofy_sandbox::DaemonClient::open_for_state_dir(&child)?
+                .shutdown_daemon(false)
+                .await?;
+        }
+    }
+    println!("{}", serde_json::to_string(&result)?);
+    if !result.passed {
+        return Err("standalone case failed verification".into());
+    }
+    Ok(())
 }
 
 async fn run_dev_proxy(

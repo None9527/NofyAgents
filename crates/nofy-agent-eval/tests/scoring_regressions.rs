@@ -324,3 +324,48 @@ async fn only_the_root_receipt_decides_the_answer_but_all_descendants_contribute
         assert_eq!(result.passed, parent_final == "approved-value");
     }
 }
+
+#[test]
+fn improvement_requires_pass_gain_or_complete_evidenced_token_savings() {
+    let cases = [case("one".into()), case("two".into())];
+    let thresholds = EvalThresholds {
+        min_pass_rate: Some(1.0),
+        min_token_savings_if_equal_pass: Some(0.1),
+        ..Default::default()
+    };
+    let evaluate = |candidate: &BTreeMap<String, CaseExecutionResult>,
+                    baseline: Option<&BTreeMap<String, CaseExecutionResult>>| {
+        evaluate_ab_gate(
+            "or".into(),
+            EvalStage::Completed,
+            EvalSubject::default(),
+            &cases,
+            candidate,
+            baseline,
+            false,
+            &thresholds,
+        )
+        .unwrap()
+        .0
+        .verdict
+    };
+    let mut base = arm(&cases, "done", 0);
+    let mut cand = arm(&cases, "done", 0);
+    for r in base.values_mut() {
+        r.usage_evidence_complete = true;
+        r.metrics.confirmed_input_tokens = 100;
+        r.metrics.total_confirmed_tokens = 100;
+    }
+    for r in cand.values_mut() {
+        r.usage_evidence_complete = true;
+        r.metrics.confirmed_input_tokens = 80;
+        r.metrics.total_confirmed_tokens = 80;
+    }
+    assert_eq!(evaluate(&cand, Some(&base)), EvalVerdict::Passed);
+    cand.get_mut("one").unwrap().usage_evidence_complete = false;
+    assert_eq!(evaluate(&cand, Some(&base)), EvalVerdict::Rejected);
+    assert_eq!(evaluate(&cand, None), EvalVerdict::Rejected);
+    let worse = arm(&cases, "wrong", 0);
+    assert_eq!(evaluate(&cand, Some(&worse)), EvalVerdict::Passed);
+    assert_eq!(evaluate(&worse, Some(&base)), EvalVerdict::Rejected);
+}

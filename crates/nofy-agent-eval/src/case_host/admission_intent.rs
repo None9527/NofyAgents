@@ -1,0 +1,204 @@
+//! Parent-owned admission fence. Persist after child binding but before the
+//! first managed run can be submitted. An entirely lost child authority must
+//! not be mistaken for an unstarted attempt on parent recovery.
+use super::CaseEvidenceLocation;
+use crate::{EvalError, Result, verifier::PreparedWorkspace};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseAdmissionIntent {
+    pub evidence: CaseEvidenceLocation,
+    pub effective_release: String,
+    pub deadline_unix_ms: u64,
+    pub workspace: Option<(PathBuf, String)>,
+}
+impl CaseAdmissionIntent {
+    pub fn bound(
+        evidence: CaseEvidenceLocation,
+        effective_release: String,
+        deadline_unix_ms: u64,
+        workspace: Option<&PreparedWorkspace>,
+    ) -> Result<Self> {
+        let workspace = workspace
+            .map(|w| -> Result<_> {
+                Ok((
+                    w.root().to_path_buf(),
+                    w.durable_identity()
+                        .ok_or_else(|| EvalError::Invalid("case workspace not durable".into()))?
+                        .to_owned(),
+                ))
+            })
+            .transpose()?;
+        Ok(Self {
+            evidence,
+            effective_release,
+            deadline_unix_ms,
+            workspace,
+        })
+    }
+}
+fn unavailable(e: impl std::fmt::Display) -> EvalError {
+    EvalError::Unavailable(format!("case admission intent: {e}"))
+}
+
+fn directory(parent_state: &Path) -> PathBuf {
+    parent_state.join("eval").join("case-admission-intents")
+}
+
+fn receipt_path(dir: &Path, evidence: &CaseEvidenceLocation) -> Result<PathBuf> {
+    let a = &evidence.authority;
+    if a.len() != 64
+        || !a
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(EvalError::Invalid(
+            "case admission authority digest invalid".into(),
+        ));
+    }
+    Ok(dir.join(format!("{a}.json")))
+}
+fn read(path: &Path) -> Result<Option<CaseAdmissionIntent>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(EvalError::Invalid(
+                "case admission intent not regular".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unavailable(e)),
+    }
+    let file = nofy_fs::path::open_no_follow(fs::OpenOptions::new().read(true), path)
+        .map_err(unavailable)?;
+    nofy_fs::private::verify_private_open_file(&file, path).map_err(unavailable)?;
+    let mut data = Vec::new();
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(unavailable)?;
+    if data.len() > 64 * 1024 {
+        return Err(EvalError::Invalid("case admission intent too large".into()));
+    }
+    serde_json::from_slice(&data).map(Some).map_err(unavailable)
+}
+pub(crate) fn lookup(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+) -> Result<Option<CaseAdmissionIntent>> {
+    let dir = directory(parent_state);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unavailable(e)),
+        Ok(_) => {}
+    }
+    let _guard = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let intent = read(&receipt_path(&dir, evidence)?)?;
+    if intent.as_ref().is_some_and(|i| i.evidence != *evidence) {
+        return Err(EvalError::Conflict(
+            "case admission intent identity changed".into(),
+        ));
+    }
+    Ok(intent)
+}
+pub(crate) fn persist(parent_state: &Path, intent: &CaseAdmissionIntent) -> Result<()> {
+    let dir = directory(parent_state);
+    let _guard = nofy_fs::private::ensure_private_dir(&dir).map_err(unavailable)?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| EvalError::Invalid("case admission intent parent missing".into()))?;
+    nofy_fs::durable::sync_directory(parent).map_err(unavailable)?;
+    let path = receipt_path(&dir, &intent.evidence)?;
+    if let Some(existing) = read(&path)? {
+        if existing != *intent {
+            return Err(EvalError::Conflict(
+                "case admission intent binding changed".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(unavailable)?;
+    serde_json::to_writer(&mut file, intent).map_err(unavailable)?;
+    file.flush().map_err(unavailable)?;
+    file.as_file().sync_all().map_err(unavailable)?;
+    nofy_fs::durable::persist_new_file(file, &path).map_err(unavailable)?;
+    nofy_fs::durable::sync_directory(&dir).map_err(unavailable)
+}
+
+/// Persist the exact managed request before attempting submission. If the
+/// marker survives but the managed record does not, the effect is unknown,
+/// not an invitation to dispatch again.
+pub(crate) fn fence_dispatch(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+    request_digest: &str,
+    already_admitted: bool,
+) -> Result<()> {
+    let dir = directory(parent_state);
+    let _guard = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let path = receipt_path(&dir, evidence)?.with_extension("dispatch");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(EvalError::Invalid(
+                    "case dispatch marker not regular".into(),
+                ));
+            }
+            let file = nofy_fs::path::open_no_follow(fs::OpenOptions::new().read(true), &path)
+                .map_err(unavailable)?;
+            nofy_fs::private::verify_private_open_file(&file, &path).map_err(unavailable)?;
+            let mut bytes = Vec::new();
+            file.take(65).read_to_end(&mut bytes).map_err(unavailable)?;
+            if bytes != request_digest.as_bytes() {
+                return Err(EvalError::Conflict(
+                    "case dispatch request identity changed".into(),
+                ));
+            }
+            if !already_admitted {
+                return Err(EvalError::Conflict(
+                    "retained case dispatch has unknown or missing managed receipt".into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unavailable(e)),
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(unavailable)?;
+    file.write_all(request_digest.as_bytes())
+        .map_err(unavailable)?;
+    file.flush().map_err(unavailable)?;
+    file.as_file().sync_all().map_err(unavailable)?;
+    nofy_fs::durable::persist_new_file(file, &path).map_err(unavailable)?;
+    nofy_fs::durable::sync_directory(&dir).map_err(unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dispatch_marker_never_repeats_missing_managed_receipt() {
+        let d = tempfile::tempdir().unwrap();
+        let eval = d.path().join("eval");
+        nofy_fs::private::ensure_private_dir(&eval).unwrap();
+        let evidence = CaseEvidenceLocation {
+            profile: "a".repeat(64),
+            authority: "b".repeat(64),
+            release: "c".repeat(64),
+        };
+        let intent =
+            CaseAdmissionIntent::bound(evidence.clone(), "d".repeat(64), 123, None).unwrap();
+        assert!(lookup(d.path(), &evidence).unwrap().is_none());
+        persist(d.path(), &intent).unwrap();
+        assert_eq!(lookup(d.path(), &evidence).unwrap(), Some(intent));
+        fence_dispatch(d.path(), &evidence, &"e".repeat(64), false).unwrap();
+        assert!(fence_dispatch(d.path(), &evidence, &"e".repeat(64), false).is_err());
+        assert!(fence_dispatch(d.path(), &evidence, &"f".repeat(64), true).is_err());
+        fence_dispatch(d.path(), &evidence, &"e".repeat(64), true).unwrap();
+    }
+}

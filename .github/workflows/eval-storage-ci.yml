@@ -112,6 +112,10 @@ jobs:
           NOFY_TEST_CASE_HOST_MYSQL_RUNTIME_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_case_host_runtime?ssl-mode=required
           NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_case_host_eval?ssl-mode=required
         run: cargo test --locked -p nofy-server --all-features --test kernel_sdk -- --include-ignored --test-threads=1
+      - name: Build standalone daemon and CLI for real leaf crash recovery
+        run: cargo build --locked -p nofy-server -p nofy-cli -p nofy-sandbox
+      - name: Verify no duplicate independent leaf effects across owned nofyd SIGKILL
+        run: python3 scripts/run-leaf-case-recovery.py --nofyd-bin target/debug/nofyd --nofy-bin target/debug/nofy --out "$RUNNER_TEMP/nofy-leaf-recovery.json"
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
       - name: Run real PostgreSQL and MySQL contract cases

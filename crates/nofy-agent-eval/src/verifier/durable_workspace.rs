@@ -112,14 +112,19 @@ impl PreparedWorkspace {
                 }
                 let root = authority.join(&receipt.workspace);
                 // Never recreate a missing, changed, or redirected admitted root.
-                let meta = fs::symlink_metadata(&root).map_err(unavailable)?;
+                let meta = fs::symlink_metadata(&root).map_err(|e| {
+                    EvalError::Conflict(format!(
+                        "retained workspace root missing or unreadable: {e}"
+                    ))
+                })?;
                 if !meta.is_dir() || meta.file_type().is_symlink() {
                     return Err(EvalError::Invalid(
                         "workspace root missing or not a directory".into(),
                     ));
                 }
-                let _root_guard =
-                    nofy_fs::private::verify_private_dir(&root).map_err(unavailable)?;
+                let _root_guard = nofy_fs::private::verify_private_dir(&root).map_err(|e| {
+                    EvalError::Conflict(format!("retained workspace root is not private: {e}"))
+                })?;
                 let canonical = fs::canonicalize(&root).map_err(unavailable)?;
                 if canonical != root || !canonical.is_dir() {
                     return Err(EvalError::Invalid("workspace root redirected".into()));

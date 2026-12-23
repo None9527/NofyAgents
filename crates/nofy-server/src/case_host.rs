@@ -1,7 +1,9 @@
 //! Standard independent Eval Host provider. The caller supplies a versioned
 //! trusted blueprint, not a clone of the parent's compiled registry or stores.
 pub mod config;
+pub mod leaf_process;
 use crate::ServerBuilder;
+use leaf_process::LeafBoundary;
 use nofy_agent_eval::{
     CaseEvidenceLocation, CaseHostLease, CaseHostProvider, CaseHostRequest, EvalError,
     case_host::now_ms, verifier::PreparedWorkspace,
@@ -44,9 +46,11 @@ pub struct IndependentCaseBlueprint {
     pub pinned_module_digests: BTreeSet<String>,
     #[serde(default)]
     pub allow_prompt_changes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_process: Option<leaf_process::LeafProcessGrant>,
 }
 
-/// An operator-owned environment, currently limited to in-process workloads.
+/// An operator-owned environment; processes require an explicit leaf grant.
 /// All executable module definitions are exact pins except pure static prompts.
 /// No parent credential authority or authoring registry is inherited.
 pub struct IndependentCaseHostProvider {
@@ -71,6 +75,15 @@ struct Manifest {
 struct WorkspaceBinding {
     receipt: String,
     path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EffectiveBinding {
+    source: String,
+    effective: String,
+    profile: String,
+    workspace: WorkspaceBinding,
 }
 
 fn workspace_binding(
@@ -117,7 +130,15 @@ impl IndependentCaseHostProvider {
                 "invalid independent case Host blueprint".into(),
             ));
         }
+        if let Some(grant) = &blueprint.leaf_process {
+            grant.validate()?;
+        }
         let child_profiles = setup.evolution_profiles();
+        if blueprint.leaf_process.is_some() && !child_profiles.is_empty() {
+            return Err(EvalError::Invalid(
+                "leaf process profiles cannot mount authoring evolution profiles".into(),
+            ));
+        }
         if child_profiles.iter().any(|p| p.case_host.is_some()) {
             return Err(EvalError::Invalid(
                 "nested independent case Hosts are not enabled".into(),
@@ -154,7 +175,15 @@ impl IndependentCaseHostProvider {
 }
 
 impl IndependentCaseBlueprint {
-    fn validate_modules(&self, mut stack: Vec<ModuleDefinition>) -> nofy_agent_eval::Result<()> {
+    fn validate_modules(&self, stack: Vec<ModuleDefinition>) -> nofy_agent_eval::Result<()> {
+        self.validate_modules_at(stack, None)
+    }
+
+    pub(crate) fn validate_modules_at(
+        &self,
+        mut stack: Vec<ModuleDefinition>,
+        boundary: Option<&LeafBoundary>,
+    ) -> nofy_agent_eval::Result<()> {
         let mut count = 0;
         while let Some(module) = stack.pop() {
             count += 1;
@@ -163,7 +192,16 @@ impl IndependentCaseBlueprint {
                     "independent case module traversal limit".into(),
                 ));
             }
-            if matches!(
+            let digest = content_digest(&module)?;
+            if !(self.pinned_module_digests.contains(&digest)
+                || (self.allow_prompt_changes && module.factory == "prompt.static"))
+            {
+                return Err(EvalError::Invalid(format!(
+                    "ungranted case module: {}",
+                    module.reference.id
+                )));
+            }
+            let restricted = matches!(
                 module.factory.as_str(),
                 "resource.directory"
                     | "binding.cwd"
@@ -178,20 +216,21 @@ impl IndependentCaseBlueprint {
                 || module.factory.starts_with("resource.mcp")
                 || module.factory.starts_with("tool.http")
                 || module.factory.starts_with("tool.mcp")
-                || (module.factory == "resource.artifact" && module.config.get("bundle").is_none())
+                || (module.factory == "resource.artifact" && module.config.get("bundle").is_none());
+            if restricted
+                && match &self.leaf_process {
+                    Some(grant) => !grant.permits_effect(&module, boundary)?,
+                    None => true,
+                }
             {
                 return Err(EvalError::Invalid("independent case Host does not grant workspace/process/dynamic assembly resources".into()));
             }
-            let digest = content_digest(&module)?;
-            if !(self.pinned_module_digests.contains(&digest)
-                || (self.allow_prompt_changes && module.factory == "prompt.static"))
-            {
-                return Err(EvalError::Invalid(format!(
-                    "ungranted case module: {}",
-                    module.reference.id
-                )));
-            }
             if module.factory == "tool.kernel_sdk" {
+                if self.leaf_process.is_some() {
+                    return Err(EvalError::Invalid(
+                        "leaf process authority does not grant kernel SDK authoring".into(),
+                    ));
+                }
                 let config: crate::extensions::kernel_sdk::KernelSdkConfig =
                     serde_json::from_value(module.config.clone()).map_err(io_err)?;
                 // An authoring-enabled candidate must have explicit scoped targets;
@@ -241,7 +280,7 @@ impl IndependentCaseBlueprint {
 
 /// Revalidate every program admitted inside a case Host, including programs
 /// built by the optimizer and later evaluated by its fixture-local EvalEngine.
-pub(crate) struct CaseAuthorityAdmission(pub IndependentCaseBlueprint);
+pub(crate) struct CaseAuthorityAdmission(pub IndependentCaseBlueprint, pub Option<LeafBoundary>);
 #[async_trait::async_trait]
 impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
     fn name(&self) -> &'static str {
@@ -271,7 +310,7 @@ impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
                 _ => {}
             }
             self.0
-                .validate_modules(definitions)
+                .validate_modules_at(definitions, self.1.as_ref())
                 .map_err(EvalError::into_host_error)?;
         }
         Ok(None)
@@ -327,6 +366,18 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         Ok(())
     }
     async fn open(&self, request: CaseHostRequest) -> nofy_agent_eval::Result<CaseHostLease> {
+        if self.blueprint.leaf_process.is_some() {
+            if request.workspace().is_none() || request.protected_parent_root().is_none() {
+                return Err(EvalError::Invalid(
+                    "leaf process case requires retained fixture and protected parent root".into(),
+                ));
+            }
+            if !nofy_sandbox::platform_supported() {
+                return Err(EvalError::IsolationUnavailable(
+                    "leaf process sandbox requires Linux isolation".into(),
+                ));
+            }
+        }
         self.validate_profile(&request.evidence().profile)?;
         self.validate_bundle(request.bundle())?;
         if request.evidence().release != request.bundle().digest
@@ -340,12 +391,19 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         let evidence = request.evidence().clone();
         let timeout = request.timeout_ms();
         let fixture = request.workspace().cloned();
+        let protected_parent = request.protected_parent_root().map(Path::to_path_buf);
+        let expected_admission = request.expected_admission().cloned();
+        let require_retained = expected_admission.is_some();
         let (path, manifest, guard, workspace) =
             tokio::task::spawn_blocking(move || -> nofy_agent_eval::Result<_> {
-                let root_guard = nofy_fs::private::ensure_private_dir(&root).map_err(io_err)?;
+                let root_guard = if require_retained {
+                    nofy_fs::private::verify_private_dir(&root).map_err(|e| EvalError::Conflict(format!("retained case root missing or untrusted: {e}")))?
+                } else { nofy_fs::private::ensure_private_dir(&root).map_err(io_err)? };
                 let root = std::fs::canonicalize(root).map_err(io_err)?;
                 let path = root.join(&evidence.authority);
-                let case_guard = nofy_fs::private::ensure_private_dir(&path).map_err(io_err)?;
+                let case_guard = if require_retained {
+                    nofy_fs::private::verify_private_dir(&path).map_err(|e| EvalError::Conflict(format!("retained case authority missing or untrusted: {e}")))?
+                } else { nofy_fs::private::ensure_private_dir(&path).map_err(io_err)? };
                 nofy_fs::durable::sync_directory(&root).map_err(io_err)?;
                 let lock = nofy_fs::private::open_private_lock_file(&path.join("case.lock"))
                     .map_err(io_err)?;
@@ -370,7 +428,7 @@ impl CaseHostProvider for IndependentCaseHostProvider {
                 } else {
                     // No workspace or run may be admitted before this immutable
                     // binding is committed. A lost manifest is not a fresh case.
-                    if !matches!(std::fs::symlink_metadata(path.join("host")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    if require_retained || !matches!(std::fs::symlink_metadata(path.join("host")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                         return Err(EvalError::Conflict("case Host manifest missing".into()));
                     }
                     let deadline_unix_ms = now_ms().saturating_add(timeout);
@@ -391,6 +449,37 @@ impl CaseHostProvider for IndependentCaseHostProvider {
             .await
             .map_err(io_err)??;
 
+        if require_retained {
+            nofy_fs::private::verify_private_dir(&path.join("host")).map_err(|e| {
+                EvalError::Conflict(format!("retained case Host missing or untrusted: {e}"))
+            })?;
+        }
+        let source = request.into_bundle();
+        let boundary = if self.blueprint.leaf_process.is_some() {
+            let workspace = workspace
+                .as_ref()
+                .ok_or_else(|| EvalError::Invalid("leaf workspace missing".into()))?;
+            let parent = protected_parent
+                .ok_or_else(|| EvalError::Invalid("leaf protected parent missing".into()))?;
+            let parent = std::fs::canonicalize(parent).map_err(io_err)?;
+            let case_root = path
+                .parent()
+                .ok_or_else(|| EvalError::Invalid("leaf case root missing".into()))?
+                .to_path_buf();
+            Some(LeafBoundary {
+                workspace: workspace.root().to_path_buf(),
+                protected_roots: vec![parent, case_root],
+            })
+        } else {
+            None
+        };
+        let (derived, executable_policy) = if let Some(boundary) = &boundary {
+            let (document, policy) = leaf_process::derive(&source, &self.blueprint, boundary)?;
+            (Some(document), policy)
+        } else {
+            (None, self.blueprint.clone())
+        };
+
         // No listener and no credential provider; no parent-scoped authorizer.
         // The random setup key is never handed to the candidate.
         let auth = Authorizer::new(vec![(
@@ -400,11 +489,81 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         let mut builder = ServerBuilder::new(path.join("host"), auth)
             .with_session_titles(false)
             .with_evolution_profiles(self.child_profiles.clone())
-            .with_case_authority_admission(self.blueprint.clone());
+            .with_case_authority_admission(CaseAuthorityAdmission(
+                executable_policy.clone(),
+                boundary.clone(),
+            ));
+        if let Some(grant) = &self.blueprint.leaf_process {
+            builder = builder.with_loader_helper(grant.helper_path.clone());
+        }
         if let Some(registry) = self.setup.registry()? {
             builder = builder.with_registry(registry);
         }
         let host = builder.build().await?;
+        if let Some(grant) = &self.blueprint.leaf_process
+            && host.loader().daemon.helper_digest() != Some(grant.helper_digest.as_str())
+        {
+            return Err(EvalError::Conflict(
+                "leaf sandbox helper content identity changed".into(),
+            ));
+        }
+        let effective = if let (Some(document), Some(boundary)) = (derived, boundary.as_ref()) {
+            let bundle = host.control().prepare_async(document).await?.bundle;
+            leaf_process::verify_rebound_lock(&source, &bundle, &executable_policy, boundary)?;
+            let binding = EffectiveBinding {
+                source: source.digest.clone(),
+                effective: bundle.digest.clone(),
+                workspace: manifest
+                    .workspace
+                    .clone()
+                    .ok_or_else(|| EvalError::Invalid("leaf workspace manifest missing".into()))?,
+                profile: self.profile.clone(),
+            };
+            let receipt_path = path.join("effective.json");
+            let read_path = receipt_path.clone();
+            let receipt =
+                tokio::task::spawn_blocking(move || read_receipt::<EffectiveBinding>(&read_path))
+                    .await
+                    .map_err(io_err)??;
+            if let Some(receipt) = receipt {
+                if receipt != binding {
+                    return Err(EvalError::Conflict(
+                        "leaf effective release binding changed".into(),
+                    ));
+                }
+            } else {
+                if require_retained
+                    || host
+                        .control()
+                        .inspect()
+                        .await?
+                        .is_some_and(|v| !v.data.publications.is_empty())
+                {
+                    return Err(EvalError::Conflict(
+                        "leaf effective binding missing after publication".into(),
+                    ));
+                }
+                tokio::task::spawn_blocking(move || write_receipt(&receipt_path, &binding))
+                    .await
+                    .map_err(io_err)??;
+            }
+            Some(bundle)
+        } else {
+            None
+        };
+        if let Some(expected) = expected_admission {
+            let actual = nofy_agent_eval::case_host::admission_intent::CaseAdmissionIntent::bound(
+                manifest.evidence.clone(),
+                effective.as_ref().unwrap_or(&source).digest.clone(),
+                manifest.deadline_unix_ms,
+                workspace.as_ref(),
+            )?;
+            if expected != actual {
+                return Err(EvalError::Conflict(
+                    "retained case does not match parent admission intent".into(),
+                ));
+            }
+        }
         let setup_receipt = path.join("seeded.json");
         let seed_receipt_path = setup_receipt.clone();
         let seed_receipt =
@@ -416,6 +575,11 @@ impl CaseHostProvider for IndependentCaseHostProvider {
                 return Err(EvalError::Invalid("case seed identity changed".into()));
             }
         } else {
+            if require_retained {
+                return Err(EvalError::Conflict(
+                    "retained case setup receipt missing".into(),
+                ));
+            }
             self.setup.seed(&host).await?;
             let receipt = self.profile.clone();
             tokio::task::spawn_blocking(move || write_receipt(&setup_receipt, &receipt))
@@ -424,19 +588,22 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         }
         // Import exact bundle through the ordinary child ControlPlane. Restoring
         // it against child registry is mandatory; there is no parent fallback.
-        host.control().import(request.into_bundle()).await?;
+        host.control()
+            .import(effective.as_ref().unwrap_or(&source).clone())
+            .await?;
         let child_root = host.state_dir().to_path_buf();
         let child_eval =
             tokio::task::spawn_blocking(move || nofy_agent_eval::EvalStore::open(&child_root))
                 .await
                 .map_err(io_err)??;
-        CaseHostLease::start(
+        CaseHostLease::start_bound(
             host,
             manifest.evidence,
             manifest.deadline_unix_ms,
             child_eval,
             Box::new(guard),
             workspace,
+            effective,
         )
     }
 }
@@ -467,9 +634,89 @@ mod tests {
                 .map(|module| content_digest(module).unwrap())
                 .collect(),
             allow_prompt_changes: false,
+            leaf_process: None,
         };
         assert!(policy.validate_modules(vec![direct]).is_err());
         assert!(policy.validate_modules(vec![external]).is_err());
         assert!(policy.validate_modules(vec![source]).is_ok());
+    }
+
+    #[test]
+    fn leaf_grant_never_admits_parent_paths_or_other_effects_even_when_pinned() {
+        let d = tempfile::tempdir().unwrap();
+        let protected = d.path().canonicalize().unwrap();
+        let workspace = protected.join("workspace");
+        let source_path = protected.join("original");
+        let module = |factory: &str, config: serde_json::Value| -> ModuleDefinition {
+            serde_json::from_value(json!({"reference":{"id":factory,"version":"1"},
+                "factory":factory,"config":config}))
+            .unwrap()
+        };
+        let original = module(
+            "resource.directory",
+            json!({"path":source_path,"access":"read_write"}),
+        );
+        let effective = module(
+            "resource.directory",
+            json!({"path":workspace,"access":"read_write"}),
+        );
+        let sdk = module("tool.kernel_sdk", json!({}));
+        let tree = module("resource.process_sandbox", json!({"processes":"tree"}));
+        let single = module("resource.process_sandbox", json!({"processes":"single"}));
+        let runtime = module(
+            "resource.process_local",
+            json!({"executable":protected.join("python"),"paths":[{"path":protected,"execute":true}]}),
+        );
+        let policy = IndependentCaseBlueprint {
+            pinned_module_digests: [&original, &effective, &sdk, &tree, &single, &runtime]
+                .into_iter()
+                .map(|m| content_digest(m).unwrap())
+                .collect(),
+            allow_prompt_changes: false,
+            leaf_process: Some(leaf_process::LeafProcessGrant {
+                helper_path: protected.join("helper"),
+                helper_digest: "a".repeat(64),
+                runtime_mounts: vec![leaf_process::RuntimeMountGrant {
+                    path: protected.clone(),
+                    canonical_path: protected.clone(),
+                    execute: true,
+                }],
+            }),
+        };
+        let boundary = LeafBoundary {
+            workspace,
+            protected_roots: vec![protected],
+        };
+        assert!(policy.validate_modules(vec![original.clone()]).is_ok());
+        assert!(
+            policy
+                .validate_modules_at(vec![original], Some(&boundary))
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_modules_at(vec![effective], Some(&boundary))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_modules_at(vec![sdk], Some(&boundary))
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_modules_at(vec![tree], Some(&boundary))
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_modules_at(vec![single], Some(&boundary))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_modules_at(vec![runtime], Some(&boundary))
+                .is_err()
+        );
     }
 }

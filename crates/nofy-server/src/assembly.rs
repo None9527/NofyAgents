@@ -25,7 +25,7 @@ pub struct ServerOptions {
     pub eval_backend: Option<Arc<dyn EvalPersistence>>,
     pub evolution_profiles: Vec<EvolutionProfile>,
     pub case_host_provider: Option<Arc<dyn CaseHostProvider>>,
-    case_authority: Option<crate::case_host::IndependentCaseBlueprint>,
+    case_authority: Option<crate::case_host::CaseAuthorityAdmission>,
     #[cfg(feature = "network-runtime-storage")]
     runtime_database: Option<zeroize::Zeroizing<String>>,
 }
@@ -118,7 +118,7 @@ impl ServerBuilder {
 
     pub(crate) fn with_case_authority_admission(
         mut self,
-        blueprint: crate::case_host::IndependentCaseBlueprint,
+        blueprint: crate::case_host::CaseAuthorityAdmission,
     ) -> Self {
         self.options.case_authority = Some(blueprint);
         self
@@ -224,7 +224,7 @@ impl ServerBuilder {
             .with_extension(eval_gate_ext)
             .with_extension(kernel_sdk_ext);
         if let Some(blueprint) = self.options.case_authority {
-            builder = builder.with_extension(crate::case_host::CaseAuthorityAdmission(blueprint));
+            builder = builder.with_extension(blueprint);
         }
         if self.options.enable_session_titles {
             builder = builder.with_extension(SessionTitleExtension::new());

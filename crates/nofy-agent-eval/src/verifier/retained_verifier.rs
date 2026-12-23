@@ -110,7 +110,7 @@ fn decide(dir: &Path, identity: String, timeout_ms: u64) -> Result<Decision> {
             publish(&started_path, &started)?;
             Ok(Decision::Dispatch(started))
         }
-        (Some(started), None) if started.identity == identity => Err(EvalError::Unavailable(
+        (Some(started), None) if started.identity == identity => Err(EvalError::Conflict(
             "retained verifier dispatch outcome unknown; a new explicit case attempt is required"
                 .into(),
         )),

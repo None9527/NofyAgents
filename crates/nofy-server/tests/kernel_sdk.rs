@@ -2675,6 +2675,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
             IndependentCaseBlueprint {
                 pinned_module_digests: pins,
                 allow_prompt_changes: true,
+                leaf_process: None,
             },
             setup.clone(),
         )
@@ -3120,6 +3121,332 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
     std::fs::rename(&workspace_root, workspace_root.with_extension("lost")).unwrap();
     assert!(provider.open(request).await.is_err());
     assert!(!workspace_root.exists());
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+// True process execution, not a test-side workspace mutation. The parent
+// evaluator replays the completed child run and independently verifies bytes.
+#[tokio::test]
+#[ignore = "requires installed confined process runtime and Python on Linux"]
+async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
+    use nofy_agent_eval::{CaseHostProvider, CaseHostRequest, EvalCaseSpec};
+    use nofy_agent_runtime::{
+        supervisor::jobs::ManagedRunRequest,
+        system::{SystemDocument, content_digest},
+    };
+    use nofy_server::case_host::{
+        CaseHostSetup, IndependentCaseBlueprint, IndependentCaseHostProvider,
+        leaf_process::{LeafProcessGrant, RuntimeMountGrant},
+    };
+    struct LeafSetup;
+    #[async_trait::async_trait]
+    impl CaseHostSetup for LeafSetup {
+        fn identity(&self) -> &str {
+            "leaf-process-test/v1"
+        }
+    }
+    let parent_dir = private_tempdir();
+    let original = private_tempdir();
+    let original_marker = original.path().join("source.txt");
+    std::fs::write(&original_marker, "parent-original").unwrap();
+    let root = parent_dir.path().ancestors().last().unwrap();
+    let executable = root.join("usr").join("bin").join("python3");
+    if !nofy_sandbox::platform_supported() {
+        let placeholder = root.join("runtime");
+        let provider = IndependentCaseHostProvider::new(
+            parent_dir.path().join("cases"),
+            IndependentCaseBlueprint {
+                pinned_module_digests: Default::default(),
+                allow_prompt_changes: false,
+                leaf_process: Some(LeafProcessGrant {
+                    helper_path: placeholder.clone(),
+                    helper_digest: "a".repeat(64),
+                    runtime_mounts: vec![RuntimeMountGrant {
+                        path: placeholder.clone(),
+                        canonical_path: placeholder,
+                        execute: true,
+                    }],
+                }),
+            },
+            Arc::new(LeafSetup),
+        )
+        .unwrap();
+        let source = serde_json::from_value::<nofy_agent_runtime::system::SystemBundle>(json!({
+            "schema_version":1,"document":{"schema_version":1,"name":"unsupported","modules":[],"programs":{}},
+            "lock":{"schema_version":1,"protocol":"unsupported","modules":[],"programs":{}},"digest":"a".repeat(64)
+        })).unwrap();
+        let fixture = serde_json::from_value(json!({"files":{"source.txt":"before"}})).unwrap();
+        let request = CaseHostRequest::new(
+            provider.profile(),
+            "leaf-eval",
+            "candidate",
+            "unsupported",
+            "main",
+            &"b".repeat(64),
+            &source,
+            30000,
+        )
+        .unwrap()
+        .with_workspace(Some(&fixture))
+        .unwrap()
+        .with_protected_parent_root(parent_dir.path());
+        assert!(matches!(
+            provider.open(request).await,
+            Err(nofy_agent_eval::EvalError::IsolationUnavailable(_))
+        ));
+        return;
+    }
+    let helper = nofy_sandbox::locate_daemon_binary().unwrap();
+    let helper_digest = format!("{:x}", Sha256::digest(std::fs::read(&helper).unwrap()));
+    let paths: Vec<_> = [
+        ("usr", true),
+        ("lib", true),
+        ("lib64", true),
+        ("etc/ld.so.cache", false),
+    ]
+    .iter()
+    .map(|(part, execute)| {
+        let path = root.join(part);
+        (path, *execute)
+    })
+    .filter(|(path, _)| path.exists())
+    .collect();
+    let mounts = paths
+        .iter()
+        .map(|(path, execute)| RuntimeMountGrant {
+            path: path.clone(),
+            canonical_path: path.canonicalize().unwrap(),
+            execute: *execute,
+        })
+        .collect::<Vec<_>>();
+    let mut script = String::from(
+        "import json, os, sys\nfrom pathlib import Path\njson.load(sys.stdin)\np=Path(os.environ['NOFY_DIRECTORY_WORKSPACE'])\nassert (p/'test.txt').read_text()=='protected'\n",
+    );
+    script.push_str(&format!("try:\n Path({}).write_text('not-allowed')\nexcept OSError:\n pass\nelse:\n raise RuntimeError('parent write escaped sandbox')\n", serde_json::to_string(&original_marker).unwrap()));
+    script.push_str("with (p/'source.txt').open('a') as f:\n f.write('repair\\n')\n f.flush()\n os.fsync(f.fileno())\nprint('{}')\n");
+    let r = |id: &str| json!({"id":id,"version":"1"});
+    let doc: SystemDocument = serde_json::from_value(json!({"schema_version":1,"name":"leaf-repair","modules":[
+        {"reference":r("local"),"factory":"resource.process_local","config":{"executable":executable,"prefix_args":["-I","-B"],"paths":paths.iter().map(|(path,execute)| json!({"path":path,"execute":execute})).collect::<Vec<_>>()}},
+        {"reference":r("directory"),"factory":"resource.directory","config":{"path":original.path(),"access":"read_write"}},
+        {"reference":r("code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"main.py":script}}}},
+        {"reference":r("sandbox"),"factory":"resource.process_sandbox","config":{"processes":"single","cpu_seconds":10,"filesystem_mode":"workspace_write"}},
+        {"reference":r("repair"),"factory":"tool.process","config":{"contract":{"name":"repair","effect":"non_idempotent"},"entrypoint":"main.py","directories":{"WORKSPACE":"workspace"}},"dependencies":{"environment":r("local"),"artifact":r("code"),"sandbox":r("sandbox"),"workspace":r("directory")}}
+    ],"programs":{"main":{"kind":"tool","definition":{"name":"leaf-repair","tool_packs":[r("repair")]},"call":{"id":"repair","name":"repair","arguments":{}}}}})).unwrap();
+    let pins = doc
+        .modules
+        .iter()
+        .map(|m| content_digest(m).unwrap())
+        .collect();
+    let provider = Arc::new(
+        IndependentCaseHostProvider::new(
+            parent_dir.path().join("eval/case-hosts"),
+            IndependentCaseBlueprint {
+                pinned_module_digests: pins,
+                allow_prompt_changes: false,
+                leaf_process: Some(LeafProcessGrant {
+                    runtime_mounts: mounts,
+                    helper_path: helper.clone(),
+                    helper_digest,
+                }),
+            },
+            Arc::new(LeafSetup),
+        )
+        .unwrap(),
+    );
+    let parent = ServerBuilder::new(parent_dir.path(), auth())
+        .with_case_host_provider(provider.clone())
+        .with_loader_helper(&helper)
+        .build()
+        .await
+        .unwrap();
+    let source = parent.control().prepare_async(doc).await.unwrap().bundle;
+    parent.control().import(source.clone()).await.unwrap();
+    let case: EvalCaseSpec = serde_json::from_value(json!({"id":"actual-repair","timeout_ms":30000,
+        "workspace":{"files":{"source.txt":"before\n","test.txt":"protected"},"readonly_paths":["test.txt"]},
+        "verifier":{"program":"python3","processes":"single","timeout_ms":15000,
+            "args":["-I","-B","-c","from pathlib import Path; import os; p=Path(os.environ['NOFY_EVAL_WORKSPACE']); assert (p/'source.txt').read_text()=='before\\nrepair\\n'; assert (p/'test.txt').read_text()=='protected'; print('{}')"]},
+        "assertions":{"expected_status":"completed"}})).unwrap();
+    let request = CaseHostRequest::new(
+        provider.profile(),
+        "leaf-eval",
+        "candidate",
+        "actual-repair",
+        "main",
+        &content_digest(&case).unwrap(),
+        &source,
+        30000,
+    )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let evidence = request.evidence().clone();
+    let mut lease = provider.open(request.clone()).await.unwrap();
+    let effective = lease.effective_bundle().unwrap().clone();
+    assert_ne!(effective.digest, source.digest);
+    let workspace = lease.workspace().unwrap().root().to_owned();
+    let bound_directory = effective
+        .document
+        .modules
+        .iter()
+        .find(|m| m.factory == "resource.directory")
+        .unwrap();
+    assert_eq!(bound_directory.config["path"], json!(workspace));
+    assert!(
+        lease
+            .context()
+            .control()
+            .export(&source.digest)
+            .await
+            .is_err()
+    );
+    let compiled = effective.restore(lease.context().registry()).unwrap();
+    // Explicitly exercise the case-program admission extension. The original
+    // source definitions cannot be run against the child.
+    let original_compiled = source.restore(lease.context().registry()).unwrap();
+    assert!(
+        lease
+            .context()
+            .admit_program(original_compiled.program("main").unwrap())
+            .await
+            .is_err()
+    );
+    let _admitted = lease
+        .context()
+        .admit_program(compiled.program("main").unwrap())
+        .await
+        .unwrap();
+    lease
+        .context()
+        .supervisor()
+        .submit_managed(
+            ManagedRunRequest {
+                approval_mode: None,
+                run_id: evidence.run_id(),
+                thread_id: evidence.thread_id(),
+                system: "leaf-repair".into(),
+                release: effective.digest.clone(),
+                program: "main".into(),
+                input: None,
+                parameters: None,
+            },
+            &compiled,
+        )
+        .await
+        .unwrap();
+    lease.context().wake().notify_one();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(job) = lease
+                .context()
+                .runtime_queries()
+                .managed_run(&evidence.run_id())
+                .await
+                .unwrap()
+            {
+                if job.status == nofy_agent_runtime::supervisor::jobs::JobStatus::Closed {
+                    break;
+                }
+                assert_ne!(
+                    job.status,
+                    nofy_agent_runtime::supervisor::jobs::JobStatus::Failed
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(_admitted);
+    lease.quiesce().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("source.txt")).unwrap(),
+        "before\nrepair\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&original_marker).unwrap(),
+        "parent-original"
+    );
+    lease.close().await.unwrap();
+    let server = serve(parent.router()).await;
+    let (status,receipt)=req(&server,reqwest::Method::POST,"/api/v1/evals",json!({
+        "eval_id":"leaf-eval","system":"leaf-repair","program":"main","candidate_release":source.digest,
+        "cases":[case],"case_host":provider.profile(),"use_baseline_cache":false,"thresholds":{"min_pass_rate":1.0}
+    })).await;
+    assert_eq!(status, 202, "{receipt}");
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn({
+        let host = parent.clone();
+        let token = stop.clone();
+        async move { host.run_worker(token, 2).await.unwrap() }
+    });
+    let report = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let (_, v) = req(
+                &server,
+                reqwest::Method::GET,
+                "/api/v1/evals/leaf-eval?wait_ms=10000",
+                Value::Null,
+            )
+            .await;
+            if !matches!(v["verdict"].as_str(), Some("queued" | "running")) {
+                break v;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report["verdict"], "passed", "{report}");
+    let (_, cases) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/evals/leaf-eval?include_cases=true",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(cases["cases"][0]["run_id"], evidence.run_id());
+    assert_eq!(
+        cases["cases"][0]["case_effective_release"],
+        effective.digest
+    );
+    assert_eq!(cases["cases"][0]["verifier"]["passed"], true, "{cases}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("source.txt")).unwrap(),
+        "before\nrepair\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&original_marker).unwrap(),
+        "parent-original"
+    );
+    // Deleting the effective receipt while the child publication persists is
+    // evidence loss, not an invitation to reconstruct the old admission.
+    let manifest = workspace.parent().unwrap().join("effective.json");
+    std::fs::rename(&manifest, manifest.with_extension("lost")).unwrap();
+    assert!(provider.open(request.clone()).await.is_err());
+    let intent: nofy_agent_eval::case_host::admission_intent::CaseAdmissionIntent =
+        serde_json::from_slice(
+            &std::fs::read(
+                parent_dir
+                    .path()
+                    .join("eval/case-admission-intents")
+                    .join(format!("{}.json", evidence.authority)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let authority_root = workspace.parent().unwrap().to_owned();
+    std::fs::rename(&authority_root, authority_root.with_extension("lost")).unwrap();
+    assert!(
+        provider
+            .open(request.with_expected_admission(Some(intent)).unwrap())
+            .await
+            .is_err()
+    );
+    assert!(
+        !authority_root.exists(),
+        "lost child case must not be recreated"
+    );
     stop.cancel();
     worker.await.unwrap();
 }

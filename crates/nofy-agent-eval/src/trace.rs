@@ -31,6 +31,11 @@ pub struct ExtractedTrace {
     pub cursor_range: Option<CursorRange>,
     pub last_event_ms: Option<u64>,
     pub root_evidence_digest: Option<String>,
+    pub usage_evidence_complete: bool,
+    #[doc(hidden)]
+    pub confirmed_usage_receipts: u64,
+    #[doc(hidden)]
+    pub usage_incomplete: bool,
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
     pub successful_root_tools: BTreeSet<String>,
@@ -145,6 +150,9 @@ pub async fn extract_run_trace_with_evidence(
         }
     }
 
+    trace.usage_evidence_complete = model_started_count > 0
+        && trace.confirmed_usage_receipts == model_started_count
+        && !trace.usage_incomplete;
     trace.metrics.steps = model_started_count.max(max_step_seen);
     trace.metrics.malformed_tool_calls = malformed_from_events.max(malformed_from_state);
     trace.metrics.total_confirmed_tokens = trace
@@ -213,6 +221,15 @@ fn observe_event(
             // Strictly exclude unconfirmed `reserved_upper_bound` reservations.
             match classify_fallback_usage(&info.provider) {
                 FallbackUsageHandling::Confirmed => {
+                    if *input_tokens == 0 && *output_tokens == 0 {
+                        trace.usage_incomplete = true;
+                    }
+                    if info.provider.get("purpose").and_then(Value::as_str)
+                        != Some("context_compaction")
+                    {
+                        trace.confirmed_usage_receipts =
+                            trace.confirmed_usage_receipts.saturating_add(1);
+                    }
                     trace.metrics.confirmed_input_tokens = trace
                         .metrics
                         .confirmed_input_tokens
@@ -226,6 +243,7 @@ fn observe_event(
                     reserved_in,
                     reserved_out,
                 } => {
+                    trace.usage_incomplete = true;
                     trace.anomalies.push(
                         "excluded fallback reserved_upper_bound tokens from confirmed usage".into(),
                     );
@@ -239,6 +257,7 @@ fn observe_event(
                         .saturating_add(output_tokens.saturating_sub(reserved_out));
                 }
                 FallbackUsageHandling::ExcludeUnseparated(source) => {
+                    trace.usage_incomplete = true;
                     trace.anomalies.push(format!(
                         "excluded unseparated {source} reserved_upper_bound usage from confirmed tokens"
                     ));
@@ -587,6 +606,8 @@ pub fn score_case_execution(
         case_evidence: None,
         case_evidence_digest: trace.root_evidence_digest,
         case_workspace_identity: None,
+        case_effective_release: None,
+        usage_evidence_complete: trace.usage_evidence_complete,
         case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
@@ -988,6 +1009,36 @@ pub fn evaluate_ab_gate(
         primary_failure = pick_primary(primary_failure, FailureClass::RegressionDetected);
     }
 
+    if let Some(min_savings) = thresholds.min_token_savings_if_equal_pass {
+        let paired = baseline_results.is_some_and(|base| {
+            cases
+                .iter()
+                .all(|c| base.contains_key(&c.id) && candidate_results.contains_key(&c.id))
+        });
+        let improved_pass = paired && regressed == 0 && candidate_passed > baseline_passed;
+        let equal_pass = paired && regressed == 0 && candidate_passed == baseline_passed;
+        let measured = baseline_results.is_some_and(|base| {
+            cases.iter().all(|c| {
+                base.get(&c.id).is_some_and(|v| v.usage_evidence_complete)
+                    && candidate_results
+                        .get(&c.id)
+                        .is_some_and(|v| v.usage_evidence_complete)
+            })
+        });
+        let cheaper = equal_pass
+            && measured
+            && cand_metrics.total_confirmed_tokens > 0
+            && base_metrics.total_confirmed_tokens > 0
+            && cost_ratios
+                .as_ref()
+                .and_then(|r| r.token_ratio)
+                .is_some_and(|ratio| ratio <= 1.0 - min_savings + f64::EPSILON);
+        if !improved_pass && !cheaper {
+            breaches.push(format!("improvement requires a paired pass gain without regression or equal pass rate with at least {min_savings:.3} fully evidenced token savings"));
+            primary_failure = pick_primary(primary_failure, FailureClass::CostBoundExceeded);
+        }
+    }
+
     // Relative cost bounds.
     let cb = &thresholds.relative_cost_bounds;
     {
@@ -1273,6 +1324,8 @@ mod tests {
                 case_evidence: None,
                 case_evidence_digest: None,
                 case_workspace_identity: None,
+                case_effective_release: None,
+                usage_evidence_complete: false,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1307,6 +1360,8 @@ mod tests {
                 case_evidence: None,
                 case_evidence_digest: None,
                 case_workspace_identity: None,
+                case_effective_release: None,
+                usage_evidence_complete: false,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1338,6 +1393,7 @@ mod tests {
         let thresholds = EvalThresholds {
             min_pass_rate: Some(1.0),
             min_pass_rate_delta: Some(0.0),
+            min_token_savings_if_equal_pass: None,
             zero_regression_tags: vec!["core".into()],
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds {

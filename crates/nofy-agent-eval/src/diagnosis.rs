@@ -587,7 +587,7 @@ pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
 }
 
 /// Version of the root-receipt and run-tree accounting rules used to score a case.
-pub const SCORING_VERSION: u32 = 4;
+pub const SCORING_VERSION: u32 = 5;
 
 /// Complete per-case evaluation result persisted in `eval_case_results` and `eval_baseline_cache`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -607,6 +607,12 @@ pub struct CaseExecutionResult {
     /// Immutable fixture and effective directory binding of a retained case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_workspace_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_effective_release: Option<String>,
+    /// True only when model starts have corresponding positive confirmed usage
+    /// receipts and no reserved/unknown model usage was observed.
+    #[serde(default)]
+    pub usage_evidence_complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_verifier_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
