@@ -65,6 +65,10 @@ jobs:
         run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
       - name: Provision isolated managed Runtime and Host fixtures
         run: |
+          # The disposable hook rollback fixture creates a fault-injection
+          # trigger. MySQL enables binary logging by default; allow the test
+          # schema owner to create that trigger without granting runtime SUPER.
+          docker exec ${{ job.services.mysql.id }} mysql -uroot -proot_test_only -e "SET GLOBAL log_bin_trust_function_creators = 1"
           for db in nofy_runtime_managed nofy_runtime_host nofy_runtime_retirement; do
             docker exec ${{ job.services.postgres.id }} createdb -U nofy "$db"
             docker exec ${{ job.services.mysql.id }} mysql -uroot -proot_test_only -e "CREATE DATABASE $db; GRANT ALL ON $db.* TO 'nofy'@'%'"
