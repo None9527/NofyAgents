@@ -8,6 +8,12 @@
 //! All execution runs in-process over a cycle-free [`WeakKernelContext`] with
 //! strict [`RunContext`] session/run lineage and target authorization fences.
 
+mod candidate;
+mod evolution;
+pub use candidate::BuildTargetConfig;
+pub use evolution::EvolutionProfile;
+use evolution::EvolutionService;
+
 use crate::extensions::authoring::{self, ArchiveCache, factory_kinds};
 use axum::http::HeaderMap;
 use nofy_agent_host::{
@@ -68,6 +74,14 @@ const SUPPORTED_OPERATIONS: &[&str] = &[
     "project.patch",
     "project.export",
     "project.delete",
+    "release.check",
+    "release.deploy",
+    "release.inspect",
+    "eval.run",
+    "eval.inspect",
+    "gate.promote",
+    "gate.status",
+    "gate.abort",
 ];
 
 /// Explicit authorized background run target (`system` / `release` / `program`).
@@ -148,6 +162,8 @@ pub struct KernelSdkConfig {
     pub background_targets: Vec<BackgroundTargetConfig>,
     #[serde(default)]
     pub attached_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_targets: Vec<BuildTargetConfig>,
 }
 
 fn validate_target_token(value: &str, label: &str) -> std::result::Result<(), RuntimeError> {
@@ -189,6 +205,7 @@ struct KernelSdkService {
     templates: Option<TemplateRegistry>,
     archive_cache: Arc<ArchiveCache>,
     contexts: RwLock<ContextSlots>,
+    evolution: Option<EvolutionService>,
 }
 
 impl KernelSdkService {
@@ -203,7 +220,17 @@ impl KernelSdkService {
             templates,
             archive_cache: Arc::new(ArchiveCache::new()),
             contexts: RwLock::new(ContextSlots::default()),
+            evolution: None,
         }
+    }
+
+    fn evolution(&self) -> Result<&EvolutionService> {
+        self.evolution.as_ref().ok_or_else(|| {
+            forbidden(
+                "evolution_profile_unavailable",
+                "no trusted evolution profiles are mounted",
+            )
+        })
     }
 
     fn bind_lifecycle(&self, weak: WeakKernelContext) {
@@ -245,6 +272,17 @@ impl KernelSdkExtension {
         Self {
             service: Arc::new(KernelSdkService::new(projects, module_store, templates)),
         }
+    }
+
+    pub fn with_evolution(
+        mut self,
+        engine: nofy_agent_eval::EvalEngine,
+        profiles: Vec<EvolutionProfile>,
+    ) -> Result<Self> {
+        let service = Arc::get_mut(&mut self.service)
+            .ok_or_else(|| HostError::Invalid("SDK service already shared".into()))?;
+        service.evolution = Some(EvolutionService::new(engine, profiles)?);
+        Ok(self)
     }
 }
 
@@ -317,6 +355,23 @@ impl ModuleFactory for KernelSdkFactory {
                             ]
                         }
                     },
+                    "build_targets": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["project_id", "system"],
+                            "properties": {
+                                "project_id": {"type":"string","minLength":1,"maxLength":256},
+                                "system": {"type":"string","minLength":1,"maxLength":256},
+                                "evaluation_profile": {"type":"string","minLength":1,"maxLength":256},
+                                "mutable_factories": {"type":"array","maxItems":128,"items":{"type":"string"}},
+                                "pinned_module_digests": {"type":"array","maxItems":256,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+                                "required_policies": {"type":"array","maxItems":128,"items":{"type":"object","required":["id","version"],"properties":{"id":{"type":"string"},"version":{"type":"string"}},"additionalProperties":false}},
+                                "required_governance": {"type":"array","maxItems":128,"items":{"type":"object","required":["id","version"],"properties":{"id":{"type":"string"},"version":{"type":"string"}},"additionalProperties":false}}
+                            }
+                        }
+                    },
                     "attached_targets": {
                         "type": "array",
                         "maxItems": 32,
@@ -385,7 +440,50 @@ impl ModuleFactory for KernelSdkFactory {
             }
         }
 
+        if parsed.build_targets.len() > 32 {
+            return Err(RuntimeError::Composition("too many build targets".into()));
+        }
+        let mut projects = BTreeSet::new();
+        let mut evaluated_systems = BTreeSet::new();
+        for target in &parsed.build_targets {
+            target.validate()?;
+            if target.evaluation_profile.is_some() {
+                self.service
+                    .evolution()
+                    .and_then(|svc| svc.validate_target(target))
+                    .map_err(|e| RuntimeError::Composition(e.to_string()))?;
+                if !evaluated_systems.insert(&target.system) {
+                    return Err(RuntimeError::Composition(
+                        "duplicate evaluated system".into(),
+                    ));
+                }
+            }
+            if !projects.insert(&target.project_id) {
+                return Err(RuntimeError::Composition("duplicate build project".into()));
+            }
+        }
+        if parsed
+            .allow_operations
+            .iter()
+            .any(|op| op == "release.check" || op == "release.deploy")
+            && parsed.build_targets.is_empty()
+        {
+            return Err(RuntimeError::Composition(
+                "release authoring requires explicit build_targets".into(),
+            ));
+        }
+        if parsed
+            .allow_operations
+            .iter()
+            .any(|op| op == "release.inspect" || op.starts_with("eval.") || op.starts_with("gate."))
+            && evaluated_systems.is_empty()
+        {
+            return Err(RuntimeError::Composition(
+                "eval/gate operations require trusted evaluation_profile on a build target".into(),
+            ));
+        }
         let policy = Arc::new(SdkPolicy {
+            build_targets: parsed.build_targets,
             allow_operations: parsed.allow_operations,
             background_targets: parsed.background_targets,
             attached_targets: parsed.attached_targets,
@@ -411,6 +509,7 @@ impl ModuleFactory for KernelSdkFactory {
 }
 
 struct SdkPolicy {
+    build_targets: Vec<BuildTargetConfig>,
     allow_operations: Vec<String>,
     background_targets: Vec<BackgroundTargetConfig>,
     attached_targets: Vec<String>,
@@ -616,6 +715,56 @@ impl KernelSdkDispatch {
             }
             "project.list" => {
                 let ctx = self.service.upgrade_context()?;
+                if !self.policy.build_targets.is_empty() {
+                    ensure_root_run(&run_ctx)?;
+                    let req: ProjectListInput = parse_dto(args)?;
+                    let mut ids: Vec<_> = self
+                        .policy
+                        .build_targets
+                        .iter()
+                        .map(|t| &t.project_id)
+                        .collect();
+                    ids.sort();
+                    let limit = req.limit.unwrap_or(32);
+                    if !(1..=128).contains(&limit) {
+                        return Err(HostError::Invalid("project page limit out of range".into()));
+                    }
+                    let mut items = Vec::new();
+                    for id in ids
+                        .into_iter()
+                        .filter(|id| req.after.as_ref().is_none_or(|after| *id > after))
+                    {
+                        match authoring::op_inspect_project(
+                            self.service.projects.clone(),
+                            self.service.module_store.clone(),
+                            factory_kinds(ctx.registry()),
+                            id.clone(),
+                        )
+                        .await
+                        {
+                            Ok(value) => items.push(value),
+                            Err(
+                                HostError::NotFound
+                                | HostError::Structured {
+                                    code: ErrorCode::NotFound,
+                                    ..
+                                },
+                            ) => continue,
+                            Err(e) => return Err(e),
+                        }
+                        if items.len() as u64 == limit {
+                            break;
+                        }
+                    }
+                    let cursor = if items.len() as u64 == limit {
+                        items.last().and_then(|v| v.get("project_id")).cloned()
+                    } else {
+                        None
+                    };
+                    return Ok(
+                        json!({"projects":items,"next_cursor":cursor,"build_targets":self.policy.build_targets}),
+                    );
+                }
                 let req: ProjectListInput = parse_dto(args)?;
                 authoring::op_list_projects(
                     self.service.projects.clone(),
@@ -628,6 +777,11 @@ impl KernelSdkDispatch {
             "project.create" => {
                 let ctx = self.service.upgrade_context()?;
                 let req: ProjectCreateInput = parse_dto(args)?;
+                candidate::authorize_project(
+                    &self.policy.build_targets,
+                    &req.project_id,
+                    &run_ctx,
+                )?;
                 authoring::op_create_project(
                     self.service.projects.clone(),
                     self.service.templates.clone(),
@@ -640,6 +794,11 @@ impl KernelSdkDispatch {
             "project.inspect" => {
                 let ctx = self.service.upgrade_context()?;
                 let req: ProjectInspectInput = parse_dto(args)?;
+                candidate::authorize_project(
+                    &self.policy.build_targets,
+                    &req.project_id,
+                    &run_ctx,
+                )?;
                 authoring::op_inspect_project(
                     self.service.projects.clone(),
                     self.service.module_store.clone(),
@@ -651,6 +810,11 @@ impl KernelSdkDispatch {
             "project.patch" => {
                 let ctx = self.service.upgrade_context()?;
                 let req: ProjectPatchInput = parse_dto(args)?;
+                candidate::authorize_project(
+                    &self.policy.build_targets,
+                    &req.project_id,
+                    &run_ctx,
+                )?;
                 authoring::op_patch_project(
                     self.service.projects.clone(),
                     self.service.module_store.clone(),
@@ -661,6 +825,11 @@ impl KernelSdkDispatch {
             }
             "project.export" => {
                 let req: ProjectExportInput = parse_dto(args)?;
+                candidate::authorize_project(
+                    &self.policy.build_targets,
+                    &req.project_id,
+                    &run_ctx,
+                )?;
                 authoring::op_export_project(
                     self.service.projects.clone(),
                     self.service.module_store.clone(),
@@ -671,12 +840,65 @@ impl KernelSdkDispatch {
             }
             "project.delete" => {
                 let req: ProjectDeleteInput = parse_dto(args)?;
+                candidate::authorize_project(
+                    &self.policy.build_targets,
+                    &req.project_id,
+                    &run_ctx,
+                )?;
                 authoring::op_delete_project(
                     self.service.projects.clone(),
                     req.project_id,
                     req.expected_revision,
                 )
                 .await
+            }
+            "release.check" => {
+                let ctx = self.service.upgrade_context()?;
+                candidate::check(&ctx, &self.policy.build_targets, parse_dto(args)?, &run_ctx).await
+            }
+            "release.deploy" => {
+                let ctx = self.service.upgrade_context()?;
+                candidate::publish(&ctx, &self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "release.inspect" => {
+                let ctx = self.service.upgrade_context()?;
+                self.service
+                    .evolution()?
+                    .export_accepted(&ctx, &self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "eval.run" => {
+                let ctx = self.service.upgrade_context()?;
+                self.service
+                    .evolution()?
+                    .submit(&ctx, &self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "eval.inspect" => {
+                self.service
+                    .evolution()?
+                    .inspect(&self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "gate.promote" => {
+                let ctx = self.service.upgrade_context()?;
+                self.service
+                    .evolution()?
+                    .promote(&ctx, &self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "gate.status" => {
+                self.service
+                    .evolution()?
+                    .status(&self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
+            }
+            "gate.abort" => {
+                self.service
+                    .evolution()?
+                    .abort(&self.policy.build_targets, parse_dto(args)?, &run_ctx)
+                    .await
             }
             other => Err(forbidden(
                 "operation_not_allowed",
@@ -705,6 +927,13 @@ impl KernelSdkDispatch {
                 "background_targets".into(),
                 json!(self.policy.background_targets),
             );
+            obj.insert("build_targets".into(), json!(self.policy.build_targets));
+            if let Some(evolution) = &self.service.evolution {
+                obj.insert(
+                    "evolution_profiles".into(),
+                    json!(evolution.describe(&self.policy.build_targets)),
+                );
+            }
         }
         Ok(protocol)
     }

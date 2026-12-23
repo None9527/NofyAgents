@@ -27,6 +27,7 @@ mod terminal;
 
 pub(crate) use backpressure::acquire_management_work;
 pub(crate) use protocol::schema_for_request;
+pub(crate) use releases::{prepare_release_bundle, verify_expected_release};
 pub(crate) use runs::{
     control_run_in_process, inspect_run, inspect_run_with_host, list_runs_in_process,
     send_run_input_in_process, start_run_in_process, wait_run_in_process,

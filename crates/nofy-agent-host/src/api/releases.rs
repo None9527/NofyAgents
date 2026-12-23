@@ -174,6 +174,20 @@ async fn resolve_source(host: &KernelHost, source: ReleaseSource) -> Result<Reso
     Err(HostError::Invalid("missing release source".into()))
 }
 
+/// Compile the same resolved deployment representation used by release.check.
+pub(crate) async fn prepare_release_bundle(
+    host: &KernelHost,
+    deployment: DeploymentFile,
+    persist: bool,
+) -> Result<SystemBundle> {
+    let file = host.loader.prepare_deployment(deployment, persist).await?;
+    let registry = host.registry.clone();
+    let compiled = tokio::task::spawn_blocking(move || file.prepare(&registry))
+        .await
+        .map_err(|e| HostError::Unavailable(e.to_string()))??;
+    Ok(compiled.bundle)
+}
+
 async fn check(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -183,12 +197,7 @@ async fn check(
     let mode = input.mode.unwrap_or(ReleaseCheckMode::Validate);
     let bundle = match resolve_source(&host, input.source).await? {
         ResolvedSource::Deployment(deployment) => {
-            let file = host.loader.prepare_deployment(deployment, false).await?;
-            let registry = host.registry.clone();
-            let compiled = tokio::task::spawn_blocking(move || file.prepare(&registry))
-                .await
-                .map_err(|e| HostError::Unavailable(e.to_string()))??;
-            compiled.bundle
+            prepare_release_bundle(&host, deployment, false).await?
         }
         ResolvedSource::ExistingBundle(bundle) => {
             let registry = host.registry.clone();
@@ -236,6 +245,17 @@ async fn check(
     }
 }
 
+pub(crate) fn verify_expected_release(expected: &str, bundle: &SystemBundle) -> Result<()> {
+    if expected != bundle.digest {
+        return Err(crate::extension::structured_error(
+            ErrorCode::Conflict,
+            "checked release no longer matches the resolved source",
+            json!({"reason":"release_digest_changed","expected":expected,"actual":bundle.digest}),
+        ));
+    }
+    Ok(())
+}
+
 async fn deploy(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -261,12 +281,30 @@ async fn deploy(
             if deployment.carries_images() {
                 host.auth.require(&headers, Scope::Resources)?;
             }
-            let file = host.loader.prepare_deployment(deployment, true).await?;
-            let publication = host.control.install_file(file).await?;
+            if let Some(expected_system) = &input.system
+                && deployment.document().name != *expected_system
+            {
+                return Err(HostError::Invalid(
+                    "publication belongs to another system".into(),
+                ));
+            }
+            let publication = if let Some(expected) = input.expected_release.as_deref() {
+                let preview = prepare_release_bundle(&host, deployment.clone(), false).await?;
+                verify_expected_release(expected, &preview)?;
+                let prepared = prepare_release_bundle(&host, deployment, true).await?;
+                verify_expected_release(expected, &prepared)?;
+                host.control.import(prepared).await?
+            } else {
+                let file = host.loader.prepare_deployment(deployment, true).await?;
+                host.control.install_file(file).await?
+            };
             (publication.created_revision, publication.bundle)
         }
         ResolvedSource::ExistingBundle(bundle) => {
             resources_required(&host, &headers, &bundle.document)?;
+            if let Some(expected) = input.expected_release.as_deref() {
+                verify_expected_release(expected, &bundle)?;
+            }
             let created_revision = host
                 .control
                 .inspect()

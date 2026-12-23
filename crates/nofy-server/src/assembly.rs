@@ -1,7 +1,8 @@
 //! Standard server assembly helper composing all Layer 4 extensions onto `KernelHost`.
 
 use crate::extensions::{
-    AuthoringExtension, KernelSdkExtension, MemoryExtension, SessionTitleExtension,
+    AuthoringExtension, EvolutionProfile, KernelSdkExtension, MemoryExtension,
+    SessionTitleExtension,
 };
 use nofy_agent_eval::{EvalGateExtension, EvalPersistence, EvalStore};
 use nofy_agent_host::{
@@ -22,6 +23,7 @@ pub struct ServerOptions {
     pub loader_helper: Option<PathBuf>,
     pub enable_session_titles: bool,
     pub eval_backend: Option<Arc<dyn EvalPersistence>>,
+    pub evolution_profiles: Vec<EvolutionProfile>,
     #[cfg(feature = "network-runtime-storage")]
     runtime_database: Option<zeroize::Zeroizing<String>>,
 }
@@ -101,6 +103,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Trusted operator profiles are never obtained from candidate releases.
+    pub fn with_evolution_profiles(mut self, profiles: Vec<EvolutionProfile>) -> Self {
+        self.options.evolution_profiles = profiles;
+        self
+    }
+
     /// Runtime storage is independently selected from evaluation storage.
     #[cfg(feature = "network-runtime-storage")]
     pub fn with_runtime_database(mut self, url: String) -> Self {
@@ -169,7 +177,11 @@ impl ServerBuilder {
             .map_err(|e| HostError::Unavailable(e.to_string()))??
         };
 
-        let kernel_sdk_ext = KernelSdkExtension::new(project_store, module_store, templates);
+        let kernel_sdk_ext = KernelSdkExtension::new(project_store, module_store, templates)
+            .with_evolution(
+                eval_gate_ext.engine().clone(),
+                self.options.evolution_profiles,
+            )?;
 
         let mut builder = KernelHost::builder(&canonical_state, self.auth);
         #[cfg(feature = "network-runtime-storage")]

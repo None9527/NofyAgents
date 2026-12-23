@@ -46,6 +46,9 @@ struct ServeArgs {
     /// Requires the network-eval-storage feature; omitted means local SQLite.
     #[arg(long)]
     eval_db_credential: Option<String>,
+    /// Trusted operator-owned JSON array of independent evolution campaign profiles.
+    #[arg(long)]
+    evolution_profile_file: Option<PathBuf>,
     /// Trusted credential reference for the PostgreSQL/MySQL runtime authority.
     /// Requires network-runtime-storage; omitted means local SQLite.
     #[arg(long)]
@@ -233,6 +236,11 @@ async fn run_server(args: ServeArgs) -> std::result::Result<(), Box<dyn std::err
     let mut builder = ServerBuilder::new(&state_dir, auth)
         .with_registry(registry)
         .with_credentials(credentials.clone());
+    if let Some(path) = args.evolution_profile_file {
+        let profiles: Vec<nofy_server::extensions::EvolutionProfile> =
+            serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        builder = builder.with_evolution_profiles(profiles);
+    }
     if let Some(reference) = args.eval_db_credential {
         #[cfg(feature = "network-eval-storage")]
         {

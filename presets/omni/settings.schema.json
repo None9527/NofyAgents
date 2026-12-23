@@ -1193,6 +1193,82 @@
       ],
       "type": "object"
     },
+    "sdk_build_targets": {
+      "default": [],
+      "description": "Explicit project/system and factory/content-pin grants; optionally reference a host-owned evaluation_profile.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "evaluation_profile": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "mutable_factories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pinned_module_digests": {
+            "items": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "required_governance": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "required_policies": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "system": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "system"
+        ],
+        "type": "object"
+      },
+      "maxItems": 32,
+      "type": "array"
+    },
+    "sdk_operations": {
+      "default": [
+        "schema",
+        "run.list",
+        "run.inspect",
+        "run.start",
+        "run.wait",
+        "run.input",
+        "run.control",
+        "package.list",
+        "package.init"
+      ],
+      "description": "Explicit trusted in-process SDK operation grant. Add matching tool names to allowed_tools.",
+      "items": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 32,
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
     "system_name": {
       "default": "omni",
       "minLength": 1,

@@ -459,6 +459,25 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(status, 200, "{checked}");
     assert_eq!(checked["valid"], true);
 
+    let (status, stale)=req(
+        &server,reqwest::Method::POST,"/api/v1/releases/deploy",
+        json!({"mode":"publish","source":{"project_id":"demo-proj"},"expected_release":"0".repeat(64)})
+    ).await;
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(
+        stale["error"]["details"]["reason"],
+        "release_digest_changed"
+    );
+    let (status, publications) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=publications&system=demo-proj",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{publications}");
+    assert!(publications["publications"].as_array().unwrap().is_empty());
+
     let (status, deployed) = req(
         &server,
         reqwest::Method::POST,
@@ -1677,6 +1696,818 @@ async fn background_worker_cannot_control_or_inject_parent_or_sibling() {
         "grandchild must inherit guarded approval_mode from parent chain"
     );
 
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+fn candidate_module_ops(text: &str) -> Value {
+    json!([
+        {"op":"upsert_module","module_id":"model","factory":"host.candidate_script_model","config":{},"agent":"main","slot":"model"},
+        {"op":"upsert_module","module_id":"prompt","factory":"prompt.static","config":{"text":text},"agent":"main","slot":"prompt"}
+    ])
+}
+
+struct CandidateScriptModel(Arc<Mutex<BTreeMap<String, Value>>>);
+
+#[async_trait::async_trait]
+impl Model for CandidateScriptModel {
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: &RunContext,
+    ) -> Result<ModelResponse, RuntimeError> {
+        if request.tools.is_empty() {
+            // Deterministic candidate model: the authored prompt changes actual task behavior;
+            // this exercises orchestration, not a claim about an LLM's quality.
+            let improves = request.messages.iter().any(
+                |m| matches!(m,Message::System{content} if content.contains("improved candidate")),
+            );
+            let guard_bad = request
+                .messages
+                .iter()
+                .any(|m| matches!(m,Message::System{content} if content.contains("guard-bad")));
+            let guard_input = serde_json::to_string(&request.messages)
+                .unwrap()
+                .contains("withheld guard input");
+            let passed = improves && !(guard_bad && guard_input);
+            return Ok(ModelResponse {
+                output: if passed { "accepted" } else { "incorrect" }.into(),
+                ..Default::default()
+            });
+        }
+        for msg in &request.messages {
+            if let Message::Tool {
+                call_id, content, ..
+            } = msg
+            {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(call_id.clone(), content.clone());
+            }
+        }
+        if request
+            .tools
+            .iter()
+            .any(|t| t.function.name == "nofy_eval_run")
+        {
+            return Ok(run_evolution_script(&request));
+        }
+        let project = json!({"project_id":"candidate"});
+        let first = tool_result(&request, "check1")
+            .map(|v| unwrap_tool_ok(&v)["release"].clone())
+            .unwrap_or(Value::Null);
+        let second = tool_result(&request, "check2")
+            .map(|v| unwrap_tool_ok(&v)["release"].clone())
+            .unwrap_or(Value::Null);
+        for (id, name, args) in [
+            (
+                "foreign",
+                "nofy_project_create",
+                json!({"project_id":"not-authorized"}),
+            ),
+            (
+                "create",
+                "nofy_project_create",
+                json!({"project_id":"candidate","agent":"main"}),
+            ),
+            (
+                "patch1",
+                "nofy_project_patch",
+                json!({"project_id":"candidate","ops":candidate_module_ops("first candidate")}),
+            ),
+            ("check1", "nofy_release_check", json!({"source":project})),
+            (
+                "patch2",
+                "nofy_project_patch",
+                json!({"project_id":"candidate","ops":candidate_module_ops("improved candidate")}),
+            ),
+            (
+                "stale",
+                "nofy_release_deploy",
+                json!({"mode":"publish","source":project,"expected_release":first}),
+            ),
+            (
+                "check2",
+                "nofy_release_check",
+                json!({"mode":"plan","source":project}),
+            ),
+            (
+                "activate",
+                "nofy_release_deploy",
+                json!({"mode":"activate","source":project,"expected_release":second}),
+            ),
+            (
+                "publish",
+                "nofy_release_deploy",
+                json!({"mode":"publish","source":project,"expected_release":second}),
+            ),
+            (
+                "publish_again",
+                "nofy_release_deploy",
+                json!({"mode":"publish","source":project,"expected_release":second}),
+            ),
+            ("list", "nofy_project_list", json!({})),
+        ] {
+            if tool_result(&request, id).is_none() {
+                return Ok(tool_call(id, name, args));
+            }
+        }
+        Ok(ModelResponse {
+            output: "candidate-authoring-complete".into(),
+            ..Default::default()
+        })
+    }
+}
+struct CandidateScriptFactory(Arc<Mutex<BTreeMap<String, Value>>>);
+impl ModuleFactory for CandidateScriptFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            factory: "host.candidate_script_model".into(),
+            revision: "1".into(),
+            kind: ModuleKind::Model,
+            config_schema: json!({"type":"object","additionalProperties":false}),
+            input_schema: None,
+            output_schema: None,
+            dependencies: BTreeMap::new(),
+            required_capabilities: Default::default(),
+        }
+    }
+    fn build(
+        &self,
+        _: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, RuntimeError> {
+        Ok(ModuleInstance::Model(Arc::new(CandidateScriptModel(
+            Arc::clone(&self.0),
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn in_process_candidate_authoring_preserves_checked_identity_and_activation_boundary() {
+    use nofy_agent_runtime::system::{SystemDocument, content_digest};
+    let dir = private_tempdir();
+    let evidence = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut reg = native::registry(Arc::new(NoCredentials)).unwrap();
+    reg.register_factory(Arc::new(CandidateScriptFactory(Arc::clone(&evidence))))
+        .unwrap();
+
+    // Obtain the host-approved model definition through the same project renderer.
+    let kinds = reg
+        .descriptors()
+        .into_iter()
+        .map(|d| {
+            (
+                d.factory,
+                serde_json::to_value(d.kind)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let mut draft = nofy_agent_project::Source::empty("main", "candidate").unwrap();
+    let ops = serde_json::from_value::<Vec<nofy_protocol::PatchOp>>(candidate_module_ops(
+        "first candidate",
+    ))
+    .unwrap();
+    nofy_agent_project::patch(&mut draft, &ops, &kinds, |_, _, _| unreachable!()).unwrap();
+    let doc: SystemDocument =
+        serde_json::from_value(nofy_agent_project::build_document(&draft, &kinds).unwrap())
+            .unwrap();
+    let pin = content_digest(
+        doc.modules
+            .iter()
+            .find(|m| m.factory == "host.candidate_script_model")
+            .unwrap(),
+    )
+    .unwrap();
+
+    let kernel = ServerBuilder::new(dir.path(), auth())
+        .with_registry(reg)
+        .build()
+        .await
+        .unwrap();
+    let server = serve(kernel.router()).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_kernel = kernel.clone();
+    let worker =
+        tokio::spawn(async move { worker_kernel.run_worker(worker_stop, 2).await.unwrap() });
+    let r = |id: &str| json!({"id":id,"version":"1"});
+    let root = json!({"schema_version":1,"name":"builder","modules":[
+        {"reference":r("model"),"factory":"host.candidate_script_model","config":{}},
+        {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"Build a candidate."}},
+        {"reference":r("sdk"),"factory":"tool.kernel_sdk","config":{
+            "allow_operations":["project.create","project.patch","project.list","release.check","release.deploy"],
+            "build_targets":[{"project_id":"candidate","system":"candidate","mutable_factories":["prompt.static"],"pinned_module_digests":[pin]}]
+        }}
+    ],"programs":{"main":{"kind":"agent","definition":{"name":"main","model":r("model"),"prompt":r("prompt"),"tool_packs":[r("sdk")],"settings":{"max_steps":32}}}}});
+    let (status, deployed) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","source":{"document":root}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{deployed}");
+    let (status, launched)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"builder-run","thread_id":"builder-thread","system":"builder","program":"main","text":"build"})).await;
+    assert!(matches!(status, 200 | 202), "{launched}");
+    let result = wait_run_result(&server, "builder-run").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let (first, second) = {
+        let results = evidence.lock().unwrap();
+        for (id, marker) in [
+            ("foreign", "build_project_denied"),
+            ("stale", "release_digest_changed"),
+            ("activate", "build_activation_denied"),
+        ] {
+            assert!(
+                results[id].to_string().contains(marker),
+                "{id}: {}",
+                results[id]
+            );
+        }
+        let first = unwrap_tool_ok(&results["check1"])["release"].clone();
+        let second = unwrap_tool_ok(&results["check2"])["release"].clone();
+        assert!(first.is_string() && second.is_string(), "{results:?}");
+        assert_ne!(first, second);
+        let published = unwrap_tool_ok(&results["publish"]);
+        let replay = unwrap_tool_ok(&results["publish_again"]);
+        assert_eq!(published["release"], second);
+        assert_eq!(published["created_revision"], replay["created_revision"]);
+        assert_eq!(
+            unwrap_tool_ok(&results["list"])["projects"][0]["project_id"],
+            "candidate"
+        );
+        (first, second)
+    };
+    let (status, active) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=active&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{active}");
+    assert!(active["active"].is_null(), "{active}");
+    let (status, all) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=publications&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{all}");
+    let list = all["publications"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{all}");
+    assert_eq!(list[0]["release"], second);
+    assert_ne!(list[0]["release"], first);
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+fn run_evolution_script(request: &ModelRequest) -> ModelResponse {
+    let resume = request.messages.iter().find_map(|message| {
+        let text = match message {
+            Message::User { content } => Some(content.as_str()),
+            Message::UserParts { content } => content.iter().find_map(|p| match p {
+                nofy_agent_runtime::InputPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        }?;
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(|v| v.get("replay").is_some())
+    });
+    if let Some(resume) = resume {
+        let replay = &resume["replay"];
+        for (id, name, args) in [
+            (
+                "recovered_eval",
+                "nofy_eval_run",
+                json!({"eval_id":"2","system":"candidate","program":"main","candidate_release":replay["release"],"cases":[]}),
+            ),
+            (
+                "recovered_gate",
+                "nofy_gate_promote",
+                json!({"system":"candidate","candidate_release":replay["release"],"eval_id":replay["eval_id"],"expected_revision":replay["baseline_generation"]}),
+            ),
+            (
+                "recovered_export",
+                "nofy_release_inspect",
+                json!({"release":replay["release"],"view":"deployment"}),
+            ),
+        ] {
+            if tool_result(request, id).is_none() {
+                return tool_call(id, name, args);
+            }
+        }
+        return ModelResponse {
+            output: "campaign-recovered".into(),
+            ..Default::default()
+        };
+    }
+    let value = |id: &str, field: &str| {
+        tool_result(request, id)
+            .map(|v| unwrap_tool_ok(&v)[field].clone())
+            .unwrap_or(Value::Null)
+    };
+    let project = json!({"project_id":"candidate"});
+    let steps = [
+        ("describe", "nofy_describe", json!({})),
+        (
+            "create",
+            "nofy_project_create",
+            json!({"project_id":"candidate","agent":"main"}),
+        ),
+        (
+            "patch1",
+            "nofy_project_patch",
+            json!({"project_id":"candidate","ops":candidate_module_ops("first candidate")}),
+        ),
+        ("check1", "nofy_release_check", json!({"source":project})),
+        (
+            "publish1",
+            "nofy_release_deploy",
+            json!({"mode":"publish","source":project,"expected_release":value("check1","release")}),
+        ),
+        (
+            "forge_suite",
+            "nofy_eval_run",
+            json!({"eval_id":"1","system":"candidate","program":"main","candidate_release":value("publish1","release"),"cases":[{"id":"fake"}]}),
+        ),
+        (
+            "eval1",
+            "nofy_eval_run",
+            json!({"eval_id":"1","system":"candidate","program":"main","candidate_release":value("publish1","release"),"cases":[]}),
+        ),
+        (
+            "inspect1",
+            "nofy_eval_inspect",
+            json!({"eval_id":value("eval1","eval_id"),"wait_ms":10000}),
+        ),
+        (
+            "failed_gate",
+            "nofy_gate_promote",
+            json!({"system":"candidate","candidate_release":value("publish1","release"),"eval_id":value("eval1","eval_id"),"expected_revision":value("eval1","baseline_generation")}),
+        ),
+        (
+            "patch2",
+            "nofy_project_patch",
+            json!({"project_id":"candidate","ops":candidate_module_ops("improved candidate")}),
+        ),
+        ("check2", "nofy_release_check", json!({"source":project})),
+        (
+            "publish2",
+            "nofy_release_deploy",
+            json!({"mode":"publish","source":project,"expected_release":value("check2","release")}),
+        ),
+        (
+            "reuse_round",
+            "nofy_eval_run",
+            json!({"eval_id":"1","system":"candidate","program":"main","candidate_release":value("publish2","release"),"cases":[]}),
+        ),
+        (
+            "eval2",
+            "nofy_eval_run",
+            json!({"eval_id":"2","system":"candidate","program":"main","candidate_release":value("publish2","release"),"cases":[]}),
+        ),
+        (
+            "eval2_retry",
+            "nofy_eval_run",
+            json!({"eval_id":"2","system":"candidate","program":"main","candidate_release":value("publish2","release"),"cases":[]}),
+        ),
+        (
+            "inspect2",
+            "nofy_eval_inspect",
+            json!({"eval_id":value("eval2","eval_id"),"wait_ms":10000}),
+        ),
+        (
+            "gate2",
+            "nofy_gate_promote",
+            json!({"system":"candidate","candidate_release":value("publish2","release"),"eval_id":value("eval2","eval_id"),"expected_revision":value("eval2","baseline_generation")}),
+        ),
+        (
+            "gate_status",
+            "nofy_gate_status",
+            json!({"gate_id":value("gate2","gate_id"),"wait_ms":10000}),
+        ),
+        (
+            "gate_retry",
+            "nofy_gate_promote",
+            json!({"system":"candidate","candidate_release":value("publish2","release"),"eval_id":value("eval2","eval_id"),"expected_revision":value("eval2","baseline_generation")}),
+        ),
+        (
+            "patch3",
+            "nofy_project_patch",
+            json!({"project_id":"candidate","ops":candidate_module_ops("regressed candidate")}),
+        ),
+        ("check3", "nofy_release_check", json!({"source":project})),
+        (
+            "publish3",
+            "nofy_release_deploy",
+            json!({"mode":"publish","source":project,"expected_release":value("check3","release")}),
+        ),
+        (
+            "eval3",
+            "nofy_eval_run",
+            json!({"eval_id":"3","system":"candidate","program":"main","candidate_release":value("publish3","release"),"cases":[]}),
+        ),
+        (
+            "inspect3",
+            "nofy_eval_inspect",
+            json!({"eval_id":value("eval3","eval_id"),"wait_ms":10000}),
+        ),
+        (
+            "gate3_denied",
+            "nofy_gate_promote",
+            json!({"system":"candidate","candidate_release":value("publish3","release"),"eval_id":value("eval3","eval_id"),"expected_revision":value("eval3","baseline_generation")}),
+        ),
+        (
+            "patch4",
+            "nofy_project_patch",
+            json!({"project_id":"candidate","ops":candidate_module_ops("improved candidate guard-bad")}),
+        ),
+        ("check4", "nofy_release_check", json!({"source":project})),
+        (
+            "publish4",
+            "nofy_release_deploy",
+            json!({"mode":"publish","source":project,"expected_release":value("check4","release")}),
+        ),
+        (
+            "eval4",
+            "nofy_eval_run",
+            json!({"eval_id":"4","system":"candidate","program":"main","candidate_release":value("publish4","release"),"cases":[]}),
+        ),
+        (
+            "inspect4",
+            "nofy_eval_inspect",
+            json!({"eval_id":value("eval4","eval_id"),"wait_ms":10000}),
+        ),
+        (
+            "gate4",
+            "nofy_gate_promote",
+            json!({"system":"candidate","candidate_release":value("publish4","release"),"eval_id":value("eval4","eval_id"),"expected_revision":value("eval4","baseline_generation")}),
+        ),
+        (
+            "guard_failed",
+            "nofy_gate_status",
+            json!({"gate_id":value("gate4","gate_id"),"wait_ms":10000}),
+        ),
+        (
+            "export_denied",
+            "nofy_release_inspect",
+            json!({"release":value("publish3","release"),"view":"deployment"}),
+        ),
+        (
+            "export_accepted",
+            "nofy_release_inspect",
+            json!({"release":value("publish2","release"),"view":"deployment"}),
+        ),
+        (
+            "round_limit",
+            "nofy_eval_run",
+            json!({"eval_id":"5","system":"candidate","program":"main","candidate_release":value("publish4","release"),"cases":[]}),
+        ),
+    ];
+    for (id, tool, args) in steps {
+        if tool_result(request, id).is_none() {
+            return tool_call(id, tool, args);
+        }
+    }
+    ModelResponse {
+        output: "evolution-script-complete".into(),
+        ..Default::default()
+    }
+}
+
+async fn build_campaign_host(
+    builder: ServerBuilder,
+    urls: Option<(&str, &str)>,
+) -> nofy_server::KernelHost {
+    #[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
+    let builder = if let Some((runtime, eval)) = urls {
+        builder
+            .with_runtime_database(runtime.to_owned())
+            .with_eval_backend(Arc::new(
+                nofy_agent_eval::NetworkEvalBackend::connect(eval)
+                    .await
+                    .unwrap(),
+            ))
+    } else {
+        builder
+    };
+    #[cfg(not(all(feature = "network-runtime-storage", feature = "network-eval-storage")))]
+    assert!(urls.is_none());
+    builder.build().await.unwrap()
+}
+
+#[tokio::test]
+async fn trusted_evolution_campaign_and_independent_release_handoff() {
+    run_evolution_campaign(None).await;
+}
+
+#[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
+#[tokio::test]
+#[ignore = "requires independent disposable PostgreSQL runtime and Eval databases"]
+async fn postgres_trusted_evolution_campaign_and_independent_release_handoff() {
+    let rt = std::env::var("NOFY_TEST_RSI_POSTGRES_RUNTIME_URL").unwrap();
+    let ev = std::env::var("NOFY_TEST_RSI_POSTGRES_EVAL_URL").unwrap();
+    run_evolution_campaign(Some((&rt, &ev))).await;
+}
+#[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
+#[tokio::test]
+#[ignore = "requires independent disposable MySQL runtime and Eval databases"]
+async fn mysql_trusted_evolution_campaign_and_independent_release_handoff() {
+    let rt = std::env::var("NOFY_TEST_RSI_MYSQL_RUNTIME_URL").unwrap();
+    let ev = std::env::var("NOFY_TEST_RSI_MYSQL_EVAL_URL").unwrap();
+    run_evolution_campaign(Some((&rt, &ev))).await;
+}
+
+async fn run_evolution_campaign(urls: Option<(&str, &str)>) {
+    use nofy_agent_runtime::system::{SystemDocument, content_digest};
+    let dir = private_tempdir();
+    let evidence = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut reg = native::registry(Arc::new(NoCredentials)).unwrap();
+    reg.register_factory(Arc::new(CandidateScriptFactory(Arc::clone(&evidence))))
+        .unwrap();
+    let kinds = reg
+        .descriptors()
+        .into_iter()
+        .map(|d| {
+            (
+                d.factory,
+                serde_json::to_value(d.kind)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let mut draft = nofy_agent_project::Source::empty("main", "candidate").unwrap();
+    let ops = serde_json::from_value::<Vec<nofy_protocol::PatchOp>>(candidate_module_ops(
+        "first candidate",
+    ))
+    .unwrap();
+    nofy_agent_project::patch(&mut draft, &ops, &kinds, |_, _, _| unreachable!()).unwrap();
+    let doc: SystemDocument =
+        serde_json::from_value(nofy_agent_project::build_document(&draft, &kinds).unwrap())
+            .unwrap();
+    let pin = content_digest(
+        doc.modules
+            .iter()
+            .find(|m| m.factory == "host.candidate_script_model")
+            .unwrap(),
+    )
+    .unwrap();
+
+    let profile:nofy_server::extensions::EvolutionProfile=serde_json::from_value(json!({
+        "id":"campaign-one","system":"candidate","program":"main","round_limit":4,"allow_promotion":true,
+        "cases":[{"id":"train-classify","input":"classify nominal input","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+        "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":true},
+        "change_policy":{"forbid_new_resources":true},
+        "guard_cases":[{"id":"held-out","input":"withheld guard input","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+        "guard_thresholds":{"min_pass_rate":1.0}
+    })).unwrap();
+    let kernel = build_campaign_host(
+        ServerBuilder::new(dir.path(), auth())
+            .with_registry(reg)
+            .with_evolution_profiles(vec![profile.clone()]),
+        urls,
+    )
+    .await;
+    let mut server = serve(kernel.router()).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_kernel = kernel.clone();
+    let worker =
+        tokio::spawn(async move { worker_kernel.run_worker(worker_stop, 4).await.unwrap() });
+    let r = |id: &str| json!({"id":id,"version":"1"});
+    let root = json!({"schema_version":1,"name":"optimizer","modules":[
+        {"reference":r("model"),"factory":"host.candidate_script_model","config":{}},
+        {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"Construct an agent and improve it."}},
+        {"reference":r("sdk"),"factory":"tool.kernel_sdk","config":{
+            "allow_operations":["describe","project.create","project.patch","release.check","release.deploy","release.inspect","eval.run","eval.inspect","gate.promote","gate.status"],
+            "build_targets":[{"project_id":"candidate","system":"candidate","evaluation_profile":"campaign-one","mutable_factories":["prompt.static"],"pinned_module_digests":[pin]}]
+        }}
+    ],"programs":{"main":{"kind":"agent","definition":{"name":"main","model":r("model"),"prompt":r("prompt"),"tool_packs":[r("sdk")],"settings":{"max_steps":64}}}}});
+    let (status, deployed) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        json!({"mode":"activate","source":{"document":root}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{deployed}");
+    let (status,launched)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"optimizer-run","thread_id":"optimizer-thread","system":"optimizer","program":"main","text":"build the classifier"})).await;
+    assert!(matches!(status, 200 | 202), "{launched}");
+    let result = wait_run_result(&server, "optimizer-run").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let accepted = {
+        let results = evidence.lock().unwrap();
+        assert!(
+            !results["describe"]
+                .to_string()
+                .contains("withheld guard input"),
+            "{:?}",
+            results["describe"]
+        );
+        for (id, marker) in [
+            ("forge_suite", "evolution_suite_override"),
+            ("failed_gate", "evolution_promotion_evidence"),
+            ("reuse_round", "evolution_round_conflict"),
+            ("gate3_denied", "evolution_promotion_evidence"),
+            ("export_denied", "evolution_export_denied"),
+            ("round_limit", "decimal round"),
+        ] {
+            assert!(
+                results[id].to_string().contains(marker),
+                "{id}: {}",
+                results[id]
+            );
+        }
+        for (id, verdict) in [
+            ("inspect1", "rejected"),
+            ("inspect2", "passed"),
+            ("inspect3", "rejected"),
+            ("inspect4", "passed"),
+        ] {
+            assert_eq!(
+                unwrap_tool_ok(&results[id])["verdict"],
+                verdict,
+                "{id}: {}",
+                results[id]
+            );
+        }
+        assert_eq!(
+            unwrap_tool_ok(&results["eval2"])["eval_id"],
+            unwrap_tool_ok(&results["eval2_retry"])["eval_id"]
+        );
+        let gate = unwrap_tool_ok(&results["gate_status"]);
+        assert_eq!(gate["state"], "accepted", "{gate}");
+        assert!(gate.get("guard_diagnosis").is_none());
+        assert_eq!(unwrap_tool_ok(&results["gate_retry"])["state"], "accepted");
+        let accepted = unwrap_tool_ok(&results["publish2"])["release"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(gate["candidate_release"], accepted);
+        assert_eq!(
+            unwrap_tool_ok(&results["eval3"])["baseline_release"],
+            accepted
+        );
+        assert_ne!(unwrap_tool_ok(&results["publish3"])["release"], accepted);
+        let rollback = unwrap_tool_ok(&results["guard_failed"]);
+        assert_eq!(rollback["state"], "rolled_back", "{rollback}");
+        assert_eq!(
+            rollback["rollback_receipt"]["active"]["release"], accepted,
+            "{rollback}"
+        );
+        accepted
+    };
+    let (status, active) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=active&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{active}");
+    assert_eq!(active["active"]["release"], accepted);
+    let accepted_activation = active["active"].clone();
+    let resume = {
+        let results = evidence.lock().unwrap();
+        let eval = unwrap_tool_ok(&results["eval2"]);
+        json!({"replay":{"release":accepted,"eval_id":eval["eval_id"],"baseline_generation":eval["baseline_generation"]}}).to_string()
+    };
+    // Restart both Runtime and Eval owners. The source was edited after the
+    // accepted gate; replay must use its durable identity, not current source.
+    server.task.abort();
+    let _ = (&mut server.task).await;
+    drop(server);
+    stop.cancel();
+    worker.await.unwrap();
+    drop(kernel);
+    let mut reg = native::registry(Arc::new(NoCredentials)).unwrap();
+    reg.register_factory(Arc::new(CandidateScriptFactory(Arc::clone(&evidence))))
+        .unwrap();
+    let kernel = build_campaign_host(
+        ServerBuilder::new(dir.path(), auth())
+            .with_registry(reg)
+            .with_evolution_profiles(vec![profile]),
+        urls,
+    )
+    .await;
+    let server = serve(kernel.router()).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_kernel = kernel.clone();
+    let worker =
+        tokio::spawn(async move { worker_kernel.run_worker(worker_stop, 4).await.unwrap() });
+    let (status,launched)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"optimizer-recovery","thread_id":"optimizer-recovery-thread","system":"optimizer","program":"main","text":resume})).await;
+    assert!(matches!(status, 200 | 202), "{launched}");
+    let recovered = wait_run_result(&server, "optimizer-recovery").await;
+    assert_eq!(
+        recovered["outcome"]["output"], "campaign-recovered",
+        "{recovered}"
+    );
+    {
+        let results = evidence.lock().unwrap();
+        assert_eq!(
+            unwrap_tool_ok(&results["recovered_eval"])["eval_id"],
+            unwrap_tool_ok(&results["eval2"])["eval_id"]
+        );
+        assert_eq!(
+            unwrap_tool_ok(&results["recovered_gate"])["gate_id"],
+            unwrap_tool_ok(&results["gate2"])["gate_id"]
+        );
+        assert_eq!(
+            unwrap_tool_ok(&results["recovered_gate"])["state"],
+            "accepted"
+        );
+    }
+    let (status, active) = req(
+        &server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=active&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{active}");
+    assert_eq!(
+        active["active"], accepted_activation,
+        "replay must not reactivate"
+    );
+    // The mutable project now contains a later rejected/rolled-back candidate.
+    // Export the exact accepted release, then install on a clean second Host.
+    let (status, deployment) = req(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v1/releases/{accepted}?view=deployment"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{deployment}");
+    assert_eq!(deployment["system"]["digest"], accepted);
+    assert_eq!(
+        unwrap_tool_ok(&evidence.lock().unwrap()["export_accepted"]),
+        &deployment
+    );
+
+    let target_dir = private_tempdir();
+    let mut target_registry = native::registry(Arc::new(NoCredentials)).unwrap();
+    target_registry
+        .register_factory(Arc::new(CandidateScriptFactory(Arc::new(Mutex::new(
+            BTreeMap::new(),
+        )))))
+        .unwrap();
+    let target_kernel = ServerBuilder::new(target_dir.path(), auth())
+        .with_registry(target_registry)
+        .build()
+        .await
+        .unwrap();
+    let target_server = serve(target_kernel.router()).await;
+    let (status, published) = req(
+        &target_server,
+        reqwest::Method::POST,
+        "/api/v1/releases/deploy",
+        json!({"mode":"publish","expected_release":accepted,"source":{"document":deployment}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(published["release"], accepted);
+    let (status, active) = req(
+        &target_server,
+        reqwest::Method::GET,
+        "/api/v1/releases?view=active&system=candidate",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(active["active"].is_null());
+    let (status,activation)=req(&target_server,reqwest::Method::POST,"/api/v1/releases/deploy",json!({"mode":"activate","expected_release":accepted,"source":{"release":accepted},"expected_revision":"0"})).await;
+    assert_eq!(status, 200, "{activation}");
+    assert_eq!(activation["release"], accepted);
+    let target_stop = CancellationToken::new();
+    let target_worker_stop = target_stop.clone();
+    let target_worker = tokio::spawn(async move {
+        target_kernel
+            .run_worker(target_worker_stop, 2)
+            .await
+            .unwrap()
+    });
+    let (status,launched)=req(&target_server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"independent","thread_id":"independent-thread","system":"candidate","text":"classify previously unseen input"})).await;
+    assert!(matches!(status, 200 | 202), "{launched}");
+    let result = wait_run_result(&target_server, "independent").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["outcome"]["output"], "accepted", "{result}");
+    target_stop.cancel();
+    target_worker.await.unwrap();
     stop.cancel();
     worker.await.unwrap();
 }

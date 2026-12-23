@@ -186,6 +186,28 @@ impl KernelContext {
         self.host.resolve_project_document(project_id).await
     }
 
+    /// Compile an already resolved project document without installing resources
+    /// or publishing it. A caller must authorize the exact document before use.
+    pub async fn prepare_candidate_document(
+        &self,
+        document: SystemDocument,
+    ) -> Result<nofy_agent_runtime::system::SystemBundle> {
+        use nofy_agent_runtime::system::SystemFile;
+        let deployment =
+            loader::deployment::DeploymentFile::from_system(SystemFile::Source(document));
+        crate::api::prepare_release_bundle(&self.host, deployment, false).await
+    }
+
+    /// Publish an immutable, previously checked candidate. Never activates it.
+    pub async fn publish_checked_candidate(
+        &self,
+        expected_release: &str,
+        bundle: nofy_agent_runtime::system::SystemBundle,
+    ) -> Result<nofy_agent_runtime::control::Publication> {
+        crate::api::verify_expected_release(expected_release, &bundle)?;
+        self.host.control.import(bundle).await.map_err(Into::into)
+    }
+
     /// Collect optional discovery metadata contributed by mounted extensions.
     pub async fn describe_extensions_metadata(
         &self,

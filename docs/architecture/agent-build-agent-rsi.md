@@ -1,0 +1,43 @@
+# Agent Build Agent / RSI 1.0: trusted campaign contract
+
+This work composes existing Host, authoring, Runtime and Eval contracts; the optimizer remains a replaceable Agent or Workflow. It does not create a second execution loop, database, release catalog, or evaluator.
+
+## Persistent candidate authoring
+
+Opt in through `tool.kernel_sdk` configuration. The default Omni preset keeps its original operations and no build targets. A trusted deployment can set `sdk_operations`, `sdk_build_targets`, and add the matching `nofy_*` names to the root `allowed_tools` floor. The same operation schemas remain available in CLI/MCP. A build target is scoped to a project ID and system, exact mutable factory names, pinned ModuleDefinition SHA-256 content digests, and original required policy/governance references. The model cannot supply arbitrary release documents to these in-process tools. Model, resource, policy, governance, checkpointer and SDK definitions must be pinned; the declared workflow container may be mutable but its nested modules are inspected. Loader normalization that changes pins fails closed.
+
+1. Create/patch the authorized project through the existing ProjectStore. Resolve one snapshot through the Host.
+2. `release.check` checks raw declaration and the resolved composition before returning its exact artifact digest.
+3. `release.deploy(mode=publish, source.project_id=..., expected_release=...)` recompiles that snapshot, requires its checked digest, and publishes the immutable bundle through ControlPlane. A changed candidate returns a digest conflict without publishing. Direct activation and rollback are not available in this scope. Existing external HTTP release deployments also accept the optional expected_release precondition. It is distinct from expected_revision (active generation).
+4. A candidate can be evaluated and activated only through an independent authorized gate.
+
+## Trusted evolution campaign
+
+`nofyd --evolution-profile-file FILE` or `ServerBuilder::with_evolution_profiles` loads a JSON array of operator-owned `EvolutionProfile` values. Keep this file outside editable agent workspaces. Profiles are not sourced from candidate modules. A build target refers to a profile ID only. The profile fixes system, program, 1 32 experiment rounds, cases, A/B thresholds, change policy, distinct guard cases and guard thresholds, and an explicit allow_promotion flag. Cases always use FailOnPause. Eval runs use a fresh paired baseline, not an unverified baseline cache.
+
+An illustrative profile (the actual fixtures and resource pins depend on the user's task):
+
+```json
+[{"id":"classifier-v1","system":"classifier","program":"main","round_limit":4,
+  "cases":[{"id":"train-example","input":"Classify example","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+  "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":true},
+  "change_policy":{"forbid_new_resources":true},
+  "guard_cases":[{"id":"withheld-example","input":"Classify unseen example","assertions":{"expected_status":"completed","output_equals":"accepted"}}],
+  "guard_thresholds":{"min_pass_rate":1.0},"allow_promotion":true}]
+```
+
+The model calls existing operations:
+
+- `eval.run`: the optimizer supplies system, program, candidate_release, decimal round number as eval_id, and cases: []. The scoped SDK constructs the real immutable EvalRunRequest from the trusted profile. Untrusted case/threshold/policy overrides are rejected; the public HTTP Eval path still requires its normal full suite. Profile digest + bounded round maps to one durable eval ID; the existing request-digest transaction rejects a changed candidate for that round. Baseline generation is fixed in the persisted trusted request. The result returns the durable eval_id and decimal baseline_generation.
+- `eval.inspect`: query that campaign's receipt; no unrelated records or raw guard cases are exposed.
+- `gate.promote`: requires passed eval_id, same candidate and exact expected_revision from baseline_generation. The engine uses the fixed independent guard suite. Stale active generation is rejected. The gate ID is derived from the same campaign/round. On reconnect, an already submitted gate returns its stored receipt even if later generations changed.
+- `gate.status`, `gate.abort`: scoped to campaign receipts. The optimizer sees status and publication/rollback receipts, not withheld-case details.
+- `release.inspect(view=deployment)`: scoped to a Gate-accepted release. Export the immutable release, not whatever happens to be in the project's editable source. A separate Host imports the exact deployment with expected_release in publish mode, then activates through its own authorized control plane; all dependency locators and credential references must resolve there. The artifact is not necessarily an offline image or embedded dependency closure.
+
+A campaign's content identity and fixed number of rounds survive restart using the existing EvalPersistence records. Changing the trusted profile is a new explicit campaign. The profile is not a general optimization strategy: ranking and candidate creation remain Agent/module logic. The gate can roll back a candidate whose withheld guard fails; rollback changes versions, not external effects already observed.
+
+## Evidence and boundaries
+
+The scripted Host integration exercises an actual optimizer run creating candidates, failed evaluation, successful candidate, guard-triggered rollback, duplicate round rejection, idempotent replay, exact version export, and independent target Host execution. It deliberately edits the project after acceptance and proves the earlier release is what is exported. The same suite is exercised with runtime and Eval each on SQLite, PostgreSQL, and MySQL, and replay after both authorities reopen. The scripted model demonstrates lifecycle behavior, not quality improvement of a real LLM.
+
+This first trusted campaign targets other Agent declarations. Since current Eval jobs share the source Host, they reject target bundles carrying live SDK authoring/evaluation/promotion operations. Self-evaluation of an authoring-enabled optimizer must use a separately isolated Host with scoped experimental authoring and no production control authority; do not weaken this guard or infer isolation from names. Locked process resources require real source/dependency acquisition on a clean Host; current simple deployment fixture uses no locked process payload. Additional live code-repair and noncoding task comparisons, real model evidence and independent self-evolution remain acceptance work. No model weights or Runtime loop are modified.

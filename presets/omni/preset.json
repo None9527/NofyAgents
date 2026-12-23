@@ -660,21 +660,16 @@
       },
       {
         "config": {
-          "allow_operations": [
-            "schema",
-            "run.list",
-            "run.inspect",
-            "run.start",
-            "run.wait",
-            "run.input",
-            "run.control",
-            "package.list",
-            "package.init"
-          ],
+          "allow_operations": {
+            "$parameter": "/sdk_operations"
+          },
           "attached_targets": [
             "task",
             "assemble"
-          ]
+          ],
+          "build_targets": {
+            "$parameter": "/sdk_build_targets"
+          }
         },
         "factory": "tool.kernel_sdk",
         "reference": {

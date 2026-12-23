@@ -819,6 +819,24 @@ fn base_settings_schema() -> Value {
                 }
             },
             "model_settings": {"type": "object", "default": {}},
+            "sdk_operations": {
+                "type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+                "items":{"type":"string","minLength":1,"maxLength":128},
+                "description":"Explicit trusted in-process SDK operation grant. Add matching tool names to allowed_tools.",
+                "default":["schema","run.list","run.inspect","run.start","run.wait","run.input","run.control","package.list","package.init"]
+            },
+            "sdk_build_targets": {
+                "type":"array","maxItems":32,"default":[],
+                "description":"Explicit project/system and factory/content-pin grants; optionally reference a host-owned evaluation_profile.",
+                "items":{"type":"object","required":["project_id","system"],"additionalProperties":false,"properties":{
+                    "project_id":{"type":"string","minLength":1},"system":{"type":"string","minLength":1},
+                    "evaluation_profile":{"type":"string","minLength":1},
+                    "mutable_factories":{"type":"array","items":{"type":"string"}},
+                    "pinned_module_digests":{"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+                    "required_policies":{"type":"array","items":{"type":"object"}},
+                    "required_governance":{"type":"array","items":{"type":"object"}}
+                }}
+            },
             "system_name": {"type": "string", "minLength": 1, "default": "omni"}
         }
     })
@@ -896,17 +914,8 @@ fn main() -> Result<()> {
                     "reference": reference("kernel-sdk"),
                     "factory": "tool.kernel_sdk",
                     "config": {
-                        "allow_operations": [
-                            "schema",
-                            "run.list",
-                            "run.inspect",
-                            "run.start",
-                            "run.wait",
-                            "run.input",
-                            "run.control",
-                            "package.list",
-                            "package.init"
-                        ],
+                        "allow_operations": {"$parameter":"/sdk_operations"},
+                        "build_targets": {"$parameter":"/sdk_build_targets"},
                         "attached_targets": ["task", "assemble"]
                     }
                 }
