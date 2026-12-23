@@ -104,6 +104,14 @@ pub struct RuleApprovalEvidence {
     pub summary: Value,
 }
 
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovalRuleOffer {
+    pub(crate) hint: RuleApprovalEvidence,
+    pub(crate) anchors: std::collections::BTreeMap<String, String>,
+    pub(crate) request_digest: String,
+}
 #[async_trait::async_trait]
 pub trait ApprovalLifecycle: LeaseAuthority {
     async fn request_approval(

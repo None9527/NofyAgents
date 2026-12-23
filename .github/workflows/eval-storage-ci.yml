@@ -63,7 +63,7 @@ jobs:
           cargo test --locked -p nofy-agent-runtime --lib history_contract_tests
       - name: Validate SQLite Runtime fencing and durable execution
         run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
-      - name: Validate native PostgreSQL and MySQL Runtime substrate (lease/checkpoint/budget)
+      - name: Validate real PostgreSQL and MySQL Runtime command contracts (partial)
         env:
           NOFY_TEST_RUNTIME_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable
           NOFY_TEST_RUNTIME_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_eval?ssl-mode=required

@@ -58,7 +58,6 @@ impl ModelReconciliationTicket {
     }
 }
 impl ModelReconciliation {
-    #[cfg(any(feature = "sqlite", test))]
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.ticket.validate()?;
         if serde_json::to_vec(self).map_err(invalid)?.len() > 1024 * 1024 {

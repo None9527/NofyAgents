@@ -30,73 +30,7 @@ const READY_ACTION: &str = "a.scope = ''
     )";
 
 pub(super) fn action_digest(action: &ManagedAction) -> Result<String, Error> {
-    bounded_name(&action.command_id)?;
-    bounded_name(&action.run_id)?;
-    match &action.command {
-        RunCommand::AmendBudget {
-            profile_identity, ..
-        } => {
-            if let Some(id) = profile_identity {
-                bounded_name(id)?;
-            }
-        }
-        RunCommand::Approve { request, .. } => {
-            bounded_name(&request.run_id)?;
-            bounded_name(&request.thread_id)?;
-            crate::tool_program::validate_call(&request.call)?;
-        }
-        RunCommand::Abandon {
-            reason,
-            acknowledge_unresolved,
-        } => {
-            if !acknowledge_unresolved || reason.trim().is_empty() || reason.len() > 4096 {
-                return Err(Error::Composition(
-                    "abandon requires a reason of 1..=4096 bytes and acknowledgement of unresolved effects".into(),
-                ));
-            }
-        }
-        RunCommand::ReconcileModel { receipt } => receipt.validate()?,
-        RunCommand::ReconcileHook { receipt } => receipt.validate()?,
-        RunCommand::ReconcileRootTool { receipt } => {
-            crate::tool_program::validate_call(&receipt.call)?;
-        }
-        RunCommand::ReconcileChild { receipt } => {
-            bounded_name(&receipt.child_run_id)?;
-            crate::tool_program::validate_call(&receipt.call)?;
-        }
-        #[cfg(feature = "workflow")]
-        RunCommand::Human {
-            target_run_id,
-            workflow_path,
-            ..
-        } => {
-            bounded_name(target_run_id)?;
-            if workflow_path.len() > 16 {
-                return Err(Error::Composition(
-                    "human workflow path exceeds 16 modules".into(),
-                ));
-            }
-        }
-        RunCommand::ResumeAfterCancel { through }
-            if *through == 0 || *through > i64::MAX as u64 =>
-        {
-            return Err(Error::Composition("invalid cancel resume cursor".into()));
-        }
-        RunCommand::Control { control } => {
-            let id = match control {
-                crate::supervisor::RunControlCommand::RetryModel(c) => &c.command_id,
-                crate::supervisor::RunControlCommand::ResumeChildCancel(c) => &c.command_id,
-            };
-            if id != &action.command_id {
-                return Err(Error::Composition("control command IDs disagree".into()));
-            }
-        }
-        RunCommand::Resume | RunCommand::ResumeAfterCancel { .. } => {}
-    }
-    if serde_json::to_vec(action).map_err(db_error)?.len() > 1024 * 1024 {
-        return Err(Error::Composition("management action exceeds 1 MiB".into()));
-    }
-    content_digest(action)
+    crate::runtime_contract::managed_action_digest(action)
 }
 
 pub(super) fn read(

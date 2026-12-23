@@ -1,11 +1,17 @@
 //! PostgreSQL/MySQL native lease, checkpoint and budget substrate. This is not yet a
-//! complete RuntimeAuthority: no Host may select it until mailbox, compound budget governance,
+//! complete RuntimeAuthority: no Host may select it until run/session/command and compound budget governance,
 //! compound commands, maintenance and the shared acceptance suite are present.
 use crate::{Checkpoint, Checkpointer, Error, lease::Lease};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{Any, AnyPool, Row, Transaction, any::AnyPoolOptions};
 use std::time::Duration;
+mod approval;
+mod events;
+mod execution;
+mod mailbox;
+mod managed;
+mod schema;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDialect {
@@ -104,6 +110,18 @@ impl NetworkRuntimeCore {
         let pool = AnyPoolOptions::new()
             .max_connections(8)
             .acquire_timeout(Duration::from_secs(10))
+            .after_connect(move |connection, _metadata| {
+                Box::pin(async move {
+                    // Producer lookup may precede the thread lock. Its later
+                    // reads must observe committed state after that lock.
+                    let stmt = dialect.choose(
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                    );
+                    sqlx::query(stmt).execute(connection).await?;
+                    Ok(())
+                })
+            })
             .connect(url)
             .await
             .map_err(db_error)?;
@@ -165,7 +183,10 @@ impl NetworkRuntimeCore {
                 "SELECT key_hash FROM nofy_runtime_budget_roots_v1 LIMIT 0",
                 "SELECT root_hash FROM nofy_runtime_budget_operations_v1 LIMIT 0",
                 "SELECT root_hash FROM nofy_runtime_budget_events_v1 LIMIT 0",
-            ] {
+            ]
+            .into_iter()
+            .chain(schema::PROBE_EMPTY.iter().copied())
+            {
                 sqlx::query(stmt)
                     .execute(&self.pool)
                     .await
@@ -173,7 +194,11 @@ impl NetworkRuntimeCore {
             }
             return Ok(());
         }
-        for stmt in domain_ddl {
+        let execution_ddl = match self.dialect {
+            NetworkDialect::Postgres => schema::PG,
+            NetworkDialect::MySql => schema::MYSQL,
+        };
+        for stmt in domain_ddl.iter().chain(execution_ddl) {
             sqlx::query(*stmt)
                 .execute(&self.pool)
                 .await
@@ -185,7 +210,10 @@ impl NetworkRuntimeCore {
             "SELECT key_hash FROM nofy_runtime_budget_roots_v1 LIMIT 1",
             "SELECT root_hash FROM nofy_runtime_budget_operations_v1 LIMIT 1",
             "SELECT root_hash FROM nofy_runtime_budget_events_v1 LIMIT 1",
-        ] {
+        ]
+        .into_iter()
+        .chain(schema::PROBE_POPULATED.iter().copied())
+        {
             if sqlx::query(stmt)
                 .fetch_optional(&self.pool)
                 .await
@@ -594,5 +622,31 @@ impl Checkpointer for NetworkFencedState {
         self.core
             .save_bound(key, expected, cp, Some(&self.proof))
             .await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::lease::LeaseAuthority for NetworkRuntimeCore {
+    type Proof = Lease;
+    type State = NetworkFencedState;
+    fn authority_identity(&self) -> &str {
+        NetworkRuntimeCore::authority_identity(self)
+    }
+    async fn acquire_lease(
+        &self,
+        key: String,
+        owner: String,
+        ttl: Duration,
+    ) -> Result<Lease, Error> {
+        NetworkRuntimeCore::acquire_lease(self, key, owner, ttl).await
+    }
+    async fn renew_lease(&self, proof: &Lease, ttl: Duration) -> Result<(), Error> {
+        NetworkRuntimeCore::renew_lease(self, proof, ttl).await
+    }
+    async fn release_lease(&self, proof: &Lease) -> Result<(), Error> {
+        NetworkRuntimeCore::release_lease(self, proof).await
+    }
+    fn fenced_state(&self, proof: &Lease) -> Result<NetworkFencedState, Error> {
+        NetworkRuntimeCore::fenced_state(self, proof)
     }
 }

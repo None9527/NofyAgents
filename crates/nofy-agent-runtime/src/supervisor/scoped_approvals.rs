@@ -5,14 +5,8 @@ use crate::runtime_contract::{ApprovalLifecycle, RuleApprovalEvidence};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Offer {
-    hint: RuleApprovalEvidence,
-    anchors: BTreeMap<String, String>,
-    request_digest: String,
-}
 pub use crate::runtime_contract::ApprovalGrant;
+use crate::runtime_contract::ApprovalRuleOffer as Offer;
 
 fn invalid(message: &str) -> Error {
     Error::Checkpoint(format!("approval scope: {message}"))

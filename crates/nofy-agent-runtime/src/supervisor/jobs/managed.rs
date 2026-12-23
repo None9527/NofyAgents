@@ -58,25 +58,6 @@ pub(super) fn restore_scope(
 
 pub use crate::runtime_contract::{ManagedCommand, ManagedRun, ManagedRunRequest, RunCommand};
 
-impl RunCommand {
-    pub(super) fn kind_str(&self) -> &'static str {
-        match self {
-            Self::AmendBudget { .. } => "amend_budget",
-            Self::Approve { .. } => "approve",
-            Self::Abandon { .. } => "abandon",
-            Self::ReconcileModel { .. } => "reconcile_model",
-            Self::ReconcileHook { .. } => "reconcile_hook",
-            Self::ReconcileRootTool { .. } => "reconcile_root_tool",
-            Self::ReconcileChild { .. } => "reconcile_child",
-            Self::Resume => "resume",
-            Self::ResumeAfterCancel { .. } => "resume_after_cancel",
-            Self::Control { .. } => "control",
-            #[cfg(feature = "workflow")]
-            Self::Human { .. } => "human",
-        }
-    }
-}
-
 struct PreparedAction {
     #[cfg(feature = "workflow")]
     human: Option<Result<crate::workflow::compile::CompiledWorkflow, Error>>,
@@ -84,52 +65,9 @@ struct PreparedAction {
 
 pub use crate::runtime_contract::{ManagedAction, ManagedActionRecord};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ActionResult {
-    outcome: Option<RunOutcome>,
-    error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    abandonment: Option<Abandonment>,
-}
-
-impl ActionResult {
-    pub(super) fn from_execution(result: Result<RunOutcome, String>) -> Self {
-        match result {
-            Ok(outcome) => Self {
-                outcome: Some(outcome),
-                error: None,
-                abandonment: None,
-            },
-            Err(error) => Self {
-                outcome: None,
-                error: Some(error.chars().take(8192).collect()),
-                abandonment: None,
-            },
-        }
-    }
-}
-
+use crate::runtime_contract::SavedActionResult as ActionResult;
 pub(super) fn request_digest(request: &ManagedRunRequest) -> Result<String, Error> {
-    for value in [
-        &request.run_id,
-        &request.thread_id,
-        &request.system,
-        &request.program,
-    ] {
-        bounded_name(value)?;
-    }
-    if request.release.len() != 64 || !request.release.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Composition(
-            "managed run requires an exact release digest".into(),
-        ));
-    }
-    if let Some(input) = &request.input {
-        crate::mailbox::validate_message(input)?;
-    }
-    if let Some(parameters) = &request.parameters {
-        crate::system::invocation::validate_parameters(parameters)?;
-    }
-    content_digest(request)
+    crate::runtime_contract::managed_request_digest(request)
 }
 
 const MANAGED_RUN_CAPACITY: u64 = 10_000;

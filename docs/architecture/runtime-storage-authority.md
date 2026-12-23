@@ -75,11 +75,15 @@ publishes observer notifications. Dropping any is a semantic change.
   compilation and cross-crate Clippy passed. The native SQLite handle remains
   separate for physical placement/history and retention inspection only.
 - Native PostgreSQL/MySQL lease, checkpoint and budget substrate is now
-  implemented. Three real-service WSL contract cases passed with PostgreSQL
+  implemented. Seven real-service WSL contract cases passed with PostgreSQL
   18.7 and MySQL 8.4.13. PostgreSQL 17 + MySQL 8.4 CI is prepared but not yet
   run from this local commit. See runtime-network-adapter.md for exact scope.
-- Remaining: native run/job/mailbox/session/work/approval/recovery commands,
-  portable maintenance, backend selection, and full real-backend acceptance. Do not confuse
+- Native plain Program run/job/mailbox/child/event commands, non-session
+  managed admission/action settlement, and root/thread approvals now use
+  native transactions. Runtime ports are incomplete; no network Host yet.
+- Remaining: native sessions, background ownership/work, administrative and
+  effect recovery, complete queries/notifications, portable maintenance,
+  backend selection, and full real-backend acceptance. Do not confuse
   the local authority cutover with completion of Storage Runtime 1.0.
 
 ## Implementation order

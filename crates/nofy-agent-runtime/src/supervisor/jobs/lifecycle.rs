@@ -97,25 +97,13 @@ pub(in crate::supervisor) fn finish(
         .map(|payload| serde_json::from_str::<crate::Checkpoint>(&payload).map_err(db_error))
         .transpose()?;
     let proof = saved.proof()?;
-    let initialized = checkpoint
-        .as_ref()
-        .is_some_and(|checkpoint| checkpoint.state.input_progress.initial.as_ref() == Some(&proof));
-    let safe = initialized
-        && job_state == "running"
-        && checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| !checkpoint.state.has_pending_work());
-    let state = if record.status == "failed" {
-        "failed"
-    } else if record.status == "paused" || record.status == "budget_exceeded" {
-        "waiting"
-    } else if record.status == "cancelled" && !initialized {
-        "cancelled"
-    } else if safe {
-        "closed"
-    } else {
-        "waiting"
-    };
+    let state = crate::runtime_contract::finished_job_status(
+        &record.status,
+        JobStatus::from_storage(&job_state)?,
+        checkpoint.as_ref(),
+        &proof,
+    )
+    .storage_name();
     tx.execute(
         "UPDATE agent_runtime_jobs SET status = ?1 WHERE run_id = ?2",
         params![state, record.run_id],

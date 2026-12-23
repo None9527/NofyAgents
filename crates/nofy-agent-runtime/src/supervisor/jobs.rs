@@ -51,16 +51,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn status(value: &str) -> Result<JobStatus, Error> {
-    match value {
-        "queued" => Ok(JobStatus::Queued),
-        "running" => Ok(JobStatus::Running),
-        "waiting" => Ok(JobStatus::Waiting),
-        "failed" => Ok(JobStatus::Failed),
-        "closed" => Ok(JobStatus::Closed),
-        "cancelled" => Ok(JobStatus::Cancelled),
-        "abandoned" => Ok(JobStatus::Abandoned),
-        _ => Err(Error::Checkpoint("unknown job status".into())),
-    }
+    JobStatus::from_storage(value)
 }
 
 fn insert(

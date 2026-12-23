@@ -161,3 +161,106 @@ pub struct ProgramJobRecord {
 }
 
 pub type ExecutionJobRecord = ProgramJobRecord;
+
+impl JobStatus {
+    pub fn storage_name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+            Self::Abandoned => "abandoned",
+        }
+    }
+    pub fn from_storage(value: &str) -> Result<Self, Error> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "waiting" => Ok(Self::Waiting),
+            "failed" => Ok(Self::Failed),
+            "closed" => Ok(Self::Closed),
+            "cancelled" => Ok(Self::Cancelled),
+            "abandoned" => Ok(Self::Abandoned),
+            _ => Err(Error::Checkpoint("unknown job status".into())),
+        }
+    }
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Closed | Self::Cancelled | Self::Abandoned)
+    }
+}
+
+/// Shared outcome classification, independent of backend and UI.
+pub fn run_outcome_status(outcome: &crate::RunOutcome) -> &'static str {
+    use crate::RunOutcome;
+    match outcome {
+        RunOutcome::Completed { state, .. } if state.completion_info.refusal.is_some() => "refused",
+        RunOutcome::Completed { state, .. }
+            if state.completion_info.stop_reason.as_deref() == Some("length") =>
+        {
+            "truncated"
+        }
+        RunOutcome::Completed { .. } => "completed",
+        RunOutcome::Paused { .. } => "paused",
+        RunOutcome::Cancelled { .. } => "cancelled",
+        RunOutcome::BudgetExceeded { .. } => "budget_exceeded",
+    }
+}
+
+/// The original submission, composition and immutable result must match before
+/// any backend can return a closed-job receipt.
+pub fn validate_job_run(
+    record: &crate::history::ExecutionRecord,
+    submission: &ProgramSubmission,
+    hash: &str,
+) -> Result<(), Error> {
+    if record.submission.as_deref() != Some(hash)
+        || record.run_id != submission.run_id
+        || record.thread_id != submission.thread_id
+        || digest(record.composition.as_bytes()) != submission.composition_digest
+        || serde_json::to_value(&record.snapshot).map_err(encoding_error)?
+            != serde_json::to_value(&submission.snapshot).map_err(encoding_error)?
+    {
+        return Err(Error::Checkpoint(
+            "closed job receipt identity changed".into(),
+        ));
+    }
+    Ok(())
+}
+pub fn cached_job_outcome(
+    record: crate::history::ExecutionRecord,
+    submission: &ProgramSubmission,
+    hash: &str,
+) -> Result<crate::RunOutcome, Error> {
+    validate_job_run(&record, submission, hash)?;
+    let outcome = record
+        .outcome
+        .ok_or_else(|| Error::Checkpoint("closed job has no outcome".into()))?;
+    if record.status != run_outcome_status(&outcome) || record.error.is_some() {
+        return Err(Error::Checkpoint("closed job result/status changed".into()));
+    }
+    Ok(outcome)
+}
+
+/// Completion cannot close a job until the original initial input is durably
+/// acknowledged and the checkpoint contains no unfinished work.
+pub fn finished_job_status(
+    record_status: &str,
+    current: JobStatus,
+    checkpoint: Option<&crate::Checkpoint>,
+    proof: &crate::mailbox::InitialInputProof,
+) -> JobStatus {
+    let initialized =
+        checkpoint.is_some_and(|cp| cp.state.input_progress.initial.as_ref() == Some(proof));
+    let safe = initialized
+        && current == JobStatus::Running
+        && checkpoint.is_some_and(|cp| !cp.state.has_pending_work());
+    match record_status {
+        "failed" => JobStatus::Failed,
+        "paused" | "budget_exceeded" => JobStatus::Waiting,
+        "cancelled" if !initialized => JobStatus::Cancelled,
+        _ if safe => JobStatus::Closed,
+        _ => JobStatus::Waiting,
+    }
+}

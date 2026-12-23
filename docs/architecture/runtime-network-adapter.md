@@ -26,9 +26,11 @@ command and the shared integration suite.
 - SQL is private to the adapter. The public RuntimeHandle and Supervisor
   select no SQL dialect and receive no transaction or pool. SQL errors omit
   credentials and data values.
-- Local WSL real-service validation passed all three contract cases against
+- Local WSL real-service validation passed all seven contract cases against
   PostgreSQL 18.7 and MySQL 8.4.13 (independent actual DBs), including lease,
-  checkpoint CAS, budget receipt replay and cross-engine authority isolation.
+  checkpoint CAS, budget receipt replay, cross-engine authority isolation,
+  plain Program FIFO/run/mailbox/events, and managed approval/action
+  receipt transactions.
   MySQL uses TLS for fresh caching_sha2_password authentication: a warm auth
   cache is not evidence that plaintext full authentication works. CI uses
   TLS-required for this disposable service; production must configure
@@ -39,27 +41,60 @@ command and the shared integration suite.
   both engine identities. Local database daemons are disposable fixtures,
   not a production database. CI must run PostgreSQL 17 and MySQL 8.4.
 
-## Next indivisible command group: run, job and mailbox
+## Implemented native execution and control command group
 
-Do not implement a second Supervisor loop or route an execution to SQLite
-for unimplemented commands. Port run records, current thread ownership, jobs,
-managed actions, child membership and mailbox/control receipts as one native
-authority group. The core invariant is the current leased root, original
-release/snapshot and exact submitted command. Validate child ownership and
-route identity inside every native transaction.
+- Native thread/current-run records and immutable run-ID ownership rail
+  arbitrate the job and run tables together. Program FIFO admission, initial
+  input proof/acknowledgement, interrupted initialization, terminal receipt
+  replay and queued cancellation use native transactions. Original IDs are
+  retained beside their index digest. Root handoff checks pending work.
+- Root event cursors allocate under the root transaction. Stable event keys
+  preserve exact identity/digest on replay. Child/control records are scoped
+  to their original root and parent. Reads do not depend on observer delivery.
+- Mailbox producers and consumers share the same thread lock; consumers also
+  hold the root lease. Address and input identity, capacity, separate
+  steering/follow-up queues, tool barriers, immutable acknowledgement and
+  targeted cancellation are checked in native transactions.
+- Managed request and job admission are an atomic command. The native command
+  rail supports FIFO claims, idempotent admission, settled-action pruning,
+  action receipt settlement and atomic terminal-run + action receipt. An
+  unmanaged job cannot be adopted by a managed request. The 10,000 managed
+  run capacity fails closed until safe managed-run pruning (including
+  session/work/recovery references) has been implemented.
+- Approval decisions are bound to the original call, root/child ownership
+  and active cancellation state. Compiled rule offers allow root/thread
+  anchors, immutable decision scopes, exact grant lookup and CAS revocation;
+  session anchors require the native session membership transaction. A
+  waiting root becomes runnable only with its exact approved continuation
+  or matching cancellation. These paths have real backend contract tests,
+  but not the complete Host acceptance matrix.
+- Both network connection pools explicitly use READ COMMITTED because an
+  initial read may locate a thread before taking its serialization lock.
+  Subsequent reads after that lock must observe the committed predecessor.
 
-Use stable lock ordering (metadata, root lease, current thread/run, then
-sorted child/job/command keys). Budget floor locks are acquired in a stable
-ordered list when compound effect settlement spans multiple floors. Keep the
-original canonical JSON and command IDs, but use typed index columns for
-querying and constraints. Do not rely on MySQL's default collation for any
-business identity; compare the original string exactly.
+## Next indivisible command group: session + background work + original recovery
 
-A root event stream requires a native monotonic commit cursor. Neither an
-auto-increment/sequence allocation nor a process-local mutex proves commit
-order. Serialize cursor allocation and append with the owned root. Reopen
-and replay must return all committed pages without relying on notification
-delivery. Cross-process notification is a hint; database reads are the truth.
+The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
+MailboxSender, BudgetStore, ExecutionHistoryReader and ApprovalLifecycle;
+it is not yet a RuntimeAuthority and must not be supplied to the Host.
+
+1. Session records, typed request/release/policy admission, prepare/commit
+   receipts, branches/forks and title operations. Bind each admitted turn to
+   the original session budget root in the same run-begin transaction, with
+   composition adoption permitted only at the established turn boundary.
+2. Background work ownership and origin/session/digest binding in the
+   managed admission transaction; work controls require the caller's original
+   proof, and managed-run capacity pruning must retain active and referenced
+   execution. This completes the remaining JobLifecycle and WorkLifecycle
+   operations without stubbing unsupported commands.
+3. Administrative abandonment plus model/tool/Hook recovery and their
+   coupled ledger/child/checkpoint receipts. Native scope floor locks must be
+   acquired in stable order in one transaction. Do not split a compound
+   effect settlement across independent driver transactions.
+4. Complete RunLifecycle, SessionLifecycle, RecoveryLifecycle, read/query
+   projections and committed cross-process notification hints. Then implement
+   matching maintenance ownership, retention, backend selection and the full
+   Host acceptance suites.
 
 ## Finish before selecting the new backend
 

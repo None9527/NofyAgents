@@ -7,24 +7,7 @@ pub(super) fn cached_outcome(
     submission: &ExecutionSubmission,
     hash: &str,
 ) -> Result<RunOutcome, Error> {
-    if record.submission.as_deref() != Some(hash)
-        || record.run_id != submission.run_id
-        || record.thread_id != submission.thread_id
-        || digest(record.composition.as_bytes()) != submission.composition_digest
-        || serde_json::to_value(&record.snapshot).map_err(db_error)?
-            != serde_json::to_value(&submission.snapshot).map_err(db_error)?
-    {
-        return Err(Error::Checkpoint(
-            "closed job receipt identity changed".into(),
-        ));
-    }
-    let outcome = record
-        .outcome
-        .ok_or_else(|| Error::Checkpoint("closed job has no outcome".into()))?;
-    if record.status != outcome_status(&outcome) || record.error.is_some() {
-        return Err(Error::Checkpoint("closed job result/status changed".into()));
-    }
-    Ok(outcome)
+    crate::runtime_contract::cached_job_outcome(record, submission, hash)
 }
 
 impl<A: RuntimeAuthority> RunSupervisor<A> {

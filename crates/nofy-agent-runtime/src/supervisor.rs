@@ -33,20 +33,7 @@ pub use crate::history::{ChildRunRecord, ExecutionRecord, RunRecord};
 fn child_key(root: &str, child: &str) -> String {
     serde_json::json!([root, child]).to_string()
 }
-fn outcome_status(outcome: &RunOutcome) -> &'static str {
-    match outcome {
-        RunOutcome::Completed { state, .. } if state.completion_info.refusal.is_some() => "refused",
-        RunOutcome::Completed { state, .. }
-            if state.completion_info.stop_reason.as_deref() == Some("length") =>
-        {
-            "truncated"
-        }
-        RunOutcome::Completed { .. } => "completed",
-        RunOutcome::Paused { .. } => "paused",
-        RunOutcome::Cancelled { .. } => "cancelled",
-        RunOutcome::BudgetExceeded { .. } => "budget_exceeded",
-    }
-}
+use crate::runtime_contract::run_outcome_status as outcome_status;
 
 struct TreeObserver<A: RuntimeAuthority> {
     store: A,

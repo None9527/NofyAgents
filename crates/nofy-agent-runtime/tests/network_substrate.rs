@@ -264,3 +264,59 @@ async fn cross_native_authority_isolation() {
     pg.release_lease(&p).await.unwrap();
     mysql.release_lease(&m).await.unwrap();
 }
+// A real compiled Program is used to create the original immutable submission.
+// No model IO is needed to verify the native admission/control transactions.
+struct NoDispatch;
+#[async_trait::async_trait]
+impl nofy_agent_runtime::Model for NoDispatch {
+    async fn complete(
+        &self,
+        _: nofy_agent_runtime::ModelRequest,
+        _: &nofy_agent_runtime::RunContext,
+    ) -> Result<nofy_agent_runtime::ModelResponse, nofy_agent_runtime::Error> {
+        Err(nofy_agent_runtime::Error::Model(
+            "native contract must not dispatch".into(),
+        ))
+    }
+}
+fn compiled_fixture() -> nofy_agent_runtime::program::CompiledProgram {
+    use nofy_agent_runtime::{StaticPrompt, registry::*};
+    let mut registry = ModuleRegistry::default();
+    registry
+        .register_factory(std::sync::Arc::new(InstanceFactory::new(
+            "native.fixture.model",
+            "1",
+            ModuleInstance::Model(std::sync::Arc::new(NoDispatch)),
+        )))
+        .unwrap();
+    registry
+        .register_factory(std::sync::Arc::new(InstanceFactory::new(
+            "native.fixture.prompt",
+            "1",
+            ModuleInstance::Prompt(std::sync::Arc::new(StaticPrompt("act".into()))),
+        )))
+        .unwrap();
+    for (id, factory) in [
+        ("model", "native.fixture.model"),
+        ("prompt", "native.fixture.prompt"),
+    ] {
+        registry
+            .define(ModuleDefinition {
+                reference: ModuleRef::new(id, "1"),
+                factory: factory.into(),
+                config: json!({}),
+                dependencies: Default::default(),
+            })
+            .unwrap();
+    }
+    let definition=serde_json::from_value(json!({"name":"native-fixture-agent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap();
+    nofy_agent_runtime::program::CompiledProgram::for_agent(
+        &nofy_agent_runtime::compile::compile_agent(definition, &registry).unwrap(),
+    )
+    .unwrap()
+}
+
+#[path = "network_substrate/execution.rs"]
+mod execution;
+#[path = "network_substrate/managed.rs"]
+mod managed;

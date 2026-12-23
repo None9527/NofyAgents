@@ -49,7 +49,6 @@ pub struct HookReconciliation {
     pub resolution: HookResolution,
 }
 impl HookReconciliation {
-    #[cfg(feature = "sqlite")]
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if !digest_id(&self.ticket.id)
             || !digest_id(&self.ticket.intent_digest)
@@ -83,7 +82,6 @@ pub struct HookRecoveryPage {
 pub(crate) fn checkpoint(error: impl std::fmt::Display) -> Error {
     Error::Checkpoint(error.to_string())
 }
-#[cfg(feature = "sqlite")]
 fn digest_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
