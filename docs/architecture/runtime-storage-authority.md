@@ -1,8 +1,9 @@
 # Runtime storage authority: backend migration plan
 
-Status: the validated read ports and initial leased execution-state contract
-are implemented. SQLite remains the canonical Runtime implementation; network
-Eval storage is separate and does not imply network Runtime support.
+Status: the validated read ports, leased execution-state contract and the
+major SQLite authority command families are implemented. SQLite remains the
+only durable Runtime implementation; network Eval storage is separate and does
+not imply network Runtime support.
 
 ## Boundary discovered in source
 
@@ -47,6 +48,30 @@ publishes observer notifications. Dropping any is a semantic change.
   durable expiry using authoritative database time. Their schema and locking
   design remain open. A shared contract must prove that a stale or foreign
   proof cannot modify checkpoints, consume mailbox input or mutate budgets.
+
+## Current authority cutover (2026-12-23, local checkpoint)
+
+- Execution/session admission, queue/job claims, cancel/ack, work/child
+  control, approvals, budget amendment and tool recovery now use typed
+  commands. Original wire formats and exact command/release identities are
+  retained. Child evidence and root reactivation are committed together.
+- Event append and primitive Hook effect admission, replay, settlement and
+  reconciliation route through fenced commands. A currently valid lease for
+  another active root cannot append events or settle Hook evidence. Existing
+  native checkpoints and budget receipt formats remain unchanged.
+- Verified in WSL: 120 Runtime unit tests, 67 deterministic integration
+  cases, 5 workflow Hook tests, 75 Host HTTP tests before Hook extraction
+  and 10 targeted Host Hook crash/recovery tests after it. Clippy across
+  Runtime, Host, Eval and Server passed. No claim of Windows/macOS verification
+  of these local changes yet.
+- Attached model cancellation now has a typed settlement command in the
+  local checkpoint. WSL broad regression passed (120 unit, 67 matrix, 10 child
+  cancellation, 19 child retry, 7 model recovery); still add a focused fixture
+  with original accepted provider evidence and stale/foreign lease variants
+  before treating this exact path as verified.
+- Remaining: generic Supervisor and worker/Host assembly, native PG/MySQL
+  Runtime adapters, maintenance capabilities and full real-backend acceptance. Do not confuse
+  the local authority cutover with completion of Storage Runtime 1.0.
 
 ## Implementation order
 

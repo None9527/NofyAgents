@@ -204,6 +204,106 @@ fn evidence_checkpoint(
 
 #[async_trait::async_trait]
 impl RecoveryLifecycle for SqliteStore {
+    async fn settle_cancelled_child_model(
+        &self,
+        proof: &Lease,
+        cancellation: crate::runtime_contract::CancelledChildModel,
+    ) -> Result<(), Error> {
+        let crate::runtime_contract::CancelledChildModel {
+            root,
+            child,
+            ledger_root,
+            checkpoint,
+            receipt,
+            group_epoch,
+        } = cancellation;
+        receipt.validate()?;
+        let proof = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction_owned(proof.clone(), move |tx| {
+            let now = clock.now_ms();
+            super::storage::check_supervised_root(tx, &proof, &root.run_id, now)?;
+            let registered: ExecutionRecord = serde_json::from_str(&tx.query_row(
+                "SELECT payload FROM agent_runtime_runs WHERE id=?1",
+                [&root.run_id], |row| row.get::<_, String>(0)
+            ).map_err(db_error)?).map_err(db_error)?;
+            if crate::system::content_digest(&registered)? != crate::system::content_digest(&root)?
+                || jobs::budget_root(tx, &root.run_id, &proof.key)? != ledger_root
+                || child.root_run_id != root.run_id
+                || child.kind.as_deref() != Some("agent")
+                || receipt.ticket.request.run_id != child.run_id
+                || receipt.ticket.request.thread_id != child.thread_id
+            {
+                return Err(Error::Checkpoint("cancelled model root or evidence changed".into()));
+            }
+            let mut actual: ChildRunRecord = serde_json::from_str(&tx.query_row(
+                "SELECT payload FROM agent_runtime_children WHERE root_id=?1 AND run_id=?2 AND mode='attached'",
+                params![root.run_id, child.run_id], |row| row.get::<_, String>(0)
+            ).map_err(db_error)?).map_err(db_error)?;
+            if !matches!(actual.status.as_str(), "running" | "paused" | "cancelled") {
+                return Err(Error::Checkpoint("cancelled model child is already terminal".into()));
+            }
+            let mut expected = child.clone();
+            expected.status = actual.status.clone();
+            expected.error = actual.error.clone();
+            if crate::system::content_digest(&actual)? != crate::system::content_digest(&expected)? {
+                return Err(Error::Checkpoint("cancelled model child identity changed".into()));
+            }
+            let read_checkpoint = |key: &str| -> Result<Option<crate::Checkpoint>, Error> {
+                let stored: Option<(u64,String)> = tx.query_row(
+                    "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                    [key], |row| Ok((row.get(0)?,row.get(1)?))
+                ).optional().map_err(db_error)?;
+                stored.map(|(revision, data)| {
+                    let cp: crate::Checkpoint = serde_json::from_str(&data).map_err(db_error)?;
+                    if cp.version != 1 || cp.revision != revision {
+                        return Err(Error::Checkpoint("cancelled model checkpoint changed".into()));
+                    }
+                    Ok(cp)
+                }).transpose()
+            };
+            let child_key = child.checkpoint_key.clone().unwrap_or_else(|| crate::state::checkpoint_key(&child.agent_name, &child.thread_id));
+            let current = read_checkpoint(&child_key)?.ok_or_else(|| Error::Checkpoint("cancelled model checkpoint missing".into()))?;
+            if crate::system::content_digest(&current)? != crate::system::content_digest(&checkpoint)?
+                || current.composition != child.composition
+                || current.state.pending_model.as_ref().is_none_or(|p| p.operation_id != receipt.ticket.request.operation_id)
+            {
+                return Err(Error::Checkpoint("cancelled model checkpoint changed".into()));
+            }
+            let recovery_key = crate::identity::key_hash("model-recovery-v1", &[&child.composition, &child.thread_id, &child.run_id]);
+            let evidence_key = crate::identity::key_hash("model-evidence-v1", &[&recovery_key]);
+            let evidence = read_checkpoint(&evidence_key)?.ok_or_else(|| Error::Checkpoint("accepted model evidence missing".into()))?;
+            let ticket_key = serde_json::to_string(&receipt.ticket).map_err(db_error)?;
+            if evidence.composition != child.composition
+                || evidence.state.data.get("receipts").and_then(|v|v.get(&ticket_key)) != Some(&serde_json::to_value(&receipt).map_err(db_error)?)
+                || evidence.state.data.get("pending").and_then(|v|v.get(&ticket_key)).is_none()
+            {
+                return Err(Error::Checkpoint("accepted model evidence changed".into()));
+            }
+            let controller_key = crate::identity::key_hash("child-controls-v1", &[&root.composition, &root.thread_id, &root.run_id]);
+            let epoch = if let Some(controller) = read_checkpoint(&controller_key)? {
+                if controller.composition != root.composition {
+                    return Err(Error::Checkpoint("cancelled model controller composition changed".into()));
+                }
+                let data = controller.state.data;
+                data.get("group_epochs").filter(|v|!v.is_null()).or_else(||data.get("epochs"))
+                    .and_then(|v|v.get(&child.run_id)).and_then(serde_json::Value::as_u64).unwrap_or(0)
+            } else { 0 };
+            if epoch != group_epoch {
+                return Err(Error::Checkpoint("cancelled model group epoch changed".into()));
+            }
+            let group = crate::identity::key_hash("child-control", &[&child.run_id, &epoch.to_string()]);
+            let group_receipt = crate::composition::ChildGroupReceipt::from_result(&Ok(RunOutcome::Cancelled { state: current.state }))?;
+            crate::governance::sqlite::settle_cancelled_task(tx, &ledger_root, &receipt, &group, group_receipt, now)?;
+            actual.status = "cancelled".into();
+            actual.error = None;
+            let count = tx.execute("UPDATE agent_runtime_children SET payload=?1 WHERE root_id=?2 AND run_id=?3 AND mode='attached'",
+                params![serde_json::to_string(&actual).map_err(db_error)?,actual.root_run_id,actual.run_id]).map_err(db_error)?;
+            if count != 1 { return Err(Error::Checkpoint("cancelled model child changed".into())); }
+            Ok(())
+        }).await
+    }
+
     async fn recovery_root_key(&self, root: &str) -> Result<String, Error> {
         let id = root.to_owned();
         self.read_transaction(move |tx| {

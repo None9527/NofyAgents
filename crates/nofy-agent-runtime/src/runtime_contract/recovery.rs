@@ -119,8 +119,24 @@ impl SavedToolEvidence {
     }
 }
 
+/// One dormant attached task's exact model evidence and cancellation state.
+#[derive(Clone, Debug)]
+pub struct CancelledChildModel {
+    pub root: crate::history::ExecutionRecord,
+    pub child: crate::history::ChildRunRecord,
+    pub ledger_root: String,
+    pub checkpoint: crate::Checkpoint,
+    pub receipt: crate::governance::ModelReconciliation,
+    pub group_epoch: u64,
+}
+
 #[async_trait::async_trait]
 pub trait RecoveryLifecycle: crate::lease::LeaseAuthority {
+    async fn settle_cancelled_child_model(
+        &self,
+        proof: &Self::Proof,
+        cancellation: CancelledChildModel,
+    ) -> Result<(), crate::Error>;
     async fn recovery_root_key(&self, root: &str) -> Result<String, crate::Error>;
     async fn attached_recovery_child(
         &self,

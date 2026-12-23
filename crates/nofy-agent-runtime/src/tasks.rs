@@ -518,3 +518,5 @@ fn valid_id(id: &str) -> Result<(), Error> {
 
 #[cfg(feature = "sqlite")]
 mod cancelled_model;
+#[cfg(feature = "sqlite")]
+pub(crate) use cancelled_model::settle_cancelled_attached_models;

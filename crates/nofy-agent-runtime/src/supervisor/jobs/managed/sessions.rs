@@ -514,7 +514,7 @@ pub(in crate::supervisor) fn bind_session(
     Ok(binding.session.budget_root_run_id)
 }
 
-pub(super) fn budget_root(
+pub(in crate::supervisor) fn budget_root(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
     thread_key: &str,

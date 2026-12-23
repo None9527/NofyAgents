@@ -33,7 +33,8 @@ pub use managed::sessions::{
     check_history_compatibility, check_program_history_compatibility,
 };
 pub(in crate::supervisor) use managed::sessions::{
-    bind_session, can_adopt_turn_composition, profiles::admission::finish as session_finished,
+    bind_session, budget_root, can_adopt_turn_composition,
+    profiles::admission::finish as session_finished,
 };
 pub use managed::{
     Abandonment, ManagedAction, ManagedActionRecord, ManagedCommand, ManagedRun, ManagedRunRequest,

@@ -459,9 +459,14 @@ impl RunSupervisor {
             (Err(error), _) => Err(error),
         };
         if matches!(&result, Ok(RunOutcome::Cancelled { .. })) {
-            self.store
-                .settle_cancelled_attached_models(lease, &record, &ledger_root_run_id, &controllers)
-                .await?;
+            crate::tasks::settle_cancelled_attached_models(
+                &self.store,
+                lease,
+                &record,
+                &ledger_root_run_id,
+                &controllers,
+            )
+            .await?;
         }
         match &result {
             Ok(outcome) => {
