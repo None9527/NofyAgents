@@ -24,6 +24,8 @@ use crate::{
         run_sandbox_verifier, validate_verifier_paths_eager, validate_workspace_fixture_eager,
     },
 };
+mod approval_recovery;
+
 use nofy_agent_host::extension::KernelContext;
 use nofy_agent_runtime::{
     RunOutcome,
@@ -2474,8 +2476,7 @@ fn approval_requests_match(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
         && a.thread_id == b.thread_id
         && a.step == b.step
         && a.policy_id == b.policy_id
-        && a.call.id == b.call.id
-        && a.call.name == b.call.name
+        && a.call == b.call
 }
 
 async fn try_auto_approve_paused_run(
@@ -2507,31 +2508,14 @@ async fn try_auto_approve_paused_run(
         )));
     };
 
-    let has_model_retry = recovery
-        .get("model_retry")
-        .is_some_and(|val| !val.is_null());
-    let has_reconciliation = recovery.get("reconciliation").is_some_and(|rec| {
-        rec.get("root_tool").is_some_and(|v| !v.is_null())
-            || rec
-                .get("children")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            || rec
-                .get("models")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            || rec
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-    });
-    if has_model_retry || has_reconciliation {
+    let children = ctx.history().children(run_id).await?;
+    let Some(recovery_mode) =
+        approval_recovery::recognize(&recovery, execution, &children, &leaf_request, reason)
+    else {
         return Ok(PausedRunDecision::Settle(Some(
             "run paused awaiting model retry or reconciliation; not auto-approved".into(),
         )));
-    }
-
-    let children = ctx.history().children(run_id).await?;
+    };
     let mut owned_run_ids: BTreeSet<String> = BTreeSet::from([run_id.to_owned()]);
     for child in &children {
         if child.root_run_id == run_id {
@@ -2560,6 +2544,14 @@ async fn try_auto_approve_paused_run(
             if !apr_id.starts_with("apr_") || !owned_run_ids.contains(target_run) {
                 return Ok(PausedRunDecision::Settle(Some(
                     "pending approval entry is not an owned apr_* effect approval".into(),
+                )));
+            }
+            if recovery_mode == approval_recovery::ApprovalRecovery::DirectWorkflow
+                && !serde_json::from_value::<ApprovalRequest>(item.clone())
+                    .is_ok_and(|pending| approval_requests_match(&pending, &leaf_request))
+            {
+                return Ok(PausedRunDecision::Settle(Some(
+                    "workflow approval continuation contains an unrelated approval".into(),
                 )));
             }
             pending_apr_ids.push(apr_id.to_owned());

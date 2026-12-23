@@ -3456,3 +3456,6 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
 
 #[path = "kernel_sdk/structural.rs"]
 mod structural;
+
+#[path = "kernel_sdk/coding_workflow.rs"]
+mod coding_workflow;

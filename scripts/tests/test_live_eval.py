@@ -1098,6 +1098,45 @@ class TestRunnerCliAndManifest(unittest.TestCase):
 
 
 class CampaignReceiptTests(unittest.TestCase):
+    def test_structured_coding_campaign_uses_typed_parameters_and_role_evidence(self):
+        from live_eval import structured_coding
+        spec=importlib.util.spec_from_file_location("rsi_coding_test", SCRIPTS_DIR / "run-rsi-live.py")
+        rsi=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rsi)
+        profile=structured_coding.campaign(rsi,"test")
+        self.assertEqual(profile["campaign"],{"mode":"formation"})
+        cases=profile["cases"]+profile["guard_cases"]+[structured_coding.standalone_case(rsi)]
+        self.assertEqual(len({c["id"] for c in cases}),len(cases))
+        for case in cases:
+            self.assertNotIn("input",case)
+            self.assertIsInstance(case["parameters"],str)
+            self.assertEqual(case["approval_policy"],"auto_approve_effects")
+            self.assertEqual(case["assertions"]["min_distinct_model_runs"],2)
+            self.assertEqual(case["assertions"]["require_tool_calls"],["read_file","edit_file"])
+            self.assertEqual(case["workspace"]["readonly_paths"],["tests"])
+            self.assertEqual(case["verifier"]["processes"],"single")
+        ref=lambda name:{"id":name,"version":"1"}
+        refs={"model":ref("model"),"planner_tools":[ref("read")],"coder_tools":[ref("read"),ref("edit")],
+              "cwd":ref("cwd"),"planner_floor":ref("floor"),"adapter":ref("adapter")}
+        planner={"reference":ref("planner"),"definition":{"model":refs["model"],"bindings":[refs["cwd"]],
+                 "tool_packs":refs["planner_tools"].copy(),"policies":[refs["planner_floor"]]}}
+        coder={"reference":ref("coder"),"definition":{"model":refs["model"],"bindings":[refs["cwd"]],
+                 "tool_packs":refs["coder_tools"].copy()}}
+        nodes=[
+            {"id":"plan","action":{"kind":"agent","agent":ref("planner")},"input":{"from":"input"}},
+            {"id":"bind","needs":["plan"],"action":{"kind":"prompt","prompt":refs["adapter"]},
+                "input":{"from":"object","fields":{"task":{"from":"input"},"plan":{"from":"node","node":"plan","pointer":"/output"}}}},
+            {"id":"code","needs":["bind"],"action":{"kind":"agent","agent":ref("coder")},"input":{"from":"node","node":"bind"}},
+        ]
+        main={"kind":"workflow","document":{"agents":[planner,coder],"workflows":[{"nodes":nodes}]}}
+        self.assertEqual(structured_coding.verify_graph(main,refs)["agents"],["planner","coder"])
+        planner["definition"]["tool_packs"].append(ref("edit"))
+        with self.assertRaises(RuntimeError): structured_coding.verify_graph(main,refs)
+        planner["definition"]["tool_packs"].pop()
+        nodes[2]["input"]={"from":"input"}
+        with self.assertRaises(RuntimeError): structured_coding.verify_graph(main,refs)
+        self.assertFalse(structured_coding.complete_case_evidence({"passed":True,"distinct_model_runs":2},"source"))
+
     def test_structural_optimization_profile_has_matched_contract_and_one_final_guard(self):
         spec = importlib.util.spec_from_file_location("structure_live_test", SCRIPTS_DIR / "run-structure-live.py")
         module = importlib.util.module_from_spec(spec)

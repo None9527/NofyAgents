@@ -134,7 +134,7 @@ def create_omni(client, scrubber, project: str, settings: dict, prompt: str | No
     return ensure(client.project_patch(project, ops, expected_revision=created["revision"]), scrubber, "configure project")
 
 
-def create_leaf_project(client, scrubber, args, settings, prompt):
+def create_leaf_project(client, scrubber, args, settings, prompt, *, target=TARGET):
     # Use the real Omni workspace module package as a source library, but
     # explicitly assemble a leaf Agent. Tool name filtering is not an effect
     # boundary: unused SDK/dynamic-assembly/delegate declarations must be
@@ -168,13 +168,13 @@ def create_leaf_project(client, scrubber, args, settings, prompt):
     retained[prompt_key]["reference"]={"$module":"omni-prompt"}
     retained[prompt_key]["config"]["text"]={"$file":"prompt.md"}
     definition["prompt"]={"$module":"omni-prompt"}
-    document["name"]=TARGET
+    document["name"]=target
     def file(content):return {"encoding":"utf8","content":content,"executable":False}
     source={"declaration":"preset.json","files":{
         "preset.json":file(json.dumps({"format":"nofy.preset/v1","system":document},ensure_ascii=False)),
         "project.json":file(json.dumps({"format":"nofy.project/v1","declaration":"preset.json","settings":"settings.json"})),
         "settings.json":file("{}"),"prompt.md":file(prompt)}}
-    ensure(client.project_create(TARGET,source=source,extra={"agent":"main"}),scrubber,"create closed leaf project")
+    ensure(client.project_create(target,source=source,extra={"agent":"main"}),scrubber,"create closed leaf project")
 
 
 def activate(client, scrubber, project: str) -> dict:

@@ -169,3 +169,66 @@ The builder itself recorded 81,286 confirmed tokens. Costs and results are
 separate from human engineering effort and provider billing. This is a narrow
 real structural improvement with independent deployment evidence, not a
 general-purpose autonomous optimization benchmark.
+
+## Tool-backed coding formation and durable approval continuation
+
+A coding formation profile now combines the pinned Omni workspace file tools,
+a role-specific read-only Planner and a Coder with narrowly scoped mutation
+capability. The model authors both Agent definitions and the workflow. The
+pinned native prompt.document adapter binds original task and inspection plan
+to a string for the Coder; the Agent node contract is unchanged. This is two
+distinct model-bearing Agents plus one deterministic handoff node, not three
+model calls by design or an implicit JSON-to-string conversion.
+
+Eval must distinguish an unresolved external effect from the resumable
+workflow call slots that contain an approved leaf tool. The initial fixture
+failed because the paused root and wrapper were classified as uncertain
+external effects. The recovery recognizer now permits only the exact direct
+frozen workflow, durable child linkage, waiting workflow-control node and
+matching pending leaf ApprovalRequest. It compares the full tool call, including
+arguments, before once-scoped approval. It rejects malformed or truncated
+reconciliation pages, open reconciliation hooks, model or human retry
+conditions, unrelated children and unknown external effects. This narrow
+direct-root recovery path is not an automatic approval policy for arbitrary
+nested or parallel workflows. Explicit fail-on-pause remains available and
+does not execute the paused effect.
+
+The deterministic integration test uses actual file process tools and an
+independent Python unittest verifier with read-only test inputs. A Planner
+attempt to edit an unregistered tool is rejected without effects; widening
+its pinned module is rejected by case admission. A fail-on-pause case leaves
+the source unchanged. The successful run verifies distinct Agent receipts,
+replay without repeated effects, isolation from the original workspace and
+import into a clean independent Host. Unsupported platform isolation remains
+an explicit rejection. The Windows optimization fixture separately extends
+its outer polling limit from 20 to 120 seconds with better diagnostics: the
+older CI job still reported Running at that fixture deadline. This changes
+neither actual evaluation limits nor acceptance thresholds and requires new
+Windows CI verification.
+
+### Real coding formation
+
+DeepSeek Flash authored the locked release
+`181f8df4152d1b135913ea0c64eb2fe0ac5b840a6f916a91d867d26d347d0555`
+through the public project SDK. The verified graph contains inspect, bind and
+repair nodes; the pinned read-only and edit tool sets remain distinct.
+The candidate passed two training tasks, two withheld guard tasks and one
+unseen standalone task in a fresh Host after retirement of authoring authority.
+
+| Case | Result | Confirmed target tokens | Model steps | Tool calls | Event wall time (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Duration formatting (train) | pass | 22,849 | 8 | 13 | 16,061 |
+| Stable inventory merge (train) | pass | 23,929 | 8 | 12 | 26,539 |
+| Pagination (guard) | pass | 21,520 | 8 | 12 | 15,212 |
+| Rolling windows (guard) | pass | 22,109 | 8 | 13 | 20,086 |
+| First overdraft (standalone) | pass | 19,655 | 8 | 12 | 13,168 |
+
+All five cases had two distinct model-run identities, real successful read/edit
+receipts, no tool errors and independent verifier success. Each case records
+source and isolated effective release, workspace identity, and verifier evidence.
+The one-shot guard accepted generation 1 before activation. Confirmed target
+tokens total 110,062, separate from 227,229 confirmed builder tokens (21 SDK tool
+calls including repeated schema discovery). Event wall time excludes external
+verification and is not end-to-end latency or provider billing. This is
+formation and independent deployment evidence, not a matched coding A/B
+improvement or a general-purpose benchmark.

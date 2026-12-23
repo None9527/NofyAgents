@@ -756,6 +756,46 @@ impl ModuleFactory for OptimizationFactory {
     }
 }
 
+// This campaign runs two paired trials and a guard across nine disposable
+// case authorities, followed by a Host restart. The ordinary 20-second
+// smoke-test polling deadline is not a product latency contract (Windows
+// CI exhausted it while the root was still Running). Keep individual case
+// budgets and assertions unchanged, report actual progress on a stuck run.
+async fn wait_optimization_result(
+    server: &Serving,
+    run_id: &str,
+    evidence: &Arc<Mutex<BTreeMap<String, Value>>>,
+) -> Value {
+    let mut last = Value::Null;
+    let completed = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let (status, value) = req(
+                server,
+                reqwest::Method::GET,
+                &format!("/api/v1/runs/{run_id}?view=result"),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(status, 200, "{value}");
+            if matches!(
+                value["status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "paused")
+            ) {
+                return value;
+            }
+            last = value;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    completed.unwrap_or_else(|_| {
+        panic!(
+            "optimization test deadline: {run_id}, last={last}; tool receipts={:?}",
+            evidence.lock().unwrap().keys().collect::<Vec<_>>()
+        )
+    })
+}
+
 async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
     let dir = private_tempdir();
     let evidence = Arc::new(Mutex::new(BTreeMap::new()));
@@ -907,7 +947,7 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
         "run_id":"optimization","thread_id":"optimization","system":"structure-optimizer","program":"main","text":"Optimize with two trials"
     })).await;
     assert!(matches!(status, 200 | 202), "{body}");
-    let result = wait_run_result(&server, "optimization").await;
+    let result = wait_optimization_result(&server, "optimization", &evidence).await;
     assert_eq!(result["status"], "completed", "{result}");
     let (chosen, guard_state, eval_id) = {
         let e = evidence.lock().unwrap();
@@ -1080,7 +1120,7 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
     )
     .await;
     assert!(matches!(status, 200 | 202), "{body}");
-    let reopened = wait_run_result(&server, "optimization-reopen").await;
+    let reopened = wait_optimization_result(&server, "optimization-reopen", &evidence).await;
     assert_eq!(reopened["status"], "completed", "{reopened}");
     assert_eq!(
         reopened["outcome"]["output"], "optimization-recovered",

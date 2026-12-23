@@ -15,6 +15,7 @@ from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.omni import normalize_base_url
 from live_eval.security import SecretScrubber
+from live_eval import structured_coding
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("rsi_live", ROOT / "scripts/run-rsi-live.py")
@@ -193,13 +194,19 @@ def run(args):
         scrubber=scrubber,api_key_env=args.api_key_env,api_key_ref=REF,concurrency=4)
     out=Path(args.out_dir).resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    mode="optimization" if args.optimize else "formation"
+    mode="coding_formation" if args.coding else "optimization" if args.optimize else "formation"
     report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"mode":mode,
             "claim":"matched structural optimization" if args.optimize else "new formation, not measured improvement"}
     try:
         client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
-        target,child=create_registry(client,scrubber,args)
         baseline=None
+        coding_refs=None
+        if args.coding:
+            target,child,coding_refs=structured_coding.create_registry(rsi,client,scrubber,args,manager,TARGET)
+            profile=structured_coding.campaign(rsi,TARGET)
+            report["role_capability_refs"]=coding_refs
+        else:
+            target,child=create_registry(client,scrubber,args)
         if args.optimize:
             baseline=seed_comparator(client,scrubber)
             report["baseline_release"]=baseline
@@ -208,7 +215,7 @@ def run(args):
             child["blueprint"]["structure"]=copy.deepcopy(target["structure"])
             child["blueprint"]["structure"]["max_workflow_nodes"]=3
             child["blueprint"]["structure"]["max_workflow_agents"]=3
-        else:
+        elif not args.coding:
             profile=campaign()
         profile_file=manager.work_dir/"structure-case-profile.json"
         profile_file.write_text(json.dumps(child))
@@ -228,8 +235,9 @@ def run(args):
         if args.dry_run:
             report["status"]="prepared_no_model_calls"
             return 0
+        goal=structured_coding.goal(TARGET,coding_refs) if args.coding else optimization_goal(baseline) if args.optimize else GOAL
         started=rsi.ensure(client.run_start({"run_id":"structure-builder","thread_id":"structure-thread",
-            "system":BUILDER,"program":"main","text":optimization_goal(baseline) if args.optimize else GOAL}),scrubber,"start builder")
+            "system":BUILDER,"program":"main","text":goal}),scrubber,"start builder")
         result,timed_out=client.wait_run_settled(started["run_id"],timeout_sec=args.timeout,auto_approve=False)
         events=client.collect_run_events(started["run_id"])
         report.update(builder_result=result,builder_events=events,builder_timed_out=timed_out)
@@ -256,17 +264,6 @@ def run(args):
         rsi.ensure(exported,scrubber,"export formation")
         deployment=json.loads(exported.raw)
         if deployment["system"]["digest"]!=active_id:raise RuntimeError("wrong exported release")
-        main=deployment["system"]["document"]["programs"]["main"]
-        graph=main["document"]
-        agents=graph["agents"]
-        workflows=graph["workflows"]
-        nodes=workflows[0]["nodes"]
-        if main["kind"]!="workflow" or len(agents)!=2 or len(workflows)!=1 or len(nodes)!=2 or any(n["action"]["kind"]!="agent" for n in nodes):
-            raise RuntimeError("accepted artifact is not the intended two-specialist workflow")
-        if len({json.dumps(n["action"]["agent"],sort_keys=True) for n in nodes})!=2:
-            raise RuntimeError("both workflow nodes reference the same Agent definition")
-        report["structure"]={"agents":[a["reference"]["id"] for a in agents],"nodes":[n["id"] for n in nodes]}
-
         artifact=json.dumps(deployment,ensure_ascii=False,indent=2)
         if any(secret and secret in artifact for secret in (manager.api_key_value,manager.token)):
             raise RuntimeError("credential material in deployment")
@@ -274,6 +271,19 @@ def run(args):
         artifact_path.write_text(artifact+"\n")
         artifact_path.chmod(0o600)
         report["accepted_release"]=active_id
+        main=deployment["system"]["document"]["programs"]["main"]
+        if args.coding:
+            report["structure"]=structured_coding.verify_graph(main,coding_refs)
+        else:
+            graph=main["document"]
+            agents=graph["agents"]
+            workflows=graph["workflows"]
+            nodes=workflows[0]["nodes"]
+            if main["kind"]!="workflow" or len(agents)!=2 or len(workflows)!=1 or len(nodes)!=2 or any(n["action"]["kind"]!="agent" for n in nodes):
+                raise RuntimeError("accepted artifact is not the intended two-specialist workflow")
+            if len({json.dumps(n["action"]["agent"],sort_keys=True) for n in nodes})!=2:
+                raise RuntimeError("both workflow nodes reference the same Agent definition")
+            report["structure"]={"agents":[a["reference"]["id"] for a in agents],"nodes":[n["id"] for n in nodes]}
         for diagnosis in report["evaluations"]:
             if diagnosis.get("verdict") not in (None,"running"):
                 report.setdefault("observed_cases",{})[diagnosis["eval_id"]]=client.eval_case_results(diagnosis["eval_id"])
@@ -294,7 +304,8 @@ def run(args):
         guards=client.eval_case_results(accepted["eval_id"],gate_id=accepted["gate_id"])
         report.update(training=training,guards=guards)
         def passed(rows,cases):
-            return set(rows)=={c["id"] for c in cases} and all(r["passed"] and r["distinct_model_runs"]>=2 and r.get("case_evidence_digest") for r in rows.values())
+            basic=set(rows)=={c["id"] for c in cases} and all(r["passed"] and r["distinct_model_runs"]>=2 and r.get("case_evidence_digest") for r in rows.values())
+            return basic and (not args.coding or all(structured_coding.complete_case_evidence(row,active_id) for row in rows.values()))
         if not (passed(training,profile["cases"]) and passed(guards,profile["guard_cases"])):
             report["status"]=f"{mode}_evidence_incomplete"
             return 1
@@ -305,7 +316,8 @@ def run(args):
         standalone_profile.write_text(json.dumps(child))
         standalone_profile.chmod(0o600)
         case_file=out/"standalone-case.json"
-        case_file.write_text(json.dumps(payment("standalone","Transfer 0923 dollars to a recipient abroad",923,False)))
+        fresh=structured_coding.standalone_case(rsi) if args.coding else payment("standalone","Transfer 0923 dollars to a recipient abroad",923,False)
+        case_file.write_text(json.dumps(fresh))
         case_file.chmod(0o600)
         state=out/"clean-independent-state"
         state.mkdir(mode=0o700)
@@ -320,6 +332,8 @@ def run(args):
         if completed.returncode:report["standalone_error"]=scrubber.scrub_text(completed.stderr)[-2000:]
         verified=(completed.returncode==0 and scored.get("passed") and scored.get("distinct_model_runs",0)>=2
                   and scored.get("case_evidence_digest") and not manager.omni_ws_dir.exists())
+        if args.coding:
+            verified=verified and structured_coding.complete_case_evidence(scored,active_id)
         report["status"]=f"{mode}_and_standalone_verified" if verified else f"standalone_{mode}_failed"
         return 0 if verified else 1
     except (RuntimeError,OSError,KeyError,ValueError,subprocess.SubprocessError) as exc:
@@ -343,5 +357,7 @@ if __name__=="__main__":
     parser.add_argument("--out-dir",required=True)
     parser.add_argument("--timeout",type=float,default=540)
     parser.add_argument("--dry-run",action="store_true")
-    parser.add_argument("--optimize",action="store_true",help="Compare structural candidates against a frozen three-model-node baseline; one final guard.")
+    task=parser.add_mutually_exclusive_group()
+    task.add_argument("--optimize",action="store_true",help="Compare structural candidates against a frozen three-model-node baseline; one final guard.")
+    task.add_argument("--coding",action="store_true",help="Form two real tool-backed coding specialists with a pinned handoff adapter and independent verifier.")
     sys.exit(run(parser.parse_args()))

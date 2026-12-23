@@ -1,0 +1,578 @@
+//! Combined structured + confined process case contract. The model is scripted,
+//! but the file modules, file effects, approvals, sandbox and verifier are real.
+use super::*;
+use nofy_agent_eval::{CaseHostProvider, CaseHostRequest, EvalCaseSpec, EvalEngine};
+use nofy_agent_runtime::system::{SystemBundle, SystemDocument, content_digest};
+use nofy_server::case_host::{
+    CaseHostSetup, IndependentCaseBlueprint, IndependentCaseHostProvider,
+    leaf_process::{LeafProcessGrant, RuntimeMountGrant},
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BEFORE: &str = "def doubled(value):\n    return value + 1\n";
+const AFTER: &str = "def doubled(value):\n    return value * 2\n";
+const PLAN: &str = "Read repair.py and replace return value + 1 with return value * 2.";
+
+fn r(id: &str) -> Value {
+    json!({"id":id,"version":"1"})
+}
+
+fn grant() -> nofy_protocol::StructuralBuildGrant {
+    serde_json::from_value(json!({
+        "entry_program":"main","programs":{"main":["workflow"]},
+        "max_workflow_nodes":3,"max_workflow_agents":2,"max_workflows":1,
+        "max_tool_runtimes":0,"max_parallelism":1,"max_loop_iterations":0
+    }))
+    .unwrap()
+}
+
+struct CodingModel(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl Model for CodingModel {
+    async fn request_bound(
+        &self,
+        _: &ModelRequest,
+        _: &RunContext,
+    ) -> Result<nofy_agent_runtime::model::ModelRequestBound, RuntimeError> {
+        Ok(nofy_agent_runtime::model::ModelRequestBound {
+            max_calls: 1,
+            max_input_tokens: Some(1024),
+            max_output_tokens: Some(128),
+        })
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: &RunContext,
+    ) -> Result<ModelResponse, RuntimeError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let planner = request
+            .messages
+            .iter()
+            .any(|m| matches!(m,Message::System{content} if content.contains("Read-only planner")));
+        let names: std::collections::BTreeSet<_> = request
+            .tools
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        let permitted = if planner {
+            std::collections::BTreeSet::from(["read_file"])
+        } else {
+            std::collections::BTreeSet::from(["read_file", "edit_file"])
+        };
+        if names != permitted {
+            return Err(RuntimeError::Composition(format!(
+                "unexpected role tool catalog: {names:?}"
+            )));
+        }
+        if !planner
+            && !request
+                .messages
+                .iter()
+                .any(|m| matches!(m,Message::User{content} if content.contains(PLAN)))
+        {
+            return Err(RuntimeError::Composition(
+                "coder never received planner output".into(),
+            ));
+        }
+        let read_id = if planner {
+            "planner-read"
+        } else {
+            "coder-read"
+        };
+        let mut response = if let Some(read) = tool_result(&request, read_id) {
+            let read = unwrap_tool_ok(&read);
+            if read["ok"] != true || read["result"]["text"] != BEFORE {
+                return Err(RuntimeError::Tool(format!(
+                    "workspace read was not the expected fixture: {read}"
+                )));
+            }
+            let sha = read["result"]["sha256"]
+                .as_str()
+                .ok_or_else(|| RuntimeError::Tool("missing read digest".into()))?;
+            if planner {
+                if let Some(deny) = tool_result(&request, "planner-write-denied") {
+                    if !deny.to_string().contains("unregistered tool: edit_file") {
+                        return Err(RuntimeError::Tool(format!(
+                            "planner escaped tool slot: {deny}"
+                        )));
+                    }
+                    ModelResponse {
+                        output: PLAN.into(),
+                        ..Default::default()
+                    }
+                } else {
+                    // A model can hallucinate a valid write call even though
+                    // it was never granted that dispatch. It must be rejected
+                    // before touching the real retained file.
+                    tool_call(
+                        "planner-write-denied",
+                        "edit_file",
+                        json!({
+                            "path":"repair.py","expected_sha256":sha,"edits":[{"old_text":"return value + 1","new_text":"return -999","expected_count":1}]
+                        }),
+                    )
+                }
+            } else if let Some(edited) = tool_result(&request, "coder-edit") {
+                if unwrap_tool_ok(&edited)["ok"] != true {
+                    return Err(RuntimeError::Tool(format!("real edit failed: {edited}")));
+                }
+                ModelResponse {
+                    output: "Repaired the implementation; verifier must test it.".into(),
+                    ..Default::default()
+                }
+            } else {
+                tool_call(
+                    "coder-edit",
+                    "edit_file",
+                    json!({
+                        "path":"repair.py","expected_sha256":sha,"edits":[{"old_text":"return value + 1","new_text":"return value * 2","expected_count":1}]
+                    }),
+                )
+            }
+        } else {
+            tool_call(read_id, "read_file", json!({"path":"repair.py"}))
+        };
+        response.input_tokens = 17;
+        response.output_tokens = 5;
+        Ok(response)
+    }
+}
+struct CodingFactory(Arc<AtomicUsize>);
+impl ModuleFactory for CodingFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            factory: "host.coding_workflow_fixture_model".into(),
+            revision: "1".into(),
+            kind: ModuleKind::Model,
+            config_schema: json!({"type":"object","additionalProperties":false}),
+            input_schema: None,
+            output_schema: None,
+            dependencies: Default::default(),
+            required_capabilities: Default::default(),
+        }
+    }
+    fn build(
+        &self,
+        _: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, RuntimeError> {
+        Ok(ModuleInstance::Model(Arc::new(CodingModel(self.0.clone()))))
+    }
+}
+struct Setup(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl CaseHostSetup for Setup {
+    fn identity(&self) -> &str {
+        "structured-coding-workflow-fixture/v1"
+    }
+    fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        let mut reg = native::registry(Arc::new(NoCredentials))?;
+        reg.register_factory(Arc::new(CodingFactory(self.0.clone())))?;
+        Ok(Some(reg))
+    }
+}
+
+fn fixture_doc(workspace: &Path, root: &Path) -> (SystemDocument, LeafProcessGrant) {
+    let helper = nofy_sandbox::locate_daemon_binary().unwrap();
+    let helper_digest = format!("{:x}", Sha256::digest(std::fs::read(&helper).unwrap()));
+    let paths: Vec<_> = [
+        ("usr", true),
+        ("lib", true),
+        ("lib64", true),
+        ("etc/ld.so.cache", false),
+    ]
+    .into_iter()
+    .map(|(p, e)| (root.join(p), e))
+    .filter(|(p, _)| p.exists())
+    .collect();
+    let mounts = paths
+        .iter()
+        .map(|(path, execute)| RuntimeMountGrant {
+            path: path.clone(),
+            canonical_path: path.canonicalize().unwrap(),
+            execute: *execute,
+        })
+        .collect();
+    let files = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/workspace/files");
+    let manifest_text = std::fs::read_to_string(files.join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    let mut modules = vec![
+        json!({"reference":r("model"),"factory":"host.coding_workflow_fixture_model","config":{}}),
+        json!({"reference":r("planner-prompt"),"factory":"prompt.static","config":{"text":"Read-only planner; inspect the source and propose the exact repair."}}),
+        json!({"reference":r("coder-prompt"),"factory":"prompt.static","config":{"text":"Coder; take the original task and plan; edit only source files."}}),
+        json!({"reference":r("task-plan-adapter"),"factory":"prompt.document","config":{
+            "fragments":[{"id":"bind","content":{"kind":"template","text":"Original task:\n{{ task }}\nInspection plan:\n{{ plan }}"},
+                          "source":{"kind":"inline","reference":"operator-task-plan","version":"1"}}],
+            "variable_schema":{"type":"object","properties":{"task":{"type":"string"},"plan":{"type":"string"}},
+                "required":["task","plan"],"additionalProperties":false}}}),
+        json!({"reference":r("files.cwd"),"factory":"binding.cwd","config":{"cwd":workspace}}),
+        json!({"reference":r("files.project-read"),"factory":"resource.directory","config":{"path":workspace,"access":"read_only"}}),
+        json!({"reference":r("files.project-write"),"factory":"resource.directory","config":{"path":workspace,"access":"read_write"}}),
+        json!({"reference":r("files.runtime"),"factory":"resource.process_local",
+            "config":{"executable":root.join("usr").join("bin").join("python3"),"prefix_args":["-s","-B","-u"],
+                "env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},
+                "paths":paths.iter().map(|(path,execute)|json!({"path":path,"execute":execute})).collect::<Vec<_>>()}}),
+        json!({"reference":r("files.files-code"),"factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{
+            "files.py":std::fs::read_to_string(files.join("files.py")).unwrap(),
+            "workspace.py":std::fs::read_to_string(files.join("workspace.py")).unwrap(),
+            "manifest.json":manifest_text}}}}),
+        json!({"reference":r("files.file-sandbox"),"factory":"resource.process_sandbox","config":{"processes":"single"}}),
+        json!({"reference":r("ledger"),"factory":"resource.budget","config":{}}),
+        json!({"reference":r("quota"),"factory":"governance.budget","config":{"limits":{"max_model_calls":12,"max_total_tokens":65536}},
+            "dependencies":{"budget":r("ledger")}}),
+        json!({"reference":r("global-floor"),"factory":"policy.tool_scope","config":{"allowed":["workflow_execute","workflow_agent","read_file","edit_file"]}}),
+        json!({"reference":r("planner-floor"),"factory":"policy.tool_scope","config":{"allowed":["read_file"]}}),
+        json!({"reference":r("approval"),"factory":"policy.approval","config":{}}),
+        json!({"reference":r("effect-approval"),"factory":"policy.on_tools","config":{"tools":["edit_file"]},"dependencies":{"policy":r("approval")}}),
+    ];
+    for (id, tool, dir) in [
+        ("files.file-read", "read_file", "files.project-read"),
+        ("files.file-edit", "edit_file", "files.project-write"),
+    ] {
+        modules.push(json!({"reference":r(id),"factory":"tool.process","config":manifest["tools"][tool],
+            "dependencies":{"environment":r("files.runtime"),"artifact":r("files.files-code"),"sandbox":r("files.file-sandbox"),"workspace":r(dir)}}));
+    }
+    let doc=serde_json::from_value(json!({"schema_version":1,"name":"coding-workflow-fixture","modules":modules,
+        "required_policies":[r("global-floor"),r("effect-approval")],"required_governance":[r("quota")],
+        "programs":{"main":{"kind":"workflow","document":{"schema_version":1,"host":{"name":"coding-host"},
+            "entry":r("flow"),
+            "agents":[
+                {"reference":r("planner"),"definition":{"name":"planner","model":r("model"),"prompt":r("planner-prompt"),
+                    "tool_packs":[r("files.file-read")],"bindings":[r("files.cwd")],"policies":[r("planner-floor")],"settings":{"max_steps":8}}},
+                {"reference":r("coder"),"definition":{"name":"coder","model":r("model"),"prompt":r("coder-prompt"),
+                    "tool_packs":[r("files.file-read"),r("files.file-edit")],"bindings":[r("files.cwd")],"settings":{"max_steps":8}}}
+            ],
+            "workflows":[{"reference":r("flow"),"input_schema":{"type":"string"},"output_schema":{"type":"object"},"parallelism":1,
+                "nodes":[
+                    {"id":"inspect","action":{"kind":"agent","agent":r("planner")},"input":{"from":"input"}},
+                    {"id":"bind","needs":["inspect"],"action":{"kind":"prompt","prompt":r("task-plan-adapter")},"input":{"from":"object","fields":{
+                        "task":{"from":"input"},"plan":{"from":"node","node":"inspect","pointer":"/output"}}}},
+                    {"id":"repair","needs":["bind"],"action":{"kind":"agent","agent":r("coder")},
+                        "input":{"from":"node","node":"bind"}}
+                ],"output":{"from":"object","fields":{"plan":{"from":"node","node":"inspect","pointer":"/output"},
+                     "result":{"from":"node","node":"repair","pointer":"/output"}}}}]},"input":"default"}}})).unwrap();
+    (
+        doc,
+        LeafProcessGrant {
+            helper_path: helper,
+            helper_digest,
+            runtime_mounts: mounts,
+        },
+    )
+}
+
+fn case(id: &str) -> EvalCaseSpec {
+    serde_json::from_value(json!({"id":id,"parameters":"Repair doubled(value) so it returns twice its argument.",
+        "workspace":{"files":{"repair.py":BEFORE,"tests/test_repair.py":
+            "import unittest\nfrom repair import doubled\nclass Tests(unittest.TestCase):\n def test_behavior(self):\n  self.assertEqual(doubled(3),6)\n  self.assertEqual(doubled(-4),-8)\n"},
+            "readonly_paths":["tests"]},
+        "verifier":{"program":"python3","args":["-B","-m","unittest","discover","-s","tests"],"processes":"single","timeout_ms":15000},
+        "approval_policy":"auto_approve_effects","timeout_ms":90000,
+        "assertions":{"expected_status":"completed","min_distinct_model_runs":2,
+            "require_tool_calls":["read_file","edit_file"],"max_tool_errors":1,"max_malformed_tool_calls":1}})).unwrap()
+}
+
+#[tokio::test]
+async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay() {
+    let parent_dir = private_tempdir();
+    let original = private_tempdir();
+    let parent_root = parent_dir.path().ancestors().last().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    if !nofy_sandbox::platform_supported() {
+        let placeholder = parent_root.join("runtime");
+        let provider = IndependentCaseHostProvider::new(
+            parent_dir.path().join("cases"),
+            IndependentCaseBlueprint {
+                pinned_module_digests: Default::default(),
+                allow_prompt_changes: false,
+                structure: Some(grant()),
+                leaf_process: Some(LeafProcessGrant {
+                    helper_path: placeholder.clone(),
+                    helper_digest: "a".repeat(64),
+                    runtime_mounts: vec![RuntimeMountGrant {
+                        path: placeholder.clone(),
+                        canonical_path: placeholder,
+                        execute: true,
+                    }],
+                }),
+            },
+            Arc::new(Setup(count)),
+        )
+        .unwrap();
+        let source:SystemBundle=serde_json::from_value(json!({"schema_version":1,
+            "document":{"schema_version":1,"name":"unsupported","modules":[],"programs":{}},
+            "lock":{"schema_version":1,"protocol":"unsupported","modules":[],"programs":{}},"digest":"a".repeat(64)})).unwrap();
+        let fixture = case("unsupported");
+        let req = CaseHostRequest::new(
+            provider.profile(),
+            "unsupported",
+            "candidate",
+            "unsupported",
+            "main",
+            &content_digest(&fixture).unwrap(),
+            &source,
+            30000,
+        )
+        .unwrap()
+        .with_workspace(fixture.workspace.as_ref())
+        .unwrap();
+        assert!(matches!(
+            provider.open(req).await,
+            Err(nofy_agent_eval::EvalError::IsolationUnavailable(_))
+        ));
+        return;
+    }
+    std::fs::write(original.path().join("repair.py"), "PARENT_SENTINEL").unwrap();
+    let (document, leaf) = fixture_doc(original.path(), parent_root);
+    let blueprint = IndependentCaseBlueprint {
+        pinned_module_digests: document
+            .modules
+            .iter()
+            .map(|m| content_digest(m).unwrap())
+            .collect(),
+        allow_prompt_changes: false,
+        structure: Some(grant()),
+        leaf_process: Some(leaf.clone()),
+    };
+    let cases_root = parent_dir.path().join("eval/case-hosts");
+    let setup = Arc::new(Setup(count.clone()));
+    let provider = Arc::new(
+        IndependentCaseHostProvider::new(cases_root.clone(), blueprint.clone(), setup.clone())
+            .unwrap(),
+    );
+    let parent = ServerBuilder::new(parent_dir.path(), auth())
+        .with_registry(setup.registry().unwrap().unwrap())
+        .with_case_host_provider(provider.clone())
+        .with_loader_helper(&leaf.helper_path)
+        .build()
+        .await
+        .unwrap();
+    let bundle = parent
+        .context()
+        .prepare_candidate_document(document.clone())
+        .await
+        .unwrap();
+
+    // Pin validation is still applied to combined grants. The same source
+    // module reference cannot silently broaden the read-only directory.
+    let mut bad = document;
+    let dir = bad
+        .modules
+        .iter_mut()
+        .find(|m| m.reference.id == "files.project-read")
+        .unwrap();
+    dir.config["access"] = json!("read_write");
+    let changed = parent
+        .context()
+        .prepare_candidate_document(bad)
+        .await
+        .unwrap();
+    let sample = case("unguided");
+    let request = CaseHostRequest::new(
+        provider.profile(),
+        "bad-pins",
+        "candidate",
+        "unguided",
+        "main",
+        &content_digest(&sample).unwrap(),
+        &changed,
+        30000,
+    )
+    .unwrap()
+    .with_workspace(sample.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let denied = provider
+        .open(request)
+        .await
+        .err()
+        .expect("broadened source pin accepted");
+    assert!(
+        denied
+            .to_string()
+            .contains("ungranted case module: files.project-read"),
+        "{denied}"
+    );
+
+    let engine = EvalEngine::open(parent.state_dir())
+        .unwrap()
+        .with_case_host_provider(provider.clone());
+    let mut unapproved = case("fail-on-pause");
+    unapproved.approval_policy = Some(nofy_agent_eval::EvalApprovalPolicy::FailOnPause);
+    let unapproved_result = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-unapproved",
+            &bundle,
+            "main",
+            &unapproved,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !unapproved_result.passed && unapproved_result.status == "paused",
+        "{unapproved_result:?}"
+    );
+    let untouched = nofy_agent_eval::verifier::PreparedWorkspace::reopen_durable(
+        unapproved.workspace.as_ref().unwrap(),
+        &cases_root.join(&unapproved_result.case_evidence.as_ref().unwrap().authority),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(untouched.root().join("repair.py")).unwrap(),
+        BEFORE
+    );
+    drop(untouched);
+    let sample = case("train");
+    let first = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-trial",
+            &bundle,
+            "main",
+            &sample,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    if !first.passed {
+        let request = CaseHostRequest::new(
+            provider.profile(),
+            "coding-trial",
+            "standalone",
+            "train",
+            "main",
+            &content_digest(&sample).unwrap(),
+            &bundle,
+            90000,
+        )
+        .unwrap()
+        .with_workspace(sample.workspace.as_ref())
+        .unwrap()
+        .with_protected_parent_root(parent.state_dir());
+        if let Ok(lease) = provider.open(request).await {
+            eprintln!(
+                "RECOVERY {}",
+                lease
+                    .context()
+                    .inspect_run(&first.run_id, nofy_protocol::RunInspectView::Recovery)
+                    .await
+                    .unwrap()
+            );
+            eprintln!(
+                "CHILDREN {:?}",
+                lease
+                    .context()
+                    .history()
+                    .children(&first.run_id)
+                    .await
+                    .unwrap()
+            );
+            eprintln!(
+                "ROOT OUTCOME {:?}",
+                lease
+                    .context()
+                    .history()
+                    .execution_record(&first.run_id)
+                    .await
+                    .unwrap()
+                    .map(|r| r.outcome)
+                    .and_then(|o| o)
+                    .map(|o| match o {
+                        nofy_agent_runtime::RunOutcome::Paused { reason, .. } => reason,
+                        _ => Value::Null,
+                    })
+            );
+            lease.close().await.unwrap();
+        }
+    }
+    assert!(first.passed, "{first:?}");
+    assert_eq!(first.distinct_model_runs, Some(2));
+    assert_eq!(first.business_passed, Some(true));
+    assert_eq!(first.tool_contract_passed, Some(true));
+    assert_eq!(
+        first.metrics.tool_errors, 1,
+        "unregistered planner write must fail"
+    );
+    assert!(first.case_verifier_evidence.is_some());
+    assert_ne!(
+        first.case_effective_release.as_deref(),
+        Some(bundle.digest.as_str())
+    );
+    let first_calls = count.load(Ordering::SeqCst);
+    assert!(first_calls >= 6);
+    let workspace = nofy_agent_eval::verifier::PreparedWorkspace::reopen_durable(
+        sample.workspace.as_ref().unwrap(),
+        &cases_root.join(&first.case_evidence.as_ref().unwrap().authority),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("repair.py")).unwrap(),
+        AFTER
+    );
+    assert_eq!(
+        std::fs::read_to_string(original.path().join("repair.py")).unwrap(),
+        "PARENT_SENTINEL"
+    );
+    drop(workspace);
+    let replay = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-trial",
+            &bundle,
+            "main",
+            &sample,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.case_evidence_digest, replay.case_evidence_digest);
+    assert_eq!(first.case_verifier_evidence, replay.case_verifier_evidence);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        first_calls,
+        "replayed model/effect"
+    );
+    drop(engine);
+    drop(parent);
+    let retired = private_tempdir();
+    std::fs::rename(original.path(), retired.path().join("original-retired")).unwrap();
+    let clean = private_tempdir();
+    let independent = Arc::new(
+        IndependentCaseHostProvider::new(clean.path().join("cases"), blueprint, setup).unwrap(),
+    );
+    assert_eq!(provider.profile(), independent.profile());
+    let host = ServerBuilder::new(clean.path(), auth())
+        .with_loader_helper(&leaf.helper_path)
+        .build()
+        .await
+        .unwrap();
+    let evaluator = EvalEngine::open(host.state_dir())
+        .unwrap()
+        .with_case_host_provider(independent.clone());
+    let result = evaluator
+        .evaluate_locked_case(
+            &host.context(),
+            independent.profile(),
+            "clean-coding",
+            &bundle,
+            "main",
+            &case("fresh"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(result.passed, "{result:?}");
+    assert_eq!(result.distinct_model_runs, Some(2));
+    assert!(result.case_verifier_evidence.is_some());
+    assert_eq!(
+        std::fs::read_to_string(retired.path().join("original-retired/repair.py")).unwrap(),
+        "PARENT_SENTINEL"
+    );
+}
