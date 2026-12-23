@@ -20,6 +20,7 @@ use nofy_agent_runtime::{
     credentials::CredentialProvider,
     durable::SqliteStore,
     registry::ModuleRegistry,
+    runtime_contract::{RuntimeHandle, RuntimeNotifications},
     supervisor::RunSupervisor,
     system::SystemDocument,
 };
@@ -194,11 +195,12 @@ impl KernelHostBuilder {
             },
         };
 
-        registry.register_factory(Arc::new(native::ApprovalFactory(store.clone())))?;
+        let runtime = RuntimeHandle::erase(store.clone());
+        registry.register_factory(Arc::new(native::ApprovalFactory(runtime.clone())))?;
         registry.register_factory(Arc::new(loader::runtime_history::BackendFactory))?;
         registry.register_factory(Arc::new(
             nofy_agent_runtime::governance::declarative::BudgetResourceFactory::new(
-                Arc::new(store.clone()),
+                Arc::new(runtime.clone()),
                 "nofy.kernel.budget",
                 nofy_agent_runtime::governance::BudgetLimits::default(),
                 5,
@@ -209,15 +211,19 @@ impl KernelHostBuilder {
         ))?;
         loader.register(&mut registry)?;
 
-        let bootstrap =
-            BootstrapContext::new(loader.private_root.clone(), store.clone(), loader.clone());
+        let bootstrap = BootstrapContext::new(
+            loader.private_root.clone(),
+            store.clone(),
+            runtime.clone(),
+            loader.clone(),
+        );
         for ext in &self.extensions {
             ext.register_factories(&bootstrap, &mut registry)?;
         }
 
         let control = ControlPlane::new(Arc::new(catalog), registry.clone());
         let supervisor =
-            Arc::new(RunSupervisor::new(store.clone()).with_session_registry(registry.clone()));
+            Arc::new(RunSupervisor::new(runtime.clone()).with_session_registry(registry.clone()));
         let registry = Arc::new(registry);
         let wake = Arc::new(tokio::sync::Notify::new());
         let stop = CancellationToken::new();
@@ -227,6 +233,7 @@ impl KernelHostBuilder {
             _state_guard: Arc::new(state_guard),
             control,
             supervisor,
+            runtime,
             store,
             registry,
             auth: Arc::new(self.auth),
@@ -273,7 +280,8 @@ pub struct KernelHost {
     pub(crate) state_dir: PathBuf,
     pub(crate) control: ControlPlane,
     pub(crate) store: SqliteStore,
-    pub(crate) supervisor: Arc<RunSupervisor>,
+    pub(crate) supervisor: Arc<RunSupervisor<RuntimeHandle>>,
+    pub(crate) runtime: RuntimeHandle,
     // Bootstrap metadata is immutable; request/worker clones share its schemas.
     pub(crate) registry: Arc<ModuleRegistry>,
     pub(crate) auth: Arc<Authorizer>,
@@ -313,14 +321,19 @@ impl KernelHost {
     }
 
     pub fn runtime_queries(&self) -> &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries {
-        &self.store
+        &self.runtime
     }
 
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
+    /// SQLite-specific maintenance and compatibility. Runtime callers use runtime().
     pub fn store(&self) -> &SqliteStore {
         &self.store
     }
 
-    pub fn supervisor(&self) -> &Arc<RunSupervisor> {
+    pub fn supervisor(&self) -> &Arc<RunSupervisor<RuntimeHandle>> {
         &self.supervisor
     }
 

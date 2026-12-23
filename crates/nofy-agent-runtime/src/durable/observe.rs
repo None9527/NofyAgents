@@ -16,12 +16,7 @@ const EVENTS: u8 = 4;
 const MAX_TRACKED_EVENT_ROWIDS: usize = 64;
 const PRUNE_RUNS_THRESHOLD: usize = 64;
 
-/// Workspace invalidation counters for sessions and runs (quiet during token streams).
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct WorkspaceChanges {
-    pub sessions: u64,
-    pub runs: u64,
-}
+use crate::events::WorkspaceChanges;
 
 #[derive(Default)]
 struct PendingEvents {

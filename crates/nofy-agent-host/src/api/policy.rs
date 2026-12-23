@@ -3,6 +3,7 @@
 //! `POST /api/v1/policy/grants/{id}/revoke` (`policy.revoke`).
 
 use super::*;
+use nofy_agent_runtime::runtime_contract::ApprovalLifecycle;
 use nofy_protocol::{ExactU64, PolicyInspectInput, PolicyInspectMode};
 
 pub(super) fn router() -> Router<KernelHost> {
@@ -69,8 +70,8 @@ async fn revoke(
         .idempotency_key
         .unwrap_or_else(|| format!("revoke-{}", uuid::Uuid::now_v7()));
     let grant = host
-        .store
-        .revoke_approval_grant(&id, request.expected_revision.value(), &command_id)
+        .runtime
+        .revoke_approval(&id, request.expected_revision.value(), &command_id)
         .await?;
     serde_json::to_value(grant)
         .map(Json)

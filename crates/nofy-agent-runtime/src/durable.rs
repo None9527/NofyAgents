@@ -33,7 +33,7 @@ pub struct SqliteStore {
 }
 mod observe;
 mod query_ports;
-pub use observe::WorkspaceChanges;
+pub use crate::events::WorkspaceChanges;
 struct PlacedConnection {
     db: Connection,
     path: PathBuf,
@@ -945,12 +945,21 @@ pub(crate) fn is_transient_renew_error(error: &Error) -> bool {
         || lower.contains("locking protocol")
 }
 
-impl crate::runtime_contract::RuntimeAuthority for SqliteStore {
+impl crate::runtime_contract::RuntimeAuthorityPort for SqliteStore {
     fn event_clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
     }
     fn retryable_renew_error(&self, error: &Error) -> bool {
         is_transient_renew_error(error)
+    }
+}
+
+impl crate::runtime_contract::RuntimeNotifications for SqliteStore {
+    fn observe_workspace(&self) -> tokio::sync::watch::Receiver<WorkspaceChanges> {
+        SqliteStore::observe_workspace(self)
+    }
+    fn watch_run(&self, run: &str) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
+        SqliteStore::watch_run(self, run)
     }
 }
 

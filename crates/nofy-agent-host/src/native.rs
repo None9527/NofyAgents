@@ -11,7 +11,7 @@ use nofy_agent_runtime::{
     registry::{ModuleFactory, ModuleRegistry, StaticPromptFactory},
 };
 use std::sync::Arc;
-pub(crate) struct ApprovalFactory(pub nofy_agent_runtime::durable::SqliteStore);
+pub(crate) struct ApprovalFactory(pub nofy_agent_runtime::runtime_contract::RuntimeHandle);
 impl ModuleFactory for ApprovalFactory {
     fn descriptor(&self) -> nofy_agent_runtime::registry::ModuleDescriptor {
         nofy_agent_runtime::registry::ModuleDescriptor {

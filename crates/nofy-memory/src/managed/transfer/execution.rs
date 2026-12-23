@@ -1,9 +1,8 @@
 use super::*;
 use nofy_agent_runtime::{
-    Checkpointer,
-    durable::SqliteStore,
     program::{CompiledProgram, ProgramSnapshot, RunSnapshot},
     registry::{ModuleDefinition, ResolvedModule},
+    runtime_contract::RuntimeAuthority,
     supervisor::jobs::{JobStatus, ManagedCommand},
 };
 use std::collections::BTreeSet;
@@ -105,9 +104,9 @@ impl Provider {
             .await
     }
 
-    pub async fn admit_execution(
+    pub async fn admit_execution<A: RuntimeAuthority>(
         &self,
-        store: &SqliteStore,
+        store: &A,
         run: &str,
         action: Option<&str>,
     ) -> Result<ExecutionMemoryLease> {
@@ -133,7 +132,11 @@ impl Provider {
 
     /// Inspect the current managed roots, not cached UI state or only the
     /// resource that happens to be selected by the migration request.
-    pub async fn ensure_quiescent(&self, store: &SqliteStore, names: &[String]) -> Result<()> {
+    pub async fn ensure_quiescent<A: RuntimeAuthority>(
+        &self,
+        store: &A,
+        names: &[String],
+    ) -> Result<()> {
         let mut cursor = 0;
         loop {
             let runs = store.managed_runs(cursor, 256).await?;

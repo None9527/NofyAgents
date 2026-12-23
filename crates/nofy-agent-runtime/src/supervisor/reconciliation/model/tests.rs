@@ -366,3 +366,251 @@ async fn model_evidence_and_management_ack_loss_replay_without_new_provider_effe
         }
     }
 }
+#[tokio::test]
+async fn cancelled_child_model_requires_original_fenced_evidence_and_settles_both_claims_once() {
+    use crate::lease::LeaseAuthority;
+    use crate::runtime_contract::{
+        CancelledChildModel, RecoveryLifecycle, RunLifecycle, RuntimeHandle,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let native = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
+    let (_registry, system, _) = setup(
+        &native,
+        &directory.path().join("unused"),
+        Arc::new(tokio::sync::Notify::new()),
+        false,
+    );
+    // Exercise the erased authority used by the real Host, not a direct SQL mock.
+    let store = RuntimeHandle::erase(native.clone());
+    let compiled = system.program("chat").unwrap();
+    let context = RunContext::new("thread", "root");
+    let lease = store
+        .acquire_lease(
+            compiled.agent.checkpoint_key(&context.thread_id),
+            "worker".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let root = ExecutionRecord {
+        submission: None,
+        run_id: context.run_id.clone(),
+        thread_id: context.thread_id.clone(),
+        snapshot: compiled.snapshot.clone(),
+        composition: compiled.agent.composition_identity().into(),
+        status: "running".into(),
+        outcome: None,
+        error: None,
+        model_failure: None,
+    };
+    assert_eq!(
+        store
+            .begin_execution(&lease, root.clone(), false)
+            .await
+            .unwrap(),
+        "root"
+    );
+    let child_ctx = RunContext::new("child-thread", "child");
+    let child = ChildRunRecord {
+        root_run_id: root.run_id.clone(),
+        parent_run_id: root.run_id.clone(),
+        run_id: child_ctx.run_id.clone(),
+        thread_id: child_ctx.thread_id.clone(),
+        agent_name: compiled.agent.name().into(),
+        composition: root.composition.clone(),
+        status: "paused".into(),
+        error: None,
+        kind: Some("agent".into()),
+        checkpoint_key: Some(compiled.agent.checkpoint_key(&child_ctx.thread_id)),
+        workflow_ref: None,
+        node_id: Some("task-call".into()),
+    };
+    store
+        .begin_attached_child(&lease, child.clone())
+        .await
+        .unwrap();
+    let guarded = store.fenced_state(&lease).unwrap();
+    let cp = crate::Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: child.composition.clone(),
+        state: RunState {
+            execution_run_id: Some(child.run_id.clone()),
+            pending_model: Some(crate::model::PendingModel {
+                operation_id: "model-call".into(),
+                request: ModelRequest {
+                    messages: vec![],
+                    tools: vec![],
+                    settings: json!({}),
+                },
+                context_revisions: vec![],
+            }),
+            ..Default::default()
+        },
+    };
+    guarded
+        .save(child.checkpoint_key.as_deref().unwrap(), None, cp.clone())
+        .await
+        .unwrap();
+    let recovery = ModelRecovery::new(Arc::new(guarded.clone()), &child.composition, &child_ctx);
+    let fingerprint = "a".repeat(64);
+    let ticket = recovery
+        .evidence_ticket(&child_ctx, "model-call", &fingerprint, 0, 0)
+        .unwrap();
+    let receipt = ModelReconciliation {
+        ticket: ticket.clone(),
+        result: ModelReconciliationResult::Completed {
+            response: ModelResponse {
+                output: "accepted provider response".into(),
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            },
+        },
+    };
+    let scope = BudgetScope {
+        root_run_id: root.run_id.clone(),
+        identity: "test-floor".into(),
+    };
+    let spec = BudgetSpec {
+        scope: scope.clone(),
+        limits: BudgetLimits::default(),
+    };
+    let reserved = BudgetCost {
+        model_calls: 1,
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    guarded.enroll(&spec).await.unwrap();
+    let model_id = serde_json::to_string(&("model-call", 0)).unwrap();
+    let group_id = crate::identity::key_hash("child-control", &[&child.run_id, "0"]);
+    for (operation_id, activity, reserve, fingerprint) in [
+        (model_id, BudgetActivity::Operation, reserved, fingerprint),
+        (
+            group_id,
+            BudgetActivity::Child,
+            BudgetCost {
+                child_calls: 1,
+                ..Default::default()
+            },
+            "b".repeat(64),
+        ),
+    ] {
+        let request = BudgetRequest {
+            operation_id,
+            fingerprint,
+            reserve,
+            depth: 1,
+            activity,
+            unbounded_tokens: false,
+        };
+        let BudgetDecision::Granted(reservation) = guarded.reserve(&spec, &request).await.unwrap()
+        else {
+            panic!("new claim")
+        };
+        assert!(matches!(
+            guarded.claim(&reservation).await.unwrap(),
+            BudgetClaim::Dispatch
+        ));
+    }
+    recovery
+        .note_model_attempt(ModelReconciliationTarget {
+            ticket,
+            reserved,
+            unbounded_tokens: false,
+            evidence_accepted: false,
+            unmetered: false,
+        })
+        .await
+        .unwrap();
+    let cancellation = CancelledChildModel {
+        root,
+        child,
+        ledger_root: "root".into(),
+        checkpoint: cp,
+        receipt: receipt.clone(),
+        group_epoch: 0,
+    };
+    let before = guarded.inspect(&scope).await.unwrap().unwrap();
+    assert!(
+        store
+            .settle_cancelled_child_model(&lease, cancellation.clone())
+            .await
+            .is_err(),
+        "must not settle a proposal before acceptance"
+    );
+    recovery
+        .accept_model_command(receipt, true, Some("provider-evidence"))
+        .await
+        .unwrap();
+    let foreign = store
+        .acquire_lease(
+            "another-thread".into(),
+            "other-worker".into(),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .settle_cancelled_child_model(&foreign, cancellation.clone())
+            .await
+            .is_err()
+    );
+    let mut wrong_epoch = cancellation.clone();
+    wrong_epoch.group_epoch = 1;
+    assert!(
+        store
+            .settle_cancelled_child_model(&lease, wrong_epoch)
+            .await
+            .is_err()
+    );
+    let mut wrong = cancellation.clone();
+    if let ModelReconciliationResult::Completed { response } = &mut wrong.receipt.result {
+        response.input_tokens = 4;
+    }
+    assert!(
+        store
+            .settle_cancelled_child_model(&lease, wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong_checkpoint = cancellation.clone();
+    wrong_checkpoint.checkpoint.revision += 1;
+    assert!(
+        store
+            .settle_cancelled_child_model(&lease, wrong_checkpoint)
+            .await
+            .is_err()
+    );
+    assert_eq!(guarded.inspect(&scope).await.unwrap().unwrap(), before);
+    assert_eq!(native.children("root").await.unwrap()[0].status, "paused");
+    store
+        .settle_cancelled_child_model(&lease, cancellation.clone())
+        .await
+        .unwrap();
+    let settled = guarded.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(settled.used.model_calls, 1);
+    assert_eq!(settled.used.child_calls, 1);
+    assert_eq!(settled.used.input_tokens, 3);
+    assert_eq!(settled.used.output_tokens, 2);
+    assert_eq!(settled.reserved, BudgetCost::default());
+    assert_eq!(
+        native.children("root").await.unwrap()[0].status,
+        "cancelled"
+    );
+    store
+        .settle_cancelled_child_model(&lease, cancellation.clone())
+        .await
+        .unwrap();
+    assert_eq!(guarded.inspect(&scope).await.unwrap().unwrap(), settled);
+    store.release_lease(&lease).await.unwrap();
+    assert!(
+        store
+            .settle_cancelled_child_model(&lease, cancellation)
+            .await
+            .is_err()
+    );
+    assert_eq!(native.inspect(&scope).await.unwrap().unwrap(), settled);
+}

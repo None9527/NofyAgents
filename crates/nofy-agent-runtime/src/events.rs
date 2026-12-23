@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Workspace invalidation counters for sessions and runs (quiet during token streams).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct WorkspaceChanges {
+    pub sessions: u64,
+    pub runs: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {

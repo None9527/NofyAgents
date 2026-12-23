@@ -186,7 +186,7 @@ async fn plan(
     ];
     let provider = managed.provider.clone();
     provider
-        .ensure_quiescent(ctx.store(), &names)
+        .ensure_quiescent(ctx.runtime(), &names)
         .await
         .map_err(memory_error)?;
     let permit = ctx.acquire_management_permit("memory management").await?;
@@ -222,7 +222,7 @@ async fn prepare(
     {
         provider
             .ensure_quiescent(
-                ctx.store(),
+                ctx.runtime(),
                 &[
                     source
                         .get("namespace")
@@ -281,7 +281,7 @@ async fn apply_transfer(
     let names = [status.plan.source.clone(), status.plan.target.clone()];
     if !terminal {
         provider
-            .ensure_quiescent(ctx.store(), &names)
+            .ensure_quiescent(ctx.runtime(), &names)
             .await
             .map_err(memory_error)?;
     }
@@ -297,7 +297,7 @@ async fn apply_transfer(
     .map_err(|_| HostError::Unavailable("memory transfer recovery failed".into()))??;
     if !terminal {
         provider
-            .ensure_quiescent(ctx.store(), &names)
+            .ensure_quiescent(ctx.runtime(), &names)
             .await
             .map_err(memory_error)?;
     }

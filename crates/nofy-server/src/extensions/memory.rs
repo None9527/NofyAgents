@@ -14,8 +14,8 @@ use nofy_agent_host::{
     },
 };
 use nofy_agent_runtime::{
-    durable::SqliteStore,
     registry::{ModuleDefinition, ModuleRef, ModuleRegistry},
+    runtime_contract::RuntimeHandle,
     system::ProgramDefinition,
 };
 use nofy_memory::managed::{
@@ -36,7 +36,7 @@ mod transfers;
 #[derive(Clone)]
 pub struct MemoryExtension {
     managed: ManagedMemory,
-    store: Arc<OnceLock<SqliteStore>>,
+    store: Arc<OnceLock<RuntimeHandle>>,
 }
 
 impl MemoryExtension {
@@ -60,13 +60,13 @@ impl HostExtension for MemoryExtension {
     }
 
     fn register_factories(&self, ctx: &BootstrapContext, reg: &mut ModuleRegistry) -> Result<()> {
-        let _ = self.store.set(ctx.store().clone());
+        let _ = self.store.set(ctx.runtime().clone());
         self.managed.register_factories(reg)?;
         Ok(())
     }
 
     fn routes(&self, ctx: KernelContext) -> ExtensionRoutes {
-        let _ = self.store.set(ctx.store().clone());
+        let _ = self.store.set(ctx.runtime().clone());
         ExtensionRoutes::default()
     }
 
@@ -99,7 +99,7 @@ impl HostExtension for MemoryExtension {
     }
 
     fn lifecycle(&self, ctx: KernelContext, _shutdown: CancellationToken) -> ExtensionLifecycle {
-        let _ = self.store.set(ctx.store().clone());
+        let _ = self.store.set(ctx.runtime().clone());
         let managed_for_drain = self.managed.clone();
         let managed_for_shutdown = self.managed.clone();
         ExtensionLifecycle {

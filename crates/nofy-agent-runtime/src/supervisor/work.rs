@@ -26,7 +26,7 @@ impl WorkCaller {
         &self.0.run_id
     }
 
-    fn into_proof(self) -> WorkCallerProof<Lease> {
+    pub fn into_proof(self) -> WorkCallerProof<Lease> {
         WorkCallerProof {
             root_run_id: self.0.run_id,
             lease: self.0.lease,

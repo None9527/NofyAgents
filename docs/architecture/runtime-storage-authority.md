@@ -66,11 +66,16 @@ publishes observer notifications. Dropping any is a semantic change.
   of these local changes yet.
 - Attached model cancellation now has a typed settlement command in the
   local checkpoint. WSL broad regression passed (120 unit, 67 matrix, 10 child
-  cancellation, 19 child retry, 7 model recovery); still add a focused fixture
-  with original accepted provider evidence and stale/foreign lease variants
-  before treating this exact path as verified.
-- Remaining: generic Supervisor and worker/Host assembly, native PG/MySQL
-  Runtime adapters, maintenance capabilities and full real-backend acceptance. Do not confuse
+  cancellation, 19 child retry, 7 model recovery). A focused fixture also
+  verified accepted provider evidence, stale/foreign lease rejection, wrong
+  checkpoint/epoch/receipt rejection, and exact once-only model/child settlement.
+- Supervisor, worker, Host HTTP/control paths, approval/budget factories,
+  session titles, Eval and memory admission now share a single erased
+  RuntimeHandle. Real SQLite Host HTTP (75), SDK (3), no-default contract
+  compilation and cross-crate Clippy passed. The native SQLite handle remains
+  separate for physical placement/history and retention inspection only.
+- Remaining: native PG/MySQL Runtime adapters, portable maintenance and
+  backend selection, and full real-backend acceptance. Do not confuse
   the local authority cutover with completion of Storage Runtime 1.0.
 
 ## Implementation order

@@ -3,8 +3,13 @@
 
 use crate::{HostError, KernelHost, Result, auth::Authorizer, loader};
 use nofy_agent_runtime::{
-    control::ControlPlane, durable::SqliteStore, program::CompiledProgram,
-    registry::ModuleRegistry, supervisor::RunSupervisor, system::SystemDocument,
+    control::ControlPlane,
+    durable::SqliteStore,
+    program::CompiledProgram,
+    registry::ModuleRegistry,
+    runtime_contract::{RuntimeAuthority, RuntimeHandle},
+    supervisor::RunSupervisor,
+    system::SystemDocument,
 };
 use serde_json::Value;
 use std::{
@@ -30,14 +35,21 @@ pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
 pub struct BootstrapContext {
     state_dir: PathBuf,
     store: SqliteStore,
+    runtime: RuntimeHandle,
     loader: loader::Loader,
 }
 
 impl BootstrapContext {
-    pub(crate) fn new(state_dir: PathBuf, store: SqliteStore, loader: loader::Loader) -> Self {
+    pub(crate) fn new(
+        state_dir: PathBuf,
+        store: SqliteStore,
+        runtime: RuntimeHandle,
+        loader: loader::Loader,
+    ) -> Self {
         Self {
             state_dir,
             store,
+            runtime,
             loader,
         }
     }
@@ -48,6 +60,9 @@ impl BootstrapContext {
 
     pub fn store(&self) -> &SqliteStore {
         &self.store
+    }
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
     }
 
     pub fn loader(&self) -> &loader::Loader {
@@ -83,16 +98,20 @@ impl KernelContext {
         &self.host.store
     }
 
+    pub fn runtime(&self) -> &RuntimeHandle {
+        self.host.runtime()
+    }
+
     pub fn runtime_queries(&self) -> &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries {
         self.host.runtime_queries()
     }
 
     /// Durable observation port; the concrete authority remains host-owned.
     pub fn history(&self) -> &dyn nofy_agent_runtime::history::ExecutionHistoryReader {
-        &self.host.store
+        self.host.runtime()
     }
 
-    pub fn supervisor(&self) -> &Arc<RunSupervisor> {
+    pub fn supervisor(&self) -> &Arc<RunSupervisor<RuntimeHandle>> {
         &self.host.supervisor
     }
 
@@ -288,8 +307,8 @@ impl AdmissionGate {
 }
 
 /// Inspect a managed run using the kernel's canonical bounded view projection.
-pub async fn inspect_run(
-    store: &SqliteStore,
+pub async fn inspect_run<A: RuntimeAuthority>(
+    store: &A,
     id: &str,
     view: nofy_protocol::RunInspectView,
 ) -> Result<Value> {

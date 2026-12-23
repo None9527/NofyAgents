@@ -6,7 +6,7 @@ use nofy_agent_host::{
     Result,
     extension::{ExtensionLifecycle, HostExtension, KernelContext},
 };
-use nofy_agent_runtime::runtime_contract::SessionLifecycle;
+use nofy_agent_runtime::runtime_contract::{RuntimeNotifications, SessionLifecycle};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +24,7 @@ impl SessionTitleExtension {
             return Ok(());
         };
         let mut after = String::new();
-        while let Some(next) = ctx.store().backfill_titles(after).await? {
+        while let Some(next) = ctx.runtime().backfill_titles(after).await? {
             after = next;
         }
         Ok(())
@@ -53,7 +53,7 @@ impl HostExtension for SessionTitleExtension {
 }
 
 async fn run_session_titles(ctx: KernelContext, shutdown: CancellationToken) {
-    let mut changes = ctx.store().observe_workspace();
+    let mut changes = ctx.runtime().observe_workspace();
     let stop = ctx.stop_token();
     loop {
         if shutdown.is_cancelled() || stop.is_cancelled() {
@@ -64,7 +64,7 @@ async fn run_session_titles(ctx: KernelContext, shutdown: CancellationToken) {
             let Some(_history) = ctx.try_execution_guard()? else {
                 return Ok(Some(false));
             };
-            let (claimed, waiting_for_model) = ctx.store().claim_title().await?;
+            let (claimed, waiting_for_model) = ctx.runtime().claim_title().await?;
             let Some((session, run)) = claimed else {
                 return Ok(Some(waiting_for_model));
             };
@@ -137,7 +137,7 @@ async fn generate_title(
             }
             result = &mut sample => {
                 if let Ok(Ok(Some(title))) = result {
-                    ctx.store().finish_title(session, run.clone(), title).await?;
+                    ctx.runtime().finish_title(session, run.clone(), title).await?;
                 }
                 return Ok(());
             }

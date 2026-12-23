@@ -2,6 +2,7 @@
 //! These are data and commands, not grants to execute them. The authority must
 //! verify the original request, lease, release and durable receipt atomically.
 mod approval;
+mod authority_handle;
 mod budget;
 mod execution;
 mod hook_effects;
@@ -15,6 +16,7 @@ mod submission;
 mod work;
 
 pub use approval::*;
+pub use authority_handle::*;
 pub use budget::*;
 pub use execution::*;
 pub use hook_effects::*;
@@ -29,7 +31,7 @@ pub use work::*;
 
 /// One transactional runtime authority, shared by Supervisor and Host.
 /// SQL adapters implement this once and issue a single fenced state.
-pub trait RuntimeAuthority:
+pub trait RuntimeAuthorityPort:
     crate::lease::LeaseAuthority<Proof = crate::lease::Lease, State: FencedHookEffects>
     + RunLifecycle
     + JobLifecycle
@@ -41,8 +43,8 @@ pub trait RuntimeAuthority:
     + RuntimeQueries
     + crate::Checkpointer
     + crate::governance::BudgetStore
-    + Clone
-    + 'static
+    + crate::mailbox::MailboxSender
+    + RuntimeNotifications
 {
     /// Observation timestamps are not authoritative lease expiry time.
     fn event_clock(&self) -> std::sync::Arc<dyn crate::lease::Clock>;
@@ -51,6 +53,18 @@ pub trait RuntimeAuthority:
         false
     }
 }
+
+/// Notification counters are only wake-up hints. Consumers must reread the
+/// committed authority and handle polling after disconnect.
+pub trait RuntimeNotifications: Send + Sync {
+    fn observe_workspace(&self) -> tokio::sync::watch::Receiver<crate::events::WorkspaceChanges>;
+    fn watch_run(&self, run: &str) -> Result<tokio::sync::watch::Receiver<u64>, crate::Error>;
+}
+
+/// Cloneable ownership is required by the shared worker; the underlying
+/// object-safe port can be erased once at Host assembly.
+pub trait RuntimeAuthority: RuntimeAuthorityPort + Clone + 'static {}
+impl<A: RuntimeAuthorityPort + Clone + 'static> RuntimeAuthority for A {}
 
 // Stable compatibility names for session public callers.
 pub use session::{PolicySelection as SessionPolicySelection, SessionError as SessionCommandError};

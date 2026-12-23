@@ -28,6 +28,7 @@ use nofy_agent_runtime::{
     history::ExecutionRecord,
     mailbox::{InputAddress, MailboxSender},
     registry::{ModuleDefinition, ModuleKind},
+    runtime_contract::RuntimeNotifications,
     supervisor::{
         ApprovalRequest,
         jobs::{JobStatus, ManagedRunRequest},
@@ -1612,8 +1613,8 @@ impl EvalEngine {
         shutdown: &CancellationToken,
     ) -> Result<WaitRunOutcome> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut run_watch = ctx.store().watch_run(run_id)?;
-        let mut ws_watch = ctx.store().observe_workspace();
+        let mut run_watch = ctx.runtime().watch_run(run_id)?;
+        let mut ws_watch = ctx.runtime().observe_workspace();
         let mut eval_watch = self.store.observe();
         let host_stop = ctx.stop_token().clone();
         let mut approved_ids: BTreeSet<String> = BTreeSet::new();
@@ -1882,7 +1883,7 @@ async fn cancel_managed_run(ctx: &KernelContext, run_id: &str, command_id: &str)
         thread_id: record.thread_id,
         agent: record.snapshot.name().into(),
     };
-    ctx.store().cancel(&address, command_id).await?;
+    ctx.runtime().cancel(&address, command_id).await?;
     ctx.wake().notify_one();
     Ok(())
 }

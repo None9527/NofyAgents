@@ -5,7 +5,7 @@
 use super::protocol::EventPage;
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use nofy_agent_runtime::runtime_contract::WorkLifecycle;
+use nofy_agent_runtime::runtime_contract::{ApprovalLifecycle, RuntimeAuthority, WorkLifecycle};
 use nofy_agent_runtime::{
     RunOutcome, ToolCall,
     control::ControlError,
@@ -602,8 +602,8 @@ async fn inspect_input_receipt(
 
 /// Inspect a managed run using the kernel's canonical bounded view projection
 /// (`status`, `result`, or `recovery`; `full` tree dump is permanently retired).
-pub(crate) async fn inspect_run(
-    store: &SqliteStore,
+pub(crate) async fn inspect_run<A: RuntimeAuthority>(
+    store: &A,
     id: &str,
     view: RunInspectView,
 ) -> Result<Value> {
@@ -630,9 +630,9 @@ pub(crate) async fn inspect_run_with_host(
     .await
 }
 
-async fn inspect_run_inner(
+async fn inspect_run_inner<A: RuntimeAuthority>(
     store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
-    supervisor: &RunSupervisor,
+    supervisor: &RunSupervisor<A>,
     registry: Option<&ModuleRegistry>,
     id: &str,
     view: RunInspectView,
@@ -929,10 +929,16 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
                     "event page limit must be 1..=1000".into(),
                 ));
             }
-            let mut changes = host.store.watch_run(&root_id)?;
+            let mut changes = host.runtime.watch_run(&root_id)?;
             loop {
                 let observed = *changes.borrow_and_update();
-                let events = host.store.events(&root_id, after, limit).await?;
+                let events = nofy_agent_runtime::events::read_history_page(
+                    &host.runtime,
+                    &root_id,
+                    after,
+                    limit,
+                )
+                .await?;
                 if !events.is_empty() || tokio::time::Instant::now() >= deadline {
                     let next_cursor = ExactU64::new(events.last().map_or(after, |e| e.cursor));
                     return Ok(json!({
@@ -1002,14 +1008,15 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
             })?;
             let root_id = resolve_root_id(host.runtime_queries(), run_id).await?;
             managed(host.runtime_queries(), &root_id).await?;
-            let mut workspace = host.store.observe_workspace();
-            let mut run_watch = host.store.watch_run(&root_id)?;
+            let mut workspace = host.runtime.observe_workspace();
+            let mut run_watch = host.runtime.watch_run(&root_id)?;
             loop {
                 let obs_ws = *workspace.borrow_and_update();
                 let obs_run = *run_watch.borrow_and_update();
                 let settled = run_is_settled(host.runtime_queries(), &root_id).await?;
                 if settled || tokio::time::Instant::now() >= deadline {
-                    let status = inspect_run(&host.store, &root_id, RunInspectView::Status).await?;
+                    let status =
+                        inspect_run(&host.runtime, &root_id, RunInspectView::Status).await?;
                     return Ok(json!({
                         "mode": "settled",
                         "settled": settled,
@@ -1027,7 +1034,7 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
                 tokio::select! {
                     biased;
                     _ = host.stop.cancelled() => {
-                        let status = inspect_run(&host.store, &root_id, RunInspectView::Status).await?;
+                        let status = inspect_run(&host.runtime, &root_id, RunInspectView::Status).await?;
                         return Ok(json!({
                             "mode": "settled",
                             "settled": false,
@@ -1202,7 +1209,7 @@ pub(crate) async fn send_run_input_in_process(
         input_id,
         input: mail_input,
     };
-    let receipt = host.store.submit(envelope).await?;
+    let receipt = host.runtime.submit(envelope).await?;
     host.wake.notify_one();
     serde_json::to_value(receipt).map_err(|e| HostError::Unavailable(e.to_string()))
 }
@@ -1339,8 +1346,8 @@ pub(crate) async fn control_run_in_process(
                     None => node.revision,
                 };
                 let receipt = host
-                    .store
-                    .control_work(
+                    .runtime
+                    .apply_work_control(
                         &root_id,
                         &root_id,
                         WorkCommand {
@@ -1349,7 +1356,7 @@ pub(crate) async fn control_run_in_process(
                             expected_revision,
                             action: WorkAction::Cancel,
                         },
-                        caller,
+                        caller.map(|caller| caller.into_proof()),
                     )
                     .await?;
                 host.wake.notify_one();
@@ -1378,7 +1385,7 @@ pub(crate) async fn control_run_in_process(
                 thread_id: record.thread_id,
                 agent: record.snapshot.name().into(),
             };
-            let cursor = host.store.cancel(&address, &command_id).await?;
+            let cursor = host.runtime.cancel(&address, &command_id).await?;
             host.wake.notify_one();
             Ok(json!({
                 "action": "cancel",
@@ -1406,8 +1413,8 @@ pub(crate) async fn control_run_in_process(
                     None => node.revision,
                 };
                 let receipt = host
-                    .store
-                    .control_work(
+                    .runtime
+                    .apply_work_control(
                         &root_id,
                         &root_id,
                         WorkCommand {
@@ -1416,7 +1423,7 @@ pub(crate) async fn control_run_in_process(
                             expected_revision,
                             action: WorkAction::Resume,
                         },
-                        caller,
+                        caller.map(|caller| caller.into_proof()),
                     )
                     .await?;
                 host.wake.notify_one();
@@ -1463,7 +1470,7 @@ pub(crate) async fn control_run_in_process(
                 }
             };
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1520,12 +1527,14 @@ pub(crate) async fn control_run_in_process(
             }
             if let Some(target_req) = matched {
                 if continue_run {
-                    host.store
-                        .decide_scoped_and_continue(&root_id, &target_req, allow, scope)
+                    host.runtime
+                        .decide_approval(&target_req, allow, scope, Some(&root_id))
                         .await?;
                     host.wake.notify_one();
                 } else {
-                    host.store.decide_scoped(&target_req, allow, scope).await?;
+                    host.runtime
+                        .decide_approval(&target_req, allow, scope, None)
+                        .await?;
                 }
             } else {
                 // Check already-recorded approvals in this run tree so identical retries
@@ -1554,20 +1563,22 @@ pub(crate) async fn control_run_in_process(
                             return Err(HostError::Control(ControlError::CommandConflict));
                         }
                         if continue_run && prev_continue_root.is_none() {
-                            host.store
-                                .decide_scoped_and_continue(&root_id, &req, allow, scope)
+                            host.runtime
+                                .decide_approval(&req, allow, scope, Some(&root_id))
                                 .await?;
                             host.wake.notify_one();
                         }
                     }
                     None => {
                         if continue_run {
-                            host.store
-                                .decide_scoped_and_continue(&root_id, &req, allow, scope)
+                            host.runtime
+                                .decide_approval(&req, allow, scope, Some(&root_id))
                                 .await?;
                             host.wake.notify_one();
                         } else {
-                            host.store.decide_scoped(&req, allow, scope).await?;
+                            host.runtime
+                                .decide_approval(&req, allow, scope, None)
+                                .await?;
                         }
                     }
                 }
@@ -1645,7 +1656,7 @@ pub(crate) async fn control_run_in_process(
                 *slot = value;
             }
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1720,8 +1731,8 @@ pub(crate) async fn control_run_in_process(
                     None => node.revision,
                 };
                 let receipt = host
-                    .store
-                    .control_work(
+                    .runtime
+                    .apply_work_control(
                         &root_id,
                         &root_id,
                         WorkCommand {
@@ -1735,7 +1746,7 @@ pub(crate) async fn control_run_in_process(
                                 }),
                             },
                         },
-                        caller,
+                        caller.map(|caller| caller.into_proof()),
                     )
                     .await?;
                 host.wake.notify_one();
@@ -1748,7 +1759,7 @@ pub(crate) async fn control_run_in_process(
                 }),
             };
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1800,7 +1811,7 @@ pub(crate) async fn control_run_in_process(
                 },
             };
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1830,7 +1841,7 @@ pub(crate) async fn control_run_in_process(
             let limits: BudgetLimits = serde_json::from_value(Value::Object(limits_obj.0))
                 .map_err(|e| HostError::Invalid(e.to_string()))?;
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1860,7 +1871,7 @@ pub(crate) async fn control_run_in_process(
             )
             .await?;
             let record = host
-                .store
+                .runtime
                 .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
@@ -1907,7 +1918,7 @@ fn build_run_stream(
     permit: RunStreamPermit,
     max_lifetime: Duration,
 ) -> Result<Sse<impl futures::Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let mut changes = host.store.watch_run(&id)?;
+    let mut changes = host.runtime.watch_run(&id)?;
     let frames = async_stream::stream! {
         let _permit = permit;
         let deadline = tokio::time::Instant::now() + max_lifetime;
@@ -1921,7 +1932,7 @@ fn build_run_stream(
                 biased;
                 _ = host.stop.cancelled() => return,
                 _ = tokio::time::sleep_until(deadline) => return,
-                result = host.store.events(&id, after, page.limit) => result,
+                result = nofy_agent_runtime::events::read_history_page(&host.runtime, &id, after, page.limit) => result,
             };
             match events {
                 Ok(events) => {

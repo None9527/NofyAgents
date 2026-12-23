@@ -113,7 +113,7 @@ fn build_workspace_stream(
     coalesce_window: Duration,
     max_lifetime: Duration,
 ) -> Sse<impl futures::Stream<Item = std::result::Result<Event, Infallible>>> {
-    let mut changes = host.store.observe_workspace();
+    let mut changes = host.runtime.observe_workspace();
     let frames = async_stream::stream! {
         let _permit = permit;
         let deadline = tokio::time::Instant::now() + max_lifetime;
