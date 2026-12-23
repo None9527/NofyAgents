@@ -42,6 +42,10 @@ struct ServeArgs {
     credential_prefix: String,
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
+    /// Host credential reference containing the Eval PostgreSQL/MySQL URL.
+    /// Requires the network-eval-storage feature; omitted means local SQLite.
+    #[arg(long)]
+    eval_db_credential: Option<String>,
     /// Import/apply a `nofy.deployment/v1` system before listening.
     #[arg(long)]
     system_file: Option<PathBuf>,
@@ -224,7 +228,26 @@ async fn run_server(args: ServeArgs) -> std::result::Result<(), Box<dyn std::err
 
     let mut builder = ServerBuilder::new(&state_dir, auth)
         .with_registry(registry)
-        .with_credentials(credentials);
+        .with_credentials(credentials.clone());
+    if let Some(reference) = args.eval_db_credential {
+        #[cfg(feature = "network-eval-storage")]
+        {
+            use nofy_agent_runtime::credentials::CredentialProvider;
+            let url = credentials
+                .resolve(&reference)
+                .await?
+                .ok_or("Eval database credential is unavailable")?;
+            let backend = nofy_agent_eval::NetworkEvalBackend::connect(&url).await?;
+            builder = builder.with_eval_backend(Arc::new(backend));
+        }
+        #[cfg(not(feature = "network-eval-storage"))]
+        {
+            let _ = reference;
+            return Err(
+                "Eval database selection requires the network-eval-storage build feature".into(),
+            );
+        }
+    }
     if let Some(daemon_bin) = assembly::locate_daemon_helper() {
         builder = builder.with_loader_helper(daemon_bin);
     }

@@ -1,0 +1,64 @@
+name: eval-storage-ci
+
+on:
+  push:
+    branches: [main, "codex/eval-storage-*"]
+    paths:
+      - "crates/nofy-agent-eval/**"
+      - "crates/nofy-agent-host/**"
+      - "crates/nofy-server/**"
+      - "Cargo.lock"
+      - ".github/workflows/eval-storage-ci.yml"
+  pull_request:
+    paths:
+      - "crates/nofy-agent-eval/**"
+      - "crates/nofy-agent-host/**"
+      - "crates/nofy-server/**"
+      - "Cargo.lock"
+      - ".github/workflows/eval-storage-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  backend-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: nofy_eval
+          POSTGRES_USER: nofy
+          POSTGRES_PASSWORD: nofy_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nofy -d nofy_eval"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: nofy_eval
+          MYSQL_USER: nofy
+          MYSQL_PASSWORD: nofy_test_only
+          MYSQL_ROOT_PASSWORD: root_test_only
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -unofy -pnofy_test_only"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all backends and server assembly
+        run: cargo clippy --locked -p nofy-agent-eval -p nofy-server --all-features --all-targets -- -D warnings
+      - name: Run SQLite contract
+        run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
+      - name: Run real PostgreSQL and MySQL contract cases
+        env:
+          NOFY_TEST_EVAL_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable
+          NOFY_TEST_EVAL_MYSQL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_eval?ssl-mode=disabled
+        run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract -- --ignored --test-threads=1

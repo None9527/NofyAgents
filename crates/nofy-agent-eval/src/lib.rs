@@ -36,3 +36,6 @@ pub use store::{
     EvalPersistence, EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView,
     PromotionGateRecord, SqliteEvalBackend,
 };
+
+#[cfg(feature = "network-storage")]
+pub use store::{NetworkDialect, NetworkEvalBackend};

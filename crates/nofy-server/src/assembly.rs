@@ -3,7 +3,7 @@
 use crate::extensions::{
     AuthoringExtension, KernelSdkExtension, MemoryExtension, SessionTitleExtension,
 };
-use nofy_agent_eval::EvalGateExtension;
+use nofy_agent_eval::{EvalGateExtension, EvalPersistence, EvalStore};
 use nofy_agent_host::{
     HostError, KernelHost, Result, auth::Authorizer, credentials::FileCredentials,
 };
@@ -21,6 +21,7 @@ pub struct ServerOptions {
     pub module_dirs: Vec<(String, PathBuf)>,
     pub loader_helper: Option<PathBuf>,
     pub enable_session_titles: bool,
+    pub eval_backend: Option<Arc<dyn EvalPersistence>>,
 }
 
 /// High-level builder that wires `MemoryExtension`, `AuthoringExtension`,
@@ -92,6 +93,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Trusted embedding selects an already initialized Eval backend.
+    pub fn with_eval_backend(mut self, backend: Arc<dyn EvalPersistence>) -> Self {
+        self.options.eval_backend = Some(backend);
+        self
+    }
+
     pub async fn build(self) -> Result<KernelHost> {
         if !self.state_dir.is_absolute() {
             return Err(HostError::Invalid(
@@ -115,6 +122,7 @@ impl ServerBuilder {
             let root = canonical_state.clone();
             let preset_dir = self.options.preset_dir.clone();
             let module_dirs = self.options.module_dirs.clone();
+            let eval_backend = self.options.eval_backend.clone();
             tokio::task::spawn_blocking(
                 move || -> Result<(
                     MemoryExtension,
@@ -132,7 +140,10 @@ impl ServerBuilder {
                     for (repo, dir) in module_dirs {
                         authoring = authoring.with_module_directory(&repo, &dir)?;
                     }
-                    let eval_gate = EvalGateExtension::open(&root)?;
+                    let eval_gate = match eval_backend {
+                        Some(backend) => EvalGateExtension::with_store(EvalStore::with_backend(&root, backend).map_err(nofy_agent_eval::EvalError::into_host_error)?),
+                        None => EvalGateExtension::open(&root)?,
+                    };
                     let project_store = authoring.project_store().clone();
                     let module_store = authoring.module_store().clone();
                     let templates = authoring.templates().cloned();

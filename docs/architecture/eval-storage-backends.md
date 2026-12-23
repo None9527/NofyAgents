@@ -5,7 +5,7 @@
 Eval and its promotion gates own one durable state namespace. The host's
 runtime history, immutable releases and catalog remain separate authorities.
 The locally configured default is SQLite; PostgreSQL and MySQL are required
-second/third adapters, not yet implemented by the first extraction.
+second/third adapters. They are optional via the network-storage feature; actual acceptance requires the dedicated database CI, not compilation alone.
 
 The engine calls the business-level `EvalPersistence` contract via the
 `EvalStore` coordinator. A backend owns its transaction implementation and
@@ -61,3 +61,25 @@ running network server for desktop users.
 4. Only after this proof, generalize the larger runtime authority with its
    own cross-role transaction map. Do not split checkpoints, lease fences,
    mailbox, budget and receipts into unrelated backends.
+
+
+## Host selection
+
+The default executable and SDK continue to open the existing local SQLite
+file. A build with the server network-eval-storage feature accepts
+--eval-db-credential REF; the trusted host credential provider resolves REF
+to a PostgreSQL or MySQL URL. It is not a literal DSN command-line argument.
+The network backend opens a dedicated database before use and the local Eval
+directory records its stable, database-generated identity. Reopening with a
+different authority, or omitting the backend after a network selection, is
+rejected. Existing local Eval history requires an explicit migration; one is
+not provided by this initial implementation.
+
+The network implementation uses an explicit dialect pair per fixed SQL
+statement and native migrations. Indexed metadata and the serialized durable
+record are updated together. A short database-owned admission lock serializes
+control-state mutations, with atomic conditional gate operations and no lock
+held during external execution. PostgreSQL/MySQL contract jobs use fresh
+disposable databases (PostgreSQL 17 and MySQL 8.4). The SQLite integration
+suite remains the default; successful compilation or a driver connection
+does not by itself establish network parity.

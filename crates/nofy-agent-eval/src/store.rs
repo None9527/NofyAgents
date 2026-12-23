@@ -10,6 +10,7 @@ use nofy_agent_runtime::control::ApplyReceipt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -18,11 +19,15 @@ use tokio::sync::{Notify, watch};
 
 mod sqlite;
 pub use sqlite::SqliteEvalBackend;
+#[cfg(feature = "network-storage")]
+mod network;
+#[cfg(feature = "network-storage")]
+pub use network::{NetworkDialect, NetworkEvalBackend};
 
 pub const MAX_PENDING_EVALS: usize = 128;
 pub const MAX_ACTIVE_GATES: usize = 64;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvalRunRecord {
     pub eval_id: String,
     pub request_digest: String,
@@ -41,7 +46,7 @@ pub struct EvalRunRecord {
     pub updated_at_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PromotionGateRecord {
     pub gate_id: String,
     pub request_digest: String,
@@ -147,6 +152,10 @@ pub trait EvalPersistence: Send + Sync {
     /// A real local database file requiring the host's managed-file protection.
     /// Network database backends return None; never synthesize a fake path.
     fn managed_sqlite_path(&self) -> Option<&Path> {
+        None
+    }
+    /// Non-file backends return a stable durable identity, not a URI/secret.
+    fn storage_identity(&self) -> Option<&str> {
         None
     }
 
@@ -287,10 +296,62 @@ fn directories(state_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((eval_dir, scratch_dir))
 }
 
+// A mode selection is also a storage authority decision. Persist it without
+// secrets and fail closed on a changed binding; do not silently fork history.
+fn bind_storage(eval_dir: &Path, expected: &str) -> Result<()> {
+    let marker = eval_dir.join("storage.binding");
+    let existing = || -> Result<Option<String>> {
+        let metadata = match std::fs::symlink_metadata(&marker) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(EvalError::Storage(
+                    "cannot inspect Eval storage binding".into(),
+                ));
+            }
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 256 {
+            return Err(EvalError::Storage("invalid Eval storage binding".into()));
+        }
+        let file = nofy_fs::path::open_no_follow(std::fs::OpenOptions::new().read(true), &marker)
+            .map_err(|_| EvalError::Storage("cannot open Eval storage binding".into()))?;
+        let mut value = String::new();
+        file.take(257)
+            .read_to_string(&mut value)
+            .map_err(|_| EvalError::Storage("cannot read Eval storage binding".into()))?;
+        Ok(Some(value))
+    };
+    if existing()?.is_none() {
+        if expected != "sqlite-v1" && eval_dir.join("eval.sqlite").symlink_metadata().is_ok() {
+            return Err(EvalError::Conflict(
+                "existing local Eval history requires explicit migration".into(),
+            ));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(eval_dir)
+            .map_err(|_| EvalError::Storage("create Eval storage binding".into()))?;
+        temp.write_all(expected.as_bytes())
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| EvalError::Storage("write Eval storage binding".into()))?;
+        // No replacement: a racing initializer may have claimed another backend.
+        if nofy_fs::durable::persist_new_file(temp, &marker).is_err() && existing()?.is_none() {
+            return Err(EvalError::Storage("persist Eval storage binding".into()));
+        }
+        nofy_fs::durable::sync_directory(eval_dir)
+            .map_err(|_| EvalError::Storage("sync Eval storage binding".into()))?;
+    }
+    if existing()?.as_deref() != Some(expected) {
+        return Err(EvalError::Conflict(
+            "Eval storage backend changed; explicit migration required".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl EvalStore {
     /// Existing desktop default: an authoritative SQLite file.
     pub fn open(state_dir: &Path) -> Result<Self> {
         let (eval_dir, scratch_dir) = directories(state_dir)?;
+        bind_storage(&eval_dir, "sqlite-v1")?;
         let backend = Arc::new(SqliteEvalBackend::open(&eval_dir.join("eval.sqlite"))?);
         Ok(Self::from_parts(eval_dir, scratch_dir, backend))
     }
@@ -299,6 +360,33 @@ impl EvalStore {
     /// to the host and is used only for verifier workspaces.
     pub fn with_backend(state_dir: &Path, backend: Arc<dyn EvalPersistence>) -> Result<Self> {
         let (eval_dir, scratch_dir) = directories(state_dir)?;
+        match backend.managed_sqlite_path() {
+            Some(path) => {
+                if path != eval_dir.join("eval.sqlite") {
+                    return Err(EvalError::Invalid(
+                        "injected local Eval database must match the authoritative path".into(),
+                    ));
+                }
+                bind_storage(&eval_dir, "sqlite-v1")?;
+            }
+            None => {
+                let id = backend
+                    .storage_identity()
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
+                    })
+                    .ok_or_else(|| {
+                        EvalError::Invalid(
+                            "network Eval backend requires a stable durable identity".into(),
+                        )
+                    })?;
+                bind_storage(&eval_dir, &format!("network-v1:{id}"))?;
+            }
+        }
         Ok(Self::from_parts(eval_dir, scratch_dir, backend))
     }
 

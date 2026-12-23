@@ -52,3 +52,6 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 
 [lints]
 workspace = true
+
+[features]
+network-eval-storage = ["nofy-agent-eval/network-storage"]

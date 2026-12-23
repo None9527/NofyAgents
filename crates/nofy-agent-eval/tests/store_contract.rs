@@ -61,6 +61,68 @@ async fn exercise(a: &EvalStore, b: &EvalStore) {
         Err(EvalError::Conflict(_))
     ));
 
+    for id in ["Case", "case", "case ", "任务"] {
+        let req = request(id);
+        let (_, created) = a
+            .insert_eval_run(
+                id.into(),
+                format!("digest-{id}"),
+                None,
+                req.clone(),
+                pending(id, &req),
+            )
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(b.get_eval_run(id).await.unwrap().unwrap().eval_id, id);
+    }
+    for id in ["Case", "case", "case ", "任务"] {
+        a.update_eval_stage(id, "passed", EvalStage::Completed, None, None)
+            .await
+            .unwrap();
+    }
+    let case = request("standalone").cases.remove(0);
+    let mut result = nofy_agent_eval::trace::score_case_execution(
+        &case,
+        "contract-run".into(),
+        nofy_agent_eval::trace::ExtractedTrace::default(),
+        None,
+        false,
+    );
+    result.output_excerpt = "Unicode 任务".into();
+    a.save_case_result("standalone", "candidate", None, &result)
+        .await
+        .unwrap();
+    let loaded = b
+        .load_case_results("standalone", "candidate")
+        .await
+        .unwrap();
+    assert_eq!(loaded.get(&result.case_id), Some(&result));
+    a.put_baseline_cache(
+        "cache-key".into(),
+        "a".repeat(64),
+        "main".into(),
+        "suite".into(),
+        "fixture".into(),
+        "model".into(),
+        &loaded,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.get_baseline_cache("cache-key").await.unwrap(),
+        Some(loaded.clone())
+    );
+    result.scoring_version = 0;
+    a.save_case_result("standalone", "candidate", None, &result)
+        .await
+        .unwrap();
+    assert!(
+        b.load_case_results("standalone", "candidate")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let inline = request("inline");
     let gate: GatePromoteRequest = serde_json::from_value(json!({
         "gate_id":"gate", "system":"contract-system",
@@ -137,6 +199,46 @@ async fn exercise(a: &EvalStore, b: &EvalStore) {
         assert!(stored.abort_requested);
         assert_eq!(stored.state, PromotionGateState::GuardCheck);
     }
+
+    // Reach exactly one slot below the queue bound, then contend via two
+    // independent connections: count/check/insert must be one authority.
+    for i in 0..nofy_agent_eval::store::MAX_PENDING_EVALS - 3 {
+        let id = format!("capacity-{i}");
+        let req = request(&id);
+        a.insert_eval_run(
+            id.clone(),
+            id.clone(),
+            None,
+            req.clone(),
+            pending(&id, &req),
+        )
+        .await
+        .unwrap();
+    }
+    let ra = request("capacity-left");
+    let rb = request("capacity-right");
+    let (left, right) = tokio::join!(
+        a.insert_eval_run(
+            "capacity-left".into(),
+            "left".into(),
+            None,
+            ra.clone(),
+            pending("capacity-left", &ra)
+        ),
+        b.insert_eval_run(
+            "capacity-right".into(),
+            "right".into(),
+            None,
+            rb.clone(),
+            pending("capacity-right", &rb)
+        ),
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    let failure = match (left, right) {
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => error,
+        other => panic!("expected exactly one admitted request: {other:?}"),
+    };
+    assert!(matches!(failure, EvalError::Unavailable(_)));
 }
 
 #[tokio::test]
@@ -158,4 +260,56 @@ async fn sqlite_default_and_injected_backend_share_the_same_contract() {
     let reopened = EvalStore::open(&root).unwrap();
     assert!(reopened.get_eval_run("standalone").await.unwrap().is_some());
     assert!(reopened.get_gate("gate").await.unwrap().is_some());
+}
+
+#[cfg(feature = "network-storage")]
+async fn exercise_network(variable: &str, dialect: nofy_agent_eval::NetworkDialect) {
+    use nofy_agent_eval::NetworkEvalBackend;
+    let url = std::env::var(variable).expect("disposable Eval test database URL must be supplied");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a_backend = Arc::new(NetworkEvalBackend::connect(&url).await.unwrap());
+    let b_backend = Arc::new(NetworkEvalBackend::connect(&url).await.unwrap());
+    assert_eq!(a_backend.dialect(), dialect);
+    let a = EvalStore::with_backend(&root, a_backend.clone()).unwrap();
+    let b = EvalStore::with_backend(&root, b_backend.clone()).unwrap();
+    assert!(a.db_path().is_none());
+    assert_eq!(a.scratch_dir(), b.scratch_dir());
+    exercise(&a, &b).await;
+    drop(a);
+    drop(b);
+    a_backend.close().await;
+    b_backend.close().await;
+    let reopened = Arc::new(NetworkEvalBackend::connect(&url).await.unwrap());
+    let store = EvalStore::with_backend(&root, reopened.clone()).unwrap();
+    assert!(store.get_eval_run("standalone").await.unwrap().is_some());
+    assert!(store.get_gate("gate").await.unwrap().is_some());
+    assert!(matches!(
+        EvalStore::open(&root),
+        Err(EvalError::Conflict(_))
+    ));
+    assert!(!root.join("eval/eval.sqlite").exists());
+    reopened.close().await;
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "needs an explicitly provisioned empty PostgreSQL database"]
+async fn postgres_contract() {
+    exercise_network(
+        "NOFY_TEST_EVAL_POSTGRES_URL",
+        nofy_agent_eval::NetworkDialect::Postgres,
+    )
+    .await;
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "needs an explicitly provisioned empty MySQL 8.4 database"]
+async fn mysql_contract() {
+    exercise_network(
+        "NOFY_TEST_EVAL_MYSQL_URL",
+        nofy_agent_eval::NetworkDialect::MySql,
+    )
+    .await;
 }
