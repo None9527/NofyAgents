@@ -14,12 +14,7 @@ pub(super) struct Intent {
     pub proposal: Option<policy::Proposal>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionPolicyEpoch {
-    pub policy_revision: u64,
-    pub binding_digest: String,
-}
+pub use crate::runtime_contract::SessionPolicyEpoch;
 
 pub(super) fn read_intent(
     tx: &rusqlite::Transaction<'_>,

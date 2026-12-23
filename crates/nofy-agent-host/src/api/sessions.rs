@@ -175,7 +175,7 @@ pub(super) async fn load_system(
 }
 
 pub(super) async fn session_state(host: &KernelHost, id: &str) -> Result<SessionState> {
-    host.store
+    host.runtime_queries()
         .session_state(id)
         .await?
         .ok_or(HostError::NotFound)
@@ -298,7 +298,7 @@ async fn send(
     // the start path so idempotent retry replays (or detects payload conflicts)
     // instead of attempting to append a second turn.
     let prior_op = if input.idempotency_key.is_some() {
-        host.store
+        host.runtime_queries()
             .session_command_receipt(&session_id, &command_id)
             .await?
             .map(|r| r.operation)
@@ -309,7 +309,7 @@ async fn send(
     let existing = if prior_op.as_deref() == Some("session.start") {
         None
     } else {
-        host.store.session_state(&session_id).await?
+        host.runtime_queries().session_state(&session_id).await?
     };
 
     if let Some(current) = existing {
@@ -346,7 +346,7 @@ async fn send(
 
         let mut target_system = None;
         let mut _admitted_guard = None;
-        if let Some(view) = host.store.session(&session_id).await? {
+        if let Some(view) = host.runtime_queries().session(&session_id).await? {
             let desired_release = match &view.session.pin_mode {
                 SessionPinMode::FollowActive => host
                     .control
@@ -357,7 +357,7 @@ async fn send(
                 SessionPinMode::Pinned { release } => Some(release.clone()),
             };
             let latest_release = host
-                .store
+                .runtime_queries()
                 .session_latest_release(&session_id)
                 .await?
                 .unwrap_or_else(|| view.session.release.clone());
@@ -477,10 +477,10 @@ async fn list(
     let limit = query.limit.unwrap_or(100);
     let include_archived = query.include_archived.unwrap_or(false);
     let rows = host
-        .store
+        .runtime_queries()
         .session_states(&query.after, limit, include_archived)
         .await?;
-    let projected = host.store.project_session_titles(rows).await?;
+    let projected = host.runtime_queries().project_session_titles(rows).await?;
     let next_cursor = (projected.len() == limit)
         .then(|| projected.last().map(|s| s.session_id.clone()))
         .flatten();
@@ -528,7 +528,10 @@ async fn inspect(
     match view {
         SessionInspectView::Summary => {
             let session = session_state(&host, &id).await?;
-            let mut projected = host.store.project_session_titles(vec![session]).await?;
+            let mut projected = host
+                .runtime_queries()
+                .project_session_titles(vec![session])
+                .await?;
             let item = projected.pop().ok_or(HostError::NotFound)?;
             Ok(Json(project_session_state(item)?))
         }
@@ -539,7 +542,10 @@ async fn inspect(
                 None => 0,
             };
             let limit = query.limit.unwrap_or(100);
-            let turns = host.store.session_turns(&id, after, limit).await?;
+            let turns = host
+                .runtime_queries()
+                .session_turns(&id, after, limit)
+                .await?;
             let next_cursor = (turns.len() == limit)
                 .then(|| turns.last().map(|t| ExactU64::new(t.sequence)))
                 .flatten();
@@ -551,11 +557,11 @@ async fn inspect(
         }
         SessionInspectView::Tree => {
             session_state(&host, &id).await?;
-            Ok(Json(host.store.session_tree(&id).await?))
+            Ok(Json(host.runtime_queries().session_tree(&id).await?))
         }
         SessionInspectView::Policy => {
             let mut view = host
-                .store
+                .runtime_queries()
                 .session_policy_view(&id)
                 .await?
                 .ok_or(HostError::NotFound)?;
@@ -582,7 +588,7 @@ async fn inspect(
                 HostError::Invalid("session.inspect view=command requires command_id".into())
             })?;
             let receipt = host
-                .store
+                .runtime_queries()
                 .session_command_receipt(&id, command_id)
                 .await?
                 .ok_or(HostError::NotFound)?;
@@ -594,12 +600,15 @@ async fn inspect(
 async fn binding_native(host: &KernelHost, id: &str, run: &str) -> Result<Value> {
     session_state(host, id).await?;
     let native = host
-        .store
+        .runtime_queries()
         .session_turn_receipt(id, run)
         .await?
         .map(project_session_receipt)
         .transpose()?;
-    let admission = host.store.session_policy_admission(id, run).await?;
+    let admission = host
+        .runtime_queries()
+        .session_policy_admission(id, run)
+        .await?;
     if native.is_none() && admission.is_none() {
         return Err(HostError::NotFound);
     }
@@ -651,7 +660,7 @@ async fn branch(
 
     let source_state = session_state(&host, &input.source_session_id).await?;
     let prior_receipt = if input.idempotency_key.is_some() {
-        host.store
+        host.runtime_queries()
             .session_command_receipt(&new_session_id, &command_id)
             .await?
     } else {
@@ -680,7 +689,7 @@ async fn branch(
             Some(active) => active,
             None => {
                 let turns = host
-                    .store
+                    .runtime_queries()
                     .session_turns(&input.source_session_id, 0, 256)
                     .await?;
                 turns
@@ -856,7 +865,9 @@ async fn mutate(
         .unwrap_or_else(|| format!("mut-{}", uuid::Uuid::now_v7()));
 
     let prior = if wire.idempotency_key.is_some() {
-        host.store.session_command_receipt(&id, &command_id).await?
+        host.runtime_queries()
+            .session_command_receipt(&id, &command_id)
+            .await?
     } else {
         None
     };

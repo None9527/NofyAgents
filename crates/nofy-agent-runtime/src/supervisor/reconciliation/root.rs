@@ -4,23 +4,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RootToolReconciliation {
-    pub model_sequence: u64,
-    pub call: ToolCall,
-    pub result: serde_json::Value,
-    pub is_error: bool,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RootRecoveryTarget {
-    pub run_id: String,
-    pub thread_id: String,
-    pub checkpoint_revision: u64,
-    pub model_sequence: u64,
-    pub call: ToolCall,
-}
+pub use crate::runtime_contract::{RootRecoveryTarget, RootToolReconciliation};
 
 impl RunSupervisor {
     pub(in crate::supervisor) async fn accept_root_tool_reconciliation_leased(

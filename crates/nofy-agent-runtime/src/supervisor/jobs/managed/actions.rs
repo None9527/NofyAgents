@@ -296,19 +296,29 @@ const EARLIER_PENDING_ACTION_SQL: &str = "SELECT EXISTS(
 
 const SETTLE_ACTION_SQL: &str = "UPDATE agent_runtime_commands
 SET result = ?1
-WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL";
+WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL
+  AND run_id = ?4 AND EXISTS (
+      SELECT 1 FROM agent_runtime_jobs
+      WHERE run_id = ?4 AND thread_key = ?5
+  )";
 
-fn settle_in_tx(
+pub(in crate::supervisor) fn settle_in_tx(
     tx: &rusqlite::Transaction<'_>,
-    id: &str,
-    hash: &str,
+    action: &crate::runtime_contract::ActionReceiptIdentity,
+    lease: &Lease,
     outcome: Result<RunOutcome, String>,
 ) -> Result<ManagedActionRecord, Error> {
     let result = ActionResult::from_execution(outcome);
     let changed = tx
         .execute(
             SETTLE_ACTION_SQL,
-            params![serde_json::to_string(&result).map_err(db_error)?, id, hash],
+            params![
+                serde_json::to_string(&result).map_err(db_error)?,
+                action.command_id,
+                action.request_digest,
+                action.root_run_id,
+                lease.key
+            ],
         )
         .map_err(db_error)?;
     if changed != 1 {
@@ -316,7 +326,8 @@ fn settle_in_tx(
             "management command receipt changed".into(),
         ));
     }
-    read(tx, id)?.ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
+    read(tx, &action.command_id)?
+        .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
 }
 
 impl RunSupervisor {
@@ -398,46 +409,24 @@ impl RunSupervisor {
         cancel: tokio_util::sync::CancellationToken,
         lease_lost: tokio_util::sync::CancellationToken,
     ) -> Result<ManagedActionRecord, Error> {
-        let id = record.action.command_id.clone();
-        let check = lease.clone();
-        let clock = self.store.clock.clone();
-        let (current, job_closed) = self
-            .store
-            .transaction(move |tx| {
-                check_lease(tx, &check, clock.now_ms())?;
-                let current = read(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
-                if current.finished {
-                    return Ok((current, false));
-                }
-                let earlier: bool = tx
-                    .query_row(
-                        EARLIER_PENDING_ACTION_SQL,
-                        params![current.action.run_id, current.sequence],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_error)?;
-                if earlier {
-                    return Err(Error::Checkpoint(
-                        "earlier management command is pending".into(),
-                    ));
-                }
-                let job_state: String = tx
-                    .query_row(
-                        "SELECT status FROM agent_runtime_jobs WHERE run_id = ?1",
-                        [&current.action.run_id],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_error)?;
-                Ok((current, job_state == "closed"))
-            })
-            .await?;
+        let crate::runtime_contract::ActionClaim {
+            record: current,
+            job_closed,
+        } = crate::runtime_contract::RunLifecycle::claim_managed_action(
+            &self.store,
+            lease,
+            &record.action.command_id,
+        )
+        .await?;
         if current.finished {
             return Ok(current);
         }
         let hash = action_digest(&current.action)?;
-        let settle_id = current.action.command_id.clone();
-        let settle_hash = hash.clone();
+        let action_receipt = crate::runtime_contract::ActionReceiptIdentity {
+            root_run_id: current.action.run_id.clone(),
+            command_id: current.action.command_id.clone(),
+            request_digest: hash.clone(),
+        };
         let mut context = RunContext::new(&job.submission.thread_id, &job.submission.run_id);
         context.cancel = cancel.child_token();
         let prepared_execution = async {
@@ -616,16 +605,12 @@ impl RunSupervisor {
         .await;
         let execution = match prepared_execution {
             Ok(Ok(input)) => {
-                let settler: crate::supervisor::execution::ActionSettler =
-                    Box::new(move |tx, outcome| {
-                        settle_in_tx(tx, &settle_id, &settle_hash, outcome)
-                    });
                 self.execute_leased_for_action(
                     compiled,
                     input,
                     context,
                     lease,
-                    settler,
+                    action_receipt.clone(),
                     lease_lost.clone(),
                 )
                 .await?
@@ -650,14 +635,74 @@ impl RunSupervisor {
         if lease_lost.is_cancelled() {
             return Err(Error::Checkpoint("lease fence lost or expired".into()));
         }
-        let id = current.action.command_id.clone();
-        let check = lease.clone();
-        let clock = self.store.clock.clone();
-        self.store
+        crate::runtime_contract::RunLifecycle::settle_managed_action(
+            &self.store,
+            lease,
+            action_receipt,
+            unsettled,
+        )
+        .await
+    }
+}
+
+impl SqliteStore {
+    pub(in crate::supervisor) async fn claim_action_native(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+    ) -> Result<crate::runtime_contract::ActionClaim, Error> {
+        let id = command_id.to_owned();
+        let check = proof.clone();
+        let clock = self.clock.clone();
+        let (record, job_closed) = self
             .transaction(move |tx| {
                 check_lease(tx, &check, clock.now_ms())?;
-                settle_in_tx(tx, &id, &hash, unsettled)
+                let current = read(tx, &id)?
+                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
+                let (job_state, thread): (String, String) = tx
+                    .query_row(
+                        "SELECT status, thread_key FROM agent_runtime_jobs WHERE run_id = ?1",
+                        [&current.action.run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(db_error)?;
+                if thread != check.key {
+                    return Err(Error::Checkpoint(
+                        "management command lease belongs to another thread".into(),
+                    ));
+                }
+                if current.finished {
+                    return Ok((current, false));
+                }
+                let earlier: bool = tx
+                    .query_row(
+                        EARLIER_PENDING_ACTION_SQL,
+                        params![current.action.run_id, current.sequence],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if earlier {
+                    return Err(Error::Checkpoint(
+                        "earlier management command is pending".into(),
+                    ));
+                }
+                Ok((current, job_state == "closed"))
             })
-            .await
+            .await?;
+        Ok(crate::runtime_contract::ActionClaim { record, job_closed })
+    }
+    pub(in crate::supervisor) async fn settle_action_native(
+        &self,
+        proof: &Lease,
+        action: crate::runtime_contract::ActionReceiptIdentity,
+        outcome: Result<RunOutcome, String>,
+    ) -> Result<ManagedActionRecord, Error> {
+        let check = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &check, clock.now_ms())?;
+            settle_in_tx(tx, &action, &check, outcome)
+        })
+        .await
     }
 }

@@ -5,18 +5,7 @@ use crate::{
     system::{CompiledSystem, bounded_name, content_digest},
 };
 
-#[derive(Serialize)]
-pub struct WorkAdmission {
-    pub work_id: String,
-    pub run_id: String,
-    pub session_id: String,
-    pub parent_work_id: String,
-    pub command_id: String,
-    pub release: String,
-    pub program: String,
-    pub kind: String,
-    pub sequence: u64,
-}
+pub use crate::runtime_contract::WorkAdmission;
 
 pub(in crate::supervisor) struct WorkOwnership {
     pub work_id: String,

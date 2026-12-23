@@ -47,44 +47,7 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionState {
-    pub session_id: String,
-    pub session_revision: String,
-    pub policy_revision: String,
-    pub display_name: Option<String>,
-    pub labels: Labels,
-    pub lifecycle: String,
-    pub archived: bool,
-    pub busy: bool,
-    pub has_queued_input: bool,
-    pub root_run_id: String,
-    pub budget_root_run_id: String,
-    pub thread_id: String,
-    pub system: String,
-    pub program: String,
-    pub release: String,
-    pub active_run_id: Option<String>,
-    pub policy: Option<policy::Identity>,
-    pub native_view_json: String,
-}
-
-impl SessionState {
-    pub fn summary(&self) -> policy::Summary {
-        policy::Summary {
-            session_id: self.session_id.clone(),
-            session_revision: self.session_revision.clone(),
-            policy_revision: self.policy_revision.clone(),
-            display_name: self.display_name.clone(),
-            labels: self.labels.clone(),
-            lifecycle: self.lifecycle.clone(),
-            archived: self.archived,
-            busy: self.busy,
-            has_queued_input: self.has_queued_input,
-        }
-    }
-}
+pub use crate::runtime_contract::SessionState;
 
 pub(super) fn verify_profile(
     tx: &rusqlite::Transaction<'_>,

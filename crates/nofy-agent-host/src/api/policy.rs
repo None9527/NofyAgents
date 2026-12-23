@@ -24,7 +24,7 @@ async fn inspect(
                 .map_err(|_| HostError::Invalid("invalid grant page limit".into()))?;
             let include_revoked = input.include_revoked.unwrap_or(false);
             let grants = host
-                .store
+                .runtime_queries()
                 .approval_grants(&after, limit, include_revoked)
                 .await?;
             Ok(Json(json!({

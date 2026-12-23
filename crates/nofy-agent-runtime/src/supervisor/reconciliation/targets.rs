@@ -4,24 +4,8 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChildRecoveryTarget {
-    pub root_run_id: String,
-    pub run_id: String,
-    pub thread_id: String,
-    pub kind: String,
-    pub checkpoint_revision: u64,
-    pub model_sequence: u64,
-    pub call: ToolCall,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChildRecoveryPage {
-    pub schema_version: u32,
-    pub targets: Vec<ChildRecoveryTarget>,
-    pub next: Option<String>,
-}
+pub use crate::runtime_contract::{ChildRecoveryPage, ChildRecoveryTarget};
+
 impl SqliteStore {
     /// A view can change before an operator responds. Acceptance still verifies
     /// the full call, epoch and original child/root proof under the root lease.

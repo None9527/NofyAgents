@@ -1,24 +1,7 @@
 use super::*;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionRoute {
-    pub system: String,
-    pub release: String,
-    pub program: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub labels: Labels,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionRouteView {
-    pub status: String,
-    pub selected_session_id: Option<String>,
-    pub candidates: Vec<policy::Summary>,
-    pub policy: Option<policy::Identity>,
-}
+pub use crate::runtime_contract::{SessionRoute, SessionRouteView};
+
 impl RunSupervisor {
     pub async fn route_session(
         &self,

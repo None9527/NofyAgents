@@ -1,29 +1,7 @@
 use super::*;
 use std::time::Duration;
 
-#[derive(Serialize)]
-pub struct WorkChange {
-    pub cursor: String,
-    pub work_id: String,
-    pub root_run_id: String,
-    pub kind: String,
-    pub native_status: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct WorkChanges {
-    pub changes: Vec<WorkChange>,
-    pub watermark: String,
-    pub more: bool,
-}
-
-#[derive(Serialize)]
-pub struct SessionWorkPage {
-    pub session_id: String,
-    pub items: Vec<WorkNode>,
-    pub next_cursor: Option<String>,
-    pub watermark: String,
-}
+pub use crate::runtime_contract::{SessionWorkPage, WorkChange, WorkChanges};
 
 const IN_SCOPE: &str = "(
     EXISTS(SELECT 1 FROM agent_runtime_session_turns t WHERE t.run_id = c.root_id AND t.session_id = ?1)

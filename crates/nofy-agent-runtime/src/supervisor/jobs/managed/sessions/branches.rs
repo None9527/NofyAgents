@@ -2,40 +2,7 @@
 //! Supports forking/rewinding onto the same release or a newer compatible release.
 use super::*;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForkSource {
-    pub source_session_id: String,
-    pub expected_source_session_revision: String,
-    pub source_run_id: String,
-    #[serde(default)]
-    pub expected_source_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub through_message: Option<usize>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionFork {
-    pub start: SessionStart,
-    pub source: ForkSource,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionBranch {
-    pub protocol: String,
-    pub session_id: String,
-    pub parent_session_id: String,
-    pub source_run_id: String,
-    pub source_revision: u64,
-    pub through_message: usize,
-    pub source_execution_digest: String,
-    pub seed_digest: String,
-    pub command_id: String,
-    pub root_run_id: String,
-    pub created_at_ms: u64,
-}
+pub use crate::runtime_contract::{ForkSource, SessionBranch, SessionFork};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

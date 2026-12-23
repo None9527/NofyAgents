@@ -5,29 +5,11 @@ use crate::{
     controllers::ControllerBinding,
     durable::GuardedCheckpointer,
     governance::{ModelRecovery, ModelRetryCommand, ModelRetryTicket},
-    mailbox::{InputAddress, InputInbox},
+    mailbox::InputInbox,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ChildCancelResumeCommand {
-    pub command_id: String,
-    pub address: InputAddress,
-    pub through: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "command",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum RunControlCommand {
-    RetryModel(crate::governance::ModelRetryCommand),
-    ResumeChildCancel(ChildCancelResumeCommand),
-}
+pub use crate::runtime_contract::{ChildCancelResumeCommand, RunControlCommand};
 
 pub(super) struct PendingChildCancel(pub ChildCancelResumeCommand);
 

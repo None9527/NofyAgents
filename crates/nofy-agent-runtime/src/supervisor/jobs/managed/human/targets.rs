@@ -4,22 +4,7 @@ use super::*;
 use crate::program::RunSnapshot;
 use crate::workflow::spec::NodeKind;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanRecoveryTarget {
-    pub root_run_id: String,
-    pub target_run_id: String,
-    pub node_id: String,
-    pub response_schema: serde_json::Value,
-    /// Replace only value, then place this command inside a ManagedAction.
-    pub command: ManagedCommand,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HumanRecoveryPage {
-    pub schema_version: u32,
-    pub targets: Vec<HumanRecoveryTarget>,
-}
+pub use crate::runtime_contract::{HumanRecoveryPage, HumanRecoveryTarget};
 
 fn root_modules(snapshot: &RunSnapshot) -> Vec<ResolvedModule> {
     match &snapshot.program {

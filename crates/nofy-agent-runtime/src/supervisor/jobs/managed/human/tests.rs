@@ -113,6 +113,59 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
         )
         .await
         .unwrap();
+    // Fail the final receipt after tentative run/job writes; all must roll back.
+    use crate::runtime_contract::{ActionReceiptIdentity, RunLifecycle};
+    let original = store.execution_record("root").await.unwrap().unwrap();
+    let original_job = store.execution_job("root").await.unwrap().unwrap();
+    let mut failed = original.clone();
+    failed.status = "failed".into();
+    failed.error = Some("injected action settlement".into());
+    let err = store
+        .finish_execution_with_action(
+            &lease,
+            failed,
+            ActionReceiptIdentity {
+                root_run_id: "root".into(),
+                command_id: action.command_id.clone(),
+                request_digest: "bad-digest".into(),
+            },
+            Err("injected action settlement".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("management command receipt changed")
+    );
+    assert_eq!(
+        serde_json::to_value(store.execution_record("root").await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
+    assert_eq!(
+        store.execution_job("root").await.unwrap().unwrap().status,
+        original_job.status
+    );
+    assert!(
+        !store
+            .managed_action(&action.command_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .finished
+    );
+    let wrong = store
+        .acquire("unrelated-thread", "wrong", Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_managed_action(&wrong, &action.command_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another thread")
+    );
+    store.release(&wrong).await.unwrap();
     respond(&supervisor, &plan, &job, &lease, &action, workflow)
         .await
         .unwrap();

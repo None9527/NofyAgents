@@ -44,6 +44,7 @@ pub struct SqliteStore {
     committed_writes: Arc<std::sync::atomic::AtomicU64>,
 }
 mod observe;
+mod query_ports;
 pub use observe::WorkspaceChanges;
 struct PlacedConnection {
     db: Connection,

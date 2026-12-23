@@ -8,13 +8,15 @@ mod worker;
 pub(super) use lifecycle::{finish, validate_begin};
 pub(in crate::supervisor) use worker::cancel_queued;
 mod managed;
-pub(in crate::supervisor) use managed::actions::enqueue as enqueue_work_action;
+pub(in crate::supervisor) use managed::actions::{
+    enqueue as enqueue_work_action, settle_in_tx as settle_action_in_tx,
+};
 pub(super) use managed::read_request as read_managed_request;
 #[cfg(feature = "workflow")]
 pub use managed::{HumanRecoveryPage, HumanRecoveryTarget};
 mod replay;
 mod submission;
-use crate::interjection::PendingInterjection;
+
 use crate::mailbox::{
     InitialInputBinding, InitialInputProof, InitialInputReceipt, InputAddress, MailEnvelope,
 };

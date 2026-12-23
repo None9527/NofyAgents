@@ -1,0 +1,300 @@
+//! Session lifecycle, branch, revision, policy and idempotent command contracts.
+use super::JobStatus;
+use crate::{
+    interjection::PendingInterjection,
+    session_policy::{self as policy, Labels},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionPinMode {
+    #[default]
+    FollowActive,
+    Pinned {
+        release: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    pub id: String,
+    pub root_run_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecord {
+    pub protocol: String,
+    pub id: String,
+    pub root_run_id: String,
+    pub budget_root_run_id: String,
+    pub agent_name: String,
+    pub thread_id: String,
+    pub system: String,
+    pub program: String,
+    pub release: String,
+    #[serde(default)]
+    pub pin_mode: SessionPinMode,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionView {
+    pub session: SessionRecord,
+    pub active_run_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTurn {
+    pub sequence: u64,
+    pub run_id: String,
+    pub submission_digest: String,
+    pub admitted_at_ms: u64,
+    pub status: JobStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionTurnInput {
+    New {
+        run_id: String,
+        input: PendingInterjection<crate::InputPart>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionTurnRequest {
+    pub command_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+    #[serde(default)]
+    pub expected_source_revision: u64,
+    pub turn: SessionTurnInput,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkSource {
+    pub source_session_id: String,
+    pub expected_source_session_revision: String,
+    pub source_run_id: String,
+    #[serde(default)]
+    pub expected_source_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_message: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFork {
+    pub start: SessionStart,
+    pub source: ForkSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBranch {
+    pub protocol: String,
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub source_run_id: String,
+    pub source_revision: u64,
+    pub through_message: usize,
+    pub source_execution_digest: String,
+    pub seed_digest: String,
+    pub command_id: String,
+    pub root_run_id: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionState {
+    pub session_id: String,
+    pub session_revision: String,
+    pub policy_revision: String,
+    pub display_name: Option<String>,
+    pub labels: Labels,
+    pub lifecycle: String,
+    pub archived: bool,
+    pub busy: bool,
+    pub has_queued_input: bool,
+    pub root_run_id: String,
+    pub budget_root_run_id: String,
+    pub thread_id: String,
+    pub system: String,
+    pub program: String,
+    pub release: String,
+    pub active_run_id: Option<String>,
+    pub policy: Option<policy::Identity>,
+    pub native_view_json: String,
+}
+
+impl SessionState {
+    pub fn summary(&self) -> policy::Summary {
+        policy::Summary {
+            session_id: self.session_id.clone(),
+            session_revision: self.session_revision.clone(),
+            policy_revision: self.policy_revision.clone(),
+            display_name: self.display_name.clone(),
+            labels: self.labels.clone(),
+            lifecycle: self.lifecycle.clone(),
+            archived: self.archived,
+            busy: self.busy,
+            has_queued_input: self.has_queued_input,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySelection {
+    pub release: String,
+    pub module: crate::registry::ModuleRef,
+}
+
+fn present_name<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionChange {
+    Metadata {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_name"
+        )]
+        display_name: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Labels>,
+    },
+    Close,
+    Reopen,
+    Archive,
+    Unarchive,
+    Reconfigure {
+        source_run_id: String,
+        #[serde(default = "zero_revision")]
+        expected_source_revision: String,
+        policy: PolicySelection,
+    },
+    SetPinMode {
+        pin_mode: SessionPinMode,
+    },
+}
+
+fn zero_revision() -> String {
+    "0".into()
+}
+
+impl SessionChange {
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::Metadata { .. } => "session.metadata",
+            Self::Close => "session.close",
+            Self::Reopen => "session.reopen",
+            Self::Archive => "session.archive",
+            Self::Unarchive => "session.unarchive",
+            Self::Reconfigure { .. } => "session.reconfigure",
+            Self::SetPinMode { .. } => "session.pin_mode",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCommand {
+    pub session_id: String,
+    pub command_id: String,
+    pub expected_session_revision: String,
+    pub change: SessionChange,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPlan {
+    pub session_id: String,
+    pub expected_session_revision: String,
+    pub change: SessionChange,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPlanView {
+    pub session_id: String,
+    pub expected_session_revision: String,
+    pub change: SessionChange,
+    pub applicable: bool,
+    pub blocking_reasons: Vec<String>,
+    pub proposal: Option<policy::Proposal>,
+    pub policy: Option<policy::Identity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionReceipt {
+    pub session_id: String,
+    pub command_id: String,
+    pub operation: String,
+    pub request_digest: String,
+    pub phase: String,
+    pub session_revision: Option<String>,
+    pub policy_revision: Option<String>,
+    pub session: Option<SessionState>,
+    pub run_id: Option<String>,
+    pub error: Option<SessionError>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRoute {
+    pub system: String,
+    pub release: String,
+    pub program: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub labels: Labels,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRouteView {
+    pub status: String,
+    pub selected_session_id: Option<String>,
+    pub candidates: Vec<policy::Summary>,
+    pub policy: Option<policy::Identity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStart {
+    pub session_id: String,
+    pub command_id: String,
+    pub expected_session_revision: (),
+    pub request_json: String,
+    #[serde(default)]
+    pub labels: Labels,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPolicyEpoch {
+    pub policy_revision: u64,
+    pub binding_digest: String,
+}

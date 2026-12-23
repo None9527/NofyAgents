@@ -1,19 +1,14 @@
 use super::*;
-use crate::lease::LeaseAuthority;
+use crate::{
+    lease::LeaseAuthority,
+    runtime_contract::{ActionReceiptIdentity, RunLifecycle},
+};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
 const RENEW_TRANSIENT_RETRIES: usize = 3;
 const LEASE_LOSS_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(super) type ActionSettler = Box<
-    dyn FnOnce(
-            &rusqlite::Transaction<'_>,
-            Result<RunOutcome, String>,
-        ) -> Result<jobs::ManagedActionRecord, Error>
-        + Send,
->;
 
 pub(super) enum ManagedActionExecution {
     Settled(Box<jobs::ManagedActionRecord>),
@@ -209,7 +204,7 @@ impl RunSupervisor {
         input: RunInput,
         context: RunContext,
         lease: &Lease,
-        action_settler: ActionSettler,
+        action_settler: ActionReceiptIdentity,
         lease_lost: CancellationToken,
     ) -> Result<ManagedActionExecution, Error> {
         self.execute_leased_inner(
@@ -222,56 +217,19 @@ impl RunSupervisor {
         )
         .await
     }
-    async fn finish_run_with_action(
-        &self,
-        lease: &Lease,
-        record: ExecutionRecord,
-        settler: ActionSettler,
-        execution: Result<RunOutcome, Error>,
-    ) -> Result<jobs::ManagedActionRecord, Error> {
-        let lease = lease.clone();
-        let clock = self.store.clock.clone();
-        let action_outcome = execution.map_err(|error| error.to_string());
-        self.store
-            .transaction(move |tx| {
-                let now = clock.now_ms();
-                check_lease(tx, &lease, now)?;
-                let payload = serde_json::to_string(&record).map_err(db_error)?;
-                let changed = tx
-                    .execute(
-                        "UPDATE agent_runtime_runs SET payload=?1 WHERE id=?2 AND thread_key=?3",
-                        params![payload, record.run_id, lease.key],
-                    )
-                    .map_err(db_error)?;
-                if changed != 1 {
-                    return Err(Error::Checkpoint("missing run receipt".into()));
-                }
-                jobs::finish(tx, &lease, &record, now)?;
-                jobs::session_finished(tx, &lease.key, now)?;
-                settler(tx, action_outcome)
-            })
-            .await
-    }
     async fn execute_leased_inner(
         &self,
         compiled: &ExecutionPlan,
         mut input: RunInput,
         mut context: RunContext,
         lease: &Lease,
-        action_settler: Option<ActionSettler>,
+        action_settler: Option<ActionReceiptIdentity>,
         lease_lost: CancellationToken,
     ) -> Result<ManagedActionExecution, Error> {
         let setup = async {
-            let check = lease.clone();
-            let root = context.run_id.clone();
-            let clock = self.store.clock.clone();
             let approval_mode = self
                 .store
-                .transaction(move |tx| {
-                    check_lease(tx, &check, clock.now_ms())?;
-                    Ok(jobs::read_managed_request(tx, &root)?
-                        .and_then(|request| request.approval_mode))
-                })
+                .execution_approval_mode(lease, &context.run_id)
                 .await?;
             if let Some(mode) = approval_mode {
                 context.capabilities.insert(TurnApprovalPolicy {
@@ -332,7 +290,7 @@ impl RunSupervisor {
             };
             let ledger_root_run_id = self
                 .store
-                .begin_run(lease, record.clone(), input.resume)
+                .begin_execution(lease, record.clone(), input.resume)
                 .await?;
             let identity = SupervisedIdentity {
                 run_id: context.run_id.clone(),
@@ -454,11 +412,17 @@ impl RunSupervisor {
             if let Some(previous) = previous_record {
                 if let Some(settler) = action_settler {
                     let settled = self
-                        .finish_run_with_action(lease, previous, settler, Err(error))
+                        .store
+                        .finish_execution_with_action(
+                            lease,
+                            previous,
+                            settler,
+                            Err(error.to_string()),
+                        )
                         .await?;
                     return Ok(ManagedActionExecution::Settled(Box::new(settled)));
                 }
-                self.store.finish_run(lease, previous).await?;
+                self.store.finish_execution(lease, previous).await?;
             }
             return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
         }
@@ -475,7 +439,7 @@ impl RunSupervisor {
         if let Err(error) = acknowledgments {
             record.status = "failed".into();
             record.error = Some(error.to_string());
-            self.store.finish_run(lease, record).await?;
+            self.store.finish_execution(lease, record).await?;
             return Err(error);
         }
         context.capabilities.insert(controllers.clone());
@@ -516,11 +480,17 @@ impl RunSupervisor {
         }
         if let Some(settler) = action_settler {
             let settled = self
-                .finish_run_with_action(lease, record, settler, result)
+                .store
+                .finish_execution_with_action(
+                    lease,
+                    record,
+                    settler,
+                    result.map_err(|error| error.to_string()),
+                )
                 .await?;
             return Ok(ManagedActionExecution::Settled(Box::new(settled)));
         }
-        self.store.finish_run(lease, record).await?;
+        self.store.finish_execution(lease, record).await?;
         Ok(ManagedActionExecution::Unsettled(Box::new(result)))
     }
 }

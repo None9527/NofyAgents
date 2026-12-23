@@ -2,16 +2,7 @@
 use super::commands::{Operation, SessionError, operation, previous, save_operation};
 use super::*;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionStart {
-    pub session_id: String,
-    pub command_id: String,
-    pub expected_session_revision: (),
-    pub request_json: String,
-    #[serde(default)]
-    pub labels: Labels,
-}
+pub use crate::runtime_contract::SessionStart;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

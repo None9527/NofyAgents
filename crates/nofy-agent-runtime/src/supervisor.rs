@@ -91,109 +91,36 @@ impl crate::composition::ChildObserver for TreeObserver {
                 .get::<crate::events::RunLineage>()
                 .and_then(|lineage| lineage.node_id.clone()),
         };
-        let lease = self.identity.lease.clone();
-        let clock = self.store.clock.clone();
-        self.store.transaction_owned(lease.clone(), move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            let key = child_key(&record.root_run_id, &record.run_id);
-            let old: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM agent_runtime_children WHERE key = ?1 AND mode = 'attached'",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some(old) = old {
-                let previous: ChildRunRecord = serde_json::from_str(&old).map_err(db_error)?;
-                if previous.composition != record.composition
-                    || previous.thread_id != record.thread_id
-                    || previous.agent_name != record.agent_name
-                    || previous.parent_run_id != record.parent_run_id
-                    || (previous.kind.is_some() && previous.kind != record.kind)
-                    || (previous.checkpoint_key.is_some()
-                        && previous.checkpoint_key != record.checkpoint_key)
-                    || (previous.node_id.is_some() && previous.node_id != record.node_id)
-                {
-                    return Err(Error::Checkpoint(
-                        "child identity/composition changed".into(),
-                    ));
-                }
-            }
-            let payload = serde_json::to_string(&record).map_err(db_error)?;
-            tx.execute(
-                "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
-                 VALUES(?1, ?2, 'attached', ?3, ?4)
-                 ON CONFLICT(key) DO UPDATE SET payload = excluded.payload",
-                params![key, record.root_run_id, record.run_id, payload],
-            )
-            .map_err(db_error)?;
-            Ok(())
-        }).await
+        crate::runtime_contract::RunLifecycle::begin_attached_child(
+            &self.store,
+            &self.identity.lease,
+            record,
+        )
+        .await
     }
     async fn finished(
         &self,
         child: &RunContext,
         result: &Result<RunOutcome, Error>,
     ) -> Result<(), Error> {
-        let key = child_key(&self.identity.run_id, &child.run_id);
-        let lease = self.identity.lease.clone();
-        let clock = self.store.clock.clone();
         let (status, error) = match result {
             Ok(outcome) => (outcome_status(outcome).to_string(), None),
             Err(error) => ("failed".into(), Some(error.to_string())),
         };
-        self.store
-            .transaction(move |tx| {
-                check_lease(tx, &lease, clock.now_ms())?;
-                let payload: String = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_children WHERE key=?1",
-                        [&key],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                let mut record: ChildRunRecord =
-                    serde_json::from_str(&payload).map_err(db_error)?;
-                record.status = status;
-                record.error = error;
-                tx.execute(
-                    "UPDATE agent_runtime_children SET payload=?1 WHERE key=?2",
-                    params![serde_json::to_string(&record).map_err(db_error)?, key],
-                )
-                .map_err(db_error)?;
-                Ok(())
-            })
-            .await
+        crate::runtime_contract::RunLifecycle::end_attached_child(
+            &self.store,
+            &self.identity.lease,
+            &self.identity.run_id,
+            &child.run_id,
+            status,
+            error,
+        )
+        .await
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    pub run_id: String,
-    pub thread_id: String,
-    pub step: usize,
-    pub call: ToolCall,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_id: Option<String>,
-}
+pub use crate::runtime_contract::{ApprovalRequest, ChildReconciliation, PendingApproval};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingApproval {
-    #[serde(flatten)]
-    pub request: ApprovalRequest,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub can_allow_for_session: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChildReconciliation {
-    pub child_run_id: String,
-    pub model_sequence: u64,
-    pub call: ToolCall,
-    pub result: serde_json::Value,
-    pub is_error: bool,
-}
 impl ApprovalRequest {
     fn key(&self) -> Result<String, Error> {
         if let Some(policy) = &self.policy_id {
@@ -229,16 +156,7 @@ pub struct DurableApprovalPolicy {
     store: SqliteStore,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalMode {
-    #[serde(rename = "ask", alias = "build")]
-    Build,
-    #[serde(rename = "auto", alias = "guarded")]
-    Guarded,
-    #[serde(rename = "full_access", alias = "yolo")]
-    Yolo,
-}
+pub use crate::runtime_contract::ApprovalMode;
 
 pub(crate) struct TurnApprovalPolicy {
     pub store: SqliteStore,

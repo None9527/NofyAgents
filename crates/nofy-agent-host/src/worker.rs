@@ -65,7 +65,10 @@ pub(crate) async fn run(
         };
         let mut cursor = 0;
         while tasks.len() < concurrency {
-            let actions = host.store.managed_action_heads(cursor, 256).await?;
+            let actions = host
+                .runtime_queries()
+                .managed_action_heads(cursor, 256)
+                .await?;
             if actions.is_empty() {
                 break;
             }
@@ -103,7 +106,10 @@ pub(crate) async fn run(
         }
         let mut cursor = 0;
         while tasks.len() < concurrency {
-            let runs = host.store.managed_queue_heads(cursor, 256).await?;
+            let runs = host
+                .runtime_queries()
+                .managed_queue_heads(cursor, 256)
+                .await?;
             if runs.is_empty() {
                 break;
             }

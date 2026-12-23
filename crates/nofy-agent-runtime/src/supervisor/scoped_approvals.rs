@@ -1,27 +1,10 @@
 //! Scope offers are issued by compiled rules and anchored by the root fence.
 use super::*;
 use crate::policy::rules::RuleApprovalHint;
+pub use crate::runtime_contract::ApprovalScope;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalScope {
-    #[default]
-    Once,
-    Root,
-    Thread,
-    Session,
-}
-impl ApprovalScope {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Once => "once",
-            Self::Root => "root",
-            Self::Thread => "thread",
-            Self::Session => "session",
-        }
-    }
-}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
@@ -29,23 +12,8 @@ struct Offer {
     anchors: BTreeMap<String, String>,
     request_digest: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalGrant {
-    pub protocol: String,
-    pub grant_id: String,
-    pub scope: String,
-    pub anchor: String,
-    pub policy_id: String,
-    pub rule_key: String,
-    pub summary: Value,
-    pub source_approval: String,
-    pub allow: bool,
-    pub revision: u64,
-    pub active: bool,
-    pub created_at_ms: u64,
-    pub revoke_command_id: Option<String>,
-}
+pub use crate::runtime_contract::ApprovalGrant;
+
 fn invalid(message: &str) -> Error {
     Error::Checkpoint(format!("approval scope: {message}"))
 }

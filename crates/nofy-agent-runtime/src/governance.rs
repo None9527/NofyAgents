@@ -12,8 +12,7 @@ mod model;
 pub use model::{operation_context, operation_scope, sample_model};
 #[cfg(feature = "sqlite")]
 mod view;
-#[cfg(feature = "sqlite")]
-pub use view::BudgetPage;
+pub use crate::runtime_contract::BudgetPage;
 pub mod declarative;
 mod profile;
 mod recovery;

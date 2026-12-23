@@ -312,6 +312,10 @@ impl KernelHost {
         &self.loader
     }
 
+    pub fn runtime_queries(&self) -> &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries {
+        &self.store
+    }
+
     pub fn store(&self) -> &SqliteStore {
         &self.store
     }

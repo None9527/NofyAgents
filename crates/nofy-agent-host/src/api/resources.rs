@@ -264,12 +264,12 @@ async fn inspect(
             if input.action.as_deref() == Some("operations") {
                 let scope = decode_obj(input.params, "budget operations require a scope")?;
                 return to_json(
-                    host.store
+                    host.runtime_queries()
                         .budget_operation_page(scope, after, limit)
                         .await?,
                 );
             }
-            to_json(host.store.budget_page(&after, limit).await?)
+            to_json(host.runtime_queries().budget_page(&after, limit).await?)
         }
         "prompts" => match input.action.as_deref() {
             None | Some("status") => to_json(host.loader.prompt_status()),

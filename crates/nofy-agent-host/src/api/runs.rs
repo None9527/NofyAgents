@@ -116,11 +116,17 @@ pub(super) fn router() -> Router<KernelHost> {
         )
 }
 
-async fn managed(store: &SqliteStore, id: &str) -> Result<ManagedRun> {
+async fn managed(
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
+    id: &str,
+) -> Result<ManagedRun> {
     store.managed_run(id).await?.ok_or(HostError::NotFound)
 }
 
-async fn resolve_root_id(store: &SqliteStore, id: &str) -> Result<String> {
+async fn resolve_root_id(
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
+    id: &str,
+) -> Result<String> {
     Ok(store.work_root_run(id).await?)
 }
 
@@ -248,7 +254,7 @@ pub(crate) async fn start_run_in_process(
                 input: message,
                 parameters,
             };
-            if let Some(old) = host.store.managed_run(&request.run_id).await? {
+            if let Some(old) = host.runtime_queries().managed_run(&request.run_id).await? {
                 if content_digest(&old.request)? != content_digest(&request)? {
                     return Err(HostError::Control(ControlError::CommandConflict));
                 }
@@ -295,7 +301,7 @@ pub(crate) async fn start_run_in_process(
             let origin_run_id = parent_run_id
                 .or_else(|| sess.active_run_id.clone())
                 .unwrap_or_else(|| sess.root_run_id.clone());
-            let origin_managed = managed(&host.store, &origin_run_id).await?;
+            let origin_managed = managed(host.runtime_queries(), &origin_run_id).await?;
             let system_name = input
                 .system
                 .unwrap_or_else(|| origin_managed.request.system.clone());
@@ -423,11 +429,11 @@ pub(crate) async fn list_runs_in_process(host: &KernelHost, input: RunListInput)
     }
 
     if let Some(run_id) = &input.run_id {
-        let root_id = resolve_root_id(&host.store, run_id).await?;
+        let root_id = resolve_root_id(host.runtime_queries(), run_id).await?;
         let limit = usize::try_from(input.limit.unwrap_or(64))
             .map_err(|_| HostError::Invalid("invalid limit".into()))?;
         let page = host
-            .store
+            .runtime_queries()
             .work_list(&root_id, input.after, limit)
             .await?
             .ok_or(HostError::NotFound)?;
@@ -439,7 +445,7 @@ pub(crate) async fn list_runs_in_process(host: &KernelHost, input: RunListInput)
         let limit = usize::try_from(input.limit.unwrap_or(64))
             .map_err(|_| HostError::Invalid("invalid limit".into()))?;
         let page = host
-            .store
+            .runtime_queries()
             .session_work_list(session_id, input.after, limit)
             .await?;
         return serde_json::to_value(page).map_err(|e| HostError::Unavailable(e.to_string()));
@@ -453,7 +459,7 @@ pub(crate) async fn list_runs_in_process(host: &KernelHost, input: RunListInput)
     };
     let limit = usize::try_from(input.limit.unwrap_or(100))
         .map_err(|_| HostError::Invalid("invalid limit".into()))?;
-    let runs = host.store.managed_runs(after, limit).await?;
+    let runs = host.runtime_queries().managed_runs(after, limit).await?;
     let next_cursor = (runs.len() == limit)
         .then(|| runs.last().map(|r| ExactU64::new(r.sequence)))
         .flatten();
@@ -495,11 +501,11 @@ async fn inspect_http(
     Query(query): Query<RunInspectQuery>,
 ) -> Result<Response> {
     host.auth.require(&headers, Scope::Read)?;
-    let root_id = resolve_root_id(&host.store, &id).await?;
+    let root_id = resolve_root_id(host.runtime_queries(), &id).await?;
 
     if let Some(action_id) = &query.action_id {
         let record = host
-            .store
+            .runtime_queries()
             .managed_action(action_id)
             .await?
             .ok_or(HostError::NotFound)?;
@@ -511,7 +517,7 @@ async fn inspect_http(
 
     if let Some(work_id) = &query.work_id {
         let node = host
-            .store
+            .runtime_queries()
             .work_inspect(&root_id, work_id)
             .await?
             .ok_or(HostError::NotFound)?;
@@ -519,7 +525,7 @@ async fn inspect_http(
     }
 
     if let Some(input_id) = &query.input_id {
-        let receipt = inspect_input_receipt(&host.store, &root_id, input_id).await?;
+        let receipt = inspect_input_receipt(host.runtime_queries(), &root_id, input_id).await?;
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
             axum::http::header::CACHE_CONTROL,
@@ -530,8 +536,9 @@ async fn inspect_http(
 
     let view = parse_run_view(query.view.as_deref())?;
     let projected = inspect_run_inner(
-        &host.store,
-        Some((&host.supervisor, &host.registry)),
+        host.runtime_queries(),
+        &host.supervisor,
+        Some(&host.registry),
         &id,
         view,
         query.after.as_deref(),
@@ -542,7 +549,7 @@ async fn inspect_http(
 }
 
 async fn inspect_input_receipt(
-    store: &SqliteStore,
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
     root_id: &str,
     input_id: &str,
 ) -> Result<nofy_agent_runtime::mailbox::MailDelivery> {
@@ -599,7 +606,8 @@ pub(crate) async fn inspect_run(
     id: &str,
     view: RunInspectView,
 ) -> Result<Value> {
-    inspect_run_inner(store, None, id, view, None, 100).await
+    let fallback = RunSupervisor::new(store.clone());
+    inspect_run_inner(store, &fallback, None, id, view, None, 100).await
 }
 
 /// Inspect a managed run with full host handles so `RunInspectView::Recovery`
@@ -610,8 +618,9 @@ pub(crate) async fn inspect_run_with_host(
     view: RunInspectView,
 ) -> Result<Value> {
     inspect_run_inner(
-        &host.store,
-        Some((&host.supervisor, &host.registry)),
+        host.runtime_queries(),
+        &host.supervisor,
+        Some(&host.registry),
         id,
         view,
         None,
@@ -621,8 +630,9 @@ pub(crate) async fn inspect_run_with_host(
 }
 
 async fn inspect_run_inner(
-    store: &SqliteStore,
-    host_handles: Option<(&RunSupervisor, &ModuleRegistry)>,
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
+    supervisor: &RunSupervisor,
+    registry: Option<&ModuleRegistry>,
     id: &str,
     view: RunInspectView,
     after: Option<&str>,
@@ -718,17 +728,7 @@ async fn inspect_run_inner(
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            let fallback_supervisor = if host_handles.is_none() {
-                Some(RunSupervisor::new(store.clone()))
-            } else {
-                None
-            };
-            let supervisor = host_handles
-                .map(|(sup, _)| sup)
-                .or(fallback_supervisor.as_ref())
-                .ok_or_else(|| HostError::Unavailable("supervisor unavailable".into()))?;
-
-            let human_gates = if let Some((_, registry)) = host_handles {
+            let human_gates = if let Some(registry) = registry {
                 let page = supervisor
                     .human_recovery_targets(registry, &root_id)
                     .await?;
@@ -872,7 +872,10 @@ async fn wait_http(
     wait_run_in_process(&host, input).await.map(Json)
 }
 
-async fn run_is_settled(store: &SqliteStore, root_id: &str) -> Result<bool> {
+async fn run_is_settled(
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
+    root_id: &str,
+) -> Result<bool> {
     let run = managed(store, root_id).await?;
     if matches!(run.status, JobStatus::Queued | JobStatus::Running) {
         return Ok(false);
@@ -910,8 +913,8 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
                 .run_id
                 .as_deref()
                 .ok_or_else(|| HostError::Invalid("run.wait mode=events requires run_id".into()))?;
-            let root_id = resolve_root_id(&host.store, run_id).await?;
-            managed(&host.store, &root_id).await?;
+            let root_id = resolve_root_id(host.runtime_queries(), run_id).await?;
+            managed(host.runtime_queries(), &root_id).await?;
             let after = match input.after.as_deref() {
                 None | Some("") => 0,
                 Some(raw) => ExactU64::parse_cursor(raw)
@@ -970,10 +973,10 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
                 .map_err(|_| HostError::Invalid("invalid changes limit".into()))?;
             let work_ids = input.work_ids.unwrap_or_default();
             if let Some(run_id) = &input.run_id {
-                let root_id = resolve_root_id(&host.store, run_id).await?;
-                managed(&host.store, &root_id).await?;
+                let root_id = resolve_root_id(host.runtime_queries(), run_id).await?;
+                managed(host.runtime_queries(), &root_id).await?;
                 let changes = host
-                    .store
+                    .runtime_queries()
                     .wait_work(false, &root_id, input.after, work_ids, limit, timeout)
                     .await?;
                 return serde_json::to_value(changes)
@@ -982,7 +985,7 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
             if let Some(session_id) = &input.session_id {
                 sessions::session_state(host, session_id).await?;
                 let changes = host
-                    .store
+                    .runtime_queries()
                     .wait_work(true, session_id, input.after, work_ids, limit, timeout)
                     .await?;
                 return serde_json::to_value(changes)
@@ -996,14 +999,14 @@ pub(crate) async fn wait_run_in_process(host: &KernelHost, input: RunWaitInput) 
             let run_id = input.run_id.as_deref().ok_or_else(|| {
                 HostError::Invalid("run.wait mode=settled requires run_id".into())
             })?;
-            let root_id = resolve_root_id(&host.store, run_id).await?;
-            managed(&host.store, &root_id).await?;
+            let root_id = resolve_root_id(host.runtime_queries(), run_id).await?;
+            managed(host.runtime_queries(), &root_id).await?;
             let mut workspace = host.store.observe_workspace();
             let mut run_watch = host.store.watch_run(&root_id)?;
             loop {
                 let obs_ws = *workspace.borrow_and_update();
                 let obs_run = *run_watch.borrow_and_update();
-                let settled = run_is_settled(&host.store, &root_id).await?;
+                let settled = run_is_settled(host.runtime_queries(), &root_id).await?;
                 if settled || tokio::time::Instant::now() >= deadline {
                     let status = inspect_run(&host.store, &root_id, RunInspectView::Status).await?;
                     return Ok(json!({
@@ -1097,12 +1100,12 @@ pub(crate) async fn send_run_input_in_process(
     host: &KernelHost,
     input: RunInputRequest,
 ) -> Result<Value> {
-    let root_id = resolve_root_id(&host.store, &input.run_id).await?;
-    let managed_run = managed(&host.store, &root_id).await?;
+    let root_id = resolve_root_id(host.runtime_queries(), &input.run_id).await?;
+    let managed_run = managed(host.runtime_queries(), &root_id).await?;
 
     let address = match input.target_run_id.as_deref() {
         None => {
-            let record = host.store.execution_record(&root_id).await?;
+            let record = host.runtime_queries().execution_record(&root_id).await?;
             let thread_id = input.thread_id.unwrap_or_else(|| {
                 record.as_ref().map_or_else(
                     || managed_run.request.thread_id.clone(),
@@ -1123,7 +1126,7 @@ pub(crate) async fn send_run_input_in_process(
             }
         }
         Some(target) if target == root_id => {
-            let record = host.store.execution_record(&root_id).await?;
+            let record = host.runtime_queries().execution_record(&root_id).await?;
             let thread_id = input.thread_id.unwrap_or_else(|| {
                 record.as_ref().map_or_else(
                     || managed_run.request.thread_id.clone(),
@@ -1145,7 +1148,7 @@ pub(crate) async fn send_run_input_in_process(
         }
         Some(target) => {
             let child = host
-                .store
+                .runtime_queries()
                 .children(&root_id)
                 .await?
                 .into_iter()
@@ -1277,7 +1280,7 @@ async fn control_http(
 }
 
 async fn check_optional_work_revision(
-    store: &SqliteStore,
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
     root_id: &str,
     work_id: Option<&str>,
     expected_revision: Option<ExactU64>,
@@ -1304,8 +1307,8 @@ pub(crate) async fn control_run_in_process(
     input: RunControlInput,
     caller: Option<nofy_agent_runtime::supervisor::WorkCaller>,
 ) -> Result<Value> {
-    let root_id = resolve_root_id(&host.store, &input.run_id).await?;
-    managed(&host.store, &root_id).await?;
+    let root_id = resolve_root_id(host.runtime_queries(), &input.run_id).await?;
+    managed(host.runtime_queries(), &root_id).await?;
     let command_id = input
         .idempotency_key
         .clone()
@@ -1326,7 +1329,7 @@ pub(crate) async fn control_run_in_process(
             if use_work_control {
                 let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
                 let node = host
-                    .store
+                    .runtime_queries()
                     .work_inspect(&root_id, target_work_id)
                     .await?
                     .ok_or(HostError::NotFound)?;
@@ -1352,13 +1355,13 @@ pub(crate) async fn control_run_in_process(
                 return Ok(receipt);
             }
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
             )
             .await?;
-            let Some(record) = host.store.execution_record(&root_id).await? else {
+            let Some(record) = host.runtime_queries().execution_record(&root_id).await? else {
                 host.supervisor.cancel_submitted(&root_id).await?;
                 host.wake.notify_one();
                 return Ok(json!({
@@ -1393,7 +1396,7 @@ pub(crate) async fn control_run_in_process(
             if use_work_control {
                 let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
                 let node = host
-                    .store
+                    .runtime_queries()
                     .work_inspect(&root_id, target_work_id)
                     .await?
                     .ok_or(HostError::NotFound)?;
@@ -1419,7 +1422,7 @@ pub(crate) async fn control_run_in_process(
                 return Ok(receipt);
             }
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1485,7 +1488,7 @@ pub(crate) async fn control_run_in_process(
                 return Err(HostError::NotFound);
             }
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1495,10 +1498,17 @@ pub(crate) async fn control_run_in_process(
             let scope_dto = input.scope.unwrap_or_default();
             let scope = map_approval_scope(scope_dto);
 
-            let mut pending = host.store.pending_approval_options(&root_id).await?;
-            let children = host.store.children(&root_id).await?;
+            let mut pending = host
+                .runtime_queries()
+                .pending_approval_options(&root_id)
+                .await?;
+            let children = host.runtime_queries().children(&root_id).await?;
             for child in &children {
-                pending.extend(host.store.pending_approval_options(&child.run_id).await?);
+                pending.extend(
+                    host.runtime_queries()
+                        .pending_approval_options(&child.run_id)
+                        .await?,
+                );
             }
             let mut matched = None;
             for item in pending {
@@ -1520,9 +1530,13 @@ pub(crate) async fn control_run_in_process(
                 // Check already-recorded approvals in this run tree so identical retries
                 // succeed idempotently (200) and conflicting retries return 409 Conflict,
                 // while forged or cross-run short IDs still fail closed with 404.
-                let mut recorded = host.store.recorded_approvals(&root_id).await?;
+                let mut recorded = host.runtime_queries().recorded_approvals(&root_id).await?;
                 for child in &children {
-                    recorded.extend(host.store.recorded_approvals(&child.run_id).await?);
+                    recorded.extend(
+                        host.runtime_queries()
+                            .recorded_approvals(&child.run_id)
+                            .await?,
+                    );
                 }
                 let mut found = None;
                 for entry in recorded {
@@ -1575,7 +1589,7 @@ pub(crate) async fn control_run_in_process(
             }
             let value = input.value.map_or(Value::Null, |v| v.0);
             if input.idempotency_key.is_some()
-                && let Some(existing) = host.store.managed_action(&command_id).await?
+                && let Some(existing) = host.runtime_queries().managed_action(&command_id).await?
             {
                 if existing.action.run_id != root_id {
                     return Err(HostError::Control(ControlError::CommandConflict));
@@ -1603,7 +1617,7 @@ pub(crate) async fn control_run_in_process(
                 return Err(HostError::Control(ControlError::CommandConflict));
             }
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1654,7 +1668,7 @@ pub(crate) async fn control_run_in_process(
                 return Err(HostError::NotFound);
             }
             if input.idempotency_key.is_some()
-                && let Some(existing) = host.store.managed_action(&command_id).await?
+                && let Some(existing) = host.runtime_queries().managed_action(&command_id).await?
             {
                 if existing.action.run_id != root_id {
                     return Err(HostError::Control(ControlError::CommandConflict));
@@ -1677,7 +1691,7 @@ pub(crate) async fn control_run_in_process(
                 return Err(HostError::Control(ControlError::CommandConflict));
             }
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1696,7 +1710,7 @@ pub(crate) async fn control_run_in_process(
             if caller.is_some() {
                 let target_work_id = input.work_id.as_deref().unwrap_or(&root_id);
                 let node = host
-                    .store
+                    .runtime_queries()
                     .work_inspect(&root_id, target_work_id)
                     .await?
                     .ok_or(HostError::NotFound)?;
@@ -1757,7 +1771,7 @@ pub(crate) async fn control_run_in_process(
                 HostError::Invalid("run.control action=reconcile requires receipt".into())
             })?;
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1806,7 +1820,7 @@ pub(crate) async fn control_run_in_process(
                 HostError::Invalid("run.control action=amend_budget requires limits".into())
             })?;
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1838,7 +1852,7 @@ pub(crate) async fn control_run_in_process(
                 HostError::Invalid("run.control action=abandon requires reason".into())
             })?;
             check_optional_work_revision(
-                &host.store,
+                host.runtime_queries(),
                 &root_id,
                 input.work_id.as_deref(),
                 input.expected_revision,
@@ -1874,8 +1888,8 @@ async fn stream_http(
     Query(page): Query<EventPage>,
 ) -> Result<Response> {
     host.auth.require(&headers, Scope::Read)?;
-    let root_id = resolve_root_id(&host.store, &id).await?;
-    managed(&host.store, &root_id).await?;
+    let root_id = resolve_root_id(host.runtime_queries(), &id).await?;
+    managed(host.runtime_queries(), &root_id).await?;
     let after = page.resume_after(&headers)?;
     let permit = limiter.try_acquire(&root_id)?;
     Ok(

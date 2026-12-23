@@ -1445,7 +1445,12 @@ impl EvalEngine {
             let mut attempt: u32 = 0;
             loop {
                 let cand_run = deterministic_case_run_id_attempt(eval_id, arm, &case.id, attempt);
-                if ctx.store().managed_run(&cand_run).await?.is_none() {
+                if ctx
+                    .runtime_queries()
+                    .managed_run(&cand_run)
+                    .await?
+                    .is_none()
+                {
                     let cand_thread =
                         deterministic_case_thread_id_attempt(eval_id, arm, &case.id, attempt);
                     break (cand_run, cand_thread);
@@ -1466,7 +1471,7 @@ impl EvalEngine {
         };
 
         // Idempotent submit: if already submitted prior to host restart, wait for completion.
-        if ctx.store().managed_run(&run_id).await?.is_none() {
+        if ctx.runtime_queries().managed_run(&run_id).await?.is_none() {
             let compiled_program = effective_compiled.program(program)?;
             let _admitted = ctx.admit_program(compiled_program).await?;
             let request = ManagedRunRequest {
@@ -1628,7 +1633,7 @@ impl EvalEngine {
                 return Err(EvalError::Cancelled);
             }
 
-            let managed = ctx.store().managed_run(run_id).await?;
+            let managed = ctx.runtime_queries().managed_run(run_id).await?;
             let execution = ctx.history().execution_record(run_id).await?;
             match managed.as_ref().map(|m| m.status) {
                 Some(
@@ -2139,7 +2144,7 @@ async fn try_auto_approve_paused_run(
         // exceed the per-case `MAX_AUTO_APPROVAL_STEPS` bound.
         let mut recorded_allowed = 0usize;
         for owned in &owned_run_ids {
-            for (_, decision, _, _) in ctx.store().recorded_approvals(owned).await? {
+            for (_, decision, _, _) in ctx.runtime_queries().recorded_approvals(owned).await? {
                 if decision == Some(true) {
                     recorded_allowed = recorded_allowed.saturating_add(1);
                 }
@@ -2183,7 +2188,7 @@ async fn try_auto_approve_paused_run(
                     }
                     Err(err) => {
                         if ctx
-                            .store()
+                            .runtime_queries()
                             .managed_run(run_id)
                             .await?
                             .is_some_and(|m| m.status != JobStatus::Waiting)
@@ -2203,7 +2208,10 @@ async fn try_auto_approve_paused_run(
 
     // No pending approvals remain: check whether the pause's leaf approval was already
     // granted with continuation so we keep waiting while the worker claims and resumes it.
-    let recorded = ctx.store().recorded_approvals(&leaf_request.run_id).await?;
+    let recorded = ctx
+        .runtime_queries()
+        .recorded_approvals(&leaf_request.run_id)
+        .await?;
     let continuation_in_flight = recorded.iter().any(|(req, decision, _, continue_root)| {
         *decision == Some(true)
             && continue_root.as_deref() == Some(run_id)

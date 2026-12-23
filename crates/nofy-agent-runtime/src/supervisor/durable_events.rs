@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime_contract::RunLifecycle;
 use sha2::{Digest, Sha256};
 use std::sync::{
     Mutex,
@@ -226,7 +227,9 @@ async fn flush_pending(
         .into_iter()
         .map(|item| (item.scope, item.event, item.timestamp_ms))
         .collect();
-    store.record_events_batch(identity, events).await?;
+    store
+        .append_event_batch(&identity.lease, &identity.run_id, events)
+        .await?;
     Ok(())
 }
 
@@ -298,8 +301,9 @@ async fn handle_barrier(
         }
         SinkCommand::DeltaSync { delta, ack } => {
             let result = store
-                .record_events_batch(
-                    identity,
+                .append_event_batch(
+                    &identity.lease,
+                    &identity.run_id,
                     vec![(delta.scope, delta.event, delta.timestamp_ms)],
                 )
                 .await
@@ -313,7 +317,11 @@ async fn handle_barrier(
             ack,
         } => {
             let result = store
-                .record_events_batch(identity, vec![(scope, event, timestamp_ms)])
+                .append_event_batch(
+                    &identity.lease,
+                    &identity.run_id,
+                    vec![(scope, event, timestamp_ms)],
+                )
                 .await
                 .map(|_| ());
             let _ = ack.send(result);

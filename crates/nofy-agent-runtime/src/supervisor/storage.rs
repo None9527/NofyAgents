@@ -356,10 +356,25 @@ impl SqliteStore {
         lease: &Lease,
         record: ExecutionRecord,
     ) -> Result<(), Error> {
+        self.finish_run_native(lease, record, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn finish_run_native(
+        &self,
+        lease: &Lease,
+        record: ExecutionRecord,
+        action: Option<(
+            crate::runtime_contract::ActionReceiptIdentity,
+            Result<RunOutcome, String>,
+        )>,
+    ) -> Result<Option<jobs::ManagedActionRecord>, Error> {
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
-            check_lease(tx, &lease, clock.now_ms())?;
+            let now = clock.now_ms();
+            check_lease(tx, &lease, now)?;
             let payload = serde_json::to_string(&record).map_err(db_error)?;
             let changed = tx
                 .execute(
@@ -370,9 +385,18 @@ impl SqliteStore {
             if changed != 1 {
                 return Err(Error::Checkpoint("missing run receipt".into()));
             }
-            jobs::finish(tx, &lease, &record, clock.now_ms())?;
-            jobs::session_finished(tx, &lease.key, clock.now_ms())?;
-            Ok(())
+            jobs::finish(tx, &lease, &record, now)?;
+            jobs::session_finished(tx, &lease.key, now)?;
+            action
+                .map(|(identity, outcome)| {
+                    if identity.root_run_id != record.run_id {
+                        return Err(Error::Checkpoint(
+                            "management command belongs to another run".into(),
+                        ));
+                    }
+                    jobs::settle_action_in_tx(tx, &identity, &lease, outcome)
+                })
+                .transpose()
         })
         .await
     }
@@ -525,5 +549,176 @@ impl crate::history::ExecutionHistoryReader for SqliteStore {
     }
     async fn children(&self, root_run_id: &str) -> Result<Vec<ChildRunRecord>, Error> {
         SqliteStore::children(self, root_run_id).await
+    }
+}
+
+impl SqliteStore {
+    async fn begin_attached_child_native(
+        &self,
+        lease: &Lease,
+        record: ChildRunRecord,
+    ) -> Result<(), Error> {
+        let lease = lease.clone();
+        let clock = self.clock.clone();
+        self.transaction_owned(lease.clone(), move |tx| {
+            check_lease(tx,&lease,clock.now_ms())?;
+            let key = child_key(&record.root_run_id, &record.run_id);
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_children WHERE key = ?1 AND mode = 'attached'",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(old) = old {
+                let previous: ChildRunRecord = serde_json::from_str(&old).map_err(db_error)?;
+                if previous.composition != record.composition
+                    || previous.thread_id != record.thread_id
+                    || previous.agent_name != record.agent_name
+                    || previous.parent_run_id != record.parent_run_id
+                    || (previous.kind.is_some() && previous.kind != record.kind)
+                    || (previous.checkpoint_key.is_some()
+                        && previous.checkpoint_key != record.checkpoint_key)
+                    || (previous.node_id.is_some() && previous.node_id != record.node_id)
+                {
+                    return Err(Error::Checkpoint(
+                        "child identity/composition changed".into(),
+                    ));
+                }
+            }
+            let payload = serde_json::to_string(&record).map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
+                 VALUES(?1, ?2, 'attached', ?3, ?4)
+                 ON CONFLICT(key) DO UPDATE SET payload = excluded.payload",
+                params![key, record.root_run_id, record.run_id, payload],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        }).await
+    }
+
+    async fn end_attached_child_native(
+        &self,
+        lease: &Lease,
+        root: &str,
+        child: &str,
+        status: String,
+        error: Option<String>,
+    ) -> Result<(), Error> {
+        let key = child_key(root, child);
+        let lease = lease.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_children WHERE key=?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let mut record: ChildRunRecord = serde_json::from_str(&payload).map_err(db_error)?;
+            record.status = status;
+            record.error = error;
+            tx.execute(
+                "UPDATE agent_runtime_children SET payload=?1 WHERE key=?2",
+                params![serde_json::to_string(&record).map_err(db_error)?, key],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+use crate::runtime_contract::{ActionClaim, ActionReceiptIdentity, EventBatch, RunLifecycle};
+
+#[async_trait::async_trait]
+impl RunLifecycle for SqliteStore {
+    async fn begin_execution(
+        &self,
+        proof: &Lease,
+        record: ExecutionRecord,
+        resume: bool,
+    ) -> Result<String, Error> {
+        self.begin_run(proof, record, resume).await
+    }
+    async fn finish_execution(&self, proof: &Lease, record: ExecutionRecord) -> Result<(), Error> {
+        self.finish_run(proof, record).await
+    }
+    async fn finish_execution_with_action(
+        &self,
+        proof: &Lease,
+        record: ExecutionRecord,
+        action: ActionReceiptIdentity,
+        outcome: Result<RunOutcome, String>,
+    ) -> Result<jobs::ManagedActionRecord, Error> {
+        self.finish_run_native(proof, record, Some((action, outcome)))
+            .await?
+            .ok_or_else(|| Error::Checkpoint("missing managed action receipt".into()))
+    }
+    async fn claim_managed_action(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+    ) -> Result<ActionClaim, Error> {
+        self.claim_action_native(proof, command_id).await
+    }
+    async fn settle_managed_action(
+        &self,
+        proof: &Lease,
+        action: ActionReceiptIdentity,
+        outcome: Result<RunOutcome, String>,
+    ) -> Result<jobs::ManagedActionRecord, Error> {
+        self.settle_action_native(proof, action, outcome).await
+    }
+    async fn execution_approval_mode(
+        &self,
+        proof: &Lease,
+        root: &str,
+    ) -> Result<Option<ApprovalMode>, Error> {
+        let check = proof.clone();
+        let root = root.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &check, clock.now_ms())?;
+            Ok(jobs::read_managed_request(tx, &root)?.and_then(|request| request.approval_mode))
+        })
+        .await
+    }
+    async fn begin_attached_child(
+        &self,
+        proof: &Lease,
+        record: ChildRunRecord,
+    ) -> Result<(), Error> {
+        self.begin_attached_child_native(proof, record).await
+    }
+    async fn end_attached_child(
+        &self,
+        proof: &Lease,
+        root: &str,
+        child: &str,
+        status: String,
+        error: Option<String>,
+    ) -> Result<(), Error> {
+        self.end_attached_child_native(proof, root, child, status, error)
+            .await
+    }
+    async fn append_event_batch(
+        &self,
+        proof: &Lease,
+        root: &str,
+        events: EventBatch,
+    ) -> Result<Vec<u64>, Error> {
+        self.record_events_batch(
+            &SupervisedIdentity {
+                run_id: root.to_owned(),
+                lease: proof.clone(),
+            },
+            events,
+        )
+        .await
     }
 }

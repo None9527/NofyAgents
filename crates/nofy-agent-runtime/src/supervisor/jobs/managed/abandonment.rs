@@ -5,27 +5,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Abandonment {
-    pub schema_version: u32,
-    pub command_id: String,
-    pub run_id: String,
-    pub thread_id: String,
-    pub reason: String,
-    pub submission_digest: String,
-    pub composition_digest: String,
-    pub checkpoint_revision: Option<u64>,
-    pub checkpoint_digest: Option<String>,
-    pub checkpoint_run_id: Option<String>,
-    /// Observed root checkpoint only; not a claim about every descendant.
-    pub root_pending_work: bool,
-    pub child_count: u64,
-    pub cancelled_jobs: u64,
-    pub rejected_inputs: u64,
-    pub superseded_commands: u64,
-    pub abandoned_at_ms: u64,
-}
+pub use crate::runtime_contract::Abandonment;
 
 pub(in crate::supervisor) fn ensure_thread_open(
     tx: &rusqlite::Transaction<'_>,

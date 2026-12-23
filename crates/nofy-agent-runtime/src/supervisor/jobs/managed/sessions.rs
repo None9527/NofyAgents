@@ -15,15 +15,7 @@ pub use profiles::{
 /// Controls whether a Session's next Turn automatically adopts the active
 /// system generation (`FollowActive`) or stays isolated on an explicit release
 /// (`Pinned`). In-flight Turns always pin their launch release until terminal.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SessionPinMode {
-    #[default]
-    FollowActive,
-    Pinned {
-        release: String,
-    },
-}
+pub use crate::runtime_contract::SessionPinMode;
 
 impl SessionPinMode {
     pub(super) fn column_value(&self) -> String {
@@ -41,66 +33,9 @@ impl SessionPinMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionRequest {
-    pub id: String,
-    pub root_run_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionRecord {
-    pub protocol: String,
-    pub id: String,
-    pub root_run_id: String,
-    pub budget_root_run_id: String,
-    pub agent_name: String,
-    pub thread_id: String,
-    pub system: String,
-    pub program: String,
-    pub release: String,
-    #[serde(default)]
-    pub pin_mode: SessionPinMode,
-    pub created_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionView {
-    pub session: SessionRecord,
-    pub active_run_id: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionTurn {
-    pub sequence: u64,
-    pub run_id: String,
-    pub submission_digest: String,
-    pub admitted_at_ms: u64,
-    pub status: JobStatus,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SessionTurnInput {
-    New {
-        run_id: String,
-        input: PendingInterjection<crate::InputPart>,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionTurnRequest {
-    pub command_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_run_id: Option<String>,
-    #[serde(default)]
-    pub expected_source_revision: u64,
-    pub turn: SessionTurnInput,
-}
+pub use crate::runtime_contract::{
+    SessionRecord, SessionRequest, SessionTurn, SessionTurnInput, SessionTurnRequest, SessionView,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

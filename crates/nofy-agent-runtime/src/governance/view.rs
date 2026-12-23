@@ -5,12 +5,7 @@ use crate::durable::{SqliteStore, db_error};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct BudgetPage {
-    pub protocol: &'static str,
-    pub ledgers: Vec<BudgetSummary>,
-    pub next: Option<String>,
-}
+pub use crate::runtime_contract::BudgetPage;
 
 impl SqliteStore {
     /// Read numeric operation evidence and the root summary from the same snapshot.
