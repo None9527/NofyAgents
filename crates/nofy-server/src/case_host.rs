@@ -48,6 +48,8 @@ pub struct IndependentCaseBlueprint {
     pub allow_prompt_changes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_process: Option<leaf_process::LeafProcessGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<nofy_protocol::StructuralBuildGrant>,
 }
 
 /// An operator-owned environment; processes require an explicit leaf grant.
@@ -133,6 +135,18 @@ impl IndependentCaseHostProvider {
         if let Some(grant) = &blueprint.leaf_process {
             grant.validate()?;
         }
+        if let Some(grant) = &blueprint.structure {
+            grant.validate().map_err(EvalError::Invalid)?;
+            if grant
+                .available_module_digests
+                .iter()
+                .any(|pin| !blueprint.pinned_module_digests.contains(pin))
+            {
+                return Err(EvalError::Invalid(
+                    "structured case available pins exceed the approved definition set".into(),
+                ));
+            }
+        }
         let child_profiles = setup.evolution_profiles();
         if blueprint.leaf_process.is_some() && !child_profiles.is_empty() {
             return Err(EvalError::Invalid(
@@ -164,6 +178,9 @@ impl IndependentCaseHostProvider {
 
     fn validate_bundle(&self, bundle: &SystemBundle) -> nofy_agent_eval::Result<()> {
         bundle.validate()?;
+        if let Some(grant) = &self.blueprint.structure {
+            crate::structure::validate_document(grant, &bundle.document)?;
+        }
         let mut stack = bundle.document.modules.clone();
         for program in bundle.document.programs.values() {
             if let ProgramDefinition::Workflow { document, .. } = program {
@@ -226,7 +243,7 @@ impl IndependentCaseBlueprint {
                 return Err(EvalError::Invalid("independent case Host does not grant workspace/process/dynamic assembly resources".into()));
             }
             if module.factory == "tool.kernel_sdk" {
-                if self.leaf_process.is_some() {
+                if self.leaf_process.is_some() || self.structure.is_some() {
                     return Err(EvalError::Invalid(
                         "leaf process authority does not grant kernel SDK authoring".into(),
                     ));
@@ -250,6 +267,12 @@ impl IndependentCaseBlueprint {
                         target
                             .pinned_module_digests
                             .iter()
+                            .chain(
+                                target
+                                    .structure
+                                    .iter()
+                                    .flat_map(|g| g.available_module_digests.iter()),
+                            )
                             .any(|pin| !self.pinned_module_digests.contains(pin))
                             || target
                                 .mutable_factories
@@ -635,6 +658,7 @@ mod tests {
                 .collect(),
             allow_prompt_changes: false,
             leaf_process: None,
+            structure: None,
         };
         assert!(policy.validate_modules(vec![direct]).is_err());
         assert!(policy.validate_modules(vec![external]).is_err());
@@ -673,6 +697,7 @@ mod tests {
                 .map(|m| content_digest(m).unwrap())
                 .collect(),
             allow_prompt_changes: false,
+            structure: None,
             leaf_process: Some(leaf_process::LeafProcessGrant {
                 helper_path: protected.join("helper"),
                 helper_digest: "a".repeat(64),

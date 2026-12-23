@@ -36,6 +36,7 @@ pub struct ExtractedTrace {
     pub confirmed_usage_receipts: u64,
     #[doc(hidden)]
     pub usage_incomplete: bool,
+    pub model_completed_runs: BTreeSet<String>,
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
     pub successful_root_tools: BTreeSet<String>,
@@ -210,8 +211,11 @@ fn observe_event(
             *model_started_count = model_started_count.saturating_add(1);
             *max_step_seen = (*max_step_seen).max(*step as u64);
         }
-        RunEvent::ModelCompleted { output } if is_root => {
-            trace.output = output.clone();
+        RunEvent::ModelCompleted { output } => {
+            trace.model_completed_runs.insert(env.scope.run_id.clone());
+            if is_root {
+                trace.output = output.clone();
+            }
         }
         RunEvent::ModelUsage {
             input_tokens,
@@ -579,6 +583,7 @@ pub fn score_case_execution(
                 | "read_fallback"
                 | "max_tool_errors"
                 | "max_malformed_tool_calls"
+                | "min_distinct_model_runs"
         )
     };
     let a = &case.assertions;
@@ -587,7 +592,8 @@ pub fn score_case_execution(
         || a.attached_exchange.is_some()
         || a.read_fallback.is_some()
         || a.max_tool_errors.is_some()
-        || a.max_malformed_tool_calls.is_some())
+        || a.max_malformed_tool_calls.is_some()
+        || a.min_distinct_model_runs.is_some())
     .then(|| !diffs.iter().any(tool_diff));
     let business_passed = if case.verifier.is_some() {
         verifier
@@ -608,6 +614,7 @@ pub fn score_case_execution(
         case_workspace_identity: None,
         case_effective_release: None,
         usage_evidence_complete: trace.usage_evidence_complete,
+        distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
         case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
@@ -696,6 +703,16 @@ fn check_assertions(
             actual: trace.metrics.steps.to_string(),
         });
         hints.push("reduce unnecessary agent loop iterations".into());
+    }
+    if let Some(min_runs) = assertions.min_distinct_model_runs
+        && (trace.model_completed_runs.len() as u64) < min_runs
+    {
+        diffs.push(AssertionDiff {
+            kind: "min_distinct_model_runs".into(),
+            expected: format!(">= {min_runs}"),
+            actual: trace.model_completed_runs.len().to_string(),
+        });
+        hints.push("verify workflow reaches distinct model-backed runs".into());
     }
     if let Some(max_err) = assertions.max_tool_errors
         && trace.metrics.tool_errors > max_err
@@ -1326,6 +1343,7 @@ mod tests {
                 case_workspace_identity: None,
                 case_effective_release: None,
                 usage_evidence_complete: false,
+                distinct_model_runs: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1362,6 +1380,7 @@ mod tests {
                 case_workspace_identity: None,
                 case_effective_release: None,
                 usage_evidence_complete: false,
+                distinct_model_runs: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),

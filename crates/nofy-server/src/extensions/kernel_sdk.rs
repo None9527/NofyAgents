@@ -368,6 +368,7 @@ impl ModuleFactory for KernelSdkFactory {
                                 "evaluation_profile": {"type":"string","minLength":1,"maxLength":256},
                                 "mutable_factories": {"type":"array","maxItems":128,"items":{"type":"string"}},
                                 "pinned_module_digests": {"type":"array","maxItems":256,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+                                "structure": nofy_protocol::StructuralBuildGrant::schema(),
                                 "required_policies": {"type":"array","maxItems":128,"items":{"type":"object","required":["id","version"],"properties":{"id":{"type":"string"},"version":{"type":"string"}},"additionalProperties":false}},
                                 "required_governance": {"type":"array","maxItems":128,"items":{"type":"object","required":["id","version"],"properties":{"id":{"type":"string"},"version":{"type":"string"}},"additionalProperties":false}}
                             }

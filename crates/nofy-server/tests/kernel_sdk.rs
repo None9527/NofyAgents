@@ -2676,6 +2676,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
                 pinned_module_digests: pins,
                 allow_prompt_changes: true,
                 leaf_process: None,
+                structure: None,
             },
             setup.clone(),
         )
@@ -3159,6 +3160,7 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
             IndependentCaseBlueprint {
                 pinned_module_digests: Default::default(),
                 allow_prompt_changes: false,
+                structure: None,
                 leaf_process: Some(LeafProcessGrant {
                     helper_path: placeholder.clone(),
                     helper_digest: "a".repeat(64),
@@ -3244,6 +3246,7 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
             IndependentCaseBlueprint {
                 pinned_module_digests: pins,
                 allow_prompt_changes: false,
+                structure: None,
                 leaf_process: Some(LeafProcessGrant {
                     runtime_mounts: mounts,
                     helper_path: helper.clone(),
@@ -3450,3 +3453,6 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
     stop.cancel();
     worker.await.unwrap();
 }
+
+#[path = "kernel_sdk/structural.rs"]
+mod structural;

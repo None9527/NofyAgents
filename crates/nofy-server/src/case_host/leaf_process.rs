@@ -260,6 +260,9 @@ pub(crate) fn derive(
         .map(content_digest)
         .collect::<std::result::Result<BTreeSet<_>, _>>()?;
     policy.allow_prompt_changes = false;
+    if let Some(grant) = &mut policy.structure {
+        grant.available_module_digests.clear();
+    }
     policy.validate_modules_at(definitions(&doc)?, Some(boundary))?;
     Ok((doc, policy))
 }
@@ -306,6 +309,9 @@ pub(crate) fn verify_rebound_lock(
         return Err(EvalError::Conflict(
             "leaf rebound factory or program contract changed".into(),
         ));
+    }
+    if let Some(grant) = &policy.structure {
+        crate::structure::validate_document(grant, &effective.document)?;
     }
     policy.validate_modules_at(
         effective

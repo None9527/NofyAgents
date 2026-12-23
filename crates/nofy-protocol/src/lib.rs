@@ -11,6 +11,7 @@ pub mod dto;
 pub mod errors;
 pub mod exact_u64;
 pub mod operations;
+pub mod structure;
 pub mod toolset;
 
 pub use discovery::{
@@ -42,6 +43,7 @@ pub use operations::{
     compact_schema, contract_document, envelope_schema, lookup_cli_path, lookup_mcp_tool,
     lookup_operation, operations_for_mask,
 };
+pub use structure::StructuralBuildGrant;
 pub use toolset::{
     CAP_BUILD, CAP_EVAL, CAP_FULL, CAP_META, CAP_OPS, CAP_RUN, ToolsetMask, ToolsetParseError,
 };

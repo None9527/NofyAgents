@@ -195,6 +195,16 @@ impl EvolutionService {
                     "host evolution profile not found",
                 )
             })?;
+            if target
+                .structure
+                .as_ref()
+                .is_some_and(|grant| grant.entry_program != profile.spec.program)
+            {
+                return Err(forbidden(
+                    "evolution_structure_entry",
+                    "trusted evolution program must match the structural entry grant",
+                ));
+            }
             if profile.spec.system != target.system {
                 return Err(forbidden(
                     "evolution_profile_system",

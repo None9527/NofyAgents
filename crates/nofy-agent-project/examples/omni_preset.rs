@@ -833,6 +833,7 @@ fn base_settings_schema() -> Value {
                     "evaluation_profile":{"type":"string","minLength":1},
                     "mutable_factories":{"type":"array","items":{"type":"string"}},
                     "pinned_module_digests":{"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
+                    "structure": nofy_protocol::StructuralBuildGrant::schema(),
                     "required_policies":{"type":"array","items":{"type":"object"}},
                     "required_governance":{"type":"array","items":{"type":"object"}}
                 }}

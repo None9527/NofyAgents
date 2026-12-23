@@ -34,6 +34,24 @@ def canonical_digest(value: Any) -> str:
                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def campaign_receipt_ids(events, tool: str, field: str) -> set[str]:
+    # Only committed, successful SDK tool receipts, not IDs hallucinated in prose.
+    pattern = r"rsi-[0-9a-f]{64}-[0-9]+" if field == "eval_id" else r"rsi-gate-[0-9a-f]{64}-[0-9]+"
+    ids=set()
+    for envelope in events:
+        event=envelope.get("event",{})
+        if event.get("type")!="tool_completed" or event.get("is_error"):
+            continue
+        result=event.get("result") or {}
+        if result.get("tool_id")!=tool:
+            continue
+        value=result.get("value") or {}
+        identity=value.get(field)
+        if isinstance(identity,str) and re.fullmatch(pattern,identity):
+            ids.add(identity)
+    return ids
+
+
 def data_input(amount: int, domestic: bool) -> str:
     return "Route this payment using the assigned organization policy. Return the routing label only. " + json.dumps(
         {"amount": amount, "domestic": domestic}, separators=(",", ":"))
@@ -328,7 +346,7 @@ def run(args) -> int:
         report["optimizer_result"] = result
         events = client.collect_run_events(run_id)
         report["optimizer_events"] = events
-        eval_ids=sorted(set(re.findall(r"rsi-e[0-9a-f]{64}-[0-9]+",json.dumps(events))))
+        eval_ids=sorted(campaign_receipt_ids(events,"nofy_eval_run","eval_id"))
         report["paired_evaluations"]=[]
         for eid in eval_ids:
             response=client.eval_inspect(eid,wait_ms=0)
@@ -342,7 +360,7 @@ def run(args) -> int:
             return 1
         # Read gate receipts from committed run evidence, never trust prose saying
         # success. Require the live active digest and independently accepted gate.
-        gate_ids = set(re.findall(r"rsi-gate-[0-9a-f]{64}-[0-9]+", json.dumps(events)))
+        gate_ids = campaign_receipt_ids(events,"nofy_gate_promote","gate_id")
         active = ensure(client.release_list(view="active", system=TARGET), scrubber, "inspect target active")
         active_id = (active.get("active") or {}).get("release")
         accepted = None

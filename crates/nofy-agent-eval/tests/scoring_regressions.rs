@@ -369,3 +369,28 @@ fn improvement_requires_pass_gain_or_complete_evidenced_token_savings() {
     assert_eq!(evaluate(&cand, Some(&worse)), EvalVerdict::Passed);
     assert_eq!(evaluate(&worse, Some(&base)), EvalVerdict::Rejected);
 }
+
+#[test]
+fn distinct_model_runs_are_not_model_call_count() {
+    let mut spec = case("structural".into());
+    spec.assertions.min_distinct_model_runs = Some(2);
+    let mut trace = ExtractedTrace {
+        status: "completed".into(),
+        output: "done".into(),
+        metrics: AggregateMetrics {
+            steps: 10,
+            ..Default::default()
+        },
+        model_completed_runs: ["same-agent".into()].into(),
+        ..Default::default()
+    };
+    let rejected = score_case_execution(&spec, "root".into(), trace.clone(), None, false);
+    assert!(rejected.business_passed == Some(true));
+    assert_eq!(rejected.tool_contract_passed, Some(false));
+    assert_eq!(rejected.distinct_model_runs, Some(1));
+    assert!(!rejected.passed);
+    trace.model_completed_runs.insert("second-agent".into());
+    let accepted = score_case_execution(&spec, "root".into(), trace, None, false);
+    assert!(accepted.passed);
+    assert_eq!(accepted.distinct_model_runs, Some(2));
+}

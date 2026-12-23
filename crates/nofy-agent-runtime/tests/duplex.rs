@@ -513,10 +513,8 @@ async fn cancellation_while_idle_releases_the_original_invocation() {
     notified(&fixture.started).await;
     reply(&mut fixture).await;
     store.cancel(&address(), "cancel-duplex").await.unwrap();
-    assert!(matches!(
-        outcome(worker).await.unwrap(),
-        RunOutcome::Cancelled { .. }
-    ));
+    let actual = outcome(worker).await.unwrap();
+    assert!(matches!(actual, RunOutcome::Cancelled { .. }), "{actual:?}");
     assert_eq!(fixture.starts.load(Ordering::SeqCst), 1);
 }
 

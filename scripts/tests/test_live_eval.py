@@ -1097,5 +1097,42 @@ class TestRunnerCliAndManifest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+class CampaignReceiptTests(unittest.TestCase):
+    def test_guard_cases_bind_to_guard_evaluation_not_training_id(self):
+        from live_eval.client import HttpResponse
+        client = NofyHttpClient("http://127.0.0.1:9", "fake-token")
+        def result(identity):
+            return HttpResponse(200, b"", {"eval_id":identity,"cases":[
+                {"case_id":"heldout","run_id":"case-run","passed":True}]}, 0)
+        client.request=lambda *args,**kwargs: result("guard-gate-demo")
+        self.assertTrue(client.eval_case_results("train-eval",gate_id="gate-demo")["heldout"]["passed"])
+        with self.assertRaises(ValueError):
+            client.eval_case_results("train-eval")
+        client.request=lambda *args,**kwargs: result("train-eval")
+        with self.assertRaises(ValueError):
+            client.eval_case_results("train-eval",gate_id="gate-demo")
+
+    def test_ids_come_only_from_successful_matching_tool_receipts(self):
+        spec = importlib.util.spec_from_file_location("rsi_test_module", SCRIPTS_DIR / "run-rsi-live.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        actual = "rsi-" + "0a" * 32 + "-1"
+        false_id = "rsi-" + "b" * 64 + "-2"
+        gate = "rsi-gate-" + "cd" * 32 + "-1"
+        def done(tool, field, value, error=False):
+            return {"event":{"type":"tool_completed","is_error":error,"result":{
+                "tool_id":tool,"value":{field:value}}}}
+        events=[
+            {"event":{"type":"model_completed","output":false_id}},
+            done("nofy_eval_run","eval_id",actual),
+            done("nofy_eval_run","eval_id",actual),
+            done("nofy_eval_run","eval_id",false_id,True),
+            done("nofy_describe","eval_id",false_id),
+            done("nofy_gate_promote","gate_id",gate),
+        ]
+        self.assertEqual(module.campaign_receipt_ids(events,"nofy_eval_run","eval_id"),{actual})
+        self.assertEqual(module.campaign_receipt_ids(events,"nofy_gate_promote","gate_id"),{gate})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -193,6 +193,7 @@ async fn case_view(
             "case_workspace_identity": r.case_workspace_identity,
             "case_effective_release": r.case_effective_release,
             "usage_evidence_complete": r.usage_evidence_complete,
+            "distinct_model_runs": r.distinct_model_runs,
             "case_verifier_evidence": r.case_verifier_evidence,
             "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,

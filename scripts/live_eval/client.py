@@ -365,7 +365,8 @@ class NofyHttpClient:
         reply = self.request("GET", f"/api/v1/{resource}/{urllib.parse.quote(identifier, safe='')}",
                              query={"include_cases": "true"})
         body = self.expect_ok(reply, "inspect persisted eval cases")
-        if body.get("eval_id") != eval_id or not isinstance(body.get("cases"), list):
+        expected_eval_id = f"guard-{gate_id}" if gate_id is not None else eval_id
+        if body.get("eval_id") != expected_eval_id or not isinstance(body.get("cases"), list):
             raise ValueError("invalid eval case result projection")
         rows = {}
         for row in body["cases"]:

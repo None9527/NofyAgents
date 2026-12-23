@@ -296,6 +296,9 @@ pub struct CaseAssertions {
     pub json_pointer_equals: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
+    /// Distinct runtime runs with committed model completion events, not model calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_distinct_model_runs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tool_errors: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +315,14 @@ pub struct CaseAssertions {
 
 impl CaseAssertions {
     pub fn validate(&self) -> Result<()> {
+        if self
+            .min_distinct_model_runs
+            .is_some_and(|n| !(1..=1024).contains(&n))
+        {
+            return Err(EvalError::Invalid(
+                "min_distinct_model_runs must be 1..=1024".into(),
+            ));
+        }
         if let Some(gate) = &self.case_gate {
             bounded_identifier(&gate.gate_id, "case gate ID")?;
             bounded_identifier(&gate.system, "case gate system")?;

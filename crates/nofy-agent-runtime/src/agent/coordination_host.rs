@@ -31,14 +31,20 @@ impl AgentHost<'_> {
         // Observe terminal task receipts BEFORE the board. A child commits all
         // its sends before settling, so a false result seals the final scan.
         let running = scope.has_running().await?;
-        if let Some((cursor, report)) = board
+        let incoming = board
             .incoming(
                 &self.context,
                 self.state.agent_message_cursor,
                 if running { 100 } else { 0 },
             )
-            .await?
-        {
+            .await?;
+        // A cancellation can cause the last child to settle while this scan
+        // holds the board lock. Do not turn that state into normal completion
+        // or begin another parent model turn.
+        if self.context.cancel.is_cancelled() {
+            return Err(crate::governance::cancellation_error(&self.context));
+        }
+        if let Some((cursor, report)) = incoming {
             self.start_mailbox_input()?;
             let index = self.state.messages.len();
             self.state.messages.push(Message::User {

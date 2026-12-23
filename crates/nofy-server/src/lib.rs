@@ -16,6 +16,7 @@ pub mod case_host;
 pub mod dev_proxy;
 pub mod extensions;
 pub mod image_cli;
+mod structure;
 
 pub use assembly::{ServerBuilder, ServerOptions};
 pub use nofy_agent_host::{HostError, KernelHost, Result, WORKER_STACK_BYTES};

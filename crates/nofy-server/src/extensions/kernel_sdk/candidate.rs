@@ -8,7 +8,7 @@ use nofy_agent_runtime::{
 };
 use nofy_protocol::{
     ExactU64, ReleaseCheckInput, ReleaseCheckMode, ReleaseDeployInput, ReleaseDeployMode,
-    ReleaseSource,
+    ReleaseSource, StructuralBuildGrant,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub struct BuildTargetConfig {
     pub mutable_factories: Vec<String>,
     #[serde(default)]
     pub pinned_module_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructuralBuildGrant>,
     #[serde(default)]
     pub required_policies: Vec<ModuleRef>,
     #[serde(default)]
@@ -65,6 +67,32 @@ impl BuildTargetConfig {
                 ));
             }
         }
+        if let Some(grant) = &self.structure {
+            self.validate_structure_grant(grant)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn optional_pins(&self) -> &[String] {
+        self.structure
+            .as_ref()
+            .map(|g| g.available_module_digests.as_slice())
+            .unwrap_or_default()
+    }
+
+    fn validate_structure_grant(
+        &self,
+        grant: &StructuralBuildGrant,
+    ) -> std::result::Result<(), RuntimeError> {
+        grant.validate().map_err(RuntimeError::Composition)?;
+        if self.mutable_factories.iter().any(|f| f != "prompt.static")
+            || grant
+                .available_module_digests
+                .iter()
+                .any(|pin| self.pinned_module_digests.contains(pin))
+        {
+            return Err(RuntimeError::Composition("structured profile may author static prompts and closed programs; required and available pins must be distinct".into()));
+        }
         Ok(())
     }
 
@@ -95,6 +123,9 @@ impl BuildTargetConfig {
                 "candidate changes the trusted policy/governance floor",
             ));
         }
+        if let Some(grant) = &self.structure {
+            crate::structure::validate_document(grant, document)?;
+        }
         let kinds: BTreeMap<_, _> = ctx
             .registry()
             .descriptors()
@@ -123,8 +154,16 @@ impl BuildTargetConfig {
                 )
             })?;
             let digest = content_digest(&module)?;
+            if self.structure.is_some() && module.factory == "tool.kernel_sdk" {
+                return Err(forbidden(
+                    "build_structure_sdk_denied",
+                    "structured leaf candidates cannot inherit authoring SDK effects",
+                ));
+            }
             if self.pinned_module_digests.contains(&digest) {
                 observed_pins.insert(digest);
+            } else if self.optional_pins().contains(&digest) {
+                // Exact optional definitions may be selected or omitted.
             } else {
                 let protected = matches!(
                     kind,

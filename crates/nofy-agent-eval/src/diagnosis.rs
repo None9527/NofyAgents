@@ -587,7 +587,7 @@ pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
 }
 
 /// Version of the root-receipt and run-tree accounting rules used to score a case.
-pub const SCORING_VERSION: u32 = 5;
+pub const SCORING_VERSION: u32 = 6;
 
 /// Complete per-case evaluation result persisted in `eval_case_results` and `eval_baseline_cache`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -613,6 +613,9 @@ pub struct CaseExecutionResult {
     /// receipts and no reserved/unknown model usage was observed.
     #[serde(default)]
     pub usage_evidence_complete: bool,
+    /// Number of distinct runtime runs with model completion evidence; None for old reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_model_runs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_verifier_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -462,6 +462,9 @@ impl Scope {
                 _ => {}
             }
         }
+        if self.context.cancel.is_cancelled() {
+            return Err(crate::governance::cancellation_error(&self.context));
+        }
         Ok(running)
     }
     pub async fn finish(&self) -> Result<(), Error> {
@@ -487,6 +490,9 @@ impl Scope {
                 }
             }
             self.peek(None).await?;
+            if self.context.cancel.is_cancelled() {
+                return Err(crate::governance::cancellation_error(&self.context));
+            }
             if !running {
                 return Ok(());
             }

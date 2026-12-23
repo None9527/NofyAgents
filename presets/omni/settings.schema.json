@@ -1232,6 +1232,88 @@
             },
             "type": "array"
           },
+          "structure": {
+            "additionalProperties": false,
+            "properties": {
+              "allow_human_nodes": {
+                "default": false,
+                "type": "boolean"
+              },
+              "available_module_digests": {
+                "items": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "entry_program": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "max_loop_iterations": {
+                "default": 4,
+                "maximum": 128,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_parallelism": {
+                "default": 4,
+                "maximum": 32,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_tool_runtimes": {
+                "default": 8,
+                "maximum": 128,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_workflow_agents": {
+                "default": 8,
+                "maximum": 128,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_workflow_nodes": {
+                "default": 32,
+                "maximum": 1024,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_workflows": {
+                "default": 8,
+                "maximum": 128,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "programs": {
+                "additionalProperties": {
+                  "items": {
+                    "enum": [
+                      "agent",
+                      "tool",
+                      "workflow"
+                    ]
+                  },
+                  "maxItems": 3,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "maxProperties": 32,
+                "minProperties": 1,
+                "type": "object"
+              }
+            },
+            "required": [
+              "entry_program",
+              "programs"
+            ],
+            "type": "object"
+          },
           "system": {
             "minLength": 1,
             "type": "string"

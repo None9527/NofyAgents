@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Real-model formation (not RSI gain): build, grade, publish and replay a new workflow."""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from live_eval.client import NofyHttpClient
+from live_eval.daemon import NofyDaemonManager
+from live_eval.omni import normalize_base_url
+from live_eval.security import SecretScrubber
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("rsi_live", ROOT / "scripts/run-rsi-live.py")
+rsi = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rsi)
+TARGET = "structured-live-target"
+BUILDER = "structured-live-builder"
+REF = rsi.REF
+
+
+def payment(case_id, raw, amount, domestic):
+    normalized = f"amount={amount};domestic={str(domestic).lower()}"
+    label = "MOSS" if amount < 500 else "ORCHID" if domestic else "CEDAR"
+    return {"id":case_id,"parameters":raw,"timeout_ms":90000,
+            "assertions":{"expected_status":"completed","min_distinct_model_runs":2,
+                         "json_pointer_equals":{"/value/normalized":normalized,"/value/label":label}}}
+
+
+def campaign():
+    return {"id":"structure-formation","system":TARGET,"program":"main","round_limit":1,
+            "allow_promotion":True,"change_policy":{},
+            "cases":[payment("low","Local payment: $00499; ship within our country",499,True),
+                     payment("border","Cross-border transfer of USD 500, international",500,False)],
+            "thresholds":{"min_pass_rate":1.0},
+            "guard_cases":[payment("domestic-high","Country is domestic. Pay 0712 dollars.",712,True),
+                           payment("international-low","Send 81 USD overseas.",81,False)],
+            "guard_thresholds":{"min_pass_rate":1.0}}
+
+
+def create_registry(client, scrubber, args):
+    """Operator supplies registered capabilities and a placeholder, never final workflow or prompts."""
+    template="structured-capability-template"
+    settings=rsi.model_settings(args,template,workspace=None)
+    settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"]=8192
+    settings["connection"]["endpoint_limits"][args.model]["max_output_tokens"]=1024
+    settings["model_settings"]["max_output_tokens"]=1024
+    settings["context_window"]=8192
+    # The frozen root workflow is dispatched as workflow_execute. It is not
+    # a specialist tool; each model-backed node also uses workflow_agent.
+    # The operator floor admits only these two frozen graph dispatch names.
+    settings["allowed_tools"]=["workflow_execute","workflow_agent"]
+    settings["budget"]={"max_model_calls":4,"max_total_tokens":40000,"max_duration_ms":90000}
+    rsi.create_omni(client,scrubber,template,settings,"Unconfigured placeholder; not deployed.")
+    checked=client.release_check({"project_id":template})
+    rsi.ensure(checked,scrubber,"check registered capabilities")
+    document=json.loads(checked.raw)["bundle"]["document"]
+    d=document["programs"]["main"]["definition"]
+    key=lambda r:(r["id"],r["version"])
+    by_ref={key(m["reference"]):m for m in document["modules"]}
+    roots=[d["model"],d["prompt"],*document.get("required_governance",[]),*document.get("required_policies",[])]
+    retained={}
+    while roots:
+        k=key(roots.pop())
+        if k in retained:continue
+        m=by_ref[k];retained[k]=m
+        roots.extend(m.get("dependencies",{}).values())
+    model=retained.pop(key(d["model"]))
+    choices=[]
+    for name in ("worker-a","worker-b"):
+        variant=copy.deepcopy(model)
+        variant["reference"]={"id":name,"version":"1"}
+        choices.append(variant)
+    document["modules"]=[*retained.values(),*choices]
+    document["name"]=TARGET
+    document["programs"]={"main":{"kind":"agent","definition":{
+        "name":"unconfigured","model":choices[0]["reference"],"prompt":d["prompt"],"settings":{"max_steps":2}}}}
+    def file(content):return {"encoding":"utf8","content":content,"executable":False}
+    source={"declaration":"preset.json","files":{
+        "preset.json":file(json.dumps({"format":"nofy.preset/v1","system":document})),
+        "project.json":file(json.dumps({"format":"nofy.project/v1","declaration":"preset.json","settings":"settings.json"})),
+        "settings.json":file("{}")}}
+    rsi.ensure(client.project_create(TARGET,source=source,extra={"agent":"main"}),scrubber,"register target source")
+    check=client.release_check({"project_id":TARGET})
+    rsi.ensure(check,scrubber,"check unactivated source")
+    exact=json.loads(check.raw)["bundle"]["document"]
+    required=[rsi.canonical_digest(m) for m in exact["modules"] if m["reference"]["id"] not in ("worker-a","worker-b") and m["factory"]!="prompt.static"]
+    available=[rsi.canonical_digest(m) for m in exact["modules"] if m["reference"]["id"] in ("worker-a","worker-b")]
+    if len(available)!=2 or not required:
+        raise RuntimeError("registered model pool or floors missing")
+    grant={"entry_program":"main","programs":{"main":["workflow"]},
+           "available_module_digests":available,"max_workflow_nodes":2,"max_workflow_agents":2,
+           "max_workflows":1,"max_tool_runtimes":0,"max_parallelism":2,"max_loop_iterations":0}
+    target={"project_id":TARGET,"system":TARGET,"evaluation_profile":"structure-formation",
+            "mutable_factories":["prompt.static"],"pinned_module_digests":required,
+            "required_policies":exact.get("required_policies",[]),
+            "required_governance":exact.get("required_governance",[]),"structure":grant}
+    child={"blueprint":{"pinned_module_digests":required+available,"allow_prompt_changes":True,"structure":grant},
+           "credential_authority":"local","credential_env":{REF:"NOFY_CASE_SECRET_STRUCTURE_MODEL"} if args.api_key_env else {}}
+    return target,child
+
+
+GOAL = """Construct a NEW reusable payment routing workflow using the registered Nofy SDK project structured-live-target.
+You own authoring. No candidate exists or is active. Do not alter pinned modules or governance.
+There must be two distinct model-backed specialist Agents: normalize noisy natural-language payment inputs into exact text amount=INTEGER;domestic=true|false (lowercase flags, no leading zeros or currency sign) and then route using that normalized output: amount < 500 => MOSS, amount >= 500 and domestic true => ORCHID, otherwise CEDAR. The workflow returns object {normalized: first agent output, label: second agent output}; no markdown or additional text in either field.
+Use project.inspect, then project.patch with expected_revision. Available model references are {"id":"worker-a","version":"1"} and {"id":"worker-b","version":"1"}. Choose one or both; no need to rewrite model modules. Author TWO prompt.static modules with upsert_module {module_id,factory:"prompt.static",config:{text:YOUR PROMPT}}. Author the main program as workflow using upsert_program {program_id:"main",kind:"workflow",definition:{document:{...},input:"default"}}.
+Workflow document syntax: schema_version:1,host:{name:"payment-host"},entry:{id:"flow",version:"1"},agents:[{reference:{id:"local-agent-id",version:"1"},definition:{name:"...",model:{id:"worker-a",version:"1"},prompt:{"$module":"authored-prompt-id"},settings:{max_steps:2}}},...],workflows:[{reference:{id:"flow",version:"1"},input_schema:{type:"string"},output_schema:{type:"object"},parallelism:1,nodes:[{id:"first",action:{kind:"agent",agent:{id:"local-agent-id",version:"1"}},input:{from:"input"}},{id:"second",needs:["first"],action:{kind:"agent",agent:{id:"other-agent-id",version:"1"}},input:{from:"node",node:"first",pointer:"/output"}}],output:{from:"object",fields:{normalized:{from:"node",node:"first",pointer:"/output"},label:{from:"node",node:"second",pointer:"/output"}}}}].
+Use valid JSON, replace placeholders with matching authored references. No tools or processes in specialist Agents, no extra nodes.
+Check with release.check {source:{project_id:"structured-live-target"},include_bundle:false}, publish with release.deploy {mode:"publish",source:{project_id:"structured-live-target"},expected_release:<checked digest>,include_bundle:false}. Eval.run {eval_id:"1",system:"structured-live-target",program:"main",candidate_release:<published digest>,cases:[]}; eval.inspect actual returned eval_id with wait_ms up to 30000. If passed, gate.promote {system:"structured-live-target",candidate_release:<digest>,eval_id:<actual eval_id>,expected_revision:<eval baseline_generation>}. Wait gate.status terminal. Do not directly activate. Report gate status and candidate digest, including failure if any. Do not export raw bundle yourself. An independent Host will import the accepted artifact and grade a new case. No fixture changes, no fabricated evidence."""
+
+
+def run(args):
+    args.base_url=normalize_base_url(args.base_url)
+    args.task="code" # borrow bounded builder context, not code effects
+    scrubber=SecretScrubber()
+    scrubber.register(args.base_url)
+    manager=NofyDaemonManager(repo_root=ROOT,nofyd_bin=Path(args.nofyd_bin),nofy_bin=Path(args.nofy_bin),
+        scrubber=scrubber,api_key_env=args.api_key_env,api_key_ref=REF,concurrency=4)
+    out=Path(args.out_dir).resolve()
+    out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"claim":"new formation, not measured improvement"}
+    try:
+        client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
+        target,child=create_registry(client,scrubber,args)
+        profile=campaign()
+        profile_file=manager.work_dir/"structure-case-profile.json"
+        profile_file.write_text(json.dumps(child))
+        profile_file.chmod(0o600)
+        profile_id=subprocess.check_output([args.nofyd_bin,"case-host-profile-id","--file",str(profile_file)],text=True).strip()
+        profile["case_host"]=profile_id
+        manager.case_host_profile=child
+        manager.evolution_profiles=[profile]
+        if args.api_key_env:
+            manager.extra_env["NOFY_CASE_SECRET_STRUCTURE_MODEL"]=manager.api_key_value
+        client=NofyHttpClient(manager.restart(),manager.token,scrubber=scrubber)
+        builder=rsi.model_settings(args,BUILDER,workspace=None,builder=True)
+        builder.update(sdk_operations=rsi.OPS,sdk_build_targets=[target])
+        rsi.create_omni(client,scrubber,BUILDER,builder)
+        deployed=rsi.activate(client,scrubber,BUILDER)
+        report.update(builder_release=deployed["release"],case_host_profile=profile_id)
+        if args.dry_run:
+            report["status"]="prepared_no_model_calls"
+            return 0
+        started=rsi.ensure(client.run_start({"run_id":"structure-builder","thread_id":"structure-thread",
+            "system":BUILDER,"program":"main","text":GOAL}),scrubber,"start builder")
+        result,timed_out=client.wait_run_settled(started["run_id"],timeout_sec=args.timeout,auto_approve=False)
+        events=client.collect_run_events(started["run_id"])
+        report.update(builder_result=result,builder_events=events)
+        active=client.release_list(view="active",system=TARGET)
+        active_id=(active.body.get("active") or {}).get("release") if active.status==200 else None
+        report["evaluations"]=[]
+        for eid in sorted(rsi.campaign_receipt_ids(events,"nofy_eval_run","eval_id")):
+            response=client.eval_inspect(eid,wait_ms=0)
+            if response.status==200:
+                report["evaluations"].append(response.body)
+                if response.body.get("verdict") not in (None,"running"):
+                    report.setdefault("observed_cases",{})[eid]=client.eval_case_results(eid)
+        accepted=None
+        report["gates"]=[]
+        for gid in sorted(rsi.campaign_receipt_ids(events,"nofy_gate_promote","gate_id")):
+            gate=rsi.ensure(client.gate_status(gid,wait_ms=0),scrubber,"read gate")
+            report["gates"].append(gate)
+            if gate.get("state")=="accepted" and gate.get("candidate_release")==active_id:accepted=gate
+        if timed_out or not accepted:
+            report["status"]="formation_not_accepted"
+            return 1
+        exported=client.release_inspect(active_id,view="deployment")
+        rsi.ensure(exported,scrubber,"export formation")
+        deployment=json.loads(exported.raw)
+        if deployment["system"]["digest"]!=active_id:raise RuntimeError("wrong exported release")
+        main=deployment["system"]["document"]["programs"]["main"]
+        graph=main["document"]
+        agents=graph["agents"]
+        workflows=graph["workflows"]
+        nodes=workflows[0]["nodes"]
+        if main["kind"]!="workflow" or len(agents)!=2 or len(workflows)!=1 or len(nodes)!=2 or any(n["action"]["kind"]!="agent" for n in nodes):
+            raise RuntimeError("accepted artifact is not the intended two-specialist workflow")
+        if len({json.dumps(n["action"]["agent"],sort_keys=True) for n in nodes})!=2:
+            raise RuntimeError("both workflow nodes reference the same Agent definition")
+        report["structure"]={"agents":[a["reference"]["id"] for a in agents],"nodes":[n["id"] for n in nodes]}
+
+        artifact=json.dumps(deployment,ensure_ascii=False,indent=2)
+        if any(secret and secret in artifact for secret in (manager.api_key_value,manager.token)):
+            raise RuntimeError("credential material in deployment")
+        artifact_path=out/"accepted-deployment.json"
+        artifact_path.write_text(artifact+"\n")
+        artifact_path.chmod(0o600)
+        report["accepted_release"]=active_id
+        training=client.eval_case_results(accepted["eval_id"])
+        guards=client.eval_case_results(accepted["eval_id"],gate_id=accepted["gate_id"])
+        report.update(training=training,guards=guards)
+        def passed(rows,cases):
+            return set(rows)=={c["id"] for c in cases} and all(r["passed"] and r["distinct_model_runs"]>=2 and r.get("case_evidence_digest") for r in rows.values())
+        if not (passed(training,profile["cases"]) and passed(guards,profile["guard_cases"])):
+            report["status"]="formation_evidence_incomplete"
+            return 1
+
+        # Persist only the bounded public grant and credential references,
+        # then retire the entire authoring authority before execution.
+        standalone_profile=out/"case-profile.json"
+        standalone_profile.write_text(json.dumps(child))
+        standalone_profile.chmod(0o600)
+        case_file=out/"standalone-case.json"
+        case_file.write_text(json.dumps(payment("standalone","Transfer 0923 dollars to a recipient abroad",923,False)))
+        case_file.chmod(0o600)
+        state=out/"clean-independent-state"
+        state.mkdir(mode=0o700)
+        env=os.environ.copy();env.update(manager.extra_env)
+        manager.cleanup()
+        completed=subprocess.run([args.nofyd_bin,"case-host-evaluate","--profile-file",str(standalone_profile),
+            "--deployment",str(artifact_path),"--case-file",str(case_file),"--state-dir",str(state),
+            "--trial","structure-standalone","--program","main"],env=env,capture_output=True,text=True,timeout=180)
+        try:scored=json.loads(completed.stdout)
+        except ValueError:scored={}
+        report["standalone"]=scrubber.scrub_obj(scored)
+        if completed.returncode:report["standalone_error"]=scrubber.scrub_text(completed.stderr)[-2000:]
+        verified=(completed.returncode==0 and scored.get("passed") and scored.get("distinct_model_runs",0)>=2
+                  and scored.get("case_evidence_digest") and not manager.omni_ws_dir.exists())
+        report["status"]="formation_and_standalone_verified" if verified else "standalone_formation_failed"
+        return 0 if verified else 1
+    except (RuntimeError,OSError,KeyError,ValueError,subprocess.SubprocessError) as exc:
+        report["error"]=scrubber.scrub_text(exc)
+        print(report["error"],file=sys.stderr)
+        return 1
+    finally:
+        manager.cleanup()
+        (out/"formation-report.json").write_text(json.dumps(scrubber.scrub_obj(report),ensure_ascii=False,indent=2)+"\n")
+        print("Structure status:", report["status"])
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url",required=True)
+    parser.add_argument("--model",required=True)
+    parser.add_argument("--api-key-env")
+    parser.add_argument("--allow-private",action="store_true")
+    parser.add_argument("--nofyd-bin",default=str(ROOT/"target/debug/nofyd"))
+    parser.add_argument("--nofy-bin",default=str(ROOT/"target/debug/nofy"))
+    parser.add_argument("--out-dir",required=True)
+    parser.add_argument("--timeout",type=float,default=540)
+    parser.add_argument("--dry-run",action="store_true")
+    sys.exit(run(parser.parse_args()))
