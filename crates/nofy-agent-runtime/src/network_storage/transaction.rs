@@ -15,11 +15,17 @@ struct Change {
     status: Option<String>,
 }
 
+pub(super) struct Savepoint {
+    changes: usize,
+    hints: observe::Hints,
+}
+
 pub(crate) struct NativeTransaction<'a> {
     core: &'a NetworkRuntimeCore,
     inner: Transaction<'a, Any>,
     changes: Vec<Change>,
     proofs: BTreeMap<String, Lease>,
+    hints: observe::Hints,
 }
 
 impl<'a> NativeTransaction<'a> {
@@ -29,6 +35,7 @@ impl<'a> NativeTransaction<'a> {
             inner,
             changes: vec![],
             proofs: BTreeMap::new(),
+            hints: observe::Hints::default(),
         }
     }
     pub(super) fn record_proof(&mut self, proof: &Lease) {
@@ -51,6 +58,10 @@ impl<'a> NativeTransaction<'a> {
         {
             return Err(invalid("native work change batch exceeds contract"));
         }
+        self.hints.runs = true;
+        if matches!(kind, "run" | "job") {
+            self.hints.sessions = true;
+        }
         self.changes.push(Change {
             root: root.into(),
             run: run.into(),
@@ -59,16 +70,25 @@ impl<'a> NativeTransaction<'a> {
         });
         Ok(())
     }
-    pub(super) async fn administrative_savepoint(&mut self) -> Result<usize, Error> {
+    pub(super) fn note_session(&mut self) {
+        self.hints.sessions = true;
+    }
+    pub(super) fn note_event(&mut self, root: &str) {
+        self.hints.event(root);
+    }
+    pub(super) async fn administrative_savepoint(&mut self) -> Result<Savepoint, Error> {
         sqlx::raw_sql("SAVEPOINT administrative_action")
             .execute(&mut **self)
             .await
             .map_err(db_error)?;
-        Ok(self.changes.len())
+        Ok(Savepoint {
+            changes: self.changes.len(),
+            hints: self.hints.clone(),
+        })
     }
     pub(super) async fn administrative_finish(
         &mut self,
-        marker: usize,
+        marker: Savepoint,
         accepted: bool,
     ) -> Result<(), Error> {
         if !accepted {
@@ -76,7 +96,8 @@ impl<'a> NativeTransaction<'a> {
                 .execute(&mut **self)
                 .await
                 .map_err(db_error)?;
-            self.changes.truncate(marker);
+            self.changes.truncate(marker.changes);
+            self.hints = marker.hints;
         }
         sqlx::raw_sql("RELEASE SAVEPOINT administrative_action")
             .execute(&mut **self)
@@ -133,7 +154,9 @@ impl<'a> NativeTransaction<'a> {
                 core.check_lease(&mut self, proof).await?;
             }
         }
-        self.inner.commit().await.map_err(db_error)
+        self.inner.commit().await.map_err(db_error)?;
+        self.core.observer.committed(self.hints);
+        Ok(())
     }
 }
 impl Deref for NativeTransaction<'_> {

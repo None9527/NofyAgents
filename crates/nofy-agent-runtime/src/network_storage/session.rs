@@ -263,6 +263,7 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        tx.note_session();
         Ok(())
     }
     async fn update_session(
@@ -288,6 +289,7 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        tx.note_session();
         Ok(())
     }
     async fn session_state_in_tx(

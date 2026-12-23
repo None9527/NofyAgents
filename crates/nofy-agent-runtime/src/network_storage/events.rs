@@ -114,6 +114,7 @@ impl NetworkRuntimeCore {
             if changed != 1 {
                 return Err(invalid("root event cursor changed"));
             }
+            tx.note_event(root);
         }
         Ok(cursors)
     }

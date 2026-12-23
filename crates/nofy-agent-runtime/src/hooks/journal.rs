@@ -15,16 +15,16 @@ pub(crate) struct Record {
     pub uncertain: bool,
 }
 #[derive(Serialize, Deserialize)]
-pub(super) struct Saved {
-    pub(super) event: HookEvent,
-    pub(super) hook: String,
-    pub(super) decision: Option<HookDecision>,
-    pub(super) error: Option<String>,
-    pub(super) resolved: bool,
+pub(crate) struct Saved {
+    pub(crate) event: HookEvent,
+    pub(crate) hook: String,
+    pub(crate) decision: Option<HookDecision>,
+    pub(crate) error: Option<String>,
+    pub(crate) resolved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) controller: Option<String>,
+    pub(crate) controller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) resume: Option<String>,
+    pub(crate) resume: Option<String>,
 }
 impl HookJournal {
     pub fn new(store: Arc<dyn Checkpointer>) -> Self {

@@ -212,3 +212,168 @@ impl RunQueries for NetworkRuntimeCore {
         MailboxSender::input_status(self, address, input_id).await
     }
 }
+
+impl NetworkRuntimeCore {
+    /// Read only the original ledger ownership for numeric model evidence.
+    /// Do not lock run/child rows while a budget floor is already locked.
+    async fn read_ledger_anchor(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        run: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(row) = self.read_run(tx, run, false).await? else {
+            return Ok(None);
+        };
+        if let Some(b) = self.session_on_thread(tx, &row.thread).await? {
+            let job = self
+                .read_job(tx, run, false)
+                .await?
+                .ok_or_else(|| invalid("budget view original session job missing"))?;
+            self.verify_session_member(tx, &b, &job).await?;
+            Ok(Some(b.session.budget_root_run_id))
+        } else {
+            Ok(Some(run.into()))
+        }
+    }
+    pub(crate) async fn recovered_model_usage_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        ledger_root: &str,
+        id: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<Value, Error> {
+        let attempt: Value = serde_json::from_str(id).unwrap_or(Value::Null);
+        let Some(logical) = attempt.get(0).and_then(Value::as_str) else {
+            return Ok(Value::Null);
+        };
+        let target: Value = serde_json::from_str(logical).unwrap_or(Value::Null);
+        let (Some(thread), Some(run), Some(fingerprint), Some(attempt_no)) = (
+            target.get(1).and_then(Value::as_str),
+            target.get(2).and_then(Value::as_str),
+            fingerprint,
+            attempt.get(1).and_then(Value::as_u64),
+        ) else {
+            return Ok(Value::Null);
+        };
+        let generation = attempt.get(2).and_then(Value::as_u64).unwrap_or(0);
+        let mut compositions = std::collections::BTreeSet::new();
+        if let Some(row) = self.read_run(tx, run, false).await?
+            && row.record.thread_id == thread
+            && self.read_ledger_anchor(tx, run).await?.as_deref() == Some(ledger_root)
+        {
+            compositions.insert(row.record.composition);
+        }
+        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE child_hash=$1 AND mode='attached' LIMIT 257","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE child_hash=? AND mode='attached' LIMIT 257");
+        let rows = sqlx::query(stmt)
+            .bind(digest_key(run))
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        if rows.len() > 256 {
+            return Ok(Value::Null);
+        }
+        for r in rows {
+            let child: crate::history::ChildRunRecord =
+                decode(&r.try_get::<String, _>("payload").map_err(db_error)?)?;
+            if child.run_id != run
+                || r.try_get::<String, _>("child_id").map_err(db_error)? != run
+                || r.try_get::<String, _>("root_id").map_err(db_error)? != child.root_run_id
+            {
+                return Err(invalid("budget usage child identity changed"));
+            }
+            if child.thread_id == thread
+                && self
+                    .read_ledger_anchor(tx, &child.root_run_id)
+                    .await?
+                    .as_deref()
+                    == Some(ledger_root)
+            {
+                compositions.insert(child.composition);
+            }
+        }
+        if compositions.len() != 1 {
+            return Ok(Value::Null);
+        }
+        let Some(composition) = compositions.into_iter().next() else {
+            return Ok(Value::Null);
+        };
+        let recovery = crate::identity::key_hash("model-recovery-v1", &[&composition, thread, run]);
+        let journal = crate::identity::key_hash("model-evidence-v1", &[&recovery]);
+        let Some(cp) = self.load_checkpoint(tx, &journal, false).await? else {
+            return Ok(Value::Null);
+        };
+        if cp.version != 1 || cp.composition != composition {
+            return Err(invalid("budget model evidence composition changed"));
+        }
+        let Some(receipts) = cp.state.data.get("receipts").and_then(Value::as_object) else {
+            return Ok(Value::Null);
+        };
+        let mut usage = None;
+        for receipt in receipts.values() {
+            let ticket = receipt.get("ticket").unwrap_or(&Value::Null);
+            let req = ticket.get("request").unwrap_or(&Value::Null);
+            let result = receipt.get("result").unwrap_or(&Value::Null);
+            if req.get("operation_id").and_then(Value::as_str) == Some(logical)
+                && req.get("request_fingerprint").and_then(Value::as_str) == Some(fingerprint)
+                && ticket.get("attempt").and_then(Value::as_u64) == Some(attempt_no)
+                && req.get("generation").and_then(Value::as_u64) == Some(generation)
+                && result.get("kind").and_then(Value::as_str) == Some("completed")
+            {
+                let response = result
+                    .get("response")
+                    .ok_or_else(|| invalid("completed model evidence response missing"))?;
+                let numbers = (
+                    response
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| invalid("model input usage missing"))?,
+                    response
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| invalid("model output usage missing"))?,
+                );
+                if usage.is_some_and(|old| old != numbers) {
+                    return Err(invalid("model evidence usage changed"));
+                }
+                usage = Some(numbers);
+            }
+        }
+        Ok(json!(usage))
+    }
+}
+
+use crate::governance::BudgetScope;
+#[async_trait::async_trait]
+impl GovernanceQueries for NetworkRuntimeCore {
+    async fn pending_approvals(&self, run_id: &str) -> Result<Vec<ApprovalRequest>, Error> {
+        NetworkRuntimeCore::pending_approvals(self, run_id).await
+    }
+    async fn pending_approval_options(&self, run_id: &str) -> Result<Vec<PendingApproval>, Error> {
+        NetworkRuntimeCore::pending_approval_options(self, run_id).await
+    }
+    async fn recorded_approvals(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<(ApprovalRequest, Option<bool>, String, Option<String>)>, Error> {
+        NetworkRuntimeCore::recorded_approvals(self, run_id).await
+    }
+    async fn approval_grants(
+        &self,
+        after: &str,
+        limit: usize,
+        include_revoked: bool,
+    ) -> Result<Vec<ApprovalGrant>, Error> {
+        NetworkRuntimeCore::approval_grants(self, after, limit, include_revoked).await
+    }
+    async fn budget_page(&self, after: &str, limit: usize) -> Result<BudgetPage, Error> {
+        NetworkRuntimeCore::budget_page(self, after, limit).await
+    }
+    async fn budget_operation_page(
+        &self,
+        scope: BudgetScope,
+        after: String,
+        limit: usize,
+    ) -> Result<Value, Error> {
+        NetworkRuntimeCore::budget_operation_page(self, scope, after, limit).await
+    }
+}

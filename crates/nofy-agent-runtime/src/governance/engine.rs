@@ -558,6 +558,191 @@ pub(super) fn page_limit(limit: usize) -> Result<(), Error> {
     }
 }
 
+// The same original provider and child-group receipts are constructed by
+// every authority. Returning None is a verified replay, never redispatch.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(super) fn cancelled_task_transition(
+    root: BudgetSummary,
+    op: Operation,
+    proof: &ModelReconciliation,
+    group_receipt: &crate::composition::ChildGroupReceipt,
+    is_model: bool,
+    now: u64,
+) -> Result<Option<Transition>, Error> {
+    let ticket = &proof.ticket;
+    let reservation = BudgetReservation {
+        scope: root.spec.scope.clone(),
+        request: op.request.clone(),
+    };
+    if !op.dispatched {
+        return Err(invalid("cancelled task has no dispatch claim"));
+    }
+    let mut used = op.request.reserve;
+    let value = if is_model {
+        if op.request.activity != BudgetActivity::Operation
+            || used.model_calls == 0
+            || op.request.fingerprint != ticket.request.request_fingerprint
+        {
+            return Err(invalid("cancelled model claim changed"));
+        }
+        if let ModelReconciliationResult::Completed { response } = &proof.result {
+            used.input_tokens = response.input_tokens;
+            used.output_tokens = response.output_tokens;
+        }
+        serde_json::to_value(model::CachedModel::Stopped {
+            reason: "cancelled".into(),
+            accounting: match &proof.result {
+                ModelReconciliationResult::Completed { .. } => "reconciled_provider_usage",
+                ModelReconciliationResult::Failed { .. } => "reserved_upper_bound",
+            }
+            .into(),
+        })
+        .map_err(|_| invalid("cancelled task evidence encoding"))?
+    } else {
+        if op.request.activity != BudgetActivity::Child
+            || used
+                != (BudgetCost {
+                    child_calls: 1,
+                    ..Default::default()
+                })
+        {
+            return Err(invalid("cancelled child control claim changed"));
+        }
+        serde_json::to_value(group_receipt)
+            .map_err(|_| invalid("cancelled task evidence encoding"))?
+    };
+    let receipt = BudgetReceipt { used, value };
+    if let Some(old) = &op.receipt {
+        // A pre-upgrade transaction may have committed just before its final
+        // acknowledgement. Verify its original receipt and finish the acknowledgement.
+        let legacy = if is_model
+            && old.value.get("accounting").and_then(Value::as_str)
+                == Some("reconciled_after_cancel")
+        {
+            let mut original = receipt.clone();
+            *original
+                .value
+                .get_mut("accounting")
+                .ok_or_else(|| invalid("missing accounting for cancelled model"))? =
+                "reconciled_after_cancel".into();
+            original.used.input_tokens = used.input_tokens.max(op.request.reserve.input_tokens);
+            original.used.output_tokens = used.output_tokens.max(op.request.reserve.output_tokens);
+            old == &original
+        } else {
+            false
+        };
+        if old != &receipt && !legacy {
+            return Err(invalid("cancelled task has a different settlement"));
+        }
+        Ok(None)
+    } else {
+        Ok(Some(settle(root, op, &reservation, receipt, now)?))
+    }
+}
+
+// Primitive Hook accounting is shared across durable authorities. A report
+// may promote an original reservation only while atomically settling it;
+// this transition never grants external IO.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) enum PrimitiveState {
+    Undispatched,
+    Uncertain,
+    Recorded(BudgetReceipt),
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(super) fn inspect_primitive_operations(
+    operations: &[Option<Operation>],
+    id: &str,
+    fingerprint: &str,
+) -> Result<PrimitiveState, Error> {
+    let mut receipt: Option<BudgetReceipt> = None;
+    let mut claimed = false;
+    let mut missing = false;
+    for op in operations {
+        let Some(op) = op else {
+            missing = true;
+            continue;
+        };
+        if op.request.operation_id != id
+            || op.request.fingerprint != fingerprint
+            || op.request.reserve
+                != (BudgetCost {
+                    tool_calls: 1,
+                    ..Default::default()
+                })
+            || op.request.activity != BudgetActivity::Operation
+            || op.request.unbounded_tokens
+        {
+            return Err(invalid("Hook primitive budget request changed"));
+        }
+        claimed |= op.dispatched;
+        if let Some(recorded) = &op.receipt {
+            if recorded.used
+                != (BudgetCost {
+                    tool_calls: 1,
+                    ..Default::default()
+                })
+                || receipt.as_ref().is_some_and(|old| old != recorded)
+            {
+                return Err(invalid("Hook primitive budget receipts disagree"));
+            }
+            receipt = Some(recorded.clone());
+        }
+    }
+    if let Some(receipt) = receipt {
+        if missing {
+            return Err(invalid("Hook receipt lost a reservation floor"));
+        }
+        Ok(PrimitiveState::Recorded(receipt))
+    } else if !missing && claimed {
+        Ok(PrimitiveState::Uncertain)
+    } else {
+        Ok(PrimitiveState::Undispatched)
+    }
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(super) fn authorize_primitive_settlement(
+    state: PrimitiveState,
+    empty: bool,
+    receipt: &BudgetReceipt,
+    operator: bool,
+) -> Result<(), Error> {
+    match state {
+        PrimitiveState::Recorded(old) if old != *receipt => {
+            Err(invalid("recorded Hook result cannot be replaced"))
+        }
+        PrimitiveState::Recorded(_) => Ok(()),
+        PrimitiveState::Uncertain if operator => Ok(()),
+        _ if empty => Ok(()),
+        _ => Err(invalid("Hook effect has no original dispatch claim")),
+    }
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(super) fn settle_primitive_transition(
+    root: BudgetSummary,
+    mut op: Operation,
+    scope: &BudgetScope,
+    receipt: &BudgetReceipt,
+    operator: bool,
+    now: u64,
+) -> Result<Transition, Error> {
+    if !op.dispatched {
+        if !operator {
+            return Err(invalid("Hook receipt lacks an original claim"));
+        }
+        op.dispatched = true;
+    }
+    let reservation = BudgetReservation {
+        scope: scope.clone(),
+        request: op.request.clone(),
+    };
+    let mut transition = settle(root, op, &reservation, receipt.clone(), now)?;
+    if operator && let Some(event) = transition.event.as_mut() {
+        event.kind = "reconciled".into();
+    }
+    Ok(transition)
+}
+
 #[cfg(test)]
 mod reserve_order_tests {
     use super::*;

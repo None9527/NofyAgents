@@ -2,17 +2,6 @@ use super::*;
 use crate::durable::Lease;
 use crate::governance::{BudgetCost, BudgetReceipt, sqlite::PrimitiveState};
 
-fn command_key(root: &str, id: &str) -> String {
-    crate::identity::key_hash("hook-resolution-v1", &[root, id])
-}
-
-#[derive(Serialize, Deserialize)]
-struct Resolution {
-    root: String,
-    command: String,
-    receipt: HookReconciliation,
-}
-
 fn kind(
     tx: &Transaction<'_>,
     frame: &Frame,
@@ -166,57 +155,6 @@ pub(crate) async fn target(
             })
         })
         .await
-}
-
-fn result_value(intent: &Intent, resolution: &HookResolution) -> Result<Value, Error> {
-    let result: Result<TypedToolOutput, ToolError> = match resolution {
-        HookResolution::Decision { decision } => {
-            check_decision(&intent.declaration, decision)?;
-            Ok(TypedToolOutput::from_value(
-                nofy_tool::protocol::ToolId::new(&intent.tool).map_err(checkpoint)?,
-                serde_json::to_value(decision).map_err(db_error)?,
-            ))
-        }
-        HookResolution::Error { message } => {
-            Err(ToolError::custom("reconciled_hook", message.clone()))
-        }
-        HookResolution::Recorded => {
-            return Err(checkpoint("Hook receipt requires a recorded result"));
-        }
-    };
-    serde_json::to_value(result).map_err(db_error)
-}
-
-fn finish_outer(
-    cp: &mut Checkpoint,
-    saved: &mut crate::hooks::journal::Saved,
-    intent: &Intent,
-    result: &Value,
-) -> Result<(), Error> {
-    let result: Result<TypedToolOutput, ToolError> =
-        serde_json::from_value(result.clone()).map_err(db_error)?;
-    let decision = match result {
-        Ok(output) => serde_json::from_value::<HookDecision>(output.value)
-            .map_err(|error| Error::Composition(format!("invalid hook decision: {error}")))
-            .and_then(|decision| {
-                check_decision(&intent.declaration, &decision)?;
-                Ok(decision)
-            }),
-        Err(error) => Err(Error::Tool(error.to_string())),
-    };
-    match decision {
-        Ok(decision) => {
-            saved.decision = Some(decision);
-            saved.error = None;
-        }
-        Err(error) => {
-            saved.decision = Some(HookDecision::Continue);
-            saved.error = Some(error.to_string());
-        }
-    }
-    saved.resolved = false;
-    cp.state.data = serde_json::to_value(saved).map_err(db_error)?;
-    Ok(())
 }
 
 pub(crate) async fn accept(

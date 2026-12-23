@@ -141,6 +141,40 @@ async fn native_contract(url: &str) {
         state_a.reserve(&spec, &next).await.unwrap(),
         BudgetDecision::Denied(_)
     ));
+    let denied_scope = BudgetScope {
+        root_run_id: key.clone(),
+        identity: "denied-floor".into(),
+    };
+    let denied_spec = BudgetSpec {
+        scope: denied_scope.clone(),
+        limits: BudgetLimits::default(),
+    };
+    let BudgetDecision::Granted(held) = state_a.reserve(&denied_spec, &request).await.unwrap()
+    else {
+        panic!("new claim")
+    };
+    assert!(matches!(
+        state_a.claim(&held).await.unwrap(),
+        BudgetClaim::Dispatch
+    ));
+    let mut oversized = receipt.clone();
+    oversized.used.input_tokens = 11;
+    state_a.settle(&held, oversized).await.unwrap();
+    assert!(
+        state_b
+            .inspect(&denied_scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .blocked
+            .is_some()
+    );
+    let page = b
+        .budget_operation_page(denied_scope, String::new(), 1)
+        .await
+        .unwrap();
+    assert_eq!(page["operations"][0]["settlement_denied"], json!(true));
+    assert!(!page.to_string().contains("confirmed"));
     a.release_lease(&proof).await.unwrap();
 
     // Independent reconnect and takeover retain exact committed data and fence.

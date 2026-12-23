@@ -13,24 +13,8 @@ use serde_json::{Value, json};
 mod recovery;
 pub(crate) use recovery::{accept, accepted, target, targets};
 
-#[derive(Serialize, Deserialize)]
-struct Frame {
-    version: u32,
-    intent: Intent,
-    result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reconciliation: Option<String>,
-}
+use super::frame::*;
 
-fn effect_key(id: &str) -> String {
-    format!("hook-effect-v1:{id}")
-}
-fn frame_composition(intent: &Intent) -> Result<String, Error> {
-    Ok(format!(
-        "hook-effect/v1:{}",
-        crate::system::content_digest(intent)?
-    ))
-}
 fn load(tx: &Transaction<'_>, key: &str) -> Result<Option<Checkpoint>, Error> {
     let row: Option<(u64, String)> = tx
         .query_row(
@@ -72,69 +56,20 @@ fn save(
     }
     Ok(cp.revision)
 }
-fn decode(cp: &Checkpoint) -> Result<Frame, Error> {
-    let frame: Frame = serde_json::from_value(cp.state.data.clone()).map_err(db_error)?;
-    if frame.version != 1
-        || cp.composition != frame_composition(&frame.intent)?
-        || !digest_id(&frame.intent.id)
-        || frame.intent.id
-            != effect_id(
-                &frame.intent.event_id,
-                &frame.intent.hook,
-                &frame.intent.journal_key,
-            )
-    {
-        return Err(checkpoint("Hook effect intent identity changed"));
-    }
-    Ok(frame)
-}
-fn frame_checkpoint(frame: &Frame) -> Result<Checkpoint, Error> {
-    Ok(Checkpoint {
-        version: 1,
-        revision: 0,
-        composition: frame_composition(&frame.intent)?,
-        state: RunState {
-            data: serde_json::to_value(frame).map_err(db_error)?,
-            ..Default::default()
-        },
-    })
-}
 fn outer(
     tx: &Transaction<'_>,
     intent: &Intent,
 ) -> Result<(Checkpoint, crate::hooks::journal::Saved), Error> {
     let cp =
         load(tx, &intent.journal_key)?.ok_or_else(|| checkpoint("original Hook intent missing"))?;
-    let saved: crate::hooks::journal::Saved =
-        serde_json::from_value(cp.state.data.clone()).map_err(db_error)?;
-    if cp.composition != intent.bus
-        || saved.hook != intent.hook
-        || saved.event.id != intent.event_id
-        || crate::system::content_digest(&saved.event)? != intent.event_digest
-        || saved.event.scope.root_run_id != intent.root
-        || saved.controller.is_some()
-        || saved.resume.as_deref() != Some(intent.authority.as_str())
-    {
-        return Err(checkpoint("original Hook effect authority changed"));
-    }
+    let saved = validate_outer(&cp, intent)?;
     Ok((cp, saved))
 }
 fn source_matches(tx: &Transaction<'_>, intent: &Intent, event: &HookEvent) -> Result<bool, Error> {
     let Some(cp) = load(tx, &intent.source.key)? else {
         return Ok(false);
     };
-    let owner = if intent.source.graph {
-        cp.state.data.get("run_id").and_then(Value::as_str) == Some(event.scope.run_id.as_str())
-    } else {
-        cp.state
-            .execution_run_id
-            .as_deref()
-            .or(cp.state.hook_progress.run_id.as_deref())
-            == Some(event.scope.run_id.as_str())
-    };
-    Ok(cp.composition == intent.source.composition
-        && owner
-        && parent_fingerprint(&cp.state, event)? == intent.source.fingerprint)
+    source_matches_checkpoint(&cp, intent, event)
 }
 
 fn check_hook_root(

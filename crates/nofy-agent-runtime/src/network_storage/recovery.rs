@@ -54,6 +54,139 @@ impl NetworkRuntimeCore {
         })
         .transpose()
     }
+    pub async fn settle_cancelled_child_model(
+        &self,
+        proof: &Lease,
+        cancellation: crate::runtime_contract::CancelledChildModel,
+    ) -> Result<(), Error> {
+        let crate::runtime_contract::CancelledChildModel {
+            root,
+            child,
+            ledger_root,
+            checkpoint,
+            receipt,
+            group_epoch,
+        } = cancellation;
+        receipt.validate()?;
+        let mut tx = self.begin().await?;
+        let registered = self.check_root(&mut tx, proof, &root.run_id).await?.record;
+        if content_digest(&registered)? != content_digest(&root)?
+            || self.budget_root_in_tx(&mut tx, proof, &root.run_id).await? != ledger_root
+            || child.root_run_id != root.run_id
+            || child.kind.as_deref() != Some("agent")
+            || receipt.ticket.request.run_id != child.run_id
+            || receipt.ticket.request.thread_id != child.thread_id
+        {
+            return Err(invalid("cancelled model root or evidence changed"));
+        }
+        let mut actual = self
+            .read_child(&mut tx, &root.run_id, &child.run_id)
+            .await?
+            .ok_or_else(|| invalid("cancelled model child missing"))?;
+        if !matches!(actual.status.as_str(), "running" | "paused" | "cancelled") {
+            return Err(invalid("cancelled model child already terminal"));
+        }
+        let mut expected = child.clone();
+        expected.status = actual.status.clone();
+        expected.error = actual.error.clone();
+        if content_digest(&actual)? != content_digest(&expected)? {
+            return Err(invalid("cancelled model child identity changed"));
+        }
+        let key = child
+            .checkpoint_key
+            .clone()
+            .unwrap_or_else(|| crate::state::checkpoint_key(&child.agent_name, &child.thread_id));
+        let cp = self
+            .load_checkpoint(&mut tx, &key, true)
+            .await?
+            .ok_or_else(|| invalid("cancelled model checkpoint missing"))?;
+        if cp.version != 1
+            || content_digest(&cp)? != content_digest(&checkpoint)?
+            || cp.composition != child.composition
+            || cp
+                .state
+                .pending_model
+                .as_ref()
+                .is_none_or(|p| p.operation_id != receipt.ticket.request.operation_id)
+            || cp.state.execution_run_id.as_deref() != Some(&child.run_id)
+        {
+            return Err(invalid("cancelled model checkpoint changed"));
+        }
+        let recovery_key = crate::identity::key_hash(
+            "model-recovery-v1",
+            &[&child.composition, &child.thread_id, &child.run_id],
+        );
+        let evidence_key = crate::identity::key_hash("model-evidence-v1", &[&recovery_key]);
+        let evidence = self
+            .load_checkpoint(&mut tx, &evidence_key, true)
+            .await?
+            .ok_or_else(|| invalid("accepted model evidence missing"))?;
+        let ticket_key = encode(&receipt.ticket)?;
+        if evidence.version != 1
+            || evidence.composition != child.composition
+            || evidence
+                .state
+                .data
+                .get("receipts")
+                .and_then(|v| v.get(&ticket_key))
+                != Some(
+                    &serde_json::to_value(&receipt)
+                        .map_err(|_| invalid("encode model evidence"))?,
+                )
+            || evidence
+                .state
+                .data
+                .get("pending")
+                .and_then(|v| v.get(&ticket_key))
+                .is_none()
+        {
+            return Err(invalid("accepted model evidence changed"));
+        }
+        let controller_key = crate::identity::key_hash(
+            "child-controls-v1",
+            &[&root.composition, &root.thread_id, &root.run_id],
+        );
+        let epoch =
+            if let Some(controller) = self.load_checkpoint(&mut tx, &controller_key, true).await? {
+                if controller.version != 1 || controller.composition != root.composition {
+                    return Err(invalid("cancelled model controller composition changed"));
+                }
+                let data = controller.state.data;
+                data.get("group_epochs")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| data.get("epochs"))
+                    .and_then(|v| v.get(&child.run_id))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        if epoch != group_epoch {
+            return Err(invalid("cancelled model group epoch changed"));
+        }
+        let group =
+            crate::identity::key_hash("child-control", &[&child.run_id, &epoch.to_string()]);
+        let group_receipt = crate::composition::ChildGroupReceipt::from_result(&Ok(
+            crate::RunOutcome::Cancelled { state: cp.state },
+        ))?;
+        let now = u64::try_from(self.now(&mut tx).await?)
+            .map_err(|_| invalid("negative database time"))?;
+        crate::governance::network::settle_cancelled_task_in_tx(
+            self,
+            &mut tx,
+            &ledger_root,
+            &receipt,
+            &group,
+            &group_receipt,
+            now,
+        )
+        .await?;
+        actual.status = "cancelled".into();
+        actual.error = None;
+        self.write_child(&mut tx, &actual, false).await?;
+        self.check_lease(&mut tx, proof).await?;
+        tx.commit().await
+    }
     pub async fn recovery_root_key(&self, root: &str) -> Result<String, Error> {
         let mut tx = self.begin().await?;
         let key = self
@@ -501,5 +634,407 @@ impl NetworkRuntimeCore {
             targets,
             next: None,
         })
+    }
+}
+
+use crate::runtime_contract::{CancelledChildModel, RecoveryLifecycle};
+#[async_trait::async_trait]
+impl RecoveryLifecycle for NetworkRuntimeCore {
+    async fn settle_cancelled_child_model(
+        &self,
+        proof: &Lease,
+        cancellation: CancelledChildModel,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::settle_cancelled_child_model(self, proof, cancellation).await
+    }
+    async fn recovery_root_key(&self, root: &str) -> Result<String, crate::Error> {
+        NetworkRuntimeCore::recovery_root_key(self, root).await
+    }
+    async fn attached_recovery_child(
+        &self,
+        root: &str,
+        child: &str,
+    ) -> Result<crate::history::ChildRunRecord, crate::Error> {
+        NetworkRuntimeCore::attached_recovery_child(self, root, child).await
+    }
+    async fn validate_recovery_root(
+        &self,
+        proof: &Lease,
+        root: &str,
+        require_active: bool,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::validate_recovery_root(self, proof, root, require_active).await
+    }
+    async fn accept_tool_evidence(
+        &self,
+        proof: &Lease,
+        root: RecoveryRootIdentity,
+        evidence: ToolEvidence,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::accept_tool_evidence(self, proof, root, evidence).await
+    }
+    async fn read_tool_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        key: &str,
+    ) -> Result<Option<SavedToolEvidence>, crate::Error> {
+        NetworkRuntimeCore::read_tool_evidence(self, proof, root, key).await
+    }
+    async fn reject_tool_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        key: &str,
+        reason: &str,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::reject_tool_evidence(self, proof, root, key, reason).await
+    }
+    async fn validate_pending_cancel(
+        &self,
+        proof: &Lease,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::validate_pending_cancel(self, proof, address, through).await
+    }
+    async fn list_hook_recovery(
+        &self,
+        root: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::hooks::primitive::HookRecoveryPage, crate::Error> {
+        NetworkRuntimeCore::list_hook_recovery(self, root, after, limit).await
+    }
+    async fn hook_recovery_target(
+        &self,
+        root: &str,
+        ticket: &crate::hooks::primitive::HookRecoveryTicket,
+    ) -> Result<crate::hooks::primitive::HookRecoveryTarget, crate::Error> {
+        NetworkRuntimeCore::hook_recovery_target(self, root, ticket).await
+    }
+    async fn hook_evidence_accepted(
+        &self,
+        root: &str,
+        command: &str,
+        receipt: &crate::hooks::primitive::HookReconciliation,
+    ) -> Result<bool, crate::Error> {
+        NetworkRuntimeCore::hook_evidence_accepted(self, root, command, receipt).await
+    }
+    async fn accept_hook_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        composition: &str,
+        command: &str,
+        receipt: crate::hooks::primitive::HookReconciliation,
+    ) -> Result<(), crate::Error> {
+        NetworkRuntimeCore::accept_hook_evidence(self, proof, root, composition, command, receipt)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+    use crate::{
+        ModelRequest, ModelResponse, RunContext, RunState,
+        governance::{
+            BudgetActivity, BudgetClaim, BudgetCost, BudgetDecision, BudgetLimits, BudgetRequest,
+            BudgetScope, BudgetSpec, BudgetStore, ModelReconciliation, ModelReconciliationResult,
+            ModelReconciliationTarget, ModelRecovery,
+        },
+        history::ExecutionRecord,
+        runtime_contract::CancelledChildModel,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    async fn model_contract(url: &str) {
+        let a = NetworkRuntimeCore::connect(url).await.unwrap();
+        let b = NetworkRuntimeCore::connect(url).await.unwrap();
+        let compiled = crate::network_storage::test_fixture::compiled_program();
+        let prefix = format!("cancel-model-native-{}", uuid::Uuid::new_v4());
+        let root_id = format!("{prefix}-root");
+        let thread = format!("{prefix}-thread");
+        let lease = a
+            .acquire_lease(
+                compiled.checkpoint_key(&thread),
+                "worker".into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let root = ExecutionRecord {
+            submission: None,
+            run_id: root_id.clone(),
+            thread_id: thread,
+            snapshot: compiled.snapshot.clone(),
+            composition: compiled.composition_identity().into(),
+            status: "running".into(),
+            outcome: None,
+            error: None,
+            model_failure: None,
+        };
+        assert_eq!(
+            a.begin_execution(&lease, root.clone(), false)
+                .await
+                .unwrap(),
+            root_id
+        );
+        let ctx = RunContext::new(format!("{prefix}-child-thread"), format!("{prefix}-child"));
+        let child = ChildRunRecord {
+            root_run_id: root_id.clone(),
+            parent_run_id: root_id.clone(),
+            run_id: ctx.run_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            agent_name: compiled.snapshot.name().into(),
+            composition: root.composition.clone(),
+            status: "paused".into(),
+            error: None,
+            kind: Some("agent".into()),
+            checkpoint_key: Some(compiled.checkpoint_key(&ctx.thread_id)),
+            workflow_ref: None,
+            node_id: Some("task-call".into()),
+        };
+        a.begin_attached_child(&lease, child.clone()).await.unwrap();
+        let state = a.fenced_state(&lease).unwrap();
+        let logical =
+            serde_json::to_string(&("model-v1", &ctx.thread_id, &ctx.run_id, "call")).unwrap();
+        let cp = Checkpoint {
+            version: 1,
+            revision: 1,
+            composition: child.composition.clone(),
+            state: RunState {
+                execution_run_id: Some(child.run_id.clone()),
+                pending_model: Some(crate::model::PendingModel {
+                    operation_id: logical.clone(),
+                    request: ModelRequest {
+                        messages: vec![],
+                        tools: vec![],
+                        settings: json!({}),
+                    },
+                    context_revisions: vec![],
+                }),
+                ..Default::default()
+            },
+        };
+        state
+            .save(child.checkpoint_key.as_deref().unwrap(), None, cp.clone())
+            .await
+            .unwrap();
+        let recovery = ModelRecovery::new(Arc::new(state.clone()), &child.composition, &ctx);
+        let fingerprint = "a".repeat(64);
+        let ticket = recovery
+            .evidence_ticket(&ctx, &logical, &fingerprint, 0, 0)
+            .unwrap();
+        let receipt = ModelReconciliation {
+            ticket: ticket.clone(),
+            result: ModelReconciliationResult::Completed {
+                response: ModelResponse {
+                    output: "observed".into(),
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..Default::default()
+                },
+            },
+        };
+        let reserved = BudgetCost {
+            model_calls: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        let group = crate::identity::key_hash("child-control", &[&child.run_id, "0"]);
+        let model = serde_json::to_string(&(&logical, 0)).unwrap();
+        let mut scopes = vec![];
+        let mut delayed = None;
+        for id in ["a-floor", "z-floor"] {
+            let scope = BudgetScope {
+                root_run_id: root_id.clone(),
+                identity: id.into(),
+            };
+            let spec = BudgetSpec {
+                scope: scope.clone(),
+                limits: BudgetLimits::default(),
+            };
+            state.enroll(&spec).await.unwrap();
+            for (operation, activity, cost, fingerprint) in [
+                (
+                    model.clone(),
+                    BudgetActivity::Operation,
+                    reserved,
+                    fingerprint.clone(),
+                ),
+                (
+                    group.clone(),
+                    BudgetActivity::Child,
+                    BudgetCost {
+                        child_calls: 1,
+                        ..Default::default()
+                    },
+                    "b".repeat(64),
+                ),
+            ] {
+                let req = BudgetRequest {
+                    operation_id: operation,
+                    fingerprint,
+                    reserve: cost,
+                    depth: 1,
+                    activity,
+                    unbounded_tokens: false,
+                };
+                let BudgetDecision::Granted(held) = state.reserve(&spec, &req).await.unwrap()
+                else {
+                    panic!("new claim")
+                };
+                if id == "z-floor" && activity == BudgetActivity::Child {
+                    delayed = Some(held);
+                } else {
+                    assert!(matches!(
+                        state.claim(&held).await.unwrap(),
+                        BudgetClaim::Dispatch
+                    ))
+                }
+            }
+            scopes.push(scope);
+        }
+        recovery
+            .note_model_attempt(ModelReconciliationTarget {
+                ticket,
+                reserved,
+                unbounded_tokens: false,
+                evidence_accepted: false,
+                unmetered: false,
+            })
+            .await
+            .unwrap();
+        let cancellation = CancelledChildModel {
+            root,
+            child,
+            ledger_root: root_id.clone(),
+            checkpoint: cp,
+            receipt: receipt.clone(),
+            group_epoch: 0,
+        };
+        assert!(
+            a.settle_cancelled_child_model(&lease, cancellation.clone())
+                .await
+                .is_err()
+        );
+        recovery
+            .accept_model_command(receipt, true, Some("provider-evidence"))
+            .await
+            .unwrap();
+        let mut forged = cancellation.clone();
+        forged.group_epoch = 1;
+        assert!(
+            b.settle_cancelled_child_model(&lease, forged)
+                .await
+                .is_err()
+        );
+        // The second floor's group has not been dispatched. All changes,
+        // including the first floor and child status, must roll back.
+        let mut before = vec![];
+        for scope in &scopes {
+            before.push(b.inspect(scope).await.unwrap().unwrap());
+        }
+        assert!(
+            a.settle_cancelled_child_model(&lease, cancellation.clone())
+                .await
+                .is_err()
+        );
+        for (scope, before) in scopes.iter().zip(&before) {
+            assert_eq!(&b.inspect(scope).await.unwrap().unwrap(), before);
+        }
+        assert_eq!(
+            b.attached_recovery_child(&root_id, &ctx.run_id)
+                .await
+                .unwrap()
+                .status,
+            "paused"
+        );
+        assert!(matches!(
+            state.claim(&delayed.unwrap()).await.unwrap(),
+            BudgetClaim::Dispatch
+        ));
+        let foreign = b
+            .acquire_lease(
+                format!("{prefix}-foreign"),
+                "other".into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        assert!(
+            b.settle_cancelled_child_model(&foreign, cancellation.clone())
+                .await
+                .is_err()
+        );
+        let mut wrong = cancellation.clone();
+        if let ModelReconciliationResult::Completed { response } = &mut wrong.receipt.result {
+            response.input_tokens = 4;
+        }
+        assert!(b.settle_cancelled_child_model(&lease, wrong).await.is_err());
+        a.settle_cancelled_child_model(&lease, cancellation.clone())
+            .await
+            .unwrap();
+        let mut settled = vec![];
+        for scope in &scopes {
+            let s = b.inspect(scope).await.unwrap().unwrap();
+            assert_eq!(s.used.model_calls, 1);
+            assert_eq!(s.used.child_calls, 1);
+            assert_eq!(s.used.input_tokens, 3);
+            assert_eq!(s.used.output_tokens, 2);
+            assert_eq!(s.reserved, BudgetCost::default());
+            let page = b
+                .budget_operation_page(scope.clone(), String::new(), 64)
+                .await
+                .unwrap();
+            let ops = page["operations"].as_array().unwrap();
+            let value = ops.iter().find(|v| v["id"] == model).unwrap();
+            assert_eq!(value["recovery_usage"], json!([3, 2]));
+            assert!(value.get("fingerprint").is_none());
+            assert!(!page.to_string().contains("observed"));
+            let one = b
+                .budget_operation_page(scope.clone(), String::new(), 1)
+                .await
+                .unwrap();
+            assert_eq!(one["operations"].as_array().unwrap().len(), 1);
+            assert!(one["next"].is_string());
+            settled.push(s);
+        }
+        assert_eq!(
+            b.attached_recovery_child(&root_id, &ctx.run_id)
+                .await
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        b.settle_cancelled_child_model(&lease, cancellation.clone())
+            .await
+            .unwrap();
+        for (scope, expected) in scopes.iter().zip(&settled) {
+            assert_eq!(&a.inspect(scope).await.unwrap().unwrap(), expected);
+        }
+        let page = b.budget_page("", 1).await.unwrap();
+        assert_eq!(page.ledgers.len(), 1);
+        assert!(page.next.is_some());
+        a.release_lease(&lease).await.unwrap();
+        assert!(
+            b.settle_cancelled_child_model(&lease, cancellation)
+                .await
+                .is_err()
+        );
+        b.release_lease(&foreign).await.unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL native database"]
+    async fn postgres_cancelled_model() {
+        model_contract(&std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").unwrap()).await;
+    }
+    #[tokio::test]
+    #[ignore = "requires disposable MySQL native database"]
+    async fn mysql_cancelled_model() {
+        model_contract(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
     }
 }

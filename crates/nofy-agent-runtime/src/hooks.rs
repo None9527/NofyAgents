@@ -3,7 +3,7 @@
 //! events themselves. Producers own their durable emission boundaries.
 mod emission;
 mod factory;
-mod journal;
+pub(crate) mod journal;
 pub mod primitive;
 pub mod progress;
 pub use factory::HookFactory;

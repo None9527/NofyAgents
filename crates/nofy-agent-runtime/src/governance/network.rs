@@ -462,3 +462,281 @@ pub(crate) async fn amend_in_tx(
     let transition = engine::amend(root.summary, &before, &limits, command, now)?;
     write_transition(core, tx, scope, command, root.cursor, &transition).await
 }
+
+/// Locate both original model and group claims, then take floor locks in one
+/// deterministic order. All floors plus the outer child-control state are
+/// committed by the caller's native transaction.
+pub(crate) async fn settle_cancelled_task_in_tx(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    root_id: &str,
+    proof: &ModelReconciliation,
+    group: &str,
+    group_receipt: &crate::composition::ChildGroupReceipt,
+    now: u64,
+) -> Result<(), Error> {
+    let ticket = &proof.ticket;
+    let model = if ticket.request.generation == 0 {
+        serde_json::to_string(&(&ticket.request.operation_id, ticket.attempt))
+    } else {
+        serde_json::to_string(&(
+            &ticket.request.operation_id,
+            ticket.attempt,
+            ticket.request.generation,
+        ))
+    }
+    .map_err(|_| invalid("cancelled model operation encoding"))?;
+    if model == group {
+        return Err(invalid("cancelled model and child operation IDs collide"));
+    }
+    let stmt=core.query(
+        "SELECT b.original_key,o.original_id,o.operation_hash FROM nofy_runtime_budget_operations_v1 o JOIN nofy_runtime_budget_roots_v1 b ON b.key_hash=o.root_hash WHERE (b.original_key::jsonb->>'root_run_id')=$1 AND o.operation_hash IN($2,$3) LIMIT 8193",
+        "SELECT b.original_key,o.original_id,o.operation_hash FROM nofy_runtime_budget_operations_v1 o JOIN nofy_runtime_budget_roots_v1 b ON b.key_hash=o.root_hash WHERE BINARY JSON_UNQUOTE(JSON_EXTRACT(b.original_key,'$.root_run_id'))=BINARY ? AND o.operation_hash IN(?,?) LIMIT 8193");
+    let rows = sqlx::query(stmt)
+        .bind(root_id)
+        .bind(digest_key(&model))
+        .bind(digest_key(group))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    if rows.len() > 8192 {
+        return Err(invalid("cancelled task claim page exceeds capacity"));
+    }
+    let mut claimed = std::collections::BTreeMap::<BudgetScope, Vec<(String, bool)>>::new();
+    let mut models = 0usize;
+    for row in rows {
+        let key: String = row.try_get("original_key").map_err(db_error)?;
+        let scope: BudgetScope = decode(&key)?;
+        let id: String = row.try_get("original_id").map_err(db_error)?;
+        let h: String = row.try_get("operation_hash").map_err(db_error)?;
+        if scope.root_run_id != root_id
+            || scope.key() != key
+            || digest_key(&id) != h
+            || id != model && id != group
+        {
+            return Err(invalid("cancelled task budget identity changed"));
+        }
+        let is_model = id == model;
+        models += usize::from(is_model);
+        claimed.entry(scope).or_default().push((id, is_model));
+    }
+    if models == 0 {
+        return Err(invalid("cancelled attached task lost its budget claim"));
+    }
+    for (scope, mut ops) in claimed {
+        // Preserve model-before-group ordering inside each original floor.
+        ops.sort_by_key(|x| !x.1);
+        for (id, is_model) in ops {
+            let floor = locked_root(core, tx, &scope)
+                .await?
+                .ok_or_else(|| invalid("missing budget root"))?;
+            let op = operation(core, tx, &scope, &id)
+                .await?
+                .ok_or_else(|| invalid("missing budget operation"))?;
+            if let Some(transition) = engine::cancelled_task_transition(
+                floor.summary,
+                op,
+                proof,
+                group_receipt,
+                is_model,
+                now,
+            )? {
+                write_transition(core, tx, &scope, &id, floor.cursor, &transition).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exact budget reservations for one Hook primitive. All original floor
+/// locks are acquired in canonical scope order before observing or settling.
+pub(crate) async fn inspect_primitive_in_tx(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    scopes: &[BudgetScope],
+    id: &str,
+    fingerprint: &str,
+) -> Result<PrimitiveState, Error> {
+    if scopes.len() > 256 {
+        return Err(invalid("Hook primitive floor capacity exceeded"));
+    }
+    let mut ordered = scopes.to_vec();
+    ordered.sort();
+    ordered.dedup();
+    let mut operations = Vec::with_capacity(ordered.len());
+    for scope in &ordered {
+        locked_root(core, tx, scope)
+            .await?
+            .ok_or_else(|| invalid("Hook original budget missing"))?;
+        operations.push(operation(core, tx, scope, id).await?);
+    }
+    engine::inspect_primitive_operations(&operations, id, fingerprint)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_primitive_in_tx(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    scopes: &[BudgetScope],
+    id: &str,
+    fingerprint: &str,
+    receipt: &BudgetReceipt,
+    operator: bool,
+    now: u64,
+) -> Result<(), Error> {
+    let observed = inspect_primitive_in_tx(core, tx, scopes, id, fingerprint).await?;
+    engine::authorize_primitive_settlement(observed, scopes.is_empty(), receipt, operator)?;
+    let mut ordered = scopes.to_vec();
+    ordered.sort();
+    ordered.dedup();
+    for scope in &ordered {
+        let floor = locked_root(core, tx, scope)
+            .await?
+            .ok_or_else(|| invalid("Hook budget missing"))?;
+        let op = operation(core, tx, scope, id)
+            .await?
+            .ok_or_else(|| invalid("Hook reservation missing"))?;
+        let transition =
+            engine::settle_primitive_transition(floor.summary, op, scope, receipt, operator, now)?;
+        write_transition(core, tx, scope, id, floor.cursor, &transition).await?;
+    }
+    Ok(())
+}
+
+impl NetworkRuntimeCore {
+    pub async fn budget_page(
+        &self,
+        after: &str,
+        limit: usize,
+    ) -> Result<crate::runtime_contract::BudgetPage, Error> {
+        if !(1..=64).contains(&limit) || after.len() > 512 * 1024 {
+            return Err(Error::Composition("invalid budget page bounds".into()));
+        }
+        let mut tx = self.begin().await?;
+        let stmt=self.query("SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE original_key COLLATE \"C\">$1 ORDER BY original_key COLLATE \"C\" LIMIT $2","SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE BINARY original_key>BINARY ? ORDER BY BINARY original_key LIMIT ?");
+        let rows = sqlx::query(stmt)
+            .bind(after)
+            .bind((limit + 1) as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let more = rows.len() > limit;
+        let mut ledgers = vec![];
+        let mut next = None;
+        for row in rows.into_iter().take(limit) {
+            let key: String = row.try_get("original_key").map_err(db_error)?;
+            let value: BudgetSummary =
+                decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
+            if value.version != 1 || value.spec.scope.key() != key {
+                return Err(invalid("stored budget identity changed"));
+            }
+            next = Some(key);
+            ledgers.push(value);
+        }
+        tx.commit().await?;
+        Ok(crate::runtime_contract::BudgetPage {
+            protocol: "nofy.budget-page/v1",
+            ledgers,
+            next: if more { next } else { None },
+        })
+    }
+    pub async fn budget_operation_page(
+        &self,
+        scope: BudgetScope,
+        after: String,
+        limit: usize,
+    ) -> Result<Value, Error> {
+        if !(1..=64).contains(&limit) || after.len() > 512 * 1024 {
+            return Err(Error::Composition(
+                "invalid budget operation page bounds".into(),
+            ));
+        }
+        let mut tx = self.begin().await?;
+        let summary = locked_root(self, &mut tx, &scope).await?.map(|r| r.summary);
+        let key = digest_key(&scope.key());
+        let blocked = summary.as_ref().is_some_and(|s| s.blocked.is_some());
+        // Project numeric facts in SQL; never transfer original model output,
+        // tool arguments, or operator evidence payload into this view.
+        let stmt=self.query(
+            "SELECT original_id,operation_hash,jsonb_build_object('reserve',payload::jsonb #> '{request,reserve}','activity',payload::jsonb #> '{request,activity}','dispatched',COALESCE(payload::jsonb->'dispatched','false'::jsonb),'fingerprint',payload::jsonb #> '{request,fingerprint}','used',payload::jsonb #> '{receipt,used}','outcome',payload::jsonb #> '{receipt,value,outcome}','accounting',payload::jsonb #> '{receipt,value,accounting}','transport_timing',payload::jsonb #> '{receipt,value,transport_timing}','response_input',payload::jsonb #> '{receipt,value,response,input_tokens}','response_output',payload::jsonb #> '{receipt,value,response,output_tokens}')::text AS projection FROM nofy_runtime_budget_operations_v1 WHERE root_hash=$1 AND original_id COLLATE \"C\">$2 ORDER BY original_id COLLATE \"C\" LIMIT $3",
+            "SELECT original_id,operation_hash,CAST(JSON_OBJECT('reserve',JSON_EXTRACT(payload,'$.request.reserve'),'activity',JSON_EXTRACT(payload,'$.request.activity'),'dispatched',COALESCE(JSON_EXTRACT(payload,'$.dispatched'),CAST('false' AS JSON)),'fingerprint',JSON_EXTRACT(payload,'$.request.fingerprint'),'used',JSON_EXTRACT(payload,'$.receipt.used'),'outcome',JSON_EXTRACT(payload,'$.receipt.value.outcome'),'accounting',JSON_EXTRACT(payload,'$.receipt.value.accounting'),'transport_timing',JSON_EXTRACT(payload,'$.receipt.value.transport_timing'),'response_input',JSON_EXTRACT(payload,'$.receipt.value.response.input_tokens'),'response_output',JSON_EXTRACT(payload,'$.receipt.value.response.output_tokens')) AS CHAR CHARACTER SET utf8mb4) AS projection FROM nofy_runtime_budget_operations_v1 WHERE root_hash=? AND BINARY original_id>BINARY ? ORDER BY BINARY original_id LIMIT ?");
+        let rows = sqlx::query(stmt)
+            .bind(&key)
+            .bind(after)
+            .bind((limit + 1) as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let mut operations = Vec::new();
+        let mut next = None;
+        let more = rows.len() > limit;
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        for row in rows.into_iter().take(limit) {
+            let id: String = row.try_get("original_id").map_err(db_error)?;
+            if row
+                .try_get::<String, _>("operation_hash")
+                .map_err(db_error)?
+                != digest_key(&id)
+                || summary.is_none()
+            {
+                return Err(invalid("budget operation identity changed"));
+            }
+            let projection: String = row.try_get("projection").map_err(db_error)?;
+            let mut op: serde_json::Map<String, Value> = decode(&projection)?;
+            let fingerprint = op.remove("fingerprint");
+            let denied = if blocked {
+                let stmt=self.query("SELECT 1::bigint FROM nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND payload::jsonb->>'operation_id'=$2 AND (payload::jsonb->>'kind')='settled' AND (payload::jsonb->'denial') IS NOT NULL AND (payload::jsonb->'denial')<>'null'::jsonb LIMIT 1","SELECT CAST(1 AS SIGNED) FROM nofy_runtime_budget_events_v1 WHERE root_hash=? AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.operation_id'))=BINARY ? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind'))='settled' AND JSON_EXTRACT(payload,'$.denial') IS NOT NULL AND JSON_TYPE(JSON_EXTRACT(payload,'$.denial'))<>'NULL' LIMIT 1");
+                sqlx::query_scalar::<_, i64>(stmt)
+                    .bind(&key)
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?
+                    .is_some()
+            } else {
+                false
+            };
+            op.insert("settlement_denied".into(), Value::Bool(denied));
+            let calls = op
+                .get("reserve")
+                .and_then(|v| v.get("model_calls"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if calls > 0
+                && (op.get("outcome").and_then(Value::as_str) == Some("completed")
+                    || matches!(
+                        op.get("accounting").and_then(Value::as_str),
+                        Some("reconciled_after_cancel" | "reconciled_provider_usage")
+                    ))
+            {
+                let usage = self
+                    .recovered_model_usage_in_tx(
+                        &mut tx,
+                        &scope.root_run_id,
+                        &id,
+                        fingerprint.as_ref().and_then(Value::as_str),
+                    )
+                    .await?;
+                op.insert("recovery_usage".into(), usage);
+            }
+            op.insert("id".into(), Value::String(id.clone()));
+            let size = encode(&op)?.len();
+            if size > 8 * 1024 * 1024 {
+                return Err(invalid(
+                    "budget operation projection exceeds response bound",
+                ));
+            }
+            bytes = bytes.saturating_add(size);
+            if bytes > 8 * 1024 * 1024 {
+                truncated = true;
+                break;
+            }
+            next = Some(id);
+            operations.push(op);
+        }
+        tx.commit().await?;
+        Ok(
+            serde_json::json!({"protocol":"nofy.budget-operations/v1","summary":summary,"operations":operations,"next":if more||truncated{next}else{None}}),
+        )
+    }
+}

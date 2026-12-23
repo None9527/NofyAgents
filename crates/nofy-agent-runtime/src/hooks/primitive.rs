@@ -1,14 +1,16 @@
 //! Native primitive Hook receipts share the original tool and budget boundary.
 use super::EventDeclaration;
 use super::{HookBus, HookDecision, HookEvent, HookRegistration};
-#[cfg(any(feature = "sqlite", feature = "workflow"))]
+#[cfg(any(feature = "sqlite", feature = "workflow", feature = "network-storage"))]
 use crate::RunState;
 use crate::{Error, RunContext, ToolCall};
 use nofy_tool::runtime::{ToolDispatch, ToolError, TypedToolOutput};
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "sqlite", feature = "workflow"))]
+#[cfg(any(feature = "sqlite", feature = "workflow", feature = "network-storage"))]
 use sha2::{Digest, Sha256};
 
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) mod frame;
 #[cfg(feature = "sqlite")]
 mod storage;
 #[cfg(feature = "sqlite")]
@@ -82,11 +84,11 @@ pub struct HookRecoveryPage {
 pub(crate) fn checkpoint(error: impl std::fmt::Display) -> Error {
     Error::Checkpoint(error.to_string())
 }
-fn digest_id(value: &str) -> bool {
+pub(crate) fn digest_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-#[cfg(any(feature = "sqlite", feature = "workflow"))]
+#[cfg(any(feature = "sqlite", feature = "workflow", feature = "network-storage"))]
 pub(crate) fn parent_fingerprint(state: &RunState, event: &HookEvent) -> Result<String, Error> {
     let (_, _, _, _, operation): (String, String, crate::registry::ModuleRef, String, String) =
         serde_json::from_str(&event.id).map_err(checkpoint)?;
@@ -178,7 +180,7 @@ pub(crate) async fn reconciled(context: &RunContext) -> Result<Option<String>, E
     Ok(None)
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn check_decision(
     declaration: &EventDeclaration,
     decision: &HookDecision,

@@ -84,6 +84,8 @@ pub async fn await_resource<T>(
 }
 #[cfg(feature = "network-storage")]
 pub(crate) mod network;
+#[cfg(feature = "network-storage")]
+pub(crate) use engine::PrimitiveState;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 pub use memory::InMemoryBudgetStore;

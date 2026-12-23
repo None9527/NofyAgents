@@ -1,9 +1,6 @@
 # Runtime storage authority: backend migration plan
 
-Status: the validated read ports, leased execution-state contract and the
-major SQLite authority command families are implemented. SQLite remains the
-only durable Runtime implementation; network Eval storage is separate and does
-not imply network Runtime support.
+Status: SQLite, PostgreSQL and MySQL implement the complete typed RuntimeAuthorityPort. The native adapters execute the shared Supervisor through RuntimeHandle in real-service tests; SQLite remains the only supported production Host storage until matching admission, maintenance, selection and acceptance are complete. Network Eval storage is separate.
 
 ## Boundary discovered in source
 
@@ -81,10 +78,13 @@ publishes observer notifications. Dropping any is a semantic change.
 - Native plain Program run/job/mailbox/child/event commands, non-session
   managed admission/action settlement, and root/thread approvals now use
   native transactions. Runtime ports are incomplete; no network Host yet.
-- Remaining: native sessions, background ownership/work, administrative and
-  effect recovery, complete queries/notifications, portable maintenance,
-  backend selection, and full real-backend acceptance. Do not confuse
-  the local authority cutover with completion of Storage Runtime 1.0.
+- Native session/work, administrative sealing, tool/model/Hook recovery,
+  compound budget amendment, bounded governance queries and commit-only
+  notification hints are implemented. Real dual-engine tests include
+  shared-Supervisor execution through RuntimeHandle.
+- Remaining: portable maintenance and declaration admission, backend
+  selection and full real-backend Host acceptance. Do not confuse adapter
+  parity with completion of Storage Runtime 1.0.
 
 ## Implementation order
 

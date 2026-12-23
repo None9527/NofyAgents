@@ -1,6 +1,5 @@
-//! PostgreSQL/MySQL native lease, checkpoint and budget substrate. This is not yet a
-//! complete RuntimeAuthority: no Host may select it until run/session/command and compound budget governance,
-//! compound commands, maintenance and the shared acceptance suite are present.
+//! PostgreSQL/MySQL native RuntimeAuthority. Host assembly remains gated on
+//! matching admission, maintenance and the full backend acceptance suite.
 use crate::{Checkpoint, Checkpointer, Error, lease::Lease};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -11,13 +10,17 @@ mod approval;
 mod budget;
 mod events;
 mod execution;
+mod hook;
 mod mailbox;
 mod managed;
+mod observe;
 mod queries;
 mod recovery;
 mod retention;
 mod schema;
 mod session;
+#[cfg(test)]
+mod test_fixture;
 mod transaction;
 mod work;
 pub(crate) use transaction::NativeTransaction;
@@ -106,6 +109,7 @@ pub struct NetworkRuntimeCore {
     pub(crate) pool: AnyPool,
     pub(crate) dialect: NetworkDialect,
     identity: String,
+    observer: std::sync::Arc<observe::Observer>,
 }
 
 #[derive(Clone)]
@@ -147,6 +151,7 @@ impl NetworkRuntimeCore {
             pool,
             dialect,
             identity: String::new(),
+            observer: std::sync::Arc::new(observe::Observer::new()),
         };
         core.initialize().await?;
         Ok(core)

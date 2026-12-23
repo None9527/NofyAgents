@@ -22,11 +22,7 @@ fn operation(tx: &Transaction<'_>, root: &str, id: &str) -> Result<Option<Operat
         .transpose()
 }
 
-pub(crate) enum PrimitiveState {
-    Undispatched,
-    Uncertain,
-    Recorded(BudgetReceipt),
-}
+pub(crate) use super::engine::PrimitiveState;
 
 /// Observes existing native reservations only; never enrolls or claims work.
 pub(crate) fn inspect_primitive(
@@ -35,59 +31,19 @@ pub(crate) fn inspect_primitive(
     id: &str,
     fingerprint: &str,
 ) -> Result<PrimitiveState, Error> {
-    let mut receipt: Option<BudgetReceipt> = None;
-    let mut claimed = false;
-    let mut missing = false;
+    let mut operations = Vec::with_capacity(scopes.len());
     for scope in scopes {
         let key = scope.key();
         let root = summary(tx, &key)?.ok_or_else(|| invalid("Hook original budget missing"))?;
         if root.version != 1 || root.spec.scope != *scope {
             return Err(invalid("Hook budget identity changed"));
         }
-        let Some(op) = operation(tx, &key, id)? else {
-            missing = true;
-            continue;
-        };
-        if op.request.operation_id != id
-            || op.request.fingerprint != fingerprint
-            || op.request.reserve
-                != (BudgetCost {
-                    tool_calls: 1,
-                    ..Default::default()
-                })
-            || op.request.activity != BudgetActivity::Operation
-            || op.request.unbounded_tokens
-        {
-            return Err(invalid("Hook primitive budget request changed"));
-        }
-        claimed |= op.dispatched;
-        if let Some(recorded) = op.receipt {
-            if recorded.used
-                != (BudgetCost {
-                    tool_calls: 1,
-                    ..Default::default()
-                })
-                || receipt.as_ref().is_some_and(|old| old != &recorded)
-            {
-                return Err(invalid("Hook primitive budget receipts disagree"));
-            }
-            receipt = Some(recorded);
-        }
+        operations.push(operation(tx, &key, id)?);
     }
-    if let Some(receipt) = receipt {
-        if missing {
-            return Err(invalid("Hook receipt lost a reservation floor"));
-        }
-        Ok(PrimitiveState::Recorded(receipt))
-    } else if !missing && claimed {
-        Ok(PrimitiveState::Uncertain)
-    } else {
-        Ok(PrimitiveState::Undispatched)
-    }
+    engine::inspect_primitive_operations(&operations, id, fingerprint)
 }
 
-/// Settles a reported fact under the caller's original root transaction. The
-/// only claim promotion is atomic with its final receipt and grants no IO.
+/// Settles a reported fact under the caller's original root transaction.
 pub(crate) fn settle_primitive(
     tx: &Transaction<'_>,
     scopes: &[BudgetScope],
@@ -97,33 +53,18 @@ pub(crate) fn settle_primitive(
     operator: bool,
     now: u64,
 ) -> Result<(), Error> {
-    match inspect_primitive(tx, scopes, id, fingerprint)? {
-        PrimitiveState::Recorded(old) if old != *receipt => {
-            return Err(invalid("recorded Hook result cannot be replaced"));
-        }
-        PrimitiveState::Recorded(_) => {}
-        PrimitiveState::Uncertain if operator => {}
-        _ if scopes.is_empty() => return Ok(()),
-        _ => return Err(invalid("Hook effect has no original dispatch claim")),
-    }
+    engine::authorize_primitive_settlement(
+        inspect_primitive(tx, scopes, id, fingerprint)?,
+        scopes.is_empty(),
+        receipt,
+        operator,
+    )?;
     for scope in scopes {
         let key = scope.key();
-        let mut op = operation(tx, &key, id)?.ok_or_else(|| invalid("Hook reservation missing"))?;
-        if !op.dispatched {
-            if !operator {
-                return Err(invalid("Hook receipt lacks an original claim"));
-            }
-            op.dispatched = true;
-        }
-        let reservation = BudgetReservation {
-            scope: scope.clone(),
-            request: op.request.clone(),
-        };
+        let op = operation(tx, &key, id)?.ok_or_else(|| invalid("Hook reservation missing"))?;
         let root = summary(tx, &key)?.ok_or_else(|| invalid("Hook budget missing"))?;
-        let mut transition = engine::settle(root, op, &reservation, receipt.clone(), now)?;
-        if operator && let Some(event) = transition.event.as_mut() {
-            event.kind = "reconciled".into();
-        }
+        let transition =
+            engine::settle_primitive_transition(root, op, scope, receipt, operator, now)?;
         write(tx, &key, id, &transition)?;
     }
     Ok(())
@@ -435,73 +376,9 @@ pub(crate) fn settle_cancelled_task(
         for key in keys {
             let op = operation(tx, &key, id)?.ok_or_else(|| invalid("missing budget operation"))?;
             let root = summary(tx, &key)?.ok_or_else(|| invalid("missing budget root"))?;
-            let reservation = BudgetReservation {
-                scope: root.spec.scope.clone(),
-                request: op.request.clone(),
-            };
-            if !op.dispatched {
-                return Err(invalid("cancelled task has no dispatch claim"));
-            }
-            let mut used = op.request.reserve;
-            let value = if is_model {
-                if op.request.activity != BudgetActivity::Operation
-                    || used.model_calls == 0
-                    || op.request.fingerprint != ticket.request.request_fingerprint
-                {
-                    return Err(invalid("cancelled model claim changed"));
-                }
-                if let ModelReconciliationResult::Completed { response } = &proof.result {
-                    used.input_tokens = response.input_tokens;
-                    used.output_tokens = response.output_tokens;
-                }
-                serde_json::to_value(model::CachedModel::Stopped {
-                    reason: "cancelled".into(),
-                    accounting: match &proof.result {
-                        ModelReconciliationResult::Completed { .. } => "reconciled_provider_usage",
-                        ModelReconciliationResult::Failed { .. } => "reserved_upper_bound",
-                    }
-                    .into(),
-                })
-                .map_err(db_error)?
-            } else {
-                if op.request.activity != BudgetActivity::Child
-                    || used
-                        != (BudgetCost {
-                            child_calls: 1,
-                            ..Default::default()
-                        })
-                {
-                    return Err(invalid("cancelled child control claim changed"));
-                }
-                serde_json::to_value(&group_receipt).map_err(db_error)?
-            };
-            let receipt = BudgetReceipt { used, value };
-            if let Some(old) = &op.receipt {
-                // A pre-upgrade transaction may have committed just before its final
-                // acknowledgement. Verify its original receipt and finish the acknowledgement.
-                let legacy = if is_model
-                    && old.value.get("accounting").and_then(Value::as_str)
-                        == Some("reconciled_after_cancel")
-                {
-                    let mut original = receipt.clone();
-                    *original
-                        .value
-                        .get_mut("accounting")
-                        .ok_or_else(|| invalid("missing accounting for cancelled model"))? =
-                        "reconciled_after_cancel".into();
-                    original.used.input_tokens =
-                        used.input_tokens.max(op.request.reserve.input_tokens);
-                    original.used.output_tokens =
-                        used.output_tokens.max(op.request.reserve.output_tokens);
-                    old == &original
-                } else {
-                    false
-                };
-                if old != &receipt && !legacy {
-                    return Err(invalid("cancelled task has a different settlement"));
-                }
-            } else {
-                let transition = engine::settle(root, op, &reservation, receipt, now)?;
+            if let Some(transition) =
+                engine::cancelled_task_transition(root, op, proof, &group_receipt, is_model, now)?
+            {
                 write(tx, &key, id, &transition)?;
             }
         }

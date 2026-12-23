@@ -182,27 +182,38 @@ command and the shared integration suite.
   the first floor was rolled back; a valid retry commits both floors and
   replays without manufacturing another event.
 
-## Next indivisible command group: compound model/Hook recovery and Host acceptance
+## Completed native model, Hook, governance queries and erased authority
 
-The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
-MailboxSender, BudgetStore, ExecutionHistoryReader, ApprovalLifecycle,
-SessionLifecycle and SessionQueries;
-it is not yet a RuntimeAuthority and must not be supplied to the Host.
-
-1. Complete cancelled attached-model and primitive Hook recovery and their
-   coupled ledger/child/checkpoint receipts; original tool evidence and
-   administrative sealing are implemented. Native scope floor locks must be
-   acquired in stable order in one transaction. Do not split a compound
-   effect settlement across independent driver transactions.
-2. Complete RecoveryLifecycle, FencedHookEffects, GovernanceQueries
-   (including evidence-derived numeric model usage), and committed
-   cross-process notification hints. Then implement
-   matching maintenance ownership, retention, backend selection and the full
-   Host acceptance suites.
+- Cancelled attached-model settlement validates the original checkpoint,
+  accepted immutable provider receipt, controller epoch and session ledger
+  root. It locks the original floors in stable order and settles model and
+  child claims together, updating child status in the same transaction.
+  The shared pure ledger engine is used on SQLite and both network engines.
+- Primitive Hook effects share the outer decision/frame codec and the
+  admission/settlement state machine. The native index locates exact
+  effect frames; grant, claim, replay, settlement, gate/recorded/operator
+  evidence and command receipt all use the owning native transaction.
+  A forced outer-checkpoint write failure rolls back ledger updates and the
+  frame on both real databases. Undispatched and unmetered recovery are
+  distinguished from uncertain external effects.
+- Governance queries retrieve bounded safe projections; model-usage
+  recovery comes from the original accepted evidence ticket, not arbitrary
+  provider output or inferred usage.
+- Both native adapters now implement the complete RuntimeAuthorityPort and
+  can be erased into the same RuntimeHandle used by the shared Supervisor.
+  Workspace and root observation hints are emitted only after a successful
+  local commit; token streams do not invalidate workspace lists and stable
+  replay does not notify. Independent pools/processes must poll committed
+  cursors; local hints are not distributed consensus.
+- WSL PostgreSQL 18.7/MySQL 8.4.13: all 13 native integration scenarios and
+  10 targeted native library cases passed, including real provider-evidence
+  recovery, injected Hook rollback, native notifications and actual
+  shared-Supervisor model execution through the erased handle. This does
+  not establish Host assembly or the complete release gate.
 
 ## Finish before selecting the new backend
 
-1. Native job/session/work/approval/effect/recovery compound transactions.
+1. Native job/session/work/approval/effect/recovery compound transactions: implemented and validated on the local native adapter. The release still requires end-to-end Host parity.
 2. Retention inspection and native maintenance capability, with equivalent
    admission/retirement/activation guarantees. SQLite physical file backup
    does not define the network maintenance API.
@@ -212,3 +223,34 @@ it is not yet a RuntimeAuthority and must not be supplied to the Host.
    processes, database-clock expiration, lost commit acknowledgements,
    session/job ordering and immutable receipts. Verify PG17, MySQL8.4 and
    SQLite; the substrate-only tests are not this release gate.
+
+### Native Host maintenance design boundary
+
+The next cut must not create a second SQLite runtime behind a network Host.
+Keep the abstract RuntimeHandle and a separately selected maintenance
+capability. SQLite file placement, local copy and transfer remain SQLite-only.
+A fresh network authority requires explicit selection; unsupported migration
+and transfer must return an explicit error. No fallback to a local database.
+
+First share the retained-declaration decoder and bounded coverage contract;
+the native read adapter scans its own consistent snapshot, with row, byte
+and time limits and original source identities. Opaque compositions are
+conservative failures for deletion, not evidence of absence. The inspection
+is observational and grants no permission to retire objects.
+
+Next establish a native durable admission marker and bind it to the same
+deployment/catalog identity. Configuration-bearing mutations validate through
+the same loader admission policy and hold an appropriate commit fence through
+SQL commit. Original receipts/control and inherited auxiliary checkpoints must
+not acquire a new business admission or strand recovery on a missing resource.
+Unknown provenance must fail closed. A native retention cut and retirement
+must exclude eligible declaration commits using the same authority; a local
+file lock alone cannot protect an independently connected database writer.
+
+Network Runtime V1 permits one active scheduler per authority. Independent
+connections may observe or submit through the authorized authority. Do not
+claim cross-host scheduler takeover, shared loader caches, or relocation until
+durable ownership and fencing tests exist. Local file transfer/restore APIs
+cannot be used as remote database maintenance. The native Host startup gate
+will test authority binding, accidental SQLite fallback, stale/foreign
+admission and consistent retention proof before enabling execution.

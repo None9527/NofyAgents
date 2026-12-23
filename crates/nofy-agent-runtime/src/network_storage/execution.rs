@@ -1,6 +1,5 @@
 //! Native run, thread, and plain Program-job transactions. These are the
-//! shared building blocks for managed admission/session/command transactions;
-//! this partial adapter is deliberately not a RuntimeAuthority yet.
+//! shared building blocks for managed admission/session/command transactions.
 use super::*;
 use crate::{
     RunOutcome,
@@ -1016,7 +1015,7 @@ impl NetworkRuntimeCore {
         row.map(|r| decode_child(&r, root, Some(child))).transpose()
     }
 
-    async fn write_child(
+    pub(super) async fn write_child(
         &self,
         tx: &mut NativeTransaction<'_>,
         value: &ChildRunRecord,
