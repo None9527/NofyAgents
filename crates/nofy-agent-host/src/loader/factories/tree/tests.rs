@@ -167,12 +167,13 @@ fn boundary_valid_counts_are_accepted_without_dependency_io() {
 
 #[test]
 fn exact_wire_boundary_uses_encoded_bytes_not_raw_argument_lengths() {
+    let dir = nofy_test_support::canonical_tempdir().unwrap();
     let mut profile = process_tree::Bootstrap {
         parent_pid: 1,
-        program: "/usr/bin/true".into(),
+        program: dir.path().join("program"),
         arguments: vec!["a".repeat(4096); 15],
         environment: BTreeMap::new(),
-        cwd: "/".into(),
+        cwd: dir.path().to_path_buf(),
         sandbox: None,
         session: None,
     };

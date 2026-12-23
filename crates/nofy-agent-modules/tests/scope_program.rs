@@ -144,29 +144,14 @@ async fn artifact_rules_filter_and_admit_without_builtin_tool_vocabulary() {
             .names(),
         vec!["read_file", "run_process"]
     );
-    // The scope's path grammar is lexical and POSIX: `normalize` in
-    // `scope_program/engine.rs` rejects a drive prefix, so on Windows no path
-    // argument is ever inside the working directory and the grants that allow a
-    // path cannot hold. That is the product's gap, not the fixture's; the cases that
-    // expect a path to be allowed are skipped there, out loud.
-    let paths_resolve = !cfg!(windows);
-    if !paths_resolve {
-        nofy_test_support::skip(
-            "scope path grants on a drive path",
-            "scope_program engine `normalize` rejects Component::Prefix, so Windows host paths never match; the cases that expect a path to be allowed are skipped",
-        );
-    }
     for (call, allowed) in [
-        (
-            call("read_file", json!({"path":"src/main.rs"})),
-            paths_resolve,
-        ),
+        (call("read_file", json!({"path":"src/main.rs"})), true),
         (
             call(
                 "read_file",
                 json!({"path":format!("{}/src/main.rs", workspace())}),
             ),
-            paths_resolve,
+            true,
         ),
         (call("read_file", json!({"path":"src/../../secret"})), false),
         (

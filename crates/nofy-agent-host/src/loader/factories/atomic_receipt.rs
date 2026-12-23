@@ -28,7 +28,7 @@ pub(super) fn not_started() -> ToolError {
 
 pub(super) fn fence(file: &mut File, max_output: usize) -> Evidence {
     if let Err(error) = FileExt::try_lock_exclusive(file) {
-        return if error.kind() == std::io::ErrorKind::WouldBlock {
+        return if nofy_fs::lock_contended(&error) {
             Evidence::Busy
         } else {
             Evidence::Unknown

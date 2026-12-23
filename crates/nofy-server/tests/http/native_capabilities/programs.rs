@@ -8,6 +8,13 @@ pub(super) fn text() -> &'static str {
 fn schema() -> &'static str {
     nofy_test_support::fixture::SCOPE_PARAMETERS_SCHEMA
 }
+fn scope_cwd() -> &'static str {
+    if cfg!(windows) {
+        "C:/declared/workspace"
+    } else {
+        "/declared/workspace"
+    }
+}
 fn parameters() -> Value {
     json!({"grants":{
         "workspace-read":{"tools":["inspect","lookup"],"path":{"argument":"file_path","glob":"src/**"}},
@@ -26,7 +33,7 @@ pub(super) fn resolved(source: &str) -> Program {
     };
     serde_json::from_value(
         json!({"source":source,"artifact_digest":bundle.digest().unwrap(),
-        "cwd":"/declared/workspace","parameters":parameters(),"limits":{}}),
+        "cwd":scope_cwd(),"parameters":parameters(),"limits":{}}),
     )
     .unwrap()
 }
@@ -52,5 +59,5 @@ pub(super) fn attach(system: &mut Value, source: &str) {
     modules.push(json!({"reference":{"id":"scope","version":"1"},"factory":"resource.scope_program",
         "dependencies":{"artifact":{"id":"scope-code","version":"1"}},
         "config":{"source":{"kind":"artifact","entries":["scope.rhai"],"parameters_schema":"parameters.json"},
-            "cwd":"/declared/workspace","parameters":parameters()}}));
+            "cwd":scope_cwd(),"parameters":parameters()}}));
 }

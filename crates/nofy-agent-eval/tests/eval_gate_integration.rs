@@ -1853,7 +1853,7 @@ async fn test_7_sandbox_verifier_real_execution_and_readonly_tamper_rejection() 
             "cases": [
                 {
                     "id": "tamper-case",
-                    "input": "TAMPER:{{workspace}}/tests/spec.txt",
+                    "input": "TAMPER:{{workspace}}/tests/spec.txt".replace('/', std::path::MAIN_SEPARATOR_STR),
                     "workspace": {
                         "files": { "answer.txt": "42\n" },
                         "archive_tar_gz_base64": archive_b64,
@@ -3159,7 +3159,7 @@ async fn test_13_effect_approval_policy_floor_auto_approve_human_reject_and_fail
             "cases": [
                 {
                     "id": "effect-ok",
-                    "input": "WRITE:{{workspace}}/result.txt",
+                    "input": "WRITE:{{workspace}}/result.txt".replace('/', std::path::MAIN_SEPARATOR_STR),
                     "workspace": {
                         "files": { "keep.txt": "safe" },
                         "readonly_paths": ["keep.txt"]
@@ -3259,7 +3259,7 @@ async fn test_13_effect_approval_policy_floor_auto_approve_human_reject_and_fail
             "approval_policy": "fail_on_pause",
             "cases": [{
                 "id": "effect-paused",
-                "input": "WRITE:{{workspace}}/blocked.txt",
+                "input": "WRITE:{{workspace}}/blocked.txt".replace('/', std::path::MAIN_SEPARATOR_STR),
                 "workspace": {
                     "files": { "keep.txt": "safe" },
                     "readonly_paths": ["keep.txt"]
@@ -3294,7 +3294,7 @@ async fn test_13_effect_approval_policy_floor_auto_approve_human_reject_and_fail
             "cases": [{
                 "id": "effect-override-paused",
                 "approval_policy": "fail_on_pause",
-                "input": "WRITE:{{workspace}}/blocked2.txt",
+                "input": "WRITE:{{workspace}}/blocked2.txt".replace('/', std::path::MAIN_SEPARATOR_STR),
                 "workspace": {
                     "files": { "keep.txt": "safe" },
                     "readonly_paths": ["keep.txt"]

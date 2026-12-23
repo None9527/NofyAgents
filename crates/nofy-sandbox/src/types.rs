@@ -628,6 +628,26 @@ pub struct SandboxSpec {
     pub directories: Vec<(String, DirectoryGrant)>,
 }
 
+// Host paths and sandbox guest names are different namespaces. Preserve
+// valid Unix filenames containing a literal backslash, while refusing
+// ambiguous or device-prefixed Windows host paths.
+fn host_absolute(path: &Path) -> bool {
+    match nofy_fs::path::Syntax::HOST {
+        nofy_fs::path::Syntax::Posix => {
+            path.is_absolute()
+                && path
+                    .to_str()
+                    .is_some_and(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
+                && path
+                    .components()
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        }
+        nofy_fs::path::Syntax::Windows => {
+            nofy_fs::path::check_normalized_absolute(path, 4096).is_ok()
+        }
+    }
+}
+
 impl SandboxSpec {
     pub fn validate(&self) -> Result<()> {
         if !self.private_root.is_absolute()
@@ -669,14 +689,7 @@ impl SandboxSpec {
             RuntimeSpec::Local { paths } => validate_local_mounts(paths, &self.private_root)?,
         }
         for path in sources {
-            if !path.is_absolute()
-                || path
-                    .components()
-                    .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-                || path
-                    .to_str()
-                    .is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control))
-            {
+            if !host_absolute(path) {
                 return Err(SandboxError::Invalid("noncanonical guest source".into()));
             }
         }
@@ -768,16 +781,38 @@ impl Bootstrap {
         if let Some(session) = &self.session {
             session.validate()?;
         }
-        let path_ok = |p: &Path| {
-            p.is_absolute()
-                && p.to_str()
-                    .is_some_and(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
-                && p.components()
-                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        // Guest image paths are POSIX even when this declaration is assembled
+        // on another OS. Local programs and unsandboxed commands name host paths.
+        let host_path_ok = host_absolute;
+        let host_cwd_ok = |p: &Path| {
+            host_path_ok(p)
+                || (p.is_absolute()
+                    && p.parent().is_none()
+                    && host_path_ok(&p.join("nofy-root-check")))
+        };
+        let guest_path_ok = |p: &Path| {
+            p.to_str().is_some_and(|s| {
+                s.starts_with('/')
+                    && s.len() <= 4096
+                    && !s.chars().any(char::is_control)
+                    && !s.split('/').any(|part| part == "..")
+            })
+        };
+        let program_ok = match &self.sandbox {
+            Some(SandboxSpec {
+                runtime: RuntimeSpec::Image { .. },
+                ..
+            }) => guest_path_ok(&self.program),
+            _ => host_path_ok(&self.program),
+        };
+        let cwd_ok = if self.sandbox.is_some() {
+            guest_path_ok(&self.cwd)
+        } else {
+            host_cwd_ok(&self.cwd)
         };
         if self.parent_pid == 0
-            || !path_ok(&self.program)
-            || !path_ok(&self.cwd)
+            || !program_ok
+            || !cwd_ok
             || self.arguments.len() > 128
             || self
                 .arguments
@@ -1003,4 +1038,60 @@ fn opened_dependency_is_pinned_and_aliases_cannot_expose_private_state() {
         .open(private.path())
         .is_err()
     );
+}
+
+#[cfg(test)]
+mod bootstrap_path_tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_checks_host_sources_and_guest_names_in_their_own_grammar() {
+        let temp = tempfile::tempdir().unwrap();
+        let private_root = temp.path().canonicalize().unwrap();
+        let sandbox = SandboxSpec {
+            root: private_root.join("loader").join("scratch").join("job"),
+            artifact: private_root
+                .join("loader")
+                .join("artifacts")
+                .join("trees")
+                .join("artifact"),
+            private_root: private_root.clone(),
+            runtime: RuntimeSpec::Image {
+                path: private_root
+                    .join("loader")
+                    .join("images")
+                    .join("trees")
+                    .join("image"),
+                executable_files: vec!["bin/tool".into()],
+            },
+            directories: vec![],
+        };
+        let mut profile = Bootstrap {
+            parent_pid: 1,
+            program: "/bin/tool".into(),
+            arguments: vec![],
+            environment: BTreeMap::new(),
+            cwd: "/nofy/scratch".into(),
+            sandbox: Some(sandbox),
+            session: None,
+        };
+        profile.validate().unwrap();
+        let valid = profile.clone();
+        profile.program = "relative/program".into();
+        assert!(profile.validate().is_err());
+        profile = valid.clone();
+        profile.cwd = "/nofy/../outside".into();
+        assert!(profile.validate().is_err());
+        profile = valid.clone();
+        profile.sandbox.as_mut().unwrap().root = private_root.join("other");
+        assert!(profile.validate().is_err());
+
+        profile = valid;
+        profile.sandbox = None;
+        profile.program = private_root.join("tool");
+        profile.cwd = private_root.clone();
+        profile.validate().unwrap();
+        profile.program = PathBuf::from("relative/tool");
+        assert!(profile.validate().is_err());
+    }
 }
