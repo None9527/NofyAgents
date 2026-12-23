@@ -505,3 +505,25 @@ impl SqliteStore {
             .await
     }
 }
+
+#[async_trait::async_trait]
+impl crate::events::EventHistoryReader for SqliteStore {
+    async fn read_page(
+        &self,
+        root_run_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<crate::events::EventEnvelope>, Error> {
+        self.events(root_run_id, after, limit).await
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::history::ExecutionHistoryReader for SqliteStore {
+    async fn execution_record(&self, run_id: &str) -> Result<Option<ExecutionRecord>, Error> {
+        SqliteStore::execution_record(self, run_id).await
+    }
+    async fn children(&self, root_run_id: &str) -> Result<Vec<ChildRunRecord>, Error> {
+        SqliteStore::children(self, root_run_id).await
+    }
+}

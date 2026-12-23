@@ -6,6 +6,7 @@ on:
     paths:
       - "crates/nofy-agent-eval/**"
       - "crates/nofy-agent-host/**"
+      - "crates/nofy-agent-runtime/**"
       - "crates/nofy-server/**"
       - "Cargo.lock"
       - ".github/workflows/eval-storage-ci.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "crates/nofy-agent-eval/**"
       - "crates/nofy-agent-host/**"
+      - "crates/nofy-agent-runtime/**"
       - "crates/nofy-server/**"
       - "Cargo.lock"
       - ".github/workflows/eval-storage-ci.yml"
@@ -55,6 +57,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check all backends and server assembly
         run: cargo clippy --locked -p nofy-agent-eval -p nofy-server --all-features --all-targets -- -D warnings
+      - name: Check backend-neutral Runtime API and history contract
+        run: |
+          cargo check --locked -p nofy-agent-runtime --no-default-features
+          cargo test --locked -p nofy-agent-runtime --lib history_contract_tests
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
       - name: Run real PostgreSQL and MySQL contract cases

@@ -83,6 +83,11 @@ impl KernelContext {
         &self.host.store
     }
 
+    /// Durable observation port; the concrete authority remains host-owned.
+    pub fn history(&self) -> &dyn nofy_agent_runtime::history::ExecutionHistoryReader {
+        &self.host.store
+    }
+
     pub fn supervisor(&self) -> &Arc<RunSupervisor> {
         &self.host.supervisor
     }

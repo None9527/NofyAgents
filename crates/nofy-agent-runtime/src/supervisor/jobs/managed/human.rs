@@ -1,6 +1,7 @@
 //! A logical control-tree target selects a frozen graph. Client data never
 //! grants access to an arbitrary checkpoint or a different root's decision.
 use super::*;
+use crate::program::RunSnapshot;
 mod targets;
 use crate::{
     program::ProgramSnapshot,

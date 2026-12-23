@@ -61,6 +61,53 @@ pub struct EventEnvelope {
     pub event: RunEvent,
 }
 
+/// Read committed execution evidence independently of any storage engine.
+/// The caller must already be authorized to observe this root. Cursors are
+/// opaque monotonic positions; gaps are legal (other roots may share a ledger)
+/// but ordering and the root identity must not change across pages.
+#[async_trait::async_trait]
+pub trait EventHistoryReader: Send + Sync {
+    async fn read_page(
+        &self,
+        root_run_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>, Error>;
+}
+
+/// Validate every page at the consumer boundary, so a backend cannot silently
+/// substitute another root, advance backwards, or return a duplicate cursor.
+/// An invalid page is rejected rather than treated as end-of-history.
+pub async fn read_history_page(
+    reader: &dyn EventHistoryReader,
+    root_run_id: &str,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<EventEnvelope>, Error> {
+    if !(1..=1000).contains(&limit) {
+        return Err(Error::Composition(
+            "event page limit must be 1..=1000".into(),
+        ));
+    }
+    let page = reader.read_page(root_run_id, after, limit).await?;
+    if page.len() > limit {
+        return Err(Error::Checkpoint(
+            "event page exceeded requested bound".into(),
+        ));
+    }
+    let mut previous = after;
+    for event in &page {
+        if event.version != 1 || event.scope.root_run_id != root_run_id || event.cursor <= previous
+        {
+            return Err(Error::Checkpoint(
+                "invalid event history lineage, version or cursor".into(),
+            ));
+        }
+        previous = event.cursor;
+    }
+    Ok(page)
+}
+
 #[async_trait::async_trait]
 pub trait EventSink: Send + Sync {
     async fn record(&self, scope: EventScope, event: RunEvent) -> Result<(), Error>;
@@ -183,4 +230,58 @@ pub(crate) async fn publish_event(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod history_contract_tests {
+    use super::*;
+
+    struct Page(Vec<EventEnvelope>);
+    #[async_trait::async_trait]
+    impl EventHistoryReader for Page {
+        async fn read_page(&self, _: &str, _: u64, _: usize) -> Result<Vec<EventEnvelope>, Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn event(root: &str, cursor: u64, version: u32) -> EventEnvelope {
+        EventEnvelope {
+            version,
+            cursor,
+            timestamp_ms: 1,
+            scope: EventScope {
+                root_run_id: root.into(),
+                run_id: root.into(),
+                thread_id: "thread".into(),
+                parent_run_id: None,
+                node_id: None,
+                agent: "agent".into(),
+            },
+            event: RunEvent::RunStarted { resume: false },
+        }
+    }
+
+    #[tokio::test]
+    async fn history_validates_scope_version_order_and_limit_without_requiring_contiguous_ids() {
+        let good = Page(vec![event("root", 4, 1), event("root", 8, 1)]);
+        let page = read_history_page(&good, "root", 2, 2).await.unwrap();
+        assert_eq!(page.iter().map(|e| e.cursor).collect::<Vec<_>>(), [4, 8]);
+        for bad in [
+            Page(vec![event("other", 4, 1)]),
+            Page(vec![event("root", 4, 2)]),
+            Page(vec![event("root", 2, 1)]),
+            Page(vec![event("root", 4, 1), event("root", 4, 1)]),
+            Page(vec![event("root", 8, 1), event("root", 4, 1)]),
+        ] {
+            assert!(read_history_page(&bad, "root", 2, 2).await.is_err());
+        }
+        assert!(read_history_page(&good, "root", 2, 1).await.is_err());
+        assert!(read_history_page(&good, "root", 2, 0).await.is_err());
+        assert!(
+            read_history_page(&Page(vec![]), "root", 8, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

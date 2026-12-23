@@ -21,6 +21,7 @@ pub mod durable;
 pub mod event_program;
 pub mod events;
 pub mod governance;
+pub mod history;
 pub mod hooks;
 mod identity;
 pub mod interjection;

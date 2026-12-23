@@ -1,6 +1,7 @@
 //! Advisory Human waits derived from the original root snapshot and checkpoint.
 //! A view grants no authority; the existing fenced Human command validates it.
 use super::*;
+use crate::program::RunSnapshot;
 use crate::workflow::spec::NodeKind;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

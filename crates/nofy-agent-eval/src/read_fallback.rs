@@ -1,8 +1,5 @@
 use crate::{error::Result, spec::ReadFallback};
-use nofy_agent_runtime::{
-    durable::SqliteStore,
-    events::{EventEnvelope, RunEvent},
-};
+use nofy_agent_runtime::events::{EventEnvelope, EventHistoryReader, RunEvent, read_history_page};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -70,11 +67,15 @@ impl Reads {
     }
 }
 
-pub(super) async fn verify(store: &SqliteStore, root: &str, spec: &ReadFallback) -> Result<bool> {
+pub(super) async fn verify(
+    store: &dyn EventHistoryReader,
+    root: &str,
+    spec: &ReadFallback,
+) -> Result<bool> {
     let mut reads = Reads::default();
     let mut after = 0;
     loop {
-        let page = store.events(root, after, 1000).await?;
+        let page = read_history_page(store, root, after, 1000).await?;
         for env in &page {
             reads.observe(env, root, spec);
             after = env.cursor;

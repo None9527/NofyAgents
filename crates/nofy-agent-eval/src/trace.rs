@@ -13,9 +13,8 @@ use crate::{
 };
 use nofy_agent_runtime::{
     Message, RunOutcome, RunState,
-    durable::SqliteStore,
-    events::{EventEnvelope, RunEvent, RunStatus},
-    supervisor::ExecutionRecord,
+    events::{EventEnvelope, EventHistoryReader, RunEvent, RunStatus, read_history_page},
+    history::ExecutionRecord,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,10 +38,10 @@ pub struct ExtractedTrace {
     pub error_message: Option<String>,
 }
 
-/// Paginate `SqliteStore::events(run_id, after, 1000)` to complete exhaustion and
+/// Paginate committed root history to complete exhaustion and
 /// combine with `ExecutionRecord` to extract exact confirmed metrics.
 pub async fn extract_run_trace(
-    store: &SqliteStore,
+    store: &dyn EventHistoryReader,
     run_id: &str,
     execution: Option<&ExecutionRecord>,
     measured_wall_ms: u64,
@@ -60,7 +59,7 @@ pub async fn extract_run_trace(
     let mut pending_tools = BTreeMap::new();
 
     loop {
-        let page = store.events(run_id, after, EVENT_PAGE_SIZE).await?;
+        let page = read_history_page(store, run_id, after, EVENT_PAGE_SIZE).await?;
         if page.is_empty() {
             break;
         }
@@ -1148,7 +1147,7 @@ mod tests {
     async fn full_cursor_pagination_reads_beyond_5000_events_and_excludes_reserved_upper_bound() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("rt.sqlite");
-        let store = SqliteStore::open(&db_path).unwrap();
+        let store = nofy_agent_runtime::durable::SqliteStore::open(&db_path).unwrap();
         let scope = EventScope {
             root_run_id: "big-run".into(),
             run_id: "big-run".into(),
@@ -1334,7 +1333,7 @@ mod tests {
     async fn runtime_fallback_reserved_upper_bound_and_one_based_steps_are_exact() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("rt_fallback.sqlite");
-        let store = SqliteStore::open(&db_path).unwrap();
+        let store = nofy_agent_runtime::durable::SqliteStore::open(&db_path).unwrap();
         let scope = EventScope {
             root_run_id: "fb-run".into(),
             run_id: "fb-run".into(),

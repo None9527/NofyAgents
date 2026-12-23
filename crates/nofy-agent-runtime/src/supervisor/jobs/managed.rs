@@ -1,6 +1,7 @@
 //! Durable management admission uses the existing job transaction and root
 //! lease. A network request never owns the lifetime of a model/tool execution.
 use super::*;
+use crate::program::RunSnapshot;
 mod abandonment;
 pub(in crate::supervisor) mod actions;
 pub use abandonment::Abandonment;

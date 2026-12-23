@@ -1,6 +1,6 @@
 //! Single-host durable execution and approval. The supervisor owns leases and
 //! binds them to checkpoint transactions; it does not implement another loop.
-use crate::program::{CompiledProgram, ExecutionPlan, RunSnapshot};
+use crate::program::{CompiledProgram, ExecutionPlan};
 mod child_retry;
 mod execution;
 mod permission_mode;
@@ -26,41 +26,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunRecord<S = RunSnapshot> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submission: Option<String>,
-    pub run_id: String,
-    pub thread_id: String,
-    pub snapshot: S,
-    pub composition: String,
-    pub status: String,
-    pub outcome: Option<RunOutcome>,
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_failure: Option<crate::model::ModelFailure>,
-}
-pub type ExecutionRecord = RunRecord<RunSnapshot>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChildRunRecord {
-    pub root_run_id: String,
-    pub parent_run_id: String,
-    pub run_id: String,
-    pub thread_id: String,
-    pub agent_name: String,
-    pub composition: String,
-    pub status: String,
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_ref: Option<crate::registry::ModuleRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-}
+pub use crate::history::{ChildRunRecord, ExecutionRecord, RunRecord};
 
 fn child_key(root: &str, child: &str) -> String {
     serde_json::json!([root, child]).to_string()

@@ -25,10 +25,11 @@ use nofy_agent_host::extension::KernelContext;
 use nofy_agent_runtime::{
     RunOutcome,
     control::{ApplyCommand, ControlError},
+    history::ExecutionRecord,
     mailbox::{InputAddress, MailboxSender},
     registry::{ModuleDefinition, ModuleKind},
     supervisor::{
-        ApprovalRequest, ExecutionRecord,
+        ApprovalRequest,
         jobs::{JobStatus, ManagedRunRequest},
     },
     system::{CompiledSystem, ProgramDefinition, SystemBundle, SystemDocument, content_digest},
@@ -1502,7 +1503,7 @@ impl EvalEngine {
         let measured_wall_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
         let mut trace = extract_run_trace(
-            ctx.store(),
+            ctx.history(),
             &run_id,
             wait_outcome.execution.as_ref(),
             measured_wall_ms,
@@ -1511,11 +1512,11 @@ impl EvalEngine {
 
         if let Some(contract) = &case.assertions.attached_exchange {
             trace.attached_exchange_errors =
-                Some(crate::attached::verify(ctx.store(), &run_id, contract).await?);
+                Some(crate::attached::verify(ctx.history(), &run_id, contract).await?);
         }
         if let Some(contract) = &case.assertions.read_fallback {
             trace.read_fallback_passed =
-                Some(crate::read_fallback::verify(ctx.store(), &run_id, contract).await?);
+                Some(crate::read_fallback::verify(ctx.history(), &run_id, contract).await?);
         }
         let verifier_outcome = if wait_outcome.timed_out {
             None
@@ -1628,7 +1629,7 @@ impl EvalEngine {
             }
 
             let managed = ctx.store().managed_run(run_id).await?;
-            let execution = ctx.store().execution_record(run_id).await?;
+            let execution = ctx.history().execution_record(run_id).await?;
             match managed.as_ref().map(|m| m.status) {
                 Some(
                     JobStatus::Closed
@@ -1710,7 +1711,7 @@ impl EvalEngine {
                 let drain_until = tokio::time::Instant::now() + Duration::from_secs(5);
                 let exec_after = loop {
                     run_watch.borrow_and_update();
-                    let record = ctx.store().execution_record(run_id).await?;
+                    let record = ctx.history().execution_record(run_id).await?;
                     if record.as_ref().is_none_or(|r| {
                         !matches!(r.status.as_str(), "running" | "queued" | "paused")
                     }) {
@@ -1720,7 +1721,7 @@ impl EvalEngine {
                         _ = host_stop.cancelled() => return Err(EvalError::Cancelled),
                         _ = shutdown.cancelled() => return Err(EvalError::Cancelled),
                         _ = self.engine_stop.cancelled() => return Err(EvalError::Cancelled),
-                        _ = tokio::time::sleep_until(drain_until) => break ctx.store().execution_record(run_id).await?,
+                        _ = tokio::time::sleep_until(drain_until) => break ctx.history().execution_record(run_id).await?,
                         changed = run_watch.changed() => if changed.is_err() { break record; },
                     }
                 };
@@ -1865,7 +1866,7 @@ fn baseline_results_cacheable(results: &BTreeMap<String, CaseExecutionResult>) -
 }
 
 async fn cancel_managed_run(ctx: &KernelContext, run_id: &str, command_id: &str) -> Result<()> {
-    let Some(record) = ctx.store().execution_record(run_id).await? else {
+    let Some(record) = ctx.history().execution_record(run_id).await? else {
         let _ = ctx.supervisor().cancel_submitted(run_id).await;
         ctx.wake().notify_one();
         return Ok(());
@@ -2098,7 +2099,7 @@ async fn try_auto_approve_paused_run(
         )));
     }
 
-    let children = ctx.store().children(run_id).await?;
+    let children = ctx.history().children(run_id).await?;
     let mut owned_run_ids: BTreeSet<String> = BTreeSet::from([run_id.to_owned()]);
     for child in &children {
         if child.root_run_id == run_id {
