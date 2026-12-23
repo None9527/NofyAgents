@@ -2,7 +2,7 @@ name: eval-storage-ci
 
 on:
   push:
-    branches: [main, "codex/eval-storage-*"]
+    branches: [main, "ci/eval-storage-*"]
     paths:
       - "crates/nofy-agent-eval/**"
       - "crates/nofy-agent-host/**"
