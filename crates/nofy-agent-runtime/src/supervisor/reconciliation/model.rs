@@ -51,31 +51,9 @@ impl RunSupervisor {
                 checkpoint_key: crate::state::checkpoint_key(root.snapshot.name(), &root.thread_id),
             });
         }
-        let root_id = root.run_id.clone();
-        let target_id = target.to_owned();
-        let child: ChildRunRecord = self
+        let child = self
             .store
-            .transaction(move |tx| {
-                let payload: Option<String> = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_children
-                         WHERE key = ?1 AND root_id = ?2 AND mode = 'attached'",
-                        params![super::super::child_key(&root_id, &target_id), root_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                let child: ChildRunRecord = serde_json::from_str(&payload.ok_or_else(|| {
-                    Error::Checkpoint("model evidence target is not a recorded descendant".into())
-                })?)
-                .map_err(db_error)?;
-                if child.root_run_id != root_id || child.run_id != target_id {
-                    return Err(Error::Checkpoint(
-                        "model evidence child identity changed".into(),
-                    ));
-                }
-                Ok(child)
-            })
+            .attached_recovery_child(&root.run_id, target)
             .await?;
         if child.kind.as_deref().is_some_and(|kind| kind != "agent") {
             return Err(Error::Checkpoint(
@@ -149,28 +127,8 @@ impl RunSupervisor {
                 "model evidence root identity/composition changed".into(),
             ));
         }
-        let root_id = context.run_id.clone();
-        let clock = self.store.clock.clone();
-        let check = lease.clone();
         self.store
-            .transaction(move |tx| {
-                check_lease(tx, &check, clock.now_ms())?;
-                jobs::ensure_thread_open(tx, &check.key)?;
-                let active: Option<String> = tx
-                    .query_row(
-                        "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
-                        [&check.key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                if active.as_deref() != Some(&root_id) {
-                    return Err(Error::Checkpoint(
-                        "model evidence root no longer owns this thread".into(),
-                    ));
-                }
-                Ok(())
-            })
+            .validate_recovery_root(lease, &context.run_id, true)
             .await?;
         let target = self
             .model_target(&root, &receipt.ticket.request.run_id)

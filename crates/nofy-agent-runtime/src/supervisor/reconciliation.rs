@@ -7,25 +7,22 @@ mod targets;
 pub use root::{RootRecoveryTarget, RootToolReconciliation};
 pub use targets::{ChildRecoveryPage, ChildRecoveryTarget};
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Saved {
-    receipt: ChildReconciliation,
-    model_sequence: u64,
-    thread_id: String,
-    composition: String,
-}
-fn key(root: &str, child: &str, sequence: u64, call: &str) -> String {
-    crate::identity::key_hash(
-        "child-reconcile/v1",
-        &[root, child, &sequence.to_string(), call],
-    )
-}
-fn same(receipt: &ChildReconciliation, old: &ChildReconciliation) -> bool {
-    receipt.child_run_id == old.child_run_id
-        && receipt.call == old.call
-        && receipt.result == old.result
-        && receipt.is_error == old.is_error
+use crate::hooks::primitive::{
+    self, HookReconciliation, HookRecoveryPage, HookRecoveryTarget, HookRecoveryTicket,
+};
+use crate::runtime_contract::{
+    RecoveryLifecycle, RecoveryRootIdentity, SavedToolEvidence, ToolEvidence,
+    tool_evidence_key as key,
+};
+
+fn identity(compiled: &ExecutionPlan, context: &RunContext) -> RecoveryRootIdentity {
+    RecoveryRootIdentity {
+        root_run_id: context.run_id.clone(),
+        thread_id: context.thread_id.clone(),
+        thread_key: compiled.agent.checkpoint_key(&context.thread_id),
+        composition: compiled.agent.composition_identity().to_owned(),
+        snapshot: compiled.snapshot.clone(),
+    }
 }
 impl RunSupervisor {
     pub async fn reconcile_program_child(
@@ -72,131 +69,12 @@ impl RunSupervisor {
         receipt: ChildReconciliation,
         lease: &Lease,
     ) -> Result<(), Error> {
-        if lease.key != compiled.agent.checkpoint_key(&context.thread_id)
-            || serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024
-        {
-            return Err(Error::Composition(
-                "invalid child reconciliation lease or receipt size".into(),
-            ));
-        }
-        let root = self
-            .store
-            .execution_record(&context.run_id)
-            .await?
-            .ok_or_else(|| Error::Checkpoint("no root run to reconcile".into()))?;
-        if root.thread_id != context.thread_id
-            || root.composition != compiled.agent.composition_identity()
-            || serde_json::to_value(&root.snapshot).map_err(db_error)?
-                != serde_json::to_value(&compiled.snapshot).map_err(db_error)?
-        {
-            return Err(Error::Checkpoint(
-                "root reconciliation identity/composition mismatch".into(),
-            ));
-        }
-        let child = self
-            .store
-            .children(&context.run_id)
-            .await?
-            .into_iter()
-            .find(|child| child.run_id == receipt.child_run_id)
-            .ok_or_else(|| {
-                Error::Checkpoint(
-                    "reconciliation target is not a recorded child of this run".into(),
-                )
-            })?;
-        if child
-            .kind
-            .as_deref()
-            .is_some_and(|kind| kind != "agent" && kind != "tool_program")
-        {
-            return Err(Error::Checkpoint(
-                "reconcile the admitted primitive inside this workflow control node".into(),
-            ));
-        }
-        self.store.begin_run(lease, root, true).await?;
-        let checkpoint = self
-            .store
-            .guarded(lease)
-            .load(&crate::state::checkpoint_key(
-                &child.agent_name,
-                &child.thread_id,
-            ))
-            .await?
-            .ok_or_else(|| Error::Checkpoint("missing child checkpoint".into()))?;
-        if checkpoint.composition != child.composition {
-            return Err(Error::Checkpoint(
-                "child reconciliation composition changed".into(),
-            ));
-        }
-        let epoch = receipt.model_sequence;
-        let pending = checkpoint.state.model_sequence == epoch
-            && checkpoint.state.in_flight.as_ref() == Some(&receipt.call)
-            && checkpoint.state.pending_tools.front() == Some(&receipt.call);
-        let root_id = context.run_id.clone();
-        let clock = self.store.clock.clone();
-        let lease = (*lease).clone();
         self.store
-            .transaction(move |tx| {
-                check_lease(tx, &lease, clock.now_ms())?;
-                jobs::ensure_thread_open(tx, &lease.key)?;
-                let key = key(&root_id, &child.run_id, epoch, &receipt.call.id);
-                let old: Option<String> = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_reconciliations WHERE key = ?1",
-                        [&key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                if let Some(old) = old {
-                    let old: Saved = serde_json::from_str(&old).map_err(db_error)?;
-                    return if same(&receipt, &old.receipt) {
-                        Ok(())
-                    } else {
-                        Err(Error::Checkpoint(
-                            "child reconciliation receipt cannot be changed".into(),
-                        ))
-                    };
-                }
-                if !pending {
-                    return Err(Error::Checkpoint(
-                        "reconciliation does not match child's persisted operation".into(),
-                    ));
-                }
-                let count: u64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id = ?1",
-                        [&root_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                if count >= 8192 {
-                    return Err(Error::Checkpoint(
-                        "root reconciliation receipt capacity exceeded".into(),
-                    ));
-                }
-                let call_id = receipt.call.id.clone();
-                let child_id = child.run_id.clone();
-                let saved = Saved {
-                    receipt,
-                    model_sequence: epoch,
-                    thread_id: child.thread_id,
-                    composition: child.composition,
-                };
-                tx.execute(
-                    "INSERT INTO agent_runtime_reconciliations(key, root_id, child_id, call_id, payload)
-                     VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        key,
-                        root_id,
-                        child_id,
-                        call_id,
-                        serde_json::to_string(&saved).map_err(db_error)?
-                    ],
-                )
-                .map_err(db_error)?;
-                Ok(())
-            })
+            .accept_tool_evidence(
+                lease,
+                identity(compiled, context),
+                ToolEvidence::Attached(receipt),
+            )
             .await
     }
 }
@@ -208,20 +86,13 @@ struct ReceiptControl {
 #[async_trait::async_trait]
 impl ReconciliationControl for ReceiptControl {
     async fn reject(&self, reason: &str) -> Result<(), Error> {
-        let lease = self.identity.lease.clone();
-        let clock = self.store.clock.clone();
-        let key = self.key.clone();
-        let reason = reason.chars().take(1024).collect::<String>();
         self.store
-            .transaction(move |tx| {
-                check_lease(tx, &lease, clock.now_ms())?;
-                tx.execute(
-                    "UPDATE agent_runtime_reconciliations SET rejection=?1 WHERE key=?2",
-                    params![reason, key],
-                )
-                .map_err(db_error)?;
-                Ok(())
-            })
+            .reject_tool_evidence(
+                &self.identity.lease,
+                &self.identity.run_id,
+                &self.key,
+                reason,
+            )
             .await
     }
 }
@@ -256,15 +127,13 @@ impl TreeObserver {
             checkpoint.state.model_sequence,
             &call.id,
         );
-        let lease = self.identity.lease.clone();
-        let clock = self.store.clock.clone();
-        let lookup = key.clone();
-        let row=self.store.transaction(move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
-            tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1 AND rejection IS NULL",[lookup],|row|row.get::<_,String>(0)).optional().map_err(db_error)
-        }).await?;
-        let Some(row) = row else { return Ok(None) };
-        let saved: Saved = serde_json::from_str(&row).map_err(db_error)?;
+        let Some(saved) = self
+            .store
+            .read_tool_evidence(&self.identity.lease, &self.identity.run_id, &key)
+            .await?
+        else {
+            return Ok(None);
+        };
         if saved.composition != checkpoint.composition
             || saved.thread_id != context.thread_id
             || saved.receipt.child_run_id != context.run_id
@@ -287,5 +156,275 @@ impl TreeObserver {
                 key,
             }),
         }))
+    }
+}
+
+fn attached_child_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    root: &str,
+    child: &str,
+) -> Result<ChildRunRecord, Error> {
+    let payload: Option<String> = tx.query_row(
+        "SELECT payload FROM agent_runtime_children WHERE key=?1 AND root_id=?2 AND mode='attached'",
+        params![child_key(root,child),root], |row| row.get(0),
+    ).optional().map_err(db_error)?;
+    let record: ChildRunRecord =
+        serde_json::from_str(&payload.ok_or_else(|| {
+            Error::Checkpoint("recovery target is not a recorded descendant".into())
+        })?)
+        .map_err(db_error)?;
+    if record.root_run_id != root || record.run_id != child {
+        return Err(Error::Checkpoint("recovery child identity changed".into()));
+    }
+    Ok(record)
+}
+
+fn evidence_checkpoint(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+) -> Result<crate::Checkpoint, Error> {
+    let row: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let (revision, payload) =
+        row.ok_or_else(|| Error::Checkpoint("missing reconciliation checkpoint".into()))?;
+    let cp: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+    if cp.revision != revision || cp.version != 1 {
+        return Err(Error::Checkpoint(
+            "reconciliation checkpoint revision changed".into(),
+        ));
+    }
+    Ok(cp)
+}
+
+#[async_trait::async_trait]
+impl RecoveryLifecycle for SqliteStore {
+    async fn recovery_root_key(&self, root: &str) -> Result<String, Error> {
+        let id = root.to_owned();
+        self.read_transaction(move |tx| {
+            tx.query_row(
+                "SELECT thread_key FROM agent_runtime_runs WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)
+        })
+        .await
+    }
+    async fn attached_recovery_child(
+        &self,
+        root: &str,
+        child: &str,
+    ) -> Result<ChildRunRecord, Error> {
+        let (root, child) = (root.to_owned(), child.to_owned());
+        self.read_transaction(move |tx| attached_child_in_tx(tx, &root, &child))
+            .await
+    }
+    async fn validate_recovery_root(
+        &self,
+        proof: &Lease,
+        root: &str,
+        require_active: bool,
+    ) -> Result<(), Error> {
+        let (check, root) = (proof.clone(), root.to_owned());
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx,&check,clock.now_ms())?;
+            jobs::ensure_thread_open(tx,&check.key)?;
+            if require_active {
+                storage::check_supervised_root(tx,&check,&root,clock.now_ms())?;
+            } else {
+                let owns:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2)",params![root,check.key],|r|r.get(0)).map_err(db_error)?;
+                if !owns { return Err(Error::Checkpoint("recovery lease belongs to another root thread".into())); }
+            }
+            Ok(())
+        }).await
+    }
+    async fn accept_tool_evidence(
+        &self,
+        proof: &Lease,
+        identity: RecoveryRootIdentity,
+        evidence: ToolEvidence,
+    ) -> Result<(), Error> {
+        if identity.thread_key != proof.key {
+            return Err(Error::Checkpoint(
+                "reconciliation root lease mismatch".into(),
+            ));
+        }
+        let (receipt, is_root) = match evidence {
+            ToolEvidence::Root(receipt) => {
+                if !matches!(
+                    &identity.snapshot.program,
+                    crate::program::ProgramSnapshot::Agent { .. }
+                        | crate::program::ProgramSnapshot::Tool { .. }
+                ) {
+                    return Err(Error::Checkpoint(
+                        "reconcile the primitive inside this root controller".into(),
+                    ));
+                }
+                if serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024 {
+                    return Err(Error::Composition(
+                        "root reconciliation exceeds 1 MiB".into(),
+                    ));
+                }
+                crate::tool_program::validate_call(&receipt.call)?;
+                (
+                    ChildReconciliation {
+                        child_run_id: identity.root_run_id.clone(),
+                        model_sequence: receipt.model_sequence,
+                        call: receipt.call,
+                        result: receipt.result,
+                        is_error: receipt.is_error,
+                    },
+                    true,
+                )
+            }
+            ToolEvidence::Attached(receipt) => {
+                if receipt.child_run_id == identity.root_run_id
+                    || serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024
+                {
+                    return Err(Error::Composition(
+                        "invalid child reconciliation target or size".into(),
+                    ));
+                }
+                (receipt, false)
+            }
+        };
+        let lease = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            storage::check_supervised_root(tx,&lease,&identity.root_run_id,clock.now_ms())?;
+            jobs::ensure_thread_open(tx,&lease.key)?;
+            let root_payload:String=tx.query_row("SELECT payload FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2",params![identity.root_run_id,lease.key],|r|r.get(0)).map_err(db_error)?;
+            let root:ExecutionRecord=serde_json::from_str(&root_payload).map_err(db_error)?;
+            if root.run_id!=identity.root_run_id || root.thread_id!=identity.thread_id || root.composition!=identity.composition
+                || serde_json::to_value(&root.snapshot).map_err(db_error)?!=serde_json::to_value(&identity.snapshot).map_err(db_error)? {
+                return Err(Error::Checkpoint("reconciliation root identity/composition changed".into()));
+            }
+            let (thread_id,composition,checkpoint_key)=if is_root {
+                (root.thread_id.clone(),root.composition.clone(),lease.key.clone())
+            } else {
+                let child=attached_child_in_tx(tx,&root.run_id,&receipt.child_run_id)?;
+                if child.kind.as_deref().is_some_and(|kind|kind!="agent" && kind!="tool_program") {
+                    return Err(Error::Checkpoint("reconcile the admitted primitive inside this workflow control node".into()));
+                }
+                let cp_key=crate::state::checkpoint_key(&child.agent_name,&child.thread_id);
+                (child.thread_id,child.composition,cp_key)
+            };
+            let checkpoint=evidence_checkpoint(tx,&checkpoint_key)?;
+            if checkpoint.composition!=composition || (is_root && checkpoint.state.execution_run_id.as_deref()!=Some(&root.run_id)) {
+                return Err(Error::Checkpoint("reconciliation checkpoint identity changed".into()));
+            }
+            let pending=checkpoint.state.model_sequence==receipt.model_sequence
+                && checkpoint.state.in_flight.as_ref()==Some(&receipt.call)
+                && checkpoint.state.pending_tools.front()==Some(&receipt.call);
+            let key=key(&root.run_id,&receipt.child_run_id,receipt.model_sequence,&receipt.call.id);
+            let old:Option<String>=tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1 AND root_id=?2 AND child_id=?3",
+                params![key,root.run_id,receipt.child_run_id],|r|r.get(0)).optional().map_err(db_error)?;
+            if let Some(old)=old {
+                let old:SavedToolEvidence=serde_json::from_str(&old).map_err(db_error)?;
+                if !old.matches(&receipt,&thread_id,&composition) {return Err(Error::Checkpoint("reconciliation receipt cannot be changed".into()));}
+                if !is_root { storage::begin_run_in_tx(tx,&lease,root,true,clock.as_ref())?; }
+                return Ok(());
+            }
+            if !pending {return Err(Error::Checkpoint("reconciliation does not match persisted operation".into()));}
+            let count:u64=tx.query_row("SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id=?1",[&root.run_id],|r|r.get(0)).map_err(db_error)?;
+            if count>=8192 {return Err(Error::Checkpoint("root reconciliation receipt capacity exceeded".into()));}
+            let root_id=root.run_id.clone();
+            if !is_root { storage::begin_run_in_tx(tx,&lease,root,true,clock.as_ref())?; }
+            let saved=SavedToolEvidence{model_sequence:receipt.model_sequence,receipt,thread_id,composition};
+            tx.execute("INSERT INTO agent_runtime_reconciliations(key,root_id,child_id,call_id,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![key,root_id,saved.receipt.child_run_id,saved.receipt.call.id,serde_json::to_string(&saved).map_err(db_error)?]).map_err(db_error)?;
+            check_lease(tx,&lease,clock.now_ms())?;
+            Ok(())
+        }).await
+    }
+    async fn read_tool_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        key: &str,
+    ) -> Result<Option<SavedToolEvidence>, Error> {
+        let (lease, root, key) = (proof.clone(), root.to_owned(), key.to_owned());
+        let clock = self.clock.clone();
+        self.transaction(move|tx| {
+            storage::check_supervised_root(tx,&lease,&root,clock.now_ms())?;
+            let row:Option<String>=tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1 AND root_id=?2 AND rejection IS NULL",params![key,root],|r|r.get(0)).optional().map_err(db_error)?;
+            row.map(|payload|serde_json::from_str(&payload).map_err(db_error)).transpose()
+        }).await
+    }
+    async fn reject_tool_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        key: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let (lease, root, key, reason) = (
+            proof.clone(),
+            root.to_owned(),
+            key.to_owned(),
+            reason.chars().take(1024).collect::<String>(),
+        );
+        let clock = self.clock.clone();
+        self.transaction(move|tx| {
+            storage::check_supervised_root(tx,&lease,&root,clock.now_ms())?;
+            let changed=tx.execute("UPDATE agent_runtime_reconciliations SET rejection=?1 WHERE key=?2 AND root_id=?3",params![reason,key,root]).map_err(db_error)?;
+            if changed!=1 {return Err(Error::Checkpoint("reconciliation receipt missing".into()));}
+            Ok(())
+        }).await
+    }
+    async fn validate_pending_cancel(
+        &self,
+        proof: &Lease,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<(), Error> {
+        let (lease, key, root) = (proof.clone(), address.key()?, address.root_run_id.clone());
+        let clock = self.clock.clone();
+        self.transaction(move|tx| {
+            storage::check_supervised_root(tx,&lease,&root,clock.now_ms())?;
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_commands WHERE kind='cancel' AND address=?1 AND sequence=?2 AND acknowledged=0)",params![key,through],|r|r.get(0)).map_err(db_error)?;
+            if !exists {return Err(Error::Checkpoint("cancel resume cursor is unknown or already acknowledged".into()));}
+            Ok(())
+        }).await
+    }
+    async fn list_hook_recovery(
+        &self,
+        root: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<HookRecoveryPage, Error> {
+        primitive::targets(self, root, after, limit).await
+    }
+    async fn hook_recovery_target(
+        &self,
+        root: &str,
+        ticket: &HookRecoveryTicket,
+    ) -> Result<HookRecoveryTarget, Error> {
+        primitive::target(self, root, ticket).await
+    }
+    async fn hook_evidence_accepted(
+        &self,
+        root: &str,
+        command: &str,
+        receipt: &HookReconciliation,
+    ) -> Result<bool, Error> {
+        primitive::accepted(self, root, command, receipt).await
+    }
+    async fn accept_hook_evidence(
+        &self,
+        proof: &Lease,
+        root: &str,
+        composition: &str,
+        command: &str,
+        receipt: HookReconciliation,
+    ) -> Result<(), Error> {
+        primitive::accept(self, proof, root, composition, command, receipt).await
     }
 }

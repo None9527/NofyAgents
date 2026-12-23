@@ -145,6 +145,115 @@ pub(super) fn check_supervised_root(
     Ok(())
 }
 
+pub(super) fn begin_run_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    lease: &Lease,
+    record: ExecutionRecord,
+    resume: bool,
+    clock: &dyn crate::durable::Clock,
+) -> Result<String, Error> {
+    check_lease(tx, lease, clock.now_ms())?;
+    jobs::ensure_thread_open(tx, &lease.key)?;
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
+            [&record.run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let retrying_init = jobs::validate_begin(tx, lease, &record, previous.as_deref(), resume)?;
+    if resume {
+        let previous: ExecutionRecord = serde_json::from_str(
+            &previous.ok_or_else(|| Error::Checkpoint("no run to resume".into()))?,
+        )
+        .map_err(db_error)?;
+        if previous.thread_id != record.thread_id
+            || previous.composition != record.composition
+            || serde_json::to_value(previous.snapshot).map_err(db_error)?
+                != serde_json::to_value(&record.snapshot).map_err(db_error)?
+        {
+            return Err(Error::Checkpoint(
+                "run/thread/composition changed during resume".into(),
+            ));
+        }
+        let active: Option<String> = tx
+            .query_row(
+                "SELECT active_run FROM agent_runtime_threads
+                         WHERE key = ?1 AND active_run != ''",
+                [&lease.key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if active.as_deref() != Some(record.run_id.as_str()) {
+            return Err(Error::Checkpoint("a newer run owns this thread".into()));
+        }
+    } else {
+        if previous.is_some() && !retrying_init {
+            return Err(Error::Checkpoint(
+                "run ID already exists; use explicit resume".into(),
+            ));
+        }
+        let checkpoint: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT revision, payload FROM agent_runtime_checkpoints WHERE key = ?1",
+                [&lease.key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((revision, payload)) = checkpoint {
+            let mut checkpoint: crate::Checkpoint =
+                serde_json::from_str(&payload).map_err(db_error)?;
+            if checkpoint.state.has_pending_work() {
+                return Err(Error::Checkpoint(
+                    "thread has unfinished work; resume its existing run".into(),
+                ));
+            }
+            if checkpoint.composition != record.composition {
+                if jobs::can_adopt_turn_composition(tx, &lease.key, &record)? {
+                    // Turn-Boundary Immutable Pinning + Next-Turn Adoption:
+                    // Previous turn is terminal with zero pending work; cleanly
+                    // re-pin the thread checkpoint to the new turn's release composition.
+                    checkpoint.composition = record.composition.clone();
+                    checkpoint.revision = revision.saturating_add(1);
+                    let updated = serde_json::to_string(&checkpoint).map_err(db_error)?;
+                    tx.execute(
+                        "UPDATE agent_runtime_checkpoints
+                                 SET revision = ?1, payload = ?2
+                                 WHERE key = ?3",
+                        params![checkpoint.revision, updated, lease.key],
+                    )
+                    .map_err(db_error)?;
+                } else {
+                    return Err(Error::Checkpoint(
+                        "thread composition changed; start a new thread".into(),
+                    ));
+                }
+            }
+        }
+    }
+    let ledger_root = jobs::bind_session(tx, lease, &record, clock.now_ms())?;
+    let payload = serde_json::to_string(&record).map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO agent_runtime_runs(id, thread_key, payload)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+        params![record.run_id, lease.key, payload],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO agent_runtime_threads(key, active_run)
+                 VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET active_run = excluded.active_run",
+        params![lease.key, record.run_id],
+    )
+    .map_err(db_error)?;
+    check_lease(tx, lease, clock.now_ms())?;
+    Ok(ledger_root)
+}
+
 mod status;
 
 impl SqliteStore {
@@ -161,7 +270,7 @@ impl SqliteStore {
         let identity = identity.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
-            check_lease(tx, &identity.lease, clock.now_ms())?;
+            check_supervised_root(tx, &identity.lease, &identity.run_id, clock.now_ms())?;
             let mut envelopes = Vec::with_capacity(events.len());
             for (mut scope, event, timestamp_ms) in events {
                 scope.root_run_id = identity.run_id.clone();
@@ -271,110 +380,8 @@ impl SqliteStore {
     ) -> Result<String, Error> {
         let lease = lease.clone();
         let clock = self.clock.clone();
-        self.transaction(move |tx| {
-            check_lease(tx, &lease, clock.now_ms())?;
-            jobs::ensure_thread_open(tx, &lease.key)?;
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
-                    [&record.run_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            let retrying_init =
-                jobs::validate_begin(tx, &lease, &record, previous.as_deref(), resume)?;
-            if resume {
-                let previous: ExecutionRecord = serde_json::from_str(
-                    &previous.ok_or_else(|| Error::Checkpoint("no run to resume".into()))?,
-                )
-                .map_err(db_error)?;
-                if previous.thread_id != record.thread_id
-                    || previous.composition != record.composition
-                    || serde_json::to_value(previous.snapshot).map_err(db_error)?
-                        != serde_json::to_value(&record.snapshot).map_err(db_error)?
-                {
-                    return Err(Error::Checkpoint(
-                        "run/thread/composition changed during resume".into(),
-                    ));
-                }
-                let active: Option<String> = tx
-                    .query_row(
-                        "SELECT active_run FROM agent_runtime_threads
-                         WHERE key = ?1 AND active_run != ''",
-                        [&lease.key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                if active.as_deref() != Some(record.run_id.as_str()) {
-                    return Err(Error::Checkpoint("a newer run owns this thread".into()));
-                }
-            } else {
-                if previous.is_some() && !retrying_init {
-                    return Err(Error::Checkpoint(
-                        "run ID already exists; use explicit resume".into(),
-                    ));
-                }
-                let checkpoint: Option<(u64, String)> = tx
-                    .query_row(
-                        "SELECT revision, payload FROM agent_runtime_checkpoints WHERE key = ?1",
-                        [&lease.key],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                if let Some((revision, payload)) = checkpoint {
-                    let mut checkpoint: crate::Checkpoint =
-                        serde_json::from_str(&payload).map_err(db_error)?;
-                    if checkpoint.state.has_pending_work() {
-                        return Err(Error::Checkpoint(
-                            "thread has unfinished work; resume its existing run".into(),
-                        ));
-                    }
-                    if checkpoint.composition != record.composition {
-                        if jobs::can_adopt_turn_composition(tx, &lease.key, &record)? {
-                            // Turn-Boundary Immutable Pinning + Next-Turn Adoption:
-                            // Previous turn is terminal with zero pending work; cleanly
-                            // re-pin the thread checkpoint to the new turn's release composition.
-                            checkpoint.composition = record.composition.clone();
-                            checkpoint.revision = revision.saturating_add(1);
-                            let updated = serde_json::to_string(&checkpoint).map_err(db_error)?;
-                            tx.execute(
-                                "UPDATE agent_runtime_checkpoints
-                                 SET revision = ?1, payload = ?2
-                                 WHERE key = ?3",
-                                params![checkpoint.revision, updated, lease.key],
-                            )
-                            .map_err(db_error)?;
-                        } else {
-                            return Err(Error::Checkpoint(
-                                "thread composition changed; start a new thread".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            let ledger_root = jobs::bind_session(tx, &lease, &record, clock.now_ms())?;
-            let payload = serde_json::to_string(&record).map_err(db_error)?;
-            tx.execute(
-                "INSERT INTO agent_runtime_runs(id, thread_key, payload)
-                 VALUES(?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-                params![record.run_id, lease.key, payload],
-            )
-            .map_err(db_error)?;
-            tx.execute(
-                "INSERT INTO agent_runtime_threads(key, active_run)
-                 VALUES(?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET active_run = excluded.active_run",
-                params![lease.key, record.run_id],
-            )
-            .map_err(db_error)?;
-            check_lease(tx, &lease, clock.now_ms())?;
-            Ok(ledger_root)
-        })
-        .await
+        self.transaction(move |tx| begin_run_in_tx(tx, &lease, record, resume, clock.as_ref()))
+            .await
     }
 
     pub(super) async fn finish_run(
@@ -587,7 +594,7 @@ impl SqliteStore {
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction_owned(lease.clone(), move |tx| {
-            check_lease(tx,&lease,clock.now_ms())?;
+            check_supervised_root(tx,&lease,&record.root_run_id,clock.now_ms())?;
             let key = child_key(&record.root_run_id, &record.run_id);
             let old: Option<String> = tx
                 .query_row(
@@ -634,10 +641,11 @@ impl SqliteStore {
         error: Option<String>,
     ) -> Result<(), Error> {
         let key = child_key(root, child);
+        let root = root.to_owned();
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
-            check_lease(tx, &lease, clock.now_ms())?;
+            check_supervised_root(tx, &lease, &root, clock.now_ms())?;
             let payload: String = tx
                 .query_row(
                     "SELECT payload FROM agent_runtime_children WHERE key=?1",
@@ -747,6 +755,66 @@ impl RunLifecycle for SqliteStore {
         error: Option<String>,
     ) -> Result<(), Error> {
         self.end_attached_child_native(proof, root, child, status, error)
+            .await
+    }
+    async fn record_control_node(&self, proof: &Lease, value: ChildRunRecord) -> Result<(), Error> {
+        if value.run_id == value.parent_run_id {
+            return Err(Error::Checkpoint(
+                "control node cannot be its own parent".into(),
+            ));
+        }
+        let lease = proof.clone();
+        let clock = self.clock.clone();
+        self
+            .transaction_owned(lease.clone(), move |tx| {
+                check_supervised_root(tx,&lease,&value.root_run_id,clock.now_ms())?;
+                let key = child_key(&value.root_run_id, &value.run_id);
+                let old: Option<String> = tx
+                    .query_row(
+                        "SELECT payload FROM agent_runtime_children WHERE key = ?1 AND mode = 'attached'",
+                        [&key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                if let Some(old) = old {
+                    let old: ChildRunRecord = serde_json::from_str(&old).map_err(db_error)?;
+                    if old.parent_run_id != value.parent_run_id
+                        || old.thread_id != value.thread_id
+                        || old.agent_name != value.agent_name
+                        || old.composition != value.composition
+                        || old.kind != value.kind
+                        || old.checkpoint_key != value.checkpoint_key
+                        || old.workflow_ref != value.workflow_ref
+                        || old.node_id != value.node_id
+                    {
+                        return Err(Error::Checkpoint(
+                            "workflow control node identity changed".into(),
+                        ));
+                    }
+                }
+                let payload = serde_json::to_string(&value).map_err(db_error)?;
+                tx.execute(
+                    "INSERT INTO agent_runtime_children(key, root_id, mode, run_id, payload)
+                     VALUES(?1, ?2, 'attached', ?3, ?4)
+                     ON CONFLICT(key) DO UPDATE SET payload = excluded.payload",
+                    params![key, value.root_run_id, value.run_id, payload],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+    }
+    async fn append_stable_event(
+        &self,
+        proof: &Lease,
+        root: &str,
+        scope: crate::events::EventScope,
+        event: crate::agent::RunEvent,
+        key: String,
+        timestamp_ms: u64,
+    ) -> Result<(), Error> {
+        self.append_stable_event_native(proof, root, scope, event, key, timestamp_ms)
             .await
     }
     async fn append_event_batch(

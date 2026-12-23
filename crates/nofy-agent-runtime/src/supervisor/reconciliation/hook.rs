@@ -1,7 +1,7 @@
 use super::*;
 use crate::hooks::{
     HookEvent,
-    primitive::{self, HookReconciliation, HookRecoveryPage},
+    primitive::{HookReconciliation, HookRecoveryPage},
 };
 use std::collections::BTreeMap;
 
@@ -25,18 +25,7 @@ impl RunSupervisor {
             .execution_record(root)
             .await?
             .ok_or_else(|| Error::Checkpoint("Hook recovery root missing".into()))?;
-        let id = root.to_owned();
-        let key: String = self
-            .store
-            .transaction(move |tx| {
-                tx.query_row(
-                    "SELECT thread_key FROM agent_runtime_runs WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)
-            })
-            .await?;
+        let key = self.store.recovery_root_key(root).await?;
         let cp = store
             .load(&key)
             .await?
@@ -100,7 +89,7 @@ impl RunSupervisor {
         after: Option<&str>,
         limit: usize,
     ) -> Result<HookRecoveryPage, Error> {
-        let mut page = primitive::targets(&self.store, root, after, limit).await?;
+        let mut page = self.store.list_hook_recovery(root, after, limit).await?;
         let mut active = Vec::new();
         for target in page.targets {
             match self
@@ -127,18 +116,7 @@ impl RunSupervisor {
         receipt.validate()?;
         crate::system::bounded_name(root)?;
         crate::system::bounded_name(command)?;
-        let id = root.to_owned();
-        let key: String = self
-            .store
-            .transaction(move |tx| {
-                tx.query_row(
-                    "SELECT thread_key FROM agent_runtime_runs WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)
-            })
-            .await?;
+        let key = self.store.recovery_root_key(root).await?;
         let lease = self
             .store
             .acquire(
@@ -164,7 +142,11 @@ impl RunSupervisor {
         receipt: HookReconciliation,
         lease: &Lease,
     ) -> Result<(), Error> {
-        if primitive::accepted(&self.store, root, command, &receipt).await? {
+        if self
+            .store
+            .hook_evidence_accepted(root, command, &receipt)
+            .await?
+        {
             return Ok(());
         }
         let record = self
@@ -172,29 +154,20 @@ impl RunSupervisor {
             .execution_record(root)
             .await?
             .ok_or_else(|| Error::Checkpoint("Hook recovery root missing".into()))?;
-        let root_id = root.to_owned();
-        let check = lease.clone();
-        let clock = self.store.clock.clone();
-        self.store.transaction(move|tx| {
-            check_lease(tx,&check,clock.now_ms())?;
-            jobs::ensure_thread_open(tx,&check.key)?;
-            let owns:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2)",params![root_id,check.key],|r|r.get(0)).map_err(db_error)?;
-            if !owns {return Err(Error::Checkpoint("Hook recovery lease belongs to another root thread".into()));} Ok(())
-        }).await?;
+        self.store
+            .validate_recovery_root(lease, root, false)
+            .await?;
         // The native target lookup and acceptance use the same immutable
         // intent ticket. The root fence keeps its controller path stationary.
-        let target = primitive::target(&self.store, root, &receipt.ticket).await?;
+        let target = self
+            .store
+            .hook_recovery_target(root, &receipt.ticket)
+            .await?;
         self.hook_parent_path(root, &target.event, Arc::new(self.store.guarded(lease)))
             .await?;
-        primitive::accept(
-            &self.store,
-            lease,
-            root,
-            &record.composition,
-            command,
-            receipt,
-        )
-        .await
+        self.store
+            .accept_hook_evidence(lease, root, &record.composition, command, receipt)
+            .await
     }
 
     pub(in crate::supervisor) async fn accept_hook_reconciliation_leased(
@@ -235,6 +208,8 @@ impl RunSupervisor {
         let jobs::ManagedCommand::ReconcileHook { receipt } = &action.command else {
             return Ok(false);
         };
-        primitive::accepted(&self.store, &action.run_id, &action.command_id, receipt).await
+        self.store
+            .hook_evidence_accepted(&action.run_id, &action.command_id, receipt)
+            .await
     }
 }

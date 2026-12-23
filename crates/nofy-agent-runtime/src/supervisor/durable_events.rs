@@ -236,46 +236,20 @@ async fn flush_pending(
 async fn commit_unique_event(
     store: &SqliteStore,
     identity: &SupervisedIdentity,
-    mut scope: crate::events::EventScope,
+    scope: crate::events::EventScope,
     event: crate::agent::RunEvent,
     key: String,
     timestamp_ms: u64,
 ) -> Result<(), Error> {
-    let identity = identity.clone();
-    let clock = store.clock.clone();
-    scope.root_run_id = identity.run_id.clone();
-    let bytes = serde_json::to_vec(&(&scope, &event)).map_err(db_error)?;
-    let digest = format!("{:x}", Sha256::digest(bytes));
     store
-        .transaction(move |tx| {
-            check_lease(tx, &identity.lease, clock.now_ms())?;
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT digest FROM agent_runtime_events WHERE root_id = ?1 AND event_key = ?2",
-                    params![identity.run_id, key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some(previous) = previous {
-                return if previous == digest {
-                    Ok(())
-                } else {
-                    Err(Error::Checkpoint(
-                        "stable event key reused with changed scope/payload".into(),
-                    ))
-                };
-            }
-            let envelope = crate::events::EventEnvelope {
-                version: 1,
-                cursor: 0,
-                timestamp_ms,
-                scope,
-                event,
-            };
-            storage::append_unique_event(tx, &identity.run_id, &key, &digest, envelope)?;
-            Ok(())
-        })
+        .append_stable_event(
+            &identity.lease,
+            &identity.run_id,
+            scope,
+            event,
+            key,
+            timestamp_ms,
+        )
         .await
 }
 
@@ -451,20 +425,191 @@ async fn run_writer(
     }
 }
 
+impl SqliteStore {
+    pub(super) async fn append_stable_event_native(
+        &self,
+        proof: &Lease,
+        root: &str,
+        mut scope: crate::events::EventScope,
+        event: crate::agent::RunEvent,
+        key: String,
+        timestamp_ms: u64,
+    ) -> Result<(), Error> {
+        let lease = proof.clone();
+        let root = root.to_owned();
+        if key.is_empty() || key.len() > 16384 {
+            return Err(Error::Checkpoint("stable event key must fit 16 KiB".into()));
+        }
+        let clock = self.clock.clone();
+        scope.root_run_id = root.clone();
+        let bytes = serde_json::to_vec(&(&scope, &event)).map_err(db_error)?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        self.transaction(move |tx| {
+            storage::check_supervised_root(tx, &lease, &root, clock.now_ms())?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM agent_runtime_events WHERE root_id = ?1 AND event_key = ?2",
+                    params![root, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(previous) = previous {
+                return if previous == digest {
+                    Ok(())
+                } else {
+                    Err(Error::Checkpoint(
+                        "stable event key reused with changed scope/payload".into(),
+                    ))
+                };
+            }
+            let envelope = crate::events::EventEnvelope {
+                version: 1,
+                cursor: 0,
+                timestamp_ms,
+                scope,
+                event,
+            };
+            storage::append_unique_event(tx, &root, &key, &digest, envelope)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::events::{EventScope, EventSink, RunEvent};
+
+    struct EventFixtureModel;
+    #[async_trait::async_trait]
+    impl crate::Model for EventFixtureModel {
+        async fn complete(
+            &self,
+            _: crate::ModelRequest,
+            _: &RunContext,
+        ) -> Result<crate::ModelResponse, Error> {
+            Err(Error::Model(
+                "event fixture never dispatches a model".into(),
+            ))
+        }
+    }
+
+    fn fixture_key(thread: &str) -> String {
+        crate::state::checkpoint_key("event-fixture", thread)
+    }
+
+    async fn register_root(store: &SqliteStore, thread: &str, root: &str) -> Lease {
+        use crate::registry::{
+            InstanceFactory, ModuleDefinition, ModuleInstance, ModuleRef, ModuleRegistry,
+        };
+        let mut registry = ModuleRegistry::default();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "event.model",
+                "1",
+                ModuleInstance::Model(Arc::new(EventFixtureModel)),
+            )))
+            .unwrap();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "event.prompt",
+                "1",
+                ModuleInstance::Prompt(Arc::new(crate::StaticPrompt("fixture".into()))),
+            )))
+            .unwrap();
+        for (id, factory) in [("model", "event.model"), ("prompt", "event.prompt")] {
+            registry
+                .define(ModuleDefinition {
+                    reference: ModuleRef::new(id, "1"),
+                    factory: factory.into(),
+                    config: serde_json::json!({}),
+                    dependencies: Default::default(),
+                })
+                .unwrap();
+        }
+        let definition=serde_json::from_value(serde_json::json!({"name":"event-fixture","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap();
+        let compiled = CompiledProgram::for_agent(
+            &crate::compile::compile_agent(definition, &registry).unwrap(),
+        )
+        .unwrap();
+        let lease = store
+            .acquire(fixture_key(thread), "worker", Duration::from_secs(20))
+            .await
+            .unwrap();
+        store
+            .begin_execution(
+                &lease,
+                ExecutionRecord {
+                    submission: None,
+                    run_id: root.into(),
+                    thread_id: thread.into(),
+                    snapshot: compiled.snapshot.clone(),
+                    composition: compiled.agent.composition_identity().into(),
+                    status: "running".into(),
+                    outcome: None,
+                    error: None,
+                    model_failure: None,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        lease
+    }
+
+    #[tokio::test]
+    async fn event_mutations_refuse_another_live_root_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&temp.path().join("roots.db")).unwrap();
+        let first = register_root(&store, "thread-a", "root-a").await;
+        let second = register_root(&store, "thread-b", "root-b").await;
+        let scope = EventScope::new("event-fixture", &RunContext::new("thread-b", "root-b"));
+        assert!(
+            store
+                .append_event_batch(
+                    &first,
+                    "root-b",
+                    vec![(scope.clone(), RunEvent::Finished, 1)]
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .append_stable_event(
+                    &first,
+                    "root-b",
+                    scope.clone(),
+                    RunEvent::Finished,
+                    "receipt".into(),
+                    2
+                )
+                .await
+                .is_err()
+        );
+        assert!(store.events("root-b", 0, 10).await.unwrap().is_empty());
+        store
+            .append_stable_event(
+                &second,
+                "root-b",
+                scope,
+                RunEvent::Finished,
+                "receipt".into(),
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.events("root-b", 0, 10).await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn stable_events_are_atomic_immutable_replayable_and_fenced_after_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("runtime.db");
         let store = SqliteStore::open(&path).unwrap();
-        let lease = store
-            .acquire("thread", "worker", Duration::from_secs(20))
-            .await
-            .unwrap();
+        let lease = register_root(&store, "thread", "root").await;
         let sink = DurableEventSink::new(
             store.clone(),
             SupervisedIdentity {
@@ -524,7 +669,11 @@ mod tests {
         );
         let reopened = SqliteStore::open(&path).unwrap();
         let lease = reopened
-            .acquire("thread", "next-worker", Duration::from_secs(20))
+            .acquire(
+                fixture_key("thread"),
+                "next-worker",
+                Duration::from_secs(20),
+            )
             .await
             .unwrap();
         let sink = DurableEventSink::new(
@@ -556,10 +705,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("burst.db");
         let store = SqliteStore::open(&path).unwrap();
-        let lease = store
-            .acquire("thread-burst", "worker", Duration::from_secs(20))
-            .await
-            .unwrap();
+        let lease = register_root(&store, "thread-burst", "burst-root").await;
         let mut run_watch = store.watch_run("burst-root").unwrap();
         let other_watch = store.watch_run("other-root").unwrap();
         let workspace_watch = store.observe_workspace();
@@ -723,10 +869,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("timeout.db");
         let store = SqliteStore::open(&path).unwrap();
-        let lease = store
-            .acquire("thread-timeout", "worker", Duration::from_secs(20))
-            .await
-            .unwrap();
+        let lease = register_root(&store, "thread-timeout", "timeout-root").await;
         let mut run_watch = store.watch_run("timeout-root").unwrap();
         let sink = DurableEventSink::new(
             store.clone(),
@@ -809,10 +952,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("drop.db");
         let store = SqliteStore::open(&path).unwrap();
-        let lease = store
-            .acquire("thread-drop", "worker", Duration::from_secs(20))
-            .await
-            .unwrap();
+        let lease = register_root(&store, "thread-drop", "drop-root").await;
         let mut run_watch = store.watch_run("drop-root").unwrap();
         let sink = DurableEventSink::new(
             store.clone(),
@@ -870,10 +1010,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("lease_loss.db");
         let store = SqliteStore::open(&path).unwrap();
-        let lease = store
-            .acquire("thread-lease", "worker", Duration::from_secs(20))
-            .await
-            .unwrap();
+        let lease = register_root(&store, "thread-lease", "lease-root").await;
         let sink = DurableEventSink::new(
             store.clone(),
             SupervisedIdentity {

@@ -14,97 +14,13 @@ impl RunSupervisor {
         receipt: RootToolReconciliation,
         lease: &Lease,
     ) -> Result<(), Error> {
-        use crate::program::ProgramSnapshot;
-        let primitive_host = matches!(
-            &compiled.snapshot.program,
-            ProgramSnapshot::Agent { .. } | ProgramSnapshot::Tool { .. }
-        );
-        if !primitive_host {
-            return Err(Error::Checkpoint(
-                "reconcile the primitive inside this root controller".into(),
-            ));
-        }
-        if lease.key != compiled.agent.checkpoint_key(&context.thread_id)
-            || serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024
-        {
-            return Err(Error::Composition(
-                "invalid root reconciliation lease or receipt size".into(),
-            ));
-        }
-        crate::tool_program::validate_call(&receipt.call)?;
-        let root = self
-            .store
-            .execution_record(&context.run_id)
-            .await?
-            .ok_or_else(|| Error::Checkpoint("no root run to reconcile".into()))?;
-        if root.thread_id != context.thread_id
-            || root.composition != compiled.agent.composition_identity()
-            || serde_json::to_value(&root.snapshot).map_err(db_error)?
-                != serde_json::to_value(&compiled.snapshot).map_err(db_error)?
-        {
-            return Err(Error::Checkpoint(
-                "root reconciliation identity/composition mismatch".into(),
-            ));
-        }
-        let checkpoint = self
-            .store
-            .guarded(lease)
-            .load(&lease.key)
-            .await?
-            .ok_or_else(|| Error::Checkpoint("missing root checkpoint".into()))?;
-        if checkpoint.composition != root.composition
-            || checkpoint.state.execution_run_id.as_deref() != Some(&context.run_id)
-        {
-            return Err(Error::Checkpoint(
-                "root reconciliation checkpoint identity changed".into(),
-            ));
-        }
-        let pending = checkpoint.state.model_sequence == receipt.model_sequence
-            && checkpoint.state.in_flight.as_ref() == Some(&receipt.call)
-            && checkpoint.state.pending_tools.front() == Some(&receipt.call);
-        let root_id = context.run_id.clone();
-        let clock = self.store.clock.clone();
-        let lease = lease.clone();
-        self.store.transaction(move |tx| {
-            check_lease(tx, &lease, clock.now_ms())?;
-            jobs::ensure_thread_open(tx, &lease.key)?;
-            let active: Option<String> = tx
-                .query_row(
-                    "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
-                    [&lease.key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if active.as_deref() != Some(&root_id) { return Err(Error::Checkpoint("root no longer owns this thread".into())); }
-            let key = key(&root_id, &root_id, receipt.model_sequence, &receipt.call.id);
-            let candidate = ChildReconciliation {
-                child_run_id: root_id.clone(),
-                model_sequence: receipt.model_sequence,
-                call: receipt.call,
-                result: receipt.result,
-                is_error: receipt.is_error,
-            };
-            let old: Option<String> = tx.query_row("SELECT payload FROM agent_runtime_reconciliations WHERE key=?1",[&key],|r|r.get(0)).optional().map_err(db_error)?;
-            if let Some(old) = old {
-                let old: Saved = serde_json::from_str(&old).map_err(db_error)?;
-                return if same(&candidate, &old.receipt) && old.thread_id == root.thread_id && old.composition == root.composition {
-                    Ok(())
-                } else { Err(Error::Checkpoint("root reconciliation receipt cannot be changed".into())) };
-            }
-            if !pending { return Err(Error::Checkpoint("reconciliation does not match root's persisted operation".into())); }
-            let count:u64 = tx.query_row("SELECT COUNT(*) FROM agent_runtime_reconciliations WHERE root_id=?1",[&root_id],|r|r.get(0)).map_err(db_error)?;
-            if count >= 8192 { return Err(Error::Checkpoint("root reconciliation receipt capacity exceeded".into())); }
-            let call_id = candidate.call.id.clone();
-            let saved = Saved {
-                model_sequence: candidate.model_sequence,
-                receipt: candidate,
-                thread_id: root.thread_id,
-                composition: root.composition,
-            };
-            tx.execute("INSERT INTO agent_runtime_reconciliations(key,root_id,child_id,call_id,payload) VALUES(?1,?2,?2,?3,?4)",params![key,root_id,call_id,serde_json::to_string(&saved).map_err(db_error)?]).map_err(db_error)?;
-            Ok(())
-        }).await
+        self.store
+            .accept_tool_evidence(
+                lease,
+                identity(compiled, context),
+                ToolEvidence::Root(receipt),
+            )
+            .await
     }
 }
 

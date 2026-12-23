@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime_contract::RecoveryLifecycle;
 #[cfg(feature = "workflow")]
 mod workflow;
 use crate::{
@@ -93,30 +94,8 @@ impl RunSupervisor {
             ));
         }
         store.pending_cancel(&command.address).await?;
-        let key = command.address.key()?;
-        let through = command.through;
-        let lease = store.lease.clone();
-        let clock = store.store.clock.clone();
         self.store
-            .transaction(move |tx| {
-                crate::durable::check_lease(tx, &lease, clock.now_ms())?;
-                let exists: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM agent_runtime_commands
-                            WHERE kind = 'cancel' AND address = ?1 AND sequence = ?2 AND acknowledged = 0
-                        )",
-                        params![key, through],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                if !exists {
-                    return Err(Error::Checkpoint(
-                        "cancel resume cursor is unknown or already acknowledged".into(),
-                    ));
-                }
-                Ok(())
-            })
+            .validate_pending_cancel(&store.lease, &command.address, command.through)
             .await?;
         let path = recovery_path(
             &root,

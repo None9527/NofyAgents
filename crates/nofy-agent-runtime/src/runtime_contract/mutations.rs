@@ -80,6 +80,20 @@ pub trait RunLifecycle: LeaseAuthority {
         status: String,
         error: Option<String>,
     ) -> Result<(), Error>;
+    async fn record_control_node(
+        &self,
+        proof: &Self::Proof,
+        record: ChildRunRecord,
+    ) -> Result<(), Error>;
+    async fn append_stable_event(
+        &self,
+        proof: &Self::Proof,
+        root: &str,
+        scope: EventScope,
+        event: RunEvent,
+        key: String,
+        timestamp_ms: u64,
+    ) -> Result<(), Error>;
     async fn append_event_batch(
         &self,
         proof: &Self::Proof,
