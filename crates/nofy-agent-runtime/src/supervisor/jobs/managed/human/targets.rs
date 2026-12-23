@@ -54,7 +54,7 @@ fn locations(
     }
     Ok(result)
 }
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn human_recovery_targets(
         &self,
         registry: &ModuleRegistry,

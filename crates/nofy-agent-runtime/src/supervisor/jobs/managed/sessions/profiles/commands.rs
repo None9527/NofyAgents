@@ -1,5 +1,4 @@
 use super::*;
-use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::{
     PolicySelection, SessionChange, SessionCommand, SessionError, SessionPlan, SessionPlanView,
@@ -187,7 +186,7 @@ fn check_change(
     Ok(())
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn replay_session_command(
         &self,
         request: &SessionCommand,

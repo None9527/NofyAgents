@@ -27,7 +27,7 @@ pub(super) fn cached_outcome(
     Ok(outcome)
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(in crate::supervisor) async fn closed_job(
         &self,
         compiled: &ExecutionPlan,
@@ -59,7 +59,7 @@ impl RunSupervisor {
                 "closed job accepts cached resume or an already accepted control command".into(),
             ));
         }
-        let guarded = Arc::new(self.store.guarded(lease));
+        let guarded = Arc::new(self.store.fenced_state(lease)?);
         let controllers = crate::controllers::ControllerBinding::new(
             guarded.clone(),
             compiled.agent.composition_identity(),

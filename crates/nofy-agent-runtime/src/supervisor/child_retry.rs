@@ -1,10 +1,9 @@
 use super::*;
-use crate::runtime_contract::RecoveryLifecycle;
+use crate::runtime_contract::FencedHookEffects;
 #[cfg(feature = "workflow")]
 mod workflow;
 use crate::{
     controllers::ControllerBinding,
-    durable::GuardedCheckpointer,
     governance::{ModelRecovery, ModelRetryCommand, ModelRetryTicket},
     mailbox::InputInbox,
 };
@@ -14,14 +13,14 @@ pub use crate::runtime_contract::{ChildCancelResumeCommand, RunControlCommand};
 
 pub(super) struct PendingChildCancel(pub ChildCancelResumeCommand);
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) async fn authorize_child_cancel(
         &self,
         compiled: &ExecutionPlan,
         context: &RunContext,
         command: &ChildCancelResumeCommand,
         binding: &ControllerBinding,
-        store: Arc<GuardedCheckpointer>,
+        store: Arc<A::State>,
     ) -> Result<(), Error> {
         command.address.key()?;
         if command.command_id.trim().is_empty()
@@ -95,7 +94,7 @@ impl RunSupervisor {
         }
         store.pending_cancel(&command.address).await?;
         self.store
-            .validate_pending_cancel(&store.lease, &command.address, command.through)
+            .validate_pending_cancel(store.lease(), &command.address, command.through)
             .await?;
         let path = recovery_path(
             &root,
@@ -150,7 +149,7 @@ async fn checkpoint(
     }
     Ok(cp)
 }
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     /// Inspect a known model failure of a recorded descendant. This issues no
     /// retry authority; execute with retry_model validates the complete path.
     pub async fn child_model_retry_ticket(

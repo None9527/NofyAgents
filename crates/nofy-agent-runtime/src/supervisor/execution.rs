@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    lease::LeaseAuthority,
-    runtime_contract::{ActionReceiptIdentity, RunLifecycle},
-};
+use crate::runtime_contract::ActionReceiptIdentity;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -15,25 +12,11 @@ pub(super) enum ManagedActionExecution {
     Unsettled(Box<Result<RunOutcome, Error>>),
 }
 
-fn is_transient_renew_error(error: &Error) -> bool {
-    let Error::Checkpoint(message) = error else {
-        return false;
-    };
-    let Some(sqlite_message) = message.strip_prefix("sqlite: ") else {
-        return false;
-    };
-    let lower = sqlite_message.to_ascii_lowercase();
-    lower.contains("database is locked")
-        || lower.contains("database table is locked")
-        || lower.contains("database file is locked")
-        || lower.contains("database is busy")
-        || lower.contains("sqlite_busy")
-        || lower.contains("sqlite_locked")
-        || lower.contains("locking protocol")
-}
+#[cfg(test)]
+use crate::durable::is_transient_renew_error;
 
-impl RunSupervisor {
-    pub fn new(store: SqliteStore) -> Self {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
+    pub fn new(store: A) -> Self {
         Self {
             store,
             ttl: Duration::from_secs(30),
@@ -149,7 +132,7 @@ impl RunSupervisor {
                         match renew_result {
                             Ok(()) => break None,
                             Err(error)
-                                if is_transient_renew_error(&error)
+                                if self.store.retryable_renew_error(&error)
                                     && attempts < RENEW_TRANSIENT_RETRIES =>
                             {
                                 attempts += 1;
@@ -233,7 +216,7 @@ impl RunSupervisor {
                 .await?;
             if let Some(mode) = approval_mode {
                 context.capabilities.insert(TurnApprovalPolicy {
-                    store: self.store.clone(),
+                    policy: Arc::new(DurableApprovalPolicy::new(self.store.clone())),
                     mode,
                 });
             }

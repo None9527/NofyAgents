@@ -1,8 +1,6 @@
 //! Unified idempotent `RunCommand` execution over `agent_runtime_commands`.
 use super::*;
-use crate::runtime_contract::{
-    ApprovalLifecycle, BudgetAmendTarget, BudgetAmendment, BudgetLifecycle, RunLifecycle,
-};
+use crate::runtime_contract::{BudgetAmendTarget, BudgetAmendment, BudgetLifecycle};
 
 const MANAGED_ACTION_CAPACITY: u64 = 32_768;
 const MANAGED_ACTION_PRUNE_BATCH: i64 = 512;
@@ -333,7 +331,7 @@ pub(in crate::supervisor) fn settle_in_tx(
         .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     /// Claim the original root lease before dispatch and persist the command
     /// receipt under that same fence. A crash leaves an unacknowledged command
     /// for explicit replay through the original controller/checkpoint proofs.
@@ -373,7 +371,7 @@ impl RunSupervisor {
         };
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 job.submission.thread_key(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -391,7 +389,7 @@ impl RunSupervisor {
                 ),
             )
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(record) => {
                 released?;
@@ -471,7 +469,7 @@ impl RunSupervisor {
                             "amend_budget target governance profile not found on run".into(),
                         ));
                     }
-                    let storage_id = self.store.logical_identity().to_owned();
+                    let storage_id = self.store.authority_identity().to_owned();
                     for profile in &targets {
                         if profile.storage_identity().as_deref() != Some(storage_id.as_str()) {
                             return Err(Error::Composition(

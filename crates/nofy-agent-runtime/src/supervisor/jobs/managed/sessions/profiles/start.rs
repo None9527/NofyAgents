@@ -1,7 +1,6 @@
 //! The prepare record survives a lost connection; dispatch waits for one commit.
 use super::commands::{Operation, SessionError, operation, previous, save_operation};
 use super::*;
-use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::SessionStart;
 
@@ -35,7 +34,7 @@ fn branch_identity(
     }
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn replay_session_fork(
         &self,
         command: &super::super::branches::SessionFork,
@@ -226,7 +225,7 @@ impl RunSupervisor {
         }
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 p.submission.thread_key(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -236,7 +235,7 @@ impl RunSupervisor {
             .store
             .apply_session_start(&lease, &command.command_id, &hash)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(receipt) => {
                 released?;

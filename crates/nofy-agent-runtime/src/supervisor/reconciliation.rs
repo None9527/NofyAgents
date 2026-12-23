@@ -24,7 +24,7 @@ fn identity(compiled: &ExecutionPlan, context: &RunContext) -> RecoveryRootIdent
         snapshot: compiled.snapshot.clone(),
     }
 }
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn reconcile_program_child(
         &self,
         compiled: &CompiledProgram,
@@ -47,7 +47,7 @@ impl RunSupervisor {
         }
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 compiled.agent.checkpoint_key(&context.thread_id),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -56,7 +56,7 @@ impl RunSupervisor {
         let result = self
             .accept_child_reconciliation_leased(compiled, context, receipt, &lease)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(()) => released,
             Err(error) => Err(error),
@@ -78,13 +78,13 @@ impl RunSupervisor {
             .await
     }
 }
-struct ReceiptControl {
-    store: SqliteStore,
+struct ReceiptControl<A: RuntimeAuthority> {
+    store: A,
     identity: SupervisedIdentity,
     key: String,
 }
 #[async_trait::async_trait]
-impl ReconciliationControl for ReceiptControl {
+impl<A: RuntimeAuthority> ReconciliationControl for ReceiptControl<A> {
     async fn reject(&self, reason: &str) -> Result<(), Error> {
         self.store
             .reject_tool_evidence(
@@ -96,7 +96,7 @@ impl ReconciliationControl for ReceiptControl {
             .await
     }
 }
-impl TreeObserver {
+impl<A: RuntimeAuthority> TreeObserver<A> {
     pub(super) async fn reconciliation_input(
         &self,
         context: &RunContext,
@@ -104,7 +104,7 @@ impl TreeObserver {
     ) -> Result<Option<ReconciliationInput>, Error> {
         let checkpoint = self
             .store
-            .guarded(&self.identity.lease)
+            .fenced_state(&self.identity.lease)?
             .load(&agent.checkpoint_key(&context.thread_id))
             .await?;
         let Some(checkpoint) = checkpoint else {

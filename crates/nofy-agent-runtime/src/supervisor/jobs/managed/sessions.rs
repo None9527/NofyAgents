@@ -635,7 +635,7 @@ fn enroll(
     Ok(binding)
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     /// Enroll the exact original first root, preserving its ledger and input.
     pub async fn create_session(&self, request: SessionRequest) -> Result<SessionView, Error> {
         bounded_name(&request.id)?;
@@ -683,7 +683,7 @@ impl RunSupervisor {
         }
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 job.submission.thread_key(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -698,7 +698,7 @@ impl RunSupervisor {
             observed_ms: now,
         };
         let result = self.store.enroll_existing_session(&lease, enrollment).await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(v) => {
                 released?;
@@ -824,7 +824,7 @@ impl RunSupervisor {
 
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 thread_key.clone(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -839,7 +839,7 @@ impl RunSupervisor {
             managed_request: managed_req,
         };
         let result = self.store.commit_session_turn(&lease, prepared).await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(receipt) => {
                 released?;

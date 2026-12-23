@@ -2,7 +2,7 @@ use super::*;
 
 pub use crate::runtime_contract::{SessionRoute, SessionRouteView};
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn route_session(
         &self,
         request: SessionRoute,
@@ -61,7 +61,7 @@ impl RunSupervisor {
             request.session_id.clone(),
             content_digest(&request)?,
             request.labels,
-            self.store.clock.now_ms(),
+            self.store.event_clock().now_ms(),
         );
         input.candidates = candidates.clone();
         let proposal = if frozen.is_some() {

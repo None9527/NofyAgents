@@ -267,7 +267,7 @@ pub(super) fn install(
     })
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn fork_session(
         &self,
         command: SessionFork,

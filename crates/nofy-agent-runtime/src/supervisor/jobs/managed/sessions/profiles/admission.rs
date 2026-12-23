@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) use crate::runtime_contract::SessionAdmissionIntent as Intent;
-use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::SessionPolicyEpoch;
 
@@ -246,7 +245,7 @@ pub(in crate::supervisor) fn finish(
     Ok(())
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(in crate::supervisor) async fn prepare_session_policy(
         &self,
         run: &str,

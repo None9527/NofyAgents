@@ -294,7 +294,7 @@ impl SqliteStore {
     }
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn start_work(
         &self,
         session: &str,

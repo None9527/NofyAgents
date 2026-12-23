@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(test)]
 use crate::runtime_contract::RunLifecycle;
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -43,15 +44,15 @@ enum SinkCommand {
 }
 
 pub(super) struct DurableEventSink {
-    clock: Arc<dyn crate::durable::Clock>,
+    clock: Arc<dyn crate::lease::Clock>,
     tx: mpsc::Sender<SinkCommand>,
     delta_primed: AtomicBool,
     async_error: Arc<Mutex<Option<String>>>,
 }
 
 impl DurableEventSink {
-    pub(super) fn new(store: SqliteStore, identity: SupervisedIdentity) -> Self {
-        let clock = store.clock.clone();
+    pub(super) fn new<A: RuntimeAuthority>(store: A, identity: SupervisedIdentity) -> Self {
+        let clock = store.event_clock();
         let (tx, rx) = mpsc::channel(DELTA_CHANNEL_CAPACITY);
         let async_error = Arc::new(Mutex::new(None));
         tokio::spawn(run_writer(store, identity, rx, async_error.clone()));
@@ -214,8 +215,8 @@ fn reply_barrier_err(command: SinkCommand, error: Error) {
     }
 }
 
-async fn flush_pending(
-    store: &SqliteStore,
+async fn flush_pending<A: RuntimeAuthority>(
+    store: &A,
     identity: &SupervisedIdentity,
     pending: &mut Vec<BufferedDelta>,
 ) -> Result<(), Error> {
@@ -233,8 +234,8 @@ async fn flush_pending(
     Ok(())
 }
 
-async fn commit_unique_event(
-    store: &SqliteStore,
+async fn commit_unique_event<A: RuntimeAuthority>(
+    store: &A,
     identity: &SupervisedIdentity,
     scope: crate::events::EventScope,
     event: crate::agent::RunEvent,
@@ -253,8 +254,8 @@ async fn commit_unique_event(
         .await
 }
 
-async fn handle_barrier(
-    store: &SqliteStore,
+async fn handle_barrier<A: RuntimeAuthority>(
+    store: &A,
     identity: &SupervisedIdentity,
     pending: &mut Vec<BufferedDelta>,
     command: SinkCommand,
@@ -314,8 +315,8 @@ async fn handle_barrier(
     }
 }
 
-async fn run_writer(
-    store: SqliteStore,
+async fn run_writer<A: RuntimeAuthority>(
+    store: A,
     identity: SupervisedIdentity,
     mut rx: mpsc::Receiver<SinkCommand>,
     async_error: Arc<Mutex<Option<String>>>,

@@ -128,8 +128,8 @@ fn select(
     ))
 }
 
-pub(super) async fn respond(
-    supervisor: &RunSupervisor,
+pub(super) async fn respond<A: RuntimeAuthority>(
+    supervisor: &RunSupervisor<A>,
     compiled: &ExecutionPlan,
     job: &ExecutionJobRecord,
     lease: &Lease,
@@ -145,7 +145,7 @@ pub(super) async fn respond(
     else {
         return Err(Error::Composition("expected human managed command".into()));
     };
-    let store = supervisor.store.guarded(lease);
+    let store = supervisor.store.fenced_state(lease)?;
     let root = store
         .load(&job.submission.thread_key())
         .await?

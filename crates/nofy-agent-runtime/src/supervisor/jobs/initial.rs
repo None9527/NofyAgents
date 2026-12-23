@@ -95,7 +95,7 @@ pub(super) fn reject_for_root(
 }
 
 #[async_trait::async_trait]
-impl InitialInputReceipt for InitialReceipt {
+impl<A: RuntimeAuthority> InitialInputReceipt for InitialReceipt<A> {
     fn proof(&self) -> InitialInputProof {
         self.proof.clone()
     }

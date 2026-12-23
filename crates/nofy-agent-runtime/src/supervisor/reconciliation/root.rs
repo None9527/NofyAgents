@@ -6,7 +6,7 @@ mod tests;
 
 pub use crate::runtime_contract::{RootRecoveryTarget, RootToolReconciliation};
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(in crate::supervisor) async fn accept_root_tool_reconciliation_leased(
         &self,
         compiled: &ExecutionPlan,

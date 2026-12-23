@@ -1,7 +1,6 @@
 //! Administrative termination preserves native evidence and seals the original
 //! namespace. It never restores a factory or manufactures a business outcome.
 use super::*;
-use crate::runtime_contract::RunLifecycle;
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +59,7 @@ impl SqliteStore {
     }
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) async fn administrative_action(
         &self,
         job: &ExecutionJobRecord,
@@ -68,7 +67,7 @@ impl RunSupervisor {
     ) -> Result<ManagedActionRecord, Error> {
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 job.submission.thread_key(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -78,7 +77,7 @@ impl RunSupervisor {
             .store
             .apply_administrative_action(&lease, &record.action.command_id)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(record) => {
                 released?;

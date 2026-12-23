@@ -285,7 +285,7 @@ pub(super) fn make_input(
     }
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) async fn evaluate_policy(
         &self,
         frozen: Option<&policy::Frozen>,

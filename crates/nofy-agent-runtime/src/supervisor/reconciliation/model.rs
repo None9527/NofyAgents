@@ -10,7 +10,7 @@ struct Target {
     composition: String,
     checkpoint_key: String,
 }
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     /// Read a settled root failure ticket. Unknown attempts remain in the
     /// reconciliation view and cannot acquire retry authority here.
     pub async fn root_model_retry_ticket(
@@ -138,7 +138,7 @@ impl RunSupervisor {
                 "model evidence target thread changed".into(),
             ));
         }
-        let guarded = Arc::new(self.store.guarded(lease));
+        let guarded = Arc::new(self.store.fenced_state(lease)?);
         let cp = guarded
             .load(&target.checkpoint_key)
             .await?

@@ -330,7 +330,7 @@ pub(super) fn attach_managed_request(
     Ok(())
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     /// Both the exact public request and existing frozen Program job commit
     /// together. Existing IDs never select a newly activated release.
     pub async fn submit_managed(

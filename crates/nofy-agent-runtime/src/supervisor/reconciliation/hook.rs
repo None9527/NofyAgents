@@ -5,7 +5,7 @@ use crate::hooks::{
 };
 use std::collections::BTreeMap;
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     async fn hook_parent_path(
         &self,
         root: &str,
@@ -119,8 +119,8 @@ impl RunSupervisor {
         let key = self.store.recovery_root_key(root).await?;
         let lease = self
             .store
-            .acquire(
-                &key,
+            .acquire_lease(
+                key,
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
             )
@@ -128,7 +128,7 @@ impl RunSupervisor {
         let result = self
             .accept_hook_receipt(root, command, receipt, &lease)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(()) => released,
             Err(error) => Err(error),
@@ -163,8 +163,12 @@ impl RunSupervisor {
             .store
             .hook_recovery_target(root, &receipt.ticket)
             .await?;
-        self.hook_parent_path(root, &target.event, Arc::new(self.store.guarded(lease)))
-            .await?;
+        self.hook_parent_path(
+            root,
+            &target.event,
+            Arc::new(self.store.fenced_state(lease)?),
+        )
+        .await?;
         self.store
             .accept_hook_evidence(lease, root, &record.composition, command, receipt)
             .await

@@ -175,7 +175,7 @@ fn insert(
     })
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn submit_program(
         &self,
         submission: ProgramSubmission,
@@ -246,14 +246,14 @@ fn load(
 #[derive(Clone)]
 struct Admission(InitialInputProof);
 
-struct InitialReceipt {
-    store: SqliteStore,
+struct InitialReceipt<A: RuntimeAuthority> {
+    store: A,
     lease: Lease,
     saved: Saved,
     proof: InitialInputProof,
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) async fn attach_job(
         &self,
         compiled: &ExecutionPlan,
@@ -282,7 +282,7 @@ impl RunSupervisor {
             ));
         }
         let proof = saved.proof()?;
-        let checkpoint = self.store.guarded(lease).load(&lease.key).await?;
+        let checkpoint = self.store.fenced_state(lease)?.load(&lease.key).await?;
         let initialized = checkpoint.as_ref().is_some_and(|checkpoint| {
             checkpoint.state.input_progress.initial.as_ref() == Some(&proof)
         });

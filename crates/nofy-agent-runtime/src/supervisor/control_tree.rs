@@ -1,6 +1,6 @@
 use super::*;
 
-impl TreeObserver {
+impl<A: RuntimeAuthority> TreeObserver<A> {
     pub(super) async fn observe_control(
         &self,
         parent: &RunContext,

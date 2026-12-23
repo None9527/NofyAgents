@@ -17,6 +17,7 @@ mod durable_events;
 pub mod jobs;
 mod reconciliation;
 use crate::durable::{Lease, SqliteStore, check_lease, db_error};
+use crate::runtime_contract::RuntimeAuthority;
 use crate::{
     Admission, Checkpointer, Error, Policy, RunContext, RunInput, RunOutcome, RunState, ToolCall,
 };
@@ -47,12 +48,12 @@ fn outcome_status(outcome: &RunOutcome) -> &'static str {
     }
 }
 
-struct TreeObserver {
-    store: SqliteStore,
+struct TreeObserver<A: RuntimeAuthority> {
+    store: A,
     identity: SupervisedIdentity,
 }
 #[async_trait::async_trait]
-impl crate::composition::ChildObserver for TreeObserver {
+impl<A: RuntimeAuthority> crate::composition::ChildObserver for TreeObserver<A> {
     #[cfg(feature = "workflow")]
     async fn control(
         &self,
@@ -130,14 +131,14 @@ pub(crate) struct SupervisedIdentity {
 
 use durable_events::DurableEventSink;
 
-pub struct DurableApprovalPolicy {
-    store: SqliteStore,
+pub struct DurableApprovalPolicy<A: RuntimeAuthority = SqliteStore> {
+    store: A,
 }
 
 pub use crate::runtime_contract::ApprovalMode;
 
 pub(crate) struct TurnApprovalPolicy {
-    pub store: SqliteStore,
+    pub policy: Arc<dyn Policy>,
     pub mode: ApprovalMode,
 }
 
@@ -166,7 +167,7 @@ impl Policy for TurnApprovalPolicy {
         {
             return Ok(Admission::Allow);
         }
-        let policy = DurableApprovalPolicy::new(self.store.clone());
+        let policy = &self.policy;
         use nofy_tool::runtime::dispatch::ApprovalEffect;
         match self.mode {
             ApprovalMode::Yolo => Ok(Admission::Allow),
@@ -203,13 +204,13 @@ impl Policy for TurnApprovalPolicy {
         }
     }
 }
-impl DurableApprovalPolicy {
-    pub fn new(store: SqliteStore) -> Self {
+impl<A: RuntimeAuthority> DurableApprovalPolicy<A> {
+    pub fn new(store: A) -> Self {
         Self { store }
     }
 }
 #[async_trait::async_trait]
-impl Policy for DurableApprovalPolicy {
+impl<A: RuntimeAuthority> Policy for DurableApprovalPolicy<A> {
     async fn admit(
         &self,
         call: &ToolCall,
@@ -264,8 +265,8 @@ impl Policy for DurableApprovalPolicy {
     }
 }
 
-pub struct RunSupervisor {
-    store: SqliteStore,
+pub struct RunSupervisor<A: RuntimeAuthority = SqliteStore> {
+    store: A,
     ttl: Duration,
     session_registry: Option<Arc<crate::registry::ModuleRegistry>>,
 }

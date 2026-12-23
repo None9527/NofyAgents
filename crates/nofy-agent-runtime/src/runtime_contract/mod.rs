@@ -27,6 +27,31 @@ pub use session_mutations::*;
 pub use submission::*;
 pub use work::*;
 
+/// One transactional runtime authority, shared by Supervisor and Host.
+/// SQL adapters implement this once and issue a single fenced state.
+pub trait RuntimeAuthority:
+    crate::lease::LeaseAuthority<Proof = crate::lease::Lease, State: FencedHookEffects>
+    + RunLifecycle
+    + JobLifecycle
+    + WorkLifecycle
+    + SessionLifecycle
+    + ApprovalLifecycle
+    + BudgetLifecycle
+    + RecoveryLifecycle
+    + RuntimeQueries
+    + crate::Checkpointer
+    + crate::governance::BudgetStore
+    + Clone
+    + 'static
+{
+    /// Observation timestamps are not authoritative lease expiry time.
+    fn event_clock(&self) -> std::sync::Arc<dyn crate::lease::Clock>;
+    /// Only definite retryable renew failures (not fence loss) return true.
+    fn retryable_renew_error(&self, _error: &crate::Error) -> bool {
+        false
+    }
+}
+
 // Stable compatibility names for session public callers.
 pub use session::{PolicySelection as SessionPolicySelection, SessionError as SessionCommandError};
 

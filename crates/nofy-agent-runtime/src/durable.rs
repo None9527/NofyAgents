@@ -8,22 +8,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
-pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> u64;
-}
-pub struct SystemClock;
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as u64
-    }
-}
+pub use crate::lease::{Clock, SystemClock};
 pub(crate) fn db_error(error: impl std::fmt::Display) -> Error {
     Error::Checkpoint(format!("sqlite: {error}"))
 }
@@ -937,6 +925,32 @@ impl Checkpointer for GuardedCheckpointer {
         self.store
             .save_guarded(key, expected, checkpoint, Some(self.lease.clone()))
             .await
+    }
+}
+
+pub(crate) fn is_transient_renew_error(error: &Error) -> bool {
+    let Error::Checkpoint(message) = error else {
+        return false;
+    };
+    let Some(sqlite_message) = message.strip_prefix("sqlite: ") else {
+        return false;
+    };
+    let lower = sqlite_message.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database file is locked")
+        || lower.contains("database is busy")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("locking protocol")
+}
+
+impl crate::runtime_contract::RuntimeAuthority for SqliteStore {
+    fn event_clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+    fn retryable_renew_error(&self, error: &Error) -> bool {
+        is_transient_renew_error(error)
     }
 }
 

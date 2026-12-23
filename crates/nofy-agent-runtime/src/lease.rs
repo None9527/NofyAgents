@@ -2,7 +2,21 @@
 //! A proof is not permission on its own: every operation must verify it against
 //! the same authority in the transaction that observes or mutates durable state.
 use crate::{Checkpointer, Error, governance::BudgetStore, mailbox::InputInbox};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as u64
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Lease {
@@ -14,8 +28,7 @@ pub struct Lease {
 impl Lease {
     /// Construct a proof after the backend has atomically acquired ownership.
     /// The receiving backend must still validate the persisted owner/fence/expiry.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn issued(
+    pub fn issued(
         authority: String,
         key: String,
         owner: String,

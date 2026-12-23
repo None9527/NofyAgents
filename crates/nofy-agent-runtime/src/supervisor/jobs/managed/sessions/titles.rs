@@ -229,7 +229,7 @@ impl SqliteStore {
     }
 }
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub async fn generate_session_title(
         &self,
         registry: &crate::registry::ModuleRegistry,

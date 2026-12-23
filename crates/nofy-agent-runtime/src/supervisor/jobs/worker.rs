@@ -1,6 +1,6 @@
 use super::*;
 
-impl RunSupervisor {
+impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) async fn restore_job_plan(
         &self,
         registry: &crate::registry::ModuleRegistry,
@@ -102,7 +102,7 @@ impl RunSupervisor {
         }
         let lease = self
             .store
-            .acquire(
+            .acquire_lease(
                 job.submission.thread_key(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
@@ -111,7 +111,7 @@ impl RunSupervisor {
         let result = self
             .execute_submitted_leased(&compiled, job, &lease, require_runnable)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(result) => {
                 released?;
