@@ -4,7 +4,7 @@ use crate::{
     durable::Lease,
     governance::{
         BudgetActivity, BudgetClaim, BudgetCost, BudgetDecision, BudgetLimits, BudgetReceipt,
-        BudgetRequest, BudgetReservation, BudgetSpec, BudgetStore,
+        BudgetRequest, BudgetReservation, BudgetScope, BudgetSpec, BudgetStore,
     },
     hooks::{EventCatalog, journal::Saved},
 };
@@ -519,6 +519,38 @@ async fn clearing_a_context_binding_cannot_remove_native_effect_authority() {
     services.restore(&mut context).unwrap();
     let restored = context.capabilities.get::<NativeControl>().unwrap();
     assert_eq!(restored.root, "root");
-    assert_eq!(restored.guard.lease.owner, f.lease.owner);
+    assert_eq!(restored.guard.lease().owner, f.lease.owner);
     assert_eq!(restored.storage, f.store.logical_identity());
+}
+
+#[tokio::test]
+async fn a_live_foreign_lease_cannot_mutate_original_hook_effect() {
+    let f = fixture(0, 0).await;
+    let other = f
+        .store
+        .acquire("other", "owner", Duration::from_secs(300))
+        .await
+        .unwrap();
+    let guard = f.store.guarded(&other);
+    let before = snapshot(&f.store).await;
+    assert!(guard.begin_hook_effect(f.intent.clone()).await.is_err());
+    assert!(guard.replay_hook_effect(f.intent.clone()).await.is_err());
+    assert!(
+        guard
+            .complete_hook_effect(f.intent.clone(), json!({"foreign": true}))
+            .await
+            .is_err()
+    );
+    assert!(
+        guard
+            .hook_reconciliation_id(f.intent.id.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(snapshot(&f.store).await, before);
+    let original = f.store.guarded(&f.lease);
+    assert!(matches!(
+        original.replay_hook_effect(f.intent.clone()).await.unwrap(),
+        HookEffectReplay::Pause(_)
+    ));
 }

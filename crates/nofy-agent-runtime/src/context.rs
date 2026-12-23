@@ -53,7 +53,6 @@ pub(crate) struct RunServices {
     supervisor: Option<std::sync::Arc<crate::supervisor::SupervisedIdentity>>,
     #[cfg(feature = "sqlite")]
     turn_approval: Option<std::sync::Arc<crate::supervisor::TurnApprovalPolicy>>,
-    #[cfg(feature = "sqlite")]
     hook_effects: Option<std::sync::Arc<crate::hooks::primitive::NativeControl>>,
 }
 impl RunServices {
@@ -70,7 +69,6 @@ impl RunServices {
             supervisor: context.capabilities.get(),
             #[cfg(feature = "sqlite")]
             turn_approval: context.capabilities.get(),
-            #[cfg(feature = "sqlite")]
             hook_effects: context.capabilities.get(),
         }
     }
@@ -99,7 +97,6 @@ impl RunServices {
         if let Some(supervisor) = self.supervisor {
             context.capabilities.insert_arc(supervisor);
         }
-        #[cfg(feature = "sqlite")]
         if let Some(effects) = self.hook_effects {
             context.capabilities.insert_arc(effects);
         }

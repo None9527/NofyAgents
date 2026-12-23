@@ -27,7 +27,6 @@ pub use profile::{GovernanceProfile, InstalledBudget, ModelRetryPolicy};
 pub(crate) use runtime::{BudgetControl, SupervisedBudgetBackend};
 pub(crate) use runtime::{GroupAdmission, reserve, settle};
 pub(crate) use runtime::{cancellation as cancellation_error, prepare as runtime_prepare};
-#[cfg(feature = "sqlite")]
 pub(crate) use tool::fingerprint as primitive_fingerprint;
 pub(crate) use tool::reconcile_tool;
 pub use tool::{dispatch_tool, tool_operation};

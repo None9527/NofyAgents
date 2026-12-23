@@ -2,71 +2,16 @@ use super::*;
 use crate::{
     Checkpoint,
     durable::{GuardedCheckpointer, SqliteStore, check_lease, db_error},
-    governance::{BudgetControl, BudgetScope},
+    runtime_contract::{
+        FencedHookEffects, HookEffectIntent as Intent, HookEffectLocation, HookEffectReplay,
+        HookEffectSource as Source, effect_id,
+    },
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use std::sync::Arc;
 
 mod recovery;
 pub(crate) use recovery::{accept, accepted, target, targets};
-
-#[derive(Clone)]
-pub(crate) struct NativeControl {
-    pub guard: GuardedCheckpointer,
-    root: String,
-    composition: String,
-    storage: String,
-}
-impl NativeControl {
-    pub(crate) fn new(guard: GuardedCheckpointer, root: &str, composition: &str) -> Self {
-        Self {
-            storage: guard.store.logical_identity().to_owned(),
-            guard,
-            root: root.into(),
-            composition: composition.into(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Scope {
-    control: Arc<NativeControl>,
-    event: Arc<HookEvent>,
-    bus: String,
-    hook: String,
-    declaration: EventDeclaration,
-    pub(super) journal_key: Option<String>,
-    #[cfg(feature = "workflow")]
-    location: Option<crate::controllers::ExecutionCheckpoint>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Source {
-    key: String,
-    composition: String,
-    graph: bool,
-    fingerprint: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Intent {
-    id: String,
-    root: String,
-    root_composition: String,
-    event_id: String,
-    event_digest: String,
-    bus: String,
-    hook: String,
-    journal_key: String,
-    declaration: EventDeclaration,
-    source: Source,
-    tool: String,
-    operation: String,
-    fingerprint: String,
-    scopes: Vec<BudgetScope>,
-    authority: String,
-}
 
 #[derive(Serialize, Deserialize)]
 struct Frame {
@@ -77,9 +22,6 @@ struct Frame {
     reconciliation: Option<String>,
 }
 
-fn effect_id(event: &str, hook: &str, journal: &str) -> String {
-    crate::identity::key_hash_hex("hook-effect", &[event, hook, journal])
-}
 fn effect_key(id: &str) -> String {
     format!("hook-effect-v1:{id}")
 }
@@ -195,98 +137,96 @@ fn source_matches(tx: &Transaction<'_>, intent: &Intent, event: &HookEvent) -> R
         && parent_fingerprint(&cp.state, event)? == intent.source.fingerprint)
 }
 
-impl Scope {
-    pub(super) fn new(
-        control: Arc<NativeControl>,
-        bus: &HookBus,
-        registration: &HookRegistration,
-        event: &HookEvent,
-        context: &RunContext,
-    ) -> Self {
-        #[cfg(not(feature = "workflow"))]
-        let _ = context;
-        Self {
-            control,
-            event: Arc::new(event.clone()),
-            bus: bus.identity.clone(),
-            hook: registration.identity.clone(),
-            declaration: registration.declaration.clone(),
-            journal_key: None,
-            #[cfg(feature = "workflow")]
-            location: context
-                .capabilities
-                .get::<crate::controllers::ExecutionCheckpoint>()
-                .map(|p| p.as_ref().clone()),
-        }
-    }
-    pub(super) fn identity(&self) -> String {
-        crate::identity::key_hash(
-            "hook.effects/v1",
-            &[
-                &self.control.storage,
-                &self.control.root,
-                &self.event.id,
-                &self.bus,
-                &self.hook,
-            ],
+fn check_hook_root(
+    tx: &Transaction<'_>,
+    lease: &crate::lease::Lease,
+    root: &str,
+    composition: &str,
+    now: u64,
+) -> Result<(), Error> {
+    crate::supervisor::check_supervised_root(tx, lease, root, now)?;
+    let stored: String = tx
+        .query_row(
+            "SELECT json_extract(payload,'$.composition') FROM agent_runtime_runs WHERE id=?1",
+            [root],
+            |r| r.get(0),
         )
+        .map_err(db_error)?;
+    if stored != composition {
+        return Err(checkpoint("Hook root composition changed"));
     }
-    async fn intent(
+    Ok(())
+}
+
+impl GuardedCheckpointer {
+    async fn hook_effect_access<T: Send + 'static>(
         &self,
-        context: &RunContext,
-        call: &ToolCall,
-        revision: &str,
-        dispatch: &dyn ToolDispatch,
-    ) -> Result<Intent, Error> {
-        if dispatch.is_resumable() {
-            return Err(checkpoint(
-                "primitive Hook evidence cannot settle an owned controller",
-            ));
-        }
-        let journal_key = self
-            .journal_key
+        intent: Intent,
+        operation: impl FnOnce(&Transaction<'_>, &Intent) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let guard = self.clone();
+        self.store
             .clone()
-            .ok_or_else(|| checkpoint("native Hook requires its original journal"))?;
-        let mut scopes = Vec::new();
-        if let Some(control) = context.capabilities.get::<BudgetControl>() {
-            for entry in &control.entries {
-                if entry.store.storage_identity().as_deref() != Some(self.control.storage.as_str())
-                {
-                    return Err(checkpoint("Hook budget storage changed"));
+            .transaction_owned(guard.lease.clone(), move |tx| {
+                check_hook_root(
+                    tx,
+                    &guard.lease,
+                    &intent.root,
+                    &intent.root_composition,
+                    guard.store.clock.now_ms(),
+                )?;
+                if intent.id != effect_id(&intent.event_id, &intent.hook, &intent.journal_key) {
+                    return Err(checkpoint("Hook effect intent identity changed"));
                 }
-                scopes.push(entry.spec.scope.clone());
-            }
-        }
-        let control = self.control.clone();
-        let event = self.event.clone();
-        #[cfg(feature = "workflow")]
-        let location = self.location.clone();
-        let source = control
-            .guard
-            .store
+                let (_, saved) = outer(tx, &intent)?;
+                if !source_matches(tx, &intent, &saved.event)? {
+                    return Err(checkpoint("Hook source advanced"));
+                }
+                operation(tx, &intent)
+            })
+            .await
+    }
+}
+#[async_trait::async_trait]
+impl FencedHookEffects for GuardedCheckpointer {
+    fn lease(&self) -> &crate::lease::Lease {
+        &self.lease
+    }
+
+    async fn resolve_hook_source(
+        &self,
+        root: String,
+        root_composition: String,
+        event: HookEvent,
+        location: Option<HookEffectLocation>,
+    ) -> Result<Source, Error> {
+        let guard = self.clone();
+        self.store
             .clone()
             .transaction(move |tx| {
-                check_lease(tx, &control.guard.lease, control.guard.store.clock.now_ms())?;
-                #[cfg(feature = "workflow")]
-                let found = location.map(|p| (p.key, p.composition, p.run_id.is_none()));
-                #[cfg(not(feature = "workflow"))]
-                let found: Option<(String, String, bool)> = None;
+                check_hook_root(
+                    tx,
+                    &guard.lease,
+                    &root,
+                    &root_composition,
+                    guard.store.clock.now_ms(),
+                )?;
+                if event.scope.root_run_id != root {
+                    return Err(checkpoint("Hook source root changed"));
+                }
+                let found = location.map(|p| (p.key, p.composition, p.graph));
                 let (key, composition, graph) = if let Some(found) = found {
                     found
-                } else if event.scope.run_id == control.root {
-                    (
-                        control.guard.lease.key.clone(),
-                        control.composition.clone(),
-                        false,
-                    )
+                } else if event.scope.run_id == root {
+                    (guard.lease.key.clone(), root_composition.clone(), false)
                 } else {
-                    let child_key = serde_json::to_string(&(&control.root, &event.scope.run_id))
-                        .map_err(db_error)?;
+                    let child_key =
+                        serde_json::to_string(&(&root, &event.scope.run_id)).map_err(db_error)?;
                     let payload: Option<String> = tx
                         .query_row(
                             "SELECT payload FROM agent_runtime_children
                          WHERE root_id = ?1 AND key = ?2 AND mode = 'attached'",
-                            params![control.root, child_key],
+                            params![root, child_key],
                             |r| r.get(0),
                         )
                         .optional()
@@ -316,110 +256,48 @@ impl Scope {
                     fingerprint: parent_fingerprint(&cp.state, &event)?,
                 })
             })
-            .await?;
-        Ok(Intent {
-            id: effect_id(&self.event.id, &self.hook, &journal_key),
-            root: self.control.root.clone(),
-            root_composition: self.control.composition.clone(),
-            event_id: self.event.id.clone(),
-            event_digest: crate::system::content_digest(self.event.as_ref())?,
-            bus: self.bus.clone(),
-            hook: self.hook.clone(),
-            journal_key,
-            declaration: self.declaration.clone(),
-            source,
-            tool: call.name.clone(),
-            operation: call.id.clone(),
-            fingerprint: crate::governance::primitive_fingerprint(dispatch, call, revision)?,
-            scopes,
-            authority: crate::governance::receipt_identity(context)
-                .unwrap_or_else(|| self.identity()),
-        })
-    }
-    async fn access<T: Send + 'static>(
-        &self,
-        intent: Intent,
-        operation: impl FnOnce(&Transaction<'_>, &Intent) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let control = self.control.clone();
-        control
-            .guard
-            .store
-            .clone()
-            .transaction_owned(control.guard.lease.clone(), move |tx| {
-                check_lease(tx, &control.guard.lease, control.guard.store.clock.now_ms())?;
-                let (_, saved) = outer(tx, &intent)?;
-                if !source_matches(tx, &intent, &saved.event)? {
-                    return Err(checkpoint("Hook source advanced"));
-                }
-                operation(tx, &intent)
-            })
             .await
     }
-    pub(super) async fn replay(
-        &self,
-        context: &RunContext,
-        call: &ToolCall,
-        revision: &str,
-        dispatch: &dyn ToolDispatch,
-    ) -> Result<Option<Result<TypedToolOutput, ToolError>>, Error> {
-        let intent = self.intent(context, call, revision, dispatch).await?;
-        let clock = self.control.guard.store.clock.clone();
-        enum Replay {
-            Result(Value),
-            Empty,
-            Pause(Value),
-        }
-        let replay=self.access(intent,move|tx,intent| {
+    async fn replay_hook_effect(&self, intent: Intent) -> Result<HookEffectReplay, Error> {
+        let clock = self.store.clock.clone();
+        self.hook_effect_access(intent,move|tx,intent| {
             let key=effect_key(&intent.id);
             let old=load(tx,&key)?;
             let mut frame=match &old {
                 Some(cp)=>{let frame=decode(cp)?;if crate::system::content_digest(&frame.intent)?!=crate::system::content_digest(intent)? {return Err(checkpoint("Hook primitive contract changed"));} frame},
                 None=>Frame {version:1,intent:intent.clone(),result:None,reconciliation:None},
             };
-            if let Some(result)=frame.result {return Ok(Replay::Result(result));}
+            if let Some(result)=frame.result {return Ok(HookEffectReplay::Result(result));}
             let state=crate::governance::sqlite::inspect_primitive(tx,&intent.scopes,&intent.operation,&intent.fingerprint)?;
             match state {
                 crate::governance::sqlite::PrimitiveState::Recorded(receipt)=>{
                     crate::governance::sqlite::settle_primitive(tx,&intent.scopes,&intent.operation,&intent.fingerprint,&receipt,false,clock.now_ms())?;
                     frame.result=Some(receipt.value.clone());save(tx,&key,old.as_ref().map(|p|p.revision),frame_checkpoint(&frame)?)?;
-                    Ok(Replay::Result(receipt.value))
+                    Ok(HookEffectReplay::Result(receipt.value))
                 }
                 crate::governance::sqlite::PrimitiveState::Uncertain => {
                     if let Some(first_scope) = intent.scopes.first() {
                         if old.is_none() {
                             save(tx, &key, None, frame_checkpoint(&frame)?)?;
                         }
-                        Ok(Replay::Pause(
+                        Ok(HookEffectReplay::Pause(
                             json!({"kind":"budget_uncertain","operation_id":intent.operation,"scope":first_scope}),
                         ))
                     } else if old.is_some() {
-                        Ok(Replay::Pause(
+                        Ok(HookEffectReplay::Pause(
                             json!({"kind":"uncertain_hook","event_id":intent.event_id,"hook":intent.hook}),
                         ))
                     } else {
-                        Ok(Replay::Empty)
+                        Ok(HookEffectReplay::Empty)
                     }
                 }
-                _ if old.is_some() && intent.scopes.is_empty()=>Ok(Replay::Pause(json!({"kind":"uncertain_hook","event_id":intent.event_id,"hook":intent.hook}))),
-                _=>Ok(Replay::Empty),
+                _ if old.is_some() && intent.scopes.is_empty()=>Ok(HookEffectReplay::Pause(json!({"kind":"uncertain_hook","event_id":intent.event_id,"hook":intent.hook}))),
+                _=>Ok(HookEffectReplay::Empty),
             }
-        }).await?;
-        match replay {
-            Replay::Result(value) => serde_json::from_value(value).map(Some).map_err(db_error),
-            Replay::Empty => Ok(None),
-            Replay::Pause(reason) => Err(Error::GovernancePaused(reason)),
-        }
+        }).await
     }
-    pub(super) async fn start(
-        &self,
-        context: &RunContext,
-        call: &ToolCall,
-        revision: &str,
-        dispatch: &dyn ToolDispatch,
-    ) -> Result<(), Error> {
-        let intent = self.intent(context, call, revision, dispatch).await?;
-        self.access(intent, |tx, intent| {
+    async fn begin_hook_effect(&self, intent: Intent) -> Result<(), Error> {
+        self.hook_effect_access(intent, |tx, intent| {
             let key = effect_key(&intent.id);
             if let Some(cp) = load(tx, &key)? {
                 let old = decode(&cp)?;
@@ -445,17 +323,9 @@ impl Scope {
         })
         .await
     }
-    pub(super) async fn complete(
-        &self,
-        context: &RunContext,
-        call: &ToolCall,
-        revision: &str,
-        dispatch: &dyn ToolDispatch,
-        result: &Result<TypedToolOutput, ToolError>,
-    ) -> Result<(), Error> {
-        let intent = self.intent(context, call, revision, dispatch).await?;
-        let result = serde_json::to_value(result).map_err(db_error)?;
-        self.access(intent, move |tx, intent| {
+
+    async fn complete_hook_effect(&self, intent: Intent, result: Value) -> Result<(), Error> {
+        self.hook_effect_access(intent, move |tx, intent| {
             let key = effect_key(&intent.id);
             let cp = load(tx, &key)?.ok_or_else(|| checkpoint("Hook primitive intent missing"))?;
             let mut frame = decode(&cp)?;
@@ -490,19 +360,24 @@ impl Scope {
         })
         .await
     }
-    pub(super) async fn reconciled(&self) -> Result<Option<String>, Error> {
-        let Some(journal) = self.journal_key.as_ref() else {
-            return Ok(None);
-        };
-        let key = effect_key(&effect_id(&self.event.id, &self.hook, journal));
-        self.control
-            .guard
-            .store
+
+    async fn hook_reconciliation_id(&self, id: String) -> Result<Option<String>, Error> {
+        let key = effect_key(&id);
+        let guard = self.clone();
+        self.store
             .transaction(move |tx| {
-                load(tx, &key)?
-                    .map(|cp| decode(&cp).map(|frame| frame.reconciliation))
-                    .transpose()
-                    .map(Option::flatten)
+                let Some(cp) = load(tx, &key)? else {
+                    return Ok(None);
+                };
+                let frame = decode(&cp)?;
+                check_hook_root(
+                    tx,
+                    &guard.lease,
+                    &frame.intent.root,
+                    &frame.intent.root_composition,
+                    guard.store.clock.now_ms(),
+                )?;
+                Ok(frame.reconciliation)
             })
             .await
     }

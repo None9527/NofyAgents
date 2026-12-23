@@ -121,7 +121,7 @@ pub(super) fn approval_is_open(tx: &rusqlite::Transaction<'_>, run: &str) -> Res
 
 /// Verify that this fenced worker owns the original current root, not just
 /// another currently valid thread lease.
-pub(super) fn check_supervised_root(
+pub(crate) fn check_supervised_root(
     tx: &rusqlite::Transaction<'_>,
     proof: &Lease,
     root: &str,

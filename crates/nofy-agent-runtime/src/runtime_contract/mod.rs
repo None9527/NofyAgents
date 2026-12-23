@@ -4,6 +4,7 @@
 mod approval;
 mod budget;
 mod execution;
+mod hook_effects;
 mod job_mutations;
 mod mutations;
 mod queries;
@@ -16,6 +17,7 @@ mod work;
 pub use approval::*;
 pub use budget::*;
 pub use execution::*;
+pub use hook_effects::*;
 pub use job_mutations::*;
 pub use mutations::*;
 pub use queries::*;

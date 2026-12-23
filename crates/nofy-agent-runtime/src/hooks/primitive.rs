@@ -1,5 +1,4 @@
 //! Native primitive Hook receipts share the original tool and budget boundary.
-#[cfg(feature = "sqlite")]
 use super::EventDeclaration;
 use super::{HookBus, HookDecision, HookEvent, HookRegistration};
 #[cfg(any(feature = "sqlite", feature = "workflow"))]
@@ -13,7 +12,9 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "sqlite")]
 mod storage;
 #[cfg(feature = "sqlite")]
-pub(crate) use storage::{NativeControl, Scope, accept, accepted, target, targets};
+pub(crate) use storage::{accept, accepted, target, targets};
+mod scope;
+pub(crate) use scope::{NativeControl, Scope};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -79,7 +80,6 @@ pub struct HookRecoveryPage {
     pub next: Option<String>,
 }
 
-#[cfg(any(feature = "sqlite", feature = "workflow"))]
 pub(crate) fn checkpoint(error: impl std::fmt::Display) -> Error {
     Error::Checkpoint(error.to_string())
 }
@@ -110,38 +110,26 @@ pub(crate) fn bind(
     event: &HookEvent,
     context: &mut RunContext,
 ) {
-    #[cfg(feature = "sqlite")]
     if let Some(control) = context.capabilities.get::<NativeControl>() {
         let scope = Scope::new(control, bus, registration, event, context);
         context.capabilities.insert(scope);
     }
-    #[cfg(not(feature = "sqlite"))]
-    let _ = (bus, registration, event, context);
 }
 
 pub(crate) fn bind_record(context: &mut RunContext, key: &str) {
-    #[cfg(feature = "sqlite")]
     if let Some(scope) = context.capabilities.get::<Scope>() {
         let mut scope = scope.as_ref().clone();
         scope.journal_key = Some(key.into());
         context.capabilities.insert(scope);
     }
-    #[cfg(not(feature = "sqlite"))]
-    let _ = (context, key);
 }
 
 /// Native authority is installed only by a fenced Supervisor, never by JSON.
 pub fn recovery_identity(context: &RunContext) -> Option<String> {
-    #[cfg(feature = "sqlite")]
-    return context
+    context
         .capabilities
         .get::<Scope>()
-        .map(|scope| scope.identity());
-    #[cfg(not(feature = "sqlite"))]
-    {
-        let _ = context;
-        None
-    }
+        .map(|scope| scope.identity())
 }
 
 /// Replay a known result, or stop on a recorded unknown primitive intent.
@@ -151,11 +139,9 @@ pub async fn replay(
     revision: &str,
     dispatch: &dyn ToolDispatch,
 ) -> Result<Option<Result<TypedToolOutput, ToolError>>, Error> {
-    #[cfg(feature = "sqlite")]
     if let Some(scope) = context.capabilities.get::<Scope>() {
         return scope.replay(context, call, revision, dispatch).await;
     }
-    let _ = (context, call, revision, dispatch);
     Ok(None)
 }
 
@@ -166,11 +152,9 @@ pub async fn start(
     revision: &str,
     dispatch: &dyn ToolDispatch,
 ) -> Result<(), Error> {
-    #[cfg(feature = "sqlite")]
     if let Some(scope) = context.capabilities.get::<Scope>() {
         return scope.start(context, call, revision, dispatch).await;
     }
-    let _ = (context, call, revision, dispatch);
     Ok(())
 }
 
@@ -181,22 +165,18 @@ pub async fn complete(
     dispatch: &dyn ToolDispatch,
     result: &Result<TypedToolOutput, ToolError>,
 ) -> Result<(), Error> {
-    #[cfg(feature = "sqlite")]
     if let Some(scope) = context.capabilities.get::<Scope>() {
         return scope
             .complete(context, call, revision, dispatch, result)
             .await;
     }
-    let _ = (context, call, revision, dispatch, result);
     Ok(())
 }
 
 pub(crate) async fn reconciled(context: &RunContext) -> Result<Option<String>, Error> {
-    #[cfg(feature = "sqlite")]
     if let Some(scope) = context.capabilities.get::<Scope>() {
         return scope.reconciled().await;
     }
-    let _ = context;
     Ok(None)
 }
 

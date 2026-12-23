@@ -6,6 +6,7 @@ mod execution;
 mod permission_mode;
 mod scoped_approvals;
 mod storage;
+pub(crate) use storage::check_supervised_root;
 mod work;
 pub use child_retry::{ChildCancelResumeCommand, RunControlCommand};
 pub use scoped_approvals::{ApprovalGrant, ApprovalScope};
