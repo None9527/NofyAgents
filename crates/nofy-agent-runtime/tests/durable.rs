@@ -93,6 +93,87 @@ async fn expired_and_replaced_workers_cannot_write_or_release_the_new_lease() {
     assert_eq!(b.load("thread").await.unwrap().unwrap().revision, 2);
 }
 
+#[tokio::test]
+async fn identical_lease_coordinates_from_distinct_authorities_do_not_authorize_mutation() {
+    use nofy_agent_runtime::{
+        lease::LeaseAuthority,
+        mailbox::{InputAddress, InputInbox},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock(AtomicU64::new(1000)));
+    let a = SqliteStore::open_with_clock(&root.path().join("a.db"), clock.clone()).unwrap();
+    let b_path = root.path().join("b.db");
+    let b = SqliteStore::open_with_clock(&b_path, clock.clone()).unwrap();
+    let peer = SqliteStore::open_with_clock(&b_path, clock).unwrap();
+    let ttl = Duration::from_secs(1);
+    let first = a
+        .acquire_lease("run".into(), "same-worker".into(), ttl)
+        .await
+        .unwrap();
+    let next = b
+        .acquire_lease("run".into(), "same-worker".into(), ttl)
+        .await
+        .unwrap();
+    assert_eq!(first.fence(), next.fence());
+    assert_ne!(first.authority(), next.authority());
+    assert!(b.fenced_state(&first).is_err());
+    assert!(b.renew_lease(&first, ttl).await.is_err());
+    assert!(b.release_lease(&first).await.is_err());
+    // Legacy API must not bypass the authority check.
+    let foreign = b.guarded(&first);
+    assert!(
+        foreign
+            .load("thread")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different storage authority")
+    );
+    assert!(
+        foreign
+            .save("thread", None, checkpoint(1))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different storage authority")
+    );
+    let address = InputAddress {
+        root_run_id: "root".into(),
+        run_id: "root".into(),
+        thread_id: "thread".into(),
+        agent: "agent".into(),
+    };
+    assert!(
+        foreign
+            .pending_cancel(&address)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different storage authority")
+    );
+    assert!(b.load("thread").await.unwrap().is_none());
+    let budget_scope = nofy_agent_runtime::governance::BudgetScope {
+        root_run_id: "root".into(),
+        identity: "budget".into(),
+    };
+    assert!(
+        nofy_agent_runtime::governance::BudgetStore::inspect(&foreign, &budget_scope)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different storage authority")
+    );
+    // Independent connections to the same authority continue to share the lease.
+    peer.renew_lease(&next, ttl).await.unwrap();
+    peer.fenced_state(&next)
+        .unwrap()
+        .save("thread", None, checkpoint(1))
+        .await
+        .unwrap();
+    assert_eq!(b.load("thread").await.unwrap().unwrap().revision, 1);
+    peer.release_lease(&next).await.unwrap();
+}
+
 fn append(path: &Path, text: &str) {
     use std::io::Write;
     writeln!(

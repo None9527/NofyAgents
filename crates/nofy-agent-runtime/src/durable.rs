@@ -69,16 +69,33 @@ pub(super) fn connect(path: &Path, writable: bool, create: bool) -> Result<Conne
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Lease {
-    pub(crate) key: String,
-    pub(crate) owner: String,
-    pub(crate) fence: i64,
+pub use crate::lease::Lease;
+use crate::lease::LeaseAuthority;
+
+// Register on every runtime connection, including relocated read/write handles.
+// The logical identity is stable across an authorized placement transfer.
+fn bind_lease_authority(db: &Connection, authority: &str) -> Result<(), Error> {
+    let authority = authority.to_owned();
+    db.create_scalar_function(
+        "nofy_lease_authority",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
+        move |_| Ok(authority.clone()),
+    )
+    .map_err(db_error)
 }
-impl Lease {
-    pub fn fence(&self) -> i64 {
-        self.fence
+fn ensure_lease_authority(tx: &Transaction<'_>, lease: &Lease) -> Result<(), Error> {
+    let identity: String = tx
+        .query_row("SELECT nofy_lease_authority()", [], |row| row.get(0))
+        .map_err(db_error)?;
+    if identity != lease.authority() {
+        return Err(Error::Checkpoint(
+            "lease belongs to a different storage authority".into(),
+        ));
     }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -401,12 +418,14 @@ impl SqliteStore {
         if identity.is_empty() || identity.len() > 16384 {
             return Err(db_error("invalid logical runtime storage identity"));
         }
+        bind_lease_authority(&connection, &identity)?;
         let schema = connection
             .pragma_query_value(None, "schema_version", |r| r.get(0))
             .map_err(db_error)?;
         let require_admission_marker =
             admission.is_some() && (writable || crate::admission::marker::present(&effective)?);
         let read_db = connect(&effective, false, false)?;
+        bind_lease_authority(&read_db, &identity)?;
         let read_schema = read_db
             .pragma_query_value(None, "schema_version", |r| r.get(0))
             .map_err(db_error)?;
@@ -518,6 +537,7 @@ impl SqliteStore {
                 .map_err(|_| Error::Checkpoint("SQLite read connection poisoned".into()))?;
             if placed.path != location.path {
                 let db = connect(&location.path, false, false)?;
+                bind_lease_authority(&db, store.logical_identity())?;
                 let schema = db
                     .pragma_query_value(None, "schema_version", |r| r.get(0))
                     .map_err(db_error)?;
@@ -559,6 +579,7 @@ impl SqliteStore {
                 .map_err(|_| Error::Checkpoint("SQLite connection poisoned".into()))?;
             if placed.path != location.path || location.writable && placed.read_only {
                 let db = connect(&location.path, location.writable, false)?;
+                bind_lease_authority(&db, store.logical_identity())?;
                 db.pragma_update(None, "synchronous", "FULL")
                     .map_err(db_error)?;
                 if admission.is_some() {
@@ -590,6 +611,9 @@ impl SqliteStore {
                 })
                 .map_err(db_error)?;
             store.check_admission_marker(&location.path)?;
+            if let Some(owner) = owner.as_ref() {
+                ensure_lease_authority(&tx, owner)?;
+            }
             let result = f(&tx)?;
             let mut schema: i64 = tx
                 .pragma_query_value(None, "schema_version", |r| r.get(0))
@@ -667,6 +691,7 @@ impl SqliteStore {
     ) -> Result<Lease, Error> {
         let key = key.into();
         let owner = owner.into();
+        let authority = self.logical_identity().to_owned();
         let clock = self.clock.clone();
         expiry(0, ttl)?;
         if key.is_empty() || owner.is_empty() {
@@ -679,7 +704,7 @@ impl SqliteStore {
             let fence=current.map_or(Some(1),|(fence,_)| fence.checked_add(1)).ok_or_else(|| Error::Checkpoint("lease fence exhausted".into()))?;
             tx.execute("INSERT INTO agent_runtime_leases(key,owner,fence,expires_ms) VALUES(?1,?2,?3,?4)
                 ON CONFLICT(key) DO UPDATE SET owner=excluded.owner,fence=excluded.fence,expires_ms=excluded.expires_ms",params![key,owner,fence,expiry]).map_err(db_error)?;
-            Ok(Lease {key,owner,fence})
+            Lease::issued(authority,key,owner,fence)
         }).await
     }
     pub async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<(), Error> {
@@ -808,6 +833,7 @@ fn expiry(now: u64, ttl: Duration) -> Result<i64, Error> {
     .map_err(db_error)
 }
 fn release_lease(tx: &Transaction<'_>, lease: &Lease) -> Result<(), Error> {
+    ensure_lease_authority(tx, lease)?;
     let changed = tx
         .execute(
             "UPDATE agent_runtime_leases SET expires_ms=0 WHERE key=?1 AND owner=?2 AND fence=?3",
@@ -821,11 +847,58 @@ fn release_lease(tx: &Transaction<'_>, lease: &Lease) -> Result<(), Error> {
 }
 
 pub(crate) fn check_lease(tx: &Transaction<'_>, lease: &Lease, now: u64) -> Result<(), Error> {
-    let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_leases WHERE key=?1 AND owner=?2 AND fence=?3 AND expires_ms>?4)",params![lease.key,lease.owner,lease.fence,i64::try_from(now).map_err(db_error)?],|row|row.get(0)).map_err(db_error)?;
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::Checkpoint("lease fence lost or expired".into()))
+    let valid: Option<bool> = tx
+        .query_row(
+            "SELECT CASE WHEN nofy_lease_authority() <> ?1 THEN NULL ELSE
+         EXISTS(SELECT 1 FROM agent_runtime_leases
+                WHERE key=?2 AND owner=?3 AND fence=?4 AND expires_ms>?5) END",
+            params![
+                lease.authority(),
+                lease.key,
+                lease.owner,
+                lease.fence,
+                i64::try_from(now).map_err(db_error)?
+            ],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    match valid {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error::Checkpoint("lease fence lost or expired".into())),
+        None => Err(Error::Checkpoint(
+            "lease belongs to a different storage authority".into(),
+        )),
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseAuthority for SqliteStore {
+    type Proof = Lease;
+    type State = GuardedCheckpointer;
+    fn authority_identity(&self) -> &str {
+        self.logical_identity()
+    }
+    async fn acquire_lease(
+        &self,
+        key: String,
+        owner: String,
+        ttl: Duration,
+    ) -> Result<Lease, Error> {
+        self.acquire(key, owner, ttl).await
+    }
+    async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<(), Error> {
+        self.renew(lease, ttl).await
+    }
+    async fn release_lease(&self, lease: &Lease) -> Result<(), Error> {
+        self.release(lease).await
+    }
+    fn fenced_state(&self, lease: &Lease) -> Result<Self::State, Error> {
+        if lease.authority() != self.logical_identity() {
+            return Err(Error::Checkpoint(
+                "lease belongs to a different storage authority".into(),
+            ));
+        }
+        Ok(self.guarded(lease))
     }
 }
 

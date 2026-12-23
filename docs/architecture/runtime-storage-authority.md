@@ -1,8 +1,8 @@
 # Runtime storage authority: backend migration plan
 
-Status: proposed transaction inventory; this slice implements only the validated
-read-side EventHistoryReader and ExecutionHistoryReader, not a new durable runtime backend. SQLite remains
-the canonical existing implementation.
+Status: the validated read ports and initial leased execution-state contract
+are implemented. SQLite remains the canonical Runtime implementation; network
+Eval storage is separate and does not imply network Runtime support.
 
 ## Boundary discovered in source
 
@@ -27,6 +27,26 @@ publishes observer notifications. Dropping any is a semantic change.
 | Recovery/reconciliation | supervisor/reconciliation, tasks/cancelled_model.rs | Compare original run, release, effect identity and evidence before recovery. |
 | Event evidence | supervisor/storage.rs record_events_batch and events; durable/observe.rs | Append under lease; monotonic committed cursors, root lineage, durable payload; notification is a hint. |
 | Retention/placement | durable/retention, durable/placement, durable/transport.rs; Host runtime_history | Admission and authority handoff must be atomic with durable state; logical snapshot and fenced activation. |
+
+## First mutation boundary: leased execution state
+
+- The backend-neutral LeaseAuthority contract produces one fenced state carrying
+  Checkpointer, InputInbox and BudgetStore capabilities. The supervised root
+  execution uses it to acquire/renew/release and bind the state. Existing SQLite
+  hooks and compound control transactions still use the concrete native store.
+- A lease belongs to its logical storage authority, not just key, owner and fence.
+  SQLite binds the logical identity to every runtime connection (including
+  dedicated reads and placement reopens), validates it in the same transaction
+  as lease/fence/expiry and rejects foreign lease release. Legacy guarded callers
+  receive the same checks. No schema or checkpoint format change.
+- The unplaced identity remains the existing absolute path; placed stores use
+  their established logical identity. This is not a replacement for placement
+  retirement, backup/restore fencing, or an immutable database-generation ID.
+  Separate capability methods do not imply a distributed transaction.
+- Network backends must provide their own atomically issued proof and check
+  durable expiry using authoritative database time. Their schema and locking
+  design remain open. A shared contract must prove that a stale or foreign
+  proof cannot modify checkpoints, consume mailbox input or mutate budgets.
 
 ## Implementation order
 

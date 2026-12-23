@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease::LeaseAuthority;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
@@ -88,11 +89,11 @@ impl RunSupervisor {
         }
         let key = compiled.agent.checkpoint_key(&context.thread_id);
         let owner = nofy_tool::protocol::ToolCallId::new_v7().to_string();
-        let lease = self.store.acquire(key, owner, self.ttl).await?;
+        let lease = self.store.acquire_lease(key, owner, self.ttl).await?;
         let result = self
             .invoke_plan_leased(compiled, input, context, &lease)
             .await;
-        let released = self.store.release(&lease).await;
+        let released = self.store.release_lease(&lease).await;
         match result {
             Ok(outcome) => {
                 released?;
@@ -143,7 +144,7 @@ impl RunSupervisor {
                 _ = ticker.tick() => {
                     let mut attempts = 0usize;
                     let renew_error = loop {
-                        let renew = self.store.renew(lease, self.ttl);
+                        let renew = self.store.renew_lease(lease, self.ttl);
                         tokio::pin!(renew);
                         let renew_result = tokio::select! {
                             biased;
@@ -393,7 +394,7 @@ impl RunSupervisor {
         context
             .capabilities
             .insert(crate::tasks::LeaseLost(lease_lost.clone()));
-        let guarded = Arc::new(self.store.guarded(lease));
+        let guarded = Arc::new(self.store.fenced_state(lease)?);
         context
             .capabilities
             .insert(crate::hooks::primitive::NativeControl::new(

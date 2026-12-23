@@ -61,6 +61,8 @@ jobs:
         run: |
           cargo check --locked -p nofy-agent-runtime --no-default-features
           cargo test --locked -p nofy-agent-runtime --lib history_contract_tests
+      - name: Validate SQLite Runtime fencing and durable execution
+        run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
       - name: Run real PostgreSQL and MySQL contract cases
@@ -107,3 +109,24 @@ jobs:
           NOFY_TEST_EVAL_POSTGRES_HTTP_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable
           NOFY_TEST_EVAL_MYSQL_HTTP_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_eval?ssl-mode=disabled
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test eval_gate_integration -- --ignored --test-threads=1
+
+  runtime-fencing-portability:
+    name: Runtime fencing on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Validate native durable execution and foreign lease rejection
+        run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
+      - name: Validate storage placement and retirement
+        run: cargo test --locked -p nofy-agent-runtime --all-features --lib durable::transport::tests

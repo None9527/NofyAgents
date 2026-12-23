@@ -17,7 +17,7 @@ rhai-guard = ["dep:rhai"]
 sha2 = { workspace = true }
 nofy-fs = { workspace = true }
 fs2 = { workspace = true, optional = true }
-rusqlite = { version = "0.37", features = ["bundled", "backup", "hooks"], optional = true }
+rusqlite = { version = "0.37", features = ["bundled", "backup", "hooks", "functions"], optional = true }
 regex = { workspace = true, optional = true }
 rhai = { workspace = true, optional = true }
 nofy-sqlite-journal = { path = "../nofy-sqlite-journal", optional = true }

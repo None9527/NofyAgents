@@ -25,6 +25,7 @@ pub mod history;
 pub mod hooks;
 mod identity;
 pub mod interjection;
+pub mod lease;
 pub mod mailbox;
 pub mod managed;
 pub mod memory;
