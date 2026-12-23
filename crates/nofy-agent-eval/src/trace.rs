@@ -37,6 +37,10 @@ pub struct ExtractedTrace {
     #[doc(hidden)]
     pub usage_incomplete: bool,
     pub model_completed_runs: BTreeSet<String>,
+    #[doc(hidden)]
+    pub workflow_node_facts: Vec<EventEnvelope>,
+    pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
+
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
     pub successful_root_tools: BTreeSet<String>,
@@ -71,6 +75,8 @@ pub async fn extract_run_trace_with_evidence(
         hash
     });
     let mut trace = ExtractedTrace::default();
+    let observe_handoff =
+        preserve_evidence && execution.is_some_and(crate::workflow_handoff::eligible_snapshot);
     let mut after: u64 = 0;
     let mut first_ts: Option<u64> = None;
     let mut last_ts: Option<u64> = None;
@@ -103,6 +109,16 @@ pub async fn extract_run_trace_with_evidence(
             }
             last_ts = Some(env.timestamp_ms);
 
+            // Only the exact three-node candidate shape is eligible. Retain
+            // at most seven transient facts (the seventh proves noncanonical
+            // repetition); never persist their raw task/plan/output values.
+            if observe_handoff
+                && trace.workflow_node_facts.len() < 7
+                && env.scope.run_id == run_id
+                && matches!(&env.event, RunEvent::Workflow{name,..} if name=="node_start" || name=="node_end")
+            {
+                trace.workflow_node_facts.push(env.clone());
+            }
             observe_event(
                 env,
                 &mut trace,
@@ -615,6 +631,7 @@ pub fn score_case_execution(
         case_effective_release: None,
         usage_evidence_complete: trace.usage_evidence_complete,
         distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
+        workflow_handoff_evidence: trace.workflow_handoff_evidence,
         case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
@@ -830,6 +847,31 @@ pub fn evaluate_ab_gate(
     if !baseline_complete {
         breaches.push("baseline case receipt set is incomplete or mismatched".into());
         primary_failure = pick_primary(primary_failure, FailureClass::RunFailed);
+    }
+
+    // Independent candidate topology qualification is deliberately not a
+    // shared per-case assertion: a correct one-Agent comparator passes the
+    // same task criteria. Missing or mismatched proof rejects promotion
+    // without rewriting either arm's task pass numerator.
+    if let Some(requirement) = &thresholds.candidate_workflow_handoff {
+        let missing = cases
+            .iter()
+            .filter(|case| {
+                candidate_results.get(&case.id).is_none_or(|row| {
+                    row.workflow_handoff_evidence.as_ref().is_none_or(|proof| {
+                        !requirement.matches(
+                            proof,
+                            &row.run_id,
+                            row.case_evidence_digest.as_deref(),
+                        )
+                    })
+                })
+            })
+            .count();
+        if missing > 0 {
+            breaches.push(format!("candidate_workflow_handoff: {missing} of {total_cases} cases lack linked execution evidence"));
+            primary_failure = pick_primary(primary_failure, FailureClass::HardRedlineViolated);
+        }
     }
 
     let zero_reg_tags: BTreeSet<&str> = thresholds
@@ -1363,6 +1405,7 @@ mod tests {
                 case_effective_release: None,
                 usage_evidence_complete: false,
                 distinct_model_runs: None,
+                workflow_handoff_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1400,6 +1443,7 @@ mod tests {
                 case_effective_release: None,
                 usage_evidence_complete: false,
                 distinct_model_runs: None,
+                workflow_handoff_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1432,6 +1476,7 @@ mod tests {
             min_pass_rate: Some(1.0),
             min_pass_rate_delta: Some(0.0),
             min_token_savings_if_equal_pass: None,
+            candidate_workflow_handoff: None,
             zero_regression_tags: vec!["core".into()],
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds {

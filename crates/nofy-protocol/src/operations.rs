@@ -712,7 +712,7 @@ pub const OPERATIONS: &[OperationSpec] = &[
         positional_args: &["eval_id"],
         http_method: "GET",
         http_route: "/api/v1/evals/{eval_id}",
-        summary: "Inspect an evaluation run's compact verdict and failure diagnosis.",
+        summary: "Inspect an evaluation's compact diagnosis or operator-only archived candidate/baseline cases.",
         input_schema_fn: compact_schema::<EvalInspectInput>,
     },
     OperationSpec {

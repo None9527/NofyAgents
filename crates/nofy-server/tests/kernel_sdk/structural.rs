@@ -708,6 +708,11 @@ impl Model for OptimizationBuilder {
                 json!({"gate_id":value("final","gate_id"),"include_cases":true}),
             ),
             (
+                "baseline_dump_denied",
+                "nofy_eval_inspect",
+                json!({"eval_id":value("eval1","eval_id"),"case_arm":"baseline"}),
+            ),
+            (
                 "old_eval",
                 "nofy_eval_inspect",
                 json!({"eval_id":value("eval1","eval_id")}),
@@ -723,7 +728,44 @@ impl Model for OptimizationBuilder {
                 json!({"release":value("publish2","release"),"view":"deployment"}),
             ),
         ] {
-            if tool_result(&request, id).is_none() {
+            if matches!(id, "inspect1" | "inspect2" | "final_status") {
+                // The SDK wait is bounded: Running is a legitimate response,
+                // not a terminal verdict. Poll with a new exact tool-call ID
+                // before submitting the next trial or promoting the candidate.
+                for attempt in 0..4 {
+                    let poll_id = if attempt == 0 {
+                        id.to_owned()
+                    } else {
+                        format!("{id}-poll-{attempt}")
+                    };
+                    let Some(response) = tool_result(&request, &poll_id) else {
+                        return Ok(tool_call(&poll_id, tool, args));
+                    };
+                    let body = unwrap_tool_ok(&response);
+                    let pending = if id == "final_status" {
+                        matches!(
+                            body["state"].as_str(),
+                            Some(
+                                "candidate"
+                                    | "evaluating"
+                                    | "promoting"
+                                    | "guard_check"
+                                    | "rolling_back"
+                            )
+                        )
+                    } else {
+                        body["verdict"] == "running"
+                    };
+                    assert!(
+                        attempt < 3 || !pending,
+                        "nonterminal {id} after four bounded polls: {body}"
+                    );
+                    if !pending {
+                        self.evidence.lock().unwrap().insert(id.into(), response);
+                        break;
+                    }
+                }
+            } else if tool_result(&request, id).is_none() {
                 return Ok(tool_call(id, tool, args));
             }
         }
@@ -979,6 +1021,7 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
             ("other_selection", "evolution_final_selection_conflict"),
             ("sealed_trial", "evolution_campaign_sealed"),
             ("guard_dump_denied", "include_cases"),
+            ("baseline_dump_denied", "case_arm"),
             ("old_export", "evolution_export_denied"),
         ] {
             assert!(e[id].to_string().contains(reason), "{id}: {}", e[id]);
@@ -1038,6 +1081,30 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
     for row in train["cases"].as_array().unwrap() {
         assert_eq!(row["distinct_model_runs"], 2);
         assert_eq!(row["passed"], true);
+    }
+    let (status, baseline_cases) = req(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v1/evals/{eval_id}?include_cases=true&case_arm=baseline"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{baseline_cases}");
+    assert_eq!(baseline_cases["case_arm"], "baseline");
+    assert_eq!(baseline_cases["baseline_cache_hit"], false);
+    assert_eq!(baseline_cases["baseline_release"], baseline);
+    assert_eq!(baseline_cases["evidence_source"], "archived");
+    assert_eq!(baseline_cases["cases"].as_array().unwrap().len(), 2);
+    for (base, candidate) in baseline_cases["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(train["cases"].as_array().unwrap())
+    {
+        assert_eq!(base["case_id"], candidate["case_id"]);
+        assert_eq!(base["distinct_model_runs"], 3);
+        assert_eq!(base["passed"], true);
+        assert_ne!(base["run_id"], candidate["run_id"]);
     }
     let ctl = parent.control().inspect().await.unwrap().unwrap();
     let active = &ctl.data.active[TARGET];
@@ -1121,6 +1188,16 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
     .await;
     assert!(matches!(status, 200 | 202), "{body}");
     let reopened = wait_optimization_result(&server, "optimization-reopen", &evidence).await;
+    let (status, reopened_baseline) = req(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v1/evals/{eval_id}?include_cases=true&case_arm=baseline"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{reopened_baseline}");
+    assert_eq!(reopened_baseline, baseline_cases);
+
     assert_eq!(reopened["status"], "completed", "{reopened}");
     assert_eq!(
         reopened["outcome"]["output"], "optimization-recovered",

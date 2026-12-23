@@ -1150,6 +1150,26 @@ async fn positive_promotion(h: &TestHarness) {
     assert!(len2 <= DIAGNOSIS_MAX_BYTES);
     assert_eq!(diag2.verdict, EvalVerdict::Passed);
     assert!(diag2.ab_summary.baseline_cache_hit);
+    let cache_archive: Value = h
+        .http
+        .get(format!(
+            "{}/api/v1/evals/eval-cache-check?include_cases=true&case_arm=baseline",
+            h.url
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cache_archive["case_arm"], "baseline");
+    assert_eq!(cache_archive["baseline_cache_hit"], true);
+    assert_eq!(cache_archive["baseline_release"], base_rel);
+    assert_eq!(cache_archive["evidence_source"], "cache_not_archived");
+    assert_eq!(cache_archive["cases"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1322,6 +1342,7 @@ async fn test_gate_binds_baseline_rejects_unqualified_candidate_and_preflights_f
     h.apply_release("active-a", sys, &first, Some(1)).await;
     let mut measured = passing.clone();
     measured["eval_id"] = json!("compared-to-first");
+    measured["use_baseline_cache"] = json!(false);
     assert_eq!(
         h.submit_eval(measured.clone()).await.0,
         reqwest::StatusCode::ACCEPTED
@@ -1372,6 +1393,73 @@ async fn test_gate_binds_baseline_rejects_unqualified_candidate_and_preflights_f
     assert_eq!(listing["cases"][0]["passed"], true);
     assert_eq!(listing["cases"][0]["case_id"], "pre");
     assert!(listing["cases"][0]["run_id"].is_string());
+    assert_eq!(listing["case_arm"], "candidate");
+    let baseline: Value = h
+        .http
+        .get(format!(
+            "{}/api/v1/evals/compared-to-first?include_cases=true&case_arm=baseline",
+            h.url
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(baseline["case_arm"], "baseline");
+    assert_eq!(baseline["baseline_cache_hit"], false);
+    assert_eq!(baseline["baseline_release"], first);
+    assert_eq!(baseline["evidence_source"], "archived");
+    assert_eq!(baseline["verdict"], "passed");
+    assert_eq!(baseline["cases"][0]["case_id"], "pre");
+    assert_ne!(
+        baseline["cases"][0]["run_id"],
+        listing["cases"][0]["run_id"]
+    );
+    for query in [
+        "case_arm=baseline",
+        "include_cases=true&case_arm=guard",
+        "include_cases=true&case_arm=baseline&case_arm=candidate",
+    ] {
+        assert!(
+            h.http
+                .get(format!("{}/api/v1/evals/compared-to-first?{query}", h.url))
+                .bearer_auth(ADMIN_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    assert!(
+        h.http
+            .get(format!(
+                "{}/api/v1/gates/first-guard?include_cases=true&case_arm=baseline",
+                h.url
+            ))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    assert!(
+        h.http
+            .get(format!(
+                "{}/api/v1/evals/compared-to-first?include_cases=true&case_arm=baseline",
+                h.url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
     let guard_rows: Value = h
         .http
         .get(format!(

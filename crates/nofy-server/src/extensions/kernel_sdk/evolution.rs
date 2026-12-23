@@ -549,7 +549,7 @@ impl EvolutionService {
         ensure_root_run(run)?;
         let (p, round) = self.identify(targets, &input.eval_id, false)?;
         self.load_eval(p, round).await?;
-        if input.include_cases.unwrap_or(false) {
+        if input.include_cases.unwrap_or(false) || input.case_arm.is_some() {
             return Err(forbidden(
                 "evolution_case_dump_denied",
                 "use the compact trusted diagnosis",

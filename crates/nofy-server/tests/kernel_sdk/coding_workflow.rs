@@ -66,7 +66,10 @@ impl Model for CodingModel {
                 "unexpected role tool catalog: {names:?}"
             )));
         }
+        let baseline = request.messages.iter().any(|m|
+            matches!(m, Message::System { content } if content.contains("Single-agent baseline;")));
         if !planner
+            && !baseline
             && !request
                 .messages
                 .iter()
@@ -202,6 +205,7 @@ fn fixture_doc(workspace: &Path, root: &Path) -> (SystemDocument, LeafProcessGra
         json!({"reference":r("model"),"factory":"host.coding_workflow_fixture_model","config":{}}),
         json!({"reference":r("planner-prompt"),"factory":"prompt.static","config":{"text":"Read-only planner; inspect the source and propose the exact repair."}}),
         json!({"reference":r("coder-prompt"),"factory":"prompt.static","config":{"text":"Coder; take the original task and plan; edit only source files."}}),
+        json!({"reference":r("baseline-prompt"),"factory":"prompt.static","config":{"text":"Single-agent baseline; inspect the source, reason and repair it. Edit source only."}}),
         json!({"reference":r("task-plan-adapter"),"factory":"prompt.document","config":{
             "fragments":[{"id":"bind","content":{"kind":"template","text":"Original task:\n{{ task }}\nInspection plan:\n{{ plan }}"},
                           "source":{"kind":"inline","reference":"operator-task-plan","version":"1"}}],
@@ -317,7 +321,8 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         )
         .unwrap()
         .with_workspace(fixture.workspace.as_ref())
-        .unwrap();
+        .unwrap()
+        .with_protected_parent_root(parent_dir.path());
         assert!(matches!(
             provider.open(req).await,
             Err(nofy_agent_eval::EvalError::IsolationUnavailable(_))
@@ -352,6 +357,21 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
     let bundle = parent
         .context()
         .prepare_candidate_document(document.clone())
+        .await
+        .unwrap();
+    // Competent one-node comparator, same factory/pins/workflow kind/rights.
+    // Separate case authority clones the same initial files and verifier.
+    let mut baseline_document = serde_json::to_value(&document).unwrap();
+    let graph = &mut baseline_document["programs"]["main"]["document"];
+    let mut agent = graph["agents"][1].clone();
+    agent["definition"]["prompt"] = r("baseline-prompt");
+    graph["agents"] = json!([agent]);
+    let entry = &mut graph["workflows"][0];
+    entry["nodes"] = json!([{"id":"single","action":{"kind":"agent","agent":r("coder")},"input":{"from":"input"}}]);
+    entry["output"] = json!({"from":"object","fields":{"result":{"from":"node","node":"single","pointer":"/output"}}});
+    let baseline_bundle = parent
+        .context()
+        .prepare_candidate_document(serde_json::from_value(baseline_document).unwrap())
         .await
         .unwrap();
 
@@ -538,6 +558,135 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         count.load(Ordering::SeqCst),
         first_calls,
         "replayed model/effect"
+    );
+    assert_eq!(
+        first.workflow_handoff_evidence,
+        replay.workflow_handoff_evidence
+    );
+    let proof = first
+        .workflow_handoff_evidence
+        .as_ref()
+        .expect("linked handoff evidence");
+    assert_eq!(proof.upstream.node, "inspect");
+    assert_eq!(proof.downstream.node, "repair");
+    assert_eq!(proof.adapter_node, "bind");
+    assert_ne!(proof.upstream.run_id, proof.downstream.run_id);
+
+    // Same task assertions for the single and split Agents. A separate
+    // candidate-only gate condition cannot rewrite the baseline's success.
+    let mut shared = case("paired-code");
+    shared.assertions.min_distinct_model_runs = None;
+    let single = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "paired-baseline",
+            &baseline_bundle,
+            "main",
+            &shared,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let split = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "paired-candidate",
+            &bundle,
+            "main",
+            &shared,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        single.passed && split.passed,
+        "single={single:?} split={split:?}"
+    );
+    assert_eq!(single.distinct_model_runs, Some(1));
+    assert_eq!(split.distinct_model_runs, Some(2));
+    assert!(single.workflow_handoff_evidence.is_none());
+    assert!(split.workflow_handoff_evidence.is_some());
+    assert_ne!(single.run_id, split.run_id);
+    let thresholds: nofy_agent_eval::EvalThresholds = serde_json::from_value(json!({
+        "min_pass_rate":1.0,"forbid_any_regression":true,
+        "candidate_workflow_handoff":{"model":"model","shared_bindings":["files.cwd"],"adapter":"task-plan-adapter",
+            "upstream_tool_packs":["files.file-read"],"downstream_tool_packs":["files.file-read","files.file-edit"],
+            "upstream_required_policies":["planner-floor"],"task_field":"task","handoff_field":"plan"}
+    })).unwrap();
+    let baseline: BTreeMap<_, _> = [(shared.id.clone(), single)].into();
+    let report = |result: nofy_agent_eval::CaseExecutionResult| {
+        nofy_agent_eval::trace::evaluate_ab_gate(
+            "paired".into(),
+            nofy_agent_eval::EvalStage::Completed,
+            nofy_agent_eval::EvalSubject {
+                system: "coding-workflow-fixture".into(),
+                program: "main".into(),
+                baseline_release: Some(baseline_bundle.digest.clone()),
+                candidate_release: bundle.digest.clone(),
+                changed_modules: vec![],
+            },
+            std::slice::from_ref(&shared),
+            &[(shared.id.clone(), result)].into(),
+            Some(&baseline),
+            false,
+            &thresholds,
+        )
+        .unwrap()
+        .0
+    };
+    let qualified = report(split.clone());
+    assert_eq!(qualified.verdict, nofy_agent_eval::EvalVerdict::Passed);
+    assert_eq!(qualified.ab_summary.baseline_passed, Some(1));
+    assert_eq!(qualified.ab_summary.candidate_passed, 1);
+    let mut missing_link = split.clone();
+    missing_link.workflow_handoff_evidence = None;
+    let denied = report(missing_link);
+    assert_eq!(denied.ab_summary.candidate_passed, 1);
+    assert_eq!(denied.ab_summary.baseline_passed, Some(1));
+    assert_eq!(denied.verdict, nofy_agent_eval::EvalVerdict::Rejected);
+    assert!(
+        denied
+            .ab_summary
+            .threshold_breaches
+            .iter()
+            .any(|b| b.contains("candidate_workflow_handoff"))
+    );
+    let mut mismatched = split;
+    mismatched
+        .workflow_handoff_evidence
+        .as_mut()
+        .unwrap()
+        .adapter
+        .id = "wrong-adapter".into();
+    assert_eq!(
+        report(mismatched).verdict,
+        nofy_agent_eval::EvalVerdict::Rejected
+    );
+
+    let mut wrong = shared.clone();
+    wrong.workspace.as_mut().unwrap().files.insert("tests/test_repair.py".into(),
+        "import unittest\nfrom repair import doubled\nclass Tests(unittest.TestCase):\n def test_wrong(self):\n  self.assertEqual(doubled(3),9)\n".into());
+    let incorrect = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "paired-wrong",
+            &bundle,
+            "main",
+            &wrong,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(incorrect.distinct_model_runs, Some(2));
+    assert!(incorrect.workflow_handoff_evidence.is_some());
+    assert_eq!(incorrect.business_passed, Some(false));
+    assert!(!incorrect.passed);
+    assert_eq!(
+        report(incorrect).verdict,
+        nofy_agent_eval::EvalVerdict::Rejected
     );
     drop(engine);
     drop(parent);

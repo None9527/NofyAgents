@@ -232,3 +232,115 @@ calls including repeated schema discovery). Event wall time excludes external
 verification and is not end-to-end latency or provider billing. This is
 formation and independent deployment evidence, not a matched coding A/B
 improvement or a general-purpose benchmark.
+
+## Paired tool-backed coding evaluation and candidate-only qualification
+
+A formation case may require two distinct model-bearing runs because it is
+demonstrating successful construction. Such a requirement is invalid as a
+shared comparison criterion against a competent single-Agent control. The
+coding optimization suite therefore uses fresh tasks and identical immutable
+workspace bytes, verifier, approval policy, model connection, global tool
+rights and aggregate budget for both arms. A one-node Workflow wraps the
+single Coder; it can inspect, reason and edit without a separate Planner.
+Prompts and topology both change in the alternative, so this measures the
+whole declared package rather than the isolated causal value of adding a
+Planner. No task is graded on the number of model-bearing runs.
+
+A trusted optional Eval threshold, candidate_workflow_handoff, can qualify
+the declared direct upstream Agent -> Prompt adapter -> downstream Agent
+pattern without changing case.passed or the shared A/B pass numerator.
+Independent case execution collects no more than seven transient workflow
+node facts (a seventh means the exact single-attempt chain was not observed).
+Qualification binds the frozen program's explicit input/adapter/output edges
+to the committed start/end receipts, checks exact task and prior Agent output
+in the adapter input and identical adapter output in downstream input, then
+requires complete control markers, matching tool-program wrappers, distinct
+durable leaf Agent runs and their own ModelCompleted receipts. The compact
+archived proof stores only identifiers, cursor positions, role capability
+IDs and the root evidence digest, never the task, plan or raw rendered text.
+Role tool-pack and shared binding sets, common model, adapter module,
+required upstream policies and field names are checked against the immutable
+operator-supplied threshold. The independent case provider still enforces
+the content pins and workspace isolation. The threshold is optional; it is
+not a new fixed runtime loop or a universal constraint on workflows. It
+recognizes this direct single-attempt chain, not arbitrary nested graphs.
+
+A candidate with missing linkage or a mismatched adapter can still have a
+correct repair according to the shared task verifier; it is not eligible for
+promotion under this contract. The same candidate qualification is applied
+to the final Guard. Existing rollback/recovery and one-shot selection remain
+unchanged. The deterministic real-tool regression executes a single-Agent
+and a two-Agent repair using the same workspace/verifier and observes both
+passing (1 vs 2 distinct model runs); removes or changes candidate proof
+and observes a rejected gate without altering either pass count; and checks
+that an incorrect repair with two linked model runs still fails the verifier.
+
+For operator inspection, GET /api/v1/evals/{eval_id}?include_cases=true
+continues returning candidate cases by default; case_arm=baseline or
+case_arm=candidate explicitly selects an archive. The compact scoped
+optimizer SDK refuses case-arm selection even without include_cases; the
+Guard endpoint rejects case_arm entirely. The public DTO and generic
+CLI/MCP operation contract expose the same optional selector. A cached
+baseline has no fresh per-evaluation archive; response evidence_source
+cache_not_archived and baseline_cache_hit=true distinguish it from a
+fresh empty or partial result. Operator comparison refuses missing,
+nonterminal or cached comparator evidence. Native SQLite/PostgreSQL/MySQL
+tests preserve the selected fresh baseline archive across Host restart.
+
+Cross-platform test maintenance: the previous storage CI failed the new
+unsupported-platform case before reaching the intended isolation check,
+because the request lacked its mandatory protected-parent-root binding. The
+test now supplies that binding and still requires IsolationUnavailable.
+The Windows scripted structural optimization fixture also encountered a
+legitimate nonterminal response from the bounded SDK inspect. It now
+continues polling with distinct call IDs (bounded attempts) and checks the
+terminal result before advancing. These are test setup and asynchronous
+client corrections, not extended runtime budgets or weakened isolation.
+
+### First real paired coding campaign: correct rejection
+
+DeepSeek Flash authored the candidate graph and its two prompts via the
+public project SDK; the baseline was a competent single-Agent workflow with
+the same model, tools, independent case fixtures and aggregate budget.
+The exact baseline was
+f31fdb4d282e2c68086ac28e07a849fb870e65bdd3ca75a2de4652bde59e9695,
+generation 1. The candidate was
+21f90aabf5cbd3ef3a9bc45a6a2e50d6f8738e12e03d4ccc4bf1e333052f0a78.
+
+| Fresh matched coding suite | Single Agent | Planner/adapter/Coder |
+| --- | ---: | ---: |
+| Passed independent verifier | 3/3 | 3/3 |
+| Confirmed target tokens | 38,537 | 65,869 |
+| Model steps | 14 | 24 |
+| Tool calls | 20 | 37 |
+| Sum of case event wall times (ms) | 43,055 | 51,785 |
+| Tool errors | 0 | 0 |
+
+| Case | Single Agent tokens / event ms | Linked candidate tokens / event ms |
+| --- | ---: | ---: |
+| Dependency ordering | 8,744 / 7,038 | 21,967 / 16,918 |
+| Atomic reservation | 14,684 / 16,336 | 18,967 / 13,911 |
+| Meeting rooms | 15,109 / 19,681 | 24,935 / 20,956 |
+
+Both fresh arms retained complete case and independent verifier evidence;
+all six external verifier exits were 0, and all candidate cases contain
+the exact two linked leaf model identities, immutable adapter and committed
+handoff proof. All baseline cases have one model-bearing run and remain
+correct shared-task passes. Target tokens rose 70.9%, model steps rose
+71.4% and the measured summed event wall time rose 20.3%. This one bounded
+campaign is not a latency benchmark; the reservation case was faster for
+the candidate and provider timing varies. No quality gain or required 5%
+token saving at equal pass rate occurred.
+
+The gate-qualified evaluation rejected the alternative on the improvement
+threshold, not on topology or business correctness. The original baseline
+remained active, the builder completed without trying promotion, the
+withheld Guard was untouched and no independent candidate deployment was
+claimed. Builder confirmed usage was 160,927 tokens over 13 model usage
+receipts; this is separate from both arm execution costs. This negative
+result is useful: the platform can build and execute an alternative and
+retain it as experimental evidence without forcing an inferior version
+into service. Future coding research should test when specialization is
+useful (e.g. substantially larger cross-file or parallel independent tasks)
+and allow single-Agent or adaptive plans as well as fixed multi-Agent
+workflows. It must not assume that more Agent instances improve a task.

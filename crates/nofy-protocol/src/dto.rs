@@ -951,12 +951,33 @@ pub struct EvalRunInput {
     pub idempotency_key: Option<String>,
 }
 
+/// Select the archived arm of a paired evaluation. Only operator case views
+/// accept this selector; scoped optimization tools expose compact diagnoses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalCaseArm {
+    #[default]
+    Candidate,
+    Baseline,
+}
+
+impl EvalCaseArm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Baseline => "baseline",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EvalInspectInput {
     pub eval_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_cases: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_arm: Option<EvalCaseArm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_ms: Option<u64>,
 }

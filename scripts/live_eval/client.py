@@ -360,14 +360,27 @@ class NofyHttpClient:
             step_ms = min(wait_ms, max(500, int(remaining * 1000)))
             last_resp = self.eval_inspect(eval_id, wait_ms=step_ms)
 
-    def eval_case_results(self, eval_id: str, *, gate_id: str | None = None) -> dict[str, dict]:
+    def eval_case_results(self, eval_id: str, *, gate_id: str | None = None,
+                          case_arm: str | None = None) -> dict[str, dict]:
+        if case_arm is not None and (gate_id is not None or case_arm not in ("candidate", "baseline")):
+            raise ValueError("case_arm must select a training candidate or baseline")
         resource, identifier = ("gates", gate_id) if gate_id is not None else ("evals", eval_id)
+        query = {"include_cases": "true"}
+        if case_arm is not None:
+            query["case_arm"] = case_arm
         reply = self.request("GET", f"/api/v1/{resource}/{urllib.parse.quote(identifier, safe='')}",
-                             query={"include_cases": "true"})
+                             query=query)
         body = self.expect_ok(reply, "inspect persisted eval cases")
         expected_eval_id = f"guard-{gate_id}" if gate_id is not None else eval_id
         if body.get("eval_id") != expected_eval_id or not isinstance(body.get("cases"), list):
             raise ValueError("invalid eval case result projection")
+        if case_arm is not None:
+            if body.get("case_arm") != case_arm or body.get("evidence_source") != "archived":
+                raise ValueError("requested arm does not have a fresh evaluation archive")
+            if body.get("verdict") not in ("passed", "rejected", "aborted", "error"):
+                raise ValueError("requested arm is not terminal")
+            if case_arm == "baseline" and (body.get("baseline_cache_hit") is not False or not body.get("baseline_release")):
+                raise ValueError("baseline archive provenance is not a fresh comparator")
         rows = {}
         for row in body["cases"]:
             cid = row["case_id"]

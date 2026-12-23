@@ -1872,6 +1872,23 @@ impl EvalEngine {
         )
         .await?;
 
+        if let (Some(execution), Some(digest)) = (
+            wait_outcome.execution.as_ref(),
+            trace.root_evidence_digest.as_deref(),
+        ) && !trace.workflow_node_facts.is_empty()
+            && execution.status == "completed"
+        {
+            let children = ctx.history().children(&run_id).await?;
+            trace.workflow_handoff_evidence = crate::workflow_handoff::recognize(
+                execution,
+                &children,
+                &trace.workflow_node_facts,
+                &trace.model_completed_runs,
+                digest,
+            );
+        }
+        trace.workflow_node_facts.clear();
+
         if let Some(contract) = &case.assertions.attached_exchange {
             trace.attached_exchange_errors =
                 Some(crate::attached::verify(ctx.history(), &run_id, contract).await?);

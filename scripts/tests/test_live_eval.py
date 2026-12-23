@@ -1166,6 +1166,117 @@ class CampaignReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.eval_case_results("train-eval",gate_id="gate-demo")
 
+    def test_coding_optimization_uses_shared_task_scoring_and_valid_fixtures(self):
+        from live_eval import structured_coding_optimization as opt
+        spec=importlib.util.spec_from_file_location("coding_rsi_test",SCRIPTS_DIR/"run-rsi-live.py")
+        rsi=importlib.util.module_from_spec(spec);spec.loader.exec_module(rsi)
+        ref=lambda x:{"id":x,"version":"1"}
+        refs={"model":ref("model"),"cwd":ref("cwd"),"adapter":ref("adapter"),"planner_floor":ref("floor"),
+              "planner_tools":[ref("read")],"coder_tools":[ref("read"),ref("edit")]}
+        profile=opt.campaign(rsi,"target","a"*64,refs)
+        fresh=opt.standalone_case(rsi)
+        cases=profile["cases"]+profile["guard_cases"]+[fresh]
+        self.assertEqual(len({c["id"] for c in cases}),6)
+        self.assertEqual(profile["campaign"],{"mode":"optimization","baseline_release":"a"*64,"baseline_generation":"1"})
+        self.assertEqual(profile["thresholds"]["candidate_workflow_handoff"],profile["guard_thresholds"]["candidate_workflow_handoff"])
+        self.assertTrue(profile["thresholds"]["forbid_any_regression"])
+        baseline=opt.comparator_definition(refs)["document"]
+        self.assertEqual(len(baseline["agents"]),1)
+        self.assertEqual(baseline["agents"][0]["definition"]["tool_packs"],refs["coder_tools"])
+        self.assertEqual(baseline["agents"][0]["definition"]["settings"]["max_steps"],12)
+        self.assertEqual(len(baseline["workflows"][0]["nodes"]),1)
+        implementations={
+            "dependencies.py": """def ordered_jobs(dependencies):
+    pending={k:set(v) for k,v in dependencies.items()}
+    if any(not deps.issubset(pending) for deps in pending.values()): raise ValueError()
+    out=[]
+    while pending:
+        ready=sorted(k for k,v in pending.items() if not v)
+        if not ready: raise ValueError()
+        first=ready[0];out.append(first);pending.pop(first)
+        for deps in pending.values():deps.discard(first)
+    return out
+""",
+            "reservations.py": """def reserve(stock, requests):
+    result=stock.copy()
+    for sku,n in requests:
+        if sku not in result or n<=0 or result[sku]<n:return None
+        result[sku]-=n
+    return result
+""",
+            "rooms.py": """def rooms_needed(intervals):
+    points=[]
+    for start,end in intervals:
+        if start>end:raise ValueError()
+        if start<end:points.extend([(start,1),(end,-1)])
+    active=best=0
+    for t,d in sorted(points):
+        active+=d;best=max(best,active)
+    return best
+""",
+            "fields.py": """def split_fields(text):
+    out=[''];escaped=False
+    for c in text:
+        if escaped:out[-1]+=c;escaped=False
+        elif c==chr(92):escaped=True
+        elif c==',':out.append('')
+        else:out[-1]+=c
+    if escaped:raise ValueError()
+    return out
+""",
+            "events.py": """def latest_events(events):
+    result={}
+    for e in events:
+        if e['id'] not in result or e['ts']>=result[e['id']]['ts']:result[e['id']]=e
+    return list(result.values())
+""",
+            "credits.py": """def cumulative_credit(rows):
+    balances={};out=[]
+    for k,n in rows:
+        balances[k]=balances.get(k,0)+n;out.append(balances[k])
+    return out
+""",
+        }
+        for case in cases:
+            self.assertNotIn("min_distinct_model_runs",case["assertions"])
+            self.assertNotIn("require_tool_calls",case["assertions"])
+            self.assertEqual(case["workspace"]["readonly_paths"],["tests"])
+            self.assertEqual(case["verifier"]["args"],["-B","-m","unittest","discover","-s","tests"])
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                for name,text in case["workspace"]["files"].items():
+                    f=root/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(text)
+                    compile(text,name,"exec")
+                command=[sys.executable,"-B","-m","unittest","discover","-s","tests"]
+                broken=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
+                self.assertNotEqual(broken.returncode,0,case["id"])
+                self.assertIn("FAIL",broken.stderr,broken.stderr)
+                filename=next(n for n in case["workspace"]["files"] if not n.startswith("tests/"))
+                (root/filename).write_text(implementations[filename])
+                fixed=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
+                self.assertEqual(fixed.returncode,0,fixed.stderr)
+
+    def test_paired_case_archive_provenance(self):
+        from live_eval.client import HttpResponse
+        client = NofyHttpClient("http://127.0.0.1:9", "fake-token")
+        body = {"eval_id":"paired","case_arm":"baseline","evidence_source":"archived",
+                "verdict":"passed","baseline_release":"locked","baseline_cache_hit":False,
+                "cases":[{"case_id":"one","run_id":"baseline-run","passed":True}]}
+        def reply(*args, **kwargs):
+            self.assertEqual(kwargs["query"], {"include_cases":"true","case_arm":"baseline"})
+            return HttpResponse(200,b"",body,0)
+        client.request=reply
+        self.assertTrue(client.eval_case_results("paired",case_arm="baseline")["one"]["passed"])
+        for key, bad in [("case_arm","candidate"),("evidence_source","cache_not_archived"),
+                         ("verdict","running"),("baseline_cache_hit",True),("baseline_release",None)]:
+            previous=body[key]
+            body[key]=bad
+            with self.assertRaises(ValueError):
+                client.eval_case_results("paired",case_arm="baseline")
+            body[key]=previous
+        with self.assertRaises(ValueError):
+            client.eval_case_results("paired",gate_id="guard",case_arm="baseline")
+
     def test_ids_come_only_from_successful_matching_tool_receipts(self):
         spec = importlib.util.spec_from_file_location("rsi_test_module", SCRIPTS_DIR / "run-rsi-live.py")
         module = importlib.util.module_from_spec(spec)

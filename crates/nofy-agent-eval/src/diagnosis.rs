@@ -617,6 +617,9 @@ pub struct CaseExecutionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distinct_model_runs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_verifier_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_gate_observation: Option<crate::CaseGateObservation>,

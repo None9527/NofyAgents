@@ -118,18 +118,22 @@ def create_registry(rsi, client, scrubber, args, manager, target):
     return target_grant, child, refs
 
 
-def goal(target, refs):
+def graph_authoring_guide(target, refs):
     # A registry provides capabilities and a pure adapter; the optimizer
     # decides the authored prompts and the complete declared workflow.
-    return f"""Build a reusable two-specialist coding workflow, project {target}. No target release exists.
-The registered immutable capability references are:
+    return f"""The registered immutable capability references for project {target} are:
 {json.dumps(refs,separators=(',',':'))}
 You author the final Workflow and two prompt.static modules. The workflow receives a natural-language Python repair task string. The planner may inspect source and tests using only planner_tools, binds cwd, attaches planner_floor, and returns a concise repair plan. The coder gets the original task and planner output, binds cwd, uses coder_tools including read_file and edit_file. Read current SHA and apply exact edits only to source files. Never edit tests; an external confined verifier runs them. No command execution, SDK or new capabilities in either specialist. They use the provided model reference. Each Agent can have up to 8 steps, within the common frozen budget.
 The Agent node requires a STRING input. Use the registered immutable adapter via a third NON-MODEL Prompt node to render task + plan into the coder's string; never pass an object directly into an Agent node. Example graph shape (replace REF values with exact registered reference objects and choose your authored prompts):
 document: {{schema_version:1,host:{{name:"coding-host"}},entry:{{id:"flow",version:"1"}},agents:[{{reference:{{id:"planner",version:"1"}},definition:{{name:"planner",model:MODEL,prompt:{{"$module":"planner-prompt"}},bindings:[CWD],policies:[PLANNER_FLOOR],tool_packs:PLANNER_TOOLS,settings:{{max_steps:8}}}}}},{{reference:{{id:"coder",version:"1"}},definition:{{name:"coder",model:MODEL,prompt:{{"$module":"coder-prompt"}},bindings:[CWD],tool_packs:CODER_TOOLS,settings:{{max_steps:8}}}}}}],workflows:[{{reference:{{id:"flow",version:"1"}},input_schema:{{type:"string"}},output_schema:{{type:"object"}},parallelism:1,nodes:[{{id:"inspect",action:{{kind:"agent",agent:{{id:"planner",version:"1"}}}},input:{{from:"input"}}}},{{id:"bind",needs:["inspect"],action:{{kind:"prompt",prompt:ADAPTER}},input:{{from:"object",fields:{{task:{{from:"input"}},plan:{{from:"node",node:"inspect",pointer:"/output"}}}}}}}},{{id:"repair",needs:["bind"],action:{{kind:"agent",agent:{{id:"coder",version:"1"}}}},input:{{from:"node",node:"bind"}}}}],output:{{from:"object",fields:{{plan:{{from:"node",node:"inspect",pointer:"/output"}},result:{{from:"node",node:"repair",pointer:"/output"}}}}}}}}]}}.
 Use project.inspect for current revision; project.patch with expected_revision and three ops: upsert_module each prompt.static (config {{text:"your authored prompt"}}), upsert_program main kind workflow with definition {{document:GRAPH,input:"default"}}. Keep registered capability declarations and floors unchanged.
-Then release.check include_bundle:false, release.deploy mode publish (not activate) expected_release exact digest, include_bundle:false. Eval.run {{eval_id:"1",system:"{target}",program:"main",candidate_release:published_digest,cases:[]}}; inspect the returned eval ID with wait_ms up to 30000. On passed training, gate.promote with the accepted candidate digest, exact eval_id and eval baseline_generation as expected_revision. Final independent guard is one-shot. Wait gate.status terminal; report truthful actual receipt. Do not request withheld cases, mutate fixtures, or export raw bundle yourself. Operator verifies the same locked release in a clean separate Host.
 """
+
+
+def goal(target, refs):
+    return (f"Build a reusable two-specialist coding workflow, project {target}. No target release exists.\n"
+            +graph_authoring_guide(target,refs)+f"""Then release.check include_bundle:false, release.deploy mode publish (not activate) expected_release exact digest, include_bundle:false. Eval.run {{eval_id:"1",system:"{target}",program:"main",candidate_release:published_digest,cases:[]}}; inspect the returned eval ID with wait_ms up to 30000. On passed training, gate.promote with the accepted candidate digest, exact eval_id and eval baseline_generation as expected_revision. Final independent guard is one-shot. Wait gate.status terminal; report truthful actual receipt. Do not request withheld cases, mutate fixtures, or export raw bundle yourself. Operator verifies the same locked release in a clean separate Host.
+""")
 
 
 def verify_graph(main, refs):

@@ -3,6 +3,7 @@
 //! drain/shutdown hooks, and managed SQLite registration onto `KernelHost`.
 
 use crate::{
+    diagnosis::EvalDiagnosis,
     engine::{EvalEngine, document_uses_resources},
     error::EvalError,
     spec::{EvalRunRequest, GateAbortRequest, GatePromoteRequest, MAX_WAIT_MS, bounded_identifier},
@@ -20,6 +21,7 @@ use nofy_agent_host::{
     auth::Scope,
     extension::{ExtensionLifecycle, ExtensionRoutes, HostExtension, KernelContext},
 };
+use nofy_protocol::EvalCaseArm;
 use serde::Deserialize;
 use std::{path::Path as FsPath, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -128,6 +130,14 @@ struct WaitQuery {
     include_cases: bool,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EvalWaitQuery {
+    wait_ms: u64,
+    include_cases: bool,
+    case_arm: Option<EvalCaseArm>,
+}
+
 async fn submit_eval(
     State(state): State<RouteState>,
     headers: HeaderMap,
@@ -155,10 +165,15 @@ async fn inspect_eval(
     State(state): State<RouteState>,
     headers: HeaderMap,
     Path(eval_id): Path<String>,
-    Query(query): Query<WaitQuery>,
+    Query(query): Query<EvalWaitQuery>,
 ) -> Result<axum::response::Response> {
     state.ctx.auth().require(&headers, Scope::Read)?;
     bounded_identifier(&eval_id, "eval_id").map_err(EvalError::into_host_error)?;
+    if query.case_arm.is_some() && !query.include_cases {
+        return Err(HostError::Invalid(
+            "case_arm requires include_cases=true".into(),
+        ));
+    }
     if query.wait_ms > MAX_WAIT_MS {
         return Err(HostError::Invalid(format!(
             "wait_ms must be <= {MAX_WAIT_MS}"
@@ -170,7 +185,13 @@ async fn inspect_eval(
         .await
         .map_err(EvalError::into_host_error)?;
     if query.include_cases {
-        return case_view(&state, &eval_id, "candidate").await;
+        return case_view(
+            &state,
+            &eval_id,
+            query.case_arm.unwrap_or_default().as_str(),
+            Some(&diagnosis),
+        )
+        .await;
     }
     Ok(Json(diagnosis).into_response())
 }
@@ -179,13 +200,34 @@ async fn case_view(
     state: &RouteState,
     eval_id: &str,
     arm: &str,
+    diagnosis: Option<&EvalDiagnosis>,
 ) -> Result<axum::response::Response> {
-    let results = state
-        .engine
-        .store()
-        .archived_case_results(eval_id, arm)
-        .await
-        .map_err(EvalError::into_host_error)?;
+    // The baseline cache contains evidence from a different evaluation
+    // authority. The current eval has no per-arm archive for a cache hit.
+    // Never substitute a partial archive left before recovery, or relabel
+    // the mutable cache as fresh evidence. A fresh paired run is required
+    // for a complete per-case comparator archive.
+    let baseline_source = diagnosis.filter(|_| arm == "baseline").map(|d| {
+        if d.subject.baseline_release.is_none() {
+            "no_baseline"
+        } else if !d.verdict.is_terminal() {
+            "pending"
+        } else if d.ab_summary.baseline_cache_hit {
+            "cache_not_archived"
+        } else {
+            "archived"
+        }
+    });
+    let results = if matches!(baseline_source, Some("no_baseline" | "cache_not_archived")) {
+        Default::default()
+    } else {
+        state
+            .engine
+            .store()
+            .archived_case_results(eval_id, arm)
+            .await
+            .map_err(EvalError::into_host_error)?
+    };
     let cases: Vec<_> = results.values().map(|r| serde_json::json!({
             "case_id": r.case_id, "run_id": r.run_id, "status": r.status, "passed": r.passed,
             "case_evidence": r.case_evidence,
@@ -194,6 +236,7 @@ async fn case_view(
             "case_effective_release": r.case_effective_release,
             "usage_evidence_complete": r.usage_evidence_complete,
             "distinct_model_runs": r.distinct_model_runs,
+            "workflow_handoff_evidence": r.workflow_handoff_evidence,
             "case_verifier_evidence": r.case_verifier_evidence,
             "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
@@ -206,7 +249,14 @@ async fn case_view(
                 "isolation_unavailable": v.isolation_unavailable, "tampered_paths": v.tampered_paths,
             })),
         })).collect();
-    Ok(Json(serde_json::json!({"eval_id": eval_id, "cases": cases})).into_response())
+    let projection = serde_json::json!({
+        "eval_id": eval_id, "case_arm": arm, "cases": cases,
+        "evidence_source": baseline_source.unwrap_or("archived"),
+        "verdict": diagnosis.map(|d| d.verdict),
+        "baseline_release": diagnosis.and_then(|d| d.subject.baseline_release.as_ref()),
+        "baseline_cache_hit": diagnosis.filter(|d| d.verdict.is_terminal()).map(|d| d.ab_summary.baseline_cache_hit),
+    });
+    Ok(Json(projection).into_response())
 }
 
 async fn submit_gate(
@@ -285,7 +335,7 @@ async fn inspect_gate(
         .await
         .map_err(EvalError::into_host_error)?;
     if query.include_cases {
-        return case_view(&state, &format!("guard-{gate_id}"), "guard").await;
+        return case_view(&state, &format!("guard-{gate_id}"), "guard", None).await;
     }
     Ok(Json(view).into_response())
 }

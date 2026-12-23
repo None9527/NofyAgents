@@ -576,6 +576,11 @@ pub struct EvalThresholds {
     /// this fractional saving in fully evidenced confirmed model tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_token_savings_if_equal_pass: Option<f64>,
+    /// Candidate-only execution qualification. Shared case pass rates remain
+    /// determined by the same business and tool assertions in both arms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_workflow_handoff: Option<crate::WorkflowHandoffRequirement>,
+
     pub zero_regression_tags: Vec<String>,
     pub forbid_any_regression: bool,
     pub relative_cost_bounds: RelativeCostBounds,
@@ -607,6 +612,9 @@ impl EvalThresholds {
                     .into(),
             ));
         }
+        if let Some(requirement) = &self.candidate_workflow_handoff {
+            requirement.validate()?;
+        }
         if self.zero_regression_tags.len() > 32 {
             return Err(EvalError::Invalid(
                 "zero_regression_tags exceeds maximum count".into(),
@@ -624,6 +632,7 @@ impl EvalThresholds {
             min_pass_rate: Some(1.0),
             min_pass_rate_delta: None,
             min_token_savings_if_equal_pass: None,
+            candidate_workflow_handoff: None,
             zero_regression_tags: Vec::new(),
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds::default(),

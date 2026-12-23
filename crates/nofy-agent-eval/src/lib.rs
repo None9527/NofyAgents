@@ -17,6 +17,7 @@ pub mod spec;
 pub mod store;
 pub mod trace;
 pub mod verifier;
+pub mod workflow_handoff;
 
 pub use case_host::{
     CaseEvidenceLocation, CaseGateObservation, CaseHostLease, CaseHostProvider, CaseHostRequest,
@@ -44,3 +45,7 @@ pub use store::{
 
 #[cfg(feature = "network-storage")]
 pub use store::{NetworkDialect, NetworkEvalBackend};
+
+pub use workflow_handoff::{
+    WorkflowAgentEvidence, WorkflowHandoffEvidence, WorkflowHandoffRequirement,
+};
