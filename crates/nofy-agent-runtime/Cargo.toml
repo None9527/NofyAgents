@@ -12,7 +12,7 @@ control-file = ["dep:fs2"]
 workflow = []
 sqlite = ["dep:rusqlite", "dep:nofy-sqlite-journal", "dep:regex"]
 rhai-guard = ["dep:rhai"]
-network-storage = ["dep:sqlx", "dep:uuid"]
+network-storage = ["dep:sqlx", "dep:uuid", "dep:regex"]
 
 [dependencies]
 sha2 = { workspace = true }

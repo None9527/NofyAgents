@@ -463,12 +463,16 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
-        Ok(ProgramJobRecord {
+        let job = ProgramJobRecord {
             sequence: sequence as u64,
             digest: hash,
             submission: saved.submission,
             status: JobStatus::Queued,
-        })
+        };
+        let now =
+            u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
+        self.enqueue_session_intent(tx, &job, now).await?;
+        Ok(job)
     }
 
     pub async fn execution_job(&self, run: &str) -> Result<Option<ProgramJobRecord>, Error> {
@@ -675,6 +679,9 @@ impl NetworkRuntimeCore {
         }
         self.update_job_status(&mut tx, &job, JobStatus::Cancelled)
             .await?;
+        let now = u64::try_from(self.now(&mut tx).await?)
+            .map_err(|_| invalid("negative database time"))?;
+        self.finish_session_idle(&mut tx, &thread, now).await?;
         tx.commit().await.map_err(db_error)
     }
 
@@ -762,7 +769,8 @@ impl NetworkRuntimeCore {
                     ));
                 }
                 if cp.composition != record.composition {
-                    return Err(invalid("thread composition changed; start a new thread"));
+                    self.adopt_session_composition(&mut tx, lease.key(), job.as_ref(), &record, cp)
+                        .await?;
                 }
             }
             if !thread.active.is_empty() && thread.active != record.run_id {
@@ -782,6 +790,18 @@ impl NetworkRuntimeCore {
             self.update_job_status(&mut tx, job, JobStatus::Running)
                 .await?;
         }
+        let now = u64::try_from(self.now(&mut tx).await?)
+            .map_err(|_| invalid("negative database time"))?;
+        let budget_root = self
+            .bind_session_execution(
+                &mut tx,
+                lease.key(),
+                &record,
+                job.as_ref(),
+                previous.is_some(),
+                now,
+            )
+            .await?;
         let stmt = if previous.is_some() {
             self.query(
                 "UPDATE nofy_runtime_runs_v1 SET payload=$1 WHERE run_hash=$2 AND thread_hash=$3",
@@ -813,7 +833,7 @@ impl NetworkRuntimeCore {
             .map_err(db_error)?;
         self.check_lease(&mut tx, lease).await?;
         tx.commit().await.map_err(db_error)?;
-        Ok(record.run_id)
+        Ok(budget_root)
     }
 
     pub async fn acknowledge_initial_job_input(
@@ -911,6 +931,9 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        let now =
+            u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
+        self.finish_session_idle(tx, lease.key(), now).await?;
         self.check_lease(tx, lease).await?;
         Ok(())
     }

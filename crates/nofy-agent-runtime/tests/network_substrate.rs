@@ -280,6 +280,20 @@ impl nofy_agent_runtime::Model for NoDispatch {
     }
 }
 fn compiled_fixture() -> nofy_agent_runtime::program::CompiledProgram {
+    compiled_fixture_steps(32)
+}
+struct AllowSession;
+#[async_trait::async_trait]
+impl nofy_agent_runtime::session_policy::SessionPolicy for AllowSession {
+    async fn evaluate(
+        &self,
+        input: nofy_agent_runtime::session_policy::Input,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<nofy_agent_runtime::session_policy::Proposal, nofy_agent_runtime::Error> {
+        Ok(nofy_agent_runtime::session_policy::Proposal::allow(&input))
+    }
+}
+fn compiled_fixture_steps(max_steps: usize) -> nofy_agent_runtime::program::CompiledProgram {
     use nofy_agent_runtime::{StaticPrompt, registry::*};
     let mut registry = ModuleRegistry::default();
     registry
@@ -309,7 +323,27 @@ fn compiled_fixture() -> nofy_agent_runtime::program::CompiledProgram {
             })
             .unwrap();
     }
-    let definition=serde_json::from_value(json!({"name":"native-fixture-agent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap();
+    let mut raw = json!({"name":"native-fixture-agent","settings":{"max_steps":max_steps},"model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}});
+    if max_steps != 32 {
+        registry
+            .register_factory(std::sync::Arc::new(InstanceFactory::new(
+                "native.fixture.policy",
+                "1",
+                ModuleInstance::SessionPolicy(std::sync::Arc::new(AllowSession)),
+            )))
+            .unwrap();
+        registry
+            .define(ModuleDefinition {
+                reference: ModuleRef::new("policy", "1"),
+                factory: "native.fixture.policy".into(),
+                config: json!({}),
+                dependencies: Default::default(),
+            })
+            .unwrap();
+        raw["schema_version"] = json!(2);
+        raw["session_policy"] = json!({"id":"policy","version":"1"});
+    }
+    let definition = serde_json::from_value(raw).unwrap();
     nofy_agent_runtime::program::CompiledProgram::for_agent(
         &nofy_agent_runtime::compile::compile_agent(definition, &registry).unwrap(),
     )
@@ -320,3 +354,6 @@ fn compiled_fixture() -> nofy_agent_runtime::program::CompiledProgram {
 mod execution;
 #[path = "network_substrate/managed.rs"]
 mod managed;
+
+#[path = "network_substrate/session.rs"]
+mod session;

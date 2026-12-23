@@ -12,6 +12,8 @@ mod queries;
 mod recovery;
 mod session;
 mod session_mutations;
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) mod session_title;
 mod submission;
 mod work;
 

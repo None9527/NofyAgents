@@ -182,3 +182,144 @@ pub trait SessionLifecycle: LeaseAuthority {
         frozen: Option<policy::Frozen>,
     ) -> Result<SessionReceipt, Error>;
 }
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn branch_history(
+    record: &crate::history::ExecutionRecord,
+    through: Option<usize>,
+) -> Result<Vec<crate::Message>, Error> {
+    let state = match record
+        .outcome
+        .as_ref()
+        .ok_or_else(|| Error::Checkpoint("fork source outcome missing".into()))?
+    {
+        crate::RunOutcome::Completed { state, .. }
+        | crate::RunOutcome::Paused { state, .. }
+        | crate::RunOutcome::Cancelled { state }
+        | crate::RunOutcome::BudgetExceeded { state } => state,
+    };
+    if state.has_pending_work() {
+        return Err(Error::Checkpoint(
+            "fork cannot copy unresolved effects".into(),
+        ));
+    }
+    let end = through.unwrap_or(state.messages.len());
+    if end == 0 || end > state.messages.len() {
+        return Err(Error::Composition(
+            "fork message boundary is outside history".into(),
+        ));
+    }
+    let messages = state
+        .messages
+        .get(..end)
+        .ok_or_else(|| Error::Composition("fork message boundary is outside history".into()))?
+        .to_vec();
+    if opaque_turn_boundary(&state.messages, end)? {
+        // Native calls can live entirely inside Opaque messages. The closed
+        // source proves their effects settled; never parse provider internals.
+        return Ok(messages);
+    }
+    let mut pending = std::collections::BTreeSet::new();
+    for message in &messages {
+        match message {
+            crate::Message::Assistant { tool_calls, .. } => {
+                if !pending.is_empty() {
+                    return Err(Error::Composition(
+                        "rewind crosses unresolved tool calls".into(),
+                    ));
+                }
+                for call in tool_calls {
+                    if !pending.insert(call.id.clone()) {
+                        return Err(Error::Composition(
+                            "duplicate tool call in branch history".into(),
+                        ));
+                    }
+                }
+            }
+            crate::Message::Tool { call_id, .. } => {
+                if !pending.remove(call_id) {
+                    return Err(Error::Composition(
+                        "rewind has a tool result without its call".into(),
+                    ));
+                }
+            }
+            crate::Message::Opaque { .. } => {}
+            _ if !pending.is_empty() => {
+                return Err(Error::Composition(
+                    "rewind interrupts a tool call/result group".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        return Err(Error::Composition(
+            "rewind boundary leaves tool calls without results".into(),
+        ));
+    }
+    Ok(messages)
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+fn opaque_turn_boundary(messages: &[crate::Message], end: usize) -> Result<bool, Error> {
+    let opaque = messages
+        .get(..end)
+        .unwrap_or(&[])
+        .iter()
+        .any(|m| matches!(m, crate::Message::Opaque { .. }));
+    if opaque
+        && let Some(next) = messages.get(end)
+        && !matches!(
+            next,
+            crate::Message::User { .. } | crate::Message::UserParts { .. }
+        )
+    {
+        return Err(Error::Composition(
+            "opaque native history can only be rewound at a completed user-turn boundary".into(),
+        ));
+    }
+    Ok(opaque)
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+mod native_history_boundaries {
+    use super::*;
+    #[test]
+    fn opaque_turns_are_preserved_whole_without_guessing_their_native_calls() {
+        use crate::Message;
+        let messages = vec![
+            Message::System {
+                content: "system".into(),
+            },
+            Message::User {
+                content: "first".into(),
+            },
+            Message::Opaque {
+                provider: "declared.protocol".into(),
+                value: serde_json::json!({"sealed": "native tool call"}),
+            },
+            Message::Tool {
+                call_id: "native-call".into(),
+                content: "actual result".into(),
+                is_error: false,
+            },
+            Message::Opaque {
+                provider: "declared.protocol".into(),
+                value: serde_json::json!({"sealed": "native answer"}),
+            },
+            Message::User {
+                content: "second".into(),
+            },
+            Message::Assistant {
+                content: "answer".into(),
+                tool_calls: vec![],
+            },
+        ];
+        assert!(!opaque_turn_boundary(&messages, 2).unwrap());
+        for end in [3, 4] {
+            assert!(opaque_turn_boundary(&messages, end).is_err());
+        }
+        assert!(opaque_turn_boundary(&messages, 5).unwrap());
+        assert!(opaque_turn_boundary(&messages, messages.len()).unwrap());
+    }
+}

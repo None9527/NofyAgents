@@ -12,6 +12,7 @@ mod execution;
 mod mailbox;
 mod managed;
 mod schema;
+mod session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDialect {
@@ -488,7 +489,14 @@ impl NetworkRuntimeCore {
             let revision: i64 = row.try_get("revision").map_err(db_error)?;
             let payload: String = row.try_get("payload").map_err(db_error)?;
             let cp: Checkpoint = decode(&payload)?;
-            if original != key || revision <= 0 || i64::try_from(cp.revision).ok() != Some(revision)
+            if original != key
+                || revision < 0
+                || i64::try_from(cp.revision).ok() != Some(revision)
+                || (revision == 0
+                    && (cp.version != 1
+                        || cp.state.has_pending_work()
+                        || cp.state.execution_run_id.is_some()
+                        || cp.state.input_progress.initial.is_some()))
             {
                 return Err(invalid("checkpoint key or revision metadata mismatch"));
             }

@@ -114,7 +114,6 @@ pub(super) fn state(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
 ) -> Result<SessionState, Error> {
-    let p = &binding.profile;
     let owner: Option<String> = tx
         .query_row(
             "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
@@ -146,40 +145,11 @@ pub(super) fn state(
             |r| r.get(0),
         )
         .map_err(db_error)?;
-    let native = SessionView {
-        session: binding.session.clone(),
-        active_run_id: owner.clone(),
-    };
-    Ok(SessionState {
-        session_id: p.session_id.clone(),
-        session_revision: p.revision.to_string(),
-        policy_revision: p.policy_revision.to_string(),
-        display_name: p.display_name.clone(),
-        labels: p.labels.clone(),
-        lifecycle: p.lifecycle.clone(),
-        archived: p.archived,
-        busy,
-        has_queued_input: pending,
-        root_run_id: binding.session.root_run_id.clone(),
-        budget_root_run_id: binding.session.budget_root_run_id.clone(),
-        thread_id: binding.session.thread_id.clone(),
-        system: binding.session.system.clone(),
-        program: binding.session.program.clone(),
-        release: binding.session.release.clone(),
-        active_run_id: owner,
-        policy: p.policy.as_ref().map(|f| f.identity.clone()),
-        native_view_json: serde_json::to_string(&native).map_err(db_error)?,
-    })
+    binding.state(owner, busy, pending)
 }
 
 pub(super) fn open(p: &Profile) -> Result<(), Error> {
-    if p.lifecycle != "open" {
-        return Err(Error::Composition("session_closed".into()));
-    }
-    if p.archived {
-        return Err(Error::Composition("session_archived".into()));
-    }
-    Ok(())
+    p.ensure_open()
 }
 
 pub(super) fn idle(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(), Error> {
@@ -207,13 +177,7 @@ pub(super) fn idle(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<
 }
 
 pub(super) fn revision(value: &str) -> Result<u64, Error> {
-    let n = value
-        .parse::<u64>()
-        .map_err(|_| Error::Composition("invalid exact session revision".into()))?;
-    if n.to_string() != value {
-        return Err(Error::Composition("noncanonical session revision".into()));
-    }
-    Ok(n)
+    crate::runtime_contract::exact_session_revision(value)
 }
 
 pub(super) fn labels(value: &Labels) -> Result<(), Error> {
@@ -229,20 +193,15 @@ pub(super) fn make_input(
     labels: Labels,
     now: u64,
 ) -> policy::Input {
-    policy::Input {
-        protocol: "nofy.session-policy/v1".into(),
+    crate::runtime_contract::session_policy_input(
         phase,
-        now_ms: now.to_string(),
-        idle_since_ms: p.and_then(|p| p.idle_since_ms.map(|n| n.to_string())),
-        session: summary,
-        request: policy::Request {
-            session_id,
-            request_digest,
-            labels,
-        },
-        candidates: vec![],
-        parameters_json: "null".into(),
-    }
+        p,
+        summary,
+        session_id,
+        request_digest,
+        labels,
+        now,
+    )
 }
 
 impl<A: RuntimeAuthority> RunSupervisor<A> {

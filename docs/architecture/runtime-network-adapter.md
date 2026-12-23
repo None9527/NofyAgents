@@ -26,11 +26,12 @@ command and the shared integration suite.
 - SQL is private to the adapter. The public RuntimeHandle and Supervisor
   select no SQL dialect and receive no transaction or pool. SQL errors omit
   credentials and data values.
-- Local WSL real-service validation passed all seven contract cases against
+- Local WSL real-service validation passed all nine contract cases against
   PostgreSQL 18.7 and MySQL 8.4.13 (independent actual DBs), including lease,
   checkpoint CAS, budget receipt replay, cross-engine authority isolation,
-  plain Program FIFO/run/mailbox/events, and managed approval/action
-  receipt transactions.
+  plain Program FIFO/run/mailbox/events, managed approval/action
+  receipt transactions, and native session preparation, admission, policy,
+  release adoption, branching, title claims and ledger-root continuity.
   MySQL uses TLS for fresh caching_sha2_password authentication: a warm auth
   cache is not evidence that plaintext full authentication works. CI uses
   TLS-required for this disposable service; production must configure
@@ -64,7 +65,8 @@ command and the shared integration suite.
 - Approval decisions are bound to the original call, root/child ownership
   and active cancellation state. Compiled rule offers allow root/thread
   anchors, immutable decision scopes, exact grant lookup and CAS revocation;
-  session anchors require the native session membership transaction. A
+  session anchors are now derived from the exact admitted native session
+  member, not a caller-provided session ID. A
   waiting root becomes runnable only with its exact approved continuation
   or matching cancellation. These paths have real backend contract tests,
   but not the complete Host acceptance matrix.
@@ -72,28 +74,53 @@ command and the shared integration suite.
   initial read may locate a thread before taking its serialization lock.
   Subsequent reads after that lock must observe the committed predecessor.
 
-## Next indivisible command group: session + background work + original recovery
+## Implemented native session command group
+
+- Shared binding, profile, title normalization and branch-history validation
+  preserve the serialized SQLite contract rather than introduce a second
+  Agent implementation. Session and operation rows validate their original
+  identities and explicit indexed projections on reads.
+- Session start/fork/rewind freezes the original request, policy closure,
+  input and one validated proposal before applying; the original lease and
+  native thread lock arbitrate the job, checkpoint seed, binding, member and
+  terminal receipt together. Rejection creates neither session nor job.
+- Every subsequent job on a session thread freezes its own admission before
+  dispatch, and denied queued jobs are cancelled without creating a run.
+  The first root remains the session budget root. Session metadata, pin,
+  lifecycle and policy changes use exact revision CAS. A policy replacement
+  is permitted only at an idle, closed, original input-proven turn.
+- Explicit target release adoption validates its stored turn receipt and
+  advances checkpoint composition exactly once at a clean boundary; the
+  previous checkpoint and original job digest remain the decision evidence.
+  Rewind/fork copy only validated closed history into a fresh independent
+  root and do not undo or transfer the original effects or budget.
+- Native title claims commit ahead of the optional auxiliary model call.
+  Title projection is separate from the authoritative policy metadata.
+  The native session query surface has bounded pages, per-session thread
+  consistency and immutable lineage; cross-session listings are current
+  independent observations, never an authorization or cross-session CAS.
+- Both SessionLifecycle and SessionQueries are implemented. Local real
+  backend tests validate two cooperating pools, denial rollback, immutable
+  proposal/receipt replay, session CAS, original input, cross-turn grant
+  memory, release repinning, historical branch seed and title claim.
+
+## Next indivisible command group: background work + original recovery
 
 The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
-MailboxSender, BudgetStore, ExecutionHistoryReader and ApprovalLifecycle;
+MailboxSender, BudgetStore, ExecutionHistoryReader, ApprovalLifecycle,
+SessionLifecycle and SessionQueries;
 it is not yet a RuntimeAuthority and must not be supplied to the Host.
 
-1. The exact serialized SessionBinding and SessionProfile have been moved
-   out of SQLite; 67 deterministic, 16 session and 5 session-governance cases
-   passed without altering wire fields. Native session records, typed request/release/policy admission, prepare/commit
-   receipts, branches/forks and title operations. Bind each admitted turn to
-   the original session budget root in the same run-begin transaction, with
-   composition adoption permitted only at the established turn boundary.
-2. Background work ownership and origin/session/digest binding in the
+1. Background work ownership and origin/session/digest binding in the
    managed admission transaction; work controls require the caller's original
    proof, and managed-run capacity pruning must retain active and referenced
    execution. This completes the remaining JobLifecycle and WorkLifecycle
    operations without stubbing unsupported commands.
-3. Administrative abandonment plus model/tool/Hook recovery and their
+2. Administrative abandonment plus model/tool/Hook recovery and their
    coupled ledger/child/checkpoint receipts. Native scope floor locks must be
    acquired in stable order in one transaction. Do not split a compound
    effect settlement across independent driver transactions.
-4. Complete RunLifecycle, SessionLifecycle, RecoveryLifecycle, read/query
+3. Complete RunLifecycle, RecoveryLifecycle, remaining read/query
    projections and committed cross-process notification hints. Then implement
    matching maintenance ownership, retention, backend selection and the full
    Host acceptance suites.

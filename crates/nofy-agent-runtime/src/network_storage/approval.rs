@@ -631,10 +631,18 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
             if request.policy_id.as_deref() != Some(&rule.policy_id) {
                 return Err(bad("hint belongs to another compiled policy"));
             }
-            let anchors = BTreeMap::from([
+            let mut anchors = BTreeMap::from([
                 ("root".into(), format!("root:{root}")),
                 ("thread".into(), format!("thread:{}", proof.key())),
             ]);
+            if let Some(session) = self.session_on_thread(&mut tx, proof.key()).await? {
+                let job = self
+                    .read_job(&mut tx, &root, false)
+                    .await?
+                    .ok_or_else(|| bad("session root job missing"))?;
+                self.verify_session_member(&mut tx, &session, &job).await?;
+                anchors.insert("session".into(), format!("session:{}", session.session.id));
+            }
             let offer = ApprovalRuleOffer {
                 hint: rule.clone(),
                 anchors,

@@ -377,3 +377,86 @@ pub fn validate_session_labels(value: &Labels) -> Result<(), Error> {
     }
     Ok(())
 }
+
+impl SessionProfile {
+    pub fn ensure_open(&self) -> Result<(), Error> {
+        if self.lifecycle != "open" {
+            return Err(Error::Composition("session_closed".into()));
+        }
+        if self.archived {
+            return Err(Error::Composition("session_archived".into()));
+        }
+        Ok(())
+    }
+}
+impl SessionBinding {
+    pub fn view(&self, active_run_id: Option<String>) -> SessionView {
+        SessionView {
+            session: self.session.clone(),
+            active_run_id,
+        }
+    }
+    pub fn state(
+        &self,
+        active_run_id: Option<String>,
+        busy: bool,
+        pending: bool,
+    ) -> Result<SessionState, Error> {
+        let p = &self.profile;
+        let native = self.view(active_run_id.clone());
+        Ok(SessionState {
+            session_id: p.session_id.clone(),
+            session_revision: p.revision.to_string(),
+            policy_revision: p.policy_revision.to_string(),
+            display_name: p.display_name.clone(),
+            labels: p.labels.clone(),
+            lifecycle: p.lifecycle.clone(),
+            archived: p.archived,
+            busy,
+            has_queued_input: pending,
+            root_run_id: self.session.root_run_id.clone(),
+            budget_root_run_id: self.session.budget_root_run_id.clone(),
+            thread_id: self.session.thread_id.clone(),
+            system: self.session.system.clone(),
+            program: self.session.program.clone(),
+            release: self.session.release.clone(),
+            active_run_id,
+            policy: p.policy.as_ref().map(|f| f.identity.clone()),
+            native_view_json: serde_json::to_string(&native)
+                .map_err(|e| Error::Checkpoint(format!("session view encoding: {e}")))?,
+        })
+    }
+}
+pub fn exact_session_revision(value: &str) -> Result<u64, Error> {
+    let n = value
+        .parse::<u64>()
+        .map_err(|_| Error::Composition("invalid exact session revision".into()))?;
+    if n.to_string() != value {
+        return Err(Error::Composition("noncanonical session revision".into()));
+    }
+    Ok(n)
+}
+pub fn session_policy_input(
+    phase: policy::Phase,
+    p: Option<&SessionProfile>,
+    summary: Option<policy::Summary>,
+    session_id: Option<String>,
+    request_digest: String,
+    labels: Labels,
+    now: u64,
+) -> policy::Input {
+    policy::Input {
+        protocol: "nofy.session-policy/v1".into(),
+        phase,
+        now_ms: now.to_string(),
+        idle_since_ms: p.and_then(|p| p.idle_since_ms.map(|n| n.to_string())),
+        session: summary,
+        request: policy::Request {
+            session_id,
+            request_digest,
+            labels,
+        },
+        candidates: vec![],
+        parameters_json: "null".into(),
+    }
+}
