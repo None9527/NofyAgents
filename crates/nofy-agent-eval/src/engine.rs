@@ -2,7 +2,7 @@
 //! and crash-recovery background worker.
 
 use crate::{
-    case_host::{CaseHostProvider, CaseHostRequest},
+    case_host::{CaseHostLease, CaseHostProvider, CaseHostRequest},
     diagnosis::{
         AbSummary, CaseClassification, CaseExecutionResult, EvalDiagnosis, EvalStage, EvalSubject,
         EvalVerdict, FailureClass, VerifierOutcome, truncate_utf8_prefix, truncate_utf8_tail,
@@ -16,7 +16,9 @@ use crate::{
         parse_case_input,
     },
     store::{EvalRunRecord, EvalStore, EvalSubmitReceipt, GateStatusView, PromotionGateRecord},
-    trace::{evaluate_ab_gate, extract_run_trace_with_evidence, score_case_execution},
+    trace::{
+        ExtractedTrace, evaluate_ab_gate, extract_run_trace_with_evidence, score_case_execution,
+    },
     verifier::{
         PreparedWorkspace, VerifierAgentContext, build_tamper_verifier_outcome,
         run_sandbox_verifier, validate_verifier_paths_eager, validate_workspace_fixture_eager,
@@ -114,17 +116,6 @@ impl EvalEngine {
         }
         if let Some(profile) = profile {
             self.case_host_provider(profile)?;
-            // Until workspace materialization and verifier identity are durable
-            // across case Host recovery, deny them rather than silently sharing
-            // parent resources or rerunning against a fresh temporary workspace.
-            if cases
-                .iter()
-                .any(|c| c.workspace.is_some() || c.verifier.is_some())
-            {
-                return Err(EvalError::Invalid(
-                    "independent case Host workspace/verifier not supported".into(),
-                ));
-            }
         }
         Ok(())
     }
@@ -1494,42 +1485,54 @@ impl EvalEngine {
                 &content_digest(case)?,
                 bundle,
                 timeout_ms,
-            )?;
+            )?
+            .with_workspace(case.workspace.as_ref())?;
             let expected = request.evidence().clone();
             let mut lease = provider.open(request).await?;
             let result = async {
                 if lease.evidence() != &expected
                     || lease.context().state_dir() == parent.state_dir()
+                    || case.workspace.is_some() != lease.workspace().is_some()
                 {
                     return Err(EvalError::Invalid(
                         "case Host provider returned the wrong authority".into(),
                     ));
                 }
                 let compiled = compile_bundle(lease.context(), bundle.clone()).await?;
-                let mut result = self
-                    .execute_case_on_host(
-                        lease.context(),
-                        eval_id,
-                        arm,
-                        &compiled,
-                        program,
-                        case,
-                        options,
-                        shutdown,
-                        Some((&expected, lease.deadline_unix_ms())),
-                    )
-                    .await?;
-                result.case_evidence = Some(expected.clone());
-                Ok(result)
+                self.execute_case_on_host(
+                    lease.context(),
+                    eval_id,
+                    arm,
+                    &compiled,
+                    program,
+                    case,
+                    options,
+                    shutdown,
+                    Some((&expected, lease.deadline_unix_ms(), lease.workspace())),
+                )
+                .await
             }
             .await;
-            // Always join the isolated worker before accepting a result. The
-            // underlying private authority is retained for recovery/evidence.
+            // The child worker and all its resources must settle before any
+            // independent workspace or verifier observation is accepted.
             let closed = lease.quiesce().await;
-            let mut result = match (result, closed) {
-                (Ok(result), Ok(())) => result,
+            let observation = match (result, closed) {
+                (Ok(observation), Ok(())) => observation,
                 (Err(error), _) | (_, Err(error)) => return Err(error),
             };
+            let mut result = self
+                .score_observation(parent, case, observation, Some(&lease), shutdown)
+                .await?;
+            result.case_evidence = Some(expected.clone());
+            if let Some(ws) = lease.workspace() {
+                result.case_workspace_identity = Some(
+                    ws.durable_identity()
+                        .ok_or_else(|| {
+                            EvalError::Invalid("case workspace receipt identity missing".into())
+                        })?
+                        .to_owned(),
+                );
+            }
             if let Some(assertion) = &case.assertions.case_gate {
                 let observation = lease.observe_gate(assertion).await?;
                 result.business_passed =
@@ -1572,10 +1575,13 @@ impl EvalEngine {
         } else {
             let compiled = shared
                 .ok_or_else(|| EvalError::Invalid("shared case Host compilation missing".into()))?;
-            self.execute_case_on_host(
-                parent, eval_id, arm, compiled, program, case, options, shutdown, None,
-            )
-            .await
+            let observation = self
+                .execute_case_on_host(
+                    parent, eval_id, arm, compiled, program, case, options, shutdown, None,
+                )
+                .await?;
+            self.score_observation(parent, case, observation, None, shutdown)
+                .await
         }
     }
 
@@ -1590,10 +1596,14 @@ impl EvalEngine {
         case: &EvalCaseSpec,
         options: CaseRunOptions<'_>,
         shutdown: &CancellationToken,
-        independent: Option<(&crate::CaseEvidenceLocation, u64)>,
-    ) -> Result<CaseExecutionResult> {
-        let workspace = match &case.workspace {
-            Some(fixture) => {
+        independent: Option<(
+            &crate::CaseEvidenceLocation,
+            u64,
+            Option<&PreparedWorkspace>,
+        )>,
+    ) -> Result<CaseRunObservation> {
+        let temporary_workspace = match (&case.workspace, independent) {
+            (Some(fixture), None) => {
                 let fixture_owned = fixture.clone();
                 let prepared = tokio::task::spawn_blocking(move || {
                     PreparedWorkspace::materialize(&fixture_owned)
@@ -1604,17 +1614,24 @@ impl EvalEngine {
                 })??;
                 Some(prepared)
             }
-            None => None,
+            _ => None,
         };
-        let ws_path_str = workspace
-            .as_ref()
-            .and_then(|w| w.root().to_str())
-            .map(str::to_owned);
+        let workspace = independent
+            .and_then(|(_, _, w)| w)
+            .or(temporary_workspace.as_ref());
+        let ws_path_str = workspace.and_then(|w| w.root().to_str()).map(str::to_owned);
 
-        let rebound_compiled = match ws_path_str.as_deref() {
-            Some(ws_root) => rebind_compiled_workspace(ctx, compiled, ws_root).await?,
-            None => None,
+        // Independent providers must bind and import the effective release
+        // before admission, not compile a new temporary-path release here.
+        let rebound_compiled = match (ws_path_str.as_deref(), independent) {
+            (Some(ws_root), None) => rebind_compiled_workspace(ctx, compiled, ws_root).await?,
+            _ => None,
         };
+        if workspace.is_some() && ws_path_str.is_none() {
+            return Err(EvalError::Invalid(
+                "case workspace path is not valid UTF-8".into(),
+            ));
+        }
         let effective_compiled = rebound_compiled.as_ref().unwrap_or(compiled);
 
         let substituted_input = case
@@ -1626,7 +1643,7 @@ impl EvalEngine {
             .as_ref()
             .map(|v| substitute_workspace_value(v, ws_path_str.as_deref()));
 
-        let (run_id, thread_id) = if let Some((identity, _)) = independent {
+        let (run_id, thread_id) = if let Some((identity, _, _)) = independent {
             (identity.run_id(), identity.thread_id())
         } else if workspace.is_some() {
             // Workspace cases are tied to this freshly materialized TempDir; if a
@@ -1661,36 +1678,44 @@ impl EvalEngine {
             )
         };
 
-        // Idempotent submit: if already submitted prior to host restart, wait for completion.
-        if ctx.runtime_queries().managed_run(&run_id).await?.is_none() {
-            if independent.is_some_and(|(_, deadline)| deadline <= crate::case_host::now_ms()) {
+        // Idempotent submit: bind replay to the original effective release,
+        // parameters and substituted input, not merely the deterministic ID.
+        let request = ManagedRunRequest {
+            approval_mode: None,
+            run_id: run_id.clone(),
+            thread_id,
+            system: effective_compiled.bundle.document.name.clone(),
+            release: effective_compiled.bundle.digest.clone(),
+            program: program.to_owned(),
+            input: parse_case_input(substituted_input.as_ref())?,
+            parameters: substituted_params,
+        };
+        if let Some(existing) = ctx.runtime_queries().managed_run(&run_id).await? {
+            if independent.is_some()
+                && content_digest(&existing.request)? != content_digest(&request)?
+            {
+                return Err(EvalError::Conflict(
+                    "retained case run request differs from its authority binding".into(),
+                ));
+            }
+            ctx.wake().notify_one();
+        } else {
+            if independent.is_some_and(|(_, deadline, _)| deadline <= crate::case_host::now_ms()) {
                 return Err(EvalError::Invalid(
                     "case Host deadline expired before admission".into(),
                 ));
             }
             let compiled_program = effective_compiled.program(program)?;
             let _admitted = ctx.admit_program(compiled_program).await?;
-            let request = ManagedRunRequest {
-                approval_mode: None,
-                run_id: run_id.clone(),
-                thread_id,
-                system: effective_compiled.bundle.document.name.clone(),
-                release: effective_compiled.bundle.digest.clone(),
-                program: program.to_owned(),
-                input: parse_case_input(substituted_input.as_ref())?,
-                parameters: substituted_params,
-            };
             ctx.supervisor()
                 .submit_managed(request, effective_compiled)
                 .await?;
-            ctx.wake().notify_one();
-        } else {
             ctx.wake().notify_one();
         }
 
         let timeout = Duration::from_millis(
             independent
-                .map(|(_, deadline)| deadline.saturating_sub(crate::case_host::now_ms()))
+                .map(|(_, deadline, _)| deadline.saturating_sub(crate::case_host::now_ms()))
                 .unwrap_or_else(|| case.timeout_ms.unwrap_or(options.default_timeout_ms)),
         );
         let started = Instant::now();
@@ -1725,11 +1750,51 @@ impl EvalEngine {
                 Some(crate::read_fallback::verify(ctx.history(), &run_id, contract).await?);
         }
         let timed_out = wait_outcome.timed_out
-            || independent.is_some_and(|(_, deadline)| {
+            || independent.is_some_and(|(_, deadline, _)| {
                 trace.last_event_ms.is_none_or(|last| last > deadline)
             });
+        Ok(CaseRunObservation {
+            run_id,
+            trace,
+            timed_out,
+            pause_hint: wait_outcome.pause_hint,
+            temporary_workspace,
+        })
+    }
+
+    async fn score_observation(
+        &self,
+        verifier_ctx: &KernelContext,
+        case: &EvalCaseSpec,
+        observation: CaseRunObservation,
+        independent: Option<&CaseHostLease>,
+        shutdown: &CancellationToken,
+    ) -> Result<CaseExecutionResult> {
+        let CaseRunObservation {
+            run_id,
+            trace,
+            timed_out,
+            pause_hint,
+            temporary_workspace,
+        } = observation;
+        let workspace = independent
+            .and_then(CaseHostLease::workspace)
+            .or(temporary_workspace.as_ref());
+        let mut verifier_evidence = None;
+        let readonly_tamper = if !timed_out && independent.is_some() {
+            if let Some(ws) = workspace {
+                let report = ws.check_readonly_integrity_async().await?;
+                (!report.tampered_paths.is_empty()).then(|| build_tamper_verifier_outcome(report))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let verifier_outcome = if timed_out {
             None
+        } else if let Some(tamper) = readonly_tamper {
+            Some(tamper)
         } else if let Some(verifier_spec) = &case.verifier {
             let agent_ctx = VerifierAgentContext {
                 case_id: case.id.clone(),
@@ -1739,36 +1804,54 @@ impl EvalEngine {
                 structured_output: trace.structured_output.clone(),
             };
             let verifier_cancel = shutdown.child_token();
-            match run_sandbox_verifier(
-                ctx,
-                self.store.scratch_dir(),
-                verifier_spec,
-                workspace.as_ref(),
-                &agent_ctx,
-                verifier_cancel,
-            )
-            .await
-            {
-                Ok(outcome) => Some(outcome),
-                Err(EvalError::IsolationUnavailable(msg)) => Some(VerifierOutcome {
-                    passed: false,
-                    isolation_unavailable: true,
-                    stderr_tail: truncate_utf8_tail(&msg, STDERR_TAIL_MAX_BYTES),
-                    ..VerifierOutcome::default()
-                }),
-                Err(EvalError::VerifierTamper(msg)) => Some(VerifierOutcome {
-                    passed: false,
-                    tampered_paths: vec!["readonly_paths".into()],
-                    stderr_tail: truncate_utf8_tail(&msg, STDERR_TAIL_MAX_BYTES),
-                    ..VerifierOutcome::default()
-                }),
-                Err(err) => Some(VerifierOutcome {
-                    passed: false,
-                    stderr_tail: truncate_utf8_tail(&err.to_string(), STDERR_TAIL_MAX_BYTES),
-                    ..VerifierOutcome::default()
-                }),
+            if let Some(lease) = independent {
+                let root_evidence = trace.root_evidence_digest.as_deref().ok_or_else(|| {
+                    EvalError::Invalid("retained verifier requires root execution evidence".into())
+                })?;
+                let (outcome, receipt) = lease
+                    .verify_case(
+                        verifier_ctx,
+                        self.store.scratch_dir(),
+                        verifier_spec,
+                        &agent_ctx,
+                        root_evidence,
+                        verifier_cancel,
+                    )
+                    .await?;
+                verifier_evidence = Some(receipt);
+                Some(outcome)
+            } else {
+                match run_sandbox_verifier(
+                    verifier_ctx,
+                    self.store.scratch_dir(),
+                    verifier_spec,
+                    workspace,
+                    &agent_ctx,
+                    verifier_cancel,
+                )
+                .await
+                {
+                    Ok(outcome) => Some(outcome),
+                    Err(EvalError::IsolationUnavailable(msg)) => Some(VerifierOutcome {
+                        passed: false,
+                        isolation_unavailable: true,
+                        stderr_tail: truncate_utf8_tail(&msg, STDERR_TAIL_MAX_BYTES),
+                        ..VerifierOutcome::default()
+                    }),
+                    Err(EvalError::VerifierTamper(msg)) => Some(VerifierOutcome {
+                        passed: false,
+                        tampered_paths: vec!["readonly_paths".into()],
+                        stderr_tail: truncate_utf8_tail(&msg, STDERR_TAIL_MAX_BYTES),
+                        ..VerifierOutcome::default()
+                    }),
+                    Err(err) => Some(VerifierOutcome {
+                        passed: false,
+                        stderr_tail: truncate_utf8_tail(&err.to_string(), STDERR_TAIL_MAX_BYTES),
+                        ..VerifierOutcome::default()
+                    }),
+                }
             }
-        } else if let Some(ws) = &workspace {
+        } else if let Some(ws) = workspace.filter(|_| independent.is_none()) {
             let report = ws.check_readonly_integrity_async().await?;
             if !report.tampered_paths.is_empty() {
                 Some(build_tamper_verifier_outcome(report))
@@ -1780,9 +1863,16 @@ impl EvalEngine {
         };
 
         let mut scored = score_case_execution(case, run_id, trace, verifier_outcome, timed_out);
-        if timed_out
-            && let (Some(ws), Some(fixture)) = (workspace.as_ref(), case.workspace.as_ref())
+        scored.case_verifier_evidence = verifier_evidence;
+        if independent.is_some()
+            && scored
+                .verifier
+                .as_ref()
+                .is_some_and(|outcome| !outcome.tampered_paths.is_empty())
         {
+            scored.business_passed = Some(false);
+        }
+        if timed_out && let (Some(ws), Some(fixture)) = (workspace, case.workspace.as_ref()) {
             let root = ws.root().to_owned();
             let paths = fixture.files.keys().cloned().collect::<Vec<_>>();
             scored.timeout_workspace_files = tokio::task::spawn_blocking(move || {
@@ -1792,7 +1882,7 @@ impl EvalEngine {
             .map_err(|e| EvalError::Unavailable(format!("observe timed-out workspace: {e}")))?;
         }
         if !scored.passed
-            && let Some(hint) = wait_outcome.pause_hint
+            && let Some(hint) = pause_hint
         {
             scored.actionable_hints.push(hint);
         }
@@ -2212,6 +2302,14 @@ struct CaseRunOptions<'a> {
     approval_policy: EvalApprovalPolicy,
     gate_id: Option<&'a str>,
     case_host: Option<&'a str>,
+}
+
+struct CaseRunObservation {
+    run_id: String,
+    trace: ExtractedTrace,
+    timed_out: bool,
+    pause_hint: Option<String>,
+    temporary_workspace: Option<PreparedWorkspace>,
 }
 
 struct WaitRunOutcome {

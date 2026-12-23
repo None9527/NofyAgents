@@ -190,6 +190,8 @@ async fn case_view(
             "case_id": r.case_id, "run_id": r.run_id, "status": r.status, "passed": r.passed,
             "case_evidence": r.case_evidence,
             "case_evidence_digest": r.case_evidence_digest,
+            "case_workspace_identity": r.case_workspace_identity,
+            "case_verifier_evidence": r.case_verifier_evidence,
             "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
             "scoring_version": r.scoring_version,

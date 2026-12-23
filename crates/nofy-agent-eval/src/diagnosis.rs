@@ -604,6 +604,11 @@ pub struct CaseExecutionResult {
     pub case_evidence: Option<crate::case_host::CaseEvidenceLocation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_evidence_digest: Option<String>,
+    /// Immutable fixture and effective directory binding of a retained case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_workspace_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_verifier_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_gate_observation: Option<crate::CaseGateObservation>,
     pub status: String,

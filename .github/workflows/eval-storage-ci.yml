@@ -99,6 +99,8 @@ jobs:
         run: |
           cargo test --locked -p nofy-agent-host --all-features --test http runtime_backends:: -- --include-ignored --test-threads=1
           cargo test --locked -p nofy-agent-host --all-features --lib native_retirement_recovery -- --ignored --test-threads=1
+      - name: Build real Linux verifier sandbox helper
+        run: cargo build --locked -p nofy-sandbox --bin nofy-proc-daemon
       - name: Validate RSI campaigns, isolated case Hosts and independent release handoff
         env:
           NOFY_TEST_RSI_POSTGRES_RUNTIME_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_rsi_runtime?sslmode=disable

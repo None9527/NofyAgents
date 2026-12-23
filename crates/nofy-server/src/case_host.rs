@@ -4,7 +4,7 @@ pub mod config;
 use crate::ServerBuilder;
 use nofy_agent_eval::{
     CaseEvidenceLocation, CaseHostLease, CaseHostProvider, CaseHostRequest, EvalError,
-    case_host::now_ms,
+    case_host::now_ms, verifier::PreparedWorkspace,
 };
 use nofy_agent_host::{
     KernelHost,
@@ -17,7 +17,7 @@ use nofy_agent_runtime::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -62,6 +62,31 @@ pub struct IndependentCaseHostProvider {
 struct Manifest {
     evidence: CaseEvidenceLocation,
     deadline_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceBinding {
+    receipt: String,
+    path: PathBuf,
+}
+
+fn workspace_binding(
+    workspace: Option<&PreparedWorkspace>,
+) -> nofy_agent_eval::Result<Option<WorkspaceBinding>> {
+    workspace
+        .map(|w| {
+            Ok(WorkspaceBinding {
+                receipt: w
+                    .durable_identity()
+                    .ok_or_else(|| EvalError::Invalid("case workspace is not durable".into()))?
+                    .into(),
+                path: w.root().into(),
+            })
+        })
+        .transpose()
 }
 
 fn io_err(err: impl std::fmt::Display) -> EvalError {
@@ -253,6 +278,32 @@ impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
     }
 }
 
+fn read_receipt<T: serde::de::DeserializeOwned>(path: &Path) -> nofy_agent_eval::Result<Option<T>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(e)),
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(EvalError::Invalid(
+            "case state receipt must be a regular file".into(),
+        ));
+    }
+    let file = nofy_fs::path::open_no_follow(std::fs::OpenOptions::new().read(true), path)
+        .map_err(io_err)?;
+    nofy_fs::private::verify_private_open_file(&file, path).map_err(io_err)?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    if bytes.len() > 64 * 1024 {
+        return Err(EvalError::Invalid(
+            "case state receipt exceeds bound".into(),
+        ));
+    }
+    serde_json::from_slice(&bytes).map(Some).map_err(io_err)
+}
+
 fn write_receipt(path: &Path, value: &impl Serialize) -> nofy_agent_eval::Result<()> {
     let dir = path
         .parent()
@@ -288,7 +339,8 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         let root = self.root.clone();
         let evidence = request.evidence().clone();
         let timeout = request.timeout_ms();
-        let (path, manifest, guard) =
+        let fixture = request.workspace().cloned();
+        let (path, manifest, guard, workspace) =
             tokio::task::spawn_blocking(move || -> nofy_agent_eval::Result<_> {
                 let root_guard = nofy_fs::private::ensure_private_dir(&root).map_err(io_err)?;
                 let root = std::fs::canonicalize(root).map_err(io_err)?;
@@ -299,25 +351,42 @@ impl CaseHostProvider for IndependentCaseHostProvider {
                     .map_err(io_err)?;
                 fs2::FileExt::try_lock_exclusive(&lock).map_err(io_err)?;
                 let manifest_path = path.join("case.json");
-                let manifest = if manifest_path.exists() {
-                    let manifest: Manifest =
-                        serde_json::from_slice(&std::fs::read(&manifest_path).map_err(io_err)?)
-                            .map_err(io_err)?;
+                let (manifest, workspace) = if let Some(manifest) = read_receipt::<Manifest>(&manifest_path)? {
                     if manifest.evidence != evidence {
                         return Err(EvalError::Invalid(
                             "case Host manifest identity conflict".into(),
                         ));
                     }
-                    manifest
+                    let workspace = fixture
+                        .as_ref()
+                        .map(|f| PreparedWorkspace::reopen_durable(f, &path))
+                        .transpose()?;
+                    if manifest.workspace != workspace_binding(workspace.as_ref())? {
+                        return Err(EvalError::Conflict(
+                            "case Host workspace binding changed".into(),
+                        ));
+                    }
+                    (manifest, workspace)
                 } else {
+                    // No workspace or run may be admitted before this immutable
+                    // binding is committed. A lost manifest is not a fresh case.
+                    if !matches!(std::fs::symlink_metadata(path.join("host")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                        return Err(EvalError::Conflict("case Host manifest missing".into()));
+                    }
+                    let deadline_unix_ms = now_ms().saturating_add(timeout);
+                    let workspace = fixture
+                        .as_ref()
+                        .map(|f| PreparedWorkspace::materialize_durable(f, &path))
+                        .transpose()?;
                     let manifest = Manifest {
                         evidence,
-                        deadline_unix_ms: now_ms().saturating_add(timeout),
+                        deadline_unix_ms,
+                        workspace: workspace_binding(workspace.as_ref())?,
                     };
                     write_receipt(&manifest_path, &manifest)?;
-                    manifest
+                    (manifest, workspace)
                 };
-                Ok((path, manifest, (root_guard, case_guard, lock)))
+                Ok((path, manifest, (root_guard, case_guard, lock), workspace))
             })
             .await
             .map_err(io_err)??;
@@ -337,19 +406,21 @@ impl CaseHostProvider for IndependentCaseHostProvider {
         }
         let host = builder.build().await?;
         let setup_receipt = path.join("seeded.json");
-        if !setup_receipt.exists() {
+        let seed_receipt_path = setup_receipt.clone();
+        let seed_receipt =
+            tokio::task::spawn_blocking(move || read_receipt::<String>(&seed_receipt_path))
+                .await
+                .map_err(io_err)??;
+        if let Some(receipt) = seed_receipt {
+            if receipt != self.profile {
+                return Err(EvalError::Invalid("case seed identity changed".into()));
+            }
+        } else {
             self.setup.seed(&host).await?;
             let receipt = self.profile.clone();
             tokio::task::spawn_blocking(move || write_receipt(&setup_receipt, &receipt))
                 .await
                 .map_err(io_err)??;
-        } else {
-            let receipt: String =
-                serde_json::from_slice(&std::fs::read(&setup_receipt).map_err(io_err)?)
-                    .map_err(io_err)?;
-            if receipt != self.profile {
-                return Err(EvalError::Invalid("case seed identity changed".into()));
-            }
         }
         // Import exact bundle through the ordinary child ControlPlane. Restoring
         // it against child registry is mandatory; there is no parent fallback.
@@ -365,6 +436,7 @@ impl CaseHostProvider for IndependentCaseHostProvider {
             manifest.deadline_unix_ms,
             child_eval,
             Box::new(guard),
+            workspace,
         )
     }
 }

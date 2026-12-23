@@ -2,7 +2,8 @@
 //! implementation or configuration of the isolated execution authority.
 use crate::{
     EvalError, EvalStore, Result,
-    spec::{CaseGateAssertion, PromotionGateState},
+    spec::{CaseGateAssertion, PromotionGateState, SandboxVerifierSpec, WorkspaceFixture},
+    verifier::{PreparedWorkspace, VerifierAgentContext, retained_verifier},
 };
 use nofy_agent_host::{KernelHost, extension::KernelContext};
 use nofy_agent_runtime::system::{SystemBundle, content_digest};
@@ -34,6 +35,7 @@ pub struct CaseHostRequest {
     evidence: CaseEvidenceLocation,
     bundle: SystemBundle,
     timeout_ms: u64,
+    workspace: Option<WorkspaceFixture>,
 }
 impl CaseHostRequest {
     pub fn evidence(&self) -> &CaseEvidenceLocation {
@@ -45,6 +47,29 @@ impl CaseHostRequest {
     pub fn timeout_ms(&self) -> u64 {
         self.timeout_ms
     }
+    pub fn workspace(&self) -> Option<&WorkspaceFixture> {
+        self.workspace.as_ref()
+    }
+
+    /// Bind the fixture to the authority identity, independently of the
+    /// caller-supplied case digest. Non-workspace authority identities remain
+    /// stable for existing runs.
+    pub fn with_workspace(mut self, fixture: Option<&WorkspaceFixture>) -> Result<Self> {
+        if self.workspace.is_some() {
+            return Err(EvalError::Invalid("case workspace already bound".into()));
+        }
+        if let Some(fixture) = fixture {
+            fixture.validate()?;
+            self.evidence.authority = content_digest(&(
+                "nofy-case-host-workspace/v1",
+                &self.evidence.authority,
+                content_digest(fixture)?,
+            ))?;
+            self.workspace = Some(fixture.clone());
+        }
+        Ok(self)
+    }
+
     pub fn into_bundle(self) -> SystemBundle {
         self.bundle
     }
@@ -79,6 +104,7 @@ impl CaseHostRequest {
             },
             bundle: bundle.clone(),
             timeout_ms,
+            workspace: None,
         })
     }
 }
@@ -111,6 +137,7 @@ pub struct CaseHostLease {
     evidence: CaseEvidenceLocation,
     deadline_unix_ms: u64,
     eval_store: EvalStore,
+    workspace: Option<PreparedWorkspace>,
     stop: CancellationToken,
     worker: Option<JoinHandle<nofy_agent_host::Result<()>>>,
     _authority_guard: Arc<dyn Send + Sync>,
@@ -122,6 +149,7 @@ impl CaseHostLease {
         deadline_unix_ms: u64,
         eval_store: EvalStore,
         authority_guard: Box<dyn Send + Sync + 'static>,
+        workspace: Option<PreparedWorkspace>,
     ) -> Result<Self> {
         let ctx = host.context();
         if eval_store.db_path() != Some(ctx.state_dir().join("eval").join("eval.sqlite").as_path())
@@ -143,11 +171,46 @@ impl CaseHostLease {
             evidence,
             deadline_unix_ms,
             eval_store,
+            workspace,
             stop,
             worker: Some(worker),
             _authority_guard: authority_guard,
         })
     }
+    /// Independent verifier runs under the parent's trusted sandbox service,
+    /// never under the candidate's SDK/credential authority. The case guard
+    /// stays held across both dispatch and publication of its receipt.
+    pub async fn verify_case(
+        &self,
+        verifier_ctx: &KernelContext,
+        scratch: &std::path::Path,
+        spec: &SandboxVerifierSpec,
+        agent: &VerifierAgentContext,
+        root_evidence: &str,
+        cancel: CancellationToken,
+    ) -> Result<(crate::VerifierOutcome, String)> {
+        if self.worker.is_some()
+            || verifier_ctx.state_dir() == self.ctx.state_dir()
+            || agent.run_id != self.evidence.run_id()
+        {
+            return Err(EvalError::Invalid(
+                "retained verifier authority is not quiesced or does not match".into(),
+            ));
+        }
+        let receipt_dir = self.ctx.state_dir().join("eval").join("retained-verifier");
+        retained_verifier::execute(
+            verifier_ctx,
+            scratch,
+            &receipt_dir,
+            spec,
+            self.workspace(),
+            agent,
+            root_evidence,
+            cancel,
+        )
+        .await
+    }
+
     pub async fn observe_gate(&self, assertion: &CaseGateAssertion) -> Result<CaseGateObservation> {
         if self.worker.is_some() {
             return Err(EvalError::Invalid(
@@ -199,6 +262,9 @@ impl CaseHostLease {
     }
     pub fn evidence(&self) -> &CaseEvidenceLocation {
         &self.evidence
+    }
+    pub fn workspace(&self) -> Option<&PreparedWorkspace> {
+        self.workspace.as_ref()
     }
     pub fn deadline_unix_ms(&self) -> u64 {
         self.deadline_unix_ms

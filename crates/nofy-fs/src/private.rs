@@ -187,6 +187,21 @@ pub fn set_file_mode(file: &std::fs::File, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Native permission bits used in content observations. Unix preserves
+/// mode (including executable bits); Windows preserves the readonly flag.
+/// This is not an ACL or ownership proof.
+pub fn permission_fingerprint(metadata: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode()
+    }
+    #[cfg(windows)]
+    {
+        u32::from(metadata.permissions().readonly())
+    }
+}
+
 /// Open or create a private lock file without following symlinks (`0o600` on
 /// Unix).
 pub fn open_private_lock_file(path: &Path) -> io::Result<std::fs::File> {

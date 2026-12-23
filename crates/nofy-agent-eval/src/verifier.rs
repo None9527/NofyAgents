@@ -1,6 +1,8 @@
 //! Isolated workspace fixture materializer, `readonly_paths` SHA-256 anti-tamper guard,
 //! and single-protocol `SandboxVerifier` backed strictly by `nofy-sandbox` (`DaemonClient`).
 
+mod durable_workspace;
+pub(crate) mod retained_verifier;
 pub(crate) mod timeout_files;
 
 use crate::{
@@ -78,10 +80,11 @@ pub fn build_tamper_verifier_outcome(report: ReadonlyIntegrityReport) -> Verifie
     }
 }
 
-/// Materialized temporary copy of a case workspace paired with pre-execution
+/// Materialized temporary or retained case workspace paired with pre-execution
 /// SHA-256 digests of every declared `readonly_paths` entry.
 pub struct PreparedWorkspace {
-    _temp: TempDir,
+    _temp: Option<TempDir>,
+    durable_identity: Option<String>,
     root: PathBuf,
     readonly_digests: BTreeMap<String, String>,
     readonly_non_pycache_digests: BTreeMap<String, String>,
@@ -95,6 +98,14 @@ impl PreparedWorkspace {
         let root = std::fs::canonicalize(temp.path())
             .map_err(|e| EvalError::Unavailable(format!("canonicalize case workspace: {e}")))?;
 
+        Self::materialize_at(fixture, root, Some(temp))
+    }
+
+    fn materialize_at(
+        fixture: &WorkspaceFixture,
+        root: PathBuf,
+        temp: Option<TempDir>,
+    ) -> Result<Self> {
         let mut total_files = 0usize;
         let mut total_bytes = 0usize;
 
@@ -125,14 +136,56 @@ impl PreparedWorkspace {
 
         Ok(Self {
             _temp: temp,
+            durable_identity: None,
             root,
             readonly_digests,
             readonly_non_pycache_digests,
         })
     }
 
+    /// Identity of the immutable original fixture and retained directory receipt.
+    pub fn durable_identity(&self) -> Option<&str> {
+        self.durable_identity.as_deref()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// After the candidate drains, bind a verifier result to the complete
+    /// bounded source tree, including candidate-modified files.
+    pub(crate) async fn snapshot_digest(&self) -> Result<String> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = BTreeMap::new();
+            if std::fs::canonicalize(&root).map_err(|e| EvalError::VerifierTamper(e.to_string()))?
+                != root
+            {
+                return Err(EvalError::VerifierTamper(
+                    "retained workspace redirected".into(),
+                ));
+            }
+            collect_dir_entries(&root, &root, "", 0, &mut entries)?;
+            let mut hasher = Sha256::new();
+            hasher.update(b"nofy-retained-workspace-result/v1");
+            let mut bytes = 0u64;
+            for (rel, item) in entries {
+                match item {
+                    DirItem::Dir => {
+                        hasher.update(b"D\0");
+                        hasher.update(rel.as_bytes());
+                        hasher.update(b"\0");
+                    }
+                    DirItem::File(path) => hash_single_file(&mut hasher, &rel, &path, &mut bytes)?,
+                }
+                let meta = std::fs::symlink_metadata(root.join(&rel))
+                    .map_err(|e| EvalError::VerifierTamper(e.to_string()))?;
+                hasher.update(nofy_fs::private::permission_fingerprint(&meta).to_le_bytes());
+            }
+            Ok(format!("{:x}", hasher.finalize()))
+        })
+        .await
+        .map_err(|e| EvalError::Unavailable(format!("retained workspace snapshot: {e}")))?
     }
 
     /// Re-hash every declared `readonly_paths` entry after the Agent finishes.
@@ -251,7 +304,7 @@ pub fn validate_verifier_paths_eager(
 
 /// Snapshot of agent execution output supplied to the external sandbox verifier via stdin
 /// and read-only file path (`NOFY_EVAL_RESULT_PATH`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct VerifierAgentContext {
     pub case_id: String,
     pub run_id: String,
@@ -1209,11 +1262,22 @@ fn collect_dir_entries(
                 "symlink found under readonly dir `{prefix}`"
             )));
         }
-        let rel = path
+        let relative = path
             .strip_prefix(root)
-            .map_err(|_| EvalError::VerifierTamper("readonly entry escaped workspace".into()))?
-            .to_string_lossy()
-            .replace('\\', "/");
+            .map_err(|_| EvalError::VerifierTamper("readonly entry escaped workspace".into()))?;
+        let rel = relative
+            .components()
+            .map(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .filter(|s| !s.contains('\\'))
+                    .ok_or_else(|| {
+                        EvalError::VerifierTamper("ambiguous workspace entry name".into())
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
         if meta.is_dir() {
             out.insert(rel.clone(), DirItem::Dir);
             collect_dir_entries(root, &path, &rel, depth.saturating_add(1), out)?;

@@ -586,6 +586,8 @@ pub fn score_case_execution(
     CaseExecutionResult {
         case_evidence: None,
         case_evidence_digest: trace.root_evidence_digest,
+        case_workspace_identity: None,
+        case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
         scoring_version: crate::diagnosis::SCORING_VERSION,
@@ -1270,6 +1272,8 @@ mod tests {
             CaseExecutionResult {
                 case_evidence: None,
                 case_evidence_digest: None,
+                case_workspace_identity: None,
+                case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
                 tags: vec!["core".into()],
@@ -1302,6 +1306,8 @@ mod tests {
             CaseExecutionResult {
                 case_evidence: None,
                 case_evidence_digest: None,
+                case_workspace_identity: None,
+                case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
                 tags: vec!["core".into()],

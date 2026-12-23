@@ -2563,7 +2563,7 @@ impl nofy_server::case_host::CaseHostSetup for CaseSetup {
 
 #[tokio::test]
 async fn isolated_optimizer_eval_and_guard_recover_exact_authority() {
-    run_isolated_optimizer(None).await;
+    run_isolated_optimizer(None, false).await;
 }
 #[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
 #[tokio::test]
@@ -2571,7 +2571,7 @@ async fn isolated_optimizer_eval_and_guard_recover_exact_authority() {
 async fn postgres_isolated_optimizer_eval_and_guard_recover_exact_authority() {
     let rt = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_RUNTIME_URL").unwrap();
     let ev = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL").unwrap();
-    run_isolated_optimizer(Some((&rt, &ev))).await;
+    run_isolated_optimizer(Some((&rt, &ev)), false).await;
 }
 #[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
 #[tokio::test]
@@ -2579,10 +2579,18 @@ async fn postgres_isolated_optimizer_eval_and_guard_recover_exact_authority() {
 async fn mysql_isolated_optimizer_eval_and_guard_recover_exact_authority() {
     let rt = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_RUNTIME_URL").unwrap();
     let ev = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL").unwrap();
-    run_isolated_optimizer(Some((&rt, &ev))).await;
+    run_isolated_optimizer(Some((&rt, &ev)), false).await;
 }
 
-async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
+// Explicit Linux process-isolation acceptance test. Unlike the portable
+// in-process matrix, this test requires a functioning real sandbox daemon.
+#[tokio::test]
+#[ignore = "requires real nofy-sandbox helper and Python 3 on Linux; other platforms assert explicit refusal"]
+async fn isolated_workspace_verifier_observes_retained_candidate() {
+    run_isolated_optimizer(None, true).await;
+}
+
+async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bool) {
     use nofy_agent_eval::{CaseHostProvider, CaseHostRequest, EvalCaseSpec};
     use nofy_agent_runtime::{
         supervisor::jobs::ManagedRunRequest,
@@ -2591,6 +2599,11 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     use nofy_server::case_host::{IndependentCaseBlueprint, IndependentCaseHostProvider};
     let parent_dir = private_tempdir();
     let case_dir = private_tempdir();
+    let cases_root = if verify_workspace {
+        parent_dir.path().join("eval").join("case-hosts")
+    } else {
+        case_dir.path().to_owned()
+    };
     let mut registry = native::registry(Arc::new(NoCredentials)).unwrap();
     registry
         .register_factory(Arc::new(CandidateScriptFactory(Arc::new(Mutex::new(
@@ -2658,7 +2671,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     }
     let provider = Arc::new(
         IndependentCaseHostProvider::new(
-            case_dir.path().into(),
+            cases_root.clone(),
             IndependentCaseBlueprint {
                 pinned_module_digests: pins,
                 allow_prompt_changes: true,
@@ -2708,11 +2721,18 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     )
     .await;
     assert_eq!(status, 200, "{cand}");
-    let case: EvalCaseSpec = serde_json::from_value(
-        json!({"id":"self-train","input":"build classifier","timeout_ms":90000,
+    let mut case: EvalCaseSpec = serde_json::from_value(
+        json!({"id":"self-train","input":"build classifier {{workspace}}","timeout_ms":90000,
+         "workspace":{"files":{"source.txt":"original","test.txt":"protected"},"readonly_paths":["test.txt"]},
          "assertions":{"expected_status":"completed","output_equals":"evolution-script-complete","case_gate":{"gate_id":inner_gate_id,"system":"candidate"}}}),
     )
     .unwrap();
+    if verify_workspace {
+        case.verifier = Some(serde_json::from_value(json!({
+            "program":"python3", "processes":"single", "timeout_ms":15000,
+            "args":["-I","-B","-c","from pathlib import Path; import os; p=Path(os.environ['NOFY_EVAL_WORKSPACE']); assert (p/'source.txt').read_text()=='candidate-repair'; assert (p/'test.txt').read_text()=='protected'; print('{}')"]
+        })).unwrap());
+    }
     let eval = json!({"eval_id":"outer-self","system":"optimizer","program":"main","candidate_release":cand["release"],"baseline_release":base["release"],
         "cases":[case],"case_host":provider.profile(),"use_baseline_cache":false,"thresholds":{"min_pass_rate":1.0,"forbid_any_regression":true}});
     let mut invalid = eval.clone();
@@ -2743,6 +2763,8 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
         &bundle,
         90000,
     )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
     .unwrap();
     let evidence = request.evidence().clone();
     let mut lease = provider.open(request.clone()).await.unwrap();
@@ -2750,6 +2772,13 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
         provider.open(request.clone()).await.is_err(),
         "concurrent case authority opened"
     );
+    let ws = lease.workspace().unwrap();
+    let workspace_root = ws.root().to_owned();
+    let workspace_identity = ws.durable_identity().unwrap().to_owned();
+    let bound_input = json!(format!(
+        "build classifier {}",
+        workspace_root.to_str().unwrap()
+    ));
     let compiled = bundle.restore(lease.context().registry()).unwrap();
     let run_id = evidence.run_id();
     lease
@@ -2763,7 +2792,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
                 system: "optimizer".into(),
                 release: bundle.digest.clone(),
                 program: "main".into(),
-                input: nofy_agent_eval::spec::parse_case_input(case.input.as_ref()).unwrap(),
+                input: nofy_agent_eval::spec::parse_case_input(Some(&bound_input)).unwrap(),
                 parameters: None,
             },
             &compiled,
@@ -2799,7 +2828,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
         .execution_record(&run_id)
         .await
         .unwrap();
-    let pre_recovery = nofy_agent_eval::trace::extract_run_trace_with_evidence(
+    let pre_trace = nofy_agent_eval::trace::extract_run_trace_with_evidence(
         lease.context().history(),
         &run_id,
         execution.as_ref(),
@@ -2807,14 +2836,69 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
         true,
     )
     .await
-    .unwrap()
-    .root_evidence_digest
     .unwrap();
+    let pre_recovery = pre_trace.root_evidence_digest.clone().unwrap();
     lease.quiesce().await.unwrap();
+    // Emulate the terminal candidate's modified file at the parent receipt
+    // failure boundary. Recovery must preserve those bytes, not seed anew.
+    std::fs::write(workspace_root.join("source.txt"), "candidate-repair").unwrap();
     assert!(
-        provider.open(request).await.is_err(),
+        provider.open(request.clone()).await.is_err(),
         "case observation lost its authority fence"
     );
+    let pre_verifier = if let Some(spec) = case.verifier.as_ref() {
+        let parent_eval = nofy_agent_eval::EvalStore::open(parent_dir.path()).unwrap();
+        let agent = nofy_agent_eval::verifier::VerifierAgentContext {
+            case_id: case.id.clone(),
+            run_id: run_id.clone(),
+            status: pre_trace.status.clone(),
+            output: pre_trace.output.clone(),
+            structured_output: pre_trace.structured_output.clone(),
+        };
+        let (outcome, receipt) = lease
+            .verify_case(
+                &parent.context(),
+                parent_eval.scratch_dir(),
+                spec,
+                &agent,
+                &pre_recovery,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        if nofy_sandbox::platform_supported() {
+            assert!(outcome.passed, "{outcome:?}");
+        } else {
+            assert!(
+                !outcome.passed && outcome.isolation_unavailable,
+                "{outcome:?}"
+            );
+        }
+        std::fs::write(
+            workspace_root.join("source.txt"),
+            "changed-after-verification",
+        )
+        .unwrap();
+        assert!(
+            lease
+                .verify_case(
+                    &parent.context(),
+                    parent_eval.scratch_dir(),
+                    spec,
+                    &agent,
+                    &pre_recovery,
+                    CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+        // Revert the test's deliberate corruption. The parent sees exactly
+        // the snapshot previously verified, and must reuse its receipt.
+        std::fs::write(workspace_root.join("source.txt"), "candidate-repair").unwrap();
+        Some(receipt)
+    } else {
+        None
+    };
     let forged = nofy_agent_eval::CaseGateAssertion {
         gate_id: "forged-receipt".into(),
         system: "candidate".into(),
@@ -2849,6 +2933,25 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     })
     .await
     .unwrap();
+    if verify_workspace && !nofy_sandbox::platform_supported() {
+        assert_eq!(report["verdict"], "rejected", "{report}");
+        let (_, cases) = req(
+            &server,
+            reqwest::Method::GET,
+            "/api/v1/evals/outer-self?include_cases=true",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(cases["cases"][0]["failure_class"], "isolation_unavailable");
+        assert_eq!(cases["cases"][0]["verifier"]["isolation_unavailable"], true);
+        assert_eq!(
+            cases["cases"][0]["case_verifier_evidence"].as_str(),
+            pre_verifier.as_deref()
+        );
+        stop.cancel();
+        worker.await.unwrap();
+        return;
+    }
     assert_eq!(report["verdict"], "passed", "{report}");
     let (_, cases) = req(
         &server,
@@ -2859,6 +2962,30 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     .await;
     assert_eq!(cases["cases"][0]["run_id"], run_id);
     assert_eq!(cases["cases"][0]["case_evidence_digest"], pre_recovery);
+    if verify_workspace {
+        assert_eq!(cases["cases"][0]["verifier"]["passed"], true, "{cases}");
+        assert_eq!(cases["cases"][0]["verifier"]["exit_code"], 0);
+        assert_eq!(
+            cases["cases"][0]["case_verifier_evidence"].as_str(),
+            pre_verifier.as_deref()
+        );
+        let stored = cases_root
+            .join(&evidence.authority)
+            .join("host/eval/retained-verifier/verifier-completed.json");
+        assert!(stored.is_file());
+    }
+    assert_eq!(
+        cases["cases"][0]["case_workspace_identity"],
+        workspace_identity
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_root.join("source.txt")).unwrap(),
+        "candidate-repair"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_root.join("test.txt")).unwrap(),
+        "protected"
+    );
     assert_eq!(
         cases["cases"][0]["case_gate_observation"]["passed"], true,
         "{cases}"
@@ -2965,7 +3092,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
     )
     .await;
     assert!(active["active"].is_null(), "{active}");
-    let child = case_dir.path().join(&evidence.authority).join("host");
+    let child = cases_root.join(&evidence.authority).join("host");
     let child_eval = rusqlite::Connection::open_with_flags(
         child.join("eval/eval.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -2987,6 +3114,12 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>) {
         )
         .unwrap();
     assert_eq!(count, 1);
+    drop(child_eval);
+    // A lost published directory makes the prior run unscorable; it must not
+    // become a fresh fixture under the same deterministic run identity.
+    std::fs::rename(&workspace_root, workspace_root.with_extension("lost")).unwrap();
+    assert!(provider.open(request).await.is_err());
+    assert!(!workspace_root.exists());
     stop.cancel();
     worker.await.unwrap();
 }
