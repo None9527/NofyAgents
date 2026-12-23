@@ -25,7 +25,7 @@ pub use reconciliation::{
     ChildRecoveryPage, ChildRecoveryTarget, RootRecoveryTarget, RootToolReconciliation,
 };
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 
 pub use crate::history::{ChildRunRecord, ExecutionRecord, RunRecord};

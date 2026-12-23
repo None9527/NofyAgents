@@ -78,7 +78,9 @@ The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
 MailboxSender, BudgetStore, ExecutionHistoryReader and ApprovalLifecycle;
 it is not yet a RuntimeAuthority and must not be supplied to the Host.
 
-1. Session records, typed request/release/policy admission, prepare/commit
+1. The exact serialized SessionBinding and SessionProfile have been moved
+   out of SQLite; 67 deterministic, 16 session and 5 session-governance cases
+   passed without altering wire fields. Native session records, typed request/release/policy admission, prepare/commit
    receipts, branches/forks and title operations. Bind each admitted turn to
    the original session budget root in the same run-begin transaction, with
    composition adoption permitted only at the established turn boundary.

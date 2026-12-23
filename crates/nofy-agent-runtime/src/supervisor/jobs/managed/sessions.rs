@@ -21,38 +21,11 @@ pub use profiles::{
 /// (`Pinned`). In-flight Turns always pin their launch release until terminal.
 pub use crate::runtime_contract::SessionPinMode;
 
-impl SessionPinMode {
-    pub(super) fn column_value(&self) -> String {
-        match self {
-            Self::FollowActive => "follow_active".into(),
-            Self::Pinned { release } => format!("pinned:{release}"),
-        }
-    }
-
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        match self {
-            Self::FollowActive => Ok(()),
-            Self::Pinned { release } => bounded_name(release),
-        }
-    }
-}
-
 pub use crate::runtime_contract::{
     SessionRecord, SessionRequest, SessionTurn, SessionTurnInput, SessionTurnRequest, SessionView,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    session: SessionRecord,
-    thread_key: String,
-    submission_digest: String,
-    composition_digest: String,
-    snapshot_digest: String,
-    profile: profiles::Profile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    branch: Option<branches::SessionBranch>,
-}
+use crate::runtime_contract::SessionBinding as Binding;
 
 /// Pure turn-boundary compatibility check run before adopting a target release.
 /// Rejects retained image history when the target model does not support

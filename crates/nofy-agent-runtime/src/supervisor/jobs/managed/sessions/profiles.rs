@@ -12,40 +12,7 @@ pub use commands::{
 pub use queries::{SessionRoute, SessionRouteView};
 pub use start::SessionStart;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Profile {
-    pub protocol: String,
-    pub session_id: String,
-    pub revision: u64,
-    pub policy_revision: u64,
-    pub display_name: Option<String>,
-    pub labels: Labels,
-    pub lifecycle: String,
-    pub archived: bool,
-    pub policy: Option<policy::Frozen>,
-    #[serde(default)]
-    pub last_policy_command: Option<String>,
-    pub idle_since_ms: Option<u64>,
-}
-
-impl Profile {
-    pub(super) fn new(session_id: &str, policy: Option<policy::Frozen>, labels: Labels) -> Self {
-        Self {
-            protocol: "nofy.session-profile/v1".into(),
-            session_id: session_id.to_owned(),
-            revision: 0,
-            policy_revision: 0,
-            display_name: None,
-            labels,
-            lifecycle: "open".into(),
-            archived: false,
-            policy,
-            last_policy_command: None,
-            idle_since_ms: None,
-        }
-    }
-}
+pub(super) use crate::runtime_contract::SessionProfile as Profile;
 
 pub use crate::runtime_contract::SessionState;
 
@@ -250,14 +217,7 @@ pub(super) fn revision(value: &str) -> Result<u64, Error> {
 }
 
 pub(super) fn labels(value: &Labels) -> Result<(), Error> {
-    if value.len() > 256
-        || value.iter().any(|(k, v)| {
-            k.is_empty() || k.len() > 1024 || v.len() > 4096 || k.chars().any(char::is_control)
-        })
-    {
-        return Err(Error::Composition("invalid session labels".into()));
-    }
-    Ok(())
+    crate::runtime_contract::validate_session_labels(value)
 }
 
 pub(super) fn make_input(

@@ -1,8 +1,10 @@
 //! Session lifecycle, branch, revision, policy and idempotent command contracts.
 use super::JobStatus;
 use crate::{
+    Error,
     interjection::PendingInterjection,
     session_policy::{self as policy, Labels},
+    system::bounded_name,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,4 +299,81 @@ pub struct SessionStart {
 pub struct SessionPolicyEpoch {
     pub policy_revision: u64,
     pub binding_digest: String,
+}
+
+// Immutable serialized session binding and profile; native backends validate
+// their indexed projections and origin receipt in the owning transaction.
+impl SessionPinMode {
+    pub fn column_value(&self) -> String {
+        match self {
+            Self::FollowActive => "follow_active".into(),
+            Self::Pinned { release } => format!("pinned:{release}"),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::FollowActive => Ok(()),
+            Self::Pinned { release } => bounded_name(release),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionProfile {
+    pub protocol: String,
+    pub session_id: String,
+    pub revision: u64,
+    pub policy_revision: u64,
+    pub display_name: Option<String>,
+    pub labels: Labels,
+    pub lifecycle: String,
+    pub archived: bool,
+    pub policy: Option<policy::Frozen>,
+    #[serde(default)]
+    pub last_policy_command: Option<String>,
+    pub idle_since_ms: Option<u64>,
+}
+
+impl SessionProfile {
+    pub fn new(session_id: &str, policy: Option<policy::Frozen>, labels: Labels) -> Self {
+        Self {
+            protocol: "nofy.session-profile/v1".into(),
+            session_id: session_id.to_owned(),
+            revision: 0,
+            policy_revision: 0,
+            display_name: None,
+            labels,
+            lifecycle: "open".into(),
+            archived: false,
+            policy,
+            last_policy_command: None,
+            idle_since_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBinding {
+    pub session: SessionRecord,
+    pub thread_key: String,
+    pub submission_digest: String,
+    pub composition_digest: String,
+    pub snapshot_digest: String,
+    pub profile: SessionProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<SessionBranch>,
+}
+
+pub fn validate_session_labels(value: &Labels) -> Result<(), Error> {
+    if value.len() > 256
+        || value.iter().any(|(k, v)| {
+            k.is_empty() || k.len() > 1024 || v.len() > 4096 || k.chars().any(char::is_control)
+        })
+    {
+        return Err(Error::Composition("invalid session labels".into()));
+    }
+    Ok(())
 }
