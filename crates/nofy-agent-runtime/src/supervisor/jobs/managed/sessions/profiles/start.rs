@@ -1,20 +1,11 @@
 //! The prepare record survives a lost connection; dispatch waits for one commit.
 use super::commands::{Operation, SessionError, operation, previous, save_operation};
 use super::*;
+use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::SessionStart;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::supervisor::jobs::managed::sessions) struct Prepared {
-    request: ManagedRunRequest,
-    submission: ExecutionSubmission,
-    pub(super) policy: Option<policy::Frozen>,
-    input: policy::Input,
-    proposal: Option<policy::Proposal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) branch: Option<super::super::branches::BranchSeed>,
-}
+pub(in crate::supervisor::jobs::managed::sessions) use crate::runtime_contract::SessionStartPreparation as Prepared;
 
 fn start_hash(command: &SessionStart) -> Result<(serde_json::Value, String), Error> {
     bounded_name(&command.session_id)?;
@@ -50,9 +41,8 @@ impl RunSupervisor {
         command: &super::super::branches::SessionFork,
     ) -> Result<Option<SessionReceipt>, Error> {
         let (_, hash) = branch_identity(&command.start, Some(&command.source))?;
-        let id = command.start.command_id.clone();
         self.store
-            .transaction(move |tx| Ok(previous(tx, &id, &hash)?.filter(|r| r.phase != "prepared")))
+            .replay_session_operation(&command.start.command_id, &hash, true)
             .await
     }
 
@@ -61,9 +51,8 @@ impl RunSupervisor {
         command: &SessionStart,
     ) -> Result<Option<SessionReceipt>, Error> {
         let (_, hash) = start_hash(command)?;
-        let id = command.command_id.clone();
         self.store
-            .transaction(move |tx| Ok(previous(tx, &id, &hash)?.filter(|r| r.phase != "prepared")))
+            .replay_session_operation(&command.command_id, &hash, true)
             .await
     }
 
@@ -82,13 +71,9 @@ impl RunSupervisor {
         branch: Option<super::super::branches::ForkSource>,
     ) -> Result<SessionReceipt, Error> {
         let (body, hash) = branch_identity(&command, branch.as_ref())?;
-        let id = command.command_id.clone();
-        let original_hash = hash.clone();
         let old = self
             .store
-            .transaction(move |tx| {
-                Ok(previous(tx, &id, &original_hash)?.filter(|r| r.phase != "prepared"))
-            })
+            .replay_session_operation(&command.command_id, &hash, true)
             .await?;
         if let Some(old) = old {
             return Ok(old);
@@ -119,14 +104,14 @@ impl RunSupervisor {
             .ok_or_else(|| Error::Composition("session start requires an Agent program".into()))?;
         let branch = if let Some(branch) = branch {
             Some(
-                super::super::branches::prepare(
-                    &self.store,
-                    branch,
-                    &submission,
-                    program.composition_identity().to_owned(),
-                    &request,
-                )
-                .await?,
+                self.store
+                    .prepare_session_branch(
+                        branch,
+                        &submission,
+                        program.composition_identity().to_owned(),
+                        &request,
+                    )
+                    .await?,
             )
         } else {
             None
@@ -147,7 +132,7 @@ impl RunSupervisor {
             Some(command.session_id.clone()),
             hash.clone(),
             command.labels.clone(),
-            self.store.clock.now_ms(),
+            self.store.session_now_ms().await?,
         );
         let candidate = Operation {
             receipt: SessionReceipt {
@@ -183,23 +168,7 @@ impl RunSupervisor {
             }),
             turn_submission_digest: None,
         };
-        let id = command.command_id.clone();
-        let proposed = candidate.clone();
-        let mut op = self
-            .store
-            .transaction(move |tx| {
-                if let Some(old) = previous(tx, &id, &proposed.receipt.request_digest)? {
-                    let stored = operation(tx, &id)?
-                        .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
-                    if old.phase == "prepared" && stored.prepared.is_none() {
-                        return Err(Error::Checkpoint("start preparation missing".into()));
-                    }
-                    return Ok(stored);
-                }
-                save_operation(tx, &proposed)?;
-                Ok(proposed)
-            })
-            .await?;
+        let mut op = self.store.prepare_session_start(candidate).await?;
         if op.receipt.phase != "prepared" {
             return Ok(op.receipt);
         }
@@ -223,24 +192,13 @@ impl RunSupervisor {
                     })
                 }
             }
-            let evaluated = op.clone();
-            let id = command.command_id.clone();
+            let proposal = prepared
+                .proposal
+                .clone()
+                .ok_or_else(|| policy::invalid("missing create proposal"))?;
             op = self
                 .store
-                .transaction(move |tx| {
-                    let mut current = operation(tx, &id)?
-                        .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
-                    if current.receipt.phase == "prepared"
-                        && current
-                            .prepared
-                            .as_ref()
-                            .is_some_and(|p| p.proposal.is_none())
-                    {
-                        current.prepared = evaluated.prepared;
-                        save_operation(tx, &current)?;
-                    }
-                    Ok(current)
-                })
+                .save_session_start_proposal(&command.command_id, &hash, proposal)
                 .await?;
         }
         if op.receipt.phase != "prepared" {
@@ -255,8 +213,10 @@ impl RunSupervisor {
             .is_none_or(|p| p.decision != policy::Decision::Allow)
         {
             return self
-                .reject_start(
+                .store
+                .reject_session_start(
                     &command.command_id,
+                    &hash,
                     "policy_rejected",
                     p.proposal
                         .as_ref()
@@ -272,82 +232,9 @@ impl RunSupervisor {
                 self.ttl,
             )
             .await?;
-        let check = lease.clone();
-        let id = command.command_id.clone();
-        let clock = self.store.clock.clone();
         let result = self
             .store
-            .transaction(move |tx| {
-                let mut op = operation(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
-                if op.receipt.phase != "prepared" {
-                    return Ok(op.receipt);
-                }
-                let p = op
-                    .prepared
-                    .clone()
-                    .ok_or_else(|| Error::Checkpoint("start preparation missing".into()))?;
-                let now = clock.now_ms();
-                check_lease(tx, &check, now)?;
-                if read(tx, &op.receipt.session_id)?.is_some()
-                    || load(tx, &p.request.run_id)?.is_some()
-                {
-                    return Err(Error::Checkpoint(
-                        "session or first root already exists; use explicit enrollment".into(),
-                    ));
-                }
-                super::super::super::ensure_managed_run_capacity(tx, now, None)?;
-                let branch_record = if let Some(branch) = &p.branch {
-                    Some(super::super::branches::install(
-                        tx,
-                        branch,
-                        &op.receipt.session_id,
-                        &id,
-                        &p.request,
-                        now,
-                    )?)
-                } else {
-                    None
-                };
-                insert(
-                    tx,
-                    Saved {
-                        submission: p.submission,
-                    },
-                    now,
-                    false,
-                )?;
-                let req_hash = request_digest(&p.request)?;
-                attach_managed_request(tx, &p.request, &req_hash)?;
-                let proposal = p
-                    .proposal
-                    .ok_or_else(|| policy::invalid("missing create decision"))?;
-                let display_name = proposal.display_name.clone();
-                let binding = enroll(
-                    tx,
-                    SessionRequest {
-                        id: op.receipt.session_id.clone(),
-                        root_run_id: p.request.run_id,
-                    },
-                    p.policy,
-                    command.labels,
-                    display_name,
-                    branch_record,
-                    &check,
-                    now,
-                )?;
-                admission::enroll_intents(tx, &binding, p.input, proposal, now)?;
-                admission::finish(tx, &binding.thread_key, now)?;
-                let current = read(tx, &binding.session.id)?
-                    .ok_or_else(|| Error::Checkpoint("session disappeared".into()))?;
-                op.receipt.phase = "applied".into();
-                op.receipt.session_revision = Some(current.profile.revision.to_string());
-                op.receipt.policy_revision = Some(current.profile.policy_revision.to_string());
-                op.receipt.session = Some(state(tx, &current)?);
-                save_operation(tx, &op)?;
-                check_lease(tx, &check, clock.now_ms())?;
-                Ok(op.receipt)
-            })
+            .apply_session_start(&lease, &command.command_id, &hash)
             .await;
         let released = self.store.release(&lease).await;
         match result {
@@ -356,32 +243,204 @@ impl RunSupervisor {
                 Ok(receipt)
             }
             Err(e) => {
-                self.reject_start(&command.command_id, "conflict", &e.to_string())
+                self.store
+                    .reject_session_start(&command.command_id, &hash, "conflict", &e.to_string())
                     .await
             }
         }
     }
+}
 
-    async fn reject_start(
+impl SqliteStore {
+    pub(in crate::supervisor::jobs::managed::sessions) async fn prepare_session_start_native(
         &self,
-        id: &str,
+        candidate: Operation,
+    ) -> Result<Operation, Error> {
+        let p = candidate
+            .prepared
+            .as_ref()
+            .ok_or_else(|| Error::Checkpoint("missing session start preparation".into()))?;
+        let hash = content_digest(&(&candidate.receipt.operation, &candidate.request))?;
+        if candidate.receipt.phase != "prepared"
+            || p.proposal.is_some()
+            || hash != candidate.receipt.request_digest
+            || p.input.request.request_digest != hash
+            || p.input.request.session_id.as_deref() != Some(&candidate.receipt.session_id)
+            || candidate.receipt.run_id.as_deref() != Some(&p.request.run_id)
+            || p.submission.run_id != p.request.run_id
+        {
+            return Err(Error::Checkpoint(
+                "invalid session start preparation identity".into(),
+            ));
+        }
+        let id = candidate.receipt.command_id.clone();
+        let proposed = candidate;
+        let op = self
+            .transaction(move |tx| {
+                if let Some(old) = previous(tx, &id, &proposed.receipt.request_digest)? {
+                    let stored = operation(tx, &id)?
+                        .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
+                    if old.phase == "prepared" && stored.prepared.is_none() {
+                        return Err(Error::Checkpoint("start preparation missing".into()));
+                    }
+                    return Ok(stored);
+                }
+                save_operation(tx, &proposed)?;
+                Ok(proposed)
+            })
+            .await?;
+        Ok(op)
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn save_session_start_proposal_native(
+        &self,
+        command_id: &str,
+        digest: &str,
+        proposal: policy::Proposal,
+    ) -> Result<Operation, Error> {
+        let id = command_id.to_owned();
+        let digest = digest.to_owned();
+        self.transaction(move |tx| {
+            let mut op = operation(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
+            if op.receipt.request_digest != digest {
+                return Err(Error::Checkpoint("session command identity changed".into()));
+            }
+            if op.receipt.phase == "prepared" {
+                let prepared = op
+                    .prepared
+                    .as_mut()
+                    .ok_or_else(|| Error::Checkpoint("start preparation missing".into()))?;
+                if prepared.proposal.is_none() {
+                    proposal.validate(&prepared.input)?;
+                    prepared.proposal = Some(proposal);
+                    save_operation(tx, &op)?;
+                }
+            }
+            Ok(op)
+        })
+        .await
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn apply_session_start_native(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+        digest: &str,
+    ) -> Result<SessionReceipt, Error> {
+        let check = proof.clone();
+        let id = command_id.to_owned();
+        let digest = digest.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let mut op = operation(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
+            if op.receipt.request_digest != digest {
+                return Err(Error::Checkpoint("session command identity changed".into()));
+            }
+            if op.receipt.phase != "prepared" {
+                return Ok(op.receipt);
+            }
+            let p = op
+                .prepared
+                .clone()
+                .ok_or_else(|| Error::Checkpoint("start preparation missing".into()))?;
+            let now = clock.now_ms();
+            check_lease(tx, &check, now)?;
+            if p.submission.thread_key() != check.key
+                || p.proposal
+                    .as_ref()
+                    .is_none_or(|proposal| proposal.decision != policy::Decision::Allow)
+            {
+                return Err(Error::Checkpoint(
+                    "session start intent lease or decision changed".into(),
+                ));
+            }
+            if read(tx, &op.receipt.session_id)?.is_some() || load(tx, &p.request.run_id)?.is_some()
+            {
+                return Err(Error::Checkpoint(
+                    "session or first root already exists; use explicit enrollment".into(),
+                ));
+            }
+            super::super::super::ensure_managed_run_capacity(tx, now, None)?;
+            let branch_record = if let Some(branch) = &p.branch {
+                Some(super::super::branches::install(
+                    tx,
+                    branch,
+                    &op.receipt.session_id,
+                    &id,
+                    &p.request,
+                    now,
+                )?)
+            } else {
+                None
+            };
+            insert(
+                tx,
+                Saved {
+                    submission: p.submission,
+                },
+                now,
+                false,
+            )?;
+            let req_hash = request_digest(&p.request)?;
+            attach_managed_request(tx, &p.request, &req_hash)?;
+            let proposal = p
+                .proposal
+                .ok_or_else(|| policy::invalid("missing create decision"))?;
+            let display_name = proposal.display_name.clone();
+            let binding = enroll(
+                tx,
+                SessionRequest {
+                    id: op.receipt.session_id.clone(),
+                    root_run_id: p.request.run_id,
+                },
+                p.policy,
+                p.input.request.labels.clone(),
+                display_name,
+                branch_record,
+                &check,
+                now,
+            )?;
+            admission::enroll_intents(tx, &binding, p.input, proposal, now)?;
+            admission::finish(tx, &binding.thread_key, now)?;
+            let current = read(tx, &binding.session.id)?
+                .ok_or_else(|| Error::Checkpoint("session disappeared".into()))?;
+            op.receipt.phase = "applied".into();
+            op.receipt.session_revision = Some(current.profile.revision.to_string());
+            op.receipt.policy_revision = Some(current.profile.policy_revision.to_string());
+            op.receipt.session = Some(state(tx, &current)?);
+            save_operation(tx, &op)?;
+            check_lease(tx, &check, clock.now_ms())?;
+            Ok(op.receipt)
+        })
+        .await
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn reject_session_start_native(
+        &self,
+        command_id: &str,
+        digest: &str,
         code: &str,
         message: &str,
     ) -> Result<SessionReceipt, Error> {
-        let id = id.to_owned();
+        let id = command_id.to_owned();
+        let digest = digest.to_owned();
         let code = code.to_owned();
         let message = message.to_owned();
-        self.store
-            .transaction(move |tx| {
-                let mut op = operation(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
-                if op.receipt.phase == "prepared" {
-                    op.receipt.phase = "rejected".into();
-                    op.receipt.error = Some(SessionError { code, message });
-                    save_operation(tx, &op)?;
-                }
-                Ok(op.receipt)
-            })
-            .await
+        self.transaction(move |tx| {
+            let mut op = operation(tx, &id)?
+                .ok_or_else(|| Error::Checkpoint("start intent missing".into()))?;
+            if op.receipt.request_digest != digest {
+                return Err(Error::Checkpoint("session command identity changed".into()));
+            }
+            if op.receipt.phase == "prepared" {
+                op.receipt.phase = "rejected".into();
+                op.receipt.error = Some(SessionError { code, message });
+                save_operation(tx, &op)?;
+            }
+            Ok(op.receipt)
+        })
+        .await
     }
 }

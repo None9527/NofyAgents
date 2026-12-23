@@ -8,6 +8,7 @@ mod mutations;
 mod queries;
 mod recovery;
 mod session;
+mod session_mutations;
 mod submission;
 mod work;
 
@@ -18,6 +19,7 @@ pub use mutations::*;
 pub use queries::*;
 pub use recovery::*;
 pub use session::*;
+pub use session_mutations::*;
 pub use submission::*;
 pub use work::*;
 

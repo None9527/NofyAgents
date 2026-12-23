@@ -1,20 +1,12 @@
 use super::*;
-use serde_json::Value;
+use crate::runtime_contract::SessionLifecycle;
 
 pub use crate::runtime_contract::{
     PolicySelection, SessionChange, SessionCommand, SessionError, SessionPlan, SessionPlanView,
     SessionReceipt,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::supervisor::jobs::managed::sessions) struct Operation {
-    pub receipt: SessionReceipt,
-    pub request: Value,
-    pub prepared: Option<super::start::Prepared>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_submission_digest: Option<String>,
-}
+pub(in crate::supervisor::jobs::managed::sessions) use crate::runtime_contract::SessionOperation as Operation;
 
 pub(in crate::supervisor::jobs::managed::sessions) fn operation(
     tx: &rusqlite::Transaction<'_>,
@@ -203,9 +195,8 @@ impl RunSupervisor {
         let op = request.change.operation();
         let body = serde_json::to_value(request).map_err(db_error)?;
         let hash = content_digest(&(op, &body))?;
-        let id = request.command_id.clone();
         self.store
-            .transaction(move |tx| previous(tx, &id, &hash))
+            .replay_session_operation(&request.command_id, &hash, false)
             .await
     }
 
@@ -215,7 +206,7 @@ impl RunSupervisor {
         frozen: Option<policy::Frozen>,
     ) -> Result<SessionPlanView, Error> {
         bounded_name(&request.session_id)?;
-        let expected = revision(&request.expected_session_revision)?;
+        revision(&request.expected_session_revision)?;
         if let Some(f) = &frozen {
             f.restore(
                 self.session_registry
@@ -223,42 +214,30 @@ impl RunSupervisor {
                     .ok_or_else(|| policy::invalid("session registry required"))?,
             )?;
         }
-        let lookup = request.session_id.clone();
-        let change = request.change.clone();
-        let target = frozen.clone();
-        let (p, s, blocking) = self
+        let crate::runtime_contract::SessionPlanBasis {
+            state: s,
+            active_policy,
+            idle_since_ms,
+            blocking_reasons: blocking,
+        } = self
             .store
-            .transaction(move |tx| {
-                let b = read(tx, &lookup)?
-                    .ok_or_else(|| Error::Composition("session not found".into()))?;
-                let result = if b.profile.revision != expected {
-                    Err(Error::Checkpoint("session revision changed".into()))
-                } else {
-                    check_change(tx, &b, &change, target.as_ref())
-                };
-                let s = state(tx, &b)?;
-                Ok((
-                    b.profile,
-                    s,
-                    result
-                        .err()
-                        .map(|e| e.to_string())
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                ))
-            })
+            .session_plan_basis(&request, frozen.clone())
             .await?;
         let proposal = if matches!(request.change, SessionChange::Archive) {
-            let i = make_input(
+            let mut i = make_input(
                 policy::Phase::Retention,
-                Some(&p),
+                None,
                 Some(s.summary()),
                 Some(request.session_id.clone()),
                 content_digest(&request)?,
-                p.labels.clone(),
-                self.store.clock.now_ms(),
+                s.labels.clone(),
+                self.store.session_now_ms().await?,
             );
-            Some(self.evaluate_policy(p.policy.as_ref(), i, None).await?)
+            i.idle_since_ms = idle_since_ms.map(|n| n.to_string());
+            Some(
+                self.evaluate_policy(active_policy.as_ref(), i, None)
+                    .await?,
+            )
         } else {
             None
         };
@@ -271,7 +250,7 @@ impl RunSupervisor {
             proposal,
             policy: frozen
                 .as_ref()
-                .or(p.policy.as_ref())
+                .or(active_policy.as_ref())
                 .map(|f| f.identity.clone()),
         })
     }
@@ -283,17 +262,7 @@ impl RunSupervisor {
     ) -> Result<SessionReceipt, Error> {
         bounded_name(&request.session_id)?;
         bounded_name(&request.command_id)?;
-        let expected = revision(&request.expected_session_revision)?;
-        let op = request.change.operation().to_owned();
-        let body = serde_json::to_value(&request).map_err(db_error)?;
-        let hash = content_digest(&(&op, &body))?;
-        let check = request.command_id.clone();
-        let wanted = hash.clone();
-        if let Some(old) = self
-            .store
-            .transaction(move |tx| previous(tx, &check, &wanted))
-            .await?
-        {
+        if let Some(old) = self.replay_session_command(&request).await? {
             return Ok(old);
         }
         if let Some(f) = &frozen {
@@ -303,75 +272,7 @@ impl RunSupervisor {
                     .ok_or_else(|| policy::invalid("session registry required"))?,
             )?;
         }
-        self.store
-            .transaction(move |tx| {
-                if let Some(old) = previous(tx, &request.command_id, &hash)? {
-                    return Ok(old);
-                }
-                let mut b = read(tx, &request.session_id)?
-                    .ok_or_else(|| Error::Composition("session not found".into()))?;
-                if b.profile.revision != expected {
-                    return Err(Error::Checkpoint("session revision changed".into()));
-                }
-                check_change(tx, &b, &request.change, frozen.as_ref())?;
-                match request.change {
-                    SessionChange::Metadata {
-                        display_name,
-                        labels,
-                    } => {
-                        if let Some(n) = display_name {
-                            b.profile.display_name = n;
-                        }
-                        if let Some(v) = labels {
-                            b.profile.labels = v;
-                        }
-                    }
-                    SessionChange::Close => b.profile.lifecycle = "closed".into(),
-                    SessionChange::Reopen => b.profile.lifecycle = "open".into(),
-                    SessionChange::Archive => b.profile.archived = true,
-                    SessionChange::Unarchive => b.profile.archived = false,
-                    SessionChange::SetPinMode { pin_mode } => {
-                        b.session.pin_mode = pin_mode;
-                    }
-                    SessionChange::Reconfigure { .. } => {
-                        b.profile.policy = frozen;
-                        b.profile.last_policy_command = Some(request.command_id.clone());
-                        b.profile.policy_revision =
-                            b.profile.policy_revision.checked_add(1).ok_or_else(|| {
-                                Error::Checkpoint("policy revision exhausted".into())
-                            })?;
-                    }
-                }
-                b.profile.revision = b
-                    .profile
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| Error::Checkpoint("session revision exhausted".into()))?;
-                update_binding(tx, &b)?;
-                let receipt = SessionReceipt {
-                    session_id: request.session_id,
-                    command_id: request.command_id,
-                    operation: op,
-                    request_digest: hash,
-                    phase: "applied".into(),
-                    session_revision: Some(b.profile.revision.to_string()),
-                    policy_revision: Some(b.profile.policy_revision.to_string()),
-                    session: Some(state(tx, &b)?),
-                    run_id: None,
-                    error: None,
-                };
-                save_operation(
-                    tx,
-                    &Operation {
-                        receipt: receipt.clone(),
-                        request: body,
-                        prepared: None,
-                        turn_submission_digest: None,
-                    },
-                )?;
-                Ok(receipt)
-            })
-            .await
+        self.store.apply_session_change(request, frozen).await
     }
 }
 
@@ -389,6 +290,120 @@ impl SqliteStore {
             Ok(operation(tx, &id)?
                 .filter(|o| o.receipt.session_id == session)
                 .map(|o| o.receipt))
+        })
+        .await
+    }
+}
+
+impl SqliteStore {
+    pub(in crate::supervisor::jobs::managed::sessions) async fn apply_session_change_native(
+        &self,
+        request: SessionCommand,
+        frozen: Option<policy::Frozen>,
+    ) -> Result<SessionReceipt, Error> {
+        bounded_name(&request.session_id)?;
+        bounded_name(&request.command_id)?;
+        let expected = revision(&request.expected_session_revision)?;
+        let op = request.change.operation().to_owned();
+        let body = serde_json::to_value(&request).map_err(db_error)?;
+        let hash = content_digest(&(&op, &body))?;
+        self.transaction(move |tx| {
+            if let Some(old) = previous(tx, &request.command_id, &hash)? {
+                return Ok(old);
+            }
+            let mut b = read(tx, &request.session_id)?
+                .ok_or_else(|| Error::Composition("session not found".into()))?;
+            if b.profile.revision != expected {
+                return Err(Error::Checkpoint("session revision changed".into()));
+            }
+            check_change(tx, &b, &request.change, frozen.as_ref())?;
+            match request.change {
+                SessionChange::Metadata {
+                    display_name,
+                    labels,
+                } => {
+                    if let Some(n) = display_name {
+                        b.profile.display_name = n;
+                    }
+                    if let Some(v) = labels {
+                        b.profile.labels = v;
+                    }
+                }
+                SessionChange::Close => b.profile.lifecycle = "closed".into(),
+                SessionChange::Reopen => b.profile.lifecycle = "open".into(),
+                SessionChange::Archive => b.profile.archived = true,
+                SessionChange::Unarchive => b.profile.archived = false,
+                SessionChange::SetPinMode { pin_mode } => {
+                    b.session.pin_mode = pin_mode;
+                }
+                SessionChange::Reconfigure { .. } => {
+                    b.profile.policy = frozen;
+                    b.profile.last_policy_command = Some(request.command_id.clone());
+                    b.profile.policy_revision = b
+                        .profile
+                        .policy_revision
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Checkpoint("policy revision exhausted".into()))?;
+                }
+            }
+            b.profile.revision = b
+                .profile
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::Checkpoint("session revision exhausted".into()))?;
+            update_binding(tx, &b)?;
+            let receipt = SessionReceipt {
+                session_id: request.session_id,
+                command_id: request.command_id,
+                operation: op,
+                request_digest: hash,
+                phase: "applied".into(),
+                session_revision: Some(b.profile.revision.to_string()),
+                policy_revision: Some(b.profile.policy_revision.to_string()),
+                session: Some(state(tx, &b)?),
+                run_id: None,
+                error: None,
+            };
+            save_operation(
+                tx,
+                &Operation {
+                    receipt: receipt.clone(),
+                    request: body,
+                    prepared: None,
+                    turn_submission_digest: None,
+                },
+            )?;
+            Ok(receipt)
+        })
+        .await
+    }
+}
+
+impl SqliteStore {
+    pub(in crate::supervisor::jobs::managed::sessions) async fn session_plan_basis_native(
+        &self,
+        request: &SessionPlan,
+        target: Option<policy::Frozen>,
+    ) -> Result<crate::runtime_contract::SessionPlanBasis, Error> {
+        bounded_name(&request.session_id)?;
+        let expected = revision(&request.expected_session_revision)?;
+        let lookup = request.session_id.clone();
+        let change = request.change.clone();
+        self.transaction(move |tx| {
+            let b =
+                read(tx, &lookup)?.ok_or_else(|| Error::Composition("session not found".into()))?;
+            let result = if b.profile.revision != expected {
+                Err(Error::Checkpoint("session revision changed".into()))
+            } else {
+                check_change(tx, &b, &change, target.as_ref())
+            };
+            let s = state(tx, &b)?;
+            Ok(crate::runtime_contract::SessionPlanBasis {
+                state: s,
+                active_policy: b.profile.policy,
+                idle_since_ms: b.profile.idle_since_ms,
+                blocking_reasons: result.err().map(|e| e.to_string()).into_iter().collect(),
+            })
         })
         .await
     }

@@ -723,3 +723,84 @@ async fn original_next_turn_mailbox_keeps_source_proof_and_joins_the_same_sessio
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn prepared_turn_cannot_replace_original_user_input() {
+    use nofy_agent_runtime::runtime_contract::{PreparedSessionTurn, SessionLifecycle};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, system, calls, _, _) = setup(dir.path(), 2);
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "one"), &system)
+        .await
+        .unwrap();
+    supervisor.create_session(session()).await.unwrap();
+    supervisor
+        .execute_submitted(&registry, "one")
+        .await
+        .unwrap();
+    let basis = store
+        .session_turn_basis("conversation", Some("one"), Some(0))
+        .await
+        .unwrap();
+    let input = PendingInterjection {
+        text: "original input".into(),
+        attachments: vec![],
+    };
+    let turn = SessionTurnRequest {
+        command_id: "turn-two".into(),
+        source_run_id: Some("one".into()),
+        expected_source_revision: 0,
+        turn: SessionTurnInput::New {
+            run_id: "two".into(),
+            input: input.clone(),
+        },
+    };
+    let mut submission = basis.latest_submission;
+    submission.run_id = "two".into();
+    submission.input = Some(PendingInterjection {
+        text: "substituted input".into(),
+        attachments: vec![],
+    });
+    let mut managed_request = basis.origin;
+    managed_request.run_id = "two".into();
+    managed_request.input = Some(input.clone());
+    let lease = store
+        .acquire(basis.thread_key, "test", std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let err = store
+        .commit_session_turn(
+            &lease,
+            PreparedSessionTurn {
+                session_id: "conversation".into(),
+                request: turn.clone(),
+                expected_session_revision: Some(0),
+                explicit_target: false,
+                submission,
+                managed_request,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("prepared session turn identity changed")
+    );
+    assert!(store.execution_job("two").await.unwrap().is_none());
+    assert!(
+        store
+            .session_command_receipt("conversation", "turn-two")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    store.release(&lease).await.unwrap();
+    supervisor
+        .submit_session_turn("conversation", turn, Some(0), None)
+        .await
+        .unwrap();
+    let accepted = store.execution_job("two").await.unwrap().unwrap();
+    assert_eq!(accepted.submission.input, Some(input));
+}

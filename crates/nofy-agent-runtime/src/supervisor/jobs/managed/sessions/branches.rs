@@ -4,15 +4,7 @@ use super::*;
 
 pub use crate::runtime_contract::{ForkSource, SessionBranch, SessionFork};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::supervisor::jobs::managed::sessions) struct BranchSeed {
-    pub source: ForkSource,
-    pub execution_digest: String,
-    pub composition: String,
-    pub messages: Vec<crate::Message>,
-    pub policy: Option<crate::session_policy::Frozen>,
-}
+pub(in crate::supervisor::jobs::managed::sessions) use crate::runtime_contract::SessionBranchSeed as BranchSeed;
 
 fn source_record(
     tx: &rusqlite::Transaction<'_>,

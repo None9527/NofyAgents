@@ -184,3 +184,25 @@ ensure session/job/checkpoint/budget metadata and command receipt settle
 together. Then extract the remaining effect/recovery and placement groups.
 Do not start an alternative backend halfway through this boundary conversion
 or treat the read-side cutover as storage parity.
+
+The following internal checkpoint extends the same batch across Session
+start/adoption, fork/rewind preparation, turn admission, metadata/reconfigure
+and planning. `SessionLifecycle` uses portable persisted preparation and
+receipt types; the native transaction stores the original intent and only
+merges a validated proposal; activation rechecks the digest, lease, decision
+and release; labels come from the persisted request. Turn admission verifies
+the prepared submission contains the original user input and checks the
+thread/session/release context before atomic job + receipt commit. Host API
+still uses its incumbent SQLite-backed supervisor, not a new loop.
+SQLite-independent compilation, 118 Runtime unit tests, 67 deterministic
+fault / generation / multi-turn / child-work cases, Job + Session + Session
+governance tests, and 10 actual Host HTTP session cases passed. A deliberately
+substituted prepared turn is rejected without creating a job or receipt, and
+the unchanged original request still succeeds. Clippy passed. This is
+internal progress, not completion of the storage milestone.
+
+Next batch: Program/managed job queue and background Work admission (same
+transaction), worker's fenced FIFO claim, initial-input acknowledgement and
+closed-job replay; then rest of Work control, approval and effect/recovery
+transactions. Existing `Saved` job payload hash, native command sequence,
+original lease, input proof and pinned composition must survive unchanged.

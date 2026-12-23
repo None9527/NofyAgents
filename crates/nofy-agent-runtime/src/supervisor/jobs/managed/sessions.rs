@@ -1,6 +1,10 @@
 //! Consolidated 3-table Session authority with Turn-Boundary Immutable Pinning
 //! and Next-Turn Adoption (`follow_active` / `pinned(release)`).
 use super::*;
+use crate::runtime_contract::{
+    PreparedSessionEnrollment, PreparedSessionTurn, SessionLifecycle, SessionOperation,
+    SessionTurnBasis,
+};
 pub(super) mod branches;
 pub(in crate::supervisor) mod profiles;
 mod titles;
@@ -658,7 +662,7 @@ impl RunSupervisor {
             .ok_or_else(|| Error::Composition("session origin must be an Agent".into()))?;
         let frozen =
             crate::session_policy::Frozen::from_snapshot(snapshot, &managed.request.release)?;
-        let now = self.store.clock.now_ms();
+        let now = self.store.session_now_ms().await?;
         let input = profiles::make_input(
             crate::session_policy::Phase::Create,
             None,
@@ -685,40 +689,15 @@ impl RunSupervisor {
                 self.ttl,
             )
             .await?;
-        let check = lease.clone();
-        let expected = job.digest;
-        let clock = self.store.clock.clone();
-        let result = self
-            .store
-            .transaction(move |tx| {
-                if let Some(old) = read(tx, &request.id)? {
-                    if old.session.root_run_id != request.root_run_id {
-                        return Err(Error::Checkpoint(
-                            "session ID reused with a different root".into(),
-                        ));
-                    }
-                    return view(tx, old);
-                }
-                if load(tx, &request.root_run_id)?.is_none_or(|(_, hash, _, _)| hash != expected) {
-                    return Err(Error::Checkpoint("session origin changed".into()));
-                }
-                let display_name = proposal.display_name.clone();
-                let binding = enroll(
-                    tx,
-                    request,
-                    frozen,
-                    Default::default(),
-                    display_name,
-                    None,
-                    &check,
-                    clock.now_ms(),
-                )?;
-                profiles::admission::enroll_intents(tx, &binding, input, proposal, now)?;
-                profiles::admission::finish(tx, &binding.thread_key, now)?;
-                check_lease(tx, &check, clock.now_ms())?;
-                view(tx, binding)
-            })
-            .await;
+        let enrollment = PreparedSessionEnrollment {
+            request,
+            job_digest: job.digest,
+            frozen,
+            input,
+            proposal,
+            observed_ms: now,
+        };
+        let result = self.store.enroll_existing_session(&lease, enrollment).await;
         let released = self.store.release(&lease).await;
         match result {
             Ok(v) => {
@@ -750,82 +729,36 @@ impl RunSupervisor {
 
         let body = serde_json::to_value(&request).map_err(db_error)?;
         let hash = content_digest(&("session.turn", session_id, &body))?;
-        let command_check = request.command_id.clone();
-        let hash_check = hash.clone();
         if let Some(existing) = self
             .store
-            .transaction(move |tx| profiles::commands::previous(tx, &command_check, &hash_check))
+            .replay_session_operation(&request.command_id, &hash, false)
             .await?
         {
             return Ok(existing);
         }
-
-        let lookup_id = session_id.to_owned();
-        let lookup_source = request.source_run_id.clone();
-        let (binding, messages, origin_managed, latest_saved, latest_release) = self
+        let SessionTurnBasis {
+            session,
+            thread_key,
+            messages,
+            origin: origin_managed,
+            latest_submission,
+            latest_release,
+        } = self
             .store
-            .transaction(move |tx| {
-                let binding = read(tx, &lookup_id)?
-                    .ok_or_else(|| Error::Composition("session not found".into()))?;
-                profiles::open(&binding.profile)?;
-                if let Some(expected) = expected_session_revision
-                    && binding.profile.revision != expected
-                {
-                    return Err(Error::Checkpoint("session revision changed".into()));
-                }
-                if let Some(source_run) = &lookup_source {
-                    let belongs: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(
-                                SELECT 1 FROM agent_runtime_session_turns
-                                WHERE session_id = ?1 AND run_id = ?2
-                             )",
-                            params![lookup_id, source_run],
-                            |r| r.get(0),
-                        )
-                        .map_err(db_error)?;
-                    if !belongs {
-                        return Err(Error::Checkpoint(
-                            "session turn source_run_id does not belong to session".into(),
-                        ));
-                    }
-                }
-                let messages = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
-                        [&binding.thread_key],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?
-                    .map(|payload| {
-                        serde_json::from_str::<crate::Checkpoint>(&payload)
-                            .map(|cp| cp.state.messages)
-                            .map_err(db_error)
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                let origin_managed = read_request(tx, &binding.session.root_run_id)?
-                    .ok_or_else(|| Error::Checkpoint("session origin request missing".into()))?;
-                let (_, latest_saved, latest_release) = latest_session_job(tx, &binding)?;
-                Ok((
-                    binding,
-                    messages,
-                    origin_managed,
-                    latest_saved,
-                    latest_release,
-                ))
-            })
+            .session_turn_basis(
+                session_id,
+                request.source_run_id.as_deref(),
+                expected_session_revision,
+            )
             .await?;
-
         let explicit_target = target_system.is_some();
         let (submission, managed_req) = if let Some(sys) = target_system {
-            if sys.bundle.document.name != binding.session.system {
+            if sys.bundle.document.name != session.system {
                 return Err(Error::Composition(
                     "target system name does not match session system".into(),
                 ));
             }
-            if let SessionPinMode::Pinned { release } = &binding.session.pin_mode
+            if let SessionPinMode::Pinned { release } = &session.pin_mode
                 && &sys.bundle.digest != release
             {
                 return Err(Error::Composition(format!(
@@ -834,16 +767,14 @@ impl RunSupervisor {
                 )));
             }
             let source = sys.clone();
-            let program_name = binding.session.program.clone();
+            let program_name = session.program.clone();
             let parameters = origin_managed.parameters.clone();
             let compiled = tokio::task::spawn_blocking(move || {
                 source.program_with_parameters(&program_name, parameters)
             })
             .await
             .map_err(|e| Error::Checkpoint(e.to_string()))??;
-            if !compiled.snapshot.is_agent()
-                || compiled.snapshot.name() != binding.session.agent_name
-            {
+            if !compiled.snapshot.is_agent() || compiled.snapshot.name() != session.agent_name {
                 return Err(Error::Composition(
                     "target program must be the same Agent name as the session".into(),
                 ));
@@ -851,40 +782,40 @@ impl RunSupervisor {
             check_program_history_compatibility(&messages, &compiled).await?;
             let submission = ProgramSubmission::for_program(
                 &compiled,
-                &binding.session.thread_id,
+                &session.thread_id,
                 run_id,
                 Some(input.clone()),
             )?;
             let managed = ManagedRunRequest {
                 approval_mode: origin_managed.approval_mode,
                 run_id: run_id.clone(),
-                thread_id: binding.session.thread_id.clone(),
-                system: binding.session.system.clone(),
+                thread_id: session.thread_id.clone(),
+                system: session.system.clone(),
                 release: sys.bundle.digest.clone(),
-                program: binding.session.program.clone(),
+                program: session.program.clone(),
                 input: Some(input.clone()),
                 parameters: origin_managed.parameters.clone(),
             };
             (submission, managed)
         } else {
-            if let SessionPinMode::Pinned { release } = &binding.session.pin_mode
+            if let SessionPinMode::Pinned { release } = &session.pin_mode
                 && release != &latest_release
             {
                 return Err(Error::Composition(format!(
                     "session is pinned to release {release} which differs from latest turn release {latest_release}; compile target release before submitting turn"
                 )));
             }
-            let mut submission = latest_saved.submission.clone();
+            let mut submission = latest_submission.clone();
             submission.run_id = run_id.clone();
             submission.input = Some(input.clone());
             submission.validate()?;
             let managed = ManagedRunRequest {
                 approval_mode: origin_managed.approval_mode,
                 run_id: run_id.clone(),
-                thread_id: binding.session.thread_id.clone(),
-                system: binding.session.system.clone(),
+                thread_id: session.thread_id.clone(),
+                system: session.system.clone(),
                 release: latest_release,
-                program: binding.session.program.clone(),
+                program: session.program.clone(),
                 input: Some(input.clone()),
                 parameters: origin_managed.parameters.clone(),
             };
@@ -894,86 +825,20 @@ impl RunSupervisor {
         let lease = self
             .store
             .acquire(
-                binding.thread_key.clone(),
+                thread_key.clone(),
                 nofy_tool::protocol::ToolCallId::new_v7().to_string(),
                 self.ttl,
             )
             .await?;
-        let check = lease.clone();
-        let clock = self.store.clock.clone();
-        let session_key = session_id.to_owned();
-        let command_id = request.command_id.clone();
-        let run_id_owned = run_id.clone();
-        let result = self
-            .store
-            .transaction(move |tx| {
-                let now = clock.now_ms();
-                check_lease(tx, &check, now)?;
-                if let Some(old) = profiles::commands::previous(tx, &command_id, &hash)? {
-                    return Ok(old);
-                }
-                let mut current = read(tx, &session_key)?
-                    .ok_or_else(|| Error::Composition("session not found".into()))?;
-                profiles::open(&current.profile)?;
-                if let Some(expected) = expected_session_revision
-                    && current.profile.revision != expected
-                {
-                    return Err(Error::Checkpoint("session revision changed".into()));
-                }
-                if let SessionPinMode::Pinned { release } = &current.session.pin_mode
-                    && &managed_req.release != release
-                {
-                    return Err(Error::Composition(format!(
-                        "session is pinned to release {release}; switch pin_mode before adopting {}",
-                        managed_req.release
-                    )));
-                }
-                if !explicit_target {
-                    let (_, _, current_latest_release) = latest_session_job(tx, &current)?;
-                    if current_latest_release != managed_req.release {
-                        return Err(Error::Checkpoint(
-                            "session latest turn release changed; retry".into(),
-                        ));
-                    }
-                }
-                ensure_managed_run_capacity(tx, now, None)?;
-                let job = insert(
-                    tx,
-                    Saved {
-                        submission: submission.clone(),
-                    },
-                    now,
-                    true,
-                )?;
-                let req_hash = request_digest(&managed_req)?;
-                attach_managed_request(tx, &managed_req, &req_hash)?;
-                current.profile.idle_since_ms = None;
-                update_binding(tx, &current)?;
-                let receipt = SessionReceipt {
-                    session_id: session_key,
-                    command_id,
-                    operation: "session.turn".into(),
-                    request_digest: hash,
-                    phase: "applied".into(),
-                    session_revision: Some(current.profile.revision.to_string()),
-                    policy_revision: Some(current.profile.policy_revision.to_string()),
-                    session: Some(profiles::state(tx, &current)?),
-                    run_id: Some(run_id_owned),
-                    error: None,
-                };
-                profiles::commands::save_operation(
-                    tx,
-                    &profiles::commands::Operation {
-                        receipt: receipt.clone(),
-                        request: body,
-                        prepared: None,
-                        turn_submission_digest: Some(job.digest),
-                    },
-                )?;
-                check_lease(tx, &check, clock.now_ms())?;
-                Ok(receipt)
-            })
-            .await;
+        let prepared = PreparedSessionTurn {
+            session_id: session_id.to_owned(),
+            request,
+            expected_session_revision,
+            explicit_target,
+            submission,
+            managed_request: managed_req,
+        };
+        let result = self.store.commit_session_turn(&lease, prepared).await;
         let released = self.store.release(&lease).await;
         match result {
             Ok(receipt) => {
@@ -1132,5 +997,345 @@ impl SqliteStore {
             }
         })
         .await
+    }
+}
+
+impl SqliteStore {
+    async fn enroll_existing_session_native(
+        &self,
+        proof: &Lease,
+        enrollment: PreparedSessionEnrollment,
+    ) -> Result<SessionView, Error> {
+        let check = proof.clone();
+        let PreparedSessionEnrollment {
+            request,
+            job_digest: expected,
+            frozen,
+            input,
+            proposal,
+            observed_ms: now,
+        } = enrollment;
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            if let Some(old) = read(tx, &request.id)? {
+                if old.session.root_run_id != request.root_run_id {
+                    return Err(Error::Checkpoint(
+                        "session ID reused with a different root".into(),
+                    ));
+                }
+                return view(tx, old);
+            }
+            check_lease(tx, &check, clock.now_ms())?;
+            if load(tx, &request.root_run_id)?.is_none_or(|(_, hash, saved, _)| {
+                hash != expected || saved.submission.thread_key() != check.key
+            }) {
+                return Err(Error::Checkpoint("session origin changed".into()));
+            }
+            let display_name = proposal.display_name.clone();
+            let binding = enroll(
+                tx,
+                request,
+                frozen,
+                Default::default(),
+                display_name,
+                None,
+                &check,
+                clock.now_ms(),
+            )?;
+            profiles::admission::enroll_intents(tx, &binding, input, proposal, now)?;
+            profiles::admission::finish(tx, &binding.thread_key, now)?;
+            check_lease(tx, &check, clock.now_ms())?;
+            view(tx, binding)
+        })
+        .await
+    }
+
+    async fn session_turn_basis_native(
+        &self,
+        session_id: &str,
+        source_run_id: Option<&str>,
+        expected_session_revision: Option<u64>,
+    ) -> Result<SessionTurnBasis, Error> {
+        bounded_name(session_id)?;
+        if let Some(source) = source_run_id {
+            bounded_name(source)?;
+        }
+        let lookup_id = session_id.to_owned();
+        let lookup_source = source_run_id.map(str::to_owned);
+        self.transaction(move |tx| {
+            let binding = read(tx, &lookup_id)?
+                .ok_or_else(|| Error::Composition("session not found".into()))?;
+            profiles::open(&binding.profile)?;
+            if let Some(expected) = expected_session_revision
+                && binding.profile.revision != expected
+            {
+                return Err(Error::Checkpoint("session revision changed".into()));
+            }
+            if let Some(source_run) = &lookup_source {
+                let belongs: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                                SELECT 1 FROM agent_runtime_session_turns
+                                WHERE session_id = ?1 AND run_id = ?2
+                             )",
+                        params![lookup_id, source_run],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if !belongs {
+                    return Err(Error::Checkpoint(
+                        "session turn source_run_id does not belong to session".into(),
+                    ));
+                }
+            }
+            let messages = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
+                    [&binding.thread_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .map(|payload| {
+                    serde_json::from_str::<crate::Checkpoint>(&payload)
+                        .map(|cp| cp.state.messages)
+                        .map_err(db_error)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let origin_managed = read_request(tx, &binding.session.root_run_id)?
+                .ok_or_else(|| Error::Checkpoint("session origin request missing".into()))?;
+            let (_, latest_saved, latest_release) = latest_session_job(tx, &binding)?;
+            Ok(SessionTurnBasis {
+                session: binding.session,
+                thread_key: binding.thread_key,
+                messages,
+                origin: origin_managed,
+                latest_submission: latest_saved.submission,
+                latest_release,
+            })
+        })
+        .await
+    }
+
+    async fn commit_session_turn_native(
+        &self,
+        proof: &Lease,
+        turn: PreparedSessionTurn,
+    ) -> Result<SessionReceipt, Error> {
+        let check = proof.clone();
+        let PreparedSessionTurn {
+            session_id: session_key,
+            request,
+            expected_session_revision,
+            explicit_target,
+            submission,
+            managed_request: managed_req,
+        } = turn;
+        let SessionTurnInput::New { run_id, input } = &request.turn;
+        bounded_name(&session_key)?;
+        bounded_name(&request.command_id)?;
+        bounded_name(run_id)?;
+        crate::mailbox::validate_message(input)?;
+        if submission.run_id != *run_id
+            || managed_req.run_id != *run_id
+            || submission.thread_key() != proof.key
+            || submission.input.as_ref() != Some(input)
+            || managed_req.input.as_ref() != Some(input)
+        {
+            return Err(Error::Checkpoint(
+                "prepared session turn identity changed".into(),
+            ));
+        }
+        let body = serde_json::to_value(&request).map_err(db_error)?;
+        let hash = content_digest(&("session.turn", &session_key, &body))?;
+        let clock = self.clock.clone();
+        let command_id = request.command_id.clone();
+        let run_id_owned = run_id.clone();
+        self.transaction(move |tx| {
+            let now = clock.now_ms();
+            check_lease(tx, &check, now)?;
+            if let Some(old) = profiles::commands::previous(tx, &command_id, &hash)? {
+                return Ok(old);
+            }
+            let mut current = read(tx, &session_key)?
+                .ok_or_else(|| Error::Composition("session not found".into()))?;
+            profiles::open(&current.profile)?;
+            if current.thread_key != check.key
+                || current.session.thread_id != managed_req.thread_id
+                || current.session.system != managed_req.system
+                || current.session.program != managed_req.program
+            {
+                return Err(Error::Checkpoint(
+                    "session turn authority or managed identity changed".into(),
+                ));
+            }
+            if submission.snapshot.name() != current.session.agent_name
+                || submission.thread_id != current.session.thread_id
+            {
+                return Err(Error::Checkpoint(
+                    "prepared session program identity changed".into(),
+                ));
+            }
+            if let Some(expected) = expected_session_revision
+                && current.profile.revision != expected
+            {
+                return Err(Error::Checkpoint("session revision changed".into()));
+            }
+            if let SessionPinMode::Pinned { release } = &current.session.pin_mode
+                && &managed_req.release != release
+            {
+                return Err(Error::Composition(format!(
+                    "session is pinned to release {release}; switch pin_mode before adopting {}",
+                    managed_req.release
+                )));
+            }
+            if !explicit_target {
+                let (_, _, current_latest_release) = latest_session_job(tx, &current)?;
+                if current_latest_release != managed_req.release {
+                    return Err(Error::Checkpoint(
+                        "session latest turn release changed; retry".into(),
+                    ));
+                }
+            }
+            ensure_managed_run_capacity(tx, now, None)?;
+            let job = insert(
+                tx,
+                Saved {
+                    submission: submission.clone(),
+                },
+                now,
+                true,
+            )?;
+            let req_hash = request_digest(&managed_req)?;
+            attach_managed_request(tx, &managed_req, &req_hash)?;
+            current.profile.idle_since_ms = None;
+            update_binding(tx, &current)?;
+            let receipt = SessionReceipt {
+                session_id: session_key,
+                command_id,
+                operation: "session.turn".into(),
+                request_digest: hash,
+                phase: "applied".into(),
+                session_revision: Some(current.profile.revision.to_string()),
+                policy_revision: Some(current.profile.policy_revision.to_string()),
+                session: Some(profiles::state(tx, &current)?),
+                run_id: Some(run_id_owned),
+                error: None,
+            };
+            profiles::commands::save_operation(
+                tx,
+                &profiles::commands::Operation {
+                    receipt: receipt.clone(),
+                    request: body,
+                    prepared: None,
+                    turn_submission_digest: Some(job.digest),
+                },
+            )?;
+            check_lease(tx, &check, clock.now_ms())?;
+            Ok(receipt)
+        })
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionLifecycle for SqliteStore {
+    async fn session_now_ms(&self) -> Result<u64, Error> {
+        Ok(self.now_ms())
+    }
+    async fn replay_session_operation(
+        &self,
+        command_id: &str,
+        digest: &str,
+        terminal_only: bool,
+    ) -> Result<Option<SessionReceipt>, Error> {
+        let id = command_id.to_owned();
+        let digest = digest.to_owned();
+        self.transaction(move |tx| {
+            Ok(profiles::commands::previous(tx, &id, &digest)?
+                .filter(|r| !terminal_only || r.phase != "prepared"))
+        })
+        .await
+    }
+    async fn prepare_session_start(
+        &self,
+        candidate: SessionOperation,
+    ) -> Result<SessionOperation, Error> {
+        self.prepare_session_start_native(candidate).await
+    }
+    async fn save_session_start_proposal(
+        &self,
+        command_id: &str,
+        digest: &str,
+        proposal: crate::session_policy::Proposal,
+    ) -> Result<SessionOperation, Error> {
+        self.save_session_start_proposal_native(command_id, digest, proposal)
+            .await
+    }
+    async fn apply_session_start(
+        &self,
+        proof: &Lease,
+        command_id: &str,
+        digest: &str,
+    ) -> Result<SessionReceipt, Error> {
+        self.apply_session_start_native(proof, command_id, digest)
+            .await
+    }
+    async fn reject_session_start(
+        &self,
+        command_id: &str,
+        digest: &str,
+        code: &str,
+        message: &str,
+    ) -> Result<SessionReceipt, Error> {
+        self.reject_session_start_native(command_id, digest, code, message)
+            .await
+    }
+    async fn session_turn_basis(
+        &self,
+        session_id: &str,
+        source_run_id: Option<&str>,
+        expected_session_revision: Option<u64>,
+    ) -> Result<SessionTurnBasis, Error> {
+        self.session_turn_basis_native(session_id, source_run_id, expected_session_revision)
+            .await
+    }
+    async fn commit_session_turn(
+        &self,
+        proof: &Lease,
+        turn: PreparedSessionTurn,
+    ) -> Result<SessionReceipt, Error> {
+        self.commit_session_turn_native(proof, turn).await
+    }
+    async fn enroll_existing_session(
+        &self,
+        proof: &Lease,
+        enrollment: PreparedSessionEnrollment,
+    ) -> Result<SessionView, Error> {
+        self.enroll_existing_session_native(proof, enrollment).await
+    }
+    async fn session_plan_basis(
+        &self,
+        request: &SessionPlan,
+        target: Option<crate::session_policy::Frozen>,
+    ) -> Result<crate::runtime_contract::SessionPlanBasis, Error> {
+        self.session_plan_basis_native(request, target).await
+    }
+    async fn prepare_session_branch(
+        &self,
+        source: ForkSource,
+        target: &ExecutionSubmission,
+        composition: String,
+        request: &ManagedRunRequest,
+    ) -> Result<crate::runtime_contract::SessionBranchSeed, Error> {
+        branches::prepare(self, source, target, composition, request).await
+    }
+    async fn apply_session_change(
+        &self,
+        request: SessionCommand,
+        frozen: Option<crate::session_policy::Frozen>,
+    ) -> Result<SessionReceipt, Error> {
+        self.apply_session_change_native(request, frozen).await
     }
 }
