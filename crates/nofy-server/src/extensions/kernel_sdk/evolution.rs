@@ -17,6 +17,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Opt-in campaign semantics. All trials share an explicitly authorized
+/// baseline and compete for a single durable final guard. Legacy profiles
+/// retain their per-round rolling promotion behavior and identity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EvolutionCampaign {
+    Formation,
+    Optimization {
+        baseline_release: String,
+        baseline_generation: nofy_protocol::ExactU64,
+    },
+}
+
 /// One host-authorized campaign. Immutable profile content forms its identity.
 /// Independent training and guard cases are never accepted from the optimizing model.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +39,8 @@ pub struct EvolutionProfile {
     pub system: String,
     pub program: String,
     pub round_limit: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign: Option<EvolutionCampaign>,
     pub cases: Vec<EvalCaseSpec>,
     pub thresholds: EvalThresholds,
     pub change_policy: ChangePolicy,
@@ -39,7 +54,8 @@ pub struct EvolutionProfile {
     pub case_host: Option<String>,
 }
 impl EvolutionProfile {
-    /// Exact immutable round identity usable by trusted independent case assertions.
+    /// Exact immutable gate identity usable by trusted independent case assertions.
+    /// Explicit campaigns share one final gate across all authorized trial rounds.
     pub fn gate_id_for_round(&self, round: u16) -> Result<String> {
         let profile = Profile::new(self.clone())?;
         if !(1..=profile.spec.round_limit).contains(&round) {
@@ -112,6 +128,55 @@ impl Profile {
         spec.change_policy
             .validate()
             .map_err(|e| e.into_host_error())?;
+        if let Some(campaign) = &spec.campaign {
+            if spec.case_host.is_none() {
+                return Err(HostError::Invalid(
+                    "explicit evolution campaigns require independent case evaluation".into(),
+                ));
+            }
+            match campaign {
+                EvolutionCampaign::Formation => {
+                    if spec.thresholds.min_pass_rate_delta.is_some()
+                        || spec.thresholds.min_token_savings_if_equal_pass.is_some()
+                        || {
+                            let c = &spec.thresholds.relative_cost_bounds;
+                            [
+                                c.max_token_ratio,
+                                c.max_input_token_ratio,
+                                c.max_output_token_ratio,
+                                c.max_wall_ms_ratio,
+                                c.max_steps_ratio,
+                                c.max_tool_calls_ratio,
+                            ]
+                            .iter()
+                            .any(Option::is_some)
+                        }
+                    {
+                        return Err(HostError::Invalid(
+                            "formation cannot claim relative improvement without a baseline".into(),
+                        ));
+                    }
+                }
+                EvolutionCampaign::Optimization {
+                    baseline_release,
+                    baseline_generation,
+                } => {
+                    if baseline_release.len() != 64
+                        || !baseline_release
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        || baseline_generation.value() == 0
+                        || !spec.thresholds.forbid_any_regression
+                        || (spec.thresholds.min_token_savings_if_equal_pass.is_none()
+                            && spec.thresholds.min_pass_rate_delta.unwrap_or(0.0) <= 0.0)
+                    {
+                        return Err(HostError::Invalid(
+                            "optimization requires an exact active baseline, no regression and a strict paired improvement threshold".into(),
+                        ));
+                    }
+                }
+            }
+        }
         let identity = content_digest(&spec)?;
         Ok(Self { spec, identity })
     }
@@ -119,7 +184,41 @@ impl Profile {
         format!("rsi-{}-{round}", self.identity)
     }
     fn gate_id(&self, round: u16) -> String {
-        format!("rsi-gate-{}-{round}", self.identity)
+        // Zero is not a trial round. It names the unique final selection in
+        // an explicit campaign, persisted by the existing Eval gate store.
+        let slot = if self.spec.campaign.is_some() {
+            0
+        } else {
+            round
+        };
+        format!("rsi-gate-{}-{slot}", self.identity)
+    }
+    fn gate_slots(&self) -> std::ops::RangeInclusive<u16> {
+        1..=if self.spec.campaign.is_some() {
+            1
+        } else {
+            self.spec.round_limit
+        }
+    }
+    fn validate_baseline(&self, release: Option<&str>, generation: u64) -> Result<()> {
+        let valid = match &self.spec.campaign {
+            None => true,
+            Some(EvolutionCampaign::Formation) => release.is_none() && generation == 0,
+            Some(EvolutionCampaign::Optimization {
+                baseline_release,
+                baseline_generation,
+            }) => {
+                release == Some(baseline_release.as_str())
+                    && generation == baseline_generation.value()
+            }
+        };
+        if !valid {
+            return Err(forbidden(
+                "evolution_campaign_baseline",
+                "active release and generation must match the immutable campaign baseline",
+            ));
+        }
+        Ok(())
     }
     fn round_for(&self, id: &str, gate: bool) -> Option<u16> {
         (1..=self.spec.round_limit).find(|round| {
@@ -217,6 +316,7 @@ impl EvolutionService {
     pub(super) fn describe(&self, targets: &[BuildTargetConfig]) -> Vec<Value> {
         targets.iter().filter_map(|t|t.evaluation_profile.as_ref()).filter_map(|id|self.profiles.get(id)).map(|p|
             json!({"id":p.spec.id,"system":p.spec.system,"program":p.spec.program,"round_limit":p.spec.round_limit,"allow_promotion":p.spec.allow_promotion,
+            "campaign":p.spec.campaign,"final_guard_one_shot":p.spec.campaign.is_some(),
             "round_input":"eval_id must be a decimal round number within round_limit; omit all suite overrides and pass cases: []; inspect the returned eval_id"})).collect()
     }
     fn target<'a>(
@@ -274,11 +374,13 @@ impl EvolutionService {
             .await
             .map_err(|e| e.into_host_error())?
             .ok_or(HostError::NotFound)?;
+        let generation = eval_generation(&rec)?;
+        p.validate_baseline(rec.baseline_release.as_deref(), generation)?;
         let expected = p.eval_request(
             round,
             rec.candidate_release.clone(),
             rec.baseline_release.clone(),
-            eval_generation(&rec)?,
+            generation,
         );
         if rec.request != expected {
             return Err(forbidden(
@@ -353,6 +455,23 @@ impl EvolutionService {
                 "baseline_release":rec.baseline_release,"baseline_generation":eval_generation(&rec)?.to_string()}),
             );
         }
+        // This admission check avoids starting new trials after final selection.
+        // The single gate primary key, not this preflight, is the atomic
+        // exclusion against a second holdout evaluation.
+        if p.spec.campaign.is_some()
+            && self
+                .engine
+                .store()
+                .get_gate(&p.gate_id(round))
+                .await
+                .map_err(|e| e.into_host_error())?
+                .is_some()
+        {
+            return Err(forbidden(
+                "evolution_campaign_sealed",
+                "final guard selection already exists",
+            ));
+        }
         // Require the immutable published release to match the authorized project snapshot.
         let bundle = super::candidate::prepare(
             ctx,
@@ -378,6 +497,17 @@ impl EvolutionService {
         let active = Self::baseline(ctx, &input.system).await?;
         let generation = active.as_ref().map(|v| v.1).unwrap_or(0);
         let baseline = active.map(|v| v.0);
+        p.validate_baseline(baseline.as_deref(), generation)?;
+        if matches!(
+            &p.spec.campaign,
+            Some(EvolutionCampaign::Optimization { .. })
+        ) && baseline.as_deref() == Some(bundle.digest.as_str())
+        {
+            return Err(forbidden(
+                "evolution_unchanged_candidate",
+                "optimization requires a different locked candidate",
+            ));
+        }
         if input
             .baseline_release
             .as_ref()
@@ -399,6 +529,10 @@ impl EvolutionService {
             .submit_eval(ctx, request)
             .await
             .map_err(|e| e.into_host_error())?;
+        // Formation's default Eval API resolves an active baseline if one
+        // appeared during submission. Such a raced receipt cannot qualify
+        // for a formation campaign or a final promotion.
+        p.validate_baseline(receipt.baseline_release.as_deref(), generation)?;
         let mut value = json!(receipt);
         value
             .as_object_mut()
@@ -459,17 +593,29 @@ impl EvolutionService {
     async fn load_gate(
         &self,
         p: &Profile,
-        round: u16,
+        gate_id: &str,
     ) -> Result<nofy_agent_eval::PromotionGateRecord> {
         let g = self
             .engine
             .store()
-            .get_gate(&p.gate_id(round))
+            .get_gate(gate_id)
             .await
             .map_err(|e| e.into_host_error())?
             .ok_or(HostError::NotFound)?;
+        // A shared final gate must be bound to the actual selected trial
+        // recorded in the durable gate, not the first matching round number.
+        let round = g
+            .eval_id
+            .as_deref()
+            .and_then(|id| p.round_for(id, false))
+            .ok_or_else(|| {
+                forbidden(
+                    "evolution_gate_mismatch",
+                    "gate has no authorized selected trial",
+                )
+            })?;
         let rec = self.load_eval(p, round).await?;
-        if g.request != Self::gate_request(p, round, &rec)? {
+        if g.gate_id != p.gate_id(round) || g.request != Self::gate_request(p, round, &rec)? {
             return Err(forbidden(
                 "evolution_gate_mismatch",
                 "gate is not the authorized profile gate",
@@ -534,7 +680,14 @@ impl EvolutionService {
             .map_err(|e| e.into_host_error())?
             .is_some()
         {
-            let g = self.load_gate(p, round).await?;
+            let g = self.load_gate(p, &p.gate_id(round)).await?;
+            if g.request != request {
+                return Err(nofy_agent_host::extension::structured_error(
+                    ErrorCode::Conflict,
+                    "final guard already bound to another trial",
+                    json!({"reason":"evolution_final_selection_conflict"}),
+                ));
+            }
             return gate_projection(nofy_agent_eval::GateStatusView::from(&g));
         }
         let active = Self::baseline(ctx, &input.system).await?;
@@ -561,8 +714,8 @@ impl EvolutionService {
         run: &RunContext,
     ) -> Result<Value> {
         ensure_root_run(run)?;
-        let (p, round) = self.identify(targets, &input.gate_id, true)?;
-        self.load_gate(p, round).await?;
+        let (p, _) = self.identify(targets, &input.gate_id, true)?;
+        self.load_gate(p, &input.gate_id).await?;
         if input.include_cases.unwrap_or(false) {
             return Err(forbidden(
                 "evolution_guard_dump_denied",
@@ -601,7 +754,7 @@ impl EvolutionService {
             .filter_map(|t| t.evaluation_profile.as_ref())
             .filter_map(|id| self.profiles.get(id))
         {
-            for round in 1..=profile.spec.round_limit {
+            for round in profile.gate_slots() {
                 let Some(gate) = self
                     .engine
                     .store()
@@ -616,7 +769,7 @@ impl EvolutionService {
                 {
                     continue;
                 }
-                self.load_gate(profile, round).await?;
+                self.load_gate(profile, &gate.gate_id).await?;
                 let bundle = ctx.control().export(&input.release).await?;
                 let deployment = ctx.loader().export_sourced_deployment(bundle).await?;
                 return serde_json::to_value(deployment)
@@ -636,8 +789,8 @@ impl EvolutionService {
         run: &RunContext,
     ) -> Result<Value> {
         ensure_root_run(run)?;
-        let (p, round) = self.identify(targets, &input.gate_id, true)?;
-        self.load_gate(p, round).await?;
+        let (p, _) = self.identify(targets, &input.gate_id, true)?;
+        self.load_gate(p, &input.gate_id).await?;
         let (view, _) = self
             .engine
             .abort_gate(
@@ -729,4 +882,64 @@ fn reject_live_authoring(bundle: &SystemBundle) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod campaign_tests {
+    use super::*;
+
+    fn profile(campaign: Option<Value>) -> EvolutionProfile {
+        let mut v = json!({
+            "id":"campaign","system":"target","program":"main","round_limit":3,
+            "cases":[{"id":"train","input":"a","assertions":{"output_equals":"a"}}],
+            "thresholds":{"min_pass_rate":1.0},
+            "change_policy":{},
+            "guard_cases":[{"id":"guard","input":"b","assertions":{"output_equals":"b"}}],
+            "guard_thresholds":{"min_pass_rate":1.0},
+            "case_host":"independent","allow_promotion":true
+        });
+        if let Some(c) = campaign {
+            v["campaign"] = c;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn explicit_formation_has_no_comparator_and_one_final_gate() {
+        let legacy = Profile::new(profile(None)).unwrap();
+        assert_ne!(legacy.gate_id(1), legacy.gate_id(2));
+        assert!(
+            serde_json::to_value(&legacy.spec)
+                .unwrap()
+                .get("campaign")
+                .is_none()
+        );
+        let form = Profile::new(profile(Some(json!({"mode":"formation"})))).unwrap();
+        assert_ne!(form.eval_id(1), form.eval_id(2));
+        assert_eq!(form.gate_id(1), form.gate_id(3));
+        assert!(form.gate_id(1).ends_with("-0"));
+        assert!(form.validate_baseline(None, 0).is_ok());
+        assert!(form.validate_baseline(Some("active"), 1).is_err());
+        let mut invalid = form.spec;
+        invalid.thresholds.min_token_savings_if_equal_pass = Some(0.1);
+        assert!(Profile::new(invalid).is_err());
+    }
+
+    #[test]
+    fn explicit_optimization_requires_exact_baseline_and_strict_paired_gain() {
+        let digest = "a".repeat(64);
+        let mut spec = profile(Some(json!({"mode":"optimization",
+            "baseline_release":digest,"baseline_generation":"7"})));
+        assert!(Profile::new(spec.clone()).is_err());
+        spec.thresholds.forbid_any_regression = true;
+        spec.thresholds.min_token_savings_if_equal_pass = Some(0.05);
+        let opt = Profile::new(spec.clone()).unwrap();
+        assert_eq!(opt.gate_id(1), opt.gate_id(3));
+        assert!(opt.validate_baseline(Some(&digest), 7).is_ok());
+        assert!(opt.validate_baseline(Some(&digest), 8).is_err());
+        assert!(opt.validate_baseline(None, 0).is_err());
+        assert!(opt.validate_baseline(Some(&"b".repeat(64)), 7).is_err());
+        spec.case_host = None;
+        assert!(Profile::new(spec).is_err());
+    }
 }

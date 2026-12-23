@@ -887,7 +887,34 @@ impl EvalEngine {
                 let passed = cases.values().filter(|result| result.passed).count();
                 let count = evidence.request.cases.len();
                 let minimum = evidence.request.thresholds.min_pass_rate.unwrap_or(1.0);
+                // Uncached paired evals retain both arms. Recheck the
+                // actual receipts against the original thresholds before
+                // activation, not just the cached compact diagnosis.
+                let paired_evidence_matches = if evidence.baseline_release.is_some()
+                    && !diag.ab_summary.baseline_cache_hit
+                {
+                    let baseline = self.store.load_case_results(eval_id, "baseline").await?;
+                    let (checked, _) = evaluate_ab_gate(
+                        eval_id.to_owned(),
+                        EvalStage::Completed,
+                        diag.subject.clone(),
+                        &evidence.request.cases,
+                        &cases,
+                        Some(&baseline),
+                        false,
+                        &evidence.request.thresholds,
+                    )?;
+                    checked.verdict == EvalVerdict::Passed
+                        && checked.ab_summary.candidate_passed == diag.ab_summary.candidate_passed
+                        && checked.ab_summary.baseline_passed == diag.ab_summary.baseline_passed
+                        && checked.ab_summary.regressed == diag.ab_summary.regressed
+                        && checked.ab_summary.candidate_metrics == diag.ab_summary.candidate_metrics
+                        && checked.ab_summary.baseline_metrics == diag.ab_summary.baseline_metrics
+                } else {
+                    true
+                };
                 if diag.verdict != EvalVerdict::Passed
+                    || !paired_evidence_matches
                     || evidence.system != gate.system
                     || evidence.candidate_release != gate.candidate_release
                     || evidence.baseline_release != gate.baseline_release
@@ -904,7 +931,7 @@ impl EvalEngine {
                     || (passed as f64) / (count as f64) + f64::EPSILON < minimum
                 {
                     self.store.update_gate_state(&gate.gate_id, PromotionGateState::Rejected,
-                        Some("promotion requires matching current evaluation evidence and the absolute candidate pass-rate floor".into())).await?;
+                        Some("promotion requires matching current evaluation evidence (including retained paired arms) and the absolute candidate pass-rate floor".into())).await?;
                     return Ok(true);
                 }
                 let active = current_active_release(ctx, &gate.system).await?;

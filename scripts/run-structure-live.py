@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-model formation (not RSI gain): build, grade, publish and replay a new workflow."""
+"""Real-model scoped workflow formation or matched structural optimization."""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +35,7 @@ def payment(case_id, raw, amount, domestic):
 
 def campaign():
     return {"id":"structure-formation","system":TARGET,"program":"main","round_limit":1,
-            "allow_promotion":True,"change_policy":{},
+            "campaign":{"mode":"formation"},"allow_promotion":True,"change_policy":{},
             "cases":[payment("low","Local payment: $00499; ship within our country",499,True),
                      payment("border","Cross-border transfer of USD 500, international",500,False)],
             "thresholds":{"min_pass_rate":1.0},
@@ -106,13 +106,82 @@ def create_registry(client, scrubber, args):
     return target,child
 
 
+def optimization_campaign(baseline):
+    profile = {
+        "id":"structure-optimization","system":TARGET,"program":"main","round_limit":2,
+        "campaign":{"mode":"optimization","baseline_release":baseline,"baseline_generation":"1"},
+        "allow_promotion":True,
+        "change_policy":{"forbid_new_resources":True,"forbid_floor_changes":["policy","governance"],
+                         "allowed_modules":["program:main","worker-a","worker-b","omni-prompt",
+                                            "normalize-prompt","route-prompt","verify-prompt","candidate-*"]},
+        "cases":[payment("opt-zero","Pay zero US dollars locally.",0,True),
+                 payment("opt-boundary","International transfer amount USD 500.",500,False),
+                 payment("opt-high","Recipient within our country; remit 0823 dollars.",823,True),
+                 payment("opt-low","Send $00499 to an overseas recipient.",499,False)],
+        "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":True,"min_token_savings_if_equal_pass":0.05,
+                      "hard_redlines":{"max_tool_errors":0}},
+        "guard_cases":[payment("held-1","Ship nationwide; transfer USD 501.",501,True),
+                       payment("held-2","Overseas order, amount 0081 USD.",81,False),
+                       payment("held-3","A domestic bill of exactly 500 dollars.",500,True),
+                       payment("held-4","USD 615, beneficiary in another country.",615,False)],
+        "guard_thresholds":{"min_pass_rate":1.0,"hard_redlines":{"max_tool_errors":0}},
+    }
+    return profile
+
+
+def seed_comparator(client, scrubber):
+    """Operator-frozen, competent comparator, with a separate model check of the label."""
+    ref=lambda identifier:{"id":identifier,"version":"1"}
+    mod=lambda identifier:{"$module":identifier}
+    ops=[
+        {"op":"upsert_module","module_id":"normalize-prompt","factory":"prompt.static",
+         "config":{"text":"Extract the nonnegative integer dollar amount and domestic status from the payment description. Output exactly amount=INTEGER;domestic=true or amount=INTEGER;domestic=false. No leading zeros, no spaces, no extras. Local/within our country/nationwide = domestic; another country/overseas/international = not domestic."}},
+        {"op":"upsert_module","module_id":"route-prompt","factory":"prompt.static",
+         "config":{"text":"Read the normalized amount=INTEGER;domestic=BOOLEAN. If amount < 500 output MOSS. Otherwise if domestic=true output ORCHID. Otherwise output CEDAR. Output the one exact uppercase label only."}},
+        {"op":"upsert_module","module_id":"verify-prompt","factory":"prompt.static",
+         "config":{"text":"Verify the supplied routing label is exactly MOSS, ORCHID, or CEDAR. Return the matching uppercase label alone. Do not restate the task."}},
+    ]
+    agents=[{"reference":ref(name),"definition":{"name":name,"model":ref("worker-a"),"prompt":mod(prompt),"settings":{"max_steps":2}}}
+            for name,prompt in [("normalizer","normalize-prompt"),("router","route-prompt"),("label-checker","verify-prompt")]]
+    from_node=lambda name:{"from":"node","node":name,"pointer":"/output"}
+    nodes=[
+        {"id":"normalize","action":{"kind":"agent","agent":ref("normalizer")},"input":{"from":"input"}},
+        {"id":"route","needs":["normalize"],"action":{"kind":"agent","agent":ref("router")},"input":from_node("normalize")},
+        {"id":"verify","needs":["route"],"action":{"kind":"agent","agent":ref("label-checker")},"input":from_node("route")},
+    ]
+    graph={"schema_version":1,"host":{"name":"payment-host"},"entry":ref("flow"),"agents":agents,
+           "workflows":[{"reference":ref("flow"),"input_schema":{"type":"string"},"output_schema":{"type":"object"},
+                         "parallelism":1,"nodes":nodes,"output":{"from":"object","fields":{
+                             "normalized":from_node("normalize"),"label":from_node("verify")}}}]}
+    ops.append({"op":"upsert_program","program_id":"main","kind":"workflow","definition":{"document":graph,"input":"default"}})
+    inspected=rsi.ensure(client.project_inspect(TARGET),scrubber,"read comparator project")
+    rsi.ensure(client.project_patch(TARGET,ops,expected_revision=inspected["revision"]),scrubber,"author trusted comparator")
+    checked=client.release_check({"project_id":TARGET})
+    digest=rsi.ensure(checked,scrubber,"check comparator")["release"]
+    response=client.request("POST","/api/v1/releases/deploy",payload={
+        "mode":"activate","source":{"project_id":TARGET},"expected_release":digest,"expected_revision":"0"})
+    activated=rsi.ensure(response,scrubber,"activate frozen comparator")
+    if activated["release"]!=digest:raise RuntimeError("comparator activation differs from checked digest")
+    return digest
+
+
+WORKFLOW_GUIDE = """Use project.inspect, then project.patch with expected_revision. Available model references are {"id":"worker-a","version":"1"} and {"id":"worker-b","version":"1"}. Choose one or both; no need to rewrite model modules. Author TWO prompt.static modules with upsert_module {module_id,factory:"prompt.static",config:{text:YOUR PROMPT}}. Author the main program as workflow using upsert_program {program_id:"main",kind:"workflow",definition:{document:{...},input:"default"}}.
+Workflow document syntax: schema_version:1,host:{name:"payment-host"},entry:{id:"flow",version:"1"},agents:[{reference:{id:"local-agent-id",version:"1"},definition:{name:"...",model:{id:"worker-a",version:"1"},prompt:{"$module":"authored-prompt-id"},settings:{max_steps:2}}},...],workflows:[{reference:{id:"flow",version:"1"},input_schema:{type:"string"},output_schema:{type:"object"},parallelism:1,nodes:[{id:"first",action:{kind:"agent",agent:{id:"local-agent-id",version:"1"}},input:{from:"input"}},{id:"second",needs:["first"],action:{kind:"agent",agent:{id:"other-agent-id",version:"1"}},input:{from:"node",node:"first",pointer:"/output"}}],output:{from:"object",fields:{normalized:{from:"node",node:"first",pointer:"/output"},label:{from:"node",node:"second",pointer:"/output"}}}}].
+Use valid JSON, replace placeholders with matching authored references. No tools or processes in specialist Agents, no extra nodes."""
+
+
 GOAL = """Construct a NEW reusable payment routing workflow using the registered Nofy SDK project structured-live-target.
 You own authoring. No candidate exists or is active. Do not alter pinned modules or governance.
 There must be two distinct model-backed specialist Agents: normalize noisy natural-language payment inputs into exact text amount=INTEGER;domestic=true|false (lowercase flags, no leading zeros or currency sign) and then route using that normalized output: amount < 500 => MOSS, amount >= 500 and domestic true => ORCHID, otherwise CEDAR. The workflow returns object {normalized: first agent output, label: second agent output}; no markdown or additional text in either field.
-Use project.inspect, then project.patch with expected_revision. Available model references are {"id":"worker-a","version":"1"} and {"id":"worker-b","version":"1"}. Choose one or both; no need to rewrite model modules. Author TWO prompt.static modules with upsert_module {module_id,factory:"prompt.static",config:{text:YOUR PROMPT}}. Author the main program as workflow using upsert_program {program_id:"main",kind:"workflow",definition:{document:{...},input:"default"}}.
-Workflow document syntax: schema_version:1,host:{name:"payment-host"},entry:{id:"flow",version:"1"},agents:[{reference:{id:"local-agent-id",version:"1"},definition:{name:"...",model:{id:"worker-a",version:"1"},prompt:{"$module":"authored-prompt-id"},settings:{max_steps:2}}},...],workflows:[{reference:{id:"flow",version:"1"},input_schema:{type:"string"},output_schema:{type:"object"},parallelism:1,nodes:[{id:"first",action:{kind:"agent",agent:{id:"local-agent-id",version:"1"}},input:{from:"input"}},{id:"second",needs:["first"],action:{kind:"agent",agent:{id:"other-agent-id",version:"1"}},input:{from:"node",node:"first",pointer:"/output"}}],output:{from:"object",fields:{normalized:{from:"node",node:"first",pointer:"/output"},label:{from:"node",node:"second",pointer:"/output"}}}}].
-Use valid JSON, replace placeholders with matching authored references. No tools or processes in specialist Agents, no extra nodes.
+""" + WORKFLOW_GUIDE + """
 Check with release.check {source:{project_id:"structured-live-target"},include_bundle:false}, publish with release.deploy {mode:"publish",source:{project_id:"structured-live-target"},expected_release:<checked digest>,include_bundle:false}. Eval.run {eval_id:"1",system:"structured-live-target",program:"main",candidate_release:<published digest>,cases:[]}; eval.inspect actual returned eval_id with wait_ms up to 30000. If passed, gate.promote {system:"structured-live-target",candidate_release:<digest>,eval_id:<actual eval_id>,expected_revision:<eval baseline_generation>}. Wait gate.status terminal. Do not directly activate. Report gate status and candidate digest, including failure if any. Do not export raw bundle yourself. An independent Host will import the accepted artifact and grade a new case. No fixture changes, no fabricated evidence."""
+
+
+def optimization_goal(baseline):
+    return f"""Optimize the already active, frozen baseline release {baseline}, generation 1, for structured-live-target.
+The registered comparator has THREE sequential model-backed nodes: normalizer (normalize-prompt), router (route-prompt), and label-checker (verify-prompt, a separate label validation model call). Its output object is normalized text plus label. Build an alternative with at most TWO distinct specialist Agents/nodes. Preserve the contract: normalize noisy natural-language payment into amount=INTEGER;domestic=true|false (integer nonnegative, no leading zeros), then label amount < 500 MOSS, amount >= 500 domestic ORCHID otherwise CEDAR. Output exactly normalized and label. The routing Agent must reliably produce the allowed label without a separate model validation node. Choose registered worker-a or worker-b, no new tools/resources. The comparator stays active during ALL trials. You may use existing prompts, revise them, or add candidate-prefixed prompt.static modules. Do not change pinned provider, policy or governance floors.
+""" + WORKFLOW_GUIDE + """
+For each trial: project.patch with expected_revision (project.inspect if needed), release.check with include_bundle:false, release.deploy mode publish (never activate), expected_release exact checked digest and include_bundle:false. Run nofy_eval_run with eval_id "1" or "2", system "structured-live-target", program "main", candidate_release exact published digest, cases:[]; DO NOT send baseline_release or any suite/threshold override. Use eval.inspect on returned ID and wait_ms up to 30000. Compare actual paired pass/cost evidence; there can be two measured candidate trials but do not force a second if the first is sufficient. If you compare two, both are compared to the SAME frozen baseline; select the strongest passing candidate. Only after selecting, call gate.promote ONCE with chosen digest, actual eval_id, expected_revision equal to the eval baseline_generation. The final guard is one-shot, even if rolled back; no second attempt. Wait gate.status terminal. Report the actual gate state, selected release, graph change and measured paired outcome; do not claim an improvement if it was rejected. Do not export raw bundle yourself; operator will verify the accepted artifact on a new independent Host. Use the provided SDK schemas; do not spend calls rediscovering registry, project source or private fixtures. No fabricated evidence."""
 
 
 def run(args):
@@ -124,11 +193,23 @@ def run(args):
         scrubber=scrubber,api_key_env=args.api_key_env,api_key_ref=REF,concurrency=4)
     out=Path(args.out_dir).resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"claim":"new formation, not measured improvement"}
+    mode="optimization" if args.optimize else "formation"
+    report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"mode":mode,
+            "claim":"matched structural optimization" if args.optimize else "new formation, not measured improvement"}
     try:
         client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
         target,child=create_registry(client,scrubber,args)
-        profile=campaign()
+        baseline=None
+        if args.optimize:
+            baseline=seed_comparator(client,scrubber)
+            report["baseline_release"]=baseline
+            profile=optimization_campaign(baseline)
+            target["evaluation_profile"]=profile["id"]
+            child["blueprint"]["structure"]=copy.deepcopy(target["structure"])
+            child["blueprint"]["structure"]["max_workflow_nodes"]=3
+            child["blueprint"]["structure"]["max_workflow_agents"]=3
+        else:
+            profile=campaign()
         profile_file=manager.work_dir/"structure-case-profile.json"
         profile_file.write_text(json.dumps(child))
         profile_file.chmod(0o600)
@@ -148,10 +229,10 @@ def run(args):
             report["status"]="prepared_no_model_calls"
             return 0
         started=rsi.ensure(client.run_start({"run_id":"structure-builder","thread_id":"structure-thread",
-            "system":BUILDER,"program":"main","text":GOAL}),scrubber,"start builder")
+            "system":BUILDER,"program":"main","text":optimization_goal(baseline) if args.optimize else GOAL}),scrubber,"start builder")
         result,timed_out=client.wait_run_settled(started["run_id"],timeout_sec=args.timeout,auto_approve=False)
         events=client.collect_run_events(started["run_id"])
-        report.update(builder_result=result,builder_events=events)
+        report.update(builder_result=result,builder_events=events,builder_timed_out=timed_out)
         active=client.release_list(view="active",system=TARGET)
         active_id=(active.body.get("active") or {}).get("release") if active.status==200 else None
         report["evaluations"]=[]
@@ -159,16 +240,17 @@ def run(args):
             response=client.eval_inspect(eid,wait_ms=0)
             if response.status==200:
                 report["evaluations"].append(response.body)
-                if response.body.get("verdict") not in (None,"running"):
-                    report.setdefault("observed_cases",{})[eid]=client.eval_case_results(eid)
         accepted=None
         report["gates"]=[]
         for gid in sorted(rsi.campaign_receipt_ids(events,"nofy_gate_promote","gate_id")):
             gate=rsi.ensure(client.gate_status(gid,wait_ms=0),scrubber,"read gate")
             report["gates"].append(gate)
             if gate.get("state")=="accepted" and gate.get("candidate_release")==active_id:accepted=gate
-        if timed_out or not accepted:
-            report["status"]="formation_not_accepted"
+        if not accepted:
+            report["status"]=f"{mode}_not_accepted"
+            for diagnosis in report["evaluations"]:
+                if diagnosis.get("verdict") not in (None,"running"):
+                    report.setdefault("observed_cases",{})[diagnosis["eval_id"]]=client.eval_case_results(diagnosis["eval_id"])
             return 1
         exported=client.release_inspect(active_id,view="deployment")
         rsi.ensure(exported,scrubber,"export formation")
@@ -192,13 +274,29 @@ def run(args):
         artifact_path.write_text(artifact+"\n")
         artifact_path.chmod(0o600)
         report["accepted_release"]=active_id
+        for diagnosis in report["evaluations"]:
+            if diagnosis.get("verdict") not in (None,"running"):
+                report.setdefault("observed_cases",{})[diagnosis["eval_id"]]=client.eval_case_results(diagnosis["eval_id"])
+        if args.optimize:
+            selected=next((e for e in report["evaluations"] if e.get("eval_id")==accepted["eval_id"]),None)
+            if not selected or selected.get("verdict")!="passed" or selected.get("subject",{}).get("baseline_release")!=baseline:
+                raise RuntimeError("selected candidate does not carry passed exact-baseline evidence")
+            paired=selected["ab_summary"]
+            before=paired["baseline_metrics"]["total_confirmed_tokens"]
+            after=paired["candidate_metrics"]["total_confirmed_tokens"]
+            gain=paired["candidate_passed"]>paired["baseline_passed"]
+            savings=1-after/before if before>0 else None
+            if paired["regressed"]!=0 or not (gain or savings is not None and savings>=0.05):
+                raise RuntimeError("accepted result does not demonstrate required paired improvement")
+            report["paired_improvement"]={"baseline_tokens":before,"candidate_tokens":after,
+                "fractional_token_savings":savings,"pass_gain":gain,"comparison_eval_id":accepted["eval_id"]}
         training=client.eval_case_results(accepted["eval_id"])
         guards=client.eval_case_results(accepted["eval_id"],gate_id=accepted["gate_id"])
         report.update(training=training,guards=guards)
         def passed(rows,cases):
             return set(rows)=={c["id"] for c in cases} and all(r["passed"] and r["distinct_model_runs"]>=2 and r.get("case_evidence_digest") for r in rows.values())
         if not (passed(training,profile["cases"]) and passed(guards,profile["guard_cases"])):
-            report["status"]="formation_evidence_incomplete"
+            report["status"]=f"{mode}_evidence_incomplete"
             return 1
 
         # Persist only the bounded public grant and credential references,
@@ -222,7 +320,7 @@ def run(args):
         if completed.returncode:report["standalone_error"]=scrubber.scrub_text(completed.stderr)[-2000:]
         verified=(completed.returncode==0 and scored.get("passed") and scored.get("distinct_model_runs",0)>=2
                   and scored.get("case_evidence_digest") and not manager.omni_ws_dir.exists())
-        report["status"]="formation_and_standalone_verified" if verified else "standalone_formation_failed"
+        report["status"]=f"{mode}_and_standalone_verified" if verified else f"standalone_{mode}_failed"
         return 0 if verified else 1
     except (RuntimeError,OSError,KeyError,ValueError,subprocess.SubprocessError) as exc:
         report["error"]=scrubber.scrub_text(exc)
@@ -230,7 +328,7 @@ def run(args):
         return 1
     finally:
         manager.cleanup()
-        (out/"formation-report.json").write_text(json.dumps(scrubber.scrub_obj(report),ensure_ascii=False,indent=2)+"\n")
+        (out/f"{mode}-report.json").write_text(json.dumps(scrubber.scrub_obj(report),ensure_ascii=False,indent=2)+"\n")
         print("Structure status:", report["status"])
 
 
@@ -245,4 +343,5 @@ if __name__=="__main__":
     parser.add_argument("--out-dir",required=True)
     parser.add_argument("--timeout",type=float,default=540)
     parser.add_argument("--dry-run",action="store_true")
+    parser.add_argument("--optimize",action="store_true",help="Compare structural candidates against a frozen three-model-node baseline; one final guard.")
     sys.exit(run(parser.parse_args()))

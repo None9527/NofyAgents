@@ -88,3 +88,84 @@ Flash authored the normalization/routing prompts and the two distinct embedded A
 The third campaign produced accepted locked release `928f2676ad790615536c01e72e17415685aedd3a6f11c85461c5d03d97eadd99`. Training 2/2 passed (1,129 confirmed tokens, four model completions across distinct child runs, zero tool errors); independent guard 2/2 passed (1,149 confirmed tokens, four steps, zero tool errors), with generation 1 applied by the gate. The successful builder recorded 89,518 confirmed tokens. Earlier rejected builders recorded 133,739 and 86,009 confirmed tokens; these are not target execution costs or complete billing evidence.
 
 A report-reader defect initially blocked export after the accepted gate: the guard case endpoint identifies its archive as `guard-{gate_id}`, not the training Eval ID. The runner now verifies this identity, captures the artifact before additional report reads, and retires the authoring Host before CLI replay. To recover the accepted candidate without another builder call, its original model-authored patch was replayed against the same registered capabilities in a fresh source authority. The reconstructed content digest exactly matched the accepted release, and the exported locked artifact contained two different Agent references. After retiring this source authority, a separate clean Host imported the exact digest and passed a new unseen international high-value payment case (586 confirmed tokens, two distinct model-completed runs, three tools, zero errors). The standalone case retained committed root evidence. This is a real formation, deployment and generalization demonstration, not evidence of a cost or skill improvement over a matched baseline.
+
+
+## Explicit campaign intent and one-shot final selection
+
+An optional trusted `EvolutionProfile.campaign` distinguishes two contracts:
+`{"mode":"formation"}` requires an absent baseline and cannot claim relative
+improvement; `{"mode":"optimization","baseline_release":"<digest>","baseline_generation":"<exact decimal>"}`
+requires the exact active baseline and generation, independent case evaluation,
+no business regression, and a positive strict paired pass-gain or fully
+evidenced equal-pass token-saving threshold. An unchanged locked release is not
+a valid optimization candidate. Unspecified campaign intent preserves existing
+rolling per-round promotion behavior and profile identity.
+
+For explicit campaigns, bounded trial IDs each bind an immutable candidate
+and the same frozen baseline. Trial feedback remains visible to the optimizer;
+the final guard does not. Each trial uses fresh baseline/candidate execution
+under the identical suite and policy. Every trial maps to the same final gate
+ID (the reserved slot 0), rather than one guard per round. The existing durable
+Eval gate primary key and request-digest CAS atomically bind the selected trial;
+only identical request replay is allowed. Terminal scoring rejects incomplete or
+mismatched expected case receipt sets; missing baseline evidence cannot count as
+business failure or yield a relative gain. A non-cached paired promotion also
+rechecks both retained arms against the original thresholds before applying.
+The selected Eval record is resolved
+from the committed gate, including on restart and export, not from round 1 or
+current project content. A rolled-back or aborted final selection is still
+consumed. An admission preflight stops new trials after final selection; this
+check is not a cross-store transaction barrier for an already concurrent
+trial. Regardless of such races, only one candidate can receive this profile's
+final guard. The gate uses the existing guard-before-first-activation behavior for formation
+and provisional activation / rollback for an already active comparator, not a
+new evaluator or scheduler. Operators requiring no provisional exposure during
+optimization must use an isolated campaign authority.
+
+The deterministic tests register a three-node comparator and a two-node
+candidate bound, while the independent evaluator admits both. Two passed trials
+choose different immutable model definitions and each beats the exact baseline;
+the optimizer selects the second trial. The accepted and rolled-back variants
+both prohibit an alternative final trial, new trial admission, holdout case
+dump and unauthorized export. After a Host restart the same gate receipt and
+guard case evidence replay without another execution and active generation is
+unchanged.
+
+### Real structural optimization evidence
+
+A real Flash campaign established a three-model-node payment-routing comparator
+(`7abf099cc66a579b6078b64ab93baa1298004a662c92c2a57630f080f00f30c3`,
+generation 1). The normalizer, router and model-based label checker shared the
+same operator-pinned model connection, limits and budget. The optimizer authored
+a two-specialist workflow under the existing public project SDK. It selected the
+first passing trial, `66224fb1ed71330e072a1a5e5b854fe6ca95212bbf0e9340ef517cb44d15cfa9`.
+
+| Matched four-case training suite | Baseline | Candidate |
+| --- | ---: | ---: |
+| Passed | 3/4 | 4/4 |
+| Model steps | 12 | 8 |
+| Tool calls | 16 | 12 |
+| Sum of measured case wall times (ms) | 18,438 | 3,864 |
+| Confirmed model tokens | 1,508 | 2,000 |
+| Tool errors | 0 | 0 |
+
+The improvement criterion was satisfied by passage of an additional case with
+no regression, **not** token savings: confirmed tokens rose 32.6%. The smaller
+graph used one-third fewer model calls and the observed summed case wall time
+fell 79%; the latter is a single matched campaign, not a general latency
+benchmark. Baseline ran first, then candidate; order and provider timing are
+not randomized. Candidate training case event-wall times were 962, 959,
+1,016 and 927 ms; candidate guard times were 6,298, 1,086, 1,178 and 1,031 ms.
+The guard outlier illustrates timing variability. Baseline per-case timing
+attribution was not retained after retiring the source authority. These
+measurements exclude external case-verifier work and are not end-to-end
+request-to-verified-result latencies. The difference cannot be ascribed solely
+to removing one node. The one-shot guard accepted 4/4 previously withheld cases, each
+with two distinct model-run receipts (2,055 confirmed target tokens), and
+applied generation 2. The locked candidate was exported before the authoring
+authority was retired; a clean independent Host passed another unseen input
+(510 confirmed tokens, two model runs, three tools, 1.022 s, zero tool errors).
+The builder itself recorded 81,286 confirmed tokens. Costs and results are
+separate from human engineering effort and provider billing. This is a narrow
+real structural improvement with independent deployment evidence, not a
+general-purpose autonomous optimization benchmark.

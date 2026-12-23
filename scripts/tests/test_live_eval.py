@@ -1098,6 +1098,21 @@ class TestRunnerCliAndManifest(unittest.TestCase):
 
 
 class CampaignReceiptTests(unittest.TestCase):
+    def test_structural_optimization_profile_has_matched_contract_and_one_final_guard(self):
+        spec = importlib.util.spec_from_file_location("structure_live_test", SCRIPTS_DIR / "run-structure-live.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        profile = module.optimization_campaign("a"*64)
+        self.assertEqual(profile["campaign"], {"mode":"optimization","baseline_release":"a"*64,"baseline_generation":"1"})
+        self.assertTrue(profile["thresholds"]["forbid_any_regression"])
+        self.assertEqual(profile["thresholds"]["min_token_savings_if_equal_pass"],0.05)
+        self.assertTrue(profile["change_policy"]["forbid_new_resources"])
+        self.assertFalse(set(c["id"] for c in profile["cases"]) & set(c["id"] for c in profile["guard_cases"]))
+        for case in profile["cases"]+profile["guard_cases"]:
+            self.assertEqual(case["assertions"]["min_distinct_model_runs"],2)
+            self.assertIn("/value/normalized",case["assertions"]["json_pointer_equals"])
+            self.assertIn("/value/label",case["assertions"]["json_pointer_equals"])
+
     def test_guard_cases_bind_to_guard_evaluation_not_training_id(self):
         from live_eval.client import HttpResponse
         client = NofyHttpClient("http://127.0.0.1:9", "fake-token")

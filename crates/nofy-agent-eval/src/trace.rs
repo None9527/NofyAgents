@@ -809,6 +809,29 @@ pub fn evaluate_ab_gate(
     let mut breaches = Vec::new();
     let mut primary_failure: Option<FailureClass> = None;
 
+    // Missing evidence is neither a successful case nor evidence of a
+    // baseline failure. Terminal scoring requires the exact case set in
+    // every required arm, even when a low pass threshold would otherwise
+    // permit failures. Suppress relative statistics if either arm is partial.
+    let complete = |arm: &BTreeMap<String, CaseExecutionResult>| {
+        arm.len() == total_cases && cases.iter().all(|case| arm.contains_key(&case.id))
+    };
+    let candidate_complete = complete(candidate_results);
+    // Guard reports also carry baseline *activation* identity for the
+    // rollback receipt, but the guard suite intentionally tests only the
+    // chosen candidate. It is not a paired comparison.
+    let baseline_expected = baseline_results.is_some()
+        || (stage != EvalStage::GuardCheck && subject.baseline_release.is_some());
+    let baseline_complete = !baseline_expected || baseline_results.is_some_and(complete);
+    if !candidate_complete {
+        breaches.push("candidate case receipt set is incomplete or mismatched".into());
+        primary_failure = pick_primary(primary_failure, FailureClass::RunFailed);
+    }
+    if !baseline_complete {
+        breaches.push("baseline case receipt set is incomplete or mismatched".into());
+        primary_failure = pick_primary(primary_failure, FailureClass::RunFailed);
+    }
+
     let zero_reg_tags: BTreeSet<&str> = thresholds
         .zero_regression_tags
         .iter()
@@ -930,7 +953,7 @@ pub fn evaluate_ab_gate(
         (candidate_passed as f64) / (total_cases as f64)
     };
     let (base_passed_opt, base_pass_rate_opt, delta_opt, base_metrics_opt, cost_ratios) =
-        if baseline_results.is_some() {
+        if baseline_results.is_some() && candidate_complete && baseline_complete {
             let base_rate = if total_cases == 0 {
                 1.0
             } else {
@@ -1027,11 +1050,7 @@ pub fn evaluate_ab_gate(
     }
 
     if let Some(min_savings) = thresholds.min_token_savings_if_equal_pass {
-        let paired = baseline_results.is_some_and(|base| {
-            cases
-                .iter()
-                .all(|c| base.contains_key(&c.id) && candidate_results.contains_key(&c.id))
-        });
+        let paired = baseline_results.is_some() && baseline_complete && candidate_complete;
         let improved_pass = paired && regressed == 0 && candidate_passed > baseline_passed;
         let equal_pass = paired && regressed == 0 && candidate_passed == baseline_passed;
         let measured = baseline_results.is_some_and(|base| {

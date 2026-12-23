@@ -394,3 +394,94 @@ fn distinct_model_runs_are_not_model_call_count() {
     assert!(accepted.passed);
     assert_eq!(accepted.distinct_model_runs, Some(2));
 }
+
+#[test]
+fn partial_case_receipts_cannot_count_as_comparator_failure_or_improvement() {
+    let cases = [case("one".into()), case("two".into())];
+    let base = arm(&cases, "done", 1);
+    let candidate = arm(&cases, "done", 1);
+    let mut partial_base = base.clone();
+    partial_base.remove("two");
+    let mut partial_candidate = candidate.clone();
+    partial_candidate.remove("two");
+    let subject = EvalSubject {
+        baseline_release: Some("explicit-baseline".into()),
+        ..Default::default()
+    };
+    for (cand, comparator, hint) in [
+        (&candidate, Some(&partial_base), "baseline case receipt set"),
+        (
+            &partial_candidate,
+            Some(&base),
+            "candidate case receipt set",
+        ),
+        (&candidate, None, "baseline case receipt set"),
+    ] {
+        let (d, _) = evaluate_ab_gate(
+            "partial".into(),
+            EvalStage::Completed,
+            subject.clone(),
+            &cases,
+            cand,
+            comparator,
+            false,
+            &EvalThresholds {
+                min_pass_rate: Some(0.5),
+                min_pass_rate_delta: Some(0.1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d.verdict, EvalVerdict::Rejected);
+        assert!(
+            d.ab_summary
+                .threshold_breaches
+                .iter()
+                .any(|b| b.contains(hint))
+        );
+        assert!(d.ab_summary.baseline_pass_rate.is_none());
+        assert!(d.ab_summary.pass_rate_delta.is_none());
+        assert!(d.ab_summary.cost_ratios.is_none());
+    }
+    // A final guard carries the previous active release for rollback, but
+    // must never be compared to or require a baseline arm.
+    let (guard, _) = evaluate_ab_gate(
+        "guard".into(),
+        EvalStage::GuardCheck,
+        subject,
+        &cases,
+        &candidate,
+        None,
+        false,
+        &EvalThresholds {
+            min_pass_rate: Some(1.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(guard.verdict, EvalVerdict::Passed);
+    assert!(guard.ab_summary.cost_ratios.is_none());
+    // Missing candidate evidence is also a fault without a comparator, not
+    // a valid unsuccessful business case under a relaxed pass threshold.
+    let (d, _) = evaluate_ab_gate(
+        "formation-partial".into(),
+        EvalStage::Completed,
+        EvalSubject::default(),
+        &cases,
+        &partial_candidate,
+        None,
+        false,
+        &EvalThresholds {
+            min_pass_rate: Some(0.5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(d.verdict, EvalVerdict::Rejected);
+    assert!(
+        d.ab_summary
+            .threshold_breaches
+            .iter()
+            .any(|b| b.contains("candidate case receipt set"))
+    );
+}
