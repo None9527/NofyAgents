@@ -13,6 +13,7 @@ mod mailbox;
 mod managed;
 mod schema;
 mod session;
+mod work;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDialect {

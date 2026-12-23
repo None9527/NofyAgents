@@ -104,18 +104,43 @@ command and the shared integration suite.
   proposal/receipt replay, session CAS, original input, cross-turn grant
   memory, release repinning, historical branch seed and title claim.
 
-## Next indivisible command group: background work + original recovery
+## Native background ownership (admission portion)
+
+- An owned background job gets its independent deterministic run/thread ID
+  and work ID from the exact session and command. Ownership and the immutable
+  managed submission are inserted together, with the caller's existing
+  root lease, exact session membership and origin release validated first.
+- Admission serializes on the original session row after the caller/thread
+  check. Independent workers contend for all four unsettled slots; a failed
+  fifth admission creates neither owner nor job. The parent receipt is
+  derived from the stored original ownership, not the retrying caller.
+- Read-side ownership distinguishes original turns from background runs.
+  A session turn may observe prior turns and operate on background work in
+  its exact session; a background run can mutate only its descendants.
+  Neither can control its own root. Work-control commit still needs to
+  recheck this authorization and the target revision in its transaction.
+- Local PostgreSQL/MySQL session scenarios also verify concurrent owned
+  admission, exact replay, cross-session rejection, independent root,
+  nested background parent, and sibling/ancestor control exclusion.
+- The owner cap of 64 and managed cap of 10,000 still fail closed until
+  native reference-safe retention is implemented. Do not pretend these
+  partial primitives complete WorkLifecycle or the Host acceptance gate.
+
+## Next indivisible command group: work control/retention + original recovery
 
 The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
 MailboxSender, BudgetStore, ExecutionHistoryReader, ApprovalLifecycle,
 SessionLifecycle and SessionQueries;
 it is not yet a RuntimeAuthority and must not be supplied to the Host.
 
-1. Background work ownership and origin/session/digest binding in the
-   managed admission transaction; work controls require the caller's original
-   proof, and managed-run capacity pruning must retain active and referenced
-   execution. This completes the remaining JobLifecycle and WorkLifecycle
-   operations without stubbing unsupported commands.
+1. Complete native work control, projection and change cursors; validate
+   caller/target membership and CAS in the same transaction using stable
+   multi-thread lock ordering. Preserve original committed cancellation or
+   action receipt on replay. Both owner and managed-run pruning must retain
+   active, leased, unresolved, session/fork and referenced execution. Avoid
+   blocking-lock acquisition on another thread while holding the global job
+   sequence; candidate pruning must validate under its owning lock or defer.
+   Complete JobLifecycle and WorkLifecycle without unsupported stubs.
 2. Administrative abandonment plus model/tool/Hook recovery and their
    coupled ledger/child/checkpoint receipts. Native scope floor locks must be
    acquired in stable order in one transaction. Do not split a compound

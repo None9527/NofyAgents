@@ -793,9 +793,13 @@ async fn native_session_contract(url: &str) {
         (title_session.clone(), title_root.clone())
     );
     assert!(a.session_title_is_current(&title_session).await.unwrap());
-    b.finish_title(title_session.clone(), title_root, "New title".into())
-        .await
-        .unwrap();
+    b.finish_title(
+        title_session.clone(),
+        title_root.clone(),
+        "New title".into(),
+    )
+    .await
+    .unwrap();
     let state = a.session_state(&title_session).await.unwrap().unwrap();
     let projected = b.project_session_titles(vec![state]).await.unwrap();
     assert_eq!(
@@ -812,6 +816,173 @@ async fn native_session_contract(url: &str) {
             .unwrap()["phase"],
         "allowed"
     );
+
+    // The native session and background admission share the ownership
+    // authority; each work run receives its own root and lease.
+    let make_work = |session: &str, origin: &str, command: &str, proof: Lease| {
+        let d = content_digest(&("nofy.background/v1", session, command)).unwrap();
+        let run = format!("work-run:{d}");
+        let input = Some(PendingInterjection {
+            text: "background".into(),
+            attachments: vec![],
+        });
+        let request = ManagedRunRequest {
+            run_id: run.clone(),
+            thread_id: run.clone(),
+            system: "system".into(),
+            release: "a".repeat(64),
+            program: "chat".into(),
+            input: input.clone(),
+            parameters: None,
+            approval_mode: None,
+        };
+        let submission = ProgramSubmission::for_program(&compiled, &run, &run, input).unwrap();
+        let owned = OwnedWorkAdmission {
+            work_id: format!("work:{d}"),
+            session_id: session.into(),
+            origin: origin.into(),
+            command_id: command.into(),
+            kind: "agent".into(),
+            caller: Some(WorkCallerProof {
+                root_run_id: origin.into(),
+                lease: proof,
+            }),
+        };
+        (request, submission, owned)
+    };
+    let items = (0..5)
+        .map(|n| {
+            make_work(
+                &title_session,
+                &title_root,
+                &format!("{base}-work-{n}"),
+                lease.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let results = futures::future::join_all(items.iter().enumerate().map(|(n, (r, s, o))| {
+        let db = if n % 2 == 0 { &a } else { &b };
+        db.enqueue_owned_managed_job(r.clone(), s.clone(), Some(o.clone()))
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 4);
+    let admitted = items
+        .iter()
+        .zip(results.iter())
+        .filter_map(|(item, re)| re.as_ref().ok().map(|v| (item, v)))
+        .collect::<Vec<_>>();
+    let (first, receipt) = admitted.first().unwrap();
+    let (request, submission, owned) = first;
+    assert_eq!(receipt.parent_work_id.as_deref(), Some(title_root.as_str()));
+    assert_eq!(
+        b.work_session(&request.run_id).await.unwrap().as_deref(),
+        Some(title_session.as_str())
+    );
+    assert_eq!(
+        b.work_root_run(&owned.work_id).await.unwrap(),
+        request.run_id
+    );
+    assert!(
+        a.work_scope_allows(&title_root, &request.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        a.work_can_control(&title_root, &request.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !a.work_can_control(&request.run_id, &title_root)
+            .await
+            .unwrap()
+    );
+    let replay = b
+        .enqueue_owned_managed_job(request.clone(), submission.clone(), Some(owned.clone()))
+        .await
+        .unwrap();
+    assert_eq!(receipt.run.sequence, replay.run.sequence);
+    let rejected = items
+        .iter()
+        .zip(results.iter())
+        .find(|(_, r)| r.is_err())
+        .unwrap()
+        .0;
+    assert!(a.execution_job(&rejected.0.run_id).await.unwrap().is_none());
+    let sibling = admitted.get(1).unwrap().0;
+    assert!(
+        !a.work_can_control(&request.run_id, &sibling.0.run_id)
+            .await
+            .unwrap()
+    );
+    let cancelled = admitted.last().unwrap().0;
+    a.cancel_queued_job(&cancelled.0.run_id).await.unwrap();
+    let work_lease = b
+        .acquire_lease(
+            submission.thread_key(),
+            "background-worker".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let job = a.execution_job(&request.run_id).await.unwrap().unwrap();
+    let run_record = ExecutionRecord {
+        thread_id: request.thread_id.clone(),
+        ..record(&job)
+    };
+    assert_eq!(
+        b.begin_execution(&work_lease, run_record, false)
+            .await
+            .unwrap(),
+        request.run_id
+    );
+    let (child, child_submission, child_owner) = make_work(
+        &title_session,
+        &request.run_id,
+        &format!("{base}-child"),
+        work_lease.clone(),
+    );
+    let child_receipt = a
+        .enqueue_owned_managed_job(child.clone(), child_submission, Some(child_owner))
+        .await
+        .unwrap();
+    assert_eq!(
+        child_receipt.parent_work_id.as_deref(),
+        Some(owned.work_id.as_str())
+    );
+    assert!(
+        b.work_can_control(&request.run_id, &child.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !b.work_can_control(&child.run_id, &request.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        a.work_scope_allows(&child.run_id, &title_root)
+            .await
+            .unwrap()
+    );
+    let (foreign_req, foreign_sub, foreign_owner) = make_work(
+        &branch_session,
+        &title_root,
+        &format!("{base}-foreign-work"),
+        lease.clone(),
+    );
+    assert!(
+        a.enqueue_owned_managed_job(foreign_req.clone(), foreign_sub, Some(foreign_owner))
+            .await
+            .is_err()
+    );
+    assert!(
+        b.execution_job(&foreign_req.run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    b.release_lease(&work_lease).await.unwrap();
     a.release_lease(&lease).await.unwrap();
 }
 

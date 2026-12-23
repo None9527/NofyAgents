@@ -80,7 +80,7 @@ fn verify_binding_row(row: &sqlx::any::AnyRow, id: &str) -> Result<SessionBindin
 }
 
 impl NetworkRuntimeCore {
-    async fn session_by_id(
+    pub(super) async fn session_by_id(
         &self,
         tx: &mut Transaction<'_, Any>,
         id: &str,
