@@ -132,30 +132,34 @@ command and the shared integration suite.
   projection is shared with SQLite. Real dual-backend scenarios cover
   rejected stale CAS, concurrent replay, queued/attached/root cancellation,
   acknowledgements and a second pool waiting on a committed change.
-- JobLifecycle, WorkLifecycle and WorkQueries are implemented. The owner cap
-  of 64 and managed cap of 10,000 still fail closed until reference-safe
-  retention is implemented. This does not complete Host acceptance.
+- JobLifecycle, WorkLifecycle and WorkQueries are implemented. Native
+  retention retires only settled managed metadata and leaf work owners:
+  session-bound jobs, original fork/adoption receipts, unresolved mailbox,
+  approval, cancellation, command, child and budget state, live leases,
+  and referenced descendants remain protected. The immutable underlying
+  job, run, events and budget facts are retained. Candidate lease/thread
+  locks use SKIP LOCKED so admitting a new job cannot wait on another
+  worker while holding the global admission rail. A new lease acquisition
+  must pass an existing thread lock before setting its active expiry.
+- Real MySQL/PostgreSQL scenarios cross the 64-owner cap, preserve the live
+  leased cancelled owner and active ancestry, and separately exercise
+  managed retention using a reduced private test cap and a competing
+  thread lock. All retained roots still count toward capacity; when no
+  safe candidate remains, admission fails closed. This does not complete
+  Host acceptance.
 
-## Next indivisible command group: reference-safe retention + original recovery
+## Next indivisible command group: administrative closure + original recovery
 
 The new adapter implements LeaseAuthority, Checkpointer, InputInbox,
 MailboxSender, BudgetStore, ExecutionHistoryReader, ApprovalLifecycle,
 SessionLifecycle and SessionQueries;
 it is not yet a RuntimeAuthority and must not be supplied to the Host.
 
-1. Both owner and managed-run pruning must retain
-   active, leased, unresolved, session/fork and referenced execution. Avoid
-   blocking-lock acquisition on another thread while holding the global job
-   sequence; candidate pruning must validate under its owning lock or defer.
-   Retain original session membership and future adoption/fork sources,
-   and never clear unresolved effects or a live work ancestry. Work changes
-   already use the committed global cursor; observer notifications are
-   hints, never proof of publication.
-2. Administrative abandonment plus model/tool/Hook recovery and their
+1. Administrative abandonment plus model/tool/Hook recovery and their
    coupled ledger/child/checkpoint receipts. Native scope floor locks must be
    acquired in stable order in one transaction. Do not split a compound
    effect settlement across independent driver transactions.
-3. Complete RunLifecycle, RecoveryLifecycle, remaining read/query
+2. Complete RunLifecycle, RecoveryLifecycle, remaining read/query
    projections and committed cross-process notification hints. Then implement
    matching maintenance ownership, retention, backend selection and the full
    Host acceptance suites.

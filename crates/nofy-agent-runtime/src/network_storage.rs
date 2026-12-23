@@ -11,6 +11,7 @@ mod events;
 mod execution;
 mod mailbox;
 mod managed;
+mod retention;
 mod schema;
 mod session;
 mod transaction;
@@ -378,6 +379,13 @@ impl NetworkRuntimeCore {
             .lock_lease(&mut tx, &key)
             .await?
             .ok_or_else(|| invalid("lease row missing"))?;
+        if row.expires_ms > self.now(&mut tx).await? {
+            return Err(invalid("run already leased"));
+        }
+        // If this key already has an execution thread, acquiring a fresh
+        // lease must also pass its ownership lock. Retention can then hold
+        // that thread even when no committed lease row previously existed.
+        self.lock_thread(&mut tx, &key, false).await?;
         let now = self.now(&mut tx).await?;
         if row.expires_ms > now {
             return Err(invalid("run already leased"));

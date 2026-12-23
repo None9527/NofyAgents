@@ -253,10 +253,19 @@ impl NetworkRuntimeCore {
             .fetch_one(&mut *tx)
             .await
             .map_err(db_error)?;
-        if !(0..64).contains(&count) {
-            return Err(invalid(
-                "background owner capacity exceeded; requires reference-safe retention",
-            ));
+        if count < 0 {
+            return Err(invalid("invalid background owner capacity"));
+        }
+        if count >= 64 {
+            let needed = count.saturating_sub(64).saturating_add(1).max(16);
+            let pruned = self
+                .prune_background_owners(&mut tx, &work.session_id, &work.origin, needed)
+                .await?;
+            if count.saturating_sub(pruned) >= 64 {
+                return Err(invalid(
+                    "background owner capacity exceeded; all remaining work referenced, unsettled or leased",
+                ));
+            }
         }
         let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=$1 AND w.mode='background' AND j.status NOT IN('closed','cancelled','abandoned')","SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=? AND w.mode='background' AND j.status NOT IN('closed','cancelled','abandoned')");
         let active: i64 = sqlx::query_scalar(stmt)
@@ -307,6 +316,53 @@ impl NetworkRuntimeCore {
             },
             parent_work_id: Some(parent),
         })
+    }
+    async fn prune_background_owners(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        session: &str,
+        protected: &str,
+        needed: i64,
+    ) -> Result<i64, Error> {
+        let stmt=self.query("SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=$1 AND w.mode='background' AND w.child_hash<>$2 AND j.status IN('closed','cancelled','abandoned') ORDER BY j.job_seq LIMIT 64","SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=? AND w.mode='background' AND w.child_hash<>? AND j.status IN('closed','cancelled','abandoned') ORDER BY j.job_seq LIMIT 64");
+        let candidates = sqlx::query_scalar::<_, String>(stmt)
+            .bind(digest_key(session))
+            .bind(digest_key(protected))
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        let mut pruned = 0i64;
+        for run in candidates {
+            if self
+                .settled_retention_candidate(tx, &run, false)
+                .await?
+                .is_none()
+            {
+                continue;
+            }
+            let owner = self
+                .background_by_run(tx, &run)
+                .await?
+                .ok_or_else(|| invalid("background retention owner disappeared"))?;
+            if owner.session != session || run == protected {
+                return Err(invalid("background retention scope changed"));
+            }
+            let stmt=self.query("DELETE FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='background' AND session_hash=$3","DELETE FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='background' AND session_hash=?");
+            pruned = pruned.saturating_add(
+                sqlx::query(stmt)
+                    .bind(digest_key(&run))
+                    .bind(digest_key(&run))
+                    .bind(digest_key(session))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_error)?
+                    .rows_affected() as i64,
+            );
+            if pruned >= needed {
+                break;
+            }
+        }
+        Ok(pruned)
     }
     pub async fn work_session(&self, run: &str) -> Result<Option<String>, Error> {
         bounded_name(run)?;

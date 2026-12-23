@@ -448,17 +448,7 @@ impl NetworkRuntimeCore {
         }
         let sequence = self.checked_sequence(tx, "job").await?;
         if managed.is_some() {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE managed_payload IS NOT NULL",
-            )
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db_error)?;
-            if !(0..10000).contains(&count) {
-                return Err(invalid(
-                    "managed run capacity exceeded; retained history must be settled before pruning",
-                ));
-            }
+            self.ensure_managed_capacity(tx, 10_000).await?;
         }
         let managed_hash = managed.map(|(_, hash)| hash);
         let managed_payload = managed.map(|(request, _)| encode(request)).transpose()?;

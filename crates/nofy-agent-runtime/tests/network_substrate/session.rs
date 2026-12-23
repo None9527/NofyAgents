@@ -1271,6 +1271,69 @@ async fn native_session_contract(url: &str) {
             .unwrap()
             .cancellation_pending
     );
+
+    // Cross the native ownership retention cap with real rows. One cancelled
+    // owner still has a live lease and must survive, as must active ancestry.
+    let (protected, protected_sub, protected_owner) = make_work(
+        &title_session,
+        &title_root,
+        &format!("{base}-retained-lease"),
+        lease.clone(),
+    );
+    a.enqueue_owned_managed_job(
+        protected.clone(),
+        protected_sub.clone(),
+        Some(protected_owner),
+    )
+    .await
+    .unwrap();
+    let protected_lease = b
+        .acquire_lease(
+            protected_sub.thread_key(),
+            "retention-proof".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    a.cancel_queued_job(&protected.run_id).await.unwrap();
+    let mut settled = vec![];
+    for n in 0..65 {
+        let (r, s, o) = make_work(
+            &title_session,
+            &title_root,
+            &format!("{base}-retention-{n}"),
+            lease.clone(),
+        );
+        a.enqueue_owned_managed_job(r.clone(), s, Some(o))
+            .await
+            .unwrap();
+        b.cancel_queued_job(&r.run_id).await.unwrap();
+        settled.push(r.run_id);
+    }
+    assert!(
+        b.work_session(&protected.run_id).await.unwrap().is_some(),
+        "live lease must survive ownership pruning"
+    );
+    assert!(
+        b.work_session(&request.run_id).await.unwrap().is_some(),
+        "active ancestor must survive pruning"
+    );
+    assert!(
+        b.work_session(&child.run_id).await.unwrap().is_some(),
+        "active descendant must survive pruning"
+    );
+    let mut retired = 0;
+    for run in settled {
+        if b.work_session(&run).await.unwrap().is_none() {
+            retired += 1;
+            assert!(
+                b.execution_job(&run).await.unwrap().is_some(),
+                "retirement cannot erase job evidence"
+            );
+        }
+    }
+    assert!(retired > 0);
+    b.release_lease(&protected_lease).await.unwrap();
     b.release_lease(&work_lease).await.unwrap();
     a.release_lease(&lease).await.unwrap();
 }
