@@ -11,6 +11,7 @@ mod budget;
 mod events;
 mod execution;
 mod hook;
+mod inventory;
 mod mailbox;
 mod managed;
 mod observe;
@@ -110,6 +111,7 @@ pub struct NetworkRuntimeCore {
     pub(crate) dialect: NetworkDialect,
     identity: String,
     observer: std::sync::Arc<observe::Observer>,
+    inventory_work: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -152,6 +154,7 @@ impl NetworkRuntimeCore {
             dialect,
             identity: String::new(),
             observer: std::sync::Arc::new(observe::Observer::new()),
+            inventory_work: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         };
         core.initialize().await?;
         Ok(core)

@@ -320,7 +320,10 @@ impl ApprovalLifecycle for SqliteStore {
         rule: Option<RuleApprovalEvidence>,
     ) -> Result<(Option<bool>, Value), Error> {
         match rule {
-            Some(rule) => self.rule_approval(request, proof, rule).await,
+            Some(rule) => {
+                rule.validate_for(&request)?;
+                self.rule_approval(request, proof, rule).await
+            }
             None => Ok((self.approval(request, proof.clone()).await?, Value::Null)),
         }
     }

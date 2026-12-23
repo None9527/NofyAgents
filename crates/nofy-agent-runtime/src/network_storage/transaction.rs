@@ -70,6 +70,10 @@ impl<'a> NativeTransaction<'a> {
         });
         Ok(())
     }
+    pub(super) fn note_job(&mut self) {
+        self.hints.sessions = true;
+        self.hints.runs = true;
+    }
     pub(super) fn note_session(&mut self) {
         self.hints.sessions = true;
     }
@@ -155,7 +159,11 @@ impl<'a> NativeTransaction<'a> {
             }
         }
         self.inner.commit().await.map_err(db_error)?;
-        self.core.observer.committed(self.hints);
+        // Durable commit has already succeeded. A failed advisory signal is
+        // not a failed SQL command; callers poll committed evidence instead.
+        if let Err(error) = self.core.observer.committed(self.hints) {
+            eprintln!("native runtime observation hint unavailable: {error}");
+        }
         Ok(())
     }
 }

@@ -1,9 +1,9 @@
 # Native network Runtime authority
 
 This is an implementation boundary, not a declaration of completed network
-Runtime support. The Host chooses one complete authority; the PostgreSQL/MySQL
-substrate must not be registered until it implements every required domain
-command and the shared integration suite.
+Runtime Host support. The native adapters satisfy the typed RuntimeAuthorityPort;
+the Host must not select them before matching declaration admission,
+maintenance and the shared end-to-end integration suite.
 
 ## Implemented substrate
 
@@ -232,11 +232,24 @@ capability. SQLite file placement, local copy and transfer remain SQLite-only.
 A fresh network authority requires explicit selection; unsupported migration
 and transfer must return an explicit error. No fallback to a local database.
 
-First share the retained-declaration decoder and bounded coverage contract;
-the native read adapter scans its own consistent snapshot, with row, byte
-and time limits and original source identities. Opaque compositions are
-conservative failures for deletion, not evidence of absence. The inspection
+The retained-declaration decoder and bounded coverage contract are now shared
+with SQLite. The PG/MySQL adapter opens a repeatable-read, read-only snapshot
+using a dedicated connection and streams source rows with SQL-side payload
+caps, cumulative row/byte quotas and an overall deadline. A concurrent writer
+in the interval between execution and checkpoint source reads is excluded
+from the original cut on both real engines; the subsequent cut observes it.
+Unknown compositions are reported as opaque, never as absent. This inventory
 is observational and grants no permission to retire objects.
+
+The whole-runtime read exposed an inconsistent approval-rule test fixture:
+the stored synthetic rule IDs were not compiled digests, although managed
+retention requires those digests. Both native and SQLite approval command
+paths now reject malformed compiled-rule identities before creating an
+approval; the real integration fixture uses valid digests and asserts that
+malformed evidence leaves no pending approval. WSL real PostgreSQL/MySQL
+passed 13 integration and 12 library cases, including the bounded inventory.
+The CI workflow now includes the native library scenarios in addition to
+the existing integration tests; no CI result is claimed before a push.
 
 Next establish a native durable admission marker and bind it to the same
 deployment/catalog identity. Configuration-bearing mutations validate through
@@ -254,3 +267,35 @@ durable ownership and fencing tests exist. Local file transfer/restore APIs
 cannot be used as remote database maintenance. The native Host startup gate
 will test authority binding, accidental SQLite fallback, stale/foreign
 admission and consistent retention proof before enabling execution.
+
+#### Admission and ownership acceptance contract
+
+- A managed connection must bind the persisted authority to an explicit,
+  durable deployment/catalog identity and the matching commit policy. Reject
+  a preexisting populated, unbound database instead of quietly turning it
+  into a managed database. Plain SDK/native connections to a managed authority
+  must not bypass that policy; already-open pools must recheck the marker at
+  transaction boundaries. Raw administrator SQL credentials are outside the
+  runtime's trusted application boundary.
+- Track precise declaration-bearing mutations in their original transaction:
+  new job or execution snapshots, prepared session operations, frozen session
+  policy/admission, grants, checkpoint composition changes, attached child
+  identity, and branch seeds. Stable receipts and state-only changes must not
+  reacquire the loader's resource admission. Include this journal in savepoint
+  rollback and do not move it into an independent SQL transaction.
+- Persist composition certifications and exact auxiliary-record ownership:
+  refer to the original fenced root and frozen recipe, not a root inferred
+  from a mutable child pointer. Resolve known declarations first, then
+  inherited auxiliary records. Bind the proof to source identity and
+  composition digest; a changed digest cannot reuse an old certificate.
+- Separate the declaration-maintenance rail from the ordinary authority
+  identity/lease rail. A reference cut that could authorize retirement must
+  exclude declaration commits, not freeze unrelated event, receipt, or budget
+  recovery for an extended period. The observational bounded inventory alone
+  is explicitly insufficient to authorize removal.
+- Acceptance must inject a denied declaration and prove no durable admission,
+  sequence, receipt, or reference certificate survives; stale or foreign
+  proofs cannot establish inherited ownership. Concurrent release/retirement
+  and declaration commits must fail closed or commit against the exact same
+  reference cut. Verify that normal execution recovery can still settle an
+  effect while loader retirement is unavailable. Test both real engines.

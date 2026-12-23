@@ -103,6 +103,26 @@ pub struct RuleApprovalEvidence {
     pub rule_key: String,
     pub summary: Value,
 }
+impl RuleApprovalEvidence {
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn validate_for(&self, request: &ApprovalRequest) -> Result<(), Error> {
+        fn digest(value: &str) -> bool {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        if request.policy_id.as_deref() != Some(&self.policy_id)
+            || !digest(&self.policy_id)
+            || !digest(&self.rule_key)
+        {
+            return Err(Error::Checkpoint(
+                "invalid compiled approval rule identity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 #[derive(Clone, Serialize, Deserialize)]

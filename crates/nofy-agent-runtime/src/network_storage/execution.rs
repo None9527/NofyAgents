@@ -477,6 +477,7 @@ impl NetworkRuntimeCore {
         let now =
             u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
         self.enqueue_session_intent(tx, &job, now).await?;
+        tx.note_job();
         if managed.is_some() {
             tx.work_change(
                 &job.submission.run_id,

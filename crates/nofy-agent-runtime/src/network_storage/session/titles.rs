@@ -37,6 +37,7 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        tx.note_session();
         Ok(true)
     }
     pub async fn project_session_titles(
@@ -124,6 +125,7 @@ impl NetworkRuntimeCore {
             if count != 1 {
                 return Err(invalid("session title claim changed"));
             }
+            tx.note_session();
             Some((id, run))
         } else {
             None
@@ -156,13 +158,17 @@ impl NetworkRuntimeCore {
     pub async fn finish_title(&self, id: String, run: String, title: String) -> Result<(), Error> {
         let mut tx = self.begin().await?;
         let stmt=self.query("UPDATE nofy_runtime_sessions_v1 SET title_text=$1 WHERE session_hash=$2 AND title_run_id=$3 AND display_name IS NULL","UPDATE nofy_runtime_sessions_v1 SET title_text=? WHERE session_hash=? AND BINARY title_run_id=BINARY ? AND display_name IS NULL");
-        sqlx::query(stmt)
+        let changed = sqlx::query(stmt)
             .bind(title)
             .bind(digest_key(&id))
             .bind(run)
             .execute(&mut *tx)
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .rows_affected();
+        if changed > 0 {
+            tx.note_session();
+        }
         tx.commit().await
     }
 }

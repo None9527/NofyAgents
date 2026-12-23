@@ -352,7 +352,7 @@ async fn native_session_contract(url: &str) {
     };
     let rule = RuleApprovalEvidence {
         policy_id: "a".repeat(64),
-        rule_key: "session-rule".into(),
+        rule_key: "b".repeat(64),
         summary: json!({"class":"test"}),
     };
     let approval = request_for(&root, "first");

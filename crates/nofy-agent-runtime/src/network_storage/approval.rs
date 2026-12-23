@@ -659,6 +659,9 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
         request: ApprovalRequest,
         rule: Option<RuleApprovalEvidence>,
     ) -> Result<(Option<bool>, Value), Error> {
+        if let Some(rule) = rule.as_ref() {
+            rule.validate_for(&request)?;
+        }
         let mut tx = self.begin().await?;
         self.check_root(&mut tx, proof, &request.run_id).await?;
         let root = request.run_id.clone();

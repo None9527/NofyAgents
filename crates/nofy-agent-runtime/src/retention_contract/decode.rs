@@ -39,7 +39,7 @@ struct SessionProfileRow {
 struct SessionRecordRow {
     profile: SessionProfileRow,
     #[serde(default)]
-    branch: Option<crate::supervisor::jobs::SessionBranch>,
+    branch: Option<crate::runtime_contract::SessionBranch>,
 }
 #[derive(Deserialize)]
 struct SessionAdmission {
@@ -123,7 +123,7 @@ fn declarations(snapshot: &ExecutionSnapshot) -> Result<Vec<&ModuleDefinition>, 
     }
 }
 
-pub(super) fn record(
+pub(crate) fn record(
     kind: &str,
     payload: &str,
     origin: &RetentionOrigin,
@@ -132,7 +132,7 @@ pub(super) fn record(
 ) -> Result<(), Error> {
     match kind {
         "approval_grant" => {
-            let row: crate::supervisor::ApprovalGrant = decode(payload)?;
+            let row: crate::runtime_contract::ApprovalGrant = decode(payload)?;
             if row.protocol != "nofy.approval-grant/v1"
                 || row.grant_id.len() != 64
                 || row.policy_id.len() != 64

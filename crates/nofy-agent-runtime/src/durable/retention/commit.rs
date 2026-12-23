@@ -1,6 +1,7 @@
 //! Connection-private configuration mutation journal; no durable schema change.
 use super::*;
 use crate::admission::CommitPermit;
+use serde::Deserialize;
 
 pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(

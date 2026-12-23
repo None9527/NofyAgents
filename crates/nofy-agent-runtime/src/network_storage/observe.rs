@@ -47,7 +47,10 @@ impl Observer {
         if root.is_empty() || root.len() > 4096 {
             return Err(invalid("invalid run watch identity"));
         }
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = self
+            .runs
+            .lock()
+            .map_err(|_| invalid("run notification lock poisoned"))?;
         runs.retain(|_, sender| !sender.is_closed());
         if let Some(sender) = runs.get(root) {
             return Ok(sender.subscribe());
@@ -59,7 +62,7 @@ impl Observer {
         runs.insert(root.to_owned(), sender);
         Ok(receiver)
     }
-    pub(super) fn committed(&self, hints: Hints) {
+    pub(super) fn committed(&self, hints: Hints) -> Result<(), Error> {
         if hints.sessions || hints.runs {
             self.workspace.send_modify(|value| {
                 if hints.sessions {
@@ -71,7 +74,10 @@ impl Observer {
             });
         }
         if hints.all || !hints.roots.is_empty() {
-            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut runs = self
+                .runs
+                .lock()
+                .map_err(|_| invalid("run notification lock poisoned"))?;
             runs.retain(|root, sender| {
                 if sender.is_closed() {
                     return false;
@@ -82,6 +88,7 @@ impl Observer {
                 true
             });
         }
+        Ok(())
     }
 }
 impl crate::runtime_contract::RuntimeNotifications for NetworkRuntimeCore {

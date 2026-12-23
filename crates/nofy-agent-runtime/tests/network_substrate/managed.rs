@@ -118,10 +118,18 @@ async fn native_managed_control_contract(url: &str) {
     };
     let rule = RuleApprovalEvidence {
         policy_id: "c".repeat(64),
-        rule_key: "same-rule".into(),
+        rule_key: "d".repeat(64),
         summary: json!({"class":"test"}),
     };
     let first = approval("first");
+    let mut malformed_rule = rule.clone();
+    malformed_rule.rule_key = "not-a-compiled-digest".into();
+    assert!(
+        a.request_approval(&lease, first.clone(), Some(malformed_rule))
+            .await
+            .is_err()
+    );
+    assert!(b.pending_approvals(&root).await.unwrap().is_empty());
     let (decision, offer) = a
         .request_approval(&lease, first.clone(), Some(rule.clone()))
         .await
