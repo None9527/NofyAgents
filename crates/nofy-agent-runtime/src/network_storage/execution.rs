@@ -1006,7 +1006,7 @@ impl NetworkRuntimeCore {
         root: &str,
         child: &str,
     ) -> Result<Option<ChildRunRecord>, Error> {
-        let stmt=self.query("SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='attached' FOR UPDATE","SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='attached' FOR UPDATE");
+        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='attached' FOR UPDATE","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='attached' FOR UPDATE");
         let row = sqlx::query(stmt)
             .bind(digest_key(root))
             .bind(digest_key(child))
@@ -1050,12 +1050,15 @@ impl NetworkRuntimeCore {
             return Err(invalid("child or control node identity changed"));
         }
         let stmt = if old.is_some() {
-            self.query("UPDATE nofy_runtime_children_v1 SET payload=$1 WHERE root_hash=$2 AND child_hash=$3 AND mode='attached'","UPDATE nofy_runtime_children_v1 SET payload=? WHERE root_hash=? AND child_hash=? AND mode='attached'")
+            self.query("UPDATE nofy_runtime_children_v1 SET payload=$1,kind=$2 WHERE root_hash=$3 AND child_hash=$4 AND mode='attached'","UPDATE nofy_runtime_children_v1 SET payload=?,kind=? WHERE root_hash=? AND child_hash=? AND mode='attached'")
         } else {
             self.query("INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES($1,$2,$3,$4,$5,'attached',$6)","INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES(?,?,?,?,?,'attached',?)")
         };
-        let mut q = sqlx::query(stmt)
-            .bind(encode(value)?)
+        let mut q = sqlx::query(stmt).bind(encode(value)?);
+        if old.is_some() {
+            q = q.bind(&value.kind);
+        }
+        q = q
             .bind(digest_key(&value.root_run_id))
             .bind(digest_key(&value.run_id));
         if old.is_none() {
@@ -1065,7 +1068,10 @@ impl NetworkRuntimeCore {
                 .bind(&value.kind);
         }
         q.execute(&mut **tx).await.map_err(db_error)?;
-        if old.as_ref().is_none_or(|x| x.status != value.status) {
+        if old
+            .as_ref()
+            .is_none_or(|x| x.status != value.status || x.kind != value.kind)
+        {
             tx.work_change(
                 &value.root_run_id,
                 &value.run_id,
@@ -1157,6 +1163,7 @@ fn decode_child(
     if root_id != root
         || record.root_run_id != root
         || record.run_id != child_id
+        || row.try_get::<Option<String>, _>("kind").map_err(db_error)? != record.kind
         || child.is_some_and(|id| id != child_id)
     {
         return Err(invalid("child identity changed"));
@@ -1177,7 +1184,7 @@ impl ExecutionHistoryReader for NetworkRuntimeCore {
     }
     async fn children(&self, root: &str) -> Result<Vec<ChildRunRecord>, Error> {
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' ORDER BY child_hash","SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' ORDER BY child_hash");
+        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' ORDER BY child_hash","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' ORDER BY child_hash");
         let rows = sqlx::query(stmt)
             .bind(digest_key(root))
             .fetch_all(&mut *tx)
