@@ -82,6 +82,8 @@ pub async fn await_resource<T>(
         result = future => result,
     }
 }
+#[cfg(feature = "network-storage")]
+mod network;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 pub use memory::InMemoryBudgetStore;
@@ -95,7 +97,7 @@ pub struct BudgetScope {
     pub identity: String,
 }
 impl BudgetScope {
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn key(&self) -> String {
         format!(
             "{{\"root_run_id\":{},\"identity\":{}}}",

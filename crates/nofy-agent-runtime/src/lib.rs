@@ -31,6 +31,8 @@ pub mod managed;
 pub mod memory;
 pub mod model;
 pub mod model_journal;
+#[cfg(feature = "network-storage")]
+pub mod network_storage;
 pub mod policy;
 pub mod program;
 pub mod prompt;

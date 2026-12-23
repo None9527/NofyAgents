@@ -1,0 +1,598 @@
+//! PostgreSQL/MySQL native lease, checkpoint and budget substrate. This is not yet a
+//! complete RuntimeAuthority: no Host may select it until mailbox, compound budget governance,
+//! compound commands, maintenance and the shared acceptance suite are present.
+use crate::{Checkpoint, Checkpointer, Error, lease::Lease};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use sqlx::{Any, AnyPool, Row, Transaction, any::AnyPoolOptions};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkDialect {
+    Postgres,
+    MySql,
+}
+impl NetworkDialect {
+    fn from_url(url: &str) -> Result<Self, Error> {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            Ok(Self::Postgres)
+        } else if url.starts_with("mysql://") {
+            Ok(Self::MySql)
+        } else {
+            Err(invalid("requires a PostgreSQL or MySQL URL"))
+        }
+    }
+
+    fn choose(self, postgres: &'static str, mysql: &'static str) -> &'static str {
+        match self {
+            Self::Postgres => postgres,
+            Self::MySql => mysql,
+        }
+    }
+}
+
+pub(crate) fn invalid(message: &str) -> Error {
+    Error::Checkpoint(format!("network runtime: {message}"))
+}
+
+/// Never echo DSNs, SQL values, credential-bearing driver messages or source material.
+pub(crate) fn db_error(error: sqlx::Error) -> Error {
+    let detail = match &error {
+        sqlx::Error::Database(e) => {
+            format!("database code {}", e.code().as_deref().unwrap_or("unknown"))
+        }
+        sqlx::Error::PoolTimedOut => "pool timeout".into(),
+        sqlx::Error::PoolClosed => "pool closed".into(),
+        sqlx::Error::Io(_) => "connection I/O".into(),
+        sqlx::Error::Configuration(_) => "connection configuration".into(),
+        sqlx::Error::Tls(_) => "TLS operation failed".into(),
+        sqlx::Error::Protocol(_) => "database protocol error".into(),
+        sqlx::Error::ColumnDecode { .. } => "database column decode failed".into(),
+        sqlx::Error::Decode(_) => "database value decode failed".into(),
+        sqlx::Error::Encode(_) => "database value encode failed".into(),
+        sqlx::Error::AnyDriverError(_) => "database driver mapping failed".into(),
+        sqlx::Error::RowNotFound => "expected database row missing".into(),
+        _ => "database operation failed".into(),
+    };
+    invalid(&detail)
+}
+
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|_| invalid("encode durable data"))
+}
+pub(crate) fn decode<T: DeserializeOwned>(payload: &str) -> Result<T, Error> {
+    serde_json::from_str(payload).map_err(|_| invalid("invalid durable data"))
+}
+pub(crate) fn digest_key(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+fn expiry(now: i64, ttl: Duration) -> Result<i64, Error> {
+    let ttl = i64::try_from(ttl.as_millis()).map_err(|_| invalid("lease TTL overflow"))?;
+    if ttl <= 0 {
+        return Err(invalid("positive lease TTL required"));
+    }
+    now.checked_add(ttl)
+        .ok_or_else(|| invalid("lease expiry overflow"))
+}
+
+/// Open only in a dedicated, explicitly selected database/schema. The durable
+/// randomly issued authority ID is independent of host credentials and pool.
+#[derive(Clone)]
+pub struct NetworkRuntimeCore {
+    pub(crate) pool: AnyPool,
+    pub(crate) dialect: NetworkDialect,
+    identity: String,
+}
+
+#[derive(Clone)]
+pub struct NetworkFencedState {
+    pub(crate) core: NetworkRuntimeCore,
+    pub(crate) proof: Lease,
+}
+
+struct LeaseRow {
+    key: String,
+    owner: String,
+    fence: i64,
+    expires_ms: i64,
+}
+
+impl NetworkRuntimeCore {
+    pub async fn connect(url: &str) -> Result<Self, Error> {
+        let dialect = NetworkDialect::from_url(url)?;
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(url)
+            .await
+            .map_err(db_error)?;
+        let mut core = Self {
+            pool,
+            dialect,
+            identity: String::new(),
+        };
+        core.initialize().await?;
+        Ok(core)
+    }
+
+    pub fn authority_identity(&self) -> &str {
+        &self.identity
+    }
+
+    pub(crate) fn query(&self, pg: &'static str, mysql: &'static str) -> &'static str {
+        self.dialect.choose(pg, mysql)
+    }
+
+    async fn initialize(&mut self) -> Result<(), Error> {
+        let ddl: &[&str] = match self.dialect {
+            NetworkDialect::Postgres => &[
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_authority_v1 (slot BIGINT PRIMARY KEY, version BIGINT NOT NULL, identity VARCHAR(36) NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_leases_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, owner TEXT NOT NULL, fence BIGINT NOT NULL, expires_ms BIGINT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_checkpoints_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, revision BIGINT NOT NULL, payload TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_roots_v1 (key_hash VARCHAR(64) PRIMARY KEY, original_key TEXT NOT NULL, payload TEXT NOT NULL, event_cursor BIGINT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_operations_v1 (root_hash VARCHAR(64) NOT NULL REFERENCES nofy_runtime_budget_roots_v1(key_hash), operation_hash VARCHAR(64) NOT NULL, original_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(root_hash,operation_hash))",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_events_v1 (root_hash VARCHAR(64) NOT NULL REFERENCES nofy_runtime_budget_roots_v1(key_hash), event_seq BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(root_hash,event_seq))",
+            ],
+            NetworkDialect::MySql => &[
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_authority_v1 (slot BIGINT PRIMARY KEY, version BIGINT NOT NULL, identity VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_leases_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, owner LONGTEXT CHARACTER SET utf8mb4 NOT NULL, fence BIGINT NOT NULL, expires_ms BIGINT NOT NULL) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_checkpoints_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, revision BIGINT NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_roots_v1 (key_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, original_key LONGTEXT CHARACTER SET utf8mb4 NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, event_cursor BIGINT NOT NULL) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_operations_v1 (root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, operation_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, original_id LONGTEXT CHARACTER SET utf8mb4 NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, PRIMARY KEY(root_hash,operation_hash), FOREIGN KEY(root_hash) REFERENCES nofy_runtime_budget_roots_v1(key_hash)) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_budget_events_v1 (root_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, event_seq BIGINT NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, PRIMARY KEY(root_hash,event_seq), FOREIGN KEY(root_hash) REFERENCES nofy_runtime_budget_roots_v1(key_hash)) ENGINE=InnoDB",
+            ],
+        };
+        // The marker is initialized last. A persisted marker with missing
+        // tables is not an empty database and must never be silently rebuilt.
+        let (meta_ddl, domain_ddl) = ddl
+            .split_first()
+            .ok_or_else(|| invalid("missing schema definition"))?;
+        sqlx::query(*meta_ddl)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        let marker =
+            sqlx::query("SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        if let Some(marker) = marker {
+            self.identity = self.decode_identity(&marker)?;
+            for stmt in [
+                "SELECT key_hash FROM nofy_runtime_leases_v1 LIMIT 0",
+                "SELECT key_hash FROM nofy_runtime_checkpoints_v1 LIMIT 0",
+                "SELECT key_hash FROM nofy_runtime_budget_roots_v1 LIMIT 0",
+                "SELECT root_hash FROM nofy_runtime_budget_operations_v1 LIMIT 0",
+                "SELECT root_hash FROM nofy_runtime_budget_events_v1 LIMIT 0",
+            ] {
+                sqlx::query(stmt)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+            }
+            return Ok(());
+        }
+        for stmt in domain_ddl {
+            sqlx::query(*stmt)
+                .execute(&self.pool)
+                .await
+                .map_err(db_error)?;
+        }
+        for stmt in [
+            "SELECT key_hash FROM nofy_runtime_leases_v1 LIMIT 1",
+            "SELECT key_hash FROM nofy_runtime_checkpoints_v1 LIMIT 1",
+            "SELECT key_hash FROM nofy_runtime_budget_roots_v1 LIMIT 1",
+            "SELECT root_hash FROM nofy_runtime_budget_operations_v1 LIMIT 1",
+            "SELECT root_hash FROM nofy_runtime_budget_events_v1 LIMIT 1",
+        ] {
+            if sqlx::query(stmt)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?
+                .is_some()
+                && sqlx::query(
+                    "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1",
+                )
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?
+                .is_none()
+            {
+                return Err(invalid(
+                    "runtime authority marker missing from populated storage",
+                ));
+            }
+        }
+        let init = self.query(
+            "INSERT INTO nofy_runtime_authority_v1(slot,version,identity) VALUES(1,1,$1) ON CONFLICT(slot) DO NOTHING",
+            "INSERT INTO nofy_runtime_authority_v1(slot,version,identity) VALUES(1,1,?) ON DUPLICATE KEY UPDATE slot=slot",
+        );
+        sqlx::query(init)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        let row =
+            sqlx::query("SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_error)?;
+        self.identity = self.decode_identity(&row)?;
+        Ok(())
+    }
+
+    fn decode_identity(&self, row: &sqlx::any::AnyRow) -> Result<String, Error> {
+        let version: i64 = row.try_get("version").map_err(db_error)?;
+        let id: String = row.try_get("identity").map_err(db_error)?;
+        if version != 1 || uuid::Uuid::parse_str(&id).is_err() {
+            return Err(invalid("unsupported or invalid authority identity"));
+        }
+        Ok(format!(
+            "nofy-runtime/{}/{}",
+            match self.dialect {
+                NetworkDialect::Postgres => "postgres",
+                NetworkDialect::MySql => "mysql",
+            },
+            id
+        ))
+    }
+
+    /// Metadata is shared-locked for the lifetime of a native transaction.
+    /// All lease/checkpoint commands use this path, including dedicated reads.
+    pub(crate) async fn begin(&self) -> Result<Transaction<'_, Any>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        // Never substitute local process time or trust a stale pool identity.
+        let row = sqlx::query(
+            "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1 FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if self.decode_identity(&row)? != self.identity {
+            return Err(invalid("authority identity changed"));
+        }
+        Ok(tx)
+    }
+
+    pub(crate) async fn now(&self, tx: &mut Transaction<'_, Any>) -> Result<i64, Error> {
+        let stmt = self.query(
+            "SELECT CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000) AS BIGINT) AS now_ms",
+            "SELECT CAST(FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) AS SIGNED) AS now_ms",
+        );
+        let value: i64 = sqlx::query_scalar(stmt)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        if value < 0 {
+            return Err(invalid("invalid database clock"));
+        }
+        Ok(value)
+    }
+
+    async fn lock_lease(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        key: &str,
+    ) -> Result<Option<LeaseRow>, Error> {
+        let stmt = self.query(
+            "SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=$1 FOR UPDATE",
+            "SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=? FOR UPDATE",
+        );
+        let row = sqlx::query(stmt)
+            .bind(digest_key(key))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        row.map(|row| {
+            let row = LeaseRow {
+                key: row.try_get("original_key").map_err(db_error)?,
+                owner: row.try_get("owner").map_err(db_error)?,
+                fence: row.try_get("fence").map_err(db_error)?,
+                expires_ms: row.try_get("expires_ms").map_err(db_error)?,
+            };
+            if row.key != key || row.fence < 0 || row.expires_ms < 0 {
+                return Err(invalid("lease key or metadata changed"));
+            }
+            Ok(row)
+        })
+        .transpose()
+    }
+
+    pub(crate) async fn check_lease(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        proof: &Lease,
+    ) -> Result<(), Error> {
+        if proof.authority() != self.identity {
+            return Err(invalid("lease belongs to a different storage authority"));
+        }
+        let row = self
+            .lock_lease(tx, proof.key())
+            .await?
+            .ok_or_else(|| invalid("lease fence lost or expired"))?;
+        if row.owner != proof.owner()
+            || row.fence != proof.fence()
+            || row.expires_ms <= self.now(tx).await?
+        {
+            return Err(invalid("lease fence lost or expired"));
+        }
+        Ok(())
+    }
+
+    pub async fn acquire_lease(
+        &self,
+        key: String,
+        owner: String,
+        ttl: Duration,
+    ) -> Result<Lease, Error> {
+        if key.is_empty() || owner.is_empty() {
+            return Err(invalid("lease key/owner required"));
+        }
+        expiry(0, ttl)?;
+        let mut tx = self.begin().await?;
+        let insert = self.query(
+            "INSERT INTO nofy_runtime_leases_v1(key_hash,original_key,owner,fence,expires_ms) VALUES($1,$2,'',0,0) ON CONFLICT(key_hash) DO NOTHING",
+            "INSERT INTO nofy_runtime_leases_v1(key_hash,original_key,owner,fence,expires_ms) VALUES(?,?,'',0,0) ON DUPLICATE KEY UPDATE key_hash=key_hash",
+        );
+        sqlx::query(insert)
+            .bind(digest_key(&key))
+            .bind(&key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let row = self
+            .lock_lease(&mut tx, &key)
+            .await?
+            .ok_or_else(|| invalid("lease row missing"))?;
+        let now = self.now(&mut tx).await?;
+        if row.expires_ms > now {
+            return Err(invalid("run already leased"));
+        }
+        let fence = row
+            .fence
+            .checked_add(1)
+            .ok_or_else(|| invalid("lease fence exhausted"))?;
+        let update = self.query(
+            "UPDATE nofy_runtime_leases_v1 SET owner=$1,fence=$2,expires_ms=$3 WHERE key_hash=$4",
+            "UPDATE nofy_runtime_leases_v1 SET owner=?,fence=?,expires_ms=? WHERE key_hash=?",
+        );
+        let changed = sqlx::query(update)
+            .bind(&owner)
+            .bind(fence)
+            .bind(expiry(now, ttl)?)
+            .bind(digest_key(&key))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+        if changed != 1 {
+            return Err(invalid("lease acquisition changed"));
+        }
+        let proof = Lease::issued(self.identity.clone(), key, owner, fence)?;
+        self.check_lease(&mut tx, &proof).await?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(proof)
+    }
+
+    pub async fn renew_lease(&self, proof: &Lease, ttl: Duration) -> Result<(), Error> {
+        expiry(0, ttl)?;
+        let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, proof).await?;
+        let expires = expiry(self.now(&mut tx).await?, ttl)?;
+        let update = self.query(
+            "UPDATE nofy_runtime_leases_v1 SET expires_ms=$1 WHERE key_hash=$2 AND expires_ms>CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000) AS BIGINT)",
+            "UPDATE nofy_runtime_leases_v1 SET expires_ms=? WHERE key_hash=? AND expires_ms>CAST(FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) AS SIGNED)",
+        );
+        // Same-millisecond refresh can be a no-op on MySQL. The locked row,
+        // validated immediately before and after, is the authoritative proof.
+        sqlx::query(update)
+            .bind(expires)
+            .bind(digest_key(proof.key()))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        self.check_lease(&mut tx, proof).await?;
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub async fn release_lease(&self, proof: &Lease) -> Result<(), Error> {
+        if proof.authority() != self.identity {
+            return Err(invalid("lease belongs to a different storage authority"));
+        }
+        let mut tx = self.begin().await?;
+        let row = self
+            .lock_lease(&mut tx, proof.key())
+            .await?
+            .ok_or_else(|| invalid("lease fence lost"))?;
+        if row.owner != proof.owner() || row.fence != proof.fence() {
+            return Err(invalid("lease fence lost"));
+        }
+        let update = self.query(
+            "UPDATE nofy_runtime_leases_v1 SET expires_ms=0 WHERE key_hash=$1",
+            "UPDATE nofy_runtime_leases_v1 SET expires_ms=0 WHERE key_hash=?",
+        );
+        sqlx::query(update)
+            .bind(digest_key(proof.key()))
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub fn fenced_state(&self, proof: &Lease) -> Result<NetworkFencedState, Error> {
+        if proof.authority() != self.identity {
+            return Err(invalid("lease belongs to a different storage authority"));
+        }
+        Ok(NetworkFencedState {
+            core: self.clone(),
+            proof: proof.clone(),
+        })
+    }
+
+    pub(crate) async fn load_checkpoint(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        key: &str,
+        locked: bool,
+    ) -> Result<Option<Checkpoint>, Error> {
+        let stmt = match (self.dialect, locked) {
+            (NetworkDialect::Postgres, true) => {
+                "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE"
+            }
+            (NetworkDialect::MySql, true) => {
+                "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=? FOR UPDATE"
+            }
+            (NetworkDialect::Postgres, false) => {
+                "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1"
+            }
+            (NetworkDialect::MySql, false) => {
+                "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=?"
+            }
+        };
+        let row = sqlx::query(stmt)
+            .bind(digest_key(key))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        row.map(|row| {
+            let original: String = row.try_get("original_key").map_err(db_error)?;
+            let revision: i64 = row.try_get("revision").map_err(db_error)?;
+            let payload: String = row.try_get("payload").map_err(db_error)?;
+            let cp: Checkpoint = decode(&payload)?;
+            if original != key || revision <= 0 || i64::try_from(cp.revision).ok() != Some(revision)
+            {
+                return Err(invalid("checkpoint key or revision metadata mismatch"));
+            }
+            Ok(cp)
+        })
+        .transpose()
+    }
+
+    pub(crate) async fn save_checkpoint(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+    ) -> Result<(), Error> {
+        let revision = expected
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| invalid("checkpoint revision exhausted"))?;
+        if cp.revision != revision {
+            return Err(invalid("checkpoint revision must advance exactly once"));
+        }
+        let next = i64::try_from(revision)
+            .map_err(|_| invalid("checkpoint revision exceeds durable range"))?;
+        let hash = digest_key(key);
+        let payload = encode(&cp)?;
+        if let Some(expected) = expected {
+            let existing = self.load_checkpoint(tx, key, true).await?;
+            if existing.as_ref().map(|p| p.revision) != Some(expected) {
+                return Err(invalid("concurrent thread update"));
+            }
+            let stmt = self.query(
+                "UPDATE nofy_runtime_checkpoints_v1 SET revision=$1,payload=$2 WHERE key_hash=$3 AND revision=$4",
+                "UPDATE nofy_runtime_checkpoints_v1 SET revision=?,payload=? WHERE key_hash=? AND revision=?",
+            );
+            let expected = i64::try_from(expected)
+                .map_err(|_| invalid("checkpoint revision exceeds durable range"))?;
+            let changed = sqlx::query(stmt)
+                .bind(next)
+                .bind(payload)
+                .bind(hash)
+                .bind(expected)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected();
+            if changed != 1 {
+                return Err(invalid("concurrent thread update"));
+            }
+        } else {
+            let stmt = self.query(
+                "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES($1,$2,$3,$4)",
+                "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES(?,?,?,?)",
+            );
+            match sqlx::query(stmt)
+                .bind(hash)
+                .bind(key)
+                .bind(next)
+                .bind(payload)
+                .execute(&mut **tx)
+                .await
+            {
+                Ok(result) if result.rows_affected() == 1 => {}
+                Ok(_) => return Err(invalid("concurrent thread update")),
+                Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+                    return Err(invalid("concurrent thread update"));
+                }
+                Err(error) => return Err(db_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_bound(
+        &self,
+        key: &str,
+        proof: Option<&Lease>,
+    ) -> Result<Option<Checkpoint>, Error> {
+        let mut tx = self.begin().await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        let cp = self.load_checkpoint(&mut tx, key, proof.is_some()).await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(cp)
+    }
+
+    async fn save_bound(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+        proof: Option<&Lease>,
+    ) -> Result<(), Error> {
+        let mut tx = self.begin().await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        self.save_checkpoint(&mut tx, key, expected, cp).await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        tx.commit().await.map_err(db_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl Checkpointer for NetworkRuntimeCore {
+    fn is_durable(&self) -> bool {
+        true
+    }
+    async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
+        self.load_bound(key, None).await
+    }
+    async fn save(&self, key: &str, expected: Option<u64>, cp: Checkpoint) -> Result<(), Error> {
+        self.save_bound(key, expected, cp, None).await
+    }
+}
+#[async_trait::async_trait]
+impl Checkpointer for NetworkFencedState {
+    fn is_durable(&self) -> bool {
+        true
+    }
+    async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
+        self.core.load_bound(key, Some(&self.proof)).await
+    }
+    async fn save(&self, key: &str, expected: Option<u64>, cp: Checkpoint) -> Result<(), Error> {
+        self.core
+            .save_bound(key, expected, cp, Some(&self.proof))
+            .await
+    }
+}

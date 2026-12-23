@@ -1,0 +1,266 @@
+#![cfg(feature = "network-storage")]
+
+use nofy_agent_runtime::{
+    Checkpoint, Checkpointer, RunState,
+    governance::{
+        BudgetActivity, BudgetClaim, BudgetCost, BudgetDecision, BudgetLimits, BudgetReceipt,
+        BudgetRequest, BudgetScope, BudgetSpec, BudgetStore,
+    },
+    lease::Lease,
+    network_storage::NetworkRuntimeCore,
+};
+use serde_json::json;
+use std::time::Duration;
+
+fn checkpoint(revision: u64, value: &str) -> Checkpoint {
+    Checkpoint {
+        version: 1,
+        revision,
+        composition: "contract-v1".into(),
+        state: RunState {
+            data: json!({"value": value}),
+            ..Default::default()
+        },
+    }
+}
+
+async fn native_contract(url: &str) {
+    let a = NetworkRuntimeCore::connect(url).await.unwrap();
+    let b = NetworkRuntimeCore::connect(url).await.unwrap();
+    assert_eq!(a.authority_identity(), b.authority_identity());
+    assert!(!a.authority_identity().contains(url));
+    let key = format!("native-runtime-contract/{}-线程", uuid::Uuid::new_v4());
+    let lease_ttl = Duration::from_secs(60);
+    let (x, y) = tokio::join!(
+        a.acquire_lease(key.clone(), "worker-a".into(), lease_ttl),
+        b.acquire_lease(key.clone(), "worker-b".into(), lease_ttl),
+    );
+    assert_ne!(x.is_ok(), y.is_ok(), "exactly one native lease owner");
+    let proof = x.or(y).unwrap();
+    let state_a = a.fenced_state(&proof).unwrap();
+    let state_b = b.fenced_state(&proof).unwrap();
+    let foreign = Lease::issued(
+        "other-storage".into(),
+        key.clone(),
+        proof.owner().into(),
+        proof.fence(),
+    )
+    .unwrap();
+    assert!(a.fenced_state(&foreign).is_err());
+    assert!(a.renew_lease(&foreign, lease_ttl).await.is_err());
+    assert!(a.release_lease(&foreign).await.is_err());
+    state_a
+        .save(&key, None, checkpoint(1, "initial"))
+        .await
+        .unwrap();
+    assert_eq!(state_b.load(&key).await.unwrap().unwrap().revision, 1);
+    let (x, y) = tokio::join!(
+        state_a.save(&key, Some(1), checkpoint(2, "from-a")),
+        state_b.save(&key, Some(1), checkpoint(2, "from-b")),
+    );
+    assert_ne!(x.is_ok(), y.is_ok(), "checkpoint revision CAS");
+    let committed = state_a.load(&key).await.unwrap().unwrap();
+    assert_eq!(committed.revision, 2);
+    assert_eq!(
+        committed.state.data["value"],
+        if x.is_ok() { "from-a" } else { "from-b" }
+    );
+
+    // Independent native connections compete for one budget reservation and
+    // dispatch claim. Lost acknowledgement must replay the exact receipt.
+    let scope = BudgetScope {
+        root_run_id: key.clone(),
+        identity: "budget-floor-测试".into(),
+    };
+    let spec = BudgetSpec {
+        scope: scope.clone(),
+        limits: BudgetLimits {
+            max_model_calls: Some(1),
+            max_input_tokens: Some(10),
+            max_output_tokens: Some(5),
+            ..Default::default()
+        },
+    };
+    let request = BudgetRequest {
+        operation_id: "sample/1".into(),
+        fingerprint: "a".repeat(64),
+        reserve: BudgetCost {
+            model_calls: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        },
+        depth: 0,
+        activity: BudgetActivity::Operation,
+        unbounded_tokens: false,
+    };
+    let (p, q) = tokio::join!(
+        state_a.reserve(&spec, &request),
+        state_b.reserve(&spec, &request)
+    );
+    let (p, q) = (p.unwrap(), q.unwrap());
+    let (reservation, other) = match (p, q) {
+        (BudgetDecision::Granted(p), BudgetDecision::Uncertain(q))
+        | (BudgetDecision::Uncertain(q), BudgetDecision::Granted(p)) => (p, q),
+        other => {
+            panic!("expected one reservation and one replay of the original intent: {other:?}")
+        }
+    };
+    let (p, q) = tokio::join!(state_a.claim(&reservation), state_b.claim(&other));
+    assert!(matches!(
+        (p.unwrap(), q.unwrap()),
+        (BudgetClaim::Dispatch, BudgetClaim::Uncertain)
+            | (BudgetClaim::Uncertain, BudgetClaim::Dispatch)
+    ));
+    let receipt = BudgetReceipt {
+        used: BudgetCost {
+            model_calls: 1,
+            input_tokens: 3,
+            output_tokens: 2,
+            ..Default::default()
+        },
+        value: json!({"provider":"confirmed"}),
+    };
+    state_a.settle(&reservation, receipt.clone()).await.unwrap();
+    assert!(
+        matches!(state_b.claim(&other).await.unwrap(),BudgetClaim::Replay(result) if result==receipt)
+    );
+    let mut altered = receipt.clone();
+    altered.used.input_tokens = 4;
+    assert!(state_b.settle(&other, altered).await.is_err());
+    let events = state_b.events(&scope, 0, 100).await.unwrap();
+    assert!(!events.is_empty() && events.windows(2).all(|p| p[0].cursor < p[1].cursor));
+    let last = events.last().unwrap().cursor;
+    assert!(state_b.events(&scope, last, 100).await.unwrap().is_empty());
+    let summary = state_b.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(summary.used, receipt.used);
+    assert_eq!(summary.reserved, BudgetCost::default());
+    let mut next = request.clone();
+    next.operation_id = "sample/2".into();
+    assert!(matches!(
+        state_a.reserve(&spec, &next).await.unwrap(),
+        BudgetDecision::Denied(_)
+    ));
+    a.release_lease(&proof).await.unwrap();
+
+    // Independent reconnect and takeover retain exact committed data and fence.
+    let reopened = NetworkRuntimeCore::connect(url).await.unwrap();
+    assert_eq!(reopened.authority_identity(), a.authority_identity());
+    let newer = reopened
+        .acquire_lease(key.clone(), "replacement".into(), lease_ttl)
+        .await
+        .unwrap();
+    assert!(newer.fence() > proof.fence());
+    assert!(
+        state_a
+            .save(&key, Some(2), checkpoint(3, "stale"))
+            .await
+            .is_err()
+    );
+    assert!(state_a.inspect(&scope).await.is_err());
+    assert!(state_a.reserve(&spec, &request).await.is_err());
+    assert!(state_b.claim(&other).await.is_err());
+    assert!(state_b.settle(&other, receipt.clone()).await.is_err());
+    assert!(state_b.events(&scope, 0, 100).await.is_err());
+    assert!(a.release_lease(&proof).await.is_err());
+    let current = reopened.fenced_state(&newer).unwrap();
+    assert_eq!(
+        current.load(&key).await.unwrap().unwrap().state.data,
+        committed.state.data
+    );
+    assert!(
+        matches!(current.reserve(&spec,&request).await.unwrap(),BudgetDecision::Replay(old) if old==receipt)
+    );
+    current
+        .save(&key, Some(2), checkpoint(3, "new-owner"))
+        .await
+        .unwrap();
+    reopened.release_lease(&newer).await.unwrap();
+
+    // Expiry uses the database clock, not the acquiring process clock.
+    let expiring_key = format!("{key}/expiry");
+    let old = a
+        .acquire_lease(
+            expiring_key.clone(),
+            "expiring".into(),
+            Duration::from_millis(800),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(a.renew_lease(&old, lease_ttl).await.is_err());
+    let next = b
+        .acquire_lease(expiring_key, "after-expiry".into(), lease_ttl)
+        .await
+        .unwrap();
+    assert!(next.fence() > old.fence());
+    assert!(a.release_lease(&old).await.is_err());
+    b.release_lease(&next).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL 17 test database"]
+async fn postgres_native_lease_checkpoint_budget_contract() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").expect("dedicated test URL");
+    native_contract(&url).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated MySQL 8.4 test database"]
+async fn mysql_native_lease_checkpoint_budget_contract() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").expect("dedicated test URL");
+    native_contract(&url).await;
+}
+
+/// Equal key/owner/fence values in two actual database engines are not authority.
+#[tokio::test]
+#[ignore = "requires both dedicated PostgreSQL and MySQL test databases"]
+async fn cross_native_authority_isolation() {
+    let pg = NetworkRuntimeCore::connect(
+        &std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").expect("test PG URL"),
+    )
+    .await
+    .unwrap();
+    let mysql = NetworkRuntimeCore::connect(
+        &std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").expect("test MySQL URL"),
+    )
+    .await
+    .unwrap();
+    let key = format!("cross-authority/{}", uuid::Uuid::new_v4());
+    let ttl = Duration::from_secs(60);
+    let p = pg
+        .acquire_lease(key.clone(), "same-owner".into(), ttl)
+        .await
+        .unwrap();
+    let m = mysql
+        .acquire_lease(key.clone(), "same-owner".into(), ttl)
+        .await
+        .unwrap();
+    assert_eq!(p.fence(), m.fence());
+    assert_eq!(p.owner(), m.owner());
+    assert_ne!(p.authority(), m.authority());
+    let pg_state = pg.fenced_state(&p).unwrap();
+    let mysql_state = mysql.fenced_state(&m).unwrap();
+    pg_state
+        .save(&key, None, checkpoint(1, "pg"))
+        .await
+        .unwrap();
+    mysql_state
+        .save(&key, None, checkpoint(1, "mysql"))
+        .await
+        .unwrap();
+    assert!(pg.fenced_state(&m).is_err());
+    assert!(mysql.fenced_state(&p).is_err());
+    assert!(pg.renew_lease(&m, ttl).await.is_err());
+    assert!(mysql.release_lease(&p).await.is_err());
+    assert_eq!(
+        pg_state.load(&key).await.unwrap().unwrap().state.data["value"],
+        "pg"
+    );
+    assert_eq!(
+        mysql_state.load(&key).await.unwrap().unwrap().state.data["value"],
+        "mysql"
+    );
+    pg.release_lease(&p).await.unwrap();
+    mysql.release_lease(&m).await.unwrap();
+}

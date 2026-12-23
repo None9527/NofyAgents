@@ -12,6 +12,7 @@ control-file = ["dep:fs2"]
 workflow = []
 sqlite = ["dep:rusqlite", "dep:nofy-sqlite-journal", "dep:regex"]
 rhai-guard = ["dep:rhai"]
+network-storage = ["dep:sqlx", "dep:uuid"]
 
 [dependencies]
 sha2 = { workspace = true }
@@ -30,6 +31,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "rt", "time"] }
 tokio-util = { workspace = true }
 nofy-tool = { workspace = true }
+sqlx = { version = "=0.9.1", optional = true, default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "any"] }
+uuid = { workspace = true, optional = true }
 
 [lints]
 workspace = true
