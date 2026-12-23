@@ -46,8 +46,16 @@ impl NetworkRuntimeCore {
         }
         if create {
             let stmt = self.query(
-                "INSERT INTO nofy_runtime_threads_v1(key_hash,original_key,active_run) VALUES($1,$2,'') ON CONFLICT(key_hash) DO NOTHING",
-                "INSERT INTO nofy_runtime_threads_v1(key_hash,original_key,active_run) VALUES(?,?,'') ON DUPLICATE KEY UPDATE key_hash=key_hash",
+                concat!(
+                    "INSERT INTO nofy_runtime_threads_v1(key_hash,original_ke",
+                    "y,active_run) VALUES($1,$2,'') ON CONFLICT(key_hash) DO ",
+                    "NOTHING",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_threads_v1(key_hash,original_ke",
+                    "y,active_run) VALUES(?,?,'') ON DUPLICATE KEY UPDATE ",
+                    "key_hash=key_hash",
+                ),
             );
             sqlx::query(stmt)
                 .bind(digest_key(key))
@@ -57,8 +65,14 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
         }
         let stmt = self.query(
-            "SELECT original_key,active_run,abandoned_run FROM nofy_runtime_threads_v1 WHERE key_hash=$1 FOR UPDATE",
-            "SELECT original_key,active_run,abandoned_run FROM nofy_runtime_threads_v1 WHERE key_hash=? FOR UPDATE",
+            concat!(
+                "SELECT original_key,active_run,abandoned_run FROM ",
+                "nofy_runtime_threads_v1 WHERE key_hash=$1 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT original_key,active_run,abandoned_run FROM ",
+                "nofy_runtime_threads_v1 WHERE key_hash=? FOR UPDATE",
+            ),
         );
         let row = sqlx::query(stmt)
             .bind(digest_key(key))
@@ -86,16 +100,28 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<RunRow>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT run_id,thread_hash,thread_key,payload FROM nofy_runtime_runs_v1 WHERE run_hash=$1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,payload FROM ",
+                    "nofy_runtime_runs_v1 WHERE run_hash=$1 FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT run_id,thread_hash,thread_key,payload FROM nofy_runtime_runs_v1 WHERE run_hash=? FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,payload FROM ",
+                    "nofy_runtime_runs_v1 WHERE run_hash=? FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT run_id,thread_hash,thread_key,payload FROM nofy_runtime_runs_v1 WHERE run_hash=$1"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,payload FROM ",
+                    "nofy_runtime_runs_v1 WHERE run_hash=$1",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT run_id,thread_hash,thread_key,payload FROM nofy_runtime_runs_v1 WHERE run_hash=?"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,payload FROM ",
+                    "nofy_runtime_runs_v1 WHERE run_hash=?",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -181,7 +207,18 @@ impl NetworkRuntimeCore {
         thread: &str,
     ) -> Result<(), Error> {
         let hash = digest_key(root);
-        let stmt=self.query("INSERT INTO nofy_runtime_run_ids_v1(run_hash,run_id,thread_key) VALUES($1,$2,$3) ON CONFLICT(run_hash) DO NOTHING","INSERT INTO nofy_runtime_run_ids_v1(run_hash,run_id,thread_key) VALUES(?,?,?) ON DUPLICATE KEY UPDATE run_hash=run_hash");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_run_ids_v1(run_hash,run_id,thre",
+                "ad_key) VALUES($1,$2,$3) ON CONFLICT(run_hash) DO ",
+                "NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_run_ids_v1(run_hash,run_id,thre",
+                "ad_key) VALUES(?,?,?) ON DUPLICATE KEY UPDATE ",
+                "run_hash=run_hash",
+            ),
+        );
         sqlx::query(stmt)
             .bind(&hash)
             .bind(root)
@@ -190,8 +227,14 @@ impl NetworkRuntimeCore {
             .await
             .map_err(db_error)?;
         let stmt = self.query(
-            "SELECT run_id,thread_key FROM nofy_runtime_run_ids_v1 WHERE run_hash=$1 FOR UPDATE",
-            "SELECT run_id,thread_key FROM nofy_runtime_run_ids_v1 WHERE run_hash=? FOR UPDATE",
+            concat!(
+                "SELECT run_id,thread_key FROM nofy_runtime_run_ids_v1 ",
+                "WHERE run_hash=$1 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT run_id,thread_key FROM nofy_runtime_run_ids_v1 ",
+                "WHERE run_hash=? FOR UPDATE",
+            ),
         );
         let row = sqlx::query(stmt)
             .bind(hash)
@@ -212,8 +255,14 @@ impl NetworkRuntimeCore {
         rail: &'static str,
     ) -> Result<i64, Error> {
         let insert = self.query(
-            "INSERT INTO nofy_runtime_sequences_v1(rail,seq_value) VALUES($1,0) ON CONFLICT(rail) DO NOTHING",
-            "INSERT INTO nofy_runtime_sequences_v1(rail,seq_value) VALUES(?,0) ON DUPLICATE KEY UPDATE rail=rail",
+            concat!(
+                "INSERT INTO nofy_runtime_sequences_v1(rail,seq_value) ",
+                "VALUES($1,0) ON CONFLICT(rail) DO NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_sequences_v1(rail,seq_value) ",
+                "VALUES(?,0) ON DUPLICATE KEY UPDATE rail=rail",
+            ),
         );
         sqlx::query(insert)
             .bind(rail)
@@ -260,16 +309,30 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ProgramJobRecord>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE run_hash=$1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE run_hash=$1 ",
+                    "FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE run_hash=? FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE run_hash=? ",
+                    "FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE run_hash=$1"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE run_hash=$1",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE run_hash=?"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE run_hash=?",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -288,16 +351,38 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ProgramJobRecord>, Error> {
         let stmt = match (self.dialect, head) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq LIMIT 1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE ",
+                    "thread_hash=$1 AND status NOT ",
+                    "IN('closed','cancelled','abandoned') ORDER BY job_seq ",
+                    "LIMIT 1 FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq LIMIT 1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE ",
+                    "thread_hash=? AND status NOT ",
+                    "IN('closed','cancelled','abandoned') ORDER BY job_seq ",
+                    "LIMIT 1 FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND status!='cancelled' ORDER BY job_seq LIMIT 1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE ",
+                    "thread_hash=$1 AND status!='cancelled' ORDER BY job_seq ",
+                    "LIMIT 1 FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT run_id,thread_hash,thread_key,job_seq,digest,payload,status FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND status!='cancelled' ORDER BY job_seq LIMIT 1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,thread_hash,thread_key,job_seq,digest,payl",
+                    "oad,status FROM nofy_runtime_jobs_v1 WHERE ",
+                    "thread_hash=? AND status!='cancelled' ORDER BY job_seq ",
+                    "LIMIT 1 FOR UPDATE",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -427,8 +512,18 @@ impl NetworkRuntimeCore {
             ));
         }
         let stmt = self.query(
-            "SELECT COUNT(*) AS pending,CAST(COALESCE(SUM(OCTET_LENGTH(payload)),0) AS BIGINT) AS bytes FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND status NOT IN('closed','cancelled','abandoned')",
-            "SELECT COUNT(*) AS pending,CAST(COALESCE(SUM(OCTET_LENGTH(payload)),0) AS SIGNED) AS bytes FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND status NOT IN('closed','cancelled','abandoned')",
+            concat!(
+                "SELECT COUNT(*) AS pending,CAST(COALESCE(SUM(OCTET_LENGT",
+                "H(payload)),0) AS BIGINT) AS bytes FROM ",
+                "nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND status ",
+                "NOT IN('closed','cancelled','abandoned')",
+            ),
+            concat!(
+                "SELECT COUNT(*) AS pending,CAST(COALESCE(SUM(OCTET_LENGT",
+                "H(payload)),0) AS SIGNED) AS bytes FROM ",
+                "nofy_runtime_jobs_v1 WHERE thread_hash=? AND status NOT ",
+                "IN('closed','cancelled','abandoned')",
+            ),
         );
         let count = sqlx::query(stmt)
             .bind(digest_key(&thread_key))
@@ -453,8 +548,17 @@ impl NetworkRuntimeCore {
         let managed_hash = managed.map(|(_, hash)| hash);
         let managed_payload = managed.map(|(request, _)| encode(request)).transpose()?;
         let stmt = self.query(
-            "INSERT INTO nofy_runtime_jobs_v1(run_hash,run_id,thread_hash,thread_key,job_seq,digest,payload,status,managed_digest,managed_payload) VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9)",
-            "INSERT INTO nofy_runtime_jobs_v1(run_hash,run_id,thread_hash,thread_key,job_seq,digest,payload,status,managed_digest,managed_payload) VALUES(?,?,?,?,?,?,?,'queued',?,?)",
+            concat!(
+                "INSERT INTO nofy_runtime_jobs_v1(run_hash,run_id,thread_",
+                "hash,thread_key,job_seq,digest,payload,status,managed_di",
+                "gest,managed_payload) ",
+                "VALUES($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_jobs_v1(run_hash,run_id,thread_",
+                "hash,thread_key,job_seq,digest,payload,status,managed_di",
+                "gest,managed_payload) VALUES(?,?,?,?,?,?,?,'queued',?,?)",
+            ),
         );
         sqlx::query(stmt)
             .bind(digest_key(&saved.submission.run_id))
@@ -660,7 +764,18 @@ impl NetworkRuntimeCore {
             agent: record.snapshot.name().into(),
         };
         let key = address.key()?;
-        let stmt=self.query("SELECT command_seq FROM nofy_runtime_commands_v1 WHERE address_hash=$1 AND kind='cancel' AND acknowledged=0 LIMIT 1", "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE address_hash=? AND kind='cancel' AND acknowledged=0 LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "address_hash=$1 AND kind='cancel' AND acknowledged=0 ",
+                "LIMIT 1",
+            ),
+            concat!(
+                "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "address_hash=? AND kind='cancel' AND acknowledged=0 ",
+                "LIMIT 1",
+            ),
+        );
         Ok(sqlx::query_scalar::<_, i64>(stmt)
             .bind(digest_key(&key))
             .fetch_optional(&mut **tx)
@@ -832,9 +947,15 @@ impl NetworkRuntimeCore {
             )
         } else {
             self.query(
-            "INSERT INTO nofy_runtime_runs_v1(payload,run_hash,thread_hash,run_id,thread_key) VALUES($1,$2,$3,$4,$5)",
-            "INSERT INTO nofy_runtime_runs_v1(payload,run_hash,thread_hash,run_id,thread_key) VALUES(?,?,?,?,?)",
-        )
+                concat!(
+                    "INSERT INTO nofy_runtime_runs_v1(payload,run_hash,thread",
+                    "_hash,run_id,thread_key) VALUES($1,$2,$3,$4,$5)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_runs_v1(payload,run_hash,thread",
+                    "_hash,run_id,thread_key) VALUES(?,?,?,?,?)",
+                ),
+            )
         };
         let payload = encode(&record)?;
         if previous.is_none() {
@@ -1011,7 +1132,18 @@ impl NetworkRuntimeCore {
         root: &str,
         child: &str,
     ) -> Result<Option<ChildRunRecord>, Error> {
-        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='attached' FOR UPDATE","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='attached' FOR UPDATE");
+        let stmt = self.query(
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE root_hash=$1 AND ",
+                "child_hash=$2 AND mode='attached' FOR UPDATE",
+            ),
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE root_hash=? AND ",
+                "child_hash=? AND mode='attached' FOR UPDATE",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(root))
             .bind(digest_key(child))
@@ -1055,9 +1187,29 @@ impl NetworkRuntimeCore {
             return Err(invalid("child or control node identity changed"));
         }
         let stmt = if old.is_some() {
-            self.query("UPDATE nofy_runtime_children_v1 SET payload=$1,kind=$2 WHERE root_hash=$3 AND child_hash=$4 AND mode='attached'","UPDATE nofy_runtime_children_v1 SET payload=?,kind=? WHERE root_hash=? AND child_hash=? AND mode='attached'")
+            self.query(
+                concat!(
+                    "UPDATE nofy_runtime_children_v1 SET payload=$1,kind=$2 ",
+                    "WHERE root_hash=$3 AND child_hash=$4 AND mode='attached'",
+                ),
+                concat!(
+                    "UPDATE nofy_runtime_children_v1 SET payload=?,kind=? ",
+                    "WHERE root_hash=? AND child_hash=? AND mode='attached'",
+                ),
+            )
         } else {
-            self.query("INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES($1,$2,$3,$4,$5,'attached',$6)","INSERT INTO nofy_runtime_children_v1(payload,root_hash,child_hash,root_id,child_id,mode,kind) VALUES(?,?,?,?,?,'attached',?)")
+            self.query(
+                concat!(
+                    "INSERT INTO nofy_runtime_children_v1(payload,root_hash,c",
+                    "hild_hash,root_id,child_id,mode,kind) ",
+                    "VALUES($1,$2,$3,$4,$5,'attached',$6)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_children_v1(payload,root_hash,c",
+                    "hild_hash,root_id,child_id,mode,kind) ",
+                    "VALUES(?,?,?,?,?,'attached',?)",
+                ),
+            )
         };
         if old.is_none() {
             let key = format!(
@@ -1197,7 +1349,18 @@ impl ExecutionHistoryReader for NetworkRuntimeCore {
     }
     async fn children(&self, root: &str) -> Result<Vec<ChildRunRecord>, Error> {
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' ORDER BY child_hash","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' ORDER BY child_hash");
+        let stmt = self.query(
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE root_hash=$1 AND ",
+                "mode='attached' ORDER BY child_hash",
+            ),
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE root_hash=? AND ",
+                "mode='attached' ORDER BY child_hash",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(root))
             .fetch_all(&mut *tx)

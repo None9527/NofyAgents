@@ -244,7 +244,23 @@ impl NetworkRuntimeCore {
             tx.stage_declaration("session", &s.id, &encode(b)?)?;
         }
         let p = &b.profile;
-        let stmt=self.query("INSERT INTO nofy_runtime_sessions_v1(session_hash,session_id,thread_hash,thread_key,active_release,pin_mode,parent_session_id,fork_turn_id,fork_msg_idx,revision,lifecycle,archived,display_name,labels,policy_json,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)","INSERT INTO nofy_runtime_sessions_v1(session_hash,session_id,thread_hash,thread_key,active_release,pin_mode,parent_session_id,fork_turn_id,fork_msg_idx,revision,lifecycle,archived,display_name,labels,policy_json,digest,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_sessions_v1(session_hash,sessio",
+                "n_id,thread_hash,thread_key,active_release,pin_mode,pare",
+                "nt_session_id,fork_turn_id,fork_msg_idx,revision,lifecyc",
+                "le,archived,display_name,labels,policy_json,digest,paylo",
+                "ad) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$1",
+                "4,$15,$16,$17)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_sessions_v1(session_hash,sessio",
+                "n_id,thread_hash,thread_key,active_release,pin_mode,pare",
+                "nt_session_id,fork_turn_id,fork_msg_idx,revision,lifecyc",
+                "le,archived,display_name,labels,policy_json,digest,paylo",
+                "ad) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(&s.id))
             .bind(&s.id)
@@ -291,7 +307,20 @@ impl NetworkRuntimeCore {
                 tx.stage_declaration("session", &s.id, &encode(b)?)?;
             }
         }
-        let stmt=self.query("UPDATE nofy_runtime_sessions_v1 SET active_release=$1,pin_mode=$2,revision=$3,lifecycle=$4,archived=$5,display_name=$6,labels=$7,policy_json=$8,digest=$9,payload=$10 WHERE session_hash=$11","UPDATE nofy_runtime_sessions_v1 SET active_release=?,pin_mode=?,revision=?,lifecycle=?,archived=?,display_name=?,labels=?,policy_json=?,digest=?,payload=? WHERE session_hash=?");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_sessions_v1 SET ",
+                "active_release=$1,pin_mode=$2,revision=$3,lifecycle=$4,a",
+                "rchived=$5,display_name=$6,labels=$7,policy_json=$8,dige",
+                "st=$9,payload=$10 WHERE session_hash=$11",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_sessions_v1 SET ",
+                "active_release=?,pin_mode=?,revision=?,lifecycle=?,archi",
+                "ved=?,display_name=?,labels=?,policy_json=?,digest=?,pay",
+                "load=? WHERE session_hash=?",
+            ),
+        );
         sqlx::query(stmt)
             .bind(&s.release)
             .bind(s.pin_mode.column_value())

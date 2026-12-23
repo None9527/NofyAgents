@@ -106,7 +106,10 @@ impl NetworkRuntimeCore {
                 }
             }
             let stmt = self.query(
-                "INSERT INTO nofy_runtime_binding_v1(slot,deployment,admission_id) VALUES(1,$1,$2)",
+                concat!(
+                    "INSERT INTO nofy_runtime_binding_v1(slot,deployment,admi",
+                    "ssion_id) VALUES(1,$1,$2)",
+                ),
                 "INSERT INTO nofy_runtime_binding_v1(slot,deployment,admission_id) VALUES(1,?,?)",
             );
             sqlx::query(stmt)
@@ -155,7 +158,18 @@ impl NetworkRuntimeCore {
         digest: &str,
         d: &Declaration,
     ) -> Result<(), Error> {
-        let stmt=self.query("INSERT INTO nofy_runtime_compositions_v1(digest,source_kind,source_key) VALUES($1,$2,$3) ON CONFLICT(digest) DO NOTHING","INSERT INTO nofy_runtime_compositions_v1(digest,source_kind,source_key) VALUES(?,?,?) ON DUPLICATE KEY UPDATE digest=digest");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_compositions_v1(digest,source_k",
+                "ind,source_key) VALUES($1,$2,$3) ON CONFLICT(digest) DO ",
+                "NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_compositions_v1(digest,source_k",
+                "ind,source_key) VALUES(?,?,?) ON DUPLICATE KEY UPDATE ",
+                "digest=digest",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest)
             .bind(d.kind)
@@ -178,7 +192,16 @@ impl NetworkRuntimeCore {
             // The lease row is already locked; active-root writes require
             // that same row. Do not take a new thread lock after checkpoint
             // or other dependent row locks have been acquired.
-            let stmt=self.query("SELECT original_key,active_run,abandoned_run FROM nofy_runtime_threads_v1 WHERE key_hash=$1","SELECT original_key,active_run,abandoned_run FROM nofy_runtime_threads_v1 WHERE key_hash=?");
+            let stmt = self.query(
+                concat!(
+                    "SELECT original_key,active_run,abandoned_run FROM ",
+                    "nofy_runtime_threads_v1 WHERE key_hash=$1",
+                ),
+                concat!(
+                    "SELECT original_key,active_run,abandoned_run FROM ",
+                    "nofy_runtime_threads_v1 WHERE key_hash=?",
+                ),
+            );
             let Some(thread) = sqlx::query(stmt)
                 .bind(digest_key(proof.key()))
                 .fetch_optional(&mut **tx)
@@ -230,7 +253,17 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let hash = digest_key(&identity.key);
         if self.has_certification(tx, &identity.digest).await? {
-            let stmt=self.query("DELETE FROM nofy_runtime_retained_owners_v1 WHERE source_kind=$1 AND source_hash=$2 AND source_key=$3","DELETE FROM nofy_runtime_retained_owners_v1 WHERE source_kind=? AND source_hash=? AND BINARY source_key=BINARY ?");
+            let stmt = self.query(
+                concat!(
+                    "DELETE FROM nofy_runtime_retained_owners_v1 WHERE ",
+                    "source_kind=$1 AND source_hash=$2 AND source_key=$3",
+                ),
+                concat!(
+                    "DELETE FROM nofy_runtime_retained_owners_v1 WHERE ",
+                    "source_kind=? AND source_hash=? AND BINARY ",
+                    "source_key=BINARY ?",
+                ),
+            );
             sqlx::query(stmt)
                 .bind(identity.kind)
                 .bind(&hash)
@@ -241,7 +274,25 @@ impl NetworkRuntimeCore {
             return Ok(());
         }
         let (root, root_digest) = self.retained_owner(tx, identity, proofs).await?;
-        let stmt=self.query("INSERT INTO nofy_runtime_retained_owners_v1(source_kind,source_hash,source_key,composition_digest,root_id,root_digest) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(source_kind,source_hash) DO UPDATE SET composition_digest=EXCLUDED.composition_digest,root_id=EXCLUDED.root_id,root_digest=EXCLUDED.root_digest WHERE nofy_runtime_retained_owners_v1.source_key=EXCLUDED.source_key","INSERT INTO nofy_runtime_retained_owners_v1(source_kind,source_hash,source_key,composition_digest,root_id,root_digest) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE composition_digest=VALUES(composition_digest),root_id=VALUES(root_id),root_digest=VALUES(root_digest)");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_retained_owners_v1(source_kind,",
+                "source_hash,source_key,composition_digest,root_id,root_d",
+                "igest) VALUES($1,$2,$3,$4,$5,$6) ON ",
+                "CONFLICT(source_kind,source_hash) DO UPDATE SET ",
+                "composition_digest=EXCLUDED.composition_digest,root_id=E",
+                "XCLUDED.root_id,root_digest=EXCLUDED.root_digest WHERE ",
+                "nofy_runtime_retained_owners_v1.source_key=EXCLUDED.sour",
+                "ce_key",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_retained_owners_v1(source_kind,",
+                "source_hash,source_key,composition_digest,root_id,root_d",
+                "igest) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE ",
+                "composition_digest=VALUES(composition_digest),root_id=VA",
+                "LUES(root_id),root_digest=VALUES(root_digest)",
+            ),
+        );
         sqlx::query(stmt)
             .bind(identity.kind)
             .bind(&hash)
@@ -252,7 +303,18 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
-        let stmt=self.query("SELECT source_key,composition_digest,root_id FROM nofy_runtime_retained_owners_v1 WHERE source_kind=$1 AND source_hash=$2","SELECT source_key,composition_digest,root_id FROM nofy_runtime_retained_owners_v1 WHERE source_kind=? AND source_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT source_key,composition_digest,root_id FROM ",
+                "nofy_runtime_retained_owners_v1 WHERE source_kind=$1 ",
+                "AND source_hash=$2",
+            ),
+            concat!(
+                "SELECT source_key,composition_digest,root_id FROM ",
+                "nofy_runtime_retained_owners_v1 WHERE source_kind=? AND ",
+                "source_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(identity.kind)
             .bind(hash)
@@ -382,7 +444,16 @@ impl NetworkRuntimeCore {
         if previous.is_some() {
             return Err(invalid("native declaration maintenance is already pending"));
         }
-        let stmt=self.query("UPDATE nofy_runtime_binding_v1 SET retirement_token=$1 WHERE slot=1 AND retirement_token IS NULL","UPDATE nofy_runtime_binding_v1 SET retirement_token=? WHERE slot=1 AND retirement_token IS NULL");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_binding_v1 SET retirement_token=$1 ",
+                "WHERE slot=1 AND retirement_token IS NULL",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_binding_v1 SET retirement_token=? ",
+                "WHERE slot=1 AND retirement_token IS NULL",
+            ),
+        );
         if sqlx::query(stmt)
             .bind(&token)
             .execute(&mut *tx)
@@ -423,7 +494,18 @@ impl NetworkRuntimeCore {
             return Err(invalid("foreign retirement authority"));
         }
         let mut tx = self.begin().await?;
-        let stmt=self.query("UPDATE nofy_runtime_binding_v1 SET retirement_token=NULL WHERE slot=1 AND retirement_token=$1","UPDATE nofy_runtime_binding_v1 SET retirement_token=NULL WHERE slot=1 AND retirement_token=?");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_binding_v1 SET ",
+                "retirement_token=NULL WHERE slot=1 AND ",
+                "retirement_token=$1",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_binding_v1 SET ",
+                "retirement_token=NULL WHERE slot=1 AND ",
+                "retirement_token=?",
+            ),
+        );
         if sqlx::query(stmt)
             .bind(&proof.token)
             .execute(&mut *tx)

@@ -184,7 +184,16 @@ impl NetworkRuntimeCore {
             },
         };
         tx.stage_identity("checkpoint", &key, &cp.composition, None)?;
-        let stmt=self.query("INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES($1,$2,0,$3)","INSERT INTO nofy_runtime_checkpoints_v1(key_hash,original_key,revision,payload) VALUES(?,?,0,?)");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,origina",
+                "l_key,revision,payload) VALUES($1,$2,0,$3)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_checkpoints_v1(key_hash,origina",
+                "l_key,revision,payload) VALUES(?,?,0,?)",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(&key))
             .bind(&key)
@@ -221,7 +230,18 @@ impl NetworkRuntimeCore {
             }
             let mut children = Vec::new();
             for parent in layer {
-                let stmt=self.query("SELECT session_id FROM nofy_runtime_sessions_v1 WHERE parent_session_id=$1 ORDER BY session_id COLLATE \"C\" LIMIT 10001","SELECT session_id FROM nofy_runtime_sessions_v1 WHERE BINARY parent_session_id=BINARY ? ORDER BY session_id LIMIT 10001");
+                let stmt = self.query(
+                    concat!(
+                        "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE ",
+                        "parent_session_id=$1 ORDER BY session_id COLLATE \"C\" ",
+                        "LIMIT 10001",
+                    ),
+                    concat!(
+                        "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE ",
+                        "BINARY parent_session_id=BINARY ? ORDER BY session_id ",
+                        "LIMIT 10001",
+                    ),
+                );
                 for child in sqlx::query_scalar::<_, String>(stmt)
                     .bind(&parent)
                     .fetch_all(&mut *tx)

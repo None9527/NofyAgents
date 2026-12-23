@@ -40,7 +40,12 @@ pub(super) fn program_with_model(model: Arc<dyn Model>) -> crate::program::Compi
             })
             .unwrap();
     }
-    let definition=serde_json::from_value(serde_json::json!({"name":"retention-test-agent","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"}})).unwrap();
+    let definition = serde_json::from_value(serde_json::json!({
+        "name": "retention-test-agent",
+        "model": {"id": "model", "version": "1"},
+        "prompt": {"id": "prompt", "version": "1"},
+    }))
+    .unwrap();
     crate::program::CompiledProgram::for_agent(
         &crate::compile::compile_agent(definition, &registry).unwrap(),
     )

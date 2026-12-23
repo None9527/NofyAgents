@@ -104,7 +104,18 @@ async fn verify_address(
     let key = address.key()?;
     let hash = digest_key(&key);
     if create {
-        let stmt=core.query("INSERT INTO nofy_runtime_addresses_v1(address_hash,address_key,root_id) VALUES($1,$2,$3) ON CONFLICT(address_hash) DO NOTHING","INSERT INTO nofy_runtime_addresses_v1(address_hash,address_key,root_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE address_hash=address_hash");
+        let stmt = core.query(
+            concat!(
+                "INSERT INTO nofy_runtime_addresses_v1(address_hash,addre",
+                "ss_key,root_id) VALUES($1,$2,$3) ON ",
+                "CONFLICT(address_hash) DO NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_addresses_v1(address_hash,addre",
+                "ss_key,root_id) VALUES(?,?,?) ON DUPLICATE KEY UPDATE ",
+                "address_hash=address_hash",
+            ),
+        );
         sqlx::query(stmt)
             .bind(&hash)
             .bind(&key)
@@ -113,7 +124,18 @@ async fn verify_address(
             .await
             .map_err(db_error)?;
     }
-    let stmt=core.query("SELECT address_key,root_id FROM nofy_runtime_addresses_v1 WHERE address_hash=$1 FOR UPDATE","SELECT address_key,root_id FROM nofy_runtime_addresses_v1 WHERE address_hash=? FOR UPDATE");
+    let stmt = core.query(
+        concat!(
+            "SELECT address_key,root_id FROM ",
+            "nofy_runtime_addresses_v1 WHERE address_hash=$1 FOR ",
+            "UPDATE",
+        ),
+        concat!(
+            "SELECT address_key,root_id FROM ",
+            "nofy_runtime_addresses_v1 WHERE address_hash=? FOR ",
+            "UPDATE",
+        ),
+    );
     let Some(row) = sqlx::query(stmt)
         .bind(hash)
         .fetch_optional(&mut **tx)
@@ -135,7 +157,18 @@ async fn read_delivery(
     address: &InputAddress,
     id: &str,
 ) -> Result<Option<MailDelivery>, Error> {
-    let stmt=core.query("SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=$1 AND input_hash=$2 FOR UPDATE","SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=? AND input_hash=? FOR UPDATE");
+    let stmt = core.query(
+        concat!(
+            "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+            "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+            "address_hash=$1 AND input_hash=$2 FOR UPDATE",
+        ),
+        concat!(
+            "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+            "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+            "address_hash=? AND input_hash=? FOR UPDATE",
+        ),
+    );
     let row = sqlx::query(stmt)
         .bind(digest_key(&address.key()?))
         .bind(digest_key(id))
@@ -186,9 +219,23 @@ impl MailboxSender for NetworkRuntimeCore {
                 "completed run does not accept in-turn mailbox inputs; submit a new turn",
             ));
         }
-        let stmt=self.query(
-            "SELECT COUNT(*) AS total,CAST(COALESCE(SUM(CASE WHEN status IN('pending','claimed') THEN 1 ELSE 0 END),0) AS BIGINT) AS pending,CAST(COALESCE(SUM(CASE WHEN status IN('pending','claimed') THEN OCTET_LENGTH(payload) ELSE 0 END),0) AS BIGINT) AS bytes FROM nofy_runtime_mailbox_v1 WHERE address_hash=$1",
-            "SELECT COUNT(*) AS total,CAST(COALESCE(SUM(CASE WHEN status IN('pending','claimed') THEN 1 ELSE 0 END),0) AS SIGNED) AS pending,CAST(COALESCE(SUM(CASE WHEN status IN('pending','claimed') THEN OCTET_LENGTH(payload) ELSE 0 END),0) AS SIGNED) AS bytes FROM nofy_runtime_mailbox_v1 WHERE address_hash=?",
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) AS total,CAST(COALESCE(SUM(CASE WHEN ",
+                "status IN('pending','claimed') THEN 1 ELSE 0 END),0) AS ",
+                "BIGINT) AS pending,CAST(COALESCE(SUM(CASE WHEN status ",
+                "IN('pending','claimed') THEN OCTET_LENGTH(payload) ELSE ",
+                "0 END),0) AS BIGINT) AS bytes FROM ",
+                "nofy_runtime_mailbox_v1 WHERE address_hash=$1",
+            ),
+            concat!(
+                "SELECT COUNT(*) AS total,CAST(COALESCE(SUM(CASE WHEN ",
+                "status IN('pending','claimed') THEN 1 ELSE 0 END),0) AS ",
+                "SIGNED) AS pending,CAST(COALESCE(SUM(CASE WHEN status ",
+                "IN('pending','claimed') THEN OCTET_LENGTH(payload) ELSE ",
+                "0 END),0) AS SIGNED) AS bytes FROM ",
+                "nofy_runtime_mailbox_v1 WHERE address_hash=?",
+            ),
         );
         let counts = sqlx::query(stmt)
             .bind(&hash)
@@ -208,9 +255,17 @@ impl MailboxSender for NetworkRuntimeCore {
             return Err(invalid("mailbox capacity exceeded"));
         }
         let sequence = self.checked_sequence(&mut tx, "mail").await?;
-        let stmt=self.query(
-            "INSERT INTO nofy_runtime_mailbox_v1(address_hash,address_key,input_hash,input_id,root_hash,mail_seq,digest,payload,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')",
-            "INSERT INTO nofy_runtime_mailbox_v1(address_hash,address_key,input_hash,input_id,root_hash,mail_seq,digest,payload,status) VALUES(?,?,?,?,?,?,?,?,'pending')",
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_mailbox_v1(address_hash,address",
+                "_key,input_hash,input_id,root_hash,mail_seq,digest,paylo",
+                "ad,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending')",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_mailbox_v1(address_hash,address",
+                "_key,input_hash,input_id,root_hash,mail_seq,digest,paylo",
+                "ad,status) VALUES(?,?,?,?,?,?,?,?,'pending')",
+            ),
         );
         sqlx::query(stmt)
             .bind(hash)
@@ -271,7 +326,18 @@ impl NetworkRuntimeCore {
         }
         let hash = digest_key(&key);
         let cmd_hash = digest_key(command_id);
-        let stmt=self.query("SELECT scope_key,command_id,root_id,kind,address_key,command_seq FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 FOR UPDATE","SELECT scope_key,command_id,root_id,kind,address_key,command_seq FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? FOR UPDATE");
+        let stmt = self.query(
+            concat!(
+                "SELECT scope_key,command_id,root_id,kind,address_key,com",
+                "mand_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND command_hash=$2 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT scope_key,command_id,root_id,kind,address_key,com",
+                "mand_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND command_hash=? FOR UPDATE",
+            ),
+        );
         if let Some(row) = sqlx::query(stmt)
             .bind(&hash)
             .bind(&cmd_hash)
@@ -301,8 +367,14 @@ impl NetworkRuntimeCore {
             return Err(invalid("cannot cancel a completed run"));
         }
         let stmt = self.query(
-            "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind='cancel'",
-            "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind='cancel'",
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND kind='cancel'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND kind='cancel'",
+            ),
         );
         let total: i64 = sqlx::query_scalar(stmt)
             .bind(&hash)
@@ -314,9 +386,20 @@ impl NetworkRuntimeCore {
         }
         let digest = digest_key(&format!("{key}:{command_id}"));
         let sequence = self.checked_sequence(tx, "command").await?;
-        let stmt=self.query(
-            "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,address_hash,address_key,acknowledged,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,'cancel',$8,$9,0,$10,'{}')",
-            "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,address_hash,address_key,acknowledged,digest,payload) VALUES(?,?,?,?,?,?,?,'cancel',?,?,0,?,'{}')",
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,address_hash,address_key,acknowledged,digest,payloa",
+                "d) VALUES($1,$2,$3,$4,$5,$6,$7,'cancel',$8,$9,0,$10,'{}'",
+                ")",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,address_hash,address_key,acknowledged,digest,payloa",
+                "d) VALUES(?,?,?,?,?,?,?,'cancel',?,?,0,?,'{}')",
+            ),
         );
         sqlx::query(stmt)
             .bind(&hash)
@@ -350,7 +433,22 @@ impl NetworkRuntimeCore {
         reason: &str,
         now: u64,
     ) -> Result<u64, Error> {
-        let stmt=self.query("SELECT address_hash,address_key,input_hash,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE root_hash=$1 AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 FOR UPDATE","SELECT address_hash,address_key,input_hash,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE root_hash=? AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 FOR UPDATE");
+        let stmt = self.query(
+            concat!(
+                "SELECT address_hash,address_key,input_hash,input_id,mail",
+                "_seq,digest,payload,status,reason FROM ",
+                "nofy_runtime_mailbox_v1 WHERE root_hash=$1 AND status ",
+                "IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 ",
+                "FOR UPDATE",
+            ),
+            concat!(
+                "SELECT address_hash,address_key,input_hash,input_id,mail",
+                "_seq,digest,payload,status,reason FROM ",
+                "nofy_runtime_mailbox_v1 WHERE root_hash=? AND status ",
+                "IN('pending','claimed') ORDER BY mail_seq LIMIT 32769 ",
+                "FOR UPDATE",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(root))
             .fetch_all(&mut **tx)
@@ -376,7 +474,18 @@ impl NetworkRuntimeCore {
             let d = decode_delivery(&row, addr, Some(&e.input_id))?;
             let seq =
                 i64::try_from(d.sequence).map_err(|_| invalid("input sequence out of range"))?;
-            let stmt=self.query("UPDATE nofy_runtime_mailbox_v1 SET status='rejected',reason=$1 WHERE mail_seq=$2 AND status IN('pending','claimed')","UPDATE nofy_runtime_mailbox_v1 SET status='rejected',reason=? WHERE mail_seq=? AND status IN('pending','claimed')");
+            let stmt = self.query(
+                concat!(
+                    "UPDATE nofy_runtime_mailbox_v1 SET ",
+                    "status='rejected',reason=$1 WHERE mail_seq=$2 AND ",
+                    "status IN('pending','claimed')",
+                ),
+                concat!(
+                    "UPDATE nofy_runtime_mailbox_v1 SET ",
+                    "status='rejected',reason=? WHERE mail_seq=? AND status ",
+                    "IN('pending','claimed')",
+                ),
+            );
             let changed = sqlx::query(stmt)
                 .bind(reason)
                 .bind(seq)
@@ -437,9 +546,19 @@ impl InputInbox for NetworkFencedState {
         }
         let key = address.key()?;
         let hash = digest_key(&key);
-        let stmt=self.core.query(
-            "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=$1 AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 1025 FOR UPDATE",
-            "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=? AND status IN('pending','claimed') ORDER BY mail_seq LIMIT 1025 FOR UPDATE",
+        let stmt = self.core.query(
+            concat!(
+                "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+                "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+                "address_hash=$1 AND status IN('pending','claimed') ",
+                "ORDER BY mail_seq LIMIT 1025 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+                "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+                "address_hash=? AND status IN('pending','claimed') ORDER ",
+                "BY mail_seq LIMIT 1025 FOR UPDATE",
+            ),
         );
         let rows = sqlx::query(stmt)
             .bind(&hash)
@@ -454,7 +573,16 @@ impl InputInbox for NetworkFencedState {
             let mut current = decode_delivery(&row, address, None)?;
             let candidate = current.envelope.input.kind();
             if candidate == kind {
-                let stmt=self.core.query("UPDATE nofy_runtime_mailbox_v1 SET status='claimed' WHERE address_hash=$1 AND mail_seq=$2","UPDATE nofy_runtime_mailbox_v1 SET status='claimed' WHERE address_hash=? AND mail_seq=?");
+                let stmt = self.core.query(
+                    concat!(
+                        "UPDATE nofy_runtime_mailbox_v1 SET status='claimed' ",
+                        "WHERE address_hash=$1 AND mail_seq=$2",
+                    ),
+                    concat!(
+                        "UPDATE nofy_runtime_mailbox_v1 SET status='claimed' ",
+                        "WHERE address_hash=? AND mail_seq=?",
+                    ),
+                );
                 let seq = i64::try_from(current.sequence)
                     .map_err(|_| invalid("mailbox sequence out of range"))?;
                 sqlx::query(stmt)
@@ -512,7 +640,16 @@ impl InputInbox for NetworkFencedState {
         } else {
             "delivered"
         };
-        let stmt=self.core.query("UPDATE nofy_runtime_mailbox_v1 SET status=$1,reason=$2 WHERE address_hash=$3 AND mail_seq=$4","UPDATE nofy_runtime_mailbox_v1 SET status=?,reason=? WHERE address_hash=? AND mail_seq=?");
+        let stmt = self.core.query(
+            concat!(
+                "UPDATE nofy_runtime_mailbox_v1 SET status=$1,reason=$2 ",
+                "WHERE address_hash=$3 AND mail_seq=$4",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_mailbox_v1 SET status=?,reason=? ",
+                "WHERE address_hash=? AND mail_seq=?",
+            ),
+        );
         let sequence =
             i64::try_from(old.sequence).map_err(|_| invalid("mailbox sequence out of range"))?;
         let changed = sqlx::query(stmt)
@@ -537,7 +674,20 @@ impl InputInbox for NetworkFencedState {
             return Ok(None);
         }
         let key = address.key()?;
-        let stmt=self.core.query("SELECT command_seq,address_key FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=$1 AND acknowledged=0 ORDER BY command_seq DESC LIMIT 1 FOR UPDATE","SELECT command_seq,address_key FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=? AND acknowledged=0 ORDER BY command_seq DESC LIMIT 1 FOR UPDATE");
+        let stmt = self.core.query(
+            concat!(
+                "SELECT command_seq,address_key FROM ",
+                "nofy_runtime_commands_v1 WHERE kind='cancel' AND ",
+                "address_hash=$1 AND acknowledged=0 ORDER BY command_seq ",
+                "DESC LIMIT 1 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT command_seq,address_key FROM ",
+                "nofy_runtime_commands_v1 WHERE kind='cancel' AND ",
+                "address_hash=? AND acknowledged=0 ORDER BY command_seq ",
+                "DESC LIMIT 1 FOR UPDATE",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(&key))
             .fetch_optional(&mut *tx)
@@ -566,7 +716,18 @@ impl InputInbox for NetworkFencedState {
         }
         let key = address.key()?;
         let hash = digest_key(&key);
-        let stmt=self.core.query("SELECT address_key FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=$1 AND command_seq=$2 FOR UPDATE","SELECT address_key FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=? AND command_seq=? FOR UPDATE");
+        let stmt = self.core.query(
+            concat!(
+                "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                "kind='cancel' AND address_hash=$1 AND command_seq=$2 ",
+                "FOR UPDATE",
+            ),
+            concat!(
+                "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                "kind='cancel' AND address_hash=? AND command_seq=? FOR ",
+                "UPDATE",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(&hash)
             .bind(through)
@@ -578,7 +739,18 @@ impl InputInbox for NetworkFencedState {
         if original.as_deref() != Some(&key) {
             return Err(invalid("cancel recipient identity changed"));
         }
-        let stmt=self.core.query("UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=$1 AND command_seq<=$2 AND acknowledged=0","UPDATE nofy_runtime_commands_v1 SET acknowledged=1 WHERE kind='cancel' AND address_hash=? AND command_seq<=? AND acknowledged=0");
+        let stmt = self.core.query(
+            concat!(
+                "UPDATE nofy_runtime_commands_v1 SET acknowledged=1 ",
+                "WHERE kind='cancel' AND address_hash=$1 AND ",
+                "command_seq<=$2 AND acknowledged=0",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_commands_v1 SET acknowledged=1 ",
+                "WHERE kind='cancel' AND address_hash=? AND ",
+                "command_seq<=? AND acknowledged=0",
+            ),
+        );
         let changed = sqlx::query(stmt)
             .bind(hash)
             .bind(through)

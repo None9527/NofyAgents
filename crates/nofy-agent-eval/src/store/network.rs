@@ -129,10 +129,16 @@ impl NetworkEvalBackend {
         }
         let init = match self.dialect {
             NetworkDialect::Postgres => {
-                "INSERT INTO nofy_eval_store_v1(slot, version, identity) VALUES (1, 1, $1) ON CONFLICT(slot) DO NOTHING"
+                concat!(
+                    "INSERT INTO nofy_eval_store_v1(slot, version, identity) ",
+                    "VALUES (1, 1, $1) ON CONFLICT(slot) DO NOTHING",
+                )
             }
             NetworkDialect::MySql => {
-                "INSERT INTO nofy_eval_store_v1(slot, version, identity) VALUES (1, 1, ?) ON DUPLICATE KEY UPDATE slot = slot"
+                concat!(
+                    "INSERT INTO nofy_eval_store_v1(slot, version, identity) ",
+                    "VALUES (1, 1, ?) ON DUPLICATE KEY UPDATE slot = slot",
+                )
             }
         };
         sqlx::query(init)
@@ -249,7 +255,10 @@ impl NetworkEvalBackend {
         };
         let stmt = self.sql(
             "INSERT INTO nofy_eval_runs_v1 (id,status,created_ms,payload) VALUES (?,?,?,?)",
-            "INSERT INTO nofy_eval_runs_v1 (id,status,created_ms,payload) VALUES ($1,$2,$3,$4)",
+            concat!(
+                "INSERT INTO nofy_eval_runs_v1 ",
+                "(id,status,created_ms,payload) VALUES ($1,$2,$3,$4)",
+            ),
         );
         sqlx::query(stmt)
             .bind(&record.eval_id)
@@ -281,7 +290,14 @@ impl NetworkEvalBackend {
         Ok(())
     }
     async fn gate_capacity(&self, tx: &mut Transaction<'_, Any>) -> Result<()> {
-        let row = sqlx::query("SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE state IN ('candidate','evaluating','promoting','guard_check','rolling_back')").fetch_one(&mut **tx).await.map_err(db_error)?;
+        let row = sqlx::query(concat!(
+            "SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE state IN ",
+            "('candidate','evaluating','promoting','guard_check','rol",
+            "ling_back')",
+        ))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
         if row.try_get::<i64, _>(0).map_err(db_error)? >= MAX_ACTIVE_GATES as i64 {
             return Err(EvalError::Unavailable(format!(
                 "promotion gate queue capacity exceeded (max {MAX_ACTIVE_GATES} active)"
@@ -324,7 +340,18 @@ impl NetworkEvalBackend {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        let stmt = self.sql("INSERT INTO nofy_eval_gates_v1 (id,state,eval_id,owns_eval,abort_requested,created_ms,payload) VALUES (?,?,?,?,?,?,?)","INSERT INTO nofy_eval_gates_v1 (id,state,eval_id,owns_eval,abort_requested,created_ms,payload) VALUES ($1,$2,$3,$4,$5,$6,$7)");
+        let stmt = self.sql(
+            concat!(
+                "INSERT INTO nofy_eval_gates_v1 ",
+                "(id,state,eval_id,owns_eval,abort_requested,created_ms,p",
+                "ayload) VALUES (?,?,?,?,?,?,?)",
+            ),
+            concat!(
+                "INSERT INTO nofy_eval_gates_v1 ",
+                "(id,state,eval_id,owns_eval,abort_requested,created_ms,p",
+                "ayload) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            ),
+        );
         sqlx::query(stmt)
             .bind(&record.gate_id)
             .bind(state.as_str())
@@ -346,7 +373,10 @@ impl NetworkEvalBackend {
         record.updated_at_ms = now_ms();
         let stmt = self.sql(
             "UPDATE nofy_eval_gates_v1 SET state=?,abort_requested=?,payload=? WHERE id=?",
-            "UPDATE nofy_eval_gates_v1 SET state=$1,abort_requested=$2,payload=$3 WHERE id=$4",
+            concat!(
+                "UPDATE nofy_eval_gates_v1 SET ",
+                "state=$1,abort_requested=$2,payload=$3 WHERE id=$4",
+            ),
         );
         sqlx::query(stmt)
             .bind(record.state.as_str())
@@ -410,7 +440,17 @@ impl EvalPersistence for NetworkEvalBackend {
             .transpose()
     }
     async fn list_pending_evals(&self) -> Result<Vec<EvalRunRecord>> {
-        let rows = sqlx::query("SELECT r.payload FROM nofy_eval_runs_v1 r WHERE r.status IN ('queued','evaluating') AND NOT EXISTS (SELECT 1 FROM nofy_eval_gates_v1 g WHERE g.eval_id=r.id AND g.owns_eval=1 AND g.state IN ('candidate','evaluating','promoting','guard_check','rolling_back')) ORDER BY r.created_ms,r.id LIMIT 16").fetch_all(&self.pool).await.map_err(db_error)?;
+        let rows = sqlx::query(concat!(
+            "SELECT r.payload FROM nofy_eval_runs_v1 r WHERE ",
+            "r.status IN ('queued','evaluating') AND NOT EXISTS ",
+            "(SELECT 1 FROM nofy_eval_gates_v1 g WHERE ",
+            "g.eval_id=r.id AND g.owns_eval=1 AND g.state IN ",
+            "('candidate','evaluating','promoting','guard_check','rol",
+            "ling_back')) ORDER BY r.created_ms,r.id LIMIT 16",
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
         rows.into_iter()
             .map(|r| decode(&r.try_get::<String, _>(0).map_err(db_error)?))
             .collect()
@@ -465,10 +505,21 @@ impl EvalPersistence for NetworkEvalBackend {
         let class = classification.map(|c| c.as_str().to_owned());
         let upsert = match self.dialect {
             NetworkDialect::Postgres => {
-                "INSERT INTO nofy_eval_cases_v1 (eval_id,case_id,arm,classification,payload) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (eval_id,case_id,arm) DO UPDATE SET classification=excluded.classification,payload=excluded.payload"
+                concat!(
+                    "INSERT INTO nofy_eval_cases_v1 ",
+                    "(eval_id,case_id,arm,classification,payload) VALUES ",
+                    "($1,$2,$3,$4,$5) ON CONFLICT (eval_id,case_id,arm) DO ",
+                    "UPDATE SET classification=excluded.classification,payloa",
+                    "d=excluded.payload",
+                )
             }
             NetworkDialect::MySql => {
-                "INSERT INTO nofy_eval_cases_v1 (eval_id,case_id,arm,classification,payload) VALUES (?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE classification=new.classification,payload=new.payload"
+                concat!(
+                    "INSERT INTO nofy_eval_cases_v1 ",
+                    "(eval_id,case_id,arm,classification,payload) VALUES ",
+                    "(?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE ",
+                    "classification=new.classification,payload=new.payload",
+                )
             }
         };
         let mut tx = self.write().await?;
@@ -536,10 +587,22 @@ impl EvalPersistence for NetworkEvalBackend {
     ) -> Result<()> {
         let upsert = match self.dialect {
             NetworkDialect::Postgres => {
-                "INSERT INTO nofy_eval_cache_v1 (id,baseline_release,program,suite_digest,fixture_digest,model_identity,created_ms,payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,created_ms=excluded.created_ms"
+                concat!(
+                    "INSERT INTO nofy_eval_cache_v1 ",
+                    "(id,baseline_release,program,suite_digest,fixture_digest",
+                    ",model_identity,created_ms,payload) VALUES ",
+                    "($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET ",
+                    "payload=excluded.payload,created_ms=excluded.created_ms",
+                )
             }
             NetworkDialect::MySql => {
-                "INSERT INTO nofy_eval_cache_v1 (id,baseline_release,program,suite_digest,fixture_digest,model_identity,created_ms,payload) VALUES (?,?,?,?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE payload=new.payload,created_ms=new.created_ms"
+                concat!(
+                    "INSERT INTO nofy_eval_cache_v1 ",
+                    "(id,baseline_release,program,suite_digest,fixture_digest",
+                    ",model_identity,created_ms,payload) VALUES ",
+                    "(?,?,?,?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE ",
+                    "payload=new.payload,created_ms=new.created_ms",
+                )
             }
         };
         let mut tx = self.write().await?;
@@ -665,7 +728,16 @@ impl EvalPersistence for NetworkEvalBackend {
             .transpose()
     }
     async fn has_aborted_gate_for_eval(&self, eval_id: &str) -> Result<bool> {
-        let stmt=self.sql("SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE eval_id=? AND owns_eval=1 AND abort_requested=1","SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE eval_id=$1 AND owns_eval=1 AND abort_requested=1");
+        let stmt = self.sql(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE eval_id=? ",
+                "AND owns_eval=1 AND abort_requested=1",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_eval_gates_v1 WHERE ",
+                "eval_id=$1 AND owns_eval=1 AND abort_requested=1",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(eval_id)
             .fetch_one(&self.pool)
@@ -674,7 +746,14 @@ impl EvalPersistence for NetworkEvalBackend {
         Ok(row.try_get::<i64, _>(0).map_err(db_error)? > 0)
     }
     async fn list_active_gates(&self) -> Result<Vec<PromotionGateRecord>> {
-        let rows=sqlx::query("SELECT payload FROM nofy_eval_gates_v1 WHERE state IN ('candidate','evaluating','promoting','guard_check','rolling_back') ORDER BY created_ms,id LIMIT 16").fetch_all(&self.pool).await.map_err(db_error)?;
+        let rows = sqlx::query(concat!(
+            "SELECT payload FROM nofy_eval_gates_v1 WHERE state IN ",
+            "('candidate','evaluating','promoting','guard_check','rol",
+            "ling_back') ORDER BY created_ms,id LIMIT 16",
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
         rows.into_iter()
             .map(|r| decode(&r.try_get::<String, _>(0).map_err(db_error)?))
             .collect()

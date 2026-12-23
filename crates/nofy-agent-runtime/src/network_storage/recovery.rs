@@ -24,7 +24,18 @@ impl NetworkRuntimeCore {
         root: &str,
         key: &str,
     ) -> Result<Option<EvidenceRow>, Error> {
-        let stmt=self.query("SELECT original_key,root_hash,root_id,child_hash,child_id,call_id,digest,payload,rejection FROM nofy_runtime_reconciliations_v1 WHERE key_hash=$1","SELECT original_key,root_hash,root_id,child_hash,child_id,call_id,digest,payload,rejection FROM nofy_runtime_reconciliations_v1 WHERE key_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,root_hash,root_id,child_hash,child_i",
+                "d,call_id,digest,payload,rejection FROM ",
+                "nofy_runtime_reconciliations_v1 WHERE key_hash=$1",
+            ),
+            concat!(
+                "SELECT original_key,root_hash,root_id,child_hash,child_i",
+                "d,call_id,digest,payload,rejection FROM ",
+                "nofy_runtime_reconciliations_v1 WHERE key_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(key))
             .fetch_optional(&mut **tx)
@@ -390,7 +401,18 @@ impl NetworkRuntimeCore {
                 thread_id: thread,
                 composition,
             };
-            let stmt=self.query("INSERT INTO nofy_runtime_reconciliations_v1(key_hash,original_key,root_hash,root_id,child_hash,child_id,call_id,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)","INSERT INTO nofy_runtime_reconciliations_v1(key_hash,original_key,root_hash,root_id,child_hash,child_id,call_id,digest,payload) VALUES(?,?,?,?,?,?,?,?,?)");
+            let stmt = self.query(
+                concat!(
+                    "INSERT INTO nofy_runtime_reconciliations_v1(key_hash,ori",
+                    "ginal_key,root_hash,root_id,child_hash,child_id,call_id,",
+                    "digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_reconciliations_v1(key_hash,ori",
+                    "ginal_key,root_hash,root_id,child_hash,child_id,call_id,",
+                    "digest,payload) VALUES(?,?,?,?,?,?,?,?,?)",
+                ),
+            );
             sqlx::query(stmt)
                 .bind(digest_key(&key))
                 .bind(&key)
@@ -437,7 +459,16 @@ impl NetworkRuntimeCore {
         self.tool_evidence_in_tx(&mut tx, root, key)
             .await?
             .ok_or_else(|| invalid("reconciliation receipt missing"))?;
-        let stmt=self.query("UPDATE nofy_runtime_reconciliations_v1 SET rejection=$1 WHERE key_hash=$2 AND root_hash=$3","UPDATE nofy_runtime_reconciliations_v1 SET rejection=? WHERE key_hash=? AND root_hash=?");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_reconciliations_v1 SET rejection=$1 ",
+                "WHERE key_hash=$2 AND root_hash=$3",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_reconciliations_v1 SET rejection=? ",
+                "WHERE key_hash=? AND root_hash=?",
+            ),
+        );
         sqlx::query(stmt)
             .bind(reason.chars().take(1024).collect::<String>())
             .bind(digest_key(key))
@@ -458,7 +489,18 @@ impl NetworkRuntimeCore {
         self.check_root(&mut tx, proof, &address.root_run_id)
             .await?;
         let key = address.key()?;
-        let stmt=self.query("SELECT address_key,root_id FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=$1 AND command_seq=$2 AND acknowledged=0","SELECT address_key,root_id FROM nofy_runtime_commands_v1 WHERE kind='cancel' AND address_hash=? AND command_seq=? AND acknowledged=0");
+        let stmt = self.query(
+            concat!(
+                "SELECT address_key,root_id FROM ",
+                "nofy_runtime_commands_v1 WHERE kind='cancel' AND ",
+                "address_hash=$1 AND command_seq=$2 AND acknowledged=0",
+            ),
+            concat!(
+                "SELECT address_key,root_id FROM ",
+                "nofy_runtime_commands_v1 WHERE kind='cancel' AND ",
+                "address_hash=? AND command_seq=? AND acknowledged=0",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(&key))
             .bind(i64::try_from(through).map_err(|_| invalid("invalid cancel cursor"))?)
@@ -558,7 +600,22 @@ impl NetworkRuntimeCore {
                 .await?
                 .ok_or_else(|| invalid("recovery root thread missing"))?;
         }
-        let stmt=self.query("SELECT child_id FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' AND COALESCE(kind,'agent') IN('agent','tool_program') AND child_id COLLATE \"C\">$2 ORDER BY child_id COLLATE \"C\" LIMIT $3","SELECT child_id FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' AND COALESCE(kind,'agent') IN('agent','tool_program') AND BINARY child_id>BINARY ? ORDER BY BINARY child_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT child_id FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=$1 AND mode='attached' AND ",
+                "COALESCE(kind,'agent') IN('agent','tool_program') AND ",
+                "child_id COLLATE \"C\">$2 ORDER BY child_id COLLATE ",
+                "\"C\" LIMIT $3",
+            ),
+            concat!(
+                "SELECT child_id FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=? AND mode='attached' AND ",
+                "COALESCE(kind,'agent') IN('agent','tool_program') AND ",
+                "BINARY child_id>BINARY ? ORDER BY BINARY child_id LIMIT ",
+                "?",
+            ),
+        );
         let ids = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(root))
             .bind(after.unwrap_or_default())

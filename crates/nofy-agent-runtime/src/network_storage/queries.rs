@@ -33,7 +33,26 @@ impl NetworkRuntimeCore {
         let mut result = vec![];
         loop {
             let mut tx = self.begin().await?;
-            let stmt=self.query("SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j WHERE j.managed_payload IS NOT NULL AND j.job_seq>$1 AND j.status IN('queued','running','waiting') AND NOT EXISTS(SELECT 1 FROM nofy_runtime_jobs_v1 p WHERE p.thread_hash=j.thread_hash AND p.job_seq<j.job_seq AND p.status NOT IN('closed','cancelled','abandoned')) ORDER BY j.job_seq LIMIT 256","SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j WHERE j.managed_payload IS NOT NULL AND j.job_seq>? AND j.status IN('queued','running','waiting') AND NOT EXISTS(SELECT 1 FROM nofy_runtime_jobs_v1 p WHERE p.thread_hash=j.thread_hash AND p.job_seq<j.job_seq AND p.status NOT IN('closed','cancelled','abandoned')) ORDER BY j.job_seq LIMIT 256");
+            let stmt = self.query(
+                concat!(
+                    "SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j ",
+                    "WHERE j.managed_payload IS NOT NULL AND j.job_seq>$1 ",
+                    "AND j.status IN('queued','running','waiting') AND NOT ",
+                    "EXISTS(SELECT 1 FROM nofy_runtime_jobs_v1 p WHERE ",
+                    "p.thread_hash=j.thread_hash AND p.job_seq<j.job_seq AND ",
+                    "p.status NOT IN('closed','cancelled','abandoned')) ",
+                    "ORDER BY j.job_seq LIMIT 256",
+                ),
+                concat!(
+                    "SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j ",
+                    "WHERE j.managed_payload IS NOT NULL AND j.job_seq>? AND ",
+                    "j.status IN('queued','running','waiting') AND NOT ",
+                    "EXISTS(SELECT 1 FROM nofy_runtime_jobs_v1 p WHERE ",
+                    "p.thread_hash=j.thread_hash AND p.job_seq<j.job_seq AND ",
+                    "p.status NOT IN('closed','cancelled','abandoned')) ",
+                    "ORDER BY j.job_seq LIMIT 256",
+                ),
+            );
             let rows = sqlx::query(stmt)
                 .bind(after)
                 .fetch_all(&mut *tx)
@@ -95,9 +114,39 @@ impl NetworkRuntimeCore {
     pub async fn execution_status(&self, run: &str) -> Result<Value, Error> {
         crate::system::bounded_name(run)?;
         let mut tx = self.begin().await?;
-        let stmt=self.query(
-            "SELECT payload::jsonb->>'run_id' AS owner,payload::jsonb->>'status' AS status,LEFT(payload::jsonb->>'error',4096) AS error_preview,CAST(OCTET_LENGTH(payload::jsonb->>'error') AS BIGINT) AS error_bytes,LEFT(payload::jsonb #>> '{outcome,Completed,output}',4096) AS output_preview,CAST(OCTET_LENGTH(payload::jsonb #>> '{outcome,Completed,output}') AS BIGINT) AS output_bytes,(payload::jsonb->'model_failure')::text AS model_failure FROM nofy_runtime_runs_v1 WHERE run_hash=$1",
-            "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.run_id')) AS owner,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) AS status,CASE WHEN JSON_TYPE(JSON_EXTRACT(payload,'$.error'))='NULL' THEN NULL ELSE LEFT(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.error')),4096) END AS error_preview,CASE WHEN JSON_TYPE(JSON_EXTRACT(payload,'$.error'))='NULL' THEN NULL ELSE CAST(OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.error'))) AS SIGNED) END AS error_bytes,LEFT(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.outcome.Completed.output')),4096) AS output_preview,CAST(OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.outcome.Completed.output'))) AS SIGNED) AS output_bytes,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.model_failure')) AS model_failure FROM nofy_runtime_runs_v1 WHERE run_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT payload::jsonb->>'run_id' AS ",
+                "owner,payload::jsonb->>'status' AS ",
+                "status,LEFT(payload::jsonb->>'error',4096) AS ",
+                "error_preview,CAST(OCTET_LENGTH(payload::jsonb->>'error'",
+                ") AS BIGINT) AS error_bytes,LEFT(payload::jsonb #>> ",
+                "'{outcome,Completed,output}',4096) AS ",
+                "output_preview,CAST(OCTET_LENGTH(payload::jsonb #>> ",
+                "'{outcome,Completed,output}') AS BIGINT) AS ",
+                "output_bytes,(payload::jsonb->'model_failure')::text AS ",
+                "model_failure FROM nofy_runtime_runs_v1 WHERE ",
+                "run_hash=$1",
+            ),
+            concat!(
+                "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.run_id')) ",
+                "AS owner,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) ",
+                "AS status,CASE WHEN JSON_TYPE(JSON_EXTRACT(payload,'$.er",
+                "ror'))='NULL' THEN NULL ELSE ",
+                "LEFT(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.error')),4096)",
+                " END AS error_preview,CASE WHEN ",
+                "JSON_TYPE(JSON_EXTRACT(payload,'$.error'))='NULL' THEN ",
+                "NULL ELSE CAST(OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(pa",
+                "yload,'$.error'))) AS SIGNED) END AS ",
+                "error_bytes,LEFT(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.ou",
+                "tcome.Completed.output')),4096) AS ",
+                "output_preview,CAST(OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRA",
+                "CT(payload,'$.outcome.Completed.output'))) AS SIGNED) ",
+                "AS output_bytes,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.mod",
+                "el_failure')) AS model_failure FROM ",
+                "nofy_runtime_runs_v1 WHERE run_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(run))
             .fetch_optional(&mut *tx)
@@ -130,7 +179,19 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        let stmt=self.query("SELECT payload::jsonb->>'status' AS status,COUNT(*) AS n FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' GROUP BY payload::jsonb->>'status'","SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) AS status,COUNT(*) AS n FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' GROUP BY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status'))");
+        let stmt = self.query(
+            concat!(
+                "SELECT payload::jsonb->>'status' AS status,COUNT(*) AS ",
+                "n FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND ",
+                "mode='attached' GROUP BY payload::jsonb->>'status'",
+            ),
+            concat!(
+                "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) ",
+                "AS status,COUNT(*) AS n FROM nofy_runtime_children_v1 ",
+                "WHERE root_hash=? AND mode='attached' GROUP BY ",
+                "JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status'))",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(run))
             .fetch_all(&mut *tx)
@@ -263,7 +324,18 @@ impl NetworkRuntimeCore {
         {
             compositions.insert(row.record.composition);
         }
-        let stmt=self.query("SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE child_hash=$1 AND mode='attached' LIMIT 257","SELECT root_id,child_id,kind,payload FROM nofy_runtime_children_v1 WHERE child_hash=? AND mode='attached' LIMIT 257");
+        let stmt = self.query(
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE child_hash=$1 AND ",
+                "mode='attached' LIMIT 257",
+            ),
+            concat!(
+                "SELECT root_id,child_id,kind,payload FROM ",
+                "nofy_runtime_children_v1 WHERE child_hash=? AND ",
+                "mode='attached' LIMIT 257",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(run))
             .fetch_all(&mut **tx)

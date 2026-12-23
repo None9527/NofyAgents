@@ -108,7 +108,16 @@ impl NetworkRuntimeCore {
     }
     async fn hook_index(&self, tx: &mut NativeTransaction<'_>, frame: &Frame) -> Result<(), Error> {
         let intent = &frame.intent;
-        let stmt=self.query("SELECT root_id,root_hash,checkpoint_key,intent_digest FROM nofy_runtime_hook_effects_v1 WHERE effect_id=$1","SELECT root_id,root_hash,checkpoint_key,intent_digest FROM nofy_runtime_hook_effects_v1 WHERE effect_id=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT root_id,root_hash,checkpoint_key,intent_digest ",
+                "FROM nofy_runtime_hook_effects_v1 WHERE effect_id=$1",
+            ),
+            concat!(
+                "SELECT root_id,root_hash,checkpoint_key,intent_digest ",
+                "FROM nofy_runtime_hook_effects_v1 WHERE effect_id=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(&intent.id)
             .fetch_optional(&mut **tx)
@@ -154,7 +163,18 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let key = frame::effect_key(&frame.intent.id);
         if old.is_none() {
-            let stmt=self.query("INSERT INTO nofy_runtime_hook_effects_v1(effect_id,root_hash,root_id,checkpoint_key,intent_digest) VALUES($1,$2,$3,$4,$5)","INSERT INTO nofy_runtime_hook_effects_v1(effect_id,root_hash,root_id,checkpoint_key,intent_digest) VALUES(?,?,?,?,?)");
+            let stmt = self.query(
+                concat!(
+                    "INSERT INTO nofy_runtime_hook_effects_v1(effect_id,root_",
+                    "hash,root_id,checkpoint_key,intent_digest) ",
+                    "VALUES($1,$2,$3,$4,$5)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_hook_effects_v1(effect_id,root_",
+                    "hash,root_id,checkpoint_key,intent_digest) ",
+                    "VALUES(?,?,?,?,?)",
+                ),
+            );
             sqlx::query(stmt)
                 .bind(&frame.intent.id)
                 .bind(digest_key(&frame.intent.root))

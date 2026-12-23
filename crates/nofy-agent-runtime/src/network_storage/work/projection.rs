@@ -84,7 +84,18 @@ impl NetworkRuntimeCore {
             return Ok(false);
         };
         let key = address.key()?;
-        let stmt=self.query("SELECT address_key FROM nofy_runtime_commands_v1 WHERE address_hash=$1 AND kind='cancel' AND acknowledged=0 LIMIT 1","SELECT address_key FROM nofy_runtime_commands_v1 WHERE address_hash=? AND kind='cancel' AND acknowledged=0 LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                "address_hash=$1 AND kind='cancel' AND acknowledged=0 ",
+                "LIMIT 1",
+            ),
+            concat!(
+                "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                "address_hash=? AND kind='cancel' AND acknowledged=0 ",
+                "LIMIT 1",
+            ),
+        );
         if let Some(row) = sqlx::query(stmt)
             .bind(digest_key(&key))
             .fetch_optional(&mut **tx)
@@ -162,7 +173,18 @@ impl NetworkRuntimeCore {
             && self
                 .pending_work_cancel(tx, &node.root_run_id, &node.run_id)
                 .await?;
-        let stmt=self.query("SELECT MAX(change_seq) FROM nofy_runtime_work_changes_v1 WHERE root_hash=$1 AND run_hash=$2","SELECT MAX(change_seq) FROM nofy_runtime_work_changes_v1 WHERE root_hash=? AND run_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT MAX(change_seq) FROM ",
+                "nofy_runtime_work_changes_v1 WHERE root_hash=$1 AND ",
+                "run_hash=$2",
+            ),
+            concat!(
+                "SELECT MAX(change_seq) FROM ",
+                "nofy_runtime_work_changes_v1 WHERE root_hash=? AND ",
+                "run_hash=?",
+            ),
+        );
         let change = sqlx::query_scalar::<_, Option<i64>>(stmt)
             .bind(digest_key(&node.root_run_id))
             .bind(digest_key(&node.run_id))
@@ -326,7 +348,18 @@ impl NetworkRuntimeCore {
             tx.commit().await?;
             return Ok(Some(root));
         }
-        let stmt=self.query("SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE child_hash=$1 AND mode='attached' LIMIT 2","SELECT root_id,child_id,payload FROM nofy_runtime_children_v1 WHERE child_hash=? AND mode='attached' LIMIT 2");
+        let stmt = self.query(
+            concat!(
+                "SELECT root_id,child_id,payload FROM ",
+                "nofy_runtime_children_v1 WHERE child_hash=$1 AND ",
+                "mode='attached' LIMIT 2",
+            ),
+            concat!(
+                "SELECT root_id,child_id,payload FROM ",
+                "nofy_runtime_children_v1 WHERE child_hash=? AND ",
+                "mode='attached' LIMIT 2",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(id))
             .fetch_all(&mut *tx)
@@ -373,7 +406,18 @@ impl NetworkRuntimeCore {
             .root_work_node(&mut tx, root)
             .await?
             .ok_or_else(|| invalid("work root disappeared"))?;
-        let stmt=self.query("SELECT child_id FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' AND child_id COLLATE \"C\">$2 ORDER BY child_id COLLATE \"C\" LIMIT $3","SELECT child_id FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' AND BINARY child_id>BINARY ? ORDER BY BINARY child_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT child_id FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=$1 AND mode='attached' AND child_id COLLATE ",
+                "\"C\">$2 ORDER BY child_id COLLATE \"C\" LIMIT $3",
+            ),
+            concat!(
+                "SELECT child_id FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=? AND mode='attached' AND BINARY ",
+                "child_id>BINARY ? ORDER BY BINARY child_id LIMIT ?",
+            ),
+        );
         let ids = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(root))
             .bind(after)
@@ -417,7 +461,25 @@ impl NetworkRuntimeCore {
         // Read the watermark before selecting a page. Any change after it
         // remains visible to the caller's next wait, even if reflected here.
         let watermark = self.work_watermark(&mut tx).await?;
-        let stmt=self.query("SELECT run_id FROM (SELECT run_id FROM nofy_runtime_session_turns_v1 WHERE session_hash=$1 AND run_id COLLATE \"C\">$2 UNION ALL SELECT child_id AS run_id FROM nofy_runtime_children_v1 WHERE session_hash=$1 AND mode='background' AND child_id COLLATE \"C\">$2) x ORDER BY run_id COLLATE \"C\" LIMIT $3","SELECT run_id FROM (SELECT run_id FROM nofy_runtime_session_turns_v1 WHERE session_hash=? AND BINARY run_id>BINARY ? UNION ALL SELECT child_id AS run_id FROM nofy_runtime_children_v1 WHERE session_hash=? AND mode='background' AND BINARY child_id>BINARY ?) x ORDER BY BINARY run_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id FROM (SELECT run_id FROM ",
+                "nofy_runtime_session_turns_v1 WHERE session_hash=$1 AND ",
+                "run_id COLLATE \"C\">$2 UNION ALL SELECT child_id AS ",
+                "run_id FROM nofy_runtime_children_v1 WHERE ",
+                "session_hash=$1 AND mode='background' AND child_id ",
+                "COLLATE \"C\">$2) x ORDER BY run_id COLLATE \"C\" LIMIT ",
+                "$3",
+            ),
+            concat!(
+                "SELECT run_id FROM (SELECT run_id FROM ",
+                "nofy_runtime_session_turns_v1 WHERE session_hash=? AND ",
+                "BINARY run_id>BINARY ? UNION ALL SELECT child_id AS ",
+                "run_id FROM nofy_runtime_children_v1 WHERE ",
+                "session_hash=? AND mode='background' AND BINARY ",
+                "child_id>BINARY ?) x ORDER BY BINARY run_id LIMIT ?",
+            ),
+        );
         let mut q = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(id))
             .bind(&after);

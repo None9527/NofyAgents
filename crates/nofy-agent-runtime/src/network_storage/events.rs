@@ -19,9 +19,17 @@ impl NetworkRuntimeCore {
             return Ok(Vec::new());
         }
         let hash = digest_key(root);
-        let insert=self.query(
-            "INSERT INTO nofy_runtime_event_heads_v1(root_hash,root_id,event_cursor) VALUES($1,$2,0) ON CONFLICT(root_hash) DO NOTHING",
-            "INSERT INTO nofy_runtime_event_heads_v1(root_hash,root_id,event_cursor) VALUES(?,?,0) ON DUPLICATE KEY UPDATE root_hash=root_hash",
+        let insert = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_event_heads_v1(root_hash,root_i",
+                "d,event_cursor) VALUES($1,$2,0) ON CONFLICT(root_hash) ",
+                "DO NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_event_heads_v1(root_hash,root_i",
+                "d,event_cursor) VALUES(?,?,0) ON DUPLICATE KEY UPDATE ",
+                "root_hash=root_hash",
+            ),
         );
         sqlx::query(insert)
             .bind(&hash)
@@ -29,9 +37,16 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
-        let select=self.query(
-            "SELECT root_id,event_cursor FROM nofy_runtime_event_heads_v1 WHERE root_hash=$1 FOR UPDATE",
-            "SELECT root_id,event_cursor FROM nofy_runtime_event_heads_v1 WHERE root_hash=? FOR UPDATE",
+        let select = self.query(
+            concat!(
+                "SELECT root_id,event_cursor FROM ",
+                "nofy_runtime_event_heads_v1 WHERE root_hash=$1 FOR ",
+                "UPDATE",
+            ),
+            concat!(
+                "SELECT root_id,event_cursor FROM ",
+                "nofy_runtime_event_heads_v1 WHERE root_hash=? FOR UPDATE",
+            ),
         );
         let head = sqlx::query(select)
             .bind(&hash)
@@ -54,7 +69,17 @@ impl NetworkRuntimeCore {
                     return Err(invalid("stable event key must fit 16 KiB"));
                 }
                 let key_hash = digest_key(&key);
-                let stmt=self.query("SELECT original_key,digest,event_seq FROM nofy_runtime_events_v1 WHERE root_hash=$1 AND key_hash=$2","SELECT original_key,digest,event_seq FROM nofy_runtime_events_v1 WHERE root_hash=? AND key_hash=?");
+                let stmt = self.query(
+                    concat!(
+                        "SELECT original_key,digest,event_seq FROM ",
+                        "nofy_runtime_events_v1 WHERE root_hash=$1 AND ",
+                        "key_hash=$2",
+                    ),
+                    concat!(
+                        "SELECT original_key,digest,event_seq FROM ",
+                        "nofy_runtime_events_v1 WHERE root_hash=? AND key_hash=?",
+                    ),
+                );
                 if let Some(old) = sqlx::query(stmt)
                     .bind(&hash)
                     .bind(&key_hash)
@@ -85,9 +110,16 @@ impl NetworkRuntimeCore {
                 .checked_add(1)
                 .ok_or_else(|| invalid("root event cursor exhausted"))?;
             envelope.cursor = cursor as u64;
-            let stmt=self.query(
-                "INSERT INTO nofy_runtime_events_v1(root_hash,event_seq,key_hash,original_key,digest,payload) VALUES($1,$2,$3,$4,$5,$6)",
-                "INSERT INTO nofy_runtime_events_v1(root_hash,event_seq,key_hash,original_key,digest,payload) VALUES(?,?,?,?,?,?)",
+            let stmt = self.query(
+                concat!(
+                    "INSERT INTO nofy_runtime_events_v1(root_hash,event_seq,k",
+                    "ey_hash,original_key,digest,payload) ",
+                    "VALUES($1,$2,$3,$4,$5,$6)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_events_v1(root_hash,event_seq,k",
+                    "ey_hash,original_key,digest,payload) VALUES(?,?,?,?,?,?)",
+                ),
             );
             sqlx::query(stmt)
                 .bind(&hash)
@@ -102,7 +134,16 @@ impl NetworkRuntimeCore {
             cursors.push(cursor as u64);
         }
         if cursor != original_cursor {
-            let stmt=self.query("UPDATE nofy_runtime_event_heads_v1 SET event_cursor=$1 WHERE root_hash=$2 AND event_cursor=$3","UPDATE nofy_runtime_event_heads_v1 SET event_cursor=? WHERE root_hash=? AND event_cursor=?");
+            let stmt = self.query(
+                concat!(
+                    "UPDATE nofy_runtime_event_heads_v1 SET event_cursor=$1 ",
+                    "WHERE root_hash=$2 AND event_cursor=$3",
+                ),
+                concat!(
+                    "UPDATE nofy_runtime_event_heads_v1 SET event_cursor=? ",
+                    "WHERE root_hash=? AND event_cursor=?",
+                ),
+            );
             let changed = sqlx::query(stmt)
                 .bind(cursor)
                 .bind(&hash)
@@ -202,7 +243,18 @@ impl EventHistoryReader for NetworkRuntimeCore {
         let after = i64::try_from(after).map_err(|_| invalid("event cursor out of range"))?;
         let limit = i64::try_from(limit).map_err(|_| invalid("event limit out of range"))?;
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT event_seq,payload FROM nofy_runtime_events_v1 WHERE root_hash=$1 AND event_seq>$2 ORDER BY event_seq LIMIT $3","SELECT event_seq,payload FROM nofy_runtime_events_v1 WHERE root_hash=? AND event_seq>? ORDER BY event_seq LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT event_seq,payload FROM nofy_runtime_events_v1 ",
+                "WHERE root_hash=$1 AND event_seq>$2 ORDER BY event_seq ",
+                "LIMIT $3",
+            ),
+            concat!(
+                "SELECT event_seq,payload FROM nofy_runtime_events_v1 ",
+                "WHERE root_hash=? AND event_seq>? ORDER BY event_seq ",
+                "LIMIT ?",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(root))
             .bind(after)

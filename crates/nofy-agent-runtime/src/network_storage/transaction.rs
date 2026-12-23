@@ -207,7 +207,16 @@ impl<'a> NativeTransaction<'a> {
                 )
                 .ok_or_else(|| invalid("work change range exhausted"))?;
             if last != first {
-                let stmt=core.query("UPDATE nofy_runtime_sequences_v1 SET seq_value=$1 WHERE rail='work_change' AND seq_value=$2","UPDATE nofy_runtime_sequences_v1 SET seq_value=? WHERE rail='work_change' AND seq_value=?");
+                let stmt = core.query(
+                    concat!(
+                        "UPDATE nofy_runtime_sequences_v1 SET seq_value=$1 WHERE ",
+                        "rail='work_change' AND seq_value=$2",
+                    ),
+                    concat!(
+                        "UPDATE nofy_runtime_sequences_v1 SET seq_value=? WHERE ",
+                        "rail='work_change' AND seq_value=?",
+                    ),
+                );
                 let updated = sqlx::query(stmt)
                     .bind(last)
                     .bind(first)
@@ -220,7 +229,18 @@ impl<'a> NativeTransaction<'a> {
                 }
             }
             for (cursor, c) in (first..=last).zip(changes) {
-                let stmt=core.query("INSERT INTO nofy_runtime_work_changes_v1(change_seq,root_hash,root_id,run_hash,run_id,change_kind,native_status) VALUES($1,$2,$3,$4,$5,$6,$7)","INSERT INTO nofy_runtime_work_changes_v1(change_seq,root_hash,root_id,run_hash,run_id,change_kind,native_status) VALUES(?,?,?,?,?,?,?)");
+                let stmt = core.query(
+                    concat!(
+                        "INSERT INTO nofy_runtime_work_changes_v1(change_seq,root",
+                        "_hash,root_id,run_hash,run_id,change_kind,native_status)",
+                        " VALUES($1,$2,$3,$4,$5,$6,$7)",
+                    ),
+                    concat!(
+                        "INSERT INTO nofy_runtime_work_changes_v1(change_seq,root",
+                        "_hash,root_id,run_hash,run_id,change_kind,native_status)",
+                        " VALUES(?,?,?,?,?,?,?)",
+                    ),
+                );
                 sqlx::query(stmt)
                     .bind(cursor)
                     .bind(digest_key(&c.root))

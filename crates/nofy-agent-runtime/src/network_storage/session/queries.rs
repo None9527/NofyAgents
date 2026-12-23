@@ -34,7 +34,18 @@ impl NetworkRuntimeCore {
         }
         let limit = page_limit(limit)?;
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT session_id FROM nofy_runtime_sessions_v1 WHERE session_id COLLATE \"C\">$1 AND ($2=1 OR archived=0) ORDER BY session_id COLLATE \"C\" LIMIT $3","SELECT session_id FROM nofy_runtime_sessions_v1 WHERE session_id>? AND (?=1 OR archived=0) ORDER BY session_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE ",
+                "session_id COLLATE \"C\">$1 AND ($2=1 OR archived=0) ",
+                "ORDER BY session_id COLLATE \"C\" LIMIT $3",
+            ),
+            concat!(
+                "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE ",
+                "session_id>? AND (?=1 OR archived=0) ORDER BY ",
+                "session_id LIMIT ?",
+            ),
+        );
         let ids = sqlx::query_scalar::<_, String>(stmt)
             .bind(after)
             .bind(i64::from(include_archived))
@@ -73,7 +84,18 @@ impl NetworkRuntimeCore {
             .lock_session(&mut tx, id)
             .await?
             .ok_or_else(|| invalid("session not found"))?;
-        let stmt=self.query("SELECT run_id,job_seq,submission_digest,admitted_at_ms FROM nofy_runtime_session_turns_v1 WHERE session_hash=$1 AND job_seq>$2 ORDER BY job_seq LIMIT $3","SELECT run_id,job_seq,submission_digest,admitted_at_ms FROM nofy_runtime_session_turns_v1 WHERE session_hash=? AND job_seq>? ORDER BY job_seq LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id,job_seq,submission_digest,admitted_at_ms ",
+                "FROM nofy_runtime_session_turns_v1 WHERE ",
+                "session_hash=$1 AND job_seq>$2 ORDER BY job_seq LIMIT $3",
+            ),
+            concat!(
+                "SELECT run_id,job_seq,submission_digest,admitted_at_ms ",
+                "FROM nofy_runtime_session_turns_v1 WHERE session_hash=? ",
+                "AND job_seq>? ORDER BY job_seq LIMIT ?",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(digest_key(id))
             .bind(db_integer(after)?)
@@ -127,7 +149,16 @@ impl NetworkRuntimeCore {
         bounded_name(id)?;
         bounded_name(run)?;
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT command_id FROM nofy_runtime_session_ops_v1 WHERE session_hash=$1 AND run_hash=$2 LIMIT 1","SELECT command_id FROM nofy_runtime_session_ops_v1 WHERE session_hash=? AND run_hash=? LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT command_id FROM nofy_runtime_session_ops_v1 ",
+                "WHERE session_hash=$1 AND run_hash=$2 LIMIT 1",
+            ),
+            concat!(
+                "SELECT command_id FROM nofy_runtime_session_ops_v1 ",
+                "WHERE session_hash=? AND run_hash=? LIMIT 1",
+            ),
+        );
         let command = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(id))
             .bind(digest_key(run))
@@ -146,8 +177,22 @@ impl NetworkRuntimeCore {
         Ok(r)
     }
     pub async fn session_policy_view(&self, id: &str) -> Result<Option<serde_json::Value>, Error> {
-        Ok(self.session_state(id).await?.map(|s|serde_json::json!({"session_id":s.session_id,"session_revision":s.session_revision,"policy_revision":s.policy_revision,"policy":s.policy,
-            "runtime_store_json":serde_json::json!({"logical_identity":self.authority_identity(),"backend":match self.dialect{NetworkDialect::Postgres=>"postgres",NetworkDialect::MySql=>"mysql"}}).to_string()})))
+        let backend = match self.dialect {
+            NetworkDialect::Postgres => "postgres",
+            NetworkDialect::MySql => "mysql",
+        };
+        Ok(self.session_state(id).await?.map(|s| {
+            serde_json::json!({
+                "session_id": s.session_id,
+                "session_revision": s.session_revision,
+                "policy_revision": s.policy_revision,
+                "policy": s.policy,
+                "runtime_store_json": serde_json::json!({
+                    "logical_identity": self.authority_identity(),
+                    "backend": backend,
+                }).to_string(),
+            })
+        }))
     }
     pub async fn session_policy_admission(
         &self,
@@ -157,12 +202,23 @@ impl NetworkRuntimeCore {
         let mut tx = self.begin().await?;
         let i = self.read_admission_intent(&mut tx, run).await?;
         tx.commit().await?;
-        Ok(i.filter(|i|i.session_id==id).map(|i|serde_json::json!({
-            "protocol":"nofy.session.admission/v1","session_id":i.session_id,"run_id":i.run_id,"job_digest":i.job_digest,
-            "session_revision":i.input.session.as_ref().map(|s|s.session_revision.clone()).unwrap_or_else(||"0".into()),
-            "policy_revision":i.policy_revision.to_string(),"policy":i.policy.as_ref().map(|p|p.identity.clone()),
-            "phase":match &i.proposal{None=>"prepared",Some(p) if p.decision==policy::Decision::Allow=>"allowed",_=>"rejected"},
-            "proposal":i.proposal
-        })))
+        Ok(i.filter(|i| i.session_id == id).map(|i| {
+            let phase = match &i.proposal {
+                None => "prepared",
+                Some(p) if p.decision == policy::Decision::Allow => "allowed",
+                _ => "rejected",
+            };
+            serde_json::json!({
+                "protocol": "nofy.session.admission/v1",
+                "session_id": i.session_id,
+                "run_id": i.run_id,
+                "job_digest": i.job_digest,
+                "session_revision": i.input.session.as_ref().map(|s| s.session_revision.clone()).unwrap_or_else(|| "0".into()),
+                "policy_revision": i.policy_revision.to_string(),
+                "policy": i.policy.as_ref().map(|p| p.identity.clone()),
+                "phase": phase,
+                "proposal": i.proposal,
+            })
+        }))
     }
 }

@@ -30,7 +30,16 @@ impl NetworkRuntimeCore {
         let Some(job) = self.read_job(tx, run, false).await? else {
             return Ok(None);
         };
-        let stmt=self.query("SELECT original_key,abandoned_run,abandoned_payload FROM nofy_runtime_threads_v1 WHERE key_hash=$1","SELECT original_key,abandoned_run,abandoned_payload FROM nofy_runtime_threads_v1 WHERE key_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,abandoned_run,abandoned_payload ",
+                "FROM nofy_runtime_threads_v1 WHERE key_hash=$1",
+            ),
+            concat!(
+                "SELECT original_key,abandoned_run,abandoned_payload ",
+                "FROM nofy_runtime_threads_v1 WHERE key_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(&job.submission.thread_key()))
             .fetch_optional(&mut **tx)
@@ -121,7 +130,16 @@ impl NetworkRuntimeCore {
             return Err(invalid("abandonment root no longer owns frozen thread"));
         }
         validate_job_run(&root, &job.submission, &job.digest)?;
-        let stmt=self.query("SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE","SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=? FOR UPDATE");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,revision,payload FROM ",
+                "nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT original_key,revision,payload FROM ",
+                "nofy_runtime_checkpoints_v1 WHERE key_hash=? FOR UPDATE",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(proof.key()))
             .fetch_optional(&mut **tx)
@@ -142,7 +160,20 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
-        let stmt=self.query("SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND run_hash<>$2 AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq LIMIT 1025","SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND run_hash<>? AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq LIMIT 1025");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=$1 AND run_hash<>$2 AND status NOT ",
+                "IN('closed','cancelled','abandoned') ORDER BY job_seq ",
+                "LIMIT 1025",
+            ),
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=? AND run_hash<>? AND status NOT ",
+                "IN('closed','cancelled','abandoned') ORDER BY job_seq ",
+                "LIMIT 1025",
+            ),
+        );
         let queued = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(proof.key()))
             .bind(digest_key(run))
@@ -171,7 +202,20 @@ impl NetworkRuntimeCore {
             self.update_job_status(tx, &next, JobStatus::Cancelled)
                 .await?;
         }
-        let stmt=self.query("SELECT command_id FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND root_hash=$2 AND kind!='cancel' AND command_hash<>$3 AND result IS NULL ORDER BY command_seq LIMIT 32769","SELECT command_id FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND root_hash=? AND kind!='cancel' AND command_hash<>? AND result IS NULL ORDER BY command_seq LIMIT 32769");
+        let stmt = self.query(
+            concat!(
+                "SELECT command_id FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND root_hash=$2 AND kind!='cancel' AND ",
+                "command_hash<>$3 AND result IS NULL ORDER BY ",
+                "command_seq LIMIT 32769",
+            ),
+            concat!(
+                "SELECT command_id FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND root_hash=? AND kind!='cancel' AND ",
+                "command_hash<>? AND result IS NULL ORDER BY command_seq ",
+                "LIMIT 32769",
+            ),
+        );
         let commands = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(""))
             .bind(digest_key(run))
@@ -182,7 +226,17 @@ impl NetworkRuntimeCore {
         if commands.len() > 32768 {
             return Err(invalid("abandonment command capacity changed"));
         }
-        let superseded=SavedActionResult{outcome:None,error:Some("superseded by administrative abandonment; inspect native evidence for effects already performed".into()),abandonment:None};
+        let superseded = SavedActionResult {
+            outcome: None,
+            error: Some(
+                concat!(
+                    "superseded by administrative abandonment; ",
+                    "inspect native evidence for effects already performed"
+                )
+                .into(),
+            ),
+            abandonment: None,
+        };
         for id in &commands {
             let other = self
                 .read_action(tx, id, true)
@@ -195,8 +249,14 @@ impl NetworkRuntimeCore {
                 .await?;
         }
         let stmt = self.query(
-            "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached'",
-            "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached'",
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=$1 AND mode='attached'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=? AND mode='attached'",
+            ),
         );
         let child_count: i64 = sqlx::query_scalar(stmt)
             .bind(digest_key(run))
@@ -226,7 +286,18 @@ impl NetworkRuntimeCore {
             superseded_commands: commands.len() as u64,
             abandoned_at_ms: now,
         };
-        let stmt=self.query("UPDATE nofy_runtime_threads_v1 SET abandoned_run=$1,abandoned_payload=$2 WHERE key_hash=$3 AND abandoned_run IS NULL","UPDATE nofy_runtime_threads_v1 SET abandoned_run=?,abandoned_payload=? WHERE key_hash=? AND abandoned_run IS NULL");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_threads_v1 SET ",
+                "abandoned_run=$1,abandoned_payload=$2 WHERE key_hash=$3 ",
+                "AND abandoned_run IS NULL",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_threads_v1 SET ",
+                "abandoned_run=?,abandoned_payload=? WHERE key_hash=? ",
+                "AND abandoned_run IS NULL",
+            ),
+        );
         if sqlx::query(stmt)
             .bind(run)
             .bind(encode(&receipt)?)
@@ -284,7 +355,18 @@ impl NetworkRuntimeCore {
             tx.commit().await?;
             return Ok(current);
         }
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND root_hash=$2 AND kind='abandon' AND command_seq<$3 AND result IS NULL","SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND root_hash=? AND kind='abandon' AND command_seq<? AND result IS NULL");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND root_hash=$2 AND kind='abandon' AND ",
+                "command_seq<$3 AND result IS NULL",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND root_hash=? AND kind='abandon' AND ",
+                "command_seq<? AND result IS NULL",
+            ),
+        );
         let earlier: i64 = sqlx::query_scalar(stmt)
             .bind(digest_key(""))
             .bind(digest_key(&current.action.run_id))

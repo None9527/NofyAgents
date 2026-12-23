@@ -56,7 +56,16 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<BackgroundOwner>, Error> {
-        let stmt=self.query("SELECT * FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='background'","SELECT * FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='background'");
+        let stmt = self.query(
+            concat!(
+                "SELECT * FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=$1 AND child_hash=$2 AND mode='background'",
+            ),
+            concat!(
+                "SELECT * FROM nofy_runtime_children_v1 WHERE ",
+                "root_hash=? AND child_hash=? AND mode='background'",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(run))
             .bind(digest_key(run))
@@ -175,7 +184,10 @@ impl NetworkRuntimeCore {
         // Serialize owner admission for the same session, including distinct
         // background callers, without locking any other caller's lease.
         let stmt = self.query(
-            "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE session_hash=$1 FOR UPDATE",
+            concat!(
+                "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE ",
+                "session_hash=$1 FOR UPDATE",
+            ),
             "SELECT session_id FROM nofy_runtime_sessions_v1 WHERE session_hash=? FOR UPDATE",
         );
         let id = sqlx::query_scalar::<_, String>(stmt)
@@ -247,7 +259,16 @@ impl NetworkRuntimeCore {
                 "work target is outside origin release or run identity already used",
             ));
         }
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE session_hash=$1 AND mode='background'","SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE session_hash=? AND mode='background'");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "session_hash=$1 AND mode='background'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "session_hash=? AND mode='background'",
+            ),
+        );
         let count: i64 = sqlx::query_scalar(stmt)
             .bind(digest_key(&work.session_id))
             .fetch_one(&mut *tx)
@@ -267,7 +288,20 @@ impl NetworkRuntimeCore {
                 ));
             }
         }
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=$1 AND w.mode='background' AND j.status NOT IN('closed','cancelled','abandoned')","SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=? AND w.mode='background' AND j.status NOT IN('closed','cancelled','abandoned')");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN ",
+                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
+                "w.session_hash=$1 AND w.mode='background' AND j.status ",
+                "NOT IN('closed','cancelled','abandoned')",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN ",
+                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
+                "w.session_hash=? AND w.mode='background' AND j.status ",
+                "NOT IN('closed','cancelled','abandoned')",
+            ),
+        );
         let active: i64 = sqlx::query_scalar(stmt)
             .bind(digest_key(&work.session_id))
             .fetch_one(&mut *tx)
@@ -282,7 +316,22 @@ impl NetworkRuntimeCore {
             .enqueue_job_in_tx(&mut tx, submission, Some((&request, &hash)), false)
             .await?;
         let run = &request.run_id;
-        let stmt=self.query("INSERT INTO nofy_runtime_children_v1(root_hash,root_id,child_hash,child_id,mode,work_hash,work_id,session_hash,session_id,origin_hash,origin_id,command_id,request_digest,kind,payload) VALUES($1,$2,$3,$4,'background',$5,$6,$7,$8,$9,$10,$11,$12,$13,'{}')","INSERT INTO nofy_runtime_children_v1(root_hash,root_id,child_hash,child_id,mode,work_hash,work_id,session_hash,session_id,origin_hash,origin_id,command_id,request_digest,kind,payload) VALUES(?,?,?,?,'background',?,?,?,?,?,?,?,?,?, '{}')");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_children_v1(root_hash,root_id,c",
+                "hild_hash,child_id,mode,work_hash,work_id,session_hash,s",
+                "ession_id,origin_hash,origin_id,command_id,request_diges",
+                "t,kind,payload) VALUES($1,$2,$3,$4,'background',$5,$6,$7",
+                ",$8,$9,$10,$11,$12,$13,'{}')",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_children_v1(root_hash,root_id,c",
+                "hild_hash,child_id,mode,work_hash,work_id,session_hash,s",
+                "ession_id,origin_hash,origin_id,command_id,request_diges",
+                "t,kind,payload) VALUES(?,?,?,?,'background',?,?,?,?,?,?,",
+                "?,?,?, '{}')",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(run))
             .bind(run)
@@ -324,7 +373,24 @@ impl NetworkRuntimeCore {
         protected: &str,
         needed: i64,
     ) -> Result<i64, Error> {
-        let stmt=self.query("SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=$1 AND w.mode='background' AND w.child_hash<>$2 AND j.status IN('closed','cancelled','abandoned') ORDER BY j.job_seq LIMIT 64","SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE w.session_hash=? AND w.mode='background' AND w.child_hash<>? AND j.status IN('closed','cancelled','abandoned') ORDER BY j.job_seq LIMIT 64");
+        let stmt = self.query(
+            concat!(
+                "SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN ",
+                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
+                "w.session_hash=$1 AND w.mode='background' AND ",
+                "w.child_hash<>$2 AND j.status ",
+                "IN('closed','cancelled','abandoned') ORDER BY j.job_seq ",
+                "LIMIT 64",
+            ),
+            concat!(
+                "SELECT w.child_id FROM nofy_runtime_children_v1 w JOIN ",
+                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
+                "w.session_hash=? AND w.mode='background' AND ",
+                "w.child_hash<>? AND j.status ",
+                "IN('closed','cancelled','abandoned') ORDER BY j.job_seq ",
+                "LIMIT 64",
+            ),
+        );
         let candidates = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(session))
             .bind(digest_key(protected))
@@ -347,7 +413,18 @@ impl NetworkRuntimeCore {
             if owner.session != session || run == protected {
                 return Err(invalid("background retention scope changed"));
             }
-            let stmt=self.query("DELETE FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND child_hash=$2 AND mode='background' AND session_hash=$3","DELETE FROM nofy_runtime_children_v1 WHERE root_hash=? AND child_hash=? AND mode='background' AND session_hash=?");
+            let stmt = self.query(
+                concat!(
+                    "DELETE FROM nofy_runtime_children_v1 WHERE root_hash=$1 ",
+                    "AND child_hash=$2 AND mode='background' AND ",
+                    "session_hash=$3",
+                ),
+                concat!(
+                    "DELETE FROM nofy_runtime_children_v1 WHERE root_hash=? ",
+                    "AND child_hash=? AND mode='background' AND ",
+                    "session_hash=?",
+                ),
+            );
             pruned = pruned.saturating_add(
                 sqlx::query(stmt)
                     .bind(digest_key(&run))

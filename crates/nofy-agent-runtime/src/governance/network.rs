@@ -21,8 +21,15 @@ async fn locked_root(
     scope: &BudgetScope,
 ) -> Result<Option<LockedRoot>, Error> {
     let stmt = core.query(
-        "SELECT original_key,payload,event_cursor FROM nofy_runtime_budget_roots_v1 WHERE key_hash=$1 FOR UPDATE",
-        "SELECT original_key,payload,event_cursor FROM nofy_runtime_budget_roots_v1 WHERE key_hash=? FOR UPDATE",
+        concat!(
+            "SELECT original_key,payload,event_cursor FROM ",
+            "nofy_runtime_budget_roots_v1 WHERE key_hash=$1 FOR ",
+            "UPDATE",
+        ),
+        concat!(
+            "SELECT original_key,payload,event_cursor FROM ",
+            "nofy_runtime_budget_roots_v1 WHERE key_hash=? FOR UPDATE",
+        ),
     );
     let key = scope.key();
     let row = sqlx::query(stmt)
@@ -53,8 +60,16 @@ async fn create_or_lock(
     let first = engine::enroll(spec, None, now)?;
     let key = spec.scope.key();
     let insert = core.query(
-        "INSERT INTO nofy_runtime_budget_roots_v1(key_hash,original_key,payload,event_cursor) VALUES($1,$2,$3,0) ON CONFLICT(key_hash) DO NOTHING",
-        "INSERT INTO nofy_runtime_budget_roots_v1(key_hash,original_key,payload,event_cursor) VALUES(?,?,?,0) ON DUPLICATE KEY UPDATE key_hash=key_hash",
+        concat!(
+            "INSERT INTO nofy_runtime_budget_roots_v1(key_hash,origin",
+            "al_key,payload,event_cursor) VALUES($1,$2,$3,0) ON ",
+            "CONFLICT(key_hash) DO NOTHING",
+        ),
+        concat!(
+            "INSERT INTO nofy_runtime_budget_roots_v1(key_hash,origin",
+            "al_key,payload,event_cursor) VALUES(?,?,?,0) ON ",
+            "DUPLICATE KEY UPDATE key_hash=key_hash",
+        ),
     );
     sqlx::query(insert)
         .bind(digest_key(&key))
@@ -75,8 +90,16 @@ async fn operation(
     id: &str,
 ) -> Result<Option<Operation>, Error> {
     let stmt = core.query(
-        "SELECT original_id,payload FROM nofy_runtime_budget_operations_v1 WHERE root_hash=$1 AND operation_hash=$2",
-        "SELECT original_id,payload FROM nofy_runtime_budget_operations_v1 WHERE root_hash=? AND operation_hash=?",
+        concat!(
+            "SELECT original_id,payload FROM ",
+            "nofy_runtime_budget_operations_v1 WHERE root_hash=$1 ",
+            "AND operation_hash=$2",
+        ),
+        concat!(
+            "SELECT original_id,payload FROM ",
+            "nofy_runtime_budget_operations_v1 WHERE root_hash=? AND ",
+            "operation_hash=?",
+        ),
     );
     let row = sqlx::query(stmt)
         .bind(digest_key(&scope.key()))
@@ -115,8 +138,14 @@ async fn write_transition(
         cursor
     };
     let update = core.query(
-        "UPDATE nofy_runtime_budget_roots_v1 SET payload=$1,event_cursor=$2 WHERE key_hash=$3",
-        "UPDATE nofy_runtime_budget_roots_v1 SET payload=?,event_cursor=? WHERE key_hash=?",
+        concat!(
+            "UPDATE nofy_runtime_budget_roots_v1 SET ",
+            "payload=$1,event_cursor=$2 WHERE key_hash=$3",
+        ),
+        concat!(
+            "UPDATE nofy_runtime_budget_roots_v1 SET ",
+            "payload=?,event_cursor=? WHERE key_hash=?",
+        ),
     );
     // Root was already locked and verified. A replay can legitimately be a
     // no-op (MySQL reports zero affected rows); no new event is manufactured.
@@ -132,8 +161,18 @@ async fn write_transition(
             return Err(invalid("budget operation transition changed ID"));
         }
         let stmt = core.query(
-            "INSERT INTO nofy_runtime_budget_operations_v1(root_hash,operation_hash,original_id,payload) VALUES($1,$2,$3,$4) ON CONFLICT(root_hash,operation_hash) DO UPDATE SET payload=excluded.payload",
-            "INSERT INTO nofy_runtime_budget_operations_v1(root_hash,operation_hash,original_id,payload) VALUES(?,?,?,?) AS incoming ON DUPLICATE KEY UPDATE payload=incoming.payload",
+            concat!(
+                "INSERT INTO nofy_runtime_budget_operations_v1(root_hash,",
+                "operation_hash,original_id,payload) VALUES($1,$2,$3,$4) ",
+                "ON CONFLICT(root_hash,operation_hash) DO UPDATE SET ",
+                "payload=excluded.payload",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_budget_operations_v1(root_hash,",
+                "operation_hash,original_id,payload) VALUES(?,?,?,?) AS ",
+                "incoming ON DUPLICATE KEY UPDATE ",
+                "payload=incoming.payload",
+            ),
         );
         sqlx::query(stmt)
             .bind(&hash)
@@ -149,8 +188,14 @@ async fn write_transition(
         event.cursor =
             u64::try_from(next).map_err(|_| invalid("budget event cursor out of range"))?;
         let stmt = core.query(
-            "INSERT INTO nofy_runtime_budget_events_v1(root_hash,event_seq,payload) VALUES($1,$2,$3)",
-            "INSERT INTO nofy_runtime_budget_events_v1(root_hash,event_seq,payload) VALUES(?,?,?)",
+            concat!(
+                "INSERT INTO nofy_runtime_budget_events_v1(root_hash,even",
+                "t_seq,payload) VALUES($1,$2,$3)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_budget_events_v1(root_hash,even",
+                "t_seq,payload) VALUES(?,?,?)",
+            ),
         );
         sqlx::query(stmt)
             .bind(&hash)
@@ -318,8 +363,16 @@ async fn events(
     let mut tx = begin(core, proof).await?;
     let root = locked_root(core, &mut tx, scope).await?;
     let stmt = core.query(
-        "SELECT event_seq,payload FROM nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND event_seq>$2 ORDER BY event_seq LIMIT $3",
-        "SELECT event_seq,payload FROM nofy_runtime_budget_events_v1 WHERE root_hash=? AND event_seq>? ORDER BY event_seq LIMIT ?",
+        concat!(
+            "SELECT event_seq,payload FROM ",
+            "nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND ",
+            "event_seq>$2 ORDER BY event_seq LIMIT $3",
+        ),
+        concat!(
+            "SELECT event_seq,payload FROM ",
+            "nofy_runtime_budget_events_v1 WHERE root_hash=? AND ",
+            "event_seq>? ORDER BY event_seq LIMIT ?",
+        ),
     );
     let rows = sqlx::query(stmt)
         .bind(digest_key(&scope.key()))
@@ -443,7 +496,21 @@ pub(crate) async fn amend_in_tx(
         .await?
         .ok_or_else(|| invalid("budget ledger is missing"))?;
     let limits = super::merge_amended_limits(&root.summary.spec.limits, requested, ceilings)?;
-    let stmt=core.query("SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND (payload::jsonb->>'kind')='limits_amended' AND (payload::jsonb->>'operation_id')=$2","SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 WHERE root_hash=? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind'))='limits_amended' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.operation_id'))=BINARY ?");
+    let stmt = core.query(
+        concat!(
+            "SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 ",
+            "WHERE root_hash=$1 AND ",
+            "(payload::jsonb->>'kind')='limits_amended' AND ",
+            "(payload::jsonb->>'operation_id')=$2",
+        ),
+        concat!(
+            "SELECT COUNT(*) FROM nofy_runtime_budget_events_v1 ",
+            "WHERE root_hash=? AND ",
+            "JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind'))='limits_ame",
+            "nded' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.op",
+            "eration_id'))=BINARY ?",
+        ),
+    );
     let already: i64 = sqlx::query_scalar(stmt)
         .bind(digest_key(&scope.key()))
         .bind(command)
@@ -489,9 +556,24 @@ pub(crate) async fn settle_cancelled_task_in_tx(
     if model == group {
         return Err(invalid("cancelled model and child operation IDs collide"));
     }
-    let stmt=core.query(
-        "SELECT b.original_key,o.original_id,o.operation_hash FROM nofy_runtime_budget_operations_v1 o JOIN nofy_runtime_budget_roots_v1 b ON b.key_hash=o.root_hash WHERE (b.original_key::jsonb->>'root_run_id')=$1 AND o.operation_hash IN($2,$3) LIMIT 8193",
-        "SELECT b.original_key,o.original_id,o.operation_hash FROM nofy_runtime_budget_operations_v1 o JOIN nofy_runtime_budget_roots_v1 b ON b.key_hash=o.root_hash WHERE BINARY JSON_UNQUOTE(JSON_EXTRACT(b.original_key,'$.root_run_id'))=BINARY ? AND o.operation_hash IN(?,?) LIMIT 8193");
+    let stmt = core.query(
+        concat!(
+            "SELECT b.original_key,o.original_id,o.operation_hash ",
+            "FROM nofy_runtime_budget_operations_v1 o JOIN ",
+            "nofy_runtime_budget_roots_v1 b ON ",
+            "b.key_hash=o.root_hash WHERE ",
+            "(b.original_key::jsonb->>'root_run_id')=$1 AND ",
+            "o.operation_hash IN($2,$3) LIMIT 8193",
+        ),
+        concat!(
+            "SELECT b.original_key,o.original_id,o.operation_hash ",
+            "FROM nofy_runtime_budget_operations_v1 o JOIN ",
+            "nofy_runtime_budget_roots_v1 b ON ",
+            "b.key_hash=o.root_hash WHERE BINARY ",
+            "JSON_UNQUOTE(JSON_EXTRACT(b.original_key,'$.root_run_id'",
+            "))=BINARY ? AND o.operation_hash IN(?,?) LIMIT 8193",
+        ),
+    );
     let rows = sqlx::query(stmt)
         .bind(root_id)
         .bind(digest_key(&model))
@@ -612,7 +694,19 @@ impl NetworkRuntimeCore {
             return Err(Error::Composition("invalid budget page bounds".into()));
         }
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE original_key COLLATE \"C\">$1 ORDER BY original_key COLLATE \"C\" LIMIT $2","SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE BINARY original_key>BINARY ? ORDER BY BINARY original_key LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,payload FROM ",
+                "nofy_runtime_budget_roots_v1 WHERE original_key COLLATE ",
+                "\"C\">$1 ORDER BY original_key COLLATE \"C\" LIMIT $2",
+            ),
+            concat!(
+                "SELECT original_key,payload FROM ",
+                "nofy_runtime_budget_roots_v1 WHERE BINARY ",
+                "original_key>BINARY ? ORDER BY BINARY original_key ",
+                "LIMIT ?",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(after)
             .bind((limit + 1) as i64)
@@ -656,9 +750,46 @@ impl NetworkRuntimeCore {
         let blocked = summary.as_ref().is_some_and(|s| s.blocked.is_some());
         // Project numeric facts in SQL; never transfer original model output,
         // tool arguments, or operator evidence payload into this view.
-        let stmt=self.query(
-            "SELECT original_id,operation_hash,jsonb_build_object('reserve',payload::jsonb #> '{request,reserve}','activity',payload::jsonb #> '{request,activity}','dispatched',COALESCE(payload::jsonb->'dispatched','false'::jsonb),'fingerprint',payload::jsonb #> '{request,fingerprint}','used',payload::jsonb #> '{receipt,used}','outcome',payload::jsonb #> '{receipt,value,outcome}','accounting',payload::jsonb #> '{receipt,value,accounting}','transport_timing',payload::jsonb #> '{receipt,value,transport_timing}','response_input',payload::jsonb #> '{receipt,value,response,input_tokens}','response_output',payload::jsonb #> '{receipt,value,response,output_tokens}')::text AS projection FROM nofy_runtime_budget_operations_v1 WHERE root_hash=$1 AND original_id COLLATE \"C\">$2 ORDER BY original_id COLLATE \"C\" LIMIT $3",
-            "SELECT original_id,operation_hash,CAST(JSON_OBJECT('reserve',JSON_EXTRACT(payload,'$.request.reserve'),'activity',JSON_EXTRACT(payload,'$.request.activity'),'dispatched',COALESCE(JSON_EXTRACT(payload,'$.dispatched'),CAST('false' AS JSON)),'fingerprint',JSON_EXTRACT(payload,'$.request.fingerprint'),'used',JSON_EXTRACT(payload,'$.receipt.used'),'outcome',JSON_EXTRACT(payload,'$.receipt.value.outcome'),'accounting',JSON_EXTRACT(payload,'$.receipt.value.accounting'),'transport_timing',JSON_EXTRACT(payload,'$.receipt.value.transport_timing'),'response_input',JSON_EXTRACT(payload,'$.receipt.value.response.input_tokens'),'response_output',JSON_EXTRACT(payload,'$.receipt.value.response.output_tokens')) AS CHAR CHARACTER SET utf8mb4) AS projection FROM nofy_runtime_budget_operations_v1 WHERE root_hash=? AND BINARY original_id>BINARY ? ORDER BY BINARY original_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_id,operation_hash,jsonb_build_object('re",
+                "serve',payload::jsonb #> ",
+                "'{request,reserve}','activity',payload::jsonb #> ",
+                "'{request,activity}','dispatched',COALESCE(payload::json",
+                "b->'dispatched','false'::jsonb),'fingerprint',payload::j",
+                "sonb #> '{request,fingerprint}','used',payload::jsonb ",
+                "#> '{receipt,used}','outcome',payload::jsonb #> ",
+                "'{receipt,value,outcome}','accounting',payload::jsonb ",
+                "#> '{receipt,value,accounting}','transport_timing',paylo",
+                "ad::jsonb #> '{receipt,value,transport_timing}','respons",
+                "e_input',payload::jsonb #> ",
+                "'{receipt,value,response,input_tokens}','response_output",
+                "',payload::jsonb #> '{receipt,value,response,output_toke",
+                "ns}')::text AS projection FROM ",
+                "nofy_runtime_budget_operations_v1 WHERE root_hash=$1 ",
+                "AND original_id COLLATE \"C\">$2 ORDER BY original_id ",
+                "COLLATE \"C\" LIMIT $3",
+            ),
+            concat!(
+                "SELECT original_id,operation_hash,CAST(JSON_OBJECT('rese",
+                "rve',JSON_EXTRACT(payload,'$.request.reserve'),'activity",
+                "',JSON_EXTRACT(payload,'$.request.activity'),'dispatched",
+                "',COALESCE(JSON_EXTRACT(payload,'$.dispatched'),CAST('fa",
+                "lse' AS JSON)),'fingerprint',JSON_EXTRACT(payload,'$.req",
+                "uest.fingerprint'),'used',JSON_EXTRACT(payload,'$.receip",
+                "t.used'),'outcome',JSON_EXTRACT(payload,'$.receipt.value",
+                ".outcome'),'accounting',JSON_EXTRACT(payload,'$.receipt.",
+                "value.accounting'),'transport_timing',JSON_EXTRACT(paylo",
+                "ad,'$.receipt.value.transport_timing'),'response_input',",
+                "JSON_EXTRACT(payload,'$.receipt.value.response.input_tok",
+                "ens'),'response_output',JSON_EXTRACT(payload,'$.receipt.",
+                "value.response.output_tokens')) AS CHAR CHARACTER SET ",
+                "utf8mb4) AS projection FROM ",
+                "nofy_runtime_budget_operations_v1 WHERE root_hash=? AND ",
+                "BINARY original_id>BINARY ? ORDER BY BINARY original_id ",
+                "LIMIT ?",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(&key)
             .bind(after)
@@ -685,7 +816,25 @@ impl NetworkRuntimeCore {
             let mut op: serde_json::Map<String, Value> = decode(&projection)?;
             let fingerprint = op.remove("fingerprint");
             let denied = if blocked {
-                let stmt=self.query("SELECT 1::bigint FROM nofy_runtime_budget_events_v1 WHERE root_hash=$1 AND payload::jsonb->>'operation_id'=$2 AND (payload::jsonb->>'kind')='settled' AND (payload::jsonb->'denial') IS NOT NULL AND (payload::jsonb->'denial')<>'null'::jsonb LIMIT 1","SELECT CAST(1 AS SIGNED) FROM nofy_runtime_budget_events_v1 WHERE root_hash=? AND BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.operation_id'))=BINARY ? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.kind'))='settled' AND JSON_EXTRACT(payload,'$.denial') IS NOT NULL AND JSON_TYPE(JSON_EXTRACT(payload,'$.denial'))<>'NULL' LIMIT 1");
+                let stmt = self.query(
+                    concat!(
+                        "SELECT 1::bigint FROM nofy_runtime_budget_events_v1 ",
+                        "WHERE root_hash=$1 AND ",
+                        "payload::jsonb->>'operation_id'=$2 AND ",
+                        "(payload::jsonb->>'kind')='settled' AND ",
+                        "(payload::jsonb->'denial') IS NOT NULL AND ",
+                        "(payload::jsonb->'denial')<>'null'::jsonb LIMIT 1",
+                    ),
+                    concat!(
+                        "SELECT CAST(1 AS SIGNED) FROM ",
+                        "nofy_runtime_budget_events_v1 WHERE root_hash=? AND ",
+                        "BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.operation_id",
+                        "'))=BINARY ? AND JSON_UNQUOTE(JSON_EXTRACT(payload,'$.ki",
+                        "nd'))='settled' AND JSON_EXTRACT(payload,'$.denial') IS ",
+                        "NOT NULL AND JSON_TYPE(JSON_EXTRACT(payload,'$.denial'))",
+                        "<>'NULL' LIMIT 1",
+                    ),
+                );
                 sqlx::query_scalar::<_, i64>(stmt)
                     .bind(&key)
                     .bind(&id)

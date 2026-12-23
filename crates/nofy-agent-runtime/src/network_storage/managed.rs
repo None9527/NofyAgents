@@ -47,16 +47,28 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ManagedRunRequest>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT run_id,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=$1 FOR UPDATE"
+                concat!(
+                    "SELECT run_id,managed_digest,managed_payload FROM ",
+                    "nofy_runtime_jobs_v1 WHERE run_hash=$1 FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT run_id,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=? FOR UPDATE"
+                concat!(
+                    "SELECT run_id,managed_digest,managed_payload FROM ",
+                    "nofy_runtime_jobs_v1 WHERE run_hash=? FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT run_id,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=$1"
+                concat!(
+                    "SELECT run_id,managed_digest,managed_payload FROM ",
+                    "nofy_runtime_jobs_v1 WHERE run_hash=$1",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT run_id,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=?"
+                concat!(
+                    "SELECT run_id,managed_digest,managed_payload FROM ",
+                    "nofy_runtime_jobs_v1 WHERE run_hash=?",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -98,7 +110,16 @@ impl NetworkRuntimeCore {
     }
     pub async fn managed_run(&self, id: &str) -> Result<Option<ManagedRun>, Error> {
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT run_id,job_seq,status,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=$1","SELECT run_id,job_seq,status,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id,job_seq,status,managed_digest,managed_payl",
+                "oad FROM nofy_runtime_jobs_v1 WHERE run_hash=$1",
+            ),
+            concat!(
+                "SELECT run_id,job_seq,status,managed_digest,managed_payl",
+                "oad FROM nofy_runtime_jobs_v1 WHERE run_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(id))
             .fetch_optional(&mut *tx)
@@ -112,7 +133,18 @@ impl NetworkRuntimeCore {
         let limit = bounded_page(limit)?;
         let after = i64::try_from(after).map_err(|_| invalid("managed cursor out of range"))?;
         let mut tx = self.begin().await?;
-        let stmt=self.query("SELECT run_id,job_seq,status,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE managed_payload IS NOT NULL AND job_seq>$1 ORDER BY job_seq LIMIT $2","SELECT run_id,job_seq,status,managed_digest,managed_payload FROM nofy_runtime_jobs_v1 WHERE managed_payload IS NOT NULL AND job_seq>? ORDER BY job_seq LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id,job_seq,status,managed_digest,managed_payl",
+                "oad FROM nofy_runtime_jobs_v1 WHERE managed_payload IS ",
+                "NOT NULL AND job_seq>$1 ORDER BY job_seq LIMIT $2",
+            ),
+            concat!(
+                "SELECT run_id,job_seq,status,managed_digest,managed_payl",
+                "oad FROM nofy_runtime_jobs_v1 WHERE managed_payload IS ",
+                "NOT NULL AND job_seq>? ORDER BY job_seq LIMIT ?",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(after)
             .bind(limit)
@@ -165,16 +197,34 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ManagedActionRecord>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT scope_key,command_id,root_id,kind,command_seq,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 AND kind!='cancel' FOR UPDATE"
+                concat!(
+                    "SELECT scope_key,command_id,root_id,kind,command_seq,dig",
+                    "est,payload,result FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=$1 AND command_hash=$2 AND kind!='cancel' ",
+                    "FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT scope_key,command_id,root_id,kind,command_seq,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? AND kind!='cancel' FOR UPDATE"
+                concat!(
+                    "SELECT scope_key,command_id,root_id,kind,command_seq,dig",
+                    "est,payload,result FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=? AND command_hash=? AND kind!='cancel' FOR ",
+                    "UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT scope_key,command_id,root_id,kind,command_seq,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 AND kind!='cancel'"
+                concat!(
+                    "SELECT scope_key,command_id,root_id,kind,command_seq,dig",
+                    "est,payload,result FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=$1 AND command_hash=$2 AND kind!='cancel'",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT scope_key,command_id,root_id,kind,command_seq,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? AND kind!='cancel'"
+                concat!(
+                    "SELECT scope_key,command_id,root_id,kind,command_seq,dig",
+                    "est,payload,result FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=? AND command_hash=? AND kind!='cancel'",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -239,8 +289,14 @@ impl NetworkRuntimeCore {
         }
         let scope = digest_key("");
         let count = self.query(
-            "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind!='cancel'",
-            "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind!='cancel'",
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND kind!='cancel'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND kind!='cancel'",
+            ),
         );
         let count: i64 = sqlx::query_scalar(count)
             .bind(&scope)
@@ -252,14 +308,34 @@ impl NetworkRuntimeCore {
                 .saturating_sub(ACTION_CAPACITY)
                 .saturating_add(1)
                 .max(128);
-            let stmt=self.query("SELECT command_hash FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind!='cancel' AND result IS NOT NULL ORDER BY command_seq LIMIT $2 FOR UPDATE","SELECT command_hash FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind!='cancel' AND result IS NOT NULL ORDER BY command_seq LIMIT ? FOR UPDATE");
+            let stmt = self.query(
+                concat!(
+                    "SELECT command_hash FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=$1 AND kind!='cancel' AND result IS NOT NULL ",
+                    "ORDER BY command_seq LIMIT $2 FOR UPDATE",
+                ),
+                concat!(
+                    "SELECT command_hash FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=? AND kind!='cancel' AND result IS NOT NULL ",
+                    "ORDER BY command_seq LIMIT ? FOR UPDATE",
+                ),
+            );
             let keys = sqlx::query_scalar::<_, String>(stmt)
                 .bind(&scope)
                 .bind(need)
                 .fetch_all(&mut **tx)
                 .await
                 .map_err(db_error)?;
-            let delete=self.query("DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 AND result IS NOT NULL","DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? AND result IS NOT NULL");
+            let delete = self.query(
+                concat!(
+                    "DELETE FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=$1 AND command_hash=$2 AND result IS NOT NULL",
+                ),
+                concat!(
+                    "DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=? ",
+                    "AND command_hash=? AND result IS NOT NULL",
+                ),
+            );
             let mut pruned = 0i64;
             for key in keys {
                 let result = sqlx::query(delete)
@@ -274,9 +350,19 @@ impl NetworkRuntimeCore {
                 return Err(invalid("management command capacity exceeded"));
             }
         }
-        let stmt=self.query(
-            "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,acknowledged,digest,payload) VALUES($1,'',$2,$3,$4,$5,$6,$7,0,$8,$9)",
-            "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,acknowledged,digest,payload) VALUES(?,'',?,?,?,?,?,?,0,?,?)",
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,acknowledged,digest,payload) ",
+                "VALUES($1,'',$2,$3,$4,$5,$6,$7,0,$8,$9)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,acknowledged,digest,payload) ",
+                "VALUES(?,'',?,?,?,?,?,?,0,?,?)",
+            ),
         );
         sqlx::query(stmt)
             .bind(scope)
@@ -341,9 +427,35 @@ impl NetworkRuntimeCore {
         after: i64,
         limit: i64,
     ) -> Result<Vec<ManagedActionRecord>, Error> {
-        let stmt=self.query(
-            "SELECT a.scope_key,a.command_id,a.root_id,a.kind,a.command_seq,a.digest,a.payload,a.result FROM nofy_runtime_commands_v1 a WHERE a.scope_hash=$1 AND a.kind!='cancel' AND a.result IS NULL AND a.command_seq>$2 AND NOT EXISTS(SELECT 1 FROM nofy_runtime_commands_v1 p WHERE p.scope_hash=a.scope_hash AND p.kind!='cancel' AND p.root_hash=a.root_hash AND p.result IS NULL AND p.command_id!=a.command_id AND ((a.kind='abandon' AND p.kind='abandon' AND p.command_seq<a.command_seq) OR (a.kind!='abandon' AND (p.command_seq<a.command_seq OR p.kind='abandon')))) ORDER BY a.command_seq LIMIT $3",
-            "SELECT a.scope_key,a.command_id,a.root_id,a.kind,a.command_seq,a.digest,a.payload,a.result FROM nofy_runtime_commands_v1 a WHERE a.scope_hash=? AND a.kind!='cancel' AND a.result IS NULL AND a.command_seq>? AND NOT EXISTS(SELECT 1 FROM nofy_runtime_commands_v1 p WHERE p.scope_hash=a.scope_hash AND p.kind!='cancel' AND p.root_hash=a.root_hash AND p.result IS NULL AND p.command_hash!=a.command_hash AND ((a.kind='abandon' AND p.kind='abandon' AND p.command_seq<a.command_seq) OR (a.kind!='abandon' AND (p.command_seq<a.command_seq OR p.kind='abandon')))) ORDER BY a.command_seq LIMIT ?",
+        let stmt = self.query(
+            concat!(
+                "SELECT a.scope_key,a.command_id,a.root_id,a.kind,a.comma",
+                "nd_seq,a.digest,a.payload,a.result FROM ",
+                "nofy_runtime_commands_v1 a WHERE a.scope_hash=$1 AND ",
+                "a.kind!='cancel' AND a.result IS NULL AND ",
+                "a.command_seq>$2 AND NOT EXISTS(SELECT 1 FROM ",
+                "nofy_runtime_commands_v1 p WHERE ",
+                "p.scope_hash=a.scope_hash AND p.kind!='cancel' AND ",
+                "p.root_hash=a.root_hash AND p.result IS NULL AND ",
+                "p.command_id!=a.command_id AND ((a.kind='abandon' AND ",
+                "p.kind='abandon' AND p.command_seq<a.command_seq) OR ",
+                "(a.kind!='abandon' AND (p.command_seq<a.command_seq OR ",
+                "p.kind='abandon')))) ORDER BY a.command_seq LIMIT $3",
+            ),
+            concat!(
+                "SELECT a.scope_key,a.command_id,a.root_id,a.kind,a.comma",
+                "nd_seq,a.digest,a.payload,a.result FROM ",
+                "nofy_runtime_commands_v1 a WHERE a.scope_hash=? AND ",
+                "a.kind!='cancel' AND a.result IS NULL AND ",
+                "a.command_seq>? AND NOT EXISTS(SELECT 1 FROM ",
+                "nofy_runtime_commands_v1 p WHERE ",
+                "p.scope_hash=a.scope_hash AND p.kind!='cancel' AND ",
+                "p.root_hash=a.root_hash AND p.result IS NULL AND ",
+                "p.command_hash!=a.command_hash AND ((a.kind='abandon' ",
+                "AND p.kind='abandon' AND p.command_seq<a.command_seq) ",
+                "OR (a.kind!='abandon' AND (p.command_seq<a.command_seq ",
+                "OR p.kind='abandon')))) ORDER BY a.command_seq LIMIT ?",
+            ),
         );
         let rows = sqlx::query(stmt)
             .bind(digest_key(""))
@@ -389,9 +501,19 @@ impl NetworkRuntimeCore {
                 job_closed: false,
             });
         }
-        let stmt=self.query(
-            "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind!='cancel' AND root_hash=$2 AND (command_seq<$3 OR kind='abandon') AND result IS NULL LIMIT 1",
-            "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind!='cancel' AND root_hash=? AND (command_seq<? OR kind='abandon') AND result IS NULL LIMIT 1",
+        let stmt = self.query(
+            concat!(
+                "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND kind!='cancel' AND root_hash=$2 AND ",
+                "(command_seq<$3 OR kind='abandon') AND result IS NULL ",
+                "LIMIT 1",
+            ),
+            concat!(
+                "SELECT command_seq FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND kind!='cancel' AND root_hash=? AND ",
+                "(command_seq<? OR kind='abandon') AND result IS NULL ",
+                "LIMIT 1",
+            ),
         );
         let earlier = sqlx::query_scalar::<_, i64>(stmt)
             .bind(digest_key(""))
@@ -454,7 +576,18 @@ impl NetworkRuntimeCore {
             command_id: current.action.command_id.clone(),
             request_digest: managed_action_digest(&current.action)?,
         };
-        let stmt=self.query("UPDATE nofy_runtime_commands_v1 SET result=$1 WHERE scope_hash=$2 AND command_hash=$3 AND digest=$4 AND root_hash=$5 AND result IS NULL","UPDATE nofy_runtime_commands_v1 SET result=? WHERE scope_hash=? AND command_hash=? AND digest=? AND root_hash=? AND result IS NULL");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_commands_v1 SET result=$1 WHERE ",
+                "scope_hash=$2 AND command_hash=$3 AND digest=$4 AND ",
+                "root_hash=$5 AND result IS NULL",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_commands_v1 SET result=? WHERE ",
+                "scope_hash=? AND command_hash=? AND digest=? AND ",
+                "root_hash=? AND result IS NULL",
+            ),
+        );
         let changed = sqlx::query(stmt)
             .bind(encode(result)?)
             .bind(digest_key(""))

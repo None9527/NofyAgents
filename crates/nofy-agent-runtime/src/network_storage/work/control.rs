@@ -17,7 +17,18 @@ impl NetworkRuntimeCore {
         id: &str,
         hash: &str,
     ) -> Result<Option<Value>, Error> {
-        let stmt=self.query("SELECT scope_key,root_id,command_id,kind,digest,result FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2","SELECT scope_key,root_id,command_id,kind,digest,result FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT scope_key,root_id,command_id,kind,digest,result ",
+                "FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND ",
+                "command_hash=$2",
+            ),
+            concat!(
+                "SELECT scope_key,root_id,command_id,kind,digest,result ",
+                "FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND ",
+                "command_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(scope))
             .bind(digest_key(id))
@@ -55,7 +66,16 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         scope: &str,
     ) -> Result<(), Error> {
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind='work_receipt'","SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind='work_receipt'");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=$1 AND kind='work_receipt'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "scope_hash=? AND kind='work_receipt'",
+            ),
+        );
         let hash = digest_key(scope);
         let count: i64 = sqlx::query_scalar(stmt)
             .bind(&hash)
@@ -65,7 +85,20 @@ impl NetworkRuntimeCore {
         if count < WORK_CAPACITY {
             return Ok(());
         }
-        let stmt=self.query("SELECT scope_key,command_hash,result FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND kind='work_receipt' AND result IS NOT NULL ORDER BY command_seq LIMIT 2048","SELECT scope_key,command_hash,result FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND kind='work_receipt' AND result IS NOT NULL ORDER BY command_seq LIMIT 2048");
+        let stmt = self.query(
+            concat!(
+                "SELECT scope_key,command_hash,result FROM ",
+                "nofy_runtime_commands_v1 WHERE scope_hash=$1 AND ",
+                "kind='work_receipt' AND result IS NOT NULL ORDER BY ",
+                "command_seq LIMIT 2048",
+            ),
+            concat!(
+                "SELECT scope_key,command_hash,result FROM ",
+                "nofy_runtime_commands_v1 WHERE scope_hash=? AND ",
+                "kind='work_receipt' AND result IS NOT NULL ORDER BY ",
+                "command_seq LIMIT 2048",
+            ),
+        );
         let rows = sqlx::query(stmt)
             .bind(&hash)
             .fetch_all(&mut **tx)
@@ -101,12 +134,35 @@ impl NetworkRuntimeCore {
                 let seq = cursor
                     .parse::<i64>()
                     .map_err(|_| invalid("bad cancellation receipt cursor"))?;
-                let pending:i64=sqlx::query_scalar(self.query("SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE command_seq=$1 AND kind='cancel' AND acknowledged=0","SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE command_seq=? AND kind='cancel' AND acknowledged=0")).bind(seq).fetch_one(&mut **tx).await.map_err(db_error)?;
+                let pending: i64 = sqlx::query_scalar(self.query(
+                    concat!(
+                        "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                        "command_seq=$1 AND kind='cancel' AND acknowledged=0",
+                    ),
+                    concat!(
+                        "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                        "command_seq=? AND kind='cancel' AND acknowledged=0",
+                    ),
+                ))
+                .bind(seq)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_error)?;
                 if pending != 0 {
                     continue;
                 }
             }
-            let stmt=self.query("DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=$1 AND command_hash=$2 AND kind='work_receipt'","DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=? AND command_hash=? AND kind='work_receipt'");
+            let stmt = self.query(
+                concat!(
+                    "DELETE FROM nofy_runtime_commands_v1 WHERE ",
+                    "scope_hash=$1 AND command_hash=$2 AND ",
+                    "kind='work_receipt'",
+                ),
+                concat!(
+                    "DELETE FROM nofy_runtime_commands_v1 WHERE scope_hash=? ",
+                    "AND command_hash=? AND kind='work_receipt'",
+                ),
+            );
             pruned = pruned.saturating_add(
                 sqlx::query(stmt)
                     .bind(&hash)
@@ -327,7 +383,20 @@ impl NetworkRuntimeCore {
         }
         let value =
             serde_json::to_value(&receipt).map_err(|_| invalid("encode work control receipt"))?;
-        let stmt=self.query("INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,acknowledged,digest,payload,result) VALUES($1,$2,$3,$4,$5,$6,$7,'work_receipt',0,$8,$9,$10)","INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_key,command_hash,command_id,root_hash,root_id,command_seq,kind,acknowledged,digest,payload,result) VALUES(?,?,?,?,?,?,?,'work_receipt',0,?,?,?)");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,acknowledged,digest,payload,result) ",
+                "VALUES($1,$2,$3,$4,$5,$6,$7,'work_receipt',0,$8,$9,$10)",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
+                "y,command_hash,command_id,root_hash,root_id,command_seq,",
+                "kind,acknowledged,digest,payload,result) ",
+                "VALUES(?,?,?,?,?,?,?,'work_receipt',0,?,?,?)",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(&scope_key))
             .bind(&scope_key)

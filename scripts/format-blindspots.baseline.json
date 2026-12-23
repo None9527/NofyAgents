@@ -6,12 +6,11 @@
   "crates/nofy-agent-runtime/src/composition.rs": 13,
   "crates/nofy-agent-runtime/src/durable.rs": 4,
   "crates/nofy-agent-runtime/src/hooks/journal.rs": 1,
-  "crates/nofy-agent-runtime/src/hooks/primitive/storage.rs": 8,
+  "crates/nofy-agent-runtime/src/hooks/primitive/storage.rs": 7,
   "crates/nofy-agent-runtime/src/hooks/primitive/storage/recovery.rs": 6,
   "crates/nofy-agent-runtime/src/model/image_fallback.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/jobs/managed/abandonment/closed_receipts.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/jobs/managed/abandonment/support.rs": 1,
-  "crates/nofy-agent-runtime/src/supervisor/reconciliation.rs": 1,
   "crates/nofy-agent-runtime/src/supervisor/scoped_approvals.rs": 12,
   "crates/nofy-memory/src/index/semantic.rs": 1
 }

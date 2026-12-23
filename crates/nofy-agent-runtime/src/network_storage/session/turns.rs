@@ -5,7 +5,20 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         b: &SessionBinding,
     ) -> Result<(ProgramJobRecord, String), Error> {
-        let stmt=self.query("SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND managed_payload IS NOT NULL AND status NOT IN('cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1","SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND managed_payload IS NOT NULL AND status NOT IN('cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=$1 AND managed_payload IS NOT NULL AND ",
+                "status NOT IN('cancelled','abandoned') ORDER BY job_seq ",
+                "DESC LIMIT 1",
+            ),
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=? AND managed_payload IS NOT NULL AND ",
+                "status NOT IN('cancelled','abandoned') ORDER BY job_seq ",
+                "DESC LIMIT 1",
+            ),
+        );
         let run = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(&b.thread_key))
             .fetch_optional(&mut **tx)

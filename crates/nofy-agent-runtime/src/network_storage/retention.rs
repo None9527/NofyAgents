@@ -35,7 +35,18 @@ impl NetworkRuntimeCore {
         }
         // Lease before thread, but do not wait on an already-held row after
         // admission has acquired its job/session serialization rail.
-        let lock=self.query("SELECT original_key,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=$1 FOR UPDATE SKIP LOCKED","SELECT original_key,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=? FOR UPDATE SKIP LOCKED");
+        let lock = self.query(
+            concat!(
+                "SELECT original_key,expires_ms FROM ",
+                "nofy_runtime_leases_v1 WHERE key_hash=$1 FOR UPDATE ",
+                "SKIP LOCKED",
+            ),
+            concat!(
+                "SELECT original_key,expires_ms FROM ",
+                "nofy_runtime_leases_v1 WHERE key_hash=? FOR UPDATE SKIP ",
+                "LOCKED",
+            ),
+        );
         let owned = sqlx::query(lock)
             .bind(&hash)
             .fetch_optional(&mut **tx)
@@ -57,7 +68,16 @@ impl NetworkRuntimeCore {
         {
             return Ok(false);
         }
-        let stmt=self.query("SELECT original_key FROM nofy_runtime_threads_v1 WHERE key_hash=$1 FOR UPDATE SKIP LOCKED","SELECT original_key FROM nofy_runtime_threads_v1 WHERE key_hash=? FOR UPDATE SKIP LOCKED");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key FROM nofy_runtime_threads_v1 WHERE ",
+                "key_hash=$1 FOR UPDATE SKIP LOCKED",
+            ),
+            concat!(
+                "SELECT original_key FROM nofy_runtime_threads_v1 WHERE ",
+                "key_hash=? FOR UPDATE SKIP LOCKED",
+            ),
+        );
         let row = sqlx::query_scalar::<_, String>(stmt)
             .bind(&hash)
             .fetch_optional(&mut **tx)
@@ -138,7 +158,18 @@ impl NetworkRuntimeCore {
             return Ok(None);
         }
         let hash = digest_key(run);
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE root_hash=$1 AND ((scope_hash=$2 AND kind!='cancel' AND result IS NULL) OR (kind='cancel' AND acknowledged=0))","SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE root_hash=? AND ((scope_hash=? AND kind!='cancel' AND result IS NULL) OR (kind='cancel' AND acknowledged=0))");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "root_hash=$1 AND ((scope_hash=$2 AND kind!='cancel' AND ",
+                "result IS NULL) OR (kind='cancel' AND acknowledged=0))",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_commands_v1 WHERE ",
+                "root_hash=? AND ((scope_hash=? AND kind!='cancel' AND ",
+                "result IS NULL) OR (kind='cancel' AND acknowledged=0))",
+            ),
+        );
         let unresolved: i64 = sqlx::query_scalar(stmt)
             .bind(&hash)
             .bind(digest_key(""))
@@ -148,7 +179,16 @@ impl NetworkRuntimeCore {
         if unresolved != 0 {
             return Ok(None);
         }
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_approvals_v1 WHERE root_hash=$1 AND decision IS NULL","SELECT COUNT(*) FROM nofy_runtime_approvals_v1 WHERE root_hash=? AND decision IS NULL");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_approvals_v1 WHERE ",
+                "root_hash=$1 AND decision IS NULL",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_approvals_v1 WHERE ",
+                "root_hash=? AND decision IS NULL",
+            ),
+        );
         if sqlx::query_scalar::<_, i64>(stmt)
             .bind(&hash)
             .fetch_one(&mut **tx)
@@ -158,7 +198,16 @@ impl NetworkRuntimeCore {
         {
             return Ok(None);
         }
-        let stmt=self.query("SELECT child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' LIMIT 4097","SELECT child_id,payload FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' LIMIT 4097");
+        let stmt = self.query(
+            concat!(
+                "SELECT child_id,payload FROM nofy_runtime_children_v1 ",
+                "WHERE root_hash=$1 AND mode='attached' LIMIT 4097",
+            ),
+            concat!(
+                "SELECT child_id,payload FROM nofy_runtime_children_v1 ",
+                "WHERE root_hash=? AND mode='attached' LIMIT 4097",
+            ),
+        );
         let children = sqlx::query(stmt)
             .bind(&hash)
             .fetch_all(&mut **tx)
@@ -202,7 +251,16 @@ impl NetworkRuntimeCore {
         }
         // Any recorded background descendant is a lineage reference, not
         // merely a currently active slot. Prune leaves before their parents.
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE origin_hash=$1 AND mode='background'","SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE origin_hash=? AND mode='background'");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "origin_hash=$1 AND mode='background'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_children_v1 WHERE ",
+                "origin_hash=? AND mode='background'",
+            ),
+        );
         if sqlx::query_scalar::<_, i64>(stmt)
             .bind(&hash)
             .fetch_one(&mut **tx)
@@ -212,7 +270,19 @@ impl NetworkRuntimeCore {
         {
             return Ok(None);
         }
-        let stmt=self.query("SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE (payload::jsonb #>> '{spec,scope,root_run_id}')=$1 LIMIT 4097","SELECT original_key,payload FROM nofy_runtime_budget_roots_v1 WHERE BINARY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.spec.scope.root_run_id'))=BINARY ? LIMIT 4097");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,payload FROM ",
+                "nofy_runtime_budget_roots_v1 WHERE (payload::jsonb #>> ",
+                "'{spec,scope,root_run_id}')=$1 LIMIT 4097",
+            ),
+            concat!(
+                "SELECT original_key,payload FROM ",
+                "nofy_runtime_budget_roots_v1 WHERE BINARY ",
+                "JSON_UNQUOTE(JSON_EXTRACT(payload,'$.spec.scope.root_run",
+                "_id'))=BINARY ? LIMIT 4097",
+            ),
+        );
         let roots = sqlx::query(stmt)
             .bind(run)
             .fetch_all(&mut **tx)
@@ -259,7 +329,33 @@ impl NetworkRuntimeCore {
         let mut after = 0i64;
         // Session-associated jobs (including never-admitted turns) and all
         // unresolved ownership references must remain complete.
-        let stmt=self.query("SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j WHERE j.managed_payload IS NOT NULL AND j.job_seq>$1 AND j.status IN('closed','cancelled','abandoned','failed') AND NOT EXISTS(SELECT 1 FROM nofy_runtime_sessions_v1 s WHERE s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_session_ops_v1 s WHERE s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_children_v1 w WHERE w.mode='background' AND (w.child_hash=j.run_hash OR w.origin_hash=j.run_hash)) ORDER BY j.job_seq LIMIT 512","SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j WHERE j.managed_payload IS NOT NULL AND j.job_seq>? AND j.status IN('closed','cancelled','abandoned','failed') AND NOT EXISTS(SELECT 1 FROM nofy_runtime_sessions_v1 s WHERE s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_session_ops_v1 s WHERE s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_children_v1 w WHERE w.mode='background' AND (w.child_hash=j.run_hash OR w.origin_hash=j.run_hash)) ORDER BY j.job_seq LIMIT 512");
+        let stmt = self.query(
+            concat!(
+                "SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j ",
+                "WHERE j.managed_payload IS NOT NULL AND j.job_seq>$1 ",
+                "AND j.status IN('closed','cancelled','abandoned','failed",
+                "') AND NOT EXISTS(SELECT 1 FROM ",
+                "nofy_runtime_sessions_v1 s WHERE ",
+                "s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 ",
+                "FROM nofy_runtime_session_ops_v1 s WHERE ",
+                "s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM ",
+                "nofy_runtime_children_v1 w WHERE w.mode='background' ",
+                "AND (w.child_hash=j.run_hash OR ",
+                "w.origin_hash=j.run_hash)) ORDER BY j.job_seq LIMIT 512",
+            ),
+            concat!(
+                "SELECT j.run_id,j.job_seq FROM nofy_runtime_jobs_v1 j ",
+                "WHERE j.managed_payload IS NOT NULL AND j.job_seq>? AND ",
+                "j.status IN('closed','cancelled','abandoned','failed') ",
+                "AND NOT EXISTS(SELECT 1 FROM nofy_runtime_sessions_v1 s ",
+                "WHERE s.thread_hash=j.thread_hash) AND NOT ",
+                "EXISTS(SELECT 1 FROM nofy_runtime_session_ops_v1 s ",
+                "WHERE s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 ",
+                "FROM nofy_runtime_children_v1 w WHERE ",
+                "w.mode='background' AND (w.child_hash=j.run_hash OR ",
+                "w.origin_hash=j.run_hash)) ORDER BY j.job_seq LIMIT 512",
+            ),
+        );
         while pruned < needed {
             let rows = sqlx::query(stmt)
                 .bind(after)
@@ -278,7 +374,34 @@ impl NetworkRuntimeCore {
                 };
                 // Original candidate may have enrolled in a session or been
                 // assigned as background work before taking its lock.
-                let stmt=self.query("UPDATE nofy_runtime_jobs_v1 j SET managed_digest=NULL,managed_payload=NULL WHERE j.run_hash=$1 AND j.digest=$2 AND j.managed_payload IS NOT NULL AND NOT EXISTS(SELECT 1 FROM nofy_runtime_sessions_v1 s WHERE s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_session_ops_v1 s WHERE s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_children_v1 w WHERE w.mode='background' AND (w.child_hash=j.run_hash OR w.origin_hash=j.run_hash))","UPDATE nofy_runtime_jobs_v1 j SET managed_digest=NULL,managed_payload=NULL WHERE j.run_hash=? AND j.digest=? AND j.managed_payload IS NOT NULL AND NOT EXISTS(SELECT 1 FROM nofy_runtime_sessions_v1 s WHERE s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_session_ops_v1 s WHERE s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM nofy_runtime_children_v1 w WHERE w.mode='background' AND (w.child_hash=j.run_hash OR w.origin_hash=j.run_hash))");
+                let stmt = self.query(
+                    concat!(
+                        "UPDATE nofy_runtime_jobs_v1 j SET ",
+                        "managed_digest=NULL,managed_payload=NULL WHERE ",
+                        "j.run_hash=$1 AND j.digest=$2 AND j.managed_payload IS ",
+                        "NOT NULL AND NOT EXISTS(SELECT 1 FROM ",
+                        "nofy_runtime_sessions_v1 s WHERE ",
+                        "s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 ",
+                        "FROM nofy_runtime_session_ops_v1 s WHERE ",
+                        "s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM ",
+                        "nofy_runtime_children_v1 w WHERE w.mode='background' ",
+                        "AND (w.child_hash=j.run_hash OR ",
+                        "w.origin_hash=j.run_hash))",
+                    ),
+                    concat!(
+                        "UPDATE nofy_runtime_jobs_v1 j SET ",
+                        "managed_digest=NULL,managed_payload=NULL WHERE ",
+                        "j.run_hash=? AND j.digest=? AND j.managed_payload IS ",
+                        "NOT NULL AND NOT EXISTS(SELECT 1 FROM ",
+                        "nofy_runtime_sessions_v1 s WHERE ",
+                        "s.thread_hash=j.thread_hash) AND NOT EXISTS(SELECT 1 ",
+                        "FROM nofy_runtime_session_ops_v1 s WHERE ",
+                        "s.run_hash=j.run_hash) AND NOT EXISTS(SELECT 1 FROM ",
+                        "nofy_runtime_children_v1 w WHERE w.mode='background' ",
+                        "AND (w.child_hash=j.run_hash OR ",
+                        "w.origin_hash=j.run_hash))",
+                    ),
+                );
                 pruned = pruned.saturating_add(
                     sqlx::query(stmt)
                         .bind(digest_key(&run))

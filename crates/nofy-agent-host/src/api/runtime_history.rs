@@ -69,9 +69,18 @@ pub(super) async fn inspect_view(host: &KernelHost) -> Result<Value> {
     #[cfg(feature = "network-runtime-storage")]
     if let crate::RuntimeBackend::Network(owner) = &host.backend {
         let pending = owner.core.pending_retirement().await?.is_some();
-        return Ok(
-            json!({"protocol":"nofy.runtime-history/network/v1","backend":{"id":match owner.core.network_dialect(){nofy_agent_runtime::network_storage::NetworkDialect::Postgres=>"postgres",nofy_agent_runtime::network_storage::NetworkDialect::MySql=>"mysql"}},"identity_digest":nofy_agent_runtime::system::content_digest(&owner.core.authority_identity())?,"writable":owner.healthy(),"retirement_pending":pending,"file_transfer_supported":false}),
-        );
+        let backend = match owner.core.network_dialect() {
+            nofy_agent_runtime::network_storage::NetworkDialect::Postgres => "postgres",
+            nofy_agent_runtime::network_storage::NetworkDialect::MySql => "mysql",
+        };
+        return Ok(json!({
+            "protocol": "nofy.runtime-history/network/v1",
+            "backend": {"id": backend},
+            "identity_digest": nofy_agent_runtime::system::content_digest(&owner.core.authority_identity())?,
+            "writable": owner.healthy(),
+            "retirement_pending": pending,
+            "file_transfer_supported": false
+        }));
     }
     let controller = host.sqlite_history()?.clone();
     let view = tokio::task::spawn_blocking(move || controller.view())

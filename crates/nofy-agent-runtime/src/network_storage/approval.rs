@@ -87,16 +87,30 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ApprovalRow>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE key_hash=$1 FOR UPDATE"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE key_hash=$1 ",
+                    "FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE key_hash=? FOR UPDATE"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE key_hash=? ",
+                    "FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE key_hash=$1"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE key_hash=$1",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE key_hash=?"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE key_hash=?",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -131,9 +145,17 @@ impl NetworkRuntimeCore {
             )
         } else {
             self.query(
-            "INSERT INTO nofy_runtime_approvals_v1(payload,decision,key_hash,original_key,root_hash,root_id,run_hash,run_id,call_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-            "INSERT INTO nofy_runtime_approvals_v1(payload,decision,key_hash,original_key,root_hash,root_id,run_hash,run_id,call_json) VALUES(?,?,?,?,?,?,?,?,?)",
-        )
+                concat!(
+                    "INSERT INTO nofy_runtime_approvals_v1(payload,decision,k",
+                    "ey_hash,original_key,root_hash,root_id,run_hash,run_id,c",
+                    "all_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_approvals_v1(payload,decision,k",
+                    "ey_hash,original_key,root_hash,root_id,run_hash,run_id,c",
+                    "all_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                ),
+            )
         };
         let mut q = sqlx::query(stmt)
             .bind(encode(&row.payload)?)
@@ -169,16 +191,32 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<ApprovalGrant>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id=$1 FOR UPDATE"
+                concat!(
+                    "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                    ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                    "grant_id=$1 FOR UPDATE",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id=? FOR UPDATE"
+                concat!(
+                    "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                    ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                    "grant_id=? FOR UPDATE",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id=$1"
+                concat!(
+                    "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                    ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                    "grant_id=$1",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id=?"
+                concat!(
+                    "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                    ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                    "grant_id=?",
+                )
             }
         };
         let row = sqlx::query(stmt)
@@ -193,9 +231,19 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         offer: &ApprovalRuleOffer,
     ) -> Result<Option<(bool, String)>, Error> {
-        let stmt=self.query(
-            "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE anchor_hash=$1 AND policy_hash=$2 AND rule_hash=$3 AND active=1 ORDER BY allowed,grant_id LIMIT 1 FOR UPDATE",
-            "SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE anchor_hash=? AND policy_hash=? AND rule_hash=? AND active=1 ORDER BY allowed,grant_id LIMIT 1 FOR UPDATE",
+        let stmt = self.query(
+            concat!(
+                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                "anchor_hash=$1 AND policy_hash=$2 AND rule_hash=$3 AND ",
+                "active=1 ORDER BY allowed,grant_id LIMIT 1 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                "anchor_hash=? AND policy_hash=? AND rule_hash=? AND ",
+                "active=1 ORDER BY allowed,grant_id LIMIT 1 FOR UPDATE",
+            ),
         );
         let mut result = None;
         for anchor in offer.anchors.values() {
@@ -232,14 +280,30 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let stmt = if exists {
             self.query(
-            "UPDATE nofy_runtime_grants_v1 SET active=$1,allowed=$2,digest=$3,payload=$4 WHERE grant_id=$5",
-            "UPDATE nofy_runtime_grants_v1 SET active=?,allowed=?,digest=?,payload=? WHERE grant_id=?",
-        )
+                concat!(
+                    "UPDATE nofy_runtime_grants_v1 SET ",
+                    "active=$1,allowed=$2,digest=$3,payload=$4 WHERE ",
+                    "grant_id=$5",
+                ),
+                concat!(
+                    "UPDATE nofy_runtime_grants_v1 SET ",
+                    "active=?,allowed=?,digest=?,payload=? WHERE grant_id=?",
+                ),
+            )
         } else {
             self.query(
-            "INSERT INTO nofy_runtime_grants_v1(active,allowed,digest,payload,grant_id,anchor_hash,policy_hash,rule_hash,anchor,policy_id,rule_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-            "INSERT INTO nofy_runtime_grants_v1(active,allowed,digest,payload,grant_id,anchor_hash,policy_hash,rule_hash,anchor,policy_id,rule_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        )
+                concat!(
+                    "INSERT INTO nofy_runtime_grants_v1(active,allowed,digest",
+                    ",payload,grant_id,anchor_hash,policy_hash,rule_hash,anch",
+                    "or,policy_id,rule_key) ",
+                    "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                ),
+                concat!(
+                    "INSERT INTO nofy_runtime_grants_v1(active,allowed,digest",
+                    ",payload,grant_id,anchor_hash,policy_hash,rule_hash,anch",
+                    "or,policy_id,rule_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ),
+            )
         };
         let mut q = sqlx::query(stmt)
             .bind(i64::from(grant.active))
@@ -297,7 +361,18 @@ impl NetworkRuntimeCore {
         }
         for address in addresses {
             let key = address.key()?;
-            let stmt=self.query("SELECT address_key FROM nofy_runtime_commands_v1 WHERE address_hash=$1 AND kind='cancel' AND acknowledged=0 LIMIT 1","SELECT address_key FROM nofy_runtime_commands_v1 WHERE address_hash=? AND kind='cancel' AND acknowledged=0 LIMIT 1");
+            let stmt = self.query(
+                concat!(
+                    "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                    "address_hash=$1 AND kind='cancel' AND acknowledged=0 ",
+                    "LIMIT 1",
+                ),
+                concat!(
+                    "SELECT address_key FROM nofy_runtime_commands_v1 WHERE ",
+                    "address_hash=? AND kind='cancel' AND acknowledged=0 ",
+                    "LIMIT 1",
+                ),
+            );
             if let Some(row) = sqlx::query(stmt)
                 .bind(digest_key(&key))
                 .fetch_optional(&mut **tx)
@@ -467,7 +542,20 @@ impl NetworkRuntimeCore {
         root: &str,
         run: &str,
     ) -> Result<Option<String>, Error> {
-        let stmt=self.query("SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE root_hash=$1 AND run_hash=$2 AND decision IS NULL ORDER BY original_key COLLATE \"C\" LIMIT 1","SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE root_hash=? AND run_hash=? AND decision IS NULL ORDER BY BINARY original_key LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                "ision FROM nofy_runtime_approvals_v1 WHERE root_hash=$1 ",
+                "AND run_hash=$2 AND decision IS NULL ORDER BY ",
+                "original_key COLLATE \"C\" LIMIT 1",
+            ),
+            concat!(
+                "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                "ision FROM nofy_runtime_approvals_v1 WHERE root_hash=? ",
+                "AND run_hash=? AND decision IS NULL ORDER BY BINARY ",
+                "original_key LIMIT 1",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(root))
             .bind(digest_key(run))
@@ -492,16 +580,32 @@ impl NetworkRuntimeCore {
     async fn approval_rows(&self, run: &str, pending: bool) -> Result<Vec<ApprovalRow>, Error> {
         let stmt = match (self.dialect, pending) {
             (NetworkDialect::Postgres, true) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE run_hash=$1 AND decision IS NULL ORDER BY key_hash"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE run_hash=$1 ",
+                    "AND decision IS NULL ORDER BY key_hash",
+                )
             }
             (NetworkDialect::MySql, true) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE run_hash=? AND decision IS NULL ORDER BY key_hash"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE run_hash=? ",
+                    "AND decision IS NULL ORDER BY key_hash",
+                )
             }
             (NetworkDialect::Postgres, false) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE run_hash=$1 ORDER BY key_hash"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE run_hash=$1 ",
+                    "ORDER BY key_hash",
+                )
             }
             (NetworkDialect::MySql, false) => {
-                "SELECT original_key,root_id,run_id,call_json,payload,decision FROM nofy_runtime_approvals_v1 WHERE run_hash=? ORDER BY key_hash"
+                concat!(
+                    "SELECT original_key,root_id,run_id,call_json,payload,dec",
+                    "ision FROM nofy_runtime_approvals_v1 WHERE run_hash=? ",
+                    "ORDER BY key_hash",
+                )
             }
         };
         let mut tx = self.begin().await?;
@@ -610,7 +714,20 @@ impl NetworkRuntimeCore {
         if !(1..=256).contains(&limit) || after.len() > 64 {
             return Err(bad("invalid grants cursor or limit"));
         }
-        let stmt=self.query("SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id>$1 AND ($2=1 OR active=1) ORDER BY grant_id LIMIT $3","SELECT grant_id,anchor,policy_id,rule_key,active,allowed,digest,payload FROM nofy_runtime_grants_v1 WHERE grant_id>? AND (?=1 OR active=1) ORDER BY grant_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                "grant_id>$1 AND ($2=1 OR active=1) ORDER BY grant_id ",
+                "LIMIT $3",
+            ),
+            concat!(
+                "SELECT grant_id,anchor,policy_id,rule_key,active,allowed",
+                ",digest,payload FROM nofy_runtime_grants_v1 WHERE ",
+                "grant_id>? AND (?=1 OR active=1) ORDER BY grant_id ",
+                "LIMIT ?",
+            ),
+        );
         let mut tx = self.begin().await?;
         let rows = sqlx::query(stmt)
             .bind(after)

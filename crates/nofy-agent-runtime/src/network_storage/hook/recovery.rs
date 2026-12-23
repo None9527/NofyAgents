@@ -77,7 +77,18 @@ impl NetworkRuntimeCore {
                 next: None,
             });
         }
-        let stmt=self.query("SELECT effect_id FROM nofy_runtime_hook_effects_v1 WHERE root_hash=$1 AND effect_id>$2 ORDER BY effect_id LIMIT $3","SELECT effect_id FROM nofy_runtime_hook_effects_v1 WHERE root_hash=? AND effect_id>? ORDER BY effect_id LIMIT ?");
+        let stmt = self.query(
+            concat!(
+                "SELECT effect_id FROM nofy_runtime_hook_effects_v1 ",
+                "WHERE root_hash=$1 AND effect_id>$2 ORDER BY effect_id ",
+                "LIMIT $3",
+            ),
+            concat!(
+                "SELECT effect_id FROM nofy_runtime_hook_effects_v1 ",
+                "WHERE root_hash=? AND effect_id>? ORDER BY effect_id ",
+                "LIMIT ?",
+            ),
+        );
         let ids = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(root))
             .bind(after.unwrap_or_default())

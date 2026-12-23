@@ -96,7 +96,21 @@ impl NetworkRuntimeCore {
         if tx.managed() && op.prepared.is_some() {
             tx.stage_declaration("session_operation", &r.command_id, &encode(op)?)?;
         }
-        let stmt=self.query("INSERT INTO nofy_runtime_session_ops_v1(command_hash,command_id,session_hash,session_id,operation,phase,run_hash,run_id,digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(command_hash) DO NOTHING","INSERT INTO nofy_runtime_session_ops_v1(command_hash,command_id,session_hash,session_id,operation,phase,run_hash,run_id,digest,payload) VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE command_hash=command_hash");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_session_ops_v1(command_hash,com",
+                "mand_id,session_hash,session_id,operation,phase,run_hash",
+                ",run_id,digest,payload) ",
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON ",
+                "CONFLICT(command_hash) DO NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_session_ops_v1(command_hash,com",
+                "mand_id,session_hash,session_id,operation,phase,run_hash",
+                ",run_id,digest,payload) VALUES(?,?,?,?,?,?,?,?,?,?) ON ",
+                "DUPLICATE KEY UPDATE command_hash=command_hash",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(&r.command_id))
             .bind(&r.command_id)
@@ -141,7 +155,16 @@ impl NetworkRuntimeCore {
                 tx.stage_declaration("session_operation", &r.command_id, &encode(op)?)?;
             }
         }
-        let stmt=self.query("UPDATE nofy_runtime_session_ops_v1 SET phase=$1,digest=$2,payload=$3 WHERE command_hash=$4","UPDATE nofy_runtime_session_ops_v1 SET phase=?,digest=?,payload=? WHERE command_hash=?");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_session_ops_v1 SET ",
+                "phase=$1,digest=$2,payload=$3 WHERE command_hash=$4",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_session_ops_v1 SET ",
+                "phase=?,digest=?,payload=? WHERE command_hash=?",
+            ),
+        );
         sqlx::query(stmt)
             .bind(&r.phase)
             .bind(content_digest(op)?)
@@ -442,7 +465,16 @@ impl NetworkRuntimeCore {
             .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
-        let a=self.query("SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND job_seq<$2 AND status<>'cancelled'","SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND job_seq<? AND status<>'cancelled'");
+        let a = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=$1 AND job_seq<$2 AND status<>'cancelled'",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=? AND job_seq<? AND status<>'cancelled'",
+            ),
+        );
         let earlier: i64 = sqlx::query_scalar(a)
             .bind(digest_key(&key))
             .bind(db_integer(job.sequence)?)
@@ -497,7 +529,18 @@ impl NetworkRuntimeCore {
             },
         )
         .await?;
-        let stmt=self.query("SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND run_hash<>$2 AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq","SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND run_hash<>? AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=$1 AND run_hash<>$2 AND status NOT ",
+                "IN('closed','cancelled','abandoned') ORDER BY job_seq",
+            ),
+            concat!(
+                "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=? AND run_hash<>? AND status NOT ",
+                "IN('closed','cancelled','abandoned') ORDER BY job_seq",
+            ),
+        );
         let runs = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(&b.thread_key))
             .bind(digest_key(root))

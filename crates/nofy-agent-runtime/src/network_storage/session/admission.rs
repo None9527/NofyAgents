@@ -6,7 +6,16 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         run: &str,
     ) -> Result<Option<SessionAdmissionIntent>, Error> {
-        let stmt=self.query("SELECT run_id,admission_digest,admission_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=$1","SELECT run_id,admission_digest,admission_payload FROM nofy_runtime_jobs_v1 WHERE run_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id,admission_digest,admission_payload FROM ",
+                "nofy_runtime_jobs_v1 WHERE run_hash=$1",
+            ),
+            concat!(
+                "SELECT run_id,admission_digest,admission_payload FROM ",
+                "nofy_runtime_jobs_v1 WHERE run_hash=?",
+            ),
+        );
         let row = sqlx::query(stmt)
             .bind(digest_key(run))
             .fetch_optional(&mut **tx)
@@ -53,7 +62,18 @@ impl NetworkRuntimeCore {
                 tx.stage_declaration("session_admission", &i.run_id, &encode(i)?)?;
             }
         }
-        let stmt=self.query("UPDATE nofy_runtime_jobs_v1 SET admission_digest=$1,admission_payload=$2 WHERE run_hash=$3 AND digest=$4","UPDATE nofy_runtime_jobs_v1 SET admission_digest=?,admission_payload=? WHERE run_hash=? AND digest=?");
+        let stmt = self.query(
+            concat!(
+                "UPDATE nofy_runtime_jobs_v1 SET ",
+                "admission_digest=$1,admission_payload=$2 WHERE ",
+                "run_hash=$3 AND digest=$4",
+            ),
+            concat!(
+                "UPDATE nofy_runtime_jobs_v1 SET ",
+                "admission_digest=?,admission_payload=? WHERE run_hash=? ",
+                "AND digest=?",
+            ),
+        );
         sqlx::query(stmt)
             .bind(content_digest(i)?)
             .bind(encode(i)?)
@@ -91,7 +111,18 @@ impl NetworkRuntimeCore {
             }
             return Ok(());
         }
-        let stmt=self.query("SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND job_seq<$2 AND status NOT IN('closed','cancelled','abandoned')","SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND job_seq<? AND status NOT IN('closed','cancelled','abandoned')");
+        let stmt = self.query(
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=$1 AND job_seq<$2 AND status NOT ",
+                "IN('closed','cancelled','abandoned')",
+            ),
+            concat!(
+                "SELECT COUNT(*) FROM nofy_runtime_jobs_v1 WHERE ",
+                "thread_hash=? AND job_seq<? AND status NOT ",
+                "IN('closed','cancelled','abandoned')",
+            ),
+        );
         let prior: i64 = sqlx::query_scalar(stmt)
             .bind(digest_key(&key))
             .bind(db_integer(job.sequence)?)
@@ -256,7 +287,18 @@ impl NetworkRuntimeCore {
         {
             return Ok(());
         }
-        let stmt=self.query("SELECT command_id FROM nofy_runtime_session_ops_v1 WHERE session_hash=$1 AND run_hash=$2 AND operation='session.turn' AND phase='applied' LIMIT 1","SELECT command_id FROM nofy_runtime_session_ops_v1 WHERE session_hash=? AND run_hash=? AND operation='session.turn' AND phase='applied' LIMIT 1");
+        let stmt = self.query(
+            concat!(
+                "SELECT command_id FROM nofy_runtime_session_ops_v1 ",
+                "WHERE session_hash=$1 AND run_hash=$2 AND ",
+                "operation='session.turn' AND phase='applied' LIMIT 1",
+            ),
+            concat!(
+                "SELECT command_id FROM nofy_runtime_session_ops_v1 ",
+                "WHERE session_hash=? AND run_hash=? AND ",
+                "operation='session.turn' AND phase='applied' LIMIT 1",
+            ),
+        );
         let id = sqlx::query_scalar::<_, String>(stmt)
             .bind(digest_key(&b.session.id))
             .bind(digest_key(&job.submission.run_id))
@@ -283,7 +325,20 @@ impl NetworkRuntimeCore {
         now: u64,
     ) -> Result<(), Error> {
         self.session_turn_authorized(tx, b, job).await?;
-        let stmt=self.query("INSERT INTO nofy_runtime_session_turns_v1(run_hash,run_id,session_hash,session_id,job_seq,submission_digest,admitted_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(run_hash) DO NOTHING","INSERT INTO nofy_runtime_session_turns_v1(run_hash,run_id,session_hash,session_id,job_seq,submission_digest,admitted_at_ms) VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE run_hash=run_hash");
+        let stmt = self.query(
+            concat!(
+                "INSERT INTO nofy_runtime_session_turns_v1(run_hash,run_i",
+                "d,session_hash,session_id,job_seq,submission_digest,admi",
+                "tted_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON ",
+                "CONFLICT(run_hash) DO NOTHING",
+            ),
+            concat!(
+                "INSERT INTO nofy_runtime_session_turns_v1(run_hash,run_i",
+                "d,session_hash,session_id,job_seq,submission_digest,admi",
+                "tted_at_ms) VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY ",
+                "UPDATE run_hash=run_hash",
+            ),
+        );
         sqlx::query(stmt)
             .bind(digest_key(&job.submission.run_id))
             .bind(&job.submission.run_id)
@@ -305,7 +360,18 @@ impl NetworkRuntimeCore {
         b: &SessionBinding,
         job: &ProgramJobRecord,
     ) -> Result<(), Error> {
-        let stmt=self.query("SELECT run_id,session_hash,session_id,job_seq,submission_digest FROM nofy_runtime_session_turns_v1 WHERE run_hash=$1","SELECT run_id,session_hash,session_id,job_seq,submission_digest FROM nofy_runtime_session_turns_v1 WHERE run_hash=?");
+        let stmt = self.query(
+            concat!(
+                "SELECT run_id,session_hash,session_id,job_seq,submission",
+                "_digest FROM nofy_runtime_session_turns_v1 WHERE ",
+                "run_hash=$1",
+            ),
+            concat!(
+                "SELECT run_id,session_hash,session_id,job_seq,submission",
+                "_digest FROM nofy_runtime_session_turns_v1 WHERE ",
+                "run_hash=?",
+            ),
+        );
         let r = sqlx::query(stmt)
             .bind(digest_key(&job.submission.run_id))
             .fetch_one(&mut **tx)
