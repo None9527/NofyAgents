@@ -1,6 +1,7 @@
 //! Read-only tree projection view over unified runs, `ChildWork` (`agent_runtime_children`),
 //! and unified `RunCommand` (`agent_runtime_commands`).
 use super::*;
+use crate::runtime_contract::{WorkCallerProof, WorkLifecycle};
 use crate::{
     mailbox::{InputAddress, cancel_in_transaction},
     system::{bounded_name, content_digest},
@@ -25,13 +26,39 @@ impl WorkCaller {
         &self.0.run_id
     }
 
-    fn check(&self, tx: &rusqlite::Transaction<'_>, now: u64) -> Result<(), Error> {
-        check_lease(tx, &self.0.lease, now)
+    fn into_proof(self) -> WorkCallerProof<Lease> {
+        WorkCallerProof {
+            root_run_id: self.0.run_id,
+            lease: self.0.lease,
+        }
     }
 }
 
-pub(in crate::supervisor) use ownership::WorkOwnership;
+fn check_work_caller(
+    tx: &rusqlite::Transaction<'_>,
+    caller: &WorkCallerProof<Lease>,
+    now: u64,
+) -> Result<(), Error> {
+    check_lease(tx, &caller.lease, now)?;
+    let owns: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_runs r JOIN agent_runtime_threads t
+                       ON t.key = r.thread_key AND t.active_run = r.id
+                       WHERE r.id = ?1 AND r.thread_key = ?2)",
+            params![caller.root_run_id, caller.lease.key],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if !owns {
+        return Err(Error::Checkpoint(
+            "work caller lease does not own its original root".into(),
+        ));
+    }
+    Ok(())
+}
+
 use ownership::*;
+pub(in crate::supervisor) use ownership::{WorkOwnership, persisted_work_parent};
 
 pub use crate::runtime_contract::{
     WorkAction, WorkBlocker, WorkCommand, WorkControlReceipt, WorkNode, WorkPage,
@@ -124,49 +151,8 @@ impl SqliteStore {
             return Ok(false);
         }
         let (caller, target_root) = (caller.to_owned(), target_root.to_owned());
-        self.read_transaction(move |tx| {
-            let caller_is_bg: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM agent_runtime_children
-                        WHERE mode = 'background' AND run_id = ?1
-                    )",
-                    [&caller],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            if caller_is_bg {
-                tx.query_row(
-                    "WITH RECURSIVE descendants(run_id, depth) AS (
-                        SELECT run_id, 1 FROM agent_runtime_children
-                        WHERE mode = 'background' AND origin_run_id = ?1
-                        UNION ALL
-                        SELECT c.run_id, d.depth + 1
-                        FROM agent_runtime_children c
-                        JOIN descendants d ON c.origin_run_id = d.run_id
-                        WHERE c.mode = 'background' AND d.depth < 32
-                    )
-                    SELECT EXISTS(SELECT 1 FROM descendants WHERE run_id = ?2)",
-                    params![caller, target_root],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)
-            } else {
-                tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1
-                        FROM agent_runtime_session_turns t
-                        JOIN agent_runtime_children w
-                          ON w.mode = 'background' AND w.session_id = t.session_id
-                        WHERE t.run_id = ?1 AND w.run_id = ?2
-                    )",
-                    params![caller, target_root],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)
-            }
-        })
-        .await
+        self.read_transaction(move |tx| work_can_control_in_tx(tx, &caller, &target_root))
+            .await
     }
 
     pub async fn work_list(
@@ -255,213 +241,58 @@ impl SqliteStore {
         command: WorkCommand,
         caller: Option<WorkCaller>,
     ) -> Result<serde_json::Value, Error> {
-        bounded_name(scope)?;
-        bounded_name(root)?;
-        bounded_name(&command.command_id)?;
-        let scope_key = format!("work:{scope}");
-        let root = root.to_owned();
-        let clock = self.clock.clone();
-        self.transaction(move |tx| {
-            let now = clock.now_ms();
-            if let Some(caller) = &caller {
-                caller.check(tx, now)?;
-            }
-            let digest = content_digest(&(&root, &command))?;
-            let previous: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT digest, result FROM agent_runtime_commands
-                     WHERE scope = ?1 AND command_id = ?2 AND kind = 'work_receipt'",
-                    params![scope_key, command.command_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some((hash, receipt)) = previous {
-                if hash != digest {
-                    return Err(Error::Checkpoint(
-                        "work control ID reused with different input".into(),
-                    ));
-                }
-                let receipt = receipt
-                    .ok_or_else(|| Error::Checkpoint("work control receipt missing".into()))?;
-                return serde_json::from_str(&receipt).map_err(db_error);
-            }
-            let node = inspect_node(tx, &root, &command.work_id)?.ok_or_else(|| {
-                Error::Composition("work identity was not found in the selected root".into())
-            })?;
-            if node.revision != command.expected_revision {
-                return Err(Error::Checkpoint(format!(
-                    "stale work revision; current revision is {}",
-                    node.revision
-                )));
-            }
-            let count: u64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM agent_runtime_commands
-                     WHERE scope = ?1 AND kind = 'work_receipt'",
-                    [&scope_key],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            if count >= WORK_COMMAND_CAPACITY {
-                let needed = i64::try_from(
-                    count
-                        .saturating_sub(WORK_COMMAND_CAPACITY)
-                        .saturating_add(1),
-                )
-                .unwrap_or(i64::MAX);
-                let limit = needed.max(WORK_COMMAND_PRUNE_BATCH);
-                let pruned = tx
-                    .execute(PRUNE_COMPLETED_WORK_COMMANDS_SQL, params![&scope_key, limit])
-                    .map_err(db_error)?;
-                if count.saturating_sub(pruned as u64) >= WORK_COMMAND_CAPACITY {
-                    return Err(Error::Checkpoint("work command capacity exceeded".into()));
-                }
-            }
-            let mut receipt = WorkControlReceipt {
-                work_id: node.work_id.clone(),
-                run_id: node.run_id.clone(),
-                command_id: command.command_id.clone(),
-                phase: "accepted",
-                cancellation_cursor: None,
-                action_id: None,
-            };
-            let native_id = format!(
-                "work-control:{}",
-                content_digest(&(&scope_key, &command.command_id))?
-            );
-            match command.action {
-                WorkAction::Cancel if node.actions.contains(&"cancel") => {
-                    let address = if node.run_id == root {
-                        let record: Option<String> = tx
-                            .query_row(
-                                "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
-                                [&root],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(db_error)?;
-                        if let Some(record) = record {
-                            let record: ExecutionRecord =
-                                serde_json::from_str(&record).map_err(db_error)?;
-                            Some(InputAddress {
-                                root_run_id: root.clone(),
-                                run_id: root.clone(),
-                                thread_id: record.thread_id,
-                                agent: record.snapshot.name().into(),
-                            })
-                        } else {
-                            jobs::cancel_queued(tx, &root, now)?;
-                            receipt.phase = "settled";
-                            None
-                        }
-                    } else {
-                        let record: String = tx
-                            .query_row(
-                                "SELECT payload FROM agent_runtime_children
-                                 WHERE root_id = ?1 AND key = ?2 AND mode = 'attached'",
-                                params![root, child_key(&root, &node.run_id)],
-                                |row| row.get(0),
-                            )
-                            .map_err(db_error)?;
-                        let record: ChildRunRecord =
-                            serde_json::from_str(&record).map_err(db_error)?;
-                        Some(InputAddress {
-                            root_run_id: root.clone(),
-                            run_id: record.run_id,
-                            thread_id: record.thread_id,
-                            agent: record.agent_name,
-                        })
-                    };
-                    if let Some(address) = address {
-                        let seq = cancel_in_transaction(tx, &address, &native_id)?;
-                        receipt.cancellation_cursor = Some(seq.to_string());
-                        if node.run_id == root
-                            && node.native_status == "paused"
-                            && node.kind == "workflow"
-                        {
-                            jobs::enqueue_work_action(
-                                tx,
-                                &jobs::ManagedAction {
-                                    command_id: native_id.clone(),
-                                    run_id: root.clone(),
-                                    command: jobs::RunCommand::Resume,
-                                },
-                            )?;
-                            receipt.action_id = Some(native_id);
-                        }
-                    }
-                }
-                WorkAction::Resume if node.actions.contains(&"resume") => {
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: native_id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Resume,
-                        },
-                    )?;
-                    receipt.action_id = Some(native_id);
-                }
-                WorkAction::RetryModel {
-                    ticket: RunControlCommand::RetryModel(ticket),
-                } if node.run_id == root
-                    && matches!(
-                        node.native_status.as_str(),
-                        "paused" | "failed" | "truncated"
-                    ) =>
-                {
-                    let id = ticket.command_id.clone();
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Control {
-                                control: RunControlCommand::RetryModel(ticket),
-                            },
-                        },
-                    )?;
-                    receipt.action_id = Some(id);
-                }
-                #[cfg(feature = "workflow")]
-                WorkAction::Human {
-                    workflow_path,
-                    expected_request,
-                    value,
-                } if node.actions.contains(&"human") => {
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: native_id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Human {
-                                target_run_id: node.run_id,
-                                workflow_path,
-                                expected_request,
-                                value,
-                            },
-                        },
-                    )?;
-                    receipt.action_id = Some(native_id);
-                }
-                _ => {
-                    return Err(Error::Composition(format!(
-                        "control unavailable for work in state {}",
-                        node.status
-                    )));
-                }
-            }
-            let value = serde_json::to_value(&receipt).map_err(db_error)?;
-            tx.execute(
-                "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
-                 VALUES(?1, ?2, ?3, 'work_receipt', ?4, '{}', ?5)",
-                params![scope_key, command.command_id, root, digest, value.to_string()],
-            )
-            .map_err(db_error)?;
-            Ok(value)
-        })
-        .await
+        self.apply_work_control(scope, root, command, caller.map(WorkCaller::into_proof))
+            .await
+    }
+}
+
+fn work_can_control_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    caller: &str,
+    target_root: &str,
+) -> Result<bool, Error> {
+    if caller == target_root {
+        return Ok(false);
+    }
+    let caller_is_bg: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                        SELECT 1 FROM agent_runtime_children
+                        WHERE mode = 'background' AND run_id = ?1
+                    )",
+            [&caller],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if caller_is_bg {
+        tx.query_row(
+            "WITH RECURSIVE descendants(run_id, depth) AS (
+                        SELECT run_id, 1 FROM agent_runtime_children
+                        WHERE mode = 'background' AND origin_run_id = ?1
+                        UNION ALL
+                        SELECT c.run_id, d.depth + 1
+                        FROM agent_runtime_children c
+                        JOIN descendants d ON c.origin_run_id = d.run_id
+                        WHERE c.mode = 'background' AND d.depth < 32
+                    )
+                    SELECT EXISTS(SELECT 1 FROM descendants WHERE run_id = ?2)",
+            params![caller, target_root],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
+    } else {
+        tx.query_row(
+            "SELECT EXISTS(
+                        SELECT 1
+                        FROM agent_runtime_session_turns t
+                        JOIN agent_runtime_children w
+                          ON w.mode = 'background' AND w.session_id = t.session_id
+                        WHERE t.run_id = ?1 AND w.run_id = ?2
+                    )",
+            params![caller, target_root],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
     }
 }
 
@@ -715,6 +546,242 @@ fn reconciliation_reason<'a>(
             }
             _ => return None,
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkLifecycle for SqliteStore {
+    async fn apply_work_control(
+        &self,
+        scope: &str,
+        root: &str,
+        command: WorkCommand,
+        caller: Option<WorkCallerProof<Lease>>,
+    ) -> Result<serde_json::Value, Error> {
+        bounded_name(scope)?;
+        bounded_name(root)?;
+        bounded_name(&command.command_id)?;
+        let scope_key = format!("work:{scope}");
+        let root = root.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let now = clock.now_ms();
+            if let Some(caller) = &caller {
+                check_work_caller(tx, caller, now)?;
+                // Recheck Host's embedded-root authorization in this transaction.
+                // Roots may control only actual attached children or permitted background descendants.
+                if caller.root_run_id == root {
+                    let owned_child = inspect_node(tx, &root, &command.work_id)?
+                        .is_some_and(|node| node.run_id != root && node.parent_work_id.is_some());
+                    if !owned_child || matches!(command.action, WorkAction::RetryModel {..}) {
+                        return Err(Error::Composition("work control cannot target its own root".into()));
+                    }
+                } else if !work_can_control_in_tx(tx, &caller.root_run_id, &root)? {
+                    return Err(Error::Composition("work control target is outside caller ownership".into()));
+                }
+            }
+            let digest = content_digest(&(&root, &command))?;
+            let previous: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT digest, result FROM agent_runtime_commands
+                     WHERE scope = ?1 AND command_id = ?2 AND kind = 'work_receipt'",
+                    params![scope_key, command.command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((hash, receipt)) = previous {
+                if hash != digest {
+                    return Err(Error::Checkpoint(
+                        "work control ID reused with different input".into(),
+                    ));
+                }
+                let receipt = receipt
+                    .ok_or_else(|| Error::Checkpoint("work control receipt missing".into()))?;
+                return serde_json::from_str(&receipt).map_err(db_error);
+            }
+            let node = inspect_node(tx, &root, &command.work_id)?.ok_or_else(|| {
+                Error::Composition("work identity was not found in the selected root".into())
+            })?;
+            if node.revision != command.expected_revision {
+                return Err(Error::Checkpoint(format!(
+                    "stale work revision; current revision is {}",
+                    node.revision
+                )));
+            }
+            let count: u64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_runtime_commands
+                     WHERE scope = ?1 AND kind = 'work_receipt'",
+                    [&scope_key],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if count >= WORK_COMMAND_CAPACITY {
+                let needed = i64::try_from(
+                    count
+                        .saturating_sub(WORK_COMMAND_CAPACITY)
+                        .saturating_add(1),
+                )
+                .unwrap_or(i64::MAX);
+                let limit = needed.max(WORK_COMMAND_PRUNE_BATCH);
+                let pruned = tx
+                    .execute(PRUNE_COMPLETED_WORK_COMMANDS_SQL, params![&scope_key, limit])
+                    .map_err(db_error)?;
+                if count.saturating_sub(pruned as u64) >= WORK_COMMAND_CAPACITY {
+                    return Err(Error::Checkpoint("work command capacity exceeded".into()));
+                }
+            }
+            let mut receipt = WorkControlReceipt {
+                work_id: node.work_id.clone(),
+                run_id: node.run_id.clone(),
+                command_id: command.command_id.clone(),
+                phase: "accepted",
+                cancellation_cursor: None,
+                action_id: None,
+            };
+            let native_id = format!(
+                "work-control:{}",
+                content_digest(&(&scope_key, &command.command_id))?
+            );
+            match command.action {
+                WorkAction::Cancel if node.actions.contains(&"cancel") => {
+                    let address = if node.run_id == root {
+                        let record: Option<String> = tx
+                            .query_row(
+                                "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
+                                [&root],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(db_error)?;
+                        if let Some(record) = record {
+                            let record: ExecutionRecord =
+                                serde_json::from_str(&record).map_err(db_error)?;
+                            Some(InputAddress {
+                                root_run_id: root.clone(),
+                                run_id: root.clone(),
+                                thread_id: record.thread_id,
+                                agent: record.snapshot.name().into(),
+                            })
+                        } else {
+                            jobs::cancel_queued(tx, &root, now)?;
+                            receipt.phase = "settled";
+                            None
+                        }
+                    } else {
+                        let record: String = tx
+                            .query_row(
+                                "SELECT payload FROM agent_runtime_children
+                                 WHERE root_id = ?1 AND key = ?2 AND mode = 'attached'",
+                                params![root, child_key(&root, &node.run_id)],
+                                |row| row.get(0),
+                            )
+                            .map_err(db_error)?;
+                        let record: ChildRunRecord =
+                            serde_json::from_str(&record).map_err(db_error)?;
+                        Some(InputAddress {
+                            root_run_id: root.clone(),
+                            run_id: record.run_id,
+                            thread_id: record.thread_id,
+                            agent: record.agent_name,
+                        })
+                    };
+                    if let Some(address) = address {
+                        let seq = cancel_in_transaction(tx, &address, &native_id)?;
+                        receipt.cancellation_cursor = Some(seq.to_string());
+                        if node.run_id == root
+                            && node.native_status == "paused"
+                            && node.kind == "workflow"
+                        {
+                            jobs::enqueue_work_action(
+                                tx,
+                                &jobs::ManagedAction {
+                                    command_id: native_id.clone(),
+                                    run_id: root.clone(),
+                                    command: jobs::RunCommand::Resume,
+                                },
+                            )?;
+                            receipt.action_id = Some(native_id);
+                        }
+                    }
+                }
+                WorkAction::Resume if node.actions.contains(&"resume") => {
+                    jobs::enqueue_work_action(
+                        tx,
+                        &jobs::ManagedAction {
+                            command_id: native_id.clone(),
+                            run_id: root.clone(),
+                            command: jobs::RunCommand::Resume,
+                        },
+                    )?;
+                    receipt.action_id = Some(native_id);
+                }
+                WorkAction::RetryModel {
+                    ticket: RunControlCommand::RetryModel(ticket),
+                } if node.run_id == root
+                    && matches!(
+                        node.native_status.as_str(),
+                        "paused" | "failed" | "truncated"
+                    ) =>
+                {
+                    let id = ticket.command_id.clone();
+                    jobs::enqueue_work_action(
+                        tx,
+                        &jobs::ManagedAction {
+                            command_id: id.clone(),
+                            run_id: root.clone(),
+                            command: jobs::RunCommand::Control {
+                                control: RunControlCommand::RetryModel(ticket),
+                            },
+                        },
+                    )?;
+                    receipt.action_id = Some(id);
+                }
+                #[cfg(feature = "workflow")]
+                WorkAction::Human {
+                    workflow_path,
+                    expected_request,
+                    value,
+                } if node.actions.contains(&"human") => {
+                    jobs::enqueue_work_action(
+                        tx,
+                        &jobs::ManagedAction {
+                            command_id: native_id.clone(),
+                            run_id: root.clone(),
+                            command: jobs::RunCommand::Human {
+                                target_run_id: node.run_id,
+                                workflow_path,
+                                expected_request,
+                                value,
+                            },
+                        },
+                    )?;
+                    receipt.action_id = Some(native_id);
+                }
+                _ => {
+                    return Err(Error::Composition(format!(
+                        "control unavailable for work in state {}",
+                        node.status
+                    )));
+                }
+            }
+            let value = serde_json::to_value(&receipt).map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload, result)
+                 VALUES(?1, ?2, ?3, 'work_receipt', ?4, '{}', ?5)",
+                params![scope_key, command.command_id, root, digest, value.to_string()],
+            )
+            .map_err(db_error)?;
+            Ok(value)
+        })
+        .await
+    }
+    async fn enqueue_work_action(
+        &self,
+        action: jobs::ManagedAction,
+    ) -> Result<jobs::ManagedActionRecord, Error> {
+        self.enqueue_managed_action(action).await
     }
 }
 

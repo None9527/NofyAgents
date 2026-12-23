@@ -5,6 +5,7 @@
 use super::protocol::EventPage;
 use super::*;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use nofy_agent_runtime::runtime_contract::WorkLifecycle;
 use nofy_agent_runtime::{
     RunOutcome, ToolCall,
     control::ControlError,
@@ -1463,7 +1464,7 @@ pub(crate) async fn control_run_in_process(
             };
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command,
@@ -1645,7 +1646,7 @@ pub(crate) async fn control_run_in_process(
             }
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command,
@@ -1748,7 +1749,7 @@ pub(crate) async fn control_run_in_process(
             };
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command,
@@ -1800,7 +1801,7 @@ pub(crate) async fn control_run_in_process(
             };
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command,
@@ -1830,7 +1831,7 @@ pub(crate) async fn control_run_in_process(
                 .map_err(|e| HostError::Invalid(e.to_string()))?;
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command: RunCommand::AmendBudget {
@@ -1860,7 +1861,7 @@ pub(crate) async fn control_run_in_process(
             .await?;
             let record = host
                 .store
-                .enqueue_managed_action(ManagedAction {
+                .enqueue_work_action(ManagedAction {
                     command_id,
                     run_id: root_id.clone(),
                     command: RunCommand::Abandon {

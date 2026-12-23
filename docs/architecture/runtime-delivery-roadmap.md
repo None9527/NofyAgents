@@ -206,3 +206,18 @@ transaction), worker's fenced FIFO claim, initial-input acknowledgement and
 closed-job replay; then rest of Work control, approval and effect/recovery
 transactions. Existing `Saved` job payload hash, native command sequence,
 original lease, input proof and pinned composition must survive unchanged.
+
+Internal Job/Work batch: `JobLifecycle` now handles Program and managed job
+admission, background ownership and parent receipt in the same transaction,
+fenced FIFO selection/claim, initial-input receipt validation, closed outcome
+replay, and native cancellation. The portable saved-job wrapper retains the
+old serialization and digest. `WorkLifecycle` is used by native work control
+and Host enqueue; embedded caller proof binds its original active root and
+the transaction rechecks exact attached/background control scope rather than
+relying exclusively on a stale Host preflight. SDK query callers now use the
+read authority. Wrong-thread or wrong-digest claim and premature initial ack
+cannot mutate state or perform model I/O; the actual original dispatch runs
+once. Runtime 118 unit, 67 matrix, Job, durable and Session suites passed;
+actual server kernel-SDK ownership and hostile parent/sibling controls passed
+(3 tests), as did Clippy for Runtime/Host/Eval/Server. Still a local checkpoint,
+not a network-backend delivery.

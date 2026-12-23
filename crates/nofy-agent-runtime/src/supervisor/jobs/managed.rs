@@ -338,7 +338,9 @@ impl RunSupervisor {
         request: ManagedRunRequest,
         system: &CompiledSystem,
     ) -> Result<ManagedRun, Error> {
-        self.submit_owned_work(request, system, None).await
+        self.submit_owned_work(request, system, None)
+            .await
+            .map(|receipt| receipt.run)
     }
 
     pub(in crate::supervisor) async fn submit_owned_work(
@@ -346,8 +348,8 @@ impl RunSupervisor {
         request: ManagedRunRequest,
         system: &CompiledSystem,
         ownership: Option<crate::supervisor::work::WorkOwnership>,
-    ) -> Result<ManagedRun, Error> {
-        let hash = request_digest(&request)?;
+    ) -> Result<ManagedAdmission, Error> {
+        request_digest(&request)?;
         if request.system != system.bundle.document.name || request.release != system.bundle.digest
         {
             return Err(Error::Composition(
@@ -367,40 +369,91 @@ impl RunSupervisor {
             &request.run_id,
             request.input.clone(),
         )?;
-        let clock = self.store.clock.clone();
         self.store
-            .transaction(move |tx| {
-                let now = clock.now_ms();
-                if let Some(ownership) = &ownership {
-                    ownership.admit(tx, &request, &hash, now)?;
+            .enqueue_managed_job(request, submission, ownership)
+            .await
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn enqueue_managed_job_native(
+        &self,
+        request: ManagedRunRequest,
+        submission: ProgramSubmission,
+        ownership: Option<OwnedWorkAdmission<Lease>>,
+    ) -> Result<ManagedAdmission, Error> {
+        let hash = request_digest(&request)?;
+        if submission.run_id != request.run_id
+            || submission.thread_id != request.thread_id
+            || submission.input != request.input
+        {
+            return Err(Error::Checkpoint(
+                "prepared managed submission identity changed".into(),
+            ));
+        }
+        if let Some(work) = &ownership {
+            let digest =
+                content_digest(&("nofy.background/v1", &work.session_id, &work.command_id))?;
+            if work.work_id != format!("work:{digest}")
+                || request.run_id != format!("work-run:{digest}")
+                || request.thread_id != request.run_id
+            {
+                return Err(Error::Checkpoint("background work identity changed".into()));
+            }
+            let kind = match &submission.snapshot.program {
+                crate::program::ProgramSnapshot::Agent { .. } => "agent",
+                #[cfg(feature = "workflow")]
+                crate::program::ProgramSnapshot::Workflow { .. } => "workflow",
+                _ => {
+                    return Err(Error::Composition(
+                        "background work requires Agent or Workflow".into(),
+                    ));
                 }
-                if let Some(previous) = read_request(tx, &request.run_id)? {
-                    if request_digest(&previous)? != hash {
-                        return Err(Error::Checkpoint(
-                            "managed run ID reused with different request".into(),
-                        ));
-                    }
-                } else {
-                    ensure_managed_run_capacity(
-                        tx,
-                        now,
-                        ownership.as_ref().map(|item| item.origin.as_str()),
-                    )?;
-                    // A pre-existing unmanaged job is never adopted by an API call.
-                    if load(tx, &request.run_id)?.is_some() {
-                        return Err(Error::Checkpoint(
-                            "run ID belongs to an unmanaged job".into(),
-                        ));
-                    }
+            };
+            if work.kind != kind {
+                return Err(Error::Checkpoint("background work kind changed".into()));
+            }
+        }
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let now = clock.now_ms();
+            if let Some(ownership) = &ownership {
+                ownership.admit(tx, &request, &hash, now)?;
+            }
+            if let Some(previous) = read_request(tx, &request.run_id)? {
+                if request_digest(&previous)? != hash {
+                    return Err(Error::Checkpoint(
+                        "managed run ID reused with different request".into(),
+                    ));
                 }
-                let job = insert(tx, Saved { submission }, now, false)?;
-                attach_managed_request(tx, &request, &hash)?;
-                Ok(ManagedRun {
+            } else {
+                ensure_managed_run_capacity(
+                    tx,
+                    now,
+                    ownership.as_ref().map(|item| item.origin.as_str()),
+                )?;
+                // A pre-existing unmanaged job is never adopted by an API call.
+                if load(tx, &request.run_id)?.is_some() {
+                    return Err(Error::Checkpoint(
+                        "run ID belongs to an unmanaged job".into(),
+                    ));
+                }
+            }
+            let job = insert(tx, Saved { submission }, now, false)?;
+            attach_managed_request(tx, &request, &hash)?;
+            let parent_work_id = ownership
+                .as_ref()
+                .map(|_| crate::supervisor::work::persisted_work_parent(tx, &request.run_id))
+                .transpose()?;
+            Ok(ManagedAdmission {
+                run: ManagedRun {
                     sequence: job.sequence,
                     request,
                     status: job.status,
-                })
+                },
+                parent_work_id,
             })
-            .await
+        })
+        .await
     }
 }

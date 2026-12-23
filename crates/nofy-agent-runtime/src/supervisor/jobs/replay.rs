@@ -36,49 +36,17 @@ impl RunSupervisor {
         lease: &Lease,
         cancellation: Option<&ChildCancelResumeCommand>,
     ) -> Result<Option<RunOutcome>, Error> {
-        let root = context.run_id.clone();
-        let thread = context.thread_id.clone();
-        let snapshot = serde_json::to_value(&compiled.snapshot).map_err(db_error)?;
-        let composition = compiled.agent.composition_identity().to_string();
-        let lease_check = lease.clone();
-        let clock = self.store.clock.clone();
         let result = self
             .store
-            .transaction(move |tx| {
-                check_lease(tx, &lease_check, clock.now_ms())?;
-                let Some((_, hash, saved, state)) = load(tx, &root)? else {
-                    return Ok(None);
-                };
-                if state != "closed" {
-                    return Ok(None);
-                };
-                let active: String = tx
-                    .query_row(
-                        "SELECT active_run FROM agent_runtime_threads
-                         WHERE key = ?1 AND active_run != ''",
-                        [&lease_check.key],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                let payload: String = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_runs WHERE id=?1",
-                        [&root],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                let record: ExecutionRecord = serde_json::from_str(&payload).map_err(db_error)?;
-                if active != root
-                    || record.thread_id != thread
-                    || record.composition != composition
-                    || serde_json::to_value(&record.snapshot).map_err(db_error)? != snapshot
-                {
-                    return Err(Error::Checkpoint(
-                        "closed job no longer owns this runtime thread/composition".into(),
-                    ));
-                }
-                cached_outcome(record, &saved.submission, &hash).map(Some)
-            })
+            .closed_job_outcome(
+                lease,
+                ClosedJobIdentity {
+                    run_id: context.run_id.clone(),
+                    thread_id: context.thread_id.clone(),
+                    composition: compiled.agent.composition_identity().to_string(),
+                    snapshot: compiled.snapshot.clone(),
+                },
+            )
             .await?;
         let Some(outcome) = result else {
             return Ok(None);
@@ -140,5 +108,59 @@ impl RunSupervisor {
                 .await?;
         }
         Ok(Some(outcome))
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn closed_job_outcome_native(
+        &self,
+        proof: &Lease,
+        identity: ClosedJobIdentity,
+    ) -> Result<Option<RunOutcome>, Error> {
+        let ClosedJobIdentity {
+            run_id: root,
+            thread_id: thread,
+            composition,
+            snapshot,
+        } = identity;
+        let snapshot = serde_json::to_value(snapshot).map_err(db_error)?;
+        let lease_check = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease_check, clock.now_ms())?;
+            let Some((_, hash, saved, state)) = load(tx, &root)? else {
+                return Ok(None);
+            };
+            if state != "closed" {
+                return Ok(None);
+            };
+            let active: String = tx
+                .query_row(
+                    "SELECT active_run FROM agent_runtime_threads
+                         WHERE key = ?1 AND active_run != ''",
+                    [&lease_check.key],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_runs WHERE id=?1",
+                    [&root],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            let record: ExecutionRecord = serde_json::from_str(&payload).map_err(db_error)?;
+            if active != root
+                || record.thread_id != thread
+                || record.composition != composition
+                || serde_json::to_value(&record.snapshot).map_err(db_error)? != snapshot
+            {
+                return Err(Error::Checkpoint(
+                    "closed job no longer owns this runtime thread/composition".into(),
+                ));
+            }
+            cached_outcome(record, &saved.submission, &hash).map(Some)
+        })
+        .await
     }
 }

@@ -7,14 +7,7 @@ use crate::{
 
 pub use crate::runtime_contract::WorkAdmission;
 
-pub(in crate::supervisor) struct WorkOwnership {
-    pub work_id: String,
-    pub session_id: String,
-    pub origin: String,
-    pub command_id: String,
-    pub kind: String,
-    caller: Option<WorkCaller>,
-}
+pub(in crate::supervisor) type WorkOwnership = crate::runtime_contract::OwnedWorkAdmission<Lease>;
 
 const WORK_OWNER_CAPACITY: u64 = 64;
 const WORK_OWNER_PRUNE_BATCH: i64 = 16;
@@ -82,7 +75,7 @@ fn background_key(work_id: &str) -> String {
     format!("bg:{work_id}")
 }
 
-impl WorkOwnership {
+impl crate::runtime_contract::OwnedWorkAdmission<Lease> {
     pub(in crate::supervisor) fn admit(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -91,7 +84,12 @@ impl WorkOwnership {
         now: u64,
     ) -> Result<(), Error> {
         if let Some(caller) = &self.caller {
-            caller.check(tx, now)?;
+            if caller.root_run_id != self.origin {
+                return Err(Error::Checkpoint(
+                    "work caller proof does not match origin".into(),
+                ));
+            }
+            check_work_caller(tx, caller, now)?;
         }
         if session_of(tx, &self.origin)?.as_deref() != Some(&self.session_id) {
             return Err(Error::Composition(
@@ -338,26 +336,15 @@ impl RunSupervisor {
             session_id: session.into(),
             command_id: command_id.into(),
             kind: kind.into(),
-            caller,
+            caller: caller.map(WorkCaller::into_proof),
         };
         let receipt = self
             .submit_owned_work(request, system, Some(ownership))
             .await?;
-        let lookup = run_id.clone();
-        let parent_work_id = self
-            .store
-            .transaction(move |tx| {
-                let origin: String = tx
-                    .query_row(
-                        "SELECT origin_run_id FROM agent_runtime_children
-                         WHERE mode = 'background' AND run_id = ?1",
-                        [lookup],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                logical_id(tx, &origin)
-            })
-            .await?;
+        let parent_work_id = receipt
+            .parent_work_id
+            .ok_or_else(|| Error::Checkpoint("background work parent receipt missing".into()))?;
+        let receipt = receipt.run;
         Ok(WorkAdmission {
             work_id,
             run_id,
@@ -370,4 +357,15 @@ impl RunSupervisor {
             sequence: receipt.sequence,
         })
     }
+}
+
+pub(in crate::supervisor) fn persisted_work_parent(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+) -> Result<String, Error> {
+    let origin: String = tx.query_row(
+        "SELECT origin_run_id FROM agent_runtime_children WHERE mode = 'background' AND run_id = ?1",
+        [run_id], |row| row.get(0),
+    ).map_err(db_error)?;
+    logical_id(tx, &origin)
 }

@@ -1847,3 +1847,77 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         "expected work owner capacity error when all owners are active, got: {owner_cap_err}"
     );
 }
+
+#[tokio::test]
+async fn typed_job_claim_rejects_wrong_thread_and_digest_before_dispatch() {
+    use nofy_agent_runtime::runtime_contract::{JobLifecycle, SavedJobSubmission};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+    let (model, seen, _) = echo(None);
+    let registry = registry(&store, model, "1", None);
+    let compiled = compiled(&registry);
+    let submission = job_submission(&compiled, "thread", "job", "original input");
+    let saved = SavedJobSubmission {
+        submission: submission.clone(),
+    };
+    let supervisor = RunSupervisor::new(store.clone());
+    let record = supervisor.submit_program(submission.clone()).await.unwrap();
+    assert_eq!(record.digest, saved.digest().unwrap());
+    let wrong = store
+        .acquire("other-thread", "wrong", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_queued_job(&wrong, "job", &record.digest, true)
+            .await
+            .is_err()
+    );
+    assert!(store.load_fenced_job(&wrong, "job").await.is_err());
+    assert!(
+        store
+            .acknowledge_initial_job_input(&wrong, &saved)
+            .await
+            .is_err()
+    );
+    store.release(&wrong).await.unwrap();
+    let lease = store
+        .acquire(submission.thread_key(), "worker", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_queued_job(&lease, "job", "wrong-digest", true)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .acknowledge_initial_job_input(&lease, &saved)
+            .await
+            .is_err()
+    );
+    let claim = store
+        .claim_queued_job(&lease, "job", &record.digest, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!claim.initialized);
+    assert_eq!(claim.saved.proof().unwrap(), saved.proof().unwrap());
+    assert_eq!(
+        store.execution_job("job").await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert!(store.execution_record("job").await.unwrap().is_none());
+    assert!(seen.lock().unwrap().is_empty());
+    store.release(&lease).await.unwrap();
+    supervisor
+        .execute_submitted(&registry, "job")
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.execution_job("job").await.unwrap().unwrap().status,
+        JobStatus::Closed
+    );
+}

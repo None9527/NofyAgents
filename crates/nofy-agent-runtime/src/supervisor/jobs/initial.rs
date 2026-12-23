@@ -100,63 +100,75 @@ impl InitialInputReceipt for InitialReceipt {
         self.proof.clone()
     }
     async fn acknowledge(&self) -> Result<(), Error> {
-        let lease = self.lease.clone();
-        let clock = self.store.clock.clone();
-        let saved = self.saved.clone();
         self.store
-            .transaction(move |tx| {
-                check_lease(tx, &lease, clock.now_ms())?;
-                let proof = saved.proof()?;
-                let hash: Option<String> = tx
-                    .query_row(
-                        "SELECT digest FROM agent_runtime_jobs WHERE run_id = ?1",
-                        [&proof.run_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                let active: Option<String> = tx
-                    .query_row(
-                        "SELECT active_run FROM agent_runtime_threads
+            .acknowledge_initial_job_input(&self.lease, &self.saved)
+            .await
+    }
+}
+
+impl SqliteStore {
+    pub(super) async fn acknowledge_initial_job_input_native(
+        &self,
+        proof: &Lease,
+        saved: &Saved,
+    ) -> Result<(), Error> {
+        let lease = proof.clone();
+        let clock = self.clock.clone();
+        let saved = saved.clone();
+        if saved.submission.thread_key() != lease.key {
+            return Err(Error::Checkpoint(
+                "initial input lease belongs to another thread".into(),
+            ));
+        }
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            let proof = saved.proof()?;
+            let hash: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM agent_runtime_jobs WHERE run_id = ?1",
+                    [&proof.run_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            let active: Option<String> = tx
+                .query_row(
+                    "SELECT active_run FROM agent_runtime_threads
                          WHERE key = ?1 AND active_run != ''",
-                        [&lease.key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
-                if hash.as_deref() != Some(&proof.digest)
-                    || active.as_deref() != Some(&proof.run_id)
-                {
-                    return Err(Error::Checkpoint(
-                        "job acknowledgment no longer owns the thread".into(),
-                    ));
-                }
-                let payload: String = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
-                        [&lease.key],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                let checkpoint: crate::Checkpoint =
-                    serde_json::from_str(&payload).map_err(db_error)?;
-                if checkpoint.state.input_progress.initial.as_ref() != Some(&proof)
-                    || checkpoint.state.execution_run_id.as_ref() != Some(&proof.run_id)
-                    || digest(checkpoint.composition.as_bytes())
-                        != saved.submission.composition_digest
-                {
-                    return Err(Error::Checkpoint(
-                        "job input checkpoint proof is missing or changed".into(),
-                    ));
-                }
-                tx.execute(
-                    "UPDATE agent_runtime_jobs SET status = 'running'
-                     WHERE run_id = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')",
-                    [proof.run_id],
+                    [&lease.key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if hash.as_deref() != Some(&proof.digest) || active.as_deref() != Some(&proof.run_id) {
+                return Err(Error::Checkpoint(
+                    "job acknowledgment no longer owns the thread".into(),
+                ));
+            }
+            let payload: String = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
+                    [&lease.key],
+                    |row| row.get(0),
                 )
                 .map_err(db_error)?;
-                Ok(())
-            })
-            .await
+            let checkpoint: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+            if checkpoint.state.input_progress.initial.as_ref() != Some(&proof)
+                || checkpoint.state.execution_run_id.as_ref() != Some(&proof.run_id)
+                || digest(checkpoint.composition.as_bytes()) != saved.submission.composition_digest
+            {
+                return Err(Error::Checkpoint(
+                    "job input checkpoint proof is missing or changed".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE agent_runtime_jobs SET status = 'running'
+                     WHERE run_id = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')",
+                [proof.run_id],
+            )
+            .map_err(db_error)?;
+            Ok(())
+        })
+        .await
     }
 }

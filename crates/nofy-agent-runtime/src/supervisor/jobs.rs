@@ -2,6 +2,10 @@
 //! Turn-Boundary Immutable Pinning guarantees each queued Turn executes on its
 //! frozen release; Session threads adopt newer releases cleanly between turns.
 use super::*;
+use crate::runtime_contract::{
+    ClaimedJob, ClosedJobIdentity, JobLifecycle, ManagedAdmission, OwnedWorkAdmission,
+    SavedJobSubmission as Saved,
+};
 mod initial;
 mod lifecycle;
 mod worker;
@@ -43,25 +47,6 @@ pub use submission::{
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Saved {
-    submission: ProgramSubmission,
-}
-
-impl Saved {
-    fn digest(&self) -> Result<String, Error> {
-        Ok(digest(&serde_json::to_vec(self).map_err(db_error)?))
-    }
-    fn proof(&self) -> Result<InitialInputProof, Error> {
-        Ok(InitialInputProof {
-            run_id: self.submission.run_id.clone(),
-            thread_id: self.submission.thread_id.clone(),
-            digest: self.digest()?,
-        })
-    }
 }
 
 fn status(value: &str) -> Result<JobStatus, Error> {
@@ -194,11 +179,7 @@ impl RunSupervisor {
         &self,
         submission: ProgramSubmission,
     ) -> Result<ProgramJobRecord, Error> {
-        submission.validate()?;
-        let now = self.store.clock.now_ms();
-        self.store
-            .transaction(move |tx| insert(tx, Saved { submission }, now, false))
-            .await
+        self.store.enqueue_program_job(submission).await
     }
 }
 
@@ -279,22 +260,16 @@ impl RunSupervisor {
         context: &mut RunContext,
         lease: &Lease,
     ) -> Result<Option<String>, Error> {
-        let run = context.run_id.clone();
-        let lease_check = lease.clone();
-        let clock = self.store.clock.clone();
-        let saved = self
-            .store
-            .transaction(move |tx| {
-                check_lease(tx, &lease_check, clock.now_ms())?;
-                load(tx, &run)
-            })
-            .await?;
-        let Some((_, hash, saved, state)) = saved else {
+        let Some(job) = self.store.load_fenced_job(lease, &context.run_id).await? else {
             return Ok(None);
         };
-        if state == "cancelled" || state == "abandoned" {
+        if matches!(job.status, JobStatus::Cancelled | JobStatus::Abandoned) {
             return Err(Error::Checkpoint("job was cancelled or abandoned".into()));
         }
+        let hash = job.digest;
+        let saved = Saved {
+            submission: job.submission,
+        };
         if saved.submission.thread_id != context.thread_id
             || saved.submission.composition_digest
                 != digest(compiled.agent.composition_identity().as_bytes())
@@ -336,5 +311,89 @@ impl RunSupervisor {
         }
         context.capabilities.insert(InitialInputBinding(receipt));
         Ok(Some(hash))
+    }
+}
+
+#[async_trait::async_trait]
+impl JobLifecycle for SqliteStore {
+    async fn enqueue_program_job(
+        &self,
+        submission: ProgramSubmission,
+    ) -> Result<ProgramJobRecord, Error> {
+        submission.validate()?;
+        let now = self.clock.now_ms();
+        self.transaction(move |tx| insert(tx, Saved { submission }, now, false))
+            .await
+    }
+    async fn enqueue_managed_job(
+        &self,
+        request: ManagedRunRequest,
+        submission: ProgramSubmission,
+        ownership: Option<OwnedWorkAdmission<Lease>>,
+    ) -> Result<ManagedAdmission, Error> {
+        self.enqueue_managed_job_native(request, submission, ownership)
+            .await
+    }
+    async fn next_queued_job(&self, thread_key: &str) -> Result<Option<String>, Error> {
+        self.next_queued_job_native(thread_key).await
+    }
+    async fn claim_queued_job(
+        &self,
+        proof: &Lease,
+        run_id: &str,
+        expected_digest: &str,
+        require_runnable: bool,
+    ) -> Result<Option<ClaimedJob>, Error> {
+        self.claim_queued_job_native(proof, run_id, expected_digest, require_runnable)
+            .await
+    }
+    async fn load_fenced_job(
+        &self,
+        proof: &Lease,
+        run_id: &str,
+    ) -> Result<Option<ProgramJobRecord>, Error> {
+        let lease = proof.clone();
+        let root = run_id.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            load(tx, &root)?
+                .map(|(sequence, digest, saved, state)| {
+                    if saved.submission.thread_key() != lease.key {
+                        return Err(Error::Checkpoint(
+                            "job lease belongs to another thread".into(),
+                        ));
+                    }
+                    Ok(ProgramJobRecord {
+                        sequence,
+                        digest,
+                        submission: saved.submission,
+                        status: status(&state)?,
+                    })
+                })
+                .transpose()
+        })
+        .await
+    }
+    async fn acknowledge_initial_job_input(
+        &self,
+        proof: &Lease,
+        saved: &Saved,
+    ) -> Result<(), Error> {
+        self.acknowledge_initial_job_input_native(proof, saved)
+            .await
+    }
+    async fn closed_job_outcome(
+        &self,
+        proof: &Lease,
+        identity: ClosedJobIdentity,
+    ) -> Result<Option<RunOutcome>, Error> {
+        self.closed_job_outcome_native(proof, identity).await
+    }
+    async fn cancel_queued_job(&self, run_id: &str) -> Result<(), Error> {
+        let run = run_id.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| cancel_queued(tx, &run, clock.now_ms()))
+            .await
     }
 }

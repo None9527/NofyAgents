@@ -546,12 +546,12 @@ async fn verify_run_lineage(
     caller: &WorkCaller,
     target_id: &str,
 ) -> Result<String> {
-    let root = match ctx.store().locate_work(target_id).await? {
+    let root = match ctx.runtime_queries().locate_work(target_id).await? {
         Some(found) => found,
-        None => ctx.store().work_root_run(target_id).await?,
+        None => ctx.runtime_queries().work_root_run(target_id).await?,
     };
     if !ctx
-        .store()
+        .runtime_queries()
         .work_scope_allows(caller.run_id(), &root)
         .await?
     {
@@ -798,7 +798,7 @@ impl KernelSdkDispatch {
                 "background runs require a supervised root run context",
             )
         })?;
-        let caller_session = ctx.store().work_session(caller.run_id()).await?;
+        let caller_session = ctx.runtime_queries().work_session(caller.run_id()).await?;
         if let Some(explicit_session) = input.session_id.as_deref()
             && caller_session.as_deref() != Some(explicit_session)
         {
@@ -811,7 +811,7 @@ impl KernelSdkDispatch {
             HostError::Invalid("background runs require a session-scoped parent run".into())
         })?;
         let managed = ctx
-            .store()
+            .runtime_queries()
             .managed_run(caller.run_id())
             .await?
             .ok_or(HostError::NotFound)?;
@@ -943,7 +943,7 @@ impl KernelSdkDispatch {
                 "run.list requires a supervised root run context",
             )
         })?;
-        let own_session = ctx.store().work_session(caller.run_id()).await?;
+        let own_session = ctx.runtime_queries().work_session(caller.run_id()).await?;
         if let Some(explicit_session) = input.session_id.as_deref()
             && own_session.as_deref() != Some(explicit_session)
         {
@@ -997,8 +997,8 @@ impl KernelSdkDispatch {
         if let Ok(ctx) = self.service.upgrade_context()
             && let Some(caller) = WorkCaller::from_context(run_ctx)
         {
-            session_id = ctx.store().work_session(caller.run_id()).await?;
-            let managed = ctx.store().managed_run(caller.run_id()).await?;
+            session_id = ctx.runtime_queries().work_session(caller.run_id()).await?;
+            let managed = ctx.runtime_queries().managed_run(caller.run_id()).await?;
             let mut bundles: BTreeMap<String, SystemBundle> = BTreeMap::new();
             for target in &self.policy.background_targets {
                 let target_system = match (target.system(), managed.as_ref()) {
@@ -1112,7 +1112,7 @@ impl KernelSdkDispatch {
                 "run.wait requires a supervised root run context",
             )
         })?;
-        let own_session = ctx.store().work_session(caller.run_id()).await?;
+        let own_session = ctx.runtime_queries().work_session(caller.run_id()).await?;
         if let Some(explicit_session) = input.session_id.as_deref()
             && own_session.as_deref() != Some(explicit_session)
         {
@@ -1151,9 +1151,9 @@ impl KernelSdkDispatch {
                 "run.input requires a supervised root run context",
             )
         })?;
-        let root = match ctx.store().locate_work(&input.run_id).await? {
+        let root = match ctx.runtime_queries().locate_work(&input.run_id).await? {
             Some(found) => found,
-            None => ctx.store().work_root_run(&input.run_id).await?,
+            None => ctx.runtime_queries().work_root_run(&input.run_id).await?,
         };
         if root == caller.run_id() {
             let Some(child_id) = input
@@ -1167,7 +1167,7 @@ impl KernelSdkDispatch {
                 ));
             };
             let is_owned_child = ctx
-                .store()
+                .runtime_queries()
                 .work_inspect(&root, child_id)
                 .await?
                 .is_some_and(|node| node.run_id != root && node.parent_work_id.is_some());
@@ -1178,7 +1178,11 @@ impl KernelSdkDispatch {
                 ));
             }
         } else {
-            if !ctx.store().work_can_control(caller.run_id(), &root).await? {
+            if !ctx
+                .runtime_queries()
+                .work_can_control(caller.run_id(), &root)
+                .await?
+            {
                 return Err(forbidden(
                     "work_input_scope_denied",
                     format!(
@@ -1191,7 +1195,7 @@ impl KernelSdkDispatch {
                 && target != root
             {
                 let in_target_tree = ctx
-                    .store()
+                    .runtime_queries()
                     .work_inspect(&root, target)
                     .await?
                     .is_some_and(|node| node.root_run_id == root);
@@ -1250,9 +1254,9 @@ impl KernelSdkDispatch {
                 "run.control requires a supervised root run context",
             )
         })?;
-        let root = match ctx.store().locate_work(&input.run_id).await? {
+        let root = match ctx.runtime_queries().locate_work(&input.run_id).await? {
             Some(found) => found,
-            None => ctx.store().work_root_run(&input.run_id).await?,
+            None => ctx.runtime_queries().work_root_run(&input.run_id).await?,
         };
         if root == caller.run_id() {
             if input.action == RunControlAction::RetryModel {
@@ -1272,7 +1276,7 @@ impl KernelSdkDispatch {
                 ));
             };
             let is_owned_child = ctx
-                .store()
+                .runtime_queries()
                 .work_inspect(&root, child_work_id)
                 .await?
                 .is_some_and(|node| node.run_id != root && node.parent_work_id.is_some());
@@ -1283,7 +1287,11 @@ impl KernelSdkDispatch {
                 ));
             }
         } else {
-            if !ctx.store().work_can_control(caller.run_id(), &root).await? {
+            if !ctx
+                .runtime_queries()
+                .work_can_control(caller.run_id(), &root)
+                .await?
+            {
                 return Err(forbidden(
                     "work_control_scope_denied",
                     format!(
@@ -1296,7 +1304,7 @@ impl KernelSdkDispatch {
                 && work_id != root
             {
                 let in_target_tree = ctx
-                    .store()
+                    .runtime_queries()
                     .work_inspect(&root, work_id)
                     .await?
                     .is_some_and(|node| node.root_run_id == root);
