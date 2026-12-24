@@ -33,6 +33,12 @@ impl RunQueries for SqliteStore {
     async fn execution_status(&self, run: &str) -> Result<Value, Error> {
         SqliteStore::execution_status(self, run).await
     }
+    async fn execution_result_snapshot(
+        &self,
+        run: &str,
+    ) -> Result<Option<RunResultSnapshot>, Error> {
+        SqliteStore::execution_result_snapshot(self, run).await
+    }
     async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error> {
         SqliteStore::managed_action(self, id).await
     }

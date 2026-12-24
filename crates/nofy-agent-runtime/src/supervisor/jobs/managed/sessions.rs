@@ -445,6 +445,44 @@ fn latest_session_job(
     Ok((latest_run, latest_saved, latest_managed.release))
 }
 
+/// Use the original accepted job anchor, falling back only for historical
+/// session admissions; callers verify exact job identity and membership.
+fn admitted_resource_root(binding: &Binding, saved: &Saved) -> String {
+    saved
+        .submission
+        .resource_root_run_id()
+        .unwrap_or(&binding.session.budget_root_run_id)
+        .to_owned()
+}
+
+/// Read-only lookup of the immutable task anchor for an exact run. Historical
+/// non-session roots retain their own ledger; callers check execution identity.
+pub(crate) fn resource_root_for_run(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+) -> Result<String, Error> {
+    let Some((_, _, saved, _)) = load(tx, run)? else {
+        return Ok(run.into());
+    };
+    if let Some(root) = saved.submission.resource_root_run_id() {
+        return Ok(root.into());
+    }
+    let session: Option<String> = tx
+        .query_row(
+            "SELECT id FROM agent_runtime_sessions WHERE thread_key=?1",
+            [&saved.submission.thread_key()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if let Some(id) = session {
+        let binding = read(tx, &id)?
+            .ok_or_else(|| Error::Checkpoint("task resource session missing".into()))?;
+        return Ok(admitted_resource_root(&binding, &saved));
+    }
+    Ok(run.into())
+}
+
 /// Called in begin_run's root-lease transaction, before any runtime dispatch.
 pub(in crate::supervisor) fn bind_session(
     tx: &rusqlite::Transaction<'_>,
@@ -462,7 +500,7 @@ pub(in crate::supervisor) fn bind_session(
         .optional()
         .map_err(db_error)?;
     let Some(id) = id else {
-        return Ok(record.run_id.clone());
+        return resource_root_for_run(tx, &record.run_id);
     };
     let mut binding =
         read(tx, &id)?.ok_or_else(|| Error::Checkpoint("session disappeared".into()))?;
@@ -484,7 +522,7 @@ pub(in crate::supervisor) fn bind_session(
         binding.session.release = managed.release;
         update_binding(tx, &binding)?;
     }
-    Ok(binding.session.budget_root_run_id)
+    Ok(admitted_resource_root(&binding, &saved))
 }
 
 pub(in crate::supervisor) fn budget_root(
@@ -501,7 +539,7 @@ pub(in crate::supervisor) fn budget_root(
         .optional()
         .map_err(db_error)?;
     let Some(session) = session else {
-        return Ok(run.to_owned());
+        return resource_root_for_run(tx, run);
     };
     let binding =
         read(tx, &session)?.ok_or_else(|| Error::Checkpoint("budget session missing".into()))?;
@@ -517,12 +555,12 @@ pub(in crate::supervisor) fn budget_root(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(db_error)?;
-    if turn_row != (session, sequence, hash) {
+    if turn_row.0 != session || turn_row.1 != sequence || turn_row.2 != hash {
         return Err(Error::Checkpoint(
             "budget session membership changed".into(),
         ));
     }
-    Ok(binding.session.budget_root_run_id)
+    Ok(admitted_resource_root(&binding, &saved))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,7 +816,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                     "session is pinned to release {release} which differs from latest turn release {latest_release}; compile target release before submitting turn"
                 )));
             }
-            let mut submission = latest_submission.clone();
+            let mut submission = latest_submission.without_resource_root();
             submission.run_id = run_id.clone();
             submission.input = Some(input.clone());
             submission.validate()?;
@@ -1171,15 +1209,38 @@ impl SqliteStore {
                     ));
                 }
             }
+            // Command receipt replay above is authoritative; a new command
+            // cannot claim an already used run ID or rebind its resources.
+            if load(tx, &run_id_owned)?.is_some() {
+                return Err(Error::Checkpoint(
+                    "new session command reused an existing run ID".into(),
+                ));
+            }
+            let prior_pending: Option<String> = tx
+                .query_row(
+                    "SELECT run_id FROM agent_runtime_jobs WHERE thread_key=?1
+                 AND status NOT IN ('closed','cancelled','abandoned')
+                 ORDER BY sequence DESC LIMIT 1",
+                    [&current.thread_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            let resource_root = if let Some(source) =
+                request.source_run_id.as_ref().or(prior_pending.as_ref())
+            {
+                let (_, hash, saved, _) = load(tx, source)?
+                    .ok_or_else(|| Error::Checkpoint("task continuation source missing".into()))?;
+                turn_authorized(tx, &current, source, &hash, &saved)?;
+                admitted_resource_root(&current, &saved)
+            } else {
+                run_id_owned.clone()
+            };
             ensure_managed_run_capacity(tx, now, None)?;
-            let job = insert(
-                tx,
-                Saved {
-                    submission: submission.clone(),
-                },
-                now,
-                true,
-            )?;
+            let mut submission = submission.clone();
+            submission.require_unbound_resource_root()?;
+            submission.bind_resource_root(resource_root)?;
+            let job = insert(tx, Saved { submission }, now, true)?;
             let req_hash = request_digest(&managed_req)?;
             attach_managed_request(tx, &managed_req, &req_hash)?;
             current.profile.idle_since_ms = None;

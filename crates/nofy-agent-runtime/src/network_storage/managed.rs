@@ -87,6 +87,7 @@ impl NetworkRuntimeCore {
         request: ManagedRunRequest,
         submission: ProgramSubmission,
     ) -> Result<ManagedAdmission, Error> {
+        submission.require_unbound_resource_root()?;
         let hash = managed_request_digest(&request)?;
         if submission.run_id != request.run_id
             || submission.thread_id != request.thread_id

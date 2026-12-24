@@ -25,6 +25,7 @@ use crate::mailbox::{
     InitialInputBinding, InitialInputProof, InitialInputReceipt, InputAddress, MailEnvelope,
 };
 pub(in crate::supervisor) use managed::ensure_thread_open;
+pub(crate) use managed::sessions::resource_root_for_run;
 pub use managed::sessions::{
     ForkSource, SessionBranch, SessionChange, SessionCommand, SessionCommandError, SessionFork,
     SessionPinMode, SessionPlan, SessionPlanView, SessionPolicyEpoch, SessionPolicySelection,
@@ -313,6 +314,7 @@ impl JobLifecycle for SqliteStore {
         submission: ProgramSubmission,
     ) -> Result<ProgramJobRecord, Error> {
         submission.validate()?;
+        submission.require_unbound_resource_root()?;
         let now = self.clock.now_ms();
         self.transaction(move |tx| insert(tx, Saved { submission }, now, false))
             .await

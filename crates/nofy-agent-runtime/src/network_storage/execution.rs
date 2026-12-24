@@ -447,6 +447,7 @@ impl NetworkRuntimeCore {
         &self,
         submission: ProgramSubmission,
     ) -> Result<ProgramJobRecord, Error> {
+        submission.require_unbound_resource_root()?;
         let mut tx = self.begin().await?;
         let result = self
             .enqueue_job_in_tx(&mut tx, submission, None, false)

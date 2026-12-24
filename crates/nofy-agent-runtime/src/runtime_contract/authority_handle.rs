@@ -861,6 +861,9 @@ impl $($generics)* RunQueries for $target {
     async fn execution_status(&self, run: &str) -> Result<Value, Error> {
         RunQueries::execution_status(self.0.as_ref(), run).await
     }
+    async fn execution_result_snapshot(&self, run: &str) -> Result<Option<RunResultSnapshot>, Error> {
+        RunQueries::execution_result_snapshot(self.0.as_ref(), run).await
+    }
     async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error> {
         RunQueries::managed_action(self.0.as_ref(), id).await
     }

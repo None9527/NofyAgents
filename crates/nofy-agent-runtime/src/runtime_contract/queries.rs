@@ -11,6 +11,16 @@ use crate::{
 use serde_json::Value;
 use std::time::Duration;
 
+/// One committed read of the job lifecycle, execution result and child
+/// summary. Reading these independently can publish a terminal result with
+/// the preceding running status across a worker commit.
+#[derive(Clone, Debug)]
+pub struct RunResultSnapshot {
+    pub job_status: JobStatus,
+    pub record: Option<crate::history::ExecutionRecord>,
+    pub children_by_status: std::collections::BTreeMap<String, u64>,
+}
+
 #[async_trait::async_trait]
 pub trait RunQueries: Send + Sync {
     async fn managed_run(&self, run_id: &str) -> Result<Option<ManagedRun>, Error>;
@@ -23,6 +33,10 @@ pub trait RunQueries: Send + Sync {
     async fn runnable_managed(&self, limit: usize) -> Result<Vec<ManagedRun>, Error>;
     async fn execution_job(&self, run_id: &str) -> Result<Option<ExecutionJobRecord>, Error>;
     async fn execution_status(&self, run: &str) -> Result<Value, Error>;
+    async fn execution_result_snapshot(
+        &self,
+        run: &str,
+    ) -> Result<Option<RunResultSnapshot>, Error>;
     async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error>;
     async fn managed_action_heads(
         &self,

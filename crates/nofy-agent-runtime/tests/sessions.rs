@@ -804,3 +804,266 @@ async fn prepared_turn_cannot_replace_original_user_input() {
     let accepted = store.execution_job("two").await.unwrap().unwrap();
     assert_eq!(accepted.submission.input, Some(input));
 }
+
+#[tokio::test]
+async fn accepted_independent_turn_replay_and_queued_continuation_share_exact_task_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, system, calls, clock, first) = setup(dir.path(), 1);
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "one"), &system)
+        .await
+        .unwrap();
+    supervisor.create_session(session()).await.unwrap();
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "one")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    let command = |run: &str, id: &str, source: Option<&str>| SessionTurnRequest {
+        command_id: id.into(),
+        source_run_id: source.map(str::to_owned),
+        expected_source_revision: 0,
+        turn: SessionTurnInput::New {
+            run_id: run.into(),
+            input: PendingInterjection {
+                text: "one".into(),
+                attachments: vec![],
+            },
+        },
+    };
+    let turn = command("two", "user-task-two", None);
+    let receipt = supervisor
+        .submit_session_turn("conversation", turn.clone(), None, None)
+        .await
+        .unwrap();
+    let accepted = store.execution_job("two").await.unwrap().unwrap();
+    assert_eq!(accepted.submission.resource_root_run_id(), Some("two"));
+    // Drop the original supervisor and reopen the durable database before
+    // retrying the command whose acceptance response may have been lost.
+    let reopened = SqliteStore::open_with_clock(&dir.path().join("runtime.sqlite"), clock).unwrap();
+    let supervisor = RunSupervisor::new(reopened.clone());
+    let replay = supervisor
+        .submit_session_turn("conversation", turn, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap(),
+        serde_json::to_value(replay).unwrap()
+    );
+    assert!(
+        supervisor
+            .submit_session_turn(
+                "conversation",
+                command("two", "different-command", None),
+                None,
+                None
+            )
+            .await
+            .is_err()
+    );
+    supervisor
+        .submit_session_turn(
+            "conversation",
+            command("three", "queued-continuation", None),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .execution_job("three")
+            .await
+            .unwrap()
+            .unwrap()
+            .submission
+            .resource_root_run_id(),
+        Some("two")
+    );
+    // Same user text, distinct accepted task. The original is still spent,
+    // while the queued continuation cannot acquire a third authority.
+    let second = BudgetScope {
+        root_run_id: "two".into(),
+        ..first.clone()
+    };
+    let third = BudgetScope {
+        root_run_id: "three".into(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "two")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "three")
+            .await
+            .unwrap(),
+        Some(RunOutcome::BudgetExceeded { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        reopened
+            .inspect(&first)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+    assert_eq!(
+        reopened
+            .inspect(&second)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+    assert!(reopened.inspect(&third).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn background_child_inherits_original_user_task_and_program_local_governance() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, base, calls, clock, first) = setup(dir.path(), 1);
+    // The origin owns a program-local floor; the background target does not
+    // declare it. Registration alone must not be a way to escape task authority.
+    let mut doc = base.bundle.document.clone();
+    doc.required_governance.clear();
+    let ProgramDefinition::Agent { definition } = doc.programs.get_mut("chat").unwrap() else {
+        panic!("agent")
+    };
+    definition.governance.push(ModuleRef::new("budget", "1"));
+    let mut worker = definition.clone();
+    worker.name = "worker".into();
+    worker.governance.clear();
+    doc.programs.insert(
+        "worker".into(),
+        ProgramDefinition::Agent { definition: worker },
+    );
+    let system = compile_system(doc, &registry).unwrap();
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "one"), &system)
+        .await
+        .unwrap();
+    supervisor.create_session(session()).await.unwrap();
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "one")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    let turn = SessionTurnRequest {
+        command_id: "other-task".into(),
+        source_run_id: None,
+        expected_source_revision: 0,
+        turn: SessionTurnInput::New {
+            run_id: "two".into(),
+            input: PendingInterjection {
+                text: "one".into(),
+                attachments: vec![],
+            },
+        },
+    };
+    supervisor
+        .submit_session_turn("conversation", turn, None, None)
+        .await
+        .unwrap();
+    // A late descendant remains on A even after B was independently accepted.
+    let mut bg = request(&system, "ignored");
+    bg.program = "worker".into();
+    let work = supervisor
+        .start_work(
+            "conversation",
+            "one",
+            "late-child",
+            bg.clone(),
+            &system,
+            None,
+        )
+        .await
+        .unwrap();
+    let job = store.execution_job(&work.run_id).await.unwrap().unwrap();
+    assert_eq!(job.submission.resource_root_run_id(), Some("one"));
+    let reopened = SqliteStore::open_with_clock(&dir.path().join("runtime.sqlite"), clock).unwrap();
+    let supervisor = RunSupervisor::new(reopened.clone());
+    let replay = supervisor
+        .start_work(
+            "conversation",
+            "one",
+            "late-child",
+            bg.clone(),
+            &system,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, work.run_id);
+    assert!(
+        supervisor
+            .start_work("conversation", "two", "late-child", bg, &system, None)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, &work.run_id)
+            .await
+            .unwrap(),
+        Some(RunOutcome::BudgetExceeded { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let second = BudgetScope {
+        root_run_id: "two".into(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "two")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        reopened
+            .inspect(&first)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+    assert_eq!(
+        reopened
+            .inspect(&second)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+    assert!(
+        reopened
+            .inspect(&BudgetScope {
+                root_run_id: work.run_id,
+                identity: first.identity
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

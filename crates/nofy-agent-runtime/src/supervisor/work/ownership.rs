@@ -96,17 +96,17 @@ impl crate::runtime_contract::OwnedWorkAdmission<Lease> {
                 "work origin is outside the session".into(),
             ));
         }
-        let stored: Option<(String, String)> = tx
+        let stored: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT run_id, request_digest FROM agent_runtime_children
+                "SELECT run_id, request_digest, origin_run_id FROM agent_runtime_children
                  WHERE mode = 'background' AND session_id = ?1 AND command_id = ?2",
                 params![self.session_id, self.command_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(db_error)?;
-        if let Some((run, digest)) = stored {
-            if run != request.run_id || digest != hash {
+        if let Some((run, digest, origin)) = stored {
+            if run != request.run_id || digest != hash || origin != self.origin {
                 return Err(Error::Checkpoint(
                     "work command ID reused with different input".into(),
                 ));

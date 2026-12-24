@@ -146,18 +146,44 @@ fn recovered_model_usage(
     ) else {
         return Ok(Value::Null);
     };
-    let composition: Option<String> = tx.query_row(
-        "SELECT json_extract(payload,'$.composition') FROM agent_runtime_runs WHERE id=?1
-         UNION ALL SELECT json_extract(payload,'$.composition') FROM agent_runtime_children
-          WHERE (run_id=?1 OR key=json_array(root_id,?1)) AND json_extract(payload,'$.thread_id')=?3
-          AND (root_id=?2 OR EXISTS (SELECT 1 FROM agent_runtime_session_turns t
-            JOIN agent_runtime_sessions s ON s.id=t.session_id WHERE t.run_id=agent_runtime_children.root_id
-            AND json_extract(s.payload,'$.session.budget_root_run_id')=?2)) LIMIT 1",
-        params![run,root,thread], |r| r.get::<_, Option<String>>(0),
-    ).optional().map_err(db_error)?.flatten();
-    let Some(composition) = composition else {
+    // Recovered usage belongs to the original task anchor, not whichever
+    // session turn is current. Match the exact run/thread before considering
+    // its immutable task binding; never attribute a sibling's receipt.
+    let mut query = tx
+        .prepare(
+            "SELECT id,json_extract(payload,'$.composition') FROM agent_runtime_runs
+         WHERE id=?1 AND json_extract(payload,'$.thread_id')=?2
+         UNION ALL SELECT root_id,json_extract(payload,'$.composition')
+         FROM agent_runtime_children
+         WHERE mode='attached' AND (run_id=?1 OR key=json_array(root_id,?1))
+           AND json_extract(payload,'$.thread_id')=?2 LIMIT 257",
+        )
+        .map_err(db_error)?;
+    let rows = query
+        .query_map(params![run, thread], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    if rows.len() > 256 {
         return Ok(Value::Null);
-    };
+    }
+    let mut matches = std::collections::BTreeSet::new();
+    for (owner, composition) in rows {
+        if let Some(composition) = composition
+            && crate::supervisor::jobs::resource_root_for_run(tx, &owner)? == root
+        {
+            matches.insert(composition);
+        }
+    }
+    if matches.len() != 1 {
+        return Ok(Value::Null);
+    }
+    let composition = matches
+        .into_iter()
+        .next()
+        .expect("one verified composition");
     let recovery = crate::identity::key_hash("model-recovery-v1", &[&composition, thread, run]);
     let journal = crate::identity::key_hash("model-evidence-v1", &[&recovery]);
     let usage: Option<(u64,u64)> = tx.query_row(

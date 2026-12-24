@@ -65,6 +65,37 @@ impl ExecutionSnapshot {
     pub fn is_agent(&self) -> bool {
         matches!(self.program, ProgramSnapshot::Agent { .. })
     }
+    pub(crate) fn background_governance(
+        &self,
+    ) -> Result<std::collections::BTreeSet<crate::registry::ModuleRef>, Error> {
+        let (required, local) = match &self.program {
+            ProgramSnapshot::Agent { snapshot } => {
+                (&snapshot.required_governance, &snapshot.agent.governance)
+            }
+            #[cfg(feature = "workflow")]
+            ProgramSnapshot::Workflow { snapshot, .. } => (
+                &snapshot.required_governance,
+                &snapshot.document.host.governance,
+            ),
+            _ => {
+                return Err(Error::Composition(
+                    "background governance requires an Agent or Workflow origin".into(),
+                ));
+            }
+        };
+        Ok(required.iter().chain(local).cloned().collect())
+    }
+    pub(crate) fn verify_background_governance(&self, origin: &Self) -> Result<(), Error> {
+        if !origin
+            .background_governance()?
+            .is_subset(&self.background_governance()?)
+        {
+            return Err(Error::Composition(
+                "background execution lost an origin governance floor".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub struct CompiledProgram {

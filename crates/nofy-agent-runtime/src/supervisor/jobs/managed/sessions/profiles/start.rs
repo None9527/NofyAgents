@@ -361,6 +361,7 @@ impl SqliteStore {
                     "session or first root already exists; use explicit enrollment".into(),
                 ));
             }
+            p.submission.require_unbound_resource_root()?;
             super::super::super::ensure_managed_run_capacity(tx, now, None)?;
             let branch_record = if let Some(branch) = &p.branch {
                 Some(super::super::branches::install(

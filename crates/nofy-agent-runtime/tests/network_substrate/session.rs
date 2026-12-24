@@ -926,6 +926,10 @@ async fn native_session_contract(url: &str) {
         .await
         .unwrap();
     let job = a.execution_job(&request.run_id).await.unwrap().unwrap();
+    assert_eq!(
+        job.submission.resource_root_run_id(),
+        Some(title_root.as_str())
+    );
     let run_record = ExecutionRecord {
         thread_id: request.thread_id.clone(),
         ..record(&job)
@@ -934,7 +938,13 @@ async fn native_session_contract(url: &str) {
         b.begin_execution(&work_lease, run_record, false)
             .await
             .unwrap(),
-        request.run_id
+        title_root
+    );
+    assert_eq!(
+        a.session_budget_root(&work_lease, &request.run_id)
+            .await
+            .unwrap(),
+        title_root
     );
     let (child, child_submission, child_owner) = make_work(
         &title_session,
@@ -949,6 +959,11 @@ async fn native_session_contract(url: &str) {
     assert_eq!(
         child_receipt.parent_work_id.as_deref(),
         Some(owned.work_id.as_str())
+    );
+    let child_job = a.execution_job(&child.run_id).await.unwrap().unwrap();
+    assert_eq!(
+        child_job.submission.resource_root_run_id(),
+        Some(title_root.as_str())
     );
     assert!(
         b.work_can_control(&request.run_id, &child.run_id)

@@ -136,9 +136,11 @@ impl NetworkRuntimeCore {
         submission: ProgramSubmission,
         ownership: Option<OwnedWorkAdmission<Lease>>,
     ) -> Result<ManagedAdmission, Error> {
+        submission.require_unbound_resource_root()?;
         let Some(work) = ownership else {
             return self.enqueue_managed_job(request, submission).await;
         };
+        let mut submission = submission;
         for id in [&work.session_id, &work.origin, &work.command_id] {
             bounded_name(id)?;
         }
@@ -211,6 +213,7 @@ impl NetworkRuntimeCore {
             if old.work != work.work_id
                 || old.command != work.command_id
                 || old.session != work.session_id
+                || old.origin != work.origin
                 || old.request_digest != hash
             {
                 return Err(invalid("work command ID reused with different input"));
@@ -219,6 +222,9 @@ impl NetworkRuntimeCore {
                 .read_job(&mut tx, &request.run_id, false)
                 .await?
                 .ok_or_else(|| invalid("background original job missing"))?;
+            if let Some(root) = job.submission.resource_root_run_id() {
+                submission.bind_resource_root(root.to_owned())?;
+            }
             if (crate::runtime_contract::SavedJobSubmission {
                 submission: submission.clone(),
             })
@@ -312,6 +318,15 @@ impl NetworkRuntimeCore {
                 "session already owns four unsettled background runs".into(),
             ));
         }
+        let origin_job = self
+            .read_job(&mut tx, &work.origin, false)
+            .await?
+            .ok_or_else(|| invalid("background origin job missing"))?;
+        submission
+            .snapshot
+            .verify_background_governance(&origin_job.submission.snapshot)?;
+        let resource_root = self.resource_root_for_run(&mut tx, &work.origin).await?;
+        submission.bind_resource_root(resource_root)?;
         let job: ProgramJobRecord = self
             .enqueue_job_in_tx(&mut tx, submission, Some((&request, &hash)), false)
             .await?;

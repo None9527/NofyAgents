@@ -257,7 +257,33 @@ impl NetworkRuntimeCore {
                 "session origin parameters or approval mode changed",
             ));
         }
+        if self.read_job(&mut tx, run_id, false).await?.is_some() {
+            return Err(invalid("new session command reused an existing run ID"));
+        }
+        let stmt = self.query(
+            "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=$1 AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1",
+            "SELECT run_id FROM nofy_runtime_jobs_v1 WHERE thread_hash=? AND status NOT IN('closed','cancelled','abandoned') ORDER BY job_seq DESC LIMIT 1",
+        );
+        let prior_pending = sqlx::query_scalar::<_, String>(stmt)
+            .bind(digest_key(&b.thread_key))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let resource_root =
+            if let Some(source) = request.source_run_id.as_ref().or(prior_pending.as_ref()) {
+                let src = self
+                    .read_job(&mut tx, source, false)
+                    .await?
+                    .ok_or_else(|| invalid("task continuation source missing"))?;
+                self.session_turn_authorized(&mut tx, &b, &src).await?;
+                self.admitted_resource_root(&b, &src)
+            } else {
+                run_id.clone()
+            };
         let digest = managed_request_digest(&managed)?;
+        let mut submission = submission;
+        submission.require_unbound_resource_root()?;
+        submission.bind_resource_root(resource_root)?;
         let job = self
             .enqueue_job_in_tx(&mut tx, submission, Some((&managed, &digest)), true)
             .await?;

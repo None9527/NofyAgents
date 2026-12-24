@@ -25,6 +25,8 @@ pub struct ProgramSubmission {
     pub snapshot: ExecutionSnapshot,
     pub composition_digest: String,
     pub input: Option<PendingInterjection<crate::InputPart>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource_root_run_id: Option<String>,
 }
 
 pub type ExecutionSubmission = ProgramSubmission;
@@ -66,12 +68,47 @@ impl ProgramSubmission {
             snapshot: compiled.snapshot.clone(),
             composition_digest: digest(compiled.composition_identity().as_bytes()),
             input,
+            resource_root_run_id: None,
         };
         submission.validate()?;
         Ok(submission)
     }
 
+    /// The accepted, digest-bound task authority. None preserves the
+    /// pre-existing job's scope; only native admission binds a new task.
+    pub fn resource_root_run_id(&self) -> Option<&str> {
+        self.resource_root_run_id.as_deref()
+    }
+    pub(crate) fn bind_resource_root(&mut self, root: String) -> Result<(), Error> {
+        crate::system::bounded_name(&root)?;
+        if self
+            .resource_root_run_id
+            .as_ref()
+            .is_some_and(|old| old != &root)
+        {
+            return Err(Error::Checkpoint(
+                "task resource binding cannot change".into(),
+            ));
+        }
+        self.resource_root_run_id = Some(root);
+        Ok(())
+    }
+    pub(crate) fn without_resource_root(mut self) -> Self {
+        self.resource_root_run_id = None;
+        self
+    }
+    pub(crate) fn require_unbound_resource_root(&self) -> Result<(), Error> {
+        if self.resource_root_run_id.is_some() {
+            return Err(Error::Composition(
+                "task resource binding is native admission authority".into(),
+            ));
+        }
+        Ok(())
+    }
     pub fn validate(&self) -> Result<(), Error> {
+        if let Some(root) = &self.resource_root_run_id {
+            crate::system::bounded_name(root)?;
+        }
         validate_identity(
             self.schema_version,
             &self.run_id,

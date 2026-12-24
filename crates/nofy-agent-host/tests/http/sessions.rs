@@ -44,7 +44,7 @@ fn scope(host: &KernelHost, source: &SystemDocument) -> BudgetScope {
 }
 
 #[tokio::test]
-async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_across_host_reopen() {
+async fn real_http_sessions_enforce_task_scopes_and_queue_ownership_across_host_reopen() {
     let requests = Arc::new(Mutex::new(vec![]));
     let provider = serve(
         Router::new()
@@ -55,7 +55,15 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
     let dir = tempfile::tempdir().unwrap();
     let original = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
     let server = serve(original.router()).await;
-    let source = source(&provider.url);
+    let mut declaration = serde_json::to_value(source(&provider.url)).unwrap();
+    let quota = declaration["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["reference"]["id"] == "quota")
+        .unwrap();
+    quota["config"]["limits"]["max_model_calls"] = json!(1);
+    let source: SystemDocument = serde_json::from_value(declaration).unwrap();
     let scope = scope(&original, &source);
     let release = import(&server, &source).await;
     let start_cmd = send_turn("conversation", &release, "first", "start-conv");
@@ -181,16 +189,30 @@ async fn real_http_sessions_enforce_scopes_queue_ownership_and_shared_budget_acr
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after.used.model_calls, 2);
+    assert_eq!(after.used.model_calls, 1);
     assert_eq!(after.deadline_ms, before.deadline_ms);
     assert_eq!(after.created_at_ms, before.created_at_ms);
-    let mut second_scope = scope;
-    second_scope.root_run_id = "second".into();
+    let second_scope = BudgetScope {
+        root_run_id: "second".into(),
+        ..scope.clone()
+    };
+    let second = reopened
+        .store()
+        .unwrap()
+        .inspect(&second_scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.used.model_calls, 1);
+    let third_scope = BudgetScope {
+        root_run_id: "third".into(),
+        ..scope
+    };
     assert!(
         reopened
             .store()
             .unwrap()
-            .inspect(&second_scope)
+            .inspect(&third_scope)
             .await
             .unwrap()
             .is_none()

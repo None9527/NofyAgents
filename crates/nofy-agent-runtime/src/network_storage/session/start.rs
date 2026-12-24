@@ -399,6 +399,7 @@ impl NetworkRuntimeCore {
         } else {
             None
         };
+        p.submission.require_unbound_resource_root()?;
         let digest = managed_request_digest(&p.request)?;
         let job = self
             .enqueue_job_in_tx(

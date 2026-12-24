@@ -78,6 +78,43 @@ impl CompiledSystem {
         }
     }
 
+    /// Compile a background target with the origin's root governance
+    /// included as mandatory floors. The actual frozen execution snapshot
+    /// carries these references; no additional product loop or provider runs.
+    pub(crate) fn background_program(
+        &self,
+        name: &str,
+        parameters: Option<Value>,
+        origin: &crate::program::ExecutionSnapshot,
+    ) -> Result<CompiledProgram, Error> {
+        let target = self.program_with_parameters(name, parameters)?;
+        let floors = origin.background_governance()?;
+        if floors.is_subset(&target.snapshot.background_governance()?) {
+            return Ok(target);
+        }
+        let mut registry = self.registry.clone();
+        for reference in floors {
+            registry.require_governance(reference);
+        }
+        let compiled = match &target.snapshot.program {
+            ProgramSnapshot::Agent { snapshot } => CompiledProgram::for_agent(
+                &crate::compile::compile_agent(snapshot.agent.clone(), &registry)?,
+            )?,
+            #[cfg(feature = "workflow")]
+            ProgramSnapshot::Workflow { snapshot, input } => CompiledProgram::for_workflow(
+                &crate::workflow::compile::compile_workflow(snapshot.document.clone(), &registry)?,
+                input.clone(),
+            )?,
+            _ => {
+                return Err(Error::Composition(
+                    "background target must be Agent or Workflow".into(),
+                ));
+            }
+        };
+        compiled.snapshot.verify_background_governance(origin)?;
+        Ok(compiled)
+    }
+
     /// Schema and default data for a console/client. Dynamic ToolSource schemas
     /// remain unknown here and are checked by the original runtime at execution.
     pub fn program_interface(&self, name: &str) -> Result<ProgramInterface, Error> {

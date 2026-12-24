@@ -111,6 +111,61 @@ impl NetworkRuntimeCore {
         }
         Ok(values)
     }
+    pub async fn execution_result_snapshot(
+        &self,
+        run: &str,
+    ) -> Result<Option<crate::runtime_contract::RunResultSnapshot>, Error> {
+        crate::system::bounded_name(run)?;
+        // One statement: PostgreSQL READ COMMITTED and MySQL must see a
+        // single MVCC snapshot even when a worker finishes between requests.
+        let mut tx = self.begin().await?;
+        let stmt = self.query(
+            concat!(
+                "SELECT j.run_id,j.status,r.payload, ",
+                "COALESCE((SELECT jsonb_object_agg(s.status,s.n)::text FROM ",
+                "(SELECT payload::jsonb->>'status' AS status,COUNT(*) AS n ",
+                "FROM nofy_runtime_children_v1 WHERE root_hash=$1 AND mode='attached' ",
+                "GROUP BY payload::jsonb->>'status') s),'{}') AS children ",
+                "FROM nofy_runtime_jobs_v1 j LEFT JOIN nofy_runtime_runs_v1 r ",
+                "ON r.run_hash=j.run_hash WHERE j.run_hash=$2"
+            ),
+            concat!(
+                "SELECT j.run_id,j.status,r.payload, ",
+                "COALESCE((SELECT CAST(JSON_OBJECTAGG(s.status,s.n) AS CHAR) FROM ",
+                "(SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status')) AS status,COUNT(*) AS n ",
+                "FROM nofy_runtime_children_v1 WHERE root_hash=? AND mode='attached' ",
+                "GROUP BY JSON_UNQUOTE(JSON_EXTRACT(payload,'$.status'))) s),'{}') AS children ",
+                "FROM nofy_runtime_jobs_v1 j LEFT JOIN nofy_runtime_runs_v1 r ",
+                "ON r.run_hash=j.run_hash WHERE j.run_hash=?"
+            ),
+        );
+        let row = sqlx::query(stmt)
+            .bind(digest_key(run))
+            .bind(digest_key(run))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let result = if let Some(r) = row {
+            let owner: String = r.try_get("run_id").map_err(db_error)?;
+            let payload: Option<String> = r.try_get("payload").map_err(db_error)?;
+            let record: Option<crate::history::ExecutionRecord> =
+                payload.as_deref().map(decode).transpose()?;
+            if owner != run || record.as_ref().is_some_and(|r| r.run_id != run) {
+                return Err(invalid("execution result owner changed"));
+            }
+            Some(crate::runtime_contract::RunResultSnapshot {
+                job_status: JobStatus::from_storage(
+                    &r.try_get::<String, _>("status").map_err(db_error)?,
+                )?,
+                record,
+                children_by_status: decode(&r.try_get::<String, _>("children").map_err(db_error)?)?,
+            })
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
     pub async fn execution_status(&self, run: &str) -> Result<Value, Error> {
         crate::system::bounded_name(run)?;
         let mut tx = self.begin().await?;
@@ -235,6 +290,12 @@ impl RunQueries for NetworkRuntimeCore {
     async fn execution_status(&self, run: &str) -> Result<Value, Error> {
         NetworkRuntimeCore::execution_status(self, run).await
     }
+    async fn execution_result_snapshot(
+        &self,
+        run: &str,
+    ) -> Result<Option<crate::runtime_contract::RunResultSnapshot>, Error> {
+        NetworkRuntimeCore::execution_result_snapshot(self, run).await
+    }
     async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error> {
         NetworkRuntimeCore::managed_action(self, id).await
     }
@@ -291,9 +352,9 @@ impl NetworkRuntimeCore {
                 .await?
                 .ok_or_else(|| invalid("budget view original session job missing"))?;
             self.verify_session_member(tx, &b, &job).await?;
-            Ok(Some(b.session.budget_root_run_id))
+            Ok(Some(self.admitted_resource_root(&b, &job)))
         } else {
-            Ok(Some(run.into()))
+            Ok(Some(self.resource_root_for_run(tx, run).await?))
         }
     }
     pub(crate) async fn recovered_model_usage_in_tx(

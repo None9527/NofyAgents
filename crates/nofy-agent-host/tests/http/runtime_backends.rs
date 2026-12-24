@@ -1,4 +1,5 @@
 use super::*;
+use nofy_agent_runtime::runtime_contract::RunQueries;
 use nofy_agent_runtime::{
     governance::{BudgetScope, BudgetStore},
     lease::LeaseAuthority,
@@ -63,7 +64,7 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     source["programs"]["chat"]["definition"]["settings"]["model"]["max_output_tokens"] = json!(32);
     source["modules"].as_array_mut().unwrap().extend([
         json!({"reference":{"id":"ledger","version":"1"},"factory":"resource.budget","config":{}}),
-        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":2,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
+        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":1,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
     ]);
     source["required_governance"] = json!([{"id":"quota","version":"1"}]);
     let document: SystemDocument = serde_json::from_value(source).unwrap();
@@ -94,6 +95,7 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     let (stop, task) = worker(&original).await;
     let done = outcome(&server, &first).await;
     assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["job_status"], "closed", "{done}");
     let before = original.runtime().inspect(&scope).await.unwrap().unwrap();
     assert_eq!(before.used.model_calls, 1);
     let observed=post(&server,"/api/v1/resources/inspect",json!({"kind":"loader","action":"references","params":{"objects":[{"kind":"artifact","digest":"a".repeat(64)}]}})).await;
@@ -179,23 +181,62 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     for (id, key) in [(&second, "turn-2"), (&third, "turn-3")] {
         post(&server,"/api/v1/sessions/send",json!({"session_id":session,"run_id":id,"text":id,"attachments":[],"idempotency_key":format!("{prefix}-{key}")})).await;
     }
+    let background_command = json!({"scope":"background","session_id":session,
+        "system":"portable-assistant","release":release,"program":"chat",
+        "text":"late task child","idempotency_key":format!("{prefix}-late-background")});
+    let admitted_background = post(&server, "/api/v1/runs", background_command.clone()).await;
+    let background_run = admitted_background["run_id"].as_str().unwrap().to_owned();
+    let bg_job = reopened
+        .runtime()
+        .execution_job(&background_run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bg_job.submission.resource_root_run_id(),
+        Some(first.as_str())
+    );
     let (stop, task) = worker(&reopened).await;
     let result = outcome(&server, &second).await;
     assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["job_status"], "closed", "{result}");
     let result = outcome(&server, &third).await;
     assert_eq!(result["status"], "budget_exceeded", "{result}");
+    assert_eq!(result["job_status"], "waiting", "{result}");
+    assert_eq!(
+        outcome(&server, &background_run).await["status"],
+        "budget_exceeded"
+    );
+    let replay_background = post(&server, "/api/v1/runs", background_command).await;
+    assert_eq!(replay_background["run_id"], background_run);
+    assert_eq!(replay_background["created"], false);
     assert_eq!(calls.lock().unwrap().len(), 2);
     let transcript = calls.lock().unwrap()[1]["messages"].to_string();
     assert!(transcript.contains(&first) && transcript.contains(&second));
     let after = reopened.runtime().inspect(&scope).await.unwrap().unwrap();
-    assert_eq!(after.used.model_calls, 2);
+    assert_eq!(after.used.model_calls, 1);
     assert_eq!(before.deadline_ms, after.deadline_ms);
+    let next_scope = BudgetScope {
+        root_run_id: second.clone(),
+        ..scope.clone()
+    };
+    assert_eq!(
+        reopened
+            .runtime()
+            .inspect(&next_scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
     assert!(
         reopened
             .runtime()
             .inspect(&BudgetScope {
-                root_run_id: second.clone(),
-                identity: scope.identity
+                root_run_id: third.clone(),
+                ..scope
             })
             .await
             .unwrap()

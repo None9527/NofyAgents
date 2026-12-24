@@ -299,7 +299,38 @@ pub(crate) async fn start_run_in_process(
                 .or(parent_session_id)
                 .ok_or_else(|| HostError::Invalid("scope=background requires session_id".into()))?;
             let sess = sessions::session_state(host, &session_id).await?;
+            let command_id = input
+                .idempotency_key
+                .clone()
+                .unwrap_or_else(|| format!("bg-{}", uuid::Uuid::now_v7()));
+            let known_run = format!(
+                "work-run:{}",
+                content_digest(&("nofy.background/v1", &session_id, &command_id))?
+            );
+            let replay = host
+                .runtime_queries()
+                .managed_run(&known_run)
+                .await?
+                .is_some();
+            let stored_origin = if replay && parent_run_id.is_none() {
+                let node = host
+                    .runtime_queries()
+                    .work_inspect(&known_run, &known_run)
+                    .await?
+                    .ok_or_else(|| {
+                        HostError::Invalid("background replay ownership missing".into())
+                    })?;
+                let parent = node
+                    .parent_work_id
+                    .ok_or_else(|| HostError::Invalid("background replay origin missing".into()))?;
+                Some(host.runtime_queries().work_root_run(&parent).await?)
+            } else {
+                None
+            };
+            // An external replay must not adopt whichever later user task
+            // is active. In-process callers retain their exact fenced parent.
             let origin_run_id = parent_run_id
+                .or(stored_origin)
                 .or_else(|| sess.active_run_id.clone())
                 .unwrap_or_else(|| sess.root_run_id.clone());
             let origin_managed = managed(host.runtime_queries(), &origin_run_id).await?;
@@ -317,9 +348,6 @@ pub(crate) async fn start_run_in_process(
                         HostError::Invalid("release contains no runnable programs".into())
                     })?,
             };
-            let command_id = input
-                .idempotency_key
-                .unwrap_or_else(|| format!("bg-{}", uuid::Uuid::now_v7()));
             let message = sessions::parse_message(input.text, input.attachments)?;
             let approval_mode = sessions::parse_approval_mode(input.approval_mode)?;
             let parameters = input.parameters.or(input.arguments).map(|v| v.0);
@@ -353,7 +381,7 @@ pub(crate) async fn start_run_in_process(
             let mut value = serde_json::to_value(&admission)
                 .map_err(|e| HostError::Unavailable(e.to_string()))?;
             if let Some(obj) = value.as_object_mut() {
-                obj.insert("created".into(), json!(true));
+                obj.insert("created".into(), json!(!replay));
                 obj.insert("scope".into(), json!("background"));
             }
             Ok(value)
@@ -668,8 +696,11 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
             Ok(result)
         }
         RunInspectView::Result => {
-            let record = store.execution_record(&root_id).await?;
-            let status_view = store.execution_status(&root_id).await?;
+            let snapshot = store
+                .execution_result_snapshot(&root_id)
+                .await?
+                .ok_or(HostError::NotFound)?;
+            let record = snapshot.record;
             let outcome = record
                 .as_ref()
                 .and_then(|rec| rec.outcome.as_ref())
@@ -700,12 +731,12 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
             Ok(json!({
                 "format": "nofy.run-result/v1",
                 "run_id": root_id,
-                "job_status": run.status,
+                "job_status": snapshot.job_status,
                 "status": record.as_ref().map(|r| r.status.as_str()),
                 "outcome": outcome,
                 "error": record.as_ref().and_then(|r| r.error.as_deref()),
                 "model_failure": record.as_ref().and_then(|r| r.model_failure.as_ref()),
-                "children_summary": status_view.get("children_summary").cloned().unwrap_or(Value::Null),
+                "children_summary": {"by_status": snapshot.children_by_status},
             }))
         }
         RunInspectView::Recovery => {

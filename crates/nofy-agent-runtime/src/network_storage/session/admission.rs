@@ -390,6 +390,35 @@ impl NetworkRuntimeCore {
         }
         Ok(())
     }
+    pub(in crate::network_storage) async fn resource_root_for_run(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        run: &str,
+    ) -> Result<String, Error> {
+        let Some(job) = self.read_job(tx, run, false).await? else {
+            return Ok(run.into());
+        };
+        if let Some(root) = job.submission.resource_root_run_id() {
+            return Ok(root.into());
+        }
+        if let Some(b) = self
+            .session_on_thread(tx, &job.submission.thread_key())
+            .await?
+        {
+            return Ok(b.session.budget_root_run_id);
+        }
+        Ok(run.into())
+    }
+    pub(in crate::network_storage) fn admitted_resource_root(
+        &self,
+        b: &SessionBinding,
+        job: &ProgramJobRecord,
+    ) -> String {
+        job.submission
+            .resource_root_run_id()
+            .unwrap_or(&b.session.budget_root_run_id)
+            .to_owned()
+    }
     pub(in crate::network_storage) async fn bind_session_execution(
         &self,
         tx: &mut NativeTransaction<'_>,
@@ -400,7 +429,7 @@ impl NetworkRuntimeCore {
         now: u64,
     ) -> Result<String, Error> {
         let Some(mut b) = self.session_on_thread(tx, key).await? else {
-            return Ok(record.run_id.clone());
+            return self.resource_root_for_run(tx, &record.run_id).await;
         };
         let job = job.ok_or_else(|| invalid("session requires frozen submitted job"))?;
         self.session_turn_authorized(tx, &b, job).await?;
@@ -432,7 +461,7 @@ impl NetworkRuntimeCore {
             b.session.release = managed.release;
             self.update_session(tx, &b).await?;
         }
-        Ok(b.session.budget_root_run_id)
+        Ok(self.admitted_resource_root(&b, job))
     }
     pub async fn session_budget_root(&self, lease: &Lease, run: &str) -> Result<String, Error> {
         let mut tx = self.begin().await?;
@@ -455,9 +484,9 @@ impl NetworkRuntimeCore {
                 .ok_or_else(|| invalid("budget session job missing"))?;
             self.session_turn_authorized(tx, &b, &job).await?;
             self.verify_session_member(tx, &b, &job).await?;
-            Ok(b.session.budget_root_run_id)
+            Ok(self.admitted_resource_root(&b, &job))
         } else {
-            Ok(run.into())
+            self.resource_root_for_run(tx, run).await
         }
     }
 }

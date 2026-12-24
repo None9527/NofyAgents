@@ -294,19 +294,47 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 "managed run release/system mismatch".into(),
             ));
         }
-        let source = system.clone();
-        let name = request.program.clone();
-        let parameters = request.parameters.clone();
-        let program =
-            tokio::task::spawn_blocking(move || source.program_with_parameters(&name, parameters))
-                .await
-                .map_err(|e| Error::Checkpoint(format!("run parameter binding failed: {e}")))??;
-        let submission = ProgramSubmission::for_program(
-            &program,
-            &request.thread_id,
-            &request.run_id,
-            request.input.clone(),
-        )?;
+        let prior = if ownership.is_some() {
+            self.store.execution_job(&request.run_id).await?
+        } else {
+            None
+        };
+        let submission = if let Some(prior) = prior {
+            // Replay uses the exact previously accepted program; native
+            // admission rechecks the original command, parent and request.
+            prior.submission.without_resource_root()
+        } else {
+            let origin = if let Some(work) = &ownership {
+                Some(
+                    self.store
+                        .execution_job(&work.origin)
+                        .await?
+                        .ok_or_else(|| Error::Checkpoint("background origin job missing".into()))?
+                        .submission
+                        .snapshot,
+                )
+            } else {
+                None
+            };
+            let source = system.clone();
+            let name = request.program.clone();
+            let parameters = request.parameters.clone();
+            let program = tokio::task::spawn_blocking(move || {
+                if let Some(origin) = origin {
+                    source.background_program(&name, parameters, &origin)
+                } else {
+                    source.program_with_parameters(&name, parameters)
+                }
+            })
+            .await
+            .map_err(|e| Error::Checkpoint(format!("run parameter binding failed: {e}")))??;
+            ProgramSubmission::for_program(
+                &program,
+                &request.thread_id,
+                &request.run_id,
+                request.input.clone(),
+            )?
+        };
         self.store
             .enqueue_managed_job(request, submission, ownership)
             .await
@@ -320,6 +348,7 @@ impl SqliteStore {
         submission: ProgramSubmission,
         ownership: Option<OwnedWorkAdmission<Lease>>,
     ) -> Result<ManagedAdmission, Error> {
+        submission.require_unbound_resource_root()?;
         let hash = request_digest(&request)?;
         if submission.run_id != request.run_id
             || submission.thread_id != request.thread_id
@@ -355,8 +384,24 @@ impl SqliteStore {
         let clock = self.clock.clone();
         self.transaction(move |tx| {
             let now = clock.now_ms();
+            let mut submission = submission;
             if let Some(ownership) = &ownership {
                 ownership.admit(tx, &request, &hash, now)?;
+                if let Some((_, _, old, _)) = load(tx, &request.run_id)? {
+                    if let Some(root) = old.submission.resource_root_run_id() {
+                        submission.bind_resource_root(root.to_owned())?;
+                    }
+                } else {
+                    let (_, _, origin, _) = load(tx, &ownership.origin)?
+                        .ok_or_else(|| Error::Checkpoint("background origin job missing".into()))?;
+                    submission
+                        .snapshot
+                        .verify_background_governance(&origin.submission.snapshot)?;
+                    submission.bind_resource_root(sessions::resource_root_for_run(
+                        tx,
+                        &ownership.origin,
+                    )?)?;
+                }
             }
             if let Some(previous) = read_request(tx, &request.run_id)? {
                 if request_digest(&previous)? != hash {
