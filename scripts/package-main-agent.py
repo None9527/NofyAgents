@@ -17,7 +17,6 @@ BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache_
 MANIFEST = "SHA256SUMS.json"
 PRESET = "presets/main-agent"
 MAIN_AGENT = {"id": "main-agent", "version": "0.2.0"}
-LEGACY_OMNI = {"id": "omni", "version": "0.1.0"}
 
 
 def preset_registry(coordinate, path):
@@ -360,15 +359,10 @@ def verify(output):
     if not mandatory.issubset(records):
         raise ValueError("missing required binaries or registries")
     registry = read_json(output / "presets/index.json")
-    if registry == preset_registry(MAIN_AGENT, "main-agent") and inventory.get("version") == "0.3.0":
-        preset = PRESET
-    elif registry == preset_registry(LEGACY_OMNI, "omni") and inventory.get("version") == "0.2.0":
-        # Verification only: never redirect old source coordinates or ship a second default.
-        preset = "presets/omni"
-    else:
-        raise ValueError("invalid preset registry or distribution version")
-    selected, packages = collect_sources(output, preset=preset)
-    verify_frozen_preset_imports(output, preset=preset)
+    if registry != preset_registry(MAIN_AGENT, "main-agent") or inventory.get("version") != "0.3.0":
+        raise ValueError("invalid preset registry or distribution version; use the original packager for a historical distribution")
+    selected, packages = collect_sources(output)
+    verify_frozen_preset_imports(output)
     if set(records) != selected | mandatory | {"inventory.json"} or packages != inventory.get("packages"):
         raise ValueError("source package inventory mismatch")
     if sorted(records.keys() - {"inventory.json"}) != inventory.get("files"):

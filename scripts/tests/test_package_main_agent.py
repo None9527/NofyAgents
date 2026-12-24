@@ -51,14 +51,14 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse((self.out / "modules/main/credentials.json").exists())
         self.assertTrue((self.out / "LICENSE").exists())
 
-    def test_legacy_distribution_remains_verifiable_without_registering_legacy_as_current(self):
+    def test_historical_format_is_not_a_second_packaging_rail(self):
         self.build()
-        # Model the old packaging format with fixture bytes. No old source is
-        # registered in the current repository and exact legacy verification is read-only.
+        # Model the old packaging format with fixture bytes. The current packager
+        # must not maintain a second verification path for a historical product.
         old_preset = self.out / pkg.PRESET
         old_preset.rename(self.out / "presets/omni")
         registry_path = self.out / "presets/index.json"
-        registry_path.write_text(json.dumps(pkg.preset_registry(pkg.LEGACY_OMNI, "omni")), encoding="utf-8")
+        registry_path.write_text(json.dumps(pkg.preset_registry({"id": "omni", "version": "0.1.0"}, "omni")), encoding="utf-8")
         inventory_path = self.out / "inventory.json"
         inventory = pkg.read_json(inventory_path)
         inventory["version"] = "0.2.0"
@@ -69,7 +69,8 @@ class DistributionTests(unittest.TestCase):
                    "executable": bool((self.out / path).stat().st_mode & 0o111)}
             for path in sorted(inventory["files"] + ["inventory.json"])}}
         (self.out / pkg.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
-        self.assertEqual(pkg.verify(self.out)["version"], "0.2.0")
+        with self.assertRaisesRegex(ValueError, "original packager"):
+            pkg.verify(self.out)
 
     def test_refuses_overwrite(self):
         self.build()

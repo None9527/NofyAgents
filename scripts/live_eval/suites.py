@@ -1993,7 +1993,7 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             f"timed_out={meta_to}, len={len(repaired_prompt)}, defect_removed={llm_removed_defect}",
         )
 
-        # Apply the LLM's repaired prompt.md via `project.patch` (touching ONLY omni-prompt!).
+        # Apply the LLM's repaired prompt.md via `project.patch` (touching ONLY main-agent-prompt!).
         patch_resp = ctx.client.expect_ok(
             ctx.client.project_patch(
                 sys_name,

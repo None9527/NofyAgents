@@ -137,7 +137,7 @@ def optimization_campaign(baseline):
         "campaign":{"mode":"optimization","baseline_release":baseline,"baseline_generation":"1"},
         "allow_promotion":True,
         "change_policy":{"forbid_new_resources":True,"forbid_floor_changes":["policy","governance"],
-                         "allowed_modules":["program:main","worker-a","worker-b","omni-prompt",
+                         "allowed_modules":["program:main","worker-a","worker-b","main-agent-prompt",
                                             "normalize-prompt","route-prompt","verify-prompt","candidate-*"]},
         "cases":[payment("opt-zero","Pay zero US dollars locally.",0,True),
                  payment("opt-boundary","International transfer amount USD 500.",500,False),

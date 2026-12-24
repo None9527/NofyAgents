@@ -1,15 +1,15 @@
 {
   "protocol": "nofy.live_eval_manifest/v1",
   "eval_spec_protocol": "nofy.eval/v1",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "default_model": "qwen4-35b-a3b",
   "default_base_url": "http://127.0.0.1:30000/v1/",
   "architect_constraints": {
     "native_isolated_workspace_rebind": "eval.run natively rebinds resource.directory (preserving access), binding.cwd, and resource.scope_program (including nested workflows) to each case's isolated TempDir ws_root; start nofyd with an independent TMPDIR distinct from omni settings.workspace and address files with direct relative paths (e.g., list_files('.'), read_file('src/reconciler.py'), edit_file('src/reconciler.py'), run_command(cwd='.')).",
-    "unmodified_omni_approval_contract": "Run all S1-S8 suites directly on unmodified presets/omni with full PolicyFloor (including effect-approval) intact; eval.run defaults to approval_policy='auto_approve_effects' (audited in-process control_run Approve for self-owned apr_* pauses only, max 64 steps; hum_*, budget_exceeded, and reconciliation pauses are never auto-approved) and supports explicit approval_policy='fail_on_pause'.",
+    "unmodified_omni_approval_contract": "Run all S1-S8 suites directly on unmodified presets/main-agent with full PolicyFloor (including effect-approval) intact; eval.run defaults to approval_policy='auto_approve_effects' (audited in-process control_run Approve for self-owned apr_* pauses only, max 64 steps; hum_*, budget_exceeded, and reconciliation pauses are never auto-approved) and supports explicit approval_policy='fail_on_pause'.",
     "single_arm_change_policy": "When baseline_release is omitted on a system with no active release, change_policy must keep allowed_modules=[], forbid_floor_changes=[], forbid_new_resources=false (SystemBundle::diff(None) reports PolicyFloor/GovernanceFloor/resources as new).",
-    "paired_ab_change_policy": "For S5 paired A/B RSI, activate the defective baseline release first so candidate diffs cleanly against baseline under strict change_policy (allowed_modules=['omni-prompt','prompt','omni-prompt*','prompt*'], forbid_floor_changes=['policy','governance'], forbid_new_resources=true).",
-    "omni_connection_and_retry_contract": "presets/omni exposes optional connection.allow_private_networks (default false preserving SSRF blocking on loopback/RFC1918/metadata targets; set allow_private_networks=true for authorized private endpoints and allow_insecure_http=true for HTTP loopback) and bounded default model_retry ({max_attempts: 3, base_delay_ms: 500, max_delay_ms: 10000}, retryable errors only without bypassing budget caps); DurableEventSink micro-batches streaming ModelDelta writes in single SQLite transactions.",
+    "paired_ab_change_policy": "For S5 paired A/B RSI, activate the defective baseline release first so candidate diffs cleanly against baseline under strict change_policy (allowed_modules=['main-agent-prompt','prompt','main-agent-prompt*','prompt*'], forbid_floor_changes=['policy','governance'], forbid_new_resources=true).",
+    "omni_connection_and_retry_contract": "presets/main-agent exposes optional connection.allow_private_networks (default false preserving SSRF blocking on loopback/RFC1918/metadata targets; set allow_private_networks=true for authorized private endpoints and allow_insecure_http=true for HTTP loopback) and bounded default model_retry ({max_attempts: 3, base_delay_ms: 500, max_delay_ms: 10000}, retryable errors only without bypassing budget caps); DurableEventSink micro-batches streaming ModelDelta writes in single SQLite transactions.",
     "readonly_paths_tamper_contract": "readonly_paths enforces strict full-tree byte-level SHA-256 verification without exempting __pycache__/.pyc; bytecode-only drift still strictly rejects as verifier_tamper_rejected and appends PYTHONDONTWRITEBYTECODE=1 / python3 -B actionable hints in EvalDiagnosis.",
     "cli_mcp_config_isolation": "Invoke nofy CLI and nofy mcp with an isolated empty XDG_CONFIG_HOME and unset NOFY_CONFIG to prevent malformed host config.toml interference.",
     "recommended_model_settings": {
@@ -25,7 +25,7 @@
         "S2",
         "S8"
       ],
-      "title": "eval.run 受控审批策略双面回归探针（未修改原版 presets/omni）",
+      "title": "eval.run 受控审批策略双面回归探针（未修改原版 presets/main-agent）",
       "assertions": [
         "unmodified_omni_with_effect_approval_passes_under_default_auto_approve_effects",
         "explicit_fail_on_pause_rejects_at_apr_pause_without_auto_approving",
@@ -53,7 +53,7 @@
       "dimensions": [
         "S8"
       ],
-      "title": "presets/omni connection.allow_private_networks 正反准入与 SSRF 回归探针",
+      "title": "presets/main-agent connection.allow_private_networks 正反准入与 SSRF 回归探针",
       "assertions": [
         "default_or_false_blocks_rfc1918_and_metadata_ssrf_targets",
         "explicit_allow_private_networks_true_passes_omni_schema_build_and_deploy"
@@ -65,7 +65,7 @@
         "S1",
         "S8"
       ],
-      "title": "presets/omni 默认有界 model_retry 与 DurableEventSink 流式微批量回归探针",
+      "title": "presets/main-agent 默认有界 model_retry 与 DurableEventSink 流式微批量回归探针",
       "assertions": [
         "compiled_omni_guardrails_contains_bounded_default_retry_max_attempts_3",
         "live_sse_streaming_completes_with_zero_response_transport_errors"

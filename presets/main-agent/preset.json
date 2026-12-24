@@ -629,7 +629,7 @@
         },
         "factory": "prompt.static",
         "reference": {
-          "$module": "omni-prompt"
+          "$module": "main-agent-prompt"
         }
       },
       {
@@ -734,7 +734,7 @@
           },
           "name": "main-agent",
           "prompt": {
-            "$module": "omni-prompt"
+            "$module": "main-agent-prompt"
           },
           "recipe": {
             "$module": "resilience.recipe"

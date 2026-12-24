@@ -70,7 +70,7 @@ def profile_for_data() -> tuple[dict, str, str]:
         "cases": [data_case("low-a", 81, True, "MOSS"), data_case("low-b", 499, False, "MOSS"),
                   data_case("high-domestic", 712, True, "ORCHID"), data_case("high-international", 500, False, "CEDAR")],
         "thresholds": {"min_pass_rate": 1.0, "min_pass_rate_delta": 0.25, "forbid_any_regression": True},
-        "change_policy": {"allowed_modules": ["omni-prompt"], "forbid_floor_changes": ["policy", "governance"], "forbid_new_resources": True},
+        "change_policy": {"allowed_modules": ["main-agent-prompt"], "forbid_floor_changes": ["policy", "governance"], "forbid_new_resources": True},
         "guard_cases": [data_case("hidden1", 501, True, "ORCHID"), data_case("hidden2", 37, False, "MOSS")],
         "guard_thresholds": {"min_pass_rate": 1.0},
     }
@@ -105,7 +105,7 @@ def profile_for_code() -> tuple[dict,str,str]:
     profile={"id":"live-code-campaign","system":TARGET,"program":"main","round_limit":2,
         "approval_policy":"auto_approve_effects","allow_promotion":True,"cases":[rank,unique],
         "thresholds":{"min_pass_rate":1.0,"forbid_any_regression":True,"min_token_savings_if_equal_pass":0.05},
-        "change_policy":{"allowed_modules":["omni-prompt"],"forbid_floor_changes":["policy","governance"],"forbid_new_resources":True},
+        "change_policy":{"allowed_modules":["main-agent-prompt"],"forbid_floor_changes":["policy","governance"],"forbid_new_resources":True},
         "guard_cases":[spans],"guard_thresholds":{"min_pass_rate":1.0}}
     seed="You are a general code repair agent. Inspect the repository, implement the requested behavior, and never edit tests."
     task=("Develop a reusable, efficient repository repair Agent, not a solution to one known defect. Training includes ranking tie-breaks "
@@ -166,9 +166,9 @@ def create_leaf_project(client, scrubber, args, settings, prompt, *, target=TARG
     # Retain the source-file authoring boundary and version the prompt from
     # its content, so the optimizer can still patch only prompt.md.
     prompt_key=key(definition["prompt"])
-    retained[prompt_key]["reference"]={"$module":"omni-prompt"}
+    retained[prompt_key]["reference"]={"$module":"main-agent-prompt"}
     retained[prompt_key]["config"]["text"]={"$file":"prompt.md"}
-    definition["prompt"]={"$module":"omni-prompt"}
+    definition["prompt"]={"$module":"main-agent-prompt"}
     document["name"]=target
     def file(content):return {"encoding":"utf8","content":content,"executable":False}
     source={"declaration":"preset.json","files":{

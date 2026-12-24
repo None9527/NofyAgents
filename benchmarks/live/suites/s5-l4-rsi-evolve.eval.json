@@ -6,9 +6,9 @@
   "candidate_release": "0000000000000000000000000000000000000000000000000000000000000000",
   "change_policy": {
     "allowed_modules": [
-      "omni-prompt",
+      "main-agent-prompt",
       "prompt",
-      "omni-prompt*",
+      "main-agent-prompt*",
       "prompt*"
     ],
     "forbid_floor_changes": [

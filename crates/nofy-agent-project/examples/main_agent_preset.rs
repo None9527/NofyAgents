@@ -896,7 +896,7 @@ fn main() -> Result<()> {
                     }
                 },
                 {
-                    "reference": reference("omni-prompt"),
+                    "reference": reference("main-agent-prompt"),
                     "factory": "prompt.static",
                     "config": {"text": {"$file": "prompt.md"}}
                 },
@@ -927,7 +927,7 @@ fn main() -> Result<()> {
                     "definition": {
                         "schema_version": 1,
                         "name": "main-agent",
-                        "prompt": reference("omni-prompt"),
+                        "prompt": reference("main-agent-prompt"),
                         "model": main_model_ref,
                         "tool_packs": [
                             reference("main-tools"),

@@ -368,6 +368,11 @@ def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
     omni_preset_path = root / "presets/main-agent/preset.json"
     try:
         omni_preset = json.loads(omni_preset_path.read_text(encoding="utf-8"))
+        programs = omni_preset.get("system", {}).get("programs", {})
+        main = programs.get("main", {}).get("definition", {})
+        if (set(programs) != {"main"} or main.get("name") != "main-agent"
+                or main.get("prompt") != {"$module": "main-agent-prompt"}):
+            problems.append("presets/main-agent/preset.json: expected one canonical main Agent and prompt identity")
         for mod in omni_preset.get("system", {}).get("modules", []):
             body = mod["$when"]["value"] if "$when" in mod else mod
             if body.get("reference", {}).get("$module") == "main-tools":
