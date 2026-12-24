@@ -26,6 +26,16 @@ const fn default_loops() -> u32 {
     4
 }
 
+/// Optional trusted direct-workflow effect-lane restriction. The operator
+/// identifies the exact registered tool packs; content pins remain separate.
+/// At most one direct Agent node may invoke any declared effectful pack.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingleEffectLane {
+    pub read_only_tool_packs: Vec<String>,
+    pub effect_tool_packs: Vec<String>,
+}
+
 /// Exact allowed public entry names and kinds. Embedded workflow Agents may
 /// have arbitrary local IDs under the aggregate graph bounds. Available pins
 /// are an optional pool, not requirements to retain every module.
@@ -50,6 +60,8 @@ pub struct StructuralBuildGrant {
     pub max_loop_iterations: u32,
     #[serde(default)]
     pub allow_human_nodes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_effect_lane: Option<SingleEffectLane>,
 }
 
 impl StructuralBuildGrant {
@@ -74,6 +86,22 @@ impl StructuralBuildGrant {
             || self.max_loop_iterations > 128
         {
             return Err("invalid bounded structure grant".into());
+        }
+        if let Some(lane) = &self.single_effect_lane {
+            let mut declared = BTreeSet::new();
+            if lane.effect_tool_packs.is_empty()
+                || lane.effect_tool_packs.len() + lane.read_only_tool_packs.len()
+                    > MAX_OPTIONAL_PINS
+                || lane
+                    .read_only_tool_packs
+                    .iter()
+                    .chain(&lane.effect_tool_packs)
+                    .any(|id| !token(id) || !declared.insert(id))
+            {
+                return Err(
+                    "single effect lane requires disjoint, bounded exact tool-pack IDs".into(),
+                );
+            }
         }
         let mut pins = BTreeSet::new();
         for pin in &self.available_module_digests {
@@ -119,7 +147,12 @@ impl StructuralBuildGrant {
                 "max_tool_runtimes":{"type":"integer","minimum":0,"maximum":128,"default":default_runtimes()},
                 "max_parallelism":{"type":"integer","minimum":1,"maximum":32,"default":default_parallelism()},
                 "max_loop_iterations":{"type":"integer","minimum":0,"maximum":128,"default":default_loops()},
-                "allow_human_nodes":{"type":"boolean","default":false}
+                "allow_human_nodes":{"type":"boolean","default":false},
+                "single_effect_lane":{"type":"object","additionalProperties":false,
+                    "required":["read_only_tool_packs","effect_tool_packs"],"properties":{
+                    "read_only_tool_packs":{"type":"array","maxItems":MAX_OPTIONAL_PINS,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},
+                    "effect_tool_packs":{"type":"array","minItems":1,"maxItems":MAX_OPTIONAL_PINS,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}}
+                }}
             }
         })
     }

@@ -725,3 +725,6 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         "PARENT_SENTINEL"
     );
 }
+
+#[path = "coding_workflow/parallel_coding.rs"]
+mod parallel_coding;

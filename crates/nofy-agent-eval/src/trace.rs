@@ -40,6 +40,7 @@ pub struct ExtractedTrace {
     #[doc(hidden)]
     pub workflow_node_facts: Vec<EventEnvelope>,
     pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
+    pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
 
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
@@ -75,6 +76,7 @@ pub async fn extract_run_trace_with_evidence(
         hash
     });
     let mut trace = ExtractedTrace::default();
+    let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
     let observe_handoff =
         preserve_evidence && execution.is_some_and(crate::workflow_handoff::eligible_snapshot);
     let mut after: u64 = 0;
@@ -118,6 +120,9 @@ pub async fn extract_run_trace_with_evidence(
                 && matches!(&env.event, RunEvent::Workflow{name,..} if name=="node_start" || name=="node_end")
             {
                 trace.workflow_node_facts.push(env.clone());
+            }
+            if let Some(tracker) = &mut overlap {
+                tracker.observe(env);
             }
             observe_event(
                 env,
@@ -181,6 +186,9 @@ pub async fn extract_run_trace_with_evidence(
     if let Some(mut hash) = evidence {
         hash.update(nofy_agent_runtime::system::content_digest(&execution)?.as_bytes());
         trace.root_evidence_digest = Some(format!("{:x}", hash.finalize()));
+    }
+    if let (Some(tracker), Some(root_digest)) = (overlap, trace.root_evidence_digest.as_deref()) {
+        trace.model_overlap_evidence = tracker.finish(root_digest);
     }
     let event_wall = match (first_ts, last_ts) {
         (Some(s), Some(e)) => e.saturating_sub(s),
@@ -632,6 +640,7 @@ pub fn score_case_execution(
         usage_evidence_complete: trace.usage_evidence_complete,
         distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
         workflow_handoff_evidence: trace.workflow_handoff_evidence,
+        model_overlap_evidence: trace.model_overlap_evidence,
         case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
@@ -1406,6 +1415,7 @@ mod tests {
                 usage_evidence_complete: false,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
+                model_overlap_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1444,6 +1454,7 @@ mod tests {
                 usage_evidence_complete: false,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
+                model_overlap_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),

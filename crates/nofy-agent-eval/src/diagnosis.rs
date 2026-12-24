@@ -618,6 +618,8 @@ pub struct CaseExecutionResult {
     pub distinct_model_runs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_verifier_evidence: Option<String>,

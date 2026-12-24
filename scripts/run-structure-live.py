@@ -15,7 +15,7 @@ from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.omni import normalize_base_url
 from live_eval.security import SecretScrubber
-from live_eval import structured_coding, structured_coding_optimization
+from live_eval import adaptive_coding, structured_coding, structured_coding_optimization
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("rsi_live", ROOT / "scripts/run-rsi-live.py")
@@ -194,21 +194,22 @@ def run(args):
         scrubber=scrubber,api_key_env=args.api_key_env,api_key_ref=REF,concurrency=4)
     out=Path(args.out_dir).resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    coding=args.coding or args.coding_optimize
-    paired=args.optimize or args.coding_optimize
-    mode="coding_optimization" if args.coding_optimize else "coding_formation" if args.coding else "optimization" if args.optimize else "formation"
+    coding=args.coding or args.coding_optimize or args.coding_adaptive
+    paired=args.optimize or args.coding_optimize or args.coding_adaptive
+    mode="coding_adaptive" if args.coding_adaptive else "coding_optimization" if args.coding_optimize else "coding_formation" if args.coding else "optimization" if args.optimize else "formation"
     report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"mode":mode,
-            "claim":"matched whole-package coding comparison" if args.coding_optimize else
+            "claim":"matched adaptive cross-file comparison" if args.coding_adaptive else "matched whole-package coding comparison" if args.coding_optimize else
                     "matched structural optimization" if paired else "new formation, not measured improvement"}
     try:
         client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
         baseline=None
         coding_refs=None
         if coding:
-            target,child,coding_refs=structured_coding.create_registry(rsi,client,scrubber,args,manager,TARGET)
-            if args.coding_optimize:
+            target,child,coding_refs=structured_coding.create_registry(rsi,client,scrubber,args,manager,TARGET,adaptive=args.coding_adaptive)
+            if args.coding_optimize or args.coding_adaptive:
                 baseline=structured_coding_optimization.seed_comparator(rsi,client,scrubber,TARGET,coding_refs)
-                profile=structured_coding_optimization.campaign(rsi,TARGET,baseline,coding_refs)
+                profile=(adaptive_coding.campaign(rsi,TARGET,baseline) if args.coding_adaptive else
+                         structured_coding_optimization.campaign(rsi,TARGET,baseline,coding_refs))
                 target["evaluation_profile"]=profile["id"]
                 report["baseline_release"]=baseline
             else:
@@ -237,6 +238,11 @@ def run(args):
             manager.extra_env["NOFY_CASE_SECRET_STRUCTURE_MODEL"]=manager.api_key_value
         client=NofyHttpClient(manager.restart(),manager.token,scrubber=scrubber)
         builder=rsi.model_settings(args,BUILDER,workspace=None,builder=True)
+        if args.coding_adaptive:
+            # Authoring-only completion bound. The paired target definitions,
+            # endpoint limits and aggregate builder token budget stay fixed.
+            builder["model_settings"]["max_output_tokens"]=8192
+            builder["connection"]["endpoint_limits"][args.model]["max_output_tokens"]=8192
         builder.update(sdk_operations=rsi.OPS,sdk_build_targets=[target])
         rsi.create_omni(client,scrubber,BUILDER,builder)
         deployed=rsi.activate(client,scrubber,BUILDER)
@@ -244,7 +250,8 @@ def run(args):
         if args.dry_run:
             report["status"]="prepared_no_model_calls"
             return 0
-        goal=(structured_coding_optimization.goal(TARGET,coding_refs,baseline) if args.coding_optimize
+        goal=(adaptive_coding.goal(TARGET,coding_refs,baseline) if args.coding_adaptive else
+              structured_coding_optimization.goal(TARGET,coding_refs,baseline) if args.coding_optimize
               else structured_coding.goal(TARGET,coding_refs) if coding else optimization_goal(baseline) if args.optimize else GOAL)
         started=rsi.ensure(client.run_start({"run_id":"structure-builder","thread_id":"structure-thread",
             "system":BUILDER,"program":"main","text":goal}),scrubber,"start builder")
@@ -264,7 +271,10 @@ def run(args):
             gate=rsi.ensure(client.gate_status(gid,wait_ms=0),scrubber,"read gate")
             report["gates"].append(gate)
             if gate.get("state")=="accepted" and gate.get("candidate_release")==active_id:accepted=gate
-        if args.coding_optimize:
+        if args.coding_adaptive:
+            report["paired_archives"]=adaptive_coding.paired_evidence(client,report["evaluations"],profile,baseline)
+            report["active_after_trial"]=active_id
+        elif args.coding_optimize:
             report["paired_archives"]=structured_coding_optimization.paired_evidence(
                 client,report["evaluations"],profile,baseline,coding_refs)
             report["active_after_trial"]=active_id
@@ -273,18 +283,23 @@ def run(args):
             for diagnosis in report["evaluations"]:
                 if diagnosis.get("verdict") not in (None,"running"):
                     report.setdefault("observed_cases",{})[diagnosis["eval_id"]]=client.eval_case_results(diagnosis["eval_id"])
-            if args.coding_optimize and active_id==baseline:
+            if (args.coding_optimize or args.coding_adaptive) and active_id==baseline:
                 evaluated=report["evaluations"]
                 archive=report["paired_archives"]
                 if (len(evaluated)==1 and evaluated[0].get("verdict")=="rejected"
                     and archive.get(evaluated[0]["eval_id"],{}).get("complete") and not report["gates"]):
-                    report["status"]="coding_optimization_measured_rejection"
+                    report["status"]=f"{mode}_measured_rejection"
+                    return 0
+                if (args.coding_adaptive and len(evaluated)==1 and evaluated[0].get("verdict")=="rejected"
+                    and evaluated[0].get("ab_summary",{}).get("regressed",0)>0
+                    and archive.get(evaluated[0]["eval_id"],{}).get("business_complete") and not report["gates"]):
+                    report["status"]="coding_adaptive_business_rejection_usage_incomplete"
                     return 0
                 if len(report["gates"])==1 and report["gates"][0].get("state")=="rolled_back":
                     rejected_gate=report["gates"][0]
                     if archive.get(rejected_gate.get("eval_id"),{}).get("complete"):
                         report["guards"]=client.eval_case_results(rejected_gate["eval_id"],gate_id=rejected_gate["gate_id"])
-                        report["status"]="coding_optimization_guard_rejected"
+                        report["status"]=f"{mode}_guard_rejected"
                         return 0
             return 1
         exported=client.release_inspect(active_id,view="deployment")
@@ -299,7 +314,9 @@ def run(args):
         artifact_path.chmod(0o600)
         report["accepted_release"]=active_id
         main=deployment["system"]["document"]["programs"]["main"]
-        if coding:
+        if args.coding_adaptive:
+            report["structure"]=adaptive_coding.inspect_graph(main)
+        elif coding:
             report["structure"]=structured_coding.verify_graph(main,coding_refs)
         else:
             graph=main["document"]
@@ -327,6 +344,9 @@ def run(args):
                 raise RuntimeError("accepted result does not demonstrate required paired improvement")
             report["paired_improvement"]={"baseline_tokens":before,"candidate_tokens":after,
                 "fractional_token_savings":savings,"pass_gain":gain,"comparison_eval_id":accepted["eval_id"]}
+            if args.coding_adaptive:
+                if not report["paired_archives"].get(accepted["eval_id"],{}).get("complete"):
+                    raise RuntimeError("accepted adaptive comparison lacks fresh paired archives")
             if args.coding_optimize:
                 archived=report["paired_archives"].get(accepted["eval_id"],{})
                 if not archived.get("complete") or not archived.get("candidate_handoff_qualified"):
@@ -336,6 +356,8 @@ def run(args):
         guards=client.eval_case_results(accepted["eval_id"],gate_id=accepted["gate_id"])
         report.update(training=training,guards=guards)
         def passed(rows,cases):
+            if args.coding_adaptive:
+                return structured_coding_optimization.arm_complete(rows,cases,active_id) and all(r["passed"] for r in rows.values())
             basic=set(rows)=={c["id"] for c in cases} and all(r["passed"] and r["distinct_model_runs"]>=2 and r.get("case_evidence_digest") for r in rows.values())
             return basic and (not coding or all(structured_coding.complete_case_evidence(row,active_id) for row in rows.values())) and (
                 not args.coding_optimize or all(structured_coding_optimization.proof_matches(row,coding_refs) for row in rows.values()))
@@ -349,7 +371,8 @@ def run(args):
         standalone_profile.write_text(json.dumps(child))
         standalone_profile.chmod(0o600)
         case_file=out/"standalone-case.json"
-        fresh=(structured_coding_optimization.standalone_case(rsi) if args.coding_optimize else
+        fresh=(adaptive_coding.standalone_case(rsi) if args.coding_adaptive else
+               structured_coding_optimization.standalone_case(rsi) if args.coding_optimize else
                structured_coding.standalone_case(rsi) if coding else payment("standalone","Transfer 0923 dollars to a recipient abroad",923,False))
         case_file.write_text(json.dumps(fresh))
         case_file.chmod(0o600)
@@ -366,7 +389,11 @@ def run(args):
         if completed.returncode:report["standalone_error"]=scrubber.scrub_text(completed.stderr)[-2000:]
         verified=(completed.returncode==0 and scored.get("passed") and scored.get("distinct_model_runs",0)>=2
                   and scored.get("case_evidence_digest") and not manager.omni_ws_dir.exists())
-        if coding:
+        if args.coding_adaptive:
+            verified=(completed.returncode==0 and scored.get("passed") and
+                structured_coding_optimization.arm_complete({fresh["id"]:scored},[fresh],active_id)
+                and not manager.omni_ws_dir.exists())
+        elif coding:
             verified=verified and structured_coding.complete_case_evidence(scored,active_id)
         if args.coding_optimize:
             verified=verified and structured_coding_optimization.proof_matches(scored,coding_refs)
@@ -397,4 +424,5 @@ if __name__=="__main__":
     task.add_argument("--optimize",action="store_true",help="Compare structural candidates against a frozen three-model-node baseline; one final guard.")
     task.add_argument("--coding",action="store_true",help="Form two real tool-backed coding specialists with a pinned handoff adapter and independent verifier.")
     task.add_argument("--coding-optimize",action="store_true",help="Compare a competent one-Agent coding workflow with an authored linked candidate, same verifier and budget.")
+    task.add_argument("--coding-adaptive",action="store_true",help="Compare an adaptive direct single-effect-lane cross-file workflow against a competent control.")
     sys.exit(run(parser.parse_args()))

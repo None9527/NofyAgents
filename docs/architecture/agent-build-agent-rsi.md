@@ -344,3 +344,116 @@ into service. Future coding research should test when specialization is
 useful (e.g. substantially larger cross-file or parallel independent tasks)
 and allow single-Agent or adaptive plans as well as fixed multi-Agent
 workflows. It must not assume that more Agent instances improve a task.
+
+## Adaptive direct workflows with measured concurrency and a single effect lane
+
+The earlier matched coding experiment rejected the forced split. For this
+phase the optimizer is free to author a single-Agent workflow, a staged
+workflow, or an independent readonly fan-in with a single integrator, rather
+than being rewarded for a particular topology. The shared task verifier and
+the required no-regression/pass-gain or evidence-backed token-saving rules
+remain unchanged. Time and concurrency are observed, not a one-run
+promotion criterion.
+
+The operator can optionally declare a single_effect_lane in a bounded
+structure grant: explicit disjoint sets of registered readonly and effect
+tool-pack IDs, with at most one direct executable Agent node referencing
+any effect pack. Candidate authoring and the independent case provider
+validate the same source/effective document. This deliberately restricted
+direct-workflow contract rejects undeclared tool packs, dynamic tool
+sources, recipes, middleware, hooks, nested workflow resources, direct
+tool-runtime/Human/Loop dispatch, multiple effect-bearing nodes (including
+repeated Agent references), and whole-node retries of the effect lane.
+The content-pinning and confined tool policy still enforce the actual
+capability boundary. The operator, not a heuristic or the model, supplies
+the pack classification; the restriction is opt-in and is not a general
+replacement for resource conflict arbitration. No parallel write authority
+is inferred from names or from separate Agent definitions.
+
+The deterministic cross-file fixture reuses the actual confined workspace
+process tools. Two distinct readonly analyses have a bounded rendezvous,
+so a serial scheduler cannot pass. Both inspect their separate source,
+then the pinned deterministic Prompt adapter binds the original task
+and both outputs to a single effect-bearing integrator. The same test
+fixture is executed by a competent one-node control and by the fan-in;
+both patch two real files and pass the readonly integration unittest.
+Durable child and event identities prove overlapping analysis model
+intervals and that the integrator starts after both have completed.
+A modified candidate that attaches the pinned write pack to a second
+Agent is rejected before any model call. Actual case replay preserves
+both verifier and root evidence without repeating effects. Unsupported
+platforms assert explicit isolation unavailability with the mandatory
+workspace/protected-root binding.
+
+A generic compact model_overlap_evidence projection is derived from
+committed ModelStarted and ModelCompleted cursor pairs in the isolated
+root history, regardless of workflow topology. It records the maximum
+simultaneous completed spans and the distinct run/cursor witnesses
+sharing a cut, bound to the same root evidence digest. Duplicate,
+unsettled, orphan, or oversized traces produce no claim. It does not
+infer overlap from Agent count, nor claim a wall-time speedup from event
+ordering. Operators can inspect it alongside the fresh baseline and
+candidate archives; no extra raw prompt/response data is copied.
+
+### Real adaptive cross-file campaign: a single-Agent choice and verified rejection
+
+The first bounded authoring attempt spent 79,790 confirmed model tokens
+without reaching candidate publication or any target evaluation. It
+repeated schema discovery, attempted a forbidden baseline deployment
+export, and the provider returned completion_length (authoring output
+was inadmissibly truncated). This is an authoring failure, not evidence
+that the target task or topology failed. The corrective authoring attempt
+supplied exact valid SDK patch examples for a single-node and fan-in graph,
+kept the optimizer's choice of topology/prompts, and expanded only the
+builder completion bound from 4,096 to 8,192 tokens within its existing
+total budget. The matched target settings, fixtures and thresholds were
+unchanged. The dry-run succeeded before the one actual paired comparison.
+
+Flash chose an improved single-Coder Workflow (one Agent, one graph node,
+parallelism 1, graph-only host). The exact baseline was
+3faec77896e95826821d0c83fb7921b4557a43b2dd5bfe68cb0437ec4fec6343,
+and the model-authored candidate was
+741d9b80b2f2c5447d1feaa6565f4925eeaa2372c50832b0e088d0a298fdd3f1.
+The original baseline passed all three independent cross-file task
+verifiers; the candidate passed identity repair only (1/3). Invoice and
+event-report repair both had failed runtime status and real external
+verifier exit 1. Baseline verified completed model overlap peak was 1
+on every case, and the successfully completed candidate case had peak 1.
+No parallel execution is claimed for the live experiment.
+
+Baseline confirmed target usage was 41,498 tokens across 14 model steps
+and 28 tools. The candidate had 26,926 *confirmed* tokens, but the failed
+cases explicitly have incomplete usage evidence, so a cost reduction is
+not supported. The invoice case's retained child termination recorded
+protocol/completion_length: the provider truncated tool call arguments
+at the token limit. The truncated call did not execute. The other failed
+case retained a run_failed classification and failing verifier, but the
+compact archive did not preserve its exact nested provider termination
+code. Avoid attributing both failures to the same cause without evidence.
+Business/verifier evidence is complete for all six case authorities;
+the runner now distinguishes verified business regression from incomplete
+confirmed usage rather than treating absence of billing evidence as
+absence of a task result.
+
+The one measured A/B evaluation rejected the candidate on two regressions
+and the absolute pass floor, with no gate request. The original baseline
+remained active, both withheld Guard cases stayed unexecuted, and no
+standalone deployment was attempted. Successful authoring consumed
+126,297 confirmed builder tokens (12 usage receipts, nine SDK tool
+starts), reported separately from target usage and the previous failed
+authoring attempt. The current deterministic parallel proof is a capability
+demonstration; the live candidate that chose a single Agent does not
+establish when parallelism improves task performance.
+
+The direct single-effect-lane validation also rejects extra host tool
+packs, dynamic host tool sources or hooks, so the workflow host cannot be
+used as an uncounted effect lane. The live author's inspected graph already
+used a bare graph-only host; subsequent negative tests exercise rejection
+of a host with a pinned write pack. Future experiments should match tasks
+on size while varying actual dependence (independent modules versus a
+shared cross-file invariant). Another concrete kernel follow-up is
+to preserve exact structured leaf-model failure codes in retained case
+archives and consider bounded recovery of an incomplete provider response
+before any tool effect can be dispatched. A completion length error is
+not a safe completed tool call; recovery must not bypass effect approval,
+receipt fencing or token accounting.

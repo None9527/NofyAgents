@@ -1256,6 +1256,120 @@ class CampaignReceiptTests(unittest.TestCase):
                 fixed=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
                 self.assertEqual(fixed.returncode,0,fixed.stderr)
 
+    def test_adaptive_multifile_fixture_contracts_and_overlap(self):
+        from live_eval import adaptive_coding as adaptive
+        spec=importlib.util.spec_from_file_location("adaptive_rsi_test",SCRIPTS_DIR/"run-rsi-live.py")
+        rsi=importlib.util.module_from_spec(spec);spec.loader.exec_module(rsi)
+        profile=adaptive.campaign(rsi,"target","a"*64)
+        fresh=adaptive.standalone_case(rsi)
+        cases=profile["cases"]+profile["guard_cases"]+[fresh]
+        self.assertEqual(len({c["id"] for c in cases}),6)
+        self.assertNotIn("candidate_workflow_handoff",profile["thresholds"])
+        self.assertEqual(profile["round_limit"],1)
+        ref=lambda x:{"id":x,"version":"1"}
+        refs={"model":ref("model"),"cwd":ref("cwd"),"planner_floor":ref("floor"),"fan_in_adapter":ref("fan-in"),
+              "planner_tools":[ref("read")],"coder_tools":[ref("read"),ref("edit")]}
+        guide=adaptive.goal("target",refs,"a"*64)
+        self.assertIn("single Agent is fully valid",guide)
+        for label in ("Single candidate ops: ","Parallel candidate ops: "):
+            ops=json.loads(guide.split(label,1)[1].splitlines()[0])
+            self.assertEqual(ops[-1]["op"],"upsert_program")
+        reference={
+            "money.py":"""def line_cents(price,quantity):
+    if price<0 or quantity<0:raise ValueError()
+    return price*quantity
+def tax(cents,basis_points):
+    if cents<0 or basis_points<0:raise ValueError()
+    return (cents*basis_points+5000)//10000
+""",
+            "invoice.py":"""from money import line_cents,tax
+def invoice(lines,basis_points):
+    sub=sum(line_cents(price,qty) for price,qty in lines)
+    t=tax(sub,basis_points)
+    return {'subtotal':sub,'tax':t,'total':sub+t}
+""",
+            "identity.py":"""def canonical(name):return name.strip().lower()
+def valid(name):
+    value=canonical(name)
+    return bool(value) and all(c.isascii() and (c.isalnum() or c in '-_') for c in value)
+""",
+            "directory.py":"""from identity import canonical,valid
+def directory(rows):return {canonical(r['name']):r['value'] for r in rows if valid(r['name'])}
+""",
+            "events.py":"""def dedup(events):
+    seen=set();out=[]
+    for e in events:
+        if e['id'] not in seen:seen.add(e['id']);out.append(e)
+    return out
+def normalize(event):
+    return dict(event,category=event['category'].strip().lower())
+""",
+            "report.py":"""from events import dedup,normalize
+def report(events):
+    out={}
+    for e in dedup(events):
+        e=normalize(e);cat=e['category']
+        if cat:out[cat]=out.get(cat,0)+e['amount']
+    return out
+""",
+            "slots.py":"""def overlap(a,b):
+    if a[0]>a[1] or b[0]>b[1]:raise ValueError()
+    return max(a[0],b[0])<min(a[1],b[1])
+""",
+            "availability.py":"""from slots import overlap
+def available(candidates,busy):
+    return [x for x in candidates if x[0]<x[1] and not any(overlap(x,b) for b in busy)]
+""",
+            "inventory.py":"""def stock(rows):
+    out={}
+    for sku,n in rows:out[sku]=out.get(sku,0)+n
+    return out
+""",
+            "shipment.py":"""from inventory import stock
+def shortages(rows,orders):
+    s=stock(rows)
+    return {sku:n-s.get(sku,0) for sku,n in stock(orders).items() if n>s.get(sku,0)}
+""",
+            "units.py":"""def celsius(value,unit):
+    if unit=='C':return value
+    if unit=='F':return (value-32)*5/9
+    raise ValueError()
+""",
+            "alerts.py":"""from units import celsius
+def alerts(readings,threshold):
+    return [name for name,value,unit in readings if celsius(value,unit)>=threshold]
+""",
+        }
+        for case in cases:
+            self.assertNotIn("min_distinct_model_runs",case["assertions"])
+            self.assertNotIn("require_tool_calls",case["assertions"])
+            self.assertEqual(case["workspace"]["readonly_paths"],["tests"])
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                for name,source in case["workspace"]["files"].items():
+                    f=root/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(source)
+                    compile(source,name,"exec")
+                command=[sys.executable,"-B","-m","unittest","discover","-s","tests"]
+                broken=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
+                self.assertNotEqual(broken.returncode,0,case["id"])
+                for name in case["workspace"]["files"]:
+                    if not name.startswith("tests/"):(root/name).write_text(reference[name])
+                fixed=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
+                self.assertEqual(fixed.returncode,0,fixed.stderr)
+        row={"case_evidence_digest":"root", "model_overlap_evidence":{"root_evidence_digest":"root",
+            "peak_completed_overlap":2,"witnesses":[{"run_id":"a","start_cursor":1,"end_cursor":4},{"run_id":"b","start_cursor":2,"end_cursor":3}]}}
+        self.assertTrue(adaptive.overlap_valid(row))
+        row["model_overlap_evidence"]["witnesses"][1].update(start_cursor=5,end_cursor=6)
+        self.assertFalse(adaptive.overlap_valid(row))
+        failed={"case_evidence":{"release":"candidate"},"case_evidence_digest":"root",
+            "case_verifier_evidence":"verified","case_workspace_identity":"isolated",
+            "case_effective_release":"effective","business_passed":False,"passed":False,
+            "usage_evidence_complete":False}
+        self.assertTrue(adaptive.business_arm_complete({"failed":failed},[{"id":"failed"}],"candidate"))
+        from live_eval import structured_coding_optimization as opt
+        self.assertFalse(opt.arm_complete({"failed":failed},[{"id":"failed"}],"candidate"))
+
+
     def test_paired_case_archive_provenance(self):
         from live_eval.client import HttpResponse
         client = NofyHttpClient("http://127.0.0.1:9", "fake-token")

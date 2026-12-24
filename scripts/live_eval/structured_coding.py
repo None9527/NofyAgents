@@ -70,7 +70,7 @@ def adapter_config():
                 "required":["task","plan"],"additionalProperties":False}}
 
 
-def create_registry(rsi, client, scrubber, args, manager, target):
+def create_registry(rsi, client, scrubber, args, manager, target, *, adaptive=False):
     # Same actual Omni module repository and exact confined process/grant
     # used by the verified leaf Agent campaign. No command, SDK, or assembly
     # capability retained in the target.
@@ -78,10 +78,17 @@ def create_registry(rsi, client, scrubber, args, manager, target):
     settings["allowed_tools"]=["workflow_execute","workflow_agent",*READ_TOOLS,*WRITE_TOOLS]
     rsi.create_leaf_project(client,scrubber,args,settings,"Unconfigured coding workspace.",target=target)
     inspected=rsi.ensure(client.project_inspect(target),scrubber,"inspect registered coding source")
-    rsi.ensure(client.project_patch(target,[
+    ops=[
         {"op":"upsert_module","module_id":PLANNER_FLOOR_ID,"factory":"policy.tool_scope","config":{"allowed":list(READ_TOOLS)}},
         {"op":"upsert_module","module_id":ADAPTER_ID,"factory":"prompt.document","config":adapter_config()},
-    ],expected_revision=inspected["revision"]),scrubber,"register explicit planner policy and data adapter")
+    ]
+    if adaptive:
+        ops.append({"op":"upsert_module","module_id":"task-fan-in-adapter","factory":"prompt.document","config":{
+            "fragments":[{"id":"bind","content":{"kind":"template","text":"Task:\n{{ task }}\nAnalysis A:\n{{ first }}\nAnalysis B:\n{{ second }}"},
+                          "source":{"kind":"inline","reference":"operator-fan-in","version":"1"}}],
+            "variable_schema":{"type":"object","properties":{key:{"type":"string"} for key in ("task","first","second")},
+                               "required":["task","first","second"],"additionalProperties":False}}})
+    rsi.ensure(client.project_patch(target,ops,expected_revision=inspected["revision"]),scrubber,"register explicit planner policy and data adapter")
     checked=client.release_check({"project_id":target})
     rsi.ensure(checked,scrubber,"check registered coding capabilities")
     doc=json.loads(checked.raw)["bundle"]["document"]
@@ -94,6 +101,8 @@ def create_registry(rsi, client, scrubber, args, manager, target):
           "coder_tools":[by_tool[t] for t in READ_TOOLS+WRITE_TOOLS],
           "cwd":by_id["files.cwd"]["reference"],"planner_floor":by_id[PLANNER_FLOOR_ID]["reference"],
           "adapter":by_id[ADAPTER_ID]["reference"]}
+    if adaptive:
+        refs["fan_in_adapter"]=by_id["task-fan-in-adapter"]["reference"]
     pins=[rsi.canonical_digest(m) for m in doc["modules"] if m["factory"]!="prompt.static"]
     mounts={}
     for module in doc["modules"]:
@@ -107,6 +116,10 @@ def create_registry(rsi, client, scrubber, args, manager, target):
     grant={"entry_program":"main","programs":{"main":["workflow"]},
            "max_workflow_nodes":3,"max_workflow_agents":2,"max_workflows":1,
            "max_tool_runtimes":0,"max_parallelism":1,"max_loop_iterations":0}
+    if adaptive:
+        grant.update(max_workflow_nodes=4,max_workflow_agents=3,max_parallelism=2,
+            single_effect_lane={"read_only_tool_packs":[by_tool[t]["id"] for t in READ_TOOLS],
+                                "effect_tool_packs":[by_tool[t]["id"] for t in WRITE_TOOLS]})
     target_grant={"project_id":target,"system":target,"evaluation_profile":"coding-formation",
                   "mutable_factories":["prompt.static"],"pinned_module_digests":pins,
                   "required_policies":doc.get("required_policies",[]),"required_governance":doc.get("required_governance",[]),

@@ -21,6 +21,9 @@ pub(crate) fn validate_document(
     grant: &StructuralBuildGrant,
     document: &SystemDocument,
 ) -> Result<()> {
+    if grant.single_effect_lane.is_some() {
+        validate_single_effect_lane(grant, document)?;
+    }
     let mut meter = StructureMeter::new(grant);
     meter.programs(document)?;
     let mut stack = document.modules.clone();
@@ -55,6 +58,110 @@ pub(crate) fn validate_document(
             meter.workflow(&doc)?;
             stack.extend(doc.modules.iter().cloned());
         }
+    }
+    Ok(())
+}
+
+/// Fail-closed direct-workflow admission for a specifically configured
+/// experiment with pinned file/process tool packs. This is a static ceiling,
+/// not a claim of automatic effect classification for arbitrary factories.
+fn validate_single_effect_lane(
+    grant: &StructuralBuildGrant,
+    document: &SystemDocument,
+) -> Result<()> {
+    use nofy_agent_runtime::workflow::spec::NodeKind;
+    let Some(lane) = &grant.single_effect_lane else {
+        return Ok(());
+    };
+    let fail = |reason: &str| denied("build_structure_effect_lane_denied", reason);
+    if document.programs.len() != 1 {
+        return Err(fail(
+            "single effect lane requires one direct workflow entry",
+        ));
+    }
+    let Some(ProgramDefinition::Workflow {
+        document: graph, ..
+    }) = document.programs.get(&grant.entry_program)
+    else {
+        return Err(fail("single effect lane requires a workflow entry"));
+    };
+    if graph.workflows.len() != 1
+        || !graph.tool_runtimes.is_empty()
+        || document
+            .modules
+            .iter()
+            .chain(&graph.modules)
+            .any(|m| m.factory == "resource.workflow")
+    {
+        return Err(fail(
+            "single effect lane forbids nested workflow and direct tool-runtime dispatch",
+        ));
+    }
+    // The workflow host also has a ToolRuntimeDefinition. It must not
+    // become an uncounted effect lane through host tools, sources or hooks.
+    if !graph.host.tool_packs.is_empty()
+        || !graph.host.tool_sources.is_empty()
+        || !graph.host.hooks.is_empty()
+    {
+        return Err(fail("single effect lane requires graph-only host dispatch"));
+    }
+    let Some(workflow) = graph.workflows.first() else {
+        return Err(fail("missing direct workflow"));
+    };
+    if workflow.reference != graph.entry {
+        return Err(fail("single effect lane entry mismatch"));
+    }
+    for agent in &graph.agents {
+        let a = &agent.definition;
+        if !a.tool_sources.is_empty()
+            || a.recipe.is_some()
+            || !a.hooks.is_empty()
+            || !a.middleware.is_empty()
+        {
+            return Err(fail(
+                "single effect lane forbids dynamic tool sources, recipes, hooks and middleware",
+            ));
+        }
+        if a.tool_packs.iter().any(|pack| {
+            !lane.read_only_tool_packs.contains(&pack.id)
+                && !lane.effect_tool_packs.contains(&pack.id)
+        }) {
+            return Err(fail("single effect lane contains undeclared tool pack"));
+        }
+    }
+    let mut writers = 0usize;
+    for node in &workflow.nodes {
+        match &node.action {
+            NodeKind::Agent { agent } => {
+                let Some(a) = graph.agents.iter().find(|a| &a.reference == agent) else {
+                    return Err(fail("undefined agent node"));
+                };
+                if a.definition
+                    .tool_packs
+                    .iter()
+                    .any(|pack| lane.effect_tool_packs.contains(&pack.id))
+                {
+                    writers = writers.saturating_add(1);
+                    if node.on_error.retries > 0 {
+                        return Err(fail("effect-bearing node may not be retried as a whole"));
+                    }
+                }
+            }
+            NodeKind::Prompt { .. }
+            | NodeKind::Transform
+            | NodeKind::Condition { .. }
+            | NodeKind::Join { .. } => {}
+            _ => {
+                return Err(fail(
+                    "single effect lane admits only direct agents and pure graph nodes",
+                ));
+            }
+        }
+    }
+    if writers > 1 {
+        return Err(fail(
+            "more than one direct agent node has effectful tool packs",
+        ));
     }
     Ok(())
 }

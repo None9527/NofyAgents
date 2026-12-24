@@ -1,0 +1,540 @@
+//! Two independent read-only analyses overlap; a single effect-bearing
+//! integrator is admitted only after both outputs and the task are joined.
+//! Scripted model, actual file tools, immutable test fixture and verifier.
+use super::*;
+use nofy_agent_runtime::events::{RunEvent, read_history_page};
+
+const PRICING: &str = "def line_total(price, quantity):\n    return price + quantity\n";
+const RECEIPT: &str = "from pricing import line_total\ndef total(lines):\n    return sum(line_total(qty, qty) for price, qty in lines)\n";
+const FIX_PRICE: &str = "Use price multiplied by quantity.";
+const FIX_RECEIPT: &str = "Pass the original price and quantity.";
+const TASK: &str = "Repair line totals and receipt aggregation together.";
+
+struct ParallelState {
+    rendezvous: tokio::sync::Barrier,
+    calls: AtomicUsize,
+}
+impl Default for ParallelState {
+    fn default() -> Self {
+        Self {
+            rendezvous: tokio::sync::Barrier::new(2),
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+struct ParallelModel(Arc<ParallelState>);
+#[async_trait::async_trait]
+impl Model for ParallelModel {
+    async fn request_bound(
+        &self,
+        _: &ModelRequest,
+        _: &RunContext,
+    ) -> Result<nofy_agent_runtime::model::ModelRequestBound, RuntimeError> {
+        Ok(nofy_agent_runtime::model::ModelRequestBound {
+            max_calls: 1,
+            max_input_tokens: Some(1024),
+            max_output_tokens: Some(128),
+        })
+    }
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: &RunContext,
+    ) -> Result<ModelResponse, RuntimeError> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
+        let system = |marker: &str| {
+            request
+                .messages
+                .iter()
+                .any(|m| matches!(m, Message::System { content } if content.contains(marker)))
+        };
+        let specialist = if system("Pricing specialist") {
+            Some(("pricing.py", PRICING, FIX_PRICE))
+        } else if system("Receipt specialist") {
+            Some(("receipt.py", RECEIPT, FIX_RECEIPT))
+        } else {
+            None
+        };
+        let catalog: std::collections::BTreeSet<_> = request
+            .tools
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        let mut response = if let Some((file, before, plan)) = specialist {
+            assert_eq!(catalog, ["read_file"].into_iter().collect());
+            if let Some(read) = tool_result(&request, "inspect") {
+                if unwrap_tool_ok(&read)["result"]["text"] != before {
+                    return Err(RuntimeError::Tool(
+                        "specialist observed wrong initial source".into(),
+                    ));
+                }
+                ModelResponse {
+                    output: plan.into(),
+                    ..Default::default()
+                }
+            } else {
+                // A serial execution cannot pass this barrier. Use finite
+                // timeout so a broken scheduler returns an explicit error.
+                tokio::time::timeout(Duration::from_secs(10), self.0.rendezvous.wait())
+                    .await
+                    .map_err(|_| {
+                        RuntimeError::Composition("independent model calls did not overlap".into())
+                    })?;
+                tool_call("inspect", "read_file", json!({"path":file}))
+            }
+        } else {
+            assert_eq!(catalog, ["read_file", "edit_file"].into_iter().collect());
+            if !system("Unified control coder") && !request.messages.iter().any(|m| {
+                matches!(m, Message::User { content } if content.contains(TASK)&&content.contains(FIX_PRICE)&&content.contains(FIX_RECEIPT))
+            }) {return Err(RuntimeError::Composition("missing linked analyses or original task".into()));}
+            let mut next = None;
+            for (read, write, file, old, new, before) in [
+                (
+                    "read-price",
+                    "edit-price",
+                    "pricing.py",
+                    "return price + quantity",
+                    "return price * quantity",
+                    PRICING,
+                ),
+                (
+                    "read-receipt",
+                    "edit-receipt",
+                    "receipt.py",
+                    "line_total(qty, qty)",
+                    "line_total(price, qty)",
+                    RECEIPT,
+                ),
+            ] {
+                if let Some(edited) = tool_result(&request, write) {
+                    if unwrap_tool_ok(&edited)["ok"] != true {
+                        return Err(RuntimeError::Tool("integrator edit failed".into()));
+                    }
+                    continue;
+                }
+                next = Some(if let Some(value) = tool_result(&request, read) {
+                    let result = unwrap_tool_ok(&value);
+                    if result["result"]["text"] != before {
+                        return Err(RuntimeError::Tool("wrong initial workspace".into()));
+                    }
+                    let sha = result["result"]["sha256"]
+                        .as_str()
+                        .ok_or_else(|| RuntimeError::Tool("missing SHA".into()))?;
+                    tool_call(
+                        write,
+                        "edit_file",
+                        json!({"path":file,"expected_sha256":sha,
+                        "edits":[{"old_text":old,"new_text":new,"expected_count":1}]}),
+                    )
+                } else {
+                    tool_call(read, "read_file", json!({"path":file}))
+                });
+                break;
+            }
+            next.unwrap_or_else(|| ModelResponse {
+                output: "Integrated changes; external verification pending.".into(),
+                ..Default::default()
+            })
+        };
+        response.input_tokens = 17;
+        response.output_tokens = 5;
+        Ok(response)
+    }
+}
+struct ParallelFactory(Arc<ParallelState>);
+impl ModuleFactory for ParallelFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        CodingFactory(Arc::new(AtomicUsize::new(0))).descriptor()
+    }
+    fn build(
+        &self,
+        _: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, RuntimeError> {
+        Ok(ModuleInstance::Model(Arc::new(ParallelModel(
+            self.0.clone(),
+        ))))
+    }
+}
+struct ParallelSetup(Arc<ParallelState>);
+#[async_trait::async_trait]
+impl CaseHostSetup for ParallelSetup {
+    fn identity(&self) -> &str {
+        "parallel-coding-fixture/v1"
+    }
+    fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        let mut registry = native::registry(Arc::new(NoCredentials))?;
+        registry.register_factory(Arc::new(ParallelFactory(self.0.clone())))?;
+        Ok(Some(registry))
+    }
+}
+fn parallel_grant() -> nofy_protocol::StructuralBuildGrant {
+    serde_json::from_value(
+        json!({"entry_program":"main","programs":{"main":["workflow"]},
+        "max_workflow_nodes":4,"max_workflow_agents":3,"max_workflows":1,
+        "max_tool_runtimes":0,"max_parallelism":2,"max_loop_iterations":0,
+        "single_effect_lane":{"read_only_tool_packs":["files.file-read"],"effect_tool_packs":["files.file-edit"]}}),
+    )
+    .unwrap()
+}
+fn parallel_doc(path: &Path, root: &Path, split: bool) -> (SystemDocument, LeafProcessGrant) {
+    let (base, leaf) = fixture_doc(path, root);
+    let mut doc = serde_json::to_value(base).unwrap();
+    let modules = doc["modules"].as_array_mut().unwrap();
+    for (id, text) in [
+        (
+            "pricing-specialist",
+            "Pricing specialist; inspect pricing.py readonly.",
+        ),
+        (
+            "receipt-specialist",
+            "Receipt specialist; inspect receipt.py readonly.",
+        ),
+        (
+            "integration-prompt",
+            "Integrator; use original task and both independent analyses.",
+        ),
+        (
+            "unified-prompt",
+            "Unified control coder; inspect and repair pricing and receipts.",
+        ),
+    ] {
+        modules.push(json!({"reference":r(id),"factory":"prompt.static","config":{"text":text}}));
+    }
+    modules.push(json!({"reference":r("integration-adapter"),"factory":"prompt.document","config":{
+        "fragments":[{"id":"bind","content":{"kind":"template","text":"Task: {{ task }}\nPricing: {{ pricing }}\nReceipt: {{ receipt }}"},"source":{"kind":"inline","reference":"operator-join","version":"1"}}],
+        "variable_schema":{"type":"object","properties":{"task":{"type":"string"},"pricing":{"type":"string"},"receipt":{"type":"string"}},"required":["task","pricing","receipt"],"additionalProperties":false}
+    }}));
+    let agent = |id: &str, prompt: &str, read_only: bool| {
+        let tools = if read_only {
+            vec![r("files.file-read")]
+        } else {
+            vec![r("files.file-read"), r("files.file-edit")]
+        };
+        json!({"reference":r(id),"definition":{"name":id,"model":r("model"),"prompt":r(prompt),
+            "bindings":[r("files.cwd")],"tool_packs":tools,"policies":if read_only {vec![r("planner-floor")]}else{vec![]},"settings":{"max_steps":12}}})
+    };
+    let (agents, nodes, parallelism) = if split {
+        (
+            vec![
+                agent("price", "pricing-specialist", true),
+                agent("receipt", "receipt-specialist", true),
+                agent("integrator", "integration-prompt", false),
+            ],
+            vec![
+                json!({"id":"price","action":{"kind":"agent","agent":r("price")},"input":{"from":"input"}}),
+                json!({"id":"receipt","action":{"kind":"agent","agent":r("receipt")},"input":{"from":"input"}}),
+                json!({"id":"join","needs":["price","receipt"],"action":{"kind":"prompt","prompt":r("integration-adapter")},"input":{"from":"object","fields":{"task":{"from":"input"},"pricing":{"from":"node","node":"price","pointer":"/output"},"receipt":{"from":"node","node":"receipt","pointer":"/output"}}}}),
+                json!({"id":"repair","needs":["join"],"action":{"kind":"agent","agent":r("integrator")},"input":{"from":"node","node":"join"}}),
+            ],
+            2,
+        )
+    } else {
+        (
+            vec![agent("unified", "unified-prompt", false)],
+            vec![
+                json!({"id":"repair","action":{"kind":"agent","agent":r("unified")},"input":{"from":"input"}}),
+            ],
+            1,
+        )
+    };
+    doc["programs"]["main"] = json!({"kind":"workflow","document":{"schema_version":1,"host":{"name":"coding-host"},"entry":r("flow"),"agents":agents,
+        "workflows":[{"reference":r("flow"),"input_schema":{"type":"string"},"output_schema":{"type":"object"},"parallelism":parallelism,"nodes":nodes,"output":{"from":"object","fields":{"result":{"from":"node","node":"repair","pointer":"/output"}}}}]},"input":"default"});
+    (serde_json::from_value(doc).unwrap(), leaf)
+}
+fn multi_case() -> EvalCaseSpec {
+    serde_json::from_value(json!({"id":"cross-file","parameters":TASK,
+        "workspace":{"files":{"pricing.py":PRICING,"receipt.py":RECEIPT,"tests/test_receipt.py":"import unittest\nfrom pricing import line_total\nfrom receipt import total\nclass Tests(unittest.TestCase):\n def test_price(self):\n  self.assertEqual(line_total(7,3),21)\n def test_receipt(self):\n  self.assertEqual(total([(7,3),(2,4)]),29)\n  self.assertEqual(total([]),0)\n"},"readonly_paths":["tests"]},
+        "verifier":{"program":"python3","args":["-B","-m","unittest","discover","-s","tests"],"processes":"single","timeout_ms":15000},
+        "approval_policy":"auto_approve_effects","timeout_ms":90000,"assertions":{"expected_status":"completed","max_tool_errors":0,"max_malformed_tool_calls":0}})).unwrap()
+}
+
+#[tokio::test]
+async fn parallel_readonly_specialists_join_before_single_integrator() {
+    let state = Arc::new(ParallelState::default());
+    let setup = Arc::new(ParallelSetup(state.clone()));
+    let parent_dir = private_tempdir();
+    let source_dir = private_tempdir();
+    let root = parent_dir.path().ancestors().last().unwrap();
+    let case = multi_case();
+    if !nofy_sandbox::platform_supported() {
+        let placeholder = root.join("runtime");
+        let provider = IndependentCaseHostProvider::new(
+            parent_dir.path().join("cases"),
+            IndependentCaseBlueprint {
+                pinned_module_digests: Default::default(),
+                allow_prompt_changes: false,
+                structure: Some(parallel_grant()),
+                leaf_process: Some(LeafProcessGrant {
+                    helper_path: placeholder.clone(),
+                    helper_digest: "a".repeat(64),
+                    runtime_mounts: vec![RuntimeMountGrant {
+                        path: placeholder.clone(),
+                        canonical_path: placeholder,
+                        execute: true,
+                    }],
+                }),
+            },
+            setup,
+        )
+        .unwrap();
+        let source=serde_json::from_value(json!({"schema_version":1,"document":{"schema_version":1,"name":"unsupported","modules":[],"programs":{}},"lock":{"schema_version":1,"protocol":"unsupported","modules":[],"programs":{}},"digest":"a".repeat(64)})).unwrap();
+        let request = CaseHostRequest::new(
+            provider.profile(),
+            "unsupported",
+            "candidate",
+            "cross-file",
+            "main",
+            &content_digest(&case).unwrap(),
+            &source,
+            30000,
+        )
+        .unwrap()
+        .with_workspace(case.workspace.as_ref())
+        .unwrap()
+        .with_protected_parent_root(parent_dir.path());
+        assert!(matches!(
+            provider.open(request).await,
+            Err(nofy_agent_eval::EvalError::IsolationUnavailable(_))
+        ));
+        return;
+    }
+    std::fs::write(source_dir.path().join("pricing.py"), "PARENT_SENTINEL").unwrap();
+    let (doc, leaf) = parallel_doc(source_dir.path(), root, true);
+    let (control, _) = parallel_doc(source_dir.path(), root, false);
+    let cases_root = parent_dir.path().join("eval/case-hosts");
+    let blueprint = IndependentCaseBlueprint {
+        pinned_module_digests: doc
+            .modules
+            .iter()
+            .map(|m| content_digest(m).unwrap())
+            .collect(),
+        allow_prompt_changes: false,
+        structure: Some(parallel_grant()),
+        leaf_process: Some(leaf.clone()),
+    };
+    let provider = Arc::new(
+        IndependentCaseHostProvider::new(cases_root.clone(), blueprint, setup.clone()).unwrap(),
+    );
+    let parent = ServerBuilder::new(parent_dir.path(), auth())
+        .with_registry(setup.registry().unwrap().unwrap())
+        .with_case_host_provider(provider.clone())
+        .with_loader_helper(&leaf.helper_path)
+        .build()
+        .await
+        .unwrap();
+    // An optimizer must not turn either readonly specialist into a
+    // concurrent writer, even though the write module is a valid pinned
+    // capability. Check source admission before any effect or model call.
+    let mut bad = serde_json::to_value(&doc).unwrap();
+    bad["programs"]["main"]["document"]["agents"][0]["definition"]["tool_packs"] =
+        json!([r("files.file-read"), r("files.file-edit")]);
+    let bad_bundle = parent
+        .context()
+        .prepare_candidate_document(serde_json::from_value(bad).unwrap())
+        .await
+        .unwrap();
+    let rejected = CaseHostRequest::new(
+        provider.profile(),
+        "two-writers",
+        "standalone",
+        &case.id,
+        "main",
+        &content_digest(&case).unwrap(),
+        &bad_bundle,
+        90000,
+    )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let error = provider
+        .open(rejected)
+        .await
+        .err()
+        .expect("two effectful nodes must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("more than one direct agent node"),
+        "{error}"
+    );
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+    let mut host_writer = serde_json::to_value(&doc).unwrap();
+    host_writer["programs"]["main"]["document"]["host"]["tool_packs"] =
+        json!([r("files.file-edit")]);
+    let host_bundle = parent
+        .context()
+        .prepare_candidate_document(serde_json::from_value(host_writer).unwrap())
+        .await
+        .unwrap();
+    let rejected = CaseHostRequest::new(
+        provider.profile(),
+        "host-writer",
+        "standalone",
+        &case.id,
+        "main",
+        &content_digest(&case).unwrap(),
+        &host_bundle,
+        90000,
+    )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let error = provider
+        .open(rejected)
+        .await
+        .err()
+        .expect("host cannot create an uncounted writer");
+    assert!(
+        error.to_string().contains("graph-only host dispatch"),
+        "{error}"
+    );
+    assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+
+    let candidate = parent
+        .context()
+        .prepare_candidate_document(doc)
+        .await
+        .unwrap();
+    let baseline = parent
+        .context()
+        .prepare_candidate_document(control)
+        .await
+        .unwrap();
+    let engine = EvalEngine::open(parent.state_dir())
+        .unwrap()
+        .with_case_host_provider(provider.clone());
+    let run = |_| CancellationToken::new();
+    let before = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "parallel-baseline",
+            &baseline,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    let after = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "parallel-candidate",
+            &candidate,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        before.passed && after.passed,
+        "baseline={before:?} candidate={after:?}"
+    );
+    assert_eq!(before.distinct_model_runs, Some(1));
+    assert_eq!(after.distinct_model_runs, Some(3));
+    assert_eq!(before.business_passed, Some(true));
+    assert_eq!(after.business_passed, Some(true));
+    assert!(after.case_verifier_evidence.is_some());
+    let before_overlap = before
+        .model_overlap_evidence
+        .as_ref()
+        .expect("baseline model overlap evidence");
+    let after_overlap = after
+        .model_overlap_evidence
+        .as_ref()
+        .expect("candidate model overlap evidence");
+    assert_eq!(before_overlap.peak_completed_overlap, 1);
+    assert_eq!(after_overlap.peak_completed_overlap, 2);
+    assert_eq!(
+        Some(after_overlap.root_evidence_digest.as_str()),
+        after.case_evidence_digest.as_deref()
+    );
+
+    let request = CaseHostRequest::new(
+        provider.profile(),
+        "parallel-candidate",
+        "standalone",
+        &case.id,
+        "main",
+        &content_digest(&case).unwrap(),
+        &candidate,
+        90000,
+    )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let lease = provider.open(request).await.unwrap();
+    let ctx = lease.context();
+    let children = ctx.history().children(&after.run_id).await.unwrap();
+    let find = |id: &str| {
+        children
+            .iter()
+            .find(|c| {
+                c.kind.as_deref() == Some("agent") && c.agent_name == id && c.status == "completed"
+            })
+            .unwrap()
+    };
+    let left = find("price");
+    let right = find("receipt");
+    let coder = find("integrator");
+    let mut cursor = 0;
+    let mut first = BTreeMap::new();
+    let mut finished = BTreeMap::new();
+    loop {
+        let page = read_history_page(ctx.history(), &after.run_id, cursor, 128)
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for e in page {
+            cursor = e.cursor;
+            match e.event {
+                RunEvent::ModelStarted { .. } => {
+                    first.entry(e.scope.run_id.clone()).or_insert(e.cursor);
+                }
+                RunEvent::ModelCompleted { .. } => {
+                    finished.insert(e.scope.run_id.clone(), e.cursor);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        first[&left.run_id] < finished[&right.run_id]
+            && first[&right.run_id] < finished[&left.run_id],
+        "durable model event intervals must overlap"
+    );
+    assert!(
+        finished[&left.run_id] < first[&coder.run_id]
+            && finished[&right.run_id] < first[&coder.run_id]
+    );
+    lease.close().await.unwrap();
+    let calls = state.calls.load(Ordering::SeqCst);
+    let replay = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "parallel-candidate",
+            &candidate,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.case_evidence_digest, after.case_evidence_digest);
+    assert_eq!(replay.case_verifier_evidence, after.case_verifier_evidence);
+    assert_eq!(replay.model_overlap_evidence, after.model_overlap_evidence);
+    assert_eq!(calls, state.calls.load(Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read_to_string(source_dir.path().join("pricing.py")).unwrap(),
+        "PARENT_SENTINEL"
+    );
+}
