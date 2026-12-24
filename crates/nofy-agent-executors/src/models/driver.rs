@@ -168,11 +168,12 @@ impl Model for ProgrammedModel {
         let calls = admission.max_requests;
         Ok(ModelRequestBound {
             max_calls: calls,
-            max_input_tokens: limits.map(|v| v.max_input_tokens * calls),
-            max_output_tokens: admission
-                .max_output_tokens
-                .or_else(|| limits.map(|v| v.max_output_tokens))
-                .map(|n| n * calls),
+            // A protocol admission describes the requested output cap. It is
+            // not an endpoint guarantee: an upstream may ignore or override
+            // it (including reasoning tokens and protocol retries). Only the
+            // trusted connection's per-request bounds may reserve tokens.
+            max_input_tokens: limits.and_then(|v| v.max_input_tokens.checked_mul(calls)),
+            max_output_tokens: limits.and_then(|v| v.max_output_tokens.checked_mul(calls)),
         })
     }
     async fn complete(

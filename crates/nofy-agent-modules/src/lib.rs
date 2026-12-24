@@ -2,6 +2,7 @@
 //! No legacy agent builder, product settings, implicit discovery or UI.
 pub mod bindings;
 pub mod prompt;
+pub mod resource_status;
 pub mod rules;
 pub mod scope_program;
 pub mod skills;

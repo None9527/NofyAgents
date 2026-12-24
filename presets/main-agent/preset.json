@@ -634,6 +634,13 @@
       },
       {
         "config": {},
+        "factory": "context.resource_status",
+        "reference": {
+          "$module": "resource-status"
+        }
+      },
+      {
+        "config": {},
         "factory": "policy.approval",
         "reference": {
           "$module": "approval"
@@ -709,6 +716,9 @@
                   "$module": "files.rules"
                 }
               }
+            },
+            {
+              "$module": "resource-status"
             }
           ],
           "model": {

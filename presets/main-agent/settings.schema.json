@@ -359,7 +359,7 @@
             ],
             "type": "object"
           },
-          "description": "Optional per-model input/output token limits.",
+          "description": "Optional trusted endpoint-enforced per-model token maxima across the deployed protocol and modes; not requested caps or estimates.",
           "maxProperties": 1024,
           "type": "object"
         },
@@ -794,7 +794,7 @@
                     ],
                     "type": "object"
                   },
-                  "description": "Optional per-model input/output token limits.",
+                  "description": "Optional trusted endpoint-enforced per-model token maxima across the deployed protocol and modes; not requested caps or estimates.",
                   "maxProperties": 1024,
                   "type": "object"
                 },

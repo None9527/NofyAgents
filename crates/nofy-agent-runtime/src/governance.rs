@@ -34,6 +34,30 @@ pub(crate) use runtime::{cancellation as cancellation_error, prepare as runtime_
 pub(crate) use tool::fingerprint as primitive_fingerprint;
 pub(crate) use tool::reconcile_tool;
 pub use tool::{dispatch_tool, tool_operation};
+/// Advisory, read-only observation of each applicable authority on this run.
+/// Different floors can meter the same dispatch. Never add their usage together.
+/// These observations are not admission decisions or a cross-floor transaction.
+pub async fn resource_observations(
+    context: &crate::RunContext,
+) -> Result<Vec<BudgetSummary>, Error> {
+    let Some(control) = context.capabilities.get::<BudgetControl>() else {
+        return Ok(vec![]);
+    };
+    let mut observations = Vec::with_capacity(control.entries.len());
+    for entry in &control.entries {
+        let summary = await_resource(context, entry.store.inspect(&entry.spec.scope))
+            .await?
+            .ok_or_else(|| Error::Checkpoint("enrolled resource authority missing".into()))?;
+        if summary.spec.scope != entry.spec.scope {
+            return Err(Error::Checkpoint(
+                "resource authority observation changed scope".into(),
+            ));
+        }
+        observations.push(summary);
+    }
+    Ok(observations)
+}
+
 pub fn is_governed(context: &crate::RunContext) -> bool {
     context.capabilities.get::<BudgetControl>().is_some()
 }

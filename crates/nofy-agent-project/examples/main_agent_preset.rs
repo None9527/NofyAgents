@@ -1,4 +1,4 @@
-//! Render the Omni preset from single-source module packages without committing frozen blobs.
+//! Render the Main Agent preset from single-source module packages without committing frozen blobs.
 use nofy_agent_project::{
     Error, File, Result, Source, complete,
     repository::{PackageManifest, load_package_directory},
@@ -580,7 +580,7 @@ fn connection_schema() -> Value {
                         }
                     }
                 },
-                "description": "Optional per-model input/output token limits."
+                "description": "Optional trusted endpoint-enforced per-model token maxima across the deployed protocol and modes; not requested caps or estimates."
             }
         }
     })
@@ -895,6 +895,11 @@ fn main() -> Result<()> {
                     "config": {"text": {"$file": "prompt.md"}}
                 },
                 {
+                    "reference": reference("resource-status"),
+                    "factory": "context.resource_status",
+                    "config": {}
+                },
+                {
                     "reference": reference("approval"),
                     "factory": "policy.approval",
                     "config": {}
@@ -940,7 +945,8 @@ fn main() -> Result<()> {
                         ],
                         "context_policies": [reference("compaction.policy")],
                         "context_sources": [
-                            conditional("/workspace_enabled", reference("files.rules"))
+                            conditional("/workspace_enabled", reference("files.rules")),
+                            reference("resource-status")
                         ],
                         "recipe": reference("resilience.recipe"),
                         "settings": {

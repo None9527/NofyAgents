@@ -815,6 +815,45 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
         assert!(requests.iter().any(|r| {
             result(r, "messages").is_some_and(|v| v.to_string().contains("child-result"))
         }));
+        let root_requests: Vec<_> = requests
+            .iter()
+            .filter(|r| r.tools.iter().any(|tool| tool.function.name == "assemble"))
+            .collect();
+        let observed = |r: &ModelRequest| {
+            r.messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content }
+                        if content.starts_with("Runtime resource observation") =>
+                    {
+                        Some(content.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            root_requests.len(),
+            3,
+            "resource observation must not add model calls"
+        );
+        assert_eq!(requests.len(), 6, "three root + three child calls");
+        assert!(
+            observed(root_requests[0]).is_empty(),
+            "empty default task adds no advisory"
+        );
+        assert_eq!(observed(root_requests[1]).len(), 1);
+        assert!(observed(root_requests[1])[0].contains("\"child_calls\":1"));
+        assert!(observed(root_requests[1])[0].contains("\"model_calls\":4"));
+        assert_eq!(observed(root_requests[2]).len(), 1);
+        assert!(
+            requests
+                .iter()
+                .filter(|r| !r.tools.iter().any(|tool| tool.function.name == "assemble"))
+                .all(|r| observed(r).is_empty()),
+            "advisory is only attached to official Main Agent"
+        );
+
         // Managed discovery may restore accepted constraints, but must never
         // drop a policy or governance floor added by the current host.
         for governance in [false, true] {

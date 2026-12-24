@@ -81,7 +81,11 @@ logical ownership or durable effect reservations.
 Use actual provider/model admission bounds, including tool definitions, history
 and media. If an exact upper bound is unavailable, keep conservative bounds
 or reject a request against an explicit hard token ceiling; never promise a
-hard cap based on an approximate tokenizer or estimated currency. Request
+hard cap based on an approximate tokenizer or estimated currency. For the programmed model adapter, the connection's declared endpoint maxima are
+the only token reservation source; a protocol's requested output cap alone
+is not a proven maximum. No tokenizer or remote preflight is introduced. A
+connection declaration must describe the actual deployment, including all
+supported modes, not a desired response size. Request
 retries, malformed/truncated tool responses and confirmed usage are accounted
 for separately, without executing incomplete tool batches.
 
@@ -93,7 +97,14 @@ unsettled records cannot be pruned as if they were receipts.
 ## Main Agent resource awareness
 
 Feed meaningful resource changes and typed failures into the existing task
-context alongside observed work progress. Do not append the entire ledger
+context alongside observed work progress. The optional `context.resource_status`
+source observes existing applicable authorities, without querying model
+providers or adding a model call. It emits nothing for a fresh unconstrained
+task, reports only compact charged/outstanding counters and meaningful limits
+after work, does not sum multiple floors, and does not claim that reservations
+prove live progress or actual billing. Prepared requests retain the original
+observation; the actual admission checks the authoritative current store.
+Do not append the entire ledger
 every step, invent an extra budget agent, or introduce a mandatory reflection
 model call. Default acts without asking budget settings. If an explicit
 authorization is reached, preserve work and tell the user the actual reason

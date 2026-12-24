@@ -52,6 +52,7 @@ pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegist
         Arc::new(nofy_agent_runtime::tools::compose::ComposeFactory),
         Arc::new(nofy_agent_runtime::session_policy::RulesFactory),
         Arc::new(nofy_agent_modules::rules::RulesFactory),
+        Arc::new(nofy_agent_modules::resource_status::ResourceStatusFactory),
         Arc::new(nofy_agent_modules::skills::SkillsFactory::context()),
         Arc::new(nofy_agent_modules::dynamic_assembly::DynamicAssemblyFactory),
         Arc::new(

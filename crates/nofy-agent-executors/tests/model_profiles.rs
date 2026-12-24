@@ -167,6 +167,9 @@ fn declarations(profile: &str) -> (Value, Value) {
     )
 }
 fn model(url: &str, profile: &str) -> Arc<dyn Model> {
+    model_with_endpoint(url, profile, None)
+}
+fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
     let (artifact, config) = declarations(profile);
     let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
     let protocol = ProtocolFactory::trusted()
@@ -176,6 +179,10 @@ fn model(url: &str, profile: &str) -> Arc<dyn Model> {
     config["base_url"] = json!(url);
     config["allow_insecure_http"] = json!(true);
     config["models"] = json!(["model"]);
+    if let Some((input, output)) = endpoint {
+        config["endpoint_limits"] =
+            json!({"model":{"max_input_tokens":input,"max_output_tokens":output}});
+    }
     let connection = ConnectionFactory::new(Arc::new(Credentials))
         .unwrap()
         .build(&config, &BTreeMap::new())
@@ -409,6 +416,135 @@ async fn all_profiles_compile_from_artifacts_and_accept_json_responses() {
 }
 
 #[tokio::test]
+async fn requested_output_cap_is_not_a_provider_token_guarantee() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        let server = server(vec![]).await;
+        let req =
+            request(json!({"stream":false,"max_output_tokens":16,"completion_length_retries":1}));
+        let unknown = model(&server.url, profile)
+            .request_bound(&req, &RunContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                unknown.max_calls,
+                unknown.max_input_tokens,
+                unknown.max_output_tokens
+            ),
+            (2, None, None)
+        );
+        let known = model_with_endpoint(&server.url, profile, Some((256, 80)))
+            .request_bound(&req, &RunContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                known.max_calls,
+                known.max_input_tokens,
+                known.max_output_tokens
+            ),
+            (2, Some(512), Some(160))
+        );
+        assert!(
+            server.capture.requests.lock().unwrap().is_empty(),
+            "bound is local; no tokenizer/provider calls"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_metering_accepts_actual_usage_above_requested_cap_but_hard_authority_requires_bound()
+ {
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, RunInput, RunOutcome, Settings, StaticPrompt, governance::*,
+    };
+    for (limit, endpoint, expected_dispatch) in [
+        (None, None, true),
+        (Some(128), None, false),
+        (Some(128), Some((32, 128)), false),
+        (Some(256), Some((32, 128)), true),
+    ] {
+        let mut response = chat("answer");
+        // A mock endpoint ignores the requested output size. The actual
+        // provider meter, rather than the request option, is authoritative.
+        response["usage"]["completion_tokens"] = json!(40);
+        let server = server(vec![Wire::Json(response)]).await;
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let resource = InstalledBudget::install(
+            store.clone(),
+            BudgetLimits {
+                max_total_tokens: limit,
+                ..Default::default()
+            },
+            "endpoint-proof",
+            1,
+        )
+        .unwrap();
+        let profile = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(resource),
+                BudgetLimits::default(),
+                ModelRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut parts = Components::default();
+        parts.models.insert(
+            "model".into(),
+            model_with_endpoint(&server.url, "chat_completions", endpoint),
+        );
+        parts
+            .prompts
+            .insert("prompt".into(), Arc::new(StaticPrompt("test".into())));
+        let agent = AgentBuilder::new("endpoint-proof")
+            .model("model")
+            .prompt("prompt")
+            .settings(Settings {
+                model: json!({"stream":false,"max_output_tokens":16}),
+                ..Default::default()
+            })
+            .compile(&parts)
+            .unwrap()
+            .with_governance(profile.clone());
+        let outcome = agent
+            .invoke(RunInput::new("question"), RunContext::new("thread", "root"))
+            .await;
+        assert_eq!(
+            server.capture.requests.lock().unwrap().len(),
+            usize::from(expected_dispatch)
+        );
+        if expected_dispatch {
+            assert!(
+                matches!(outcome, Ok(RunOutcome::Completed { .. })),
+                "{outcome:?}"
+            );
+            let summary = store
+                .inspect(&BudgetScope {
+                    root_run_id: "root".into(),
+                    identity: profile.identity().into(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (summary.used.input_tokens, summary.used.output_tokens),
+                (3, 40)
+            );
+        } else if endpoint.is_none() {
+            let Err(Error::Composition(reason)) = outcome else {
+                panic!("missing guarantee must refuse before dispatch: {outcome:?}")
+            };
+            assert!(reason.contains("hard token budgets require"));
+        } else {
+            assert!(
+                matches!(outcome, Ok(RunOutcome::BudgetExceeded { .. })),
+                "{outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn chat_profile_json_native_history_and_ordinary_budget_are_real_artifact_driven() {
     let server = server(vec![Wire::Json(chat("answer")), Wire::Json(chat("next"))]).await;
     let model = model(&server.url, "chat_completions");
@@ -417,7 +553,14 @@ async fn chat_profile_json_native_history_and_ordinary_budget_are_real_artifact_
         .request_bound(&request, &RunContext::default())
         .await
         .unwrap();
-    assert_eq!((bound.max_calls, bound.max_output_tokens), (1, Some(32)));
+    assert_eq!(
+        (
+            bound.max_calls,
+            bound.max_input_tokens,
+            bound.max_output_tokens
+        ),
+        (1, None, None)
+    );
     let response = model
         .complete(request.clone(), &RunContext::default())
         .await
@@ -792,7 +935,7 @@ async fn structured_repair_reserves_only_requested_attempts_and_keeps_every_succ
             .unwrap();
         assert_eq!(
             (bound.max_calls, bound.max_output_tokens),
-            (2, Some(32)),
+            (2, None),
             "{profile}"
         );
         let result = model
@@ -1355,7 +1498,7 @@ async fn opt_in_length_recovery_discards_partial_call_and_accounts_fresh_request
                 .await
                 .unwrap();
             assert_eq!(bound.max_calls, 2);
-            assert_eq!(bound.max_output_tokens, Some(128));
+            assert_eq!(bound.max_output_tokens, None);
             let mut stream = model.stream(req, &RunContext::default()).await.unwrap();
             let mut statuses = Vec::new();
             let mut result = None;
@@ -1725,9 +1868,10 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
             .unwrap(),
         );
         let mut parts = Components::default();
-        parts
-            .models
-            .insert("model".into(), model(&server.url, "chat_completions"));
+        parts.models.insert(
+            "model".into(),
+            model_with_endpoint(&server.url, "chat_completions", Some((128, 64))),
+        );
         parts
             .prompts
             .insert("prompt".into(), Arc::new(StaticPrompt("test".into())));
