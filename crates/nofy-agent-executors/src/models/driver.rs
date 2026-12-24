@@ -71,6 +71,48 @@ struct Finished {
     #[serde(default)]
     output_tokens: u64,
 }
+// Scope: one physical transport execution of this model adapter. A
+// protocol can report usage, but only the driver owns dispatch indexes and
+// this receipt. Never combine the partial receipt with a successful response.
+#[derive(Default)]
+struct DiscardedUsage {
+    dispatched: u64,
+    confirmed: Vec<DiscardedResponse>,
+}
+
+#[derive(serde::Serialize)]
+struct DiscardedResponse {
+    request: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl DiscardedUsage {
+    fn annotate_failure(self, error: Error) -> Error {
+        let Error::ModelFailure(mut failure) = error else {
+            return error;
+        };
+        if self.confirmed.is_empty()
+            || failure
+                .details
+                .get("_model_runtime_failure_usage")
+                .is_some()
+        {
+            return failure.into();
+        }
+        if failure.details.is_null() {
+            failure.details = json!({});
+        }
+        if let Some(details) = failure.details.as_object_mut() {
+            details.insert("_model_runtime_partial_usage".into(), json!({
+                "dispatched_requests": self.dispatched,
+                "unclassified_requests": self.dispatched.saturating_sub(self.confirmed.len() as u64),
+                "discarded_responses": self.confirmed,
+            }));
+        }
+        failure.into()
+    }
+}
 pub(crate) struct ProgrammedModel {
     pub program: Arc<Binding>,
     pub connection: Arc<Connection>,
@@ -209,6 +251,7 @@ impl Model for ProgrammedModel {
                 program.executor.clone(),
                 task_cancel.clone(),
             );
+            let mut discarded = DiscardedUsage::default();
             let operation = execute(
                 &session,
                 &program,
@@ -218,6 +261,7 @@ impl Model for ProgrammedModel {
                 admission,
                 dispatch.as_deref(),
                 &tx,
+                &mut discarded,
             );
             let result = tokio::select! {
                 biased;
@@ -232,7 +276,7 @@ impl Model for ProgrammedModel {
             session.close().await;
             drop(permits);
             if let Err(error) = result {
-                let _ = tx.send(Err(error)).await;
+                let _ = tx.send(Err(discarded.annotate_failure(error))).await;
             }
         });
         Ok(Box::pin(OutputStream { rx, cancel }))
@@ -292,6 +336,7 @@ async fn execute(
     admission: crate::models::program::Admission,
     dispatch: Option<&nofy_agent_runtime::model::ModelDispatch>,
     tx: &mpsc::Sender<Result<ModelChunk, Error>>,
+    discarded: &mut DiscardedUsage,
 ) -> Result<(), Error> {
     let mut exchange: Exchange = serde_json::from_value(
         session
@@ -320,6 +365,7 @@ async fn execute(
         if let Some(dispatch) = dispatch {
             dispatch.before_send()?;
         }
+        discarded.dispatched = calls;
         let response = timing::wait(Phase::Headers, request.send())
             .await
             .map_err(|_| transport_failure("transport"))?;
@@ -492,6 +538,17 @@ async fn execute(
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
                 if matches!(retry_reason, Some(RetryReason::CompletionLength)) {
+                    if result
+                        .input_tokens
+                        .checked_add(result.output_tokens)
+                        .is_some_and(|total| total > 0)
+                    {
+                        discarded.confirmed.push(DiscardedResponse {
+                            request: calls,
+                            input_tokens: result.input_tokens,
+                            output_tokens: result.output_tokens,
+                        });
+                    }
                     // Previous deltas are observational only; tell consumers
                     // to discard this response before a new provider call.
                     tx.send(Ok(ModelChunk::Delta(ModelDelta::Status{

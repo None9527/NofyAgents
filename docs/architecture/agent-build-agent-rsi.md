@@ -580,3 +580,43 @@ eight bundled examples now embed the exact current Chat Completions protocol
 source and settings schema, and the module synchronization gate checks
 these artifacts, including a deliberately stale fixture. This preserves
 strict artifact identity rather than weakening the original Host assertion.
+
+
+### Mixed completion and transport-failure evidence
+
+A completion-length retry can discard a complete, counted provider response
+and then lose the next transport response. The original transport error and
+retryability are preserved. For a terminal typed model error without the older
+completed-length aggregate receipt, the driver adds a narrow partial receipt:
+the number of dispatched requests, the original physical request indexes and
+provider-reported input/output tokens for positively counted discarded length
+responses, and the number of other dispatched requests not classified by
+that receipt. Unclassified is not zero cost. These fields are derived from
+the driver's own dispatch and finish boundaries, not parsed from arbitrary
+streaming status events. The protocol failure bridge and external
+reconciliation use path strip reserved runtime usage claims; historic
+external records are retained unchanged. A trusted native adapter is itself
+part of the Host trust boundary, and provider-reported counts are not an
+independent billing audit.
+
+Successful ModelUsage already aggregates completed retries; no extra
+partial receipt enters those totals. The terminal failure projection keeps
+the partial receipt separate from the legacy completed-length aggregate,
+validates bounded ordered distinct request indexes and nonzero counts, and
+does not treat a missing response as a successful model result. The budget
+ledger still conservatively settles dispatched failures at the reserved
+upper bound. No cost saving can be inferred from an incomplete case. This
+is terminal typed-error evidence for one adapter execution, not a full
+per-call billing ledger: cancellation, lost worker before terminal commit,
+subsequent governance-level retries, non-object error details, or unclassified
+other protocol exchanges can leave usage unobserved. A successful outcome
+after a governor-level retry does not retroactively manufacture evidence
+for earlier failed attempts.
+
+Deterministic local providers across all three wire profiles return a
+counted discarded response followed by a deliberately broken response body.
+The ordinary governed Agent path preserves the transport error, executes
+zero effects, makes no third request, and uses the same conservative budget
+receipt on replay. Independent nested-case failure extraction and exact
+SQLite, PostgreSQL and MySQL Eval archive round trips keep the known counts
+and unknown remainder separate, without provider text or fabricated usage.

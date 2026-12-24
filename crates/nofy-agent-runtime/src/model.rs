@@ -223,6 +223,17 @@ pub struct ModelFailure {
     #[serde(default)]
     pub details: Value,
 }
+impl ModelFailure {
+    /// Reserved adapter-owned evidence must be stripped from externally
+    /// supplied protocol or reconciliation failures before runtime use.
+    /// Original reconciliation records remain immutable.
+    pub fn strip_runtime_usage_claims(&mut self) {
+        if let Some(details) = self.details.as_object_mut() {
+            details.remove("_model_runtime_failure_usage");
+            details.remove("_model_runtime_partial_usage");
+        }
+    }
+}
 impl std::fmt::Display for ModelFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(status) = self.status {

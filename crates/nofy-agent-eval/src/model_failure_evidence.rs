@@ -11,6 +11,51 @@ pub struct ConfirmedFailedResponseUsage {
     pub physical_requests: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscardedResponseUsage {
+    pub request: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialFailedResponseUsage {
+    pub dispatched_requests: u64,
+    /// Requests not represented by this narrow discard receipt. Their
+    /// billed/confirmed usage is not inferred to be zero.
+    pub unclassified_requests: u64,
+    pub discarded_responses: Vec<DiscardedResponseUsage>,
+}
+impl PartialFailedResponseUsage {
+    fn valid(&self) -> bool {
+        let count = self.discarded_responses.len() as u64;
+        (1..=8).contains(&self.dispatched_requests)
+            && count > 0
+            && count <= self.dispatched_requests
+            && self.unclassified_requests == self.dispatched_requests - count
+            && self.discarded_responses.iter().all(|r| {
+                (1..=self.dispatched_requests).contains(&r.request)
+                    && r.input_tokens
+                        .checked_add(r.output_tokens)
+                        .is_some_and(|total| total > 0)
+            })
+            && self
+                .discarded_responses
+                .iter()
+                .zip(self.discarded_responses.iter().skip(1))
+                .all(|(a, b)| a.request < b.request)
+            && self
+                .discarded_responses
+                .iter()
+                .try_fold(0u64, |total, r| {
+                    total
+                        .checked_add(r.input_tokens)?
+                        .checked_add(r.output_tokens)
+                })
+                .is_some()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFailureReceipt {
     pub run_id: String,
     pub cursor: u64,
@@ -22,6 +67,9 @@ pub struct ModelFailureReceipt {
     /// claim about the final budget settlement or a successful model result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_response_usage: Option<ConfirmedFailedResponseUsage>,
+    /// Driver-owned partial observation; not a successful ModelUsage or bill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_response_usage: Option<PartialFailedResponseUsage>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFailureEvidence {
@@ -37,6 +85,7 @@ pub(crate) struct Tracker {
 fn category(raw: &str) -> &'static str {
     match raw {
         "protocol" => "protocol",
+        "model_protocol" => "model_protocol",
         "authentication" => "authentication",
         "rate_limit" => "rate_limit",
         "http" => "http",
@@ -59,6 +108,10 @@ fn code(raw: &str) -> &'static str {
         "invalid_settings" => "invalid_settings",
         "strict_tool_schema" => "strict_tool_schema",
         "transport" => "transport",
+        "response_transport" => "response_transport",
+        "error_response_transport" => "error_response_transport",
+        "idle_deadline" => "idle_deadline",
+        "deadline" => "deadline",
         "timeout" => "timeout",
         "request_count" => "request_count",
         _ => "other",
@@ -115,6 +168,20 @@ impl Tracker {
             } else {
                 None
             },
+            partial_response_usage: if raw
+                .get("details")
+                .and_then(|d| d.get("_model_runtime_failure_usage"))
+                .is_none()
+            {
+                raw.get("details")
+                    .and_then(|d| d.get("_model_runtime_partial_usage"))
+                    .and_then(|u| {
+                        serde_json::from_value::<PartialFailedResponseUsage>(u.clone()).ok()
+                    })
+                    .filter(PartialFailedResponseUsage::valid)
+            } else {
+                None
+            },
         });
     }
     pub(crate) fn finish(self, root_digest: &str) -> ModelFailureEvidence {
@@ -131,6 +198,36 @@ mod tests {
     use super::*;
     use nofy_agent_runtime::events::{EventScope, RunStatus};
     use serde_json::json;
+    #[test]
+    fn partial_receipts_reject_duplicates_invalid_counts_and_overflow() {
+        let value = json!({"dispatched_requests":2,"unclassified_requests":1,
+            "discarded_responses":[{"request":1,"input_tokens":10,"output_tokens":5}]});
+        let check = |v: serde_json::Value| {
+            serde_json::from_value::<PartialFailedResponseUsage>(v).is_ok_and(|r| r.valid())
+        };
+        assert!(check(value.clone()));
+        for (key, invalid) in [
+            ("dispatched_requests", json!(0)),
+            ("unclassified_requests", json!(2)),
+            (
+                "discarded_responses",
+                json!([{"request":1,"input_tokens":10,"output_tokens":5},{"request":1,"input_tokens":3,"output_tokens":5}]),
+            ),
+            (
+                "discarded_responses",
+                json!([{"request":3,"input_tokens":10,"output_tokens":5}]),
+            ),
+            (
+                "discarded_responses",
+                json!([{"request":1,"input_tokens":u64::MAX,"output_tokens":5}]),
+            ),
+        ] {
+            let mut invalid_value = value.clone();
+            invalid_value[key] = invalid;
+            assert!(!check(invalid_value), "{key}");
+        }
+    }
+
     #[test]
     fn retains_known_code_but_not_provider_strings_or_details() {
         let mut tracker = Tracker::default();

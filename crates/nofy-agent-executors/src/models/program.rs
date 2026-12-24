@@ -359,9 +359,7 @@ fn typed_failure(value: Value) -> Result<Error, Error> {
     count_encoded(&value, 65536)?;
     let mut failure: ModelFailure =
         serde_json::from_value(value).map_err(|_| failure("failure_contract"))?;
-    if let Some(details) = failure.details.as_object_mut() {
-        details.remove("_model_runtime_failure_usage");
-    }
+    failure.strip_runtime_usage_claims();
     if failure.category.is_empty()
         || failure.category == nofy_agent_runtime::model::MODEL_EVALUATOR_FAILURE_CATEGORY
         || failure.category.len() > 128
@@ -637,6 +635,21 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};
+
+    #[test]
+    fn protocol_failure_cannot_claim_reserved_adapter_usage() {
+        let error = typed_failure(serde_json::json!({
+            "category":"transport","message":"fixture","status":null,"retryable":false,
+            "retry_after_ms":null,"code":"response_transport",
+            "details":{"_model_runtime_failure_usage":{"input_tokens":9},
+                "_model_runtime_partial_usage":{"dispatched_requests":2},"native":"keep"}
+        }))
+        .unwrap();
+        let Error::ModelFailure(failure) = error else {
+            panic!("typed error");
+        };
+        assert_eq!(failure.details, serde_json::json!({"native":"keep"}));
+    }
 
     #[test]
     fn full_unsigned_json_values_survive_input_parse_stringify_and_native_output() {

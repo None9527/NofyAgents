@@ -36,7 +36,8 @@ where
             let evidence = journal.model_evidence(&ticket).await?;
             let result = match evidence {
                 Some(ModelReconciliationResult::Completed { response }) => Ok(response),
-                Some(ModelReconciliationResult::Failed { failure }) => {
+                Some(ModelReconciliationResult::Failed { mut failure }) => {
+                    failure.strip_runtime_usage_claims();
                     Err(Error::ModelFailure(failure))
                 }
                 None if matches!(admission, UnmeteredAdmission::Uncertain) => {

@@ -29,6 +29,7 @@ enum Wire {
     Sse(Vec<(String, String)>),
     Error(u16, Value),
     Wait(Arc<tokio::sync::Notify>),
+    Broken,
 }
 #[derive(Default)]
 struct Capture {
@@ -65,6 +66,20 @@ async fn provider(
         Wire::Wait(gate) => {
             gate.notified().await;
             Json(chat("late")).into_response()
+        }
+        Wire::Broken => {
+            let stream = futures::stream::once(async {
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: "))
+            })
+            .chain(futures::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Err(std::io::Error::other("fixture connection closed"))
+            }));
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response()
         }
         Wire::Sse(frames) => {
             Sse::new(futures::stream::iter(frames.into_iter().map(
@@ -1403,6 +1418,64 @@ async fn opt_in_length_recovery_discards_partial_call_and_accounts_fresh_request
 }
 
 #[tokio::test]
+async fn length_recovery_retains_confirmed_discard_before_unknown_transport_failure() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        let first = match wire_tool_call(profile, "discarded", "edit", "{\"path\":", true) {
+            Wire::Json(body) => frames(profile, body),
+            other => other,
+        };
+        let server = server(vec![first, Wire::Broken]).await;
+        let model = model(&server.url, profile);
+        let mut stream = model
+            .stream(
+                request(
+                    json!({"stream":true,"max_output_tokens":64,"completion_length_retries":1}),
+                ),
+                &RunContext::default(),
+            )
+            .await
+            .unwrap();
+        let mut failure = None;
+        let mut discarded_status = 0;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(ModelChunk::Completed(_)) => panic!("no partial tool batch may complete"),
+                Ok(ModelChunk::Delta(ModelDelta::Status { name, .. }))
+                    if name == "completion_length_retry" =>
+                {
+                    discarded_status += 1
+                }
+                Ok(_) => {}
+                Err(Error::ModelFailure(error)) => {
+                    assert!(failure.is_none());
+                    failure = Some(error);
+                }
+                Err(other) => panic!("expected typed transport failure: {other}"),
+            }
+        }
+        let failure = failure.unwrap();
+        assert_eq!(failure.category, "transport", "{profile}: {failure:?}");
+        assert_eq!(failure.code.as_deref(), Some("response_transport"));
+        assert!(failure.retryable);
+        assert!(
+            failure
+                .details
+                .get("_model_runtime_failure_usage")
+                .is_none()
+        );
+        assert_eq!(
+            failure.details["_model_runtime_partial_usage"],
+            json!({
+                "dispatched_requests":2,"unclassified_requests":1,
+                "discarded_responses":[{"request":1,"input_tokens":10,"output_tokens":5}]
+            })
+        );
+        assert_eq!(discarded_status, 1);
+        assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn length_recovery_is_bounded_and_requires_confirmed_usage() {
     for profile in ["chat_completions", "responses", "messages"] {
         let streaming = profile == "messages";
@@ -1601,9 +1674,20 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
         }
     }
 
-    for limit in [1, 4] {
+    for (limit, broken) in [(1, false), (4, false), (4, true)] {
         let server = server(if limit == 1 {
             vec![]
+        } else if broken {
+            vec![
+                wire_tool_call(
+                    "chat_completions",
+                    "partial_unexecuted",
+                    "edit",
+                    "{\"path\":",
+                    true,
+                ),
+                Wire::Broken,
+            ]
         } else {
             vec![
                 wire_tool_call(
@@ -1664,9 +1748,57 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
         };
         let result = build()
             .invoke(RunInput::new("repair"), RunContext::new("thread", "root"))
-            .await
-            .unwrap();
+            .await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
+        if broken {
+            let Err(Error::ModelFailure(failure)) = result else {
+                panic!("expected transport failure: {result:?}");
+            };
+            assert_eq!(failure.category, "transport");
+            assert_eq!(failure.code.as_deref(), Some("response_transport"));
+            assert_eq!(
+                failure.details["_model_runtime_partial_usage"]["discarded_responses"],
+                json!([{"request":1,"input_tokens":10,"output_tokens":5}])
+            );
+            assert_eq!(
+                failure.details["_model_runtime_partial_usage"]["unclassified_requests"],
+                1
+            );
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+            let budget = store
+                .inspect(&BudgetScope {
+                    root_run_id: "root".into(),
+                    identity: profile.identity().into(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(budget.used.model_calls, 2);
+            assert_eq!(budget.used.output_tokens, 128);
+            assert_eq!(budget.reserved, BudgetCost::default());
+            let replay = build()
+                .invoke(RunInput::resume(), RunContext::new("thread", "root"))
+                .await;
+            let Err(Error::ModelFailure(replayed)) = replay else {
+                panic!("failed model receipt must replay: {replay:?}");
+            };
+            assert_eq!(replayed.code, failure.code);
+            assert_eq!(replayed.details, failure.details);
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+            let after = store
+                .inspect(&BudgetScope {
+                    root_run_id: "root".into(),
+                    identity: profile.identity().into(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.used, budget.used);
+            assert_eq!(after.reserved, BudgetCost::default());
+            continue;
+        }
+        let result = result.unwrap();
         if limit == 1 {
             assert!(
                 matches!(result, RunOutcome::BudgetExceeded { .. }),

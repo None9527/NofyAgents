@@ -230,7 +230,9 @@ where
                 let result = match &evidence.result {
                     Some(ModelReconciliationResult::Completed { response }) => Ok(response.clone()),
                     Some(ModelReconciliationResult::Failed { failure }) => {
-                        Err(Error::ModelFailure(failure.clone()))
+                        let mut failure = failure.clone();
+                        failure.strip_runtime_usage_claims();
+                        Err(Error::ModelFailure(failure))
                     }
                     None => collect(model, request.clone(), &attempt_context, &mut emit).await,
                 };

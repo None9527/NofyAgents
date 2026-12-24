@@ -463,7 +463,7 @@ async fn failure_evidence_settles_once_and_issues_the_original_explicit_retry_ti
                 retryable: false,
                 retry_after_ms: None,
                 code: None,
-                details: Value::Null,
+                details: json!({"_model_runtime_failure_usage":{"input_tokens":99},"_model_runtime_partial_usage":{"dispatched_requests":8},"external":"observed"}),
             },
         },
     };
@@ -473,7 +473,7 @@ async fn failure_evidence_settles_once_and_issues_the_original_explicit_retry_ti
         .unwrap();
     for _ in 0..2 {
         assert!(
-            matches!(sample(&model,&context,"operation").await,Err(Error::ModelFailure(failure)) if failure.status==Some(401))
+            matches!(sample(&model,&context,"operation").await,Err(Error::ModelFailure(failure)) if failure.status==Some(401) && failure.details==json!({"external":"observed"}))
         );
     }
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);

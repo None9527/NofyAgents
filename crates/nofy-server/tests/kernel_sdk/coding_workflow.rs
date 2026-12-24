@@ -65,6 +65,23 @@ impl Model for CodingModel {
                 },
             ));
         }
+        if request.messages.iter().any(
+            |m| matches!(m,Message::User{content} if content=="fixture partial transport failure"),
+        ) {
+            return Err(RuntimeError::ModelFailure(
+                nofy_agent_runtime::model::ModelFailure {
+                    category: "transport".into(),
+                    code: Some("response_transport".into()),
+                    message: "fixture-private-transport".into(),
+                    status: None,
+                    retryable: false,
+                    retry_after_ms: None,
+                    details: json!({"_model_runtime_partial_usage":{"dispatched_requests":2,
+                        "unclassified_requests":1,"discarded_responses":[{"request":1,"input_tokens":10,"output_tokens":5}]},
+                        "raw":"fixture-private-transport-data"}),
+                },
+            ));
+        }
         let planner = request
             .messages
             .iter()
@@ -524,6 +541,129 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         failed.model_failure_evidence,
         failed_replay.model_failure_evidence
     );
+
+    let mut mixed = case("mixed-transport");
+    mixed.parameters = Some(json!("fixture partial transport failure"));
+    let mixed_failure = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-mixed-transport",
+            &bundle,
+            "main",
+            &mixed,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!mixed_failure.passed);
+    assert!(!mixed_failure.usage_evidence_complete);
+    let proof = mixed_failure.model_failure_evidence.as_ref().unwrap();
+    let mixed_leaf = proof
+        .receipts
+        .iter()
+        .find(|r| r.code.as_deref() == Some("response_transport"))
+        .unwrap();
+    assert_ne!(mixed_leaf.run_id, mixed_failure.run_id);
+    assert_eq!(mixed_leaf.category, "transport");
+    assert!(mixed_leaf.confirmed_response_usage.is_none());
+    let partial = mixed_leaf.partial_response_usage.as_ref().unwrap();
+    assert_eq!(
+        (partial.dispatched_requests, partial.unclassified_requests),
+        (2, 1)
+    );
+    assert_eq!(partial.discarded_responses.len(), 1);
+    let discarded = &partial.discarded_responses[0];
+    assert_eq!(
+        (
+            discarded.request,
+            discarded.input_tokens,
+            discarded.output_tokens
+        ),
+        (1, 10, 5)
+    );
+    assert!(
+        !serde_json::to_string(proof)
+            .unwrap()
+            .contains("fixture-private")
+    );
+    let replay = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-mixed-transport",
+            &bundle,
+            "main",
+            &mixed,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_failure.model_failure_evidence,
+        replay.model_failure_evidence
+    );
+    // Use the actual projected leaf failure, not a separately fabricated
+    // storage payload. Independent case replay above and durable Eval
+    // archive round-trip below exercise different storage boundaries.
+    assert_eq!(mixed_failure.metrics.total_confirmed_tokens, 0);
+    let archive_id = format!("mixed-usage-{}", mixed_failure.run_id);
+    engine
+        .store()
+        .save_case_result(&archive_id, "candidate", None, &mixed_failure)
+        .await
+        .unwrap();
+    let reopened = nofy_agent_eval::EvalStore::open(parent.state_dir()).unwrap();
+    let rows = reopened
+        .load_case_results(&archive_id, "candidate")
+        .await
+        .unwrap();
+    assert_eq!(rows.get(&mixed_failure.case_id), Some(&mixed_failure));
+    #[cfg(feature = "network-eval-storage")]
+    {
+        // The native DB integration script provides disposable URLs. A
+        // normal three-platform test still exercises the SQLite archive.
+        let pg = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL");
+        let mysql = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL");
+        match (pg, mysql) {
+            (Ok(pg), Ok(mysql)) => {
+                for (name, url) in [("PostgreSQL", pg), ("MySQL", mysql)] {
+                    let scratch = private_tempdir();
+                    let store = nofy_agent_eval::EvalStore::with_backend(
+                        scratch.path(),
+                        Arc::new(
+                            nofy_agent_eval::NetworkEvalBackend::connect(&url)
+                                .await
+                                .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    store
+                        .save_case_result(&archive_id, "candidate", None, &mixed_failure)
+                        .await
+                        .unwrap();
+                    drop(store);
+                    let reopened = nofy_agent_eval::EvalStore::with_backend(
+                        scratch.path(),
+                        Arc::new(
+                            nofy_agent_eval::NetworkEvalBackend::connect(&url)
+                                .await
+                                .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    let retained = reopened
+                        .load_case_results(&archive_id, "candidate")
+                        .await
+                        .unwrap();
+                    assert_eq!(retained.get(&mixed_failure.case_id), Some(&mixed_failure));
+                    eprintln!("mixed transport failure evidence archive verified on {name}");
+                }
+            }
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {}
+            _ => panic!("native archive qualification requires both disposable database URLs"),
+        }
+    }
 
     let sample = case("train");
     let first = engine
