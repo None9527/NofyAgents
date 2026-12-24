@@ -548,3 +548,26 @@ async fn atomic_multi_floor_admission_and_settlement_sqlite() {
         nofy_agent_runtime::durable::SqliteStore::open(&dir.path().join("group.sqlite")).unwrap();
     group_contract::atomic_group_contract(&store, "multi-floor-sqlite").await;
 }
+
+#[path = "governance/long_contract.rs"]
+mod long_contract;
+
+#[tokio::test]
+async fn individually_persisted_ledger_can_cross_old_operation_limit_without_reset() {
+    let store = InMemoryBudgetStore::default();
+    let proof = long_contract::fill(&store, "long-memory").await;
+    long_contract::verify(&store, &proof).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "durable 8201-operation stress contract"]
+async fn sqlite_long_ledger_survives_reopen_and_exact_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.sqlite");
+    let store = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
+    let proof = long_contract::fill(&store, "long-native").await;
+    drop(store);
+    let reopened = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
+    long_contract::verify(&reopened, &proof).await;
+}

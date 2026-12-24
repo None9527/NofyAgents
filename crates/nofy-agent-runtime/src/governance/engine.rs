@@ -227,8 +227,6 @@ pub(super) fn reserve(
         .is_some_and(|maximum| request.depth > maximum)
     {
         Some(denial("limit_exceeded", "depth"))
-    } else if summary.operation_count >= 8192 {
-        Some(denial("ledger_capacity", "operations"))
     } else if request.activity == BudgetActivity::Operation
         && spec
             .limits
@@ -283,7 +281,13 @@ pub(super) fn reserve(
         });
     }
     summary.reserved = summary.reserved.add(request.reserve)?;
-    summary.operation_count += 1;
+    // Operations are individually addressed receipts, not a logical task
+    // quota. Keep the exact cumulative count and fail on actual arithmetic
+    // exhaustion rather than a fixed history-length threshold.
+    summary.operation_count = summary
+        .operation_count
+        .checked_add(1)
+        .ok_or_else(|| invalid("budget operation count exhausted"))?;
     match request.activity {
         BudgetActivity::Operation => {
             summary.active_operations = summary

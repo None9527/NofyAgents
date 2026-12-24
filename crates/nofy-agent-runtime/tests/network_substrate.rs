@@ -401,3 +401,24 @@ mod recovery;
 
 #[path = "governance/group_contract.rs"]
 mod group_contract;
+
+#[path = "governance/long_contract.rs"]
+mod long_contract;
+
+async fn long_native_ledger(url: &str) {
+    let store = NetworkRuntimeCore::connect(url).await.unwrap();
+    let proof = long_contract::fill(&store, &format!("long-{}", uuid::Uuid::new_v4())).await;
+    drop(store);
+    let reopened = NetworkRuntimeCore::connect(url).await.unwrap();
+    long_contract::verify(&reopened, &proof).await;
+}
+#[tokio::test]
+#[ignore = "durable 8201-operation stress contract"]
+async fn native_postgres_long_ledger_contract() {
+    long_native_ledger(&std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").unwrap()).await;
+}
+#[tokio::test]
+#[ignore = "durable 8201-operation stress contract"]
+async fn native_mysql_long_ledger_contract() {
+    long_native_ledger(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
+}
