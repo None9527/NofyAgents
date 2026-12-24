@@ -73,15 +73,17 @@ def create_registry(client, scrubber, args):
     """Operator supplies registered capabilities and a placeholder, never final workflow or prompts."""
     template="structured-capability-template"
     settings=rsi.model_settings(args,template,workspace=None)
-    settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"]=8192
-    settings["connection"]["endpoint_limits"][args.model]["max_output_tokens"]=1024
+    full_eval=getattr(args,"full_eval_contract",False)
+    if not full_eval:
+        settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"]=8192
+        settings["connection"]["endpoint_limits"][args.model]["max_output_tokens"]=1024
     settings["model_settings"]["max_output_tokens"]=1024
     settings["context_window"]=8192
     # The frozen root workflow is dispatched as workflow_execute. It is not
     # a specialist tool; each model-backed node also uses workflow_agent.
     # The operator floor admits only these two frozen graph dispatch names.
     settings["allowed_tools"]=["workflow_execute","workflow_agent"]
-    settings["budget"]={"max_model_calls":4,"max_total_tokens":40000,"max_duration_ms":90000}
+    settings["budget"]={} if full_eval else {"max_model_calls":4,"max_total_tokens":40000,"max_duration_ms":90000}
     rsi.create_main_agent(client,scrubber,template,settings,"Unconfigured placeholder; not deployed.")
     checked=client.release_check({"project_id":template})
     rsi.ensure(checked,scrubber,"check registered capabilities")
@@ -105,7 +107,7 @@ def create_registry(client, scrubber, args):
     document["modules"]=[*retained.values(),*choices]
     document["name"]=TARGET
     document["programs"]={"main":{"kind":"agent","definition":{
-        "name":"unconfigured","model":choices[0]["reference"],"prompt":d["prompt"],"settings":{"max_steps":2}}}}
+        "name":"unconfigured","model":choices[0]["reference"],"prompt":d["prompt"],"settings":{} if full_eval else {"max_steps":2}}}}
     def file(content):return {"encoding":"utf8","content":content,"executable":False}
     source={"declaration":"preset.json","files":{
         "preset.json":file(json.dumps({"format":"nofy.preset/v1","system":document})),
@@ -154,7 +156,7 @@ def optimization_campaign(baseline):
     return profile
 
 
-def seed_comparator(client, scrubber):
+def seed_comparator(client, scrubber, *, full_eval=False):
     """Operator-frozen, competent comparator, with a separate model check of the label."""
     ref=lambda identifier:{"id":identifier,"version":"1"}
     mod=lambda identifier:{"$module":identifier}
@@ -166,7 +168,7 @@ def seed_comparator(client, scrubber):
         {"op":"upsert_module","module_id":"verify-prompt","factory":"prompt.static",
          "config":{"text":"Verify the supplied routing label is exactly MOSS, ORCHID, or CEDAR. Return the matching uppercase label alone. Do not restate the task."}},
     ]
-    agents=[{"reference":ref(name),"definition":{"name":name,"model":ref("worker-a"),"prompt":mod(prompt),"settings":{"max_steps":2}}}
+    agents=[{"reference":ref(name),"definition":{"name":name,"model":ref("worker-a"),"prompt":mod(prompt),"settings":{} if full_eval else {"max_steps":2}}}
             for name,prompt in [("normalizer","normalize-prompt"),("router","route-prompt"),("label-checker","verify-prompt")]]
     from_node=lambda name:{"from":"node","node":name,"pointer":"/output"}
     nodes=[
@@ -211,6 +213,9 @@ For each trial: project.patch with expected_revision (project.inspect if needed)
 
 def run(args):
     args.base_url=normalize_base_url(args.base_url)
+    full_eval=getattr(args,"full_eval_contract",False)
+    if full_eval and (args.coding or args.coding_optimize or args.coding_adaptive or args.coding_adaptive_matched):
+        raise ValueError("this full Eval variant covers only non-coding structural formation/optimization")
     args.task="code" # borrow bounded builder context, not code effects
     scrubber=SecretScrubber()
     scrubber.register(args.base_url)
@@ -247,7 +252,7 @@ def run(args):
         else:
             target,child=create_registry(client,scrubber,args)
         if args.optimize:
-            baseline=seed_comparator(client,scrubber)
+            baseline=seed_comparator(client,scrubber,full_eval=full_eval)
             report["baseline_release"]=baseline
             profile=optimization_campaign(baseline)
             target["evaluation_profile"]=profile["id"]
@@ -262,9 +267,12 @@ def run(args):
                       "max_total_tokens":100000 if coding else 40000}
         profile["case_continuation"]="require_observed_closure"
         profile["guard_before_activation"]=True
-        profile["campaign_budget"]=native_campaign_budget(profile,case_ceiling)
-        child["blueprint"]["native_budget_ceiling"]=case_ceiling
-        report["native_eval_campaign_budget"]=copy.deepcopy(profile["campaign_budget"])
+        if not full_eval:
+            profile["campaign_budget"]=native_campaign_budget(profile,case_ceiling)
+            child["blueprint"]["native_budget_ceiling"]=case_ceiling
+            report["native_eval_campaign_budget"]=copy.deepcopy(profile["campaign_budget"])
+        else:
+            report["external_campaign_authority"]="shared physical dispatch gateway; no inferred token maxima"
         profile_file=manager.work_dir/"structure-case-profile.json"
         profile_file.write_text(json.dumps(child))
         profile_file.chmod(0o600)
@@ -296,6 +304,12 @@ def run(args):
         goal=(adaptive_coding.goal(TARGET,coding_refs,baseline) if args.coding_adaptive else
               structured_coding_optimization.goal(TARGET,coding_refs,baseline) if args.coding_optimize
               else structured_coding.goal(TARGET,coding_refs) if coding else optimization_goal(baseline) if args.optimize else GOAL)
+        if full_eval:
+            goal=goal.replace("settings:{max_steps:2}", "settings:{}")
+            goal += ("\nUse compact check/publish receipts (include_bundle:false). In a previous measured run, "
+                     "one full bundle response expanded the active turn by tens of thousands of tokens; it is unnecessary "
+                     "to prove candidate identity. Only discover schema when resolving a concrete missing contract. "
+                     "No per-specialist fixed local step budget is required.")
         goal += ("\nCase continuation is a trusted independent policy. A campaign Error, "
             "aborted/incomplete evaluation, or case_continuation_block is not a quality rejection. "
             "Stop authoring and report the retained boundary; do not try another round or promotion.")
@@ -502,6 +516,7 @@ if __name__=="__main__":
     parser.add_argument("--out-dir",required=True)
     parser.add_argument("--timeout",type=float,default=540)
     parser.add_argument("--dry-run",action="store_true")
+    parser.add_argument("--full-eval-contract",action="store_true",help="New shared campaign gateway, no inferred token ceilings (non-coding structure).")
     task=parser.add_mutually_exclusive_group()
     task.add_argument("--optimize",action="store_true",help="Compare structural candidates against a frozen three-model-node baseline; one final guard.")
     task.add_argument("--coding",action="store_true",help="Form two real tool-backed coding specialists with a pinned handoff adapter and independent verifier.")

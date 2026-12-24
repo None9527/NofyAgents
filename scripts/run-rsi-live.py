@@ -16,10 +16,12 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
+from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks, sealed_pair_complete
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
-from live_eval.main_agent import build_main_agent_settings, normalize_base_url
+from live_eval.main_agent import build_main_agent_settings, normalize_base_url, is_loopback_url
+from live_eval.longitudinal_rsi import profile_for_longitudinal_data, deployment_cases
+from live_eval.snapshot_distillation import build_profile as build_snapshot_profile, digest as snapshot_digest
 from live_eval.security import SecretScrubber
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +123,40 @@ def code_deploy_case() -> dict:
         "coupon is an integer percent clamped to 0..100; negative discounts mean zero discount")
 
 
+def full_code_profile():
+    """New exact registered code tasks; legacy frozen benchmark is unchanged."""
+    from live_eval.autonomy import build_tasks
+    from live_eval import structured_coding
+    profile, seed, task = profile_for_code()
+    old_guard = list(profile["guard_cases"])
+    profile["cases"] = [x for x in build_tasks() if x["tags"] == ["coding"]]
+    # Reuse independently verified defect fixtures without a forced multi-Agent
+    # topology: the target in this campaign is a reusable single coding leaf.
+    class Factory:
+        pass
+    factory = Factory()
+    factory.code_case = code_case
+    structured = structured_coding.campaign(factory, TARGET)
+    def leaf(c):
+        c = dict(c)
+        c["input"] = c.pop("parameters")
+        c["assertions"] = dict(c["assertions"])
+        c["assertions"].pop("min_distinct_model_runs", None)
+        return c
+    profile["guard_cases"] = old_guard + [leaf(c) for c in structured["guard_cases"]]
+    profile["id"] = "full-eval-code-optimization"
+    profile["thresholds"] = {"min_pass_rate":1.0,"forbid_any_regression":True,
+                             "min_token_savings_if_equal_pass":0.05}
+    profile["guard_thresholds"] = {"min_pass_rate":1.0}
+    deployment = [code_deploy_case(), leaf(structured_coding.standalone_case(factory))]
+    task = ("Improve a reusable repository repair Agent across independently scored coding tasks. "
+            "Use evidence from the paired training diagnosis to reduce redundant file reads and edits "
+            "or improve correctness. Target varied inventory, interval, normalization and ordering defects, "
+            "not particular expected outputs. Never edit tests or fabricate verifier evidence. "
+            "The held-out work and independent deployment checks are unseen variants.")
+    return profile, seed, task, deployment
+
+
 def ensure(response, scrubber, label: str) -> dict:
     if response.status not in (200, 201, 202):
         raise RuntimeError(f"{label}: HTTP {response.status}: {scrubber.scrub_obj(response.body)}")
@@ -194,22 +230,25 @@ def activate(client, scrubber, project: str) -> dict:
                   scrubber, "activate seed")
 
 
-def verify_external_deployment(args,manager,report,artifact_path,profile_file,case,out):
+def verify_external_deployment(args,manager,report,artifact_path,profile_file,case,out, *, trial_suffix=""):
     # No live source path or scoring catalog on the fresh host. The operator
     # CLI accepts locked source bytes and uses the actual case provider and
     # EvalEngine for derived release admission, execution and verification.
     retired=manager.work_dir/"retired-source-workspace"
-    manager.omni_ws_dir.rename(retired)
+    if manager.omni_ws_dir.exists():
+        manager.omni_ws_dir.rename(retired)
+    elif not retired.exists():
+        raise RuntimeError("source workspace retirement evidence missing")
     case=dict(case,approval_policy="auto_approve_effects")
-    case_file=manager.work_dir/"standalone-case.json"
+    case_file=manager.work_dir/("standalone-case"+trial_suffix+".json")
     case_file.write_text(json.dumps(case));case_file.chmod(0o600)
-    state=out/"clean-independent-state"
+    state=out/("clean-independent-state"+trial_suffix)
     state.mkdir(mode=0o700)
     env=os.environ.copy()
     env.update(manager.extra_env)
     cmd=[args.nofyd_bin,"case-host-evaluate","--profile-file",str(profile_file),
          "--deployment",str(artifact_path),"--case-file",str(case_file),"--state-dir",str(state),
-         "--trial","standalone-deployment","--program","main"]
+         "--trial","standalone-deployment"+trial_suffix,"--program","main"]
     completed=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=260)
     try:
         scored=json.loads(completed.stdout)
@@ -224,7 +263,30 @@ def verify_external_deployment(args,manager,report,artifact_path,profile_file,ca
 
 
 def model_settings(args, system: str, *, workspace: Path | None, builder: bool = False) -> dict:
-    settings = build_main_agent_settings(system_name=system, base_url=args.base_url, model=args.model,
+    if getattr(args, "full_eval_contract", False):
+        # The campaign gateway meters physical dispatch across all independent
+        # Host authorities. No inferred model-endpoint token bounds and no
+        # local Agent step/call quota in this new experiment.
+        if not is_loopback_url(args.base_url) or args.api_key_env != "NOFY_EVAL_GATEWAY_TOKEN":
+            raise ValueError("full Eval requires the authorized local campaign gateway")
+        if getattr(args, "case_ceiling_override", None) is not None:
+            raise ValueError("frozen historical ceilings do not apply to full Eval")
+        return build_main_agent_settings(
+            system_name=system, base_url=args.base_url, model=args.model,
+            workspace_dir=workspace, api_key_ref=REF,
+            workspace_enabled=workspace is not None, command_enabled=False,
+            max_concurrency=2, max_output_tokens=8192 if builder else 2048,
+            context_window=32768, max_steps=None, budget={},
+            allowed_tools=["nofy_" + op.replace(".", "_") for op in OPS] if builder else
+            (["read_file", "edit_file", "write_file", "list_files", "search_files"] if workspace else ["agent_messages"]))
+    # Historical frozen experiment declaration, retained for exact replay.
+    # This is NOT proof of the live endpoint's physical maxima. New campaigns
+    # do not use this legacy token-reservation configuration.
+    legacy_input = (32768 if args.task=="code" else 65536) if builder else (16384 if args.task=="code" else 32768)
+    legacy_output = (4096 if args.task=="code" else 8192) if builder else 2048
+    settings = build_main_agent_settings(endpoint_limits={"max_input_tokens":legacy_input,
+                                                          "max_output_tokens":legacy_output},
+                              system_name=system, base_url=args.base_url, model=args.model,
                               workspace_dir=workspace, api_key_ref=REF if args.api_key_env else None,
                               allow_private_networks=args.allow_private, workspace_enabled=workspace is not None,
                               command_enabled=False if args.task == "code" else workspace is not None, max_concurrency=2,
@@ -242,25 +304,43 @@ def model_settings(args, system: str, *, workspace: Path | None, builder: bool =
         if builder or override != {"max_model_calls": 16, "max_total_tokens": 100000}:
             raise ValueError("unsupported native case ceiling override")
         settings["budget"].update(override)
-    # Reserve against this experiment's effective request limits, not the
-    # helper's generic 262K endpoint cap, which would exceed the whole budget
-    # before the first call is dispatched. The real provider can support more.
-    settings["connection"]["endpoint_limits"][args.model]["max_input_tokens"] = (32768 if args.task=="code" else 65536) if builder else (16384 if args.task=="code" else 32768)
     return settings
 
 
 
 def run(args) -> int:
     args.base_url = normalize_base_url(args.base_url)
-    profile, seed_prompt, task = (profile_for_data() if args.task == "data" else profile_for_code())
+    longitudinal = args.task == "longitudinal-data"
+    snapshot_mode = args.task == "snapshot-distillation"
+    full_eval = getattr(args, "full_eval_contract", False)
+    if (longitudinal or snapshot_mode) and not full_eval:
+        raise ValueError("longitudinal optimization requires the new campaign contract")
+    deployment_checks = None
+    snapshot = None
+    if snapshot_mode:
+        if not args.snapshot_file:
+            raise ValueError("frozen snapshot file required")
+        snapshot = json.loads(Path(args.snapshot_file).read_text())
+        identity = snapshot.get("snapshot_digest")
+        if identity != snapshot_digest({k:v for k,v in snapshot.items() if k!="snapshot_digest"}):
+            raise ValueError("experience snapshot digest mismatch")
+        profile, seed_prompt, task, deployment_checks = build_snapshot_profile(snapshot,TARGET)
+    elif full_eval and args.task == "code":
+        profile, seed_prompt, task, deployment_checks = full_code_profile()
+    else:
+        profile, seed_prompt, task = (profile_for_longitudinal_data(TARGET) if longitudinal else
+                                      profile_for_data() if args.task == "data" else profile_for_code())
     scrubber = SecretScrubber()
     scrubber.register(args.base_url)
     manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=Path(args.nofyd_bin),
                                 nofy_bin=Path(args.nofy_bin), scrubber=scrubber,
                                 api_key_env=args.api_key_env, api_key_ref=REF,
-                                concurrency=4, evolution_profiles=[] if args.task=="code" else [profile])
+                                concurrency=4, evolution_profiles=[] if args.task=="code" or full_eval else [profile])
     report: dict[str, Any] = {"task": args.task, "model": args.model, "dry_run": args.dry_run,
                               "status": "incomplete"}
+    if snapshot_mode:
+        report["snapshot_digest"] = snapshot["snapshot_digest"]
+        report["snapshot_topic_count"] = snapshot["topic_count"]
     target_manager = None
     strict_dispatched=False
     boundary_complete=False
@@ -269,7 +349,7 @@ def run(args) -> int:
     try:
         client = NofyHttpClient(manager.start(), manager.token, scrubber=scrubber)
         target_settings = model_settings(args, TARGET, workspace=manager.omni_ws_dir if args.task == "code" else None)
-        if args.task=="code":
+        if args.task=="code" or full_eval:
             create_leaf_project(client,scrubber,args,target_settings,seed_prompt)
         else:
             create_main_agent(client, scrubber, TARGET, target_settings, seed_prompt)
@@ -287,7 +367,13 @@ def run(args) -> int:
         baseline = ensure(client.request("POST","/api/v1/releases/deploy",payload=deploy_request),scrubber,"deploy seed")
         doc = exact_check["bundle"]["document"]
         pins = [canonical_digest(m) for m in doc["modules"] if m["factory"] != "prompt.static"]
-        if args.task=="code":
+        if full_eval:
+            profile["round_limit"] = 2
+            profile["campaign"] = {"mode": "optimization", "baseline_release": baseline["release"],
+                                   "baseline_generation": "1"}
+            profile["guard_before_activation"] = True
+            profile["case_continuation"] = "require_observed_closure"
+        if args.task=="code" or full_eval:
             mounts={}
             for module in doc["modules"]:
                 if module["factory"]=="resource.process_local":
@@ -295,9 +381,11 @@ def run(args) -> int:
                         grant={"path":m["path"],"canonical_path":str(Path(m["path"]).resolve(strict=True)),"execute":m.get("execute",False)}
                         mounts[m["path"]]=grant
             helper=manager.proc_daemon_bin
-            case_config={"blueprint":{"pinned_module_digests":pins,"allow_prompt_changes":True,
-                "leaf_process":{"helper_path":str(helper),"helper_digest":hashlib.sha256(helper.read_bytes()).hexdigest(),"runtime_mounts":list(mounts.values())}},
-                "credential_authority":"local","credential_env":{REF:"NOFY_CASE_SECRET_RSI_MODEL"} if args.api_key_env else {}}
+            blueprint={"pinned_module_digests":pins,"allow_prompt_changes":True}
+            if args.task=="code":
+                blueprint["leaf_process"]={"helper_path":str(helper),"helper_digest":hashlib.sha256(helper.read_bytes()).hexdigest(),"runtime_mounts":list(mounts.values())}
+            case_config={"blueprint":blueprint,"credential_authority":"local",
+                         "credential_env":{REF:"NOFY_CASE_SECRET_RSI_MODEL"} if args.api_key_env else {}}
             config_file=manager.work_dir/"leaf-profile-id.json"
             config_file.write_text(json.dumps(case_config))
             config_file.chmod(0o600)
@@ -351,7 +439,25 @@ def run(args) -> int:
                   "required_governance": doc.get("required_governance", [])}
         builder_settings = model_settings(args, BUILDER, workspace=None, builder=True)
         builder_settings.update(sdk_operations=OPS, sdk_build_targets=[target])
-        create_main_agent(client, scrubber, BUILDER, builder_settings)
+        authored_builder = create_main_agent(client, scrubber, BUILDER, builder_settings)
+        if getattr(args, "projected_release_view", False):
+            if not full_eval:
+                raise ValueError("projected release view experiment requires full Eval")
+            # A versioned builder component, not a product user preset, and not
+            # a change to the candidate leaf's tools or trusted evaluation.
+            projected = {"op":"upsert_module","module_id":"kernel-sdk","factory":"tool.kernel_sdk",
+                         "config":{"allow_operations":OPS,"build_targets":[target],
+                                   "attached_targets":["task","assemble"],
+                                   "compact_release_model_view":True}}
+            ensure(client.project_patch(BUILDER,[projected],expected_revision=authored_builder["revision"]),
+                   scrubber,"configure model-facing release receipt projection")
+            builder_check=client.release_check({"project_id":BUILDER})
+            ensure(builder_check,scrubber,"verify projected SDK configuration")
+            resolved=json.loads(builder_check.raw)["bundle"]["document"]
+            if not any(m["factory"]=="tool.kernel_sdk" and m["config"].get("compact_release_model_view") is True
+                       for m in resolved["modules"]):
+                raise RuntimeError("projected SDK setting was not bound to builder release")
+            report["projected_release_model_view"]=True
         builder = activate(client, scrubber, BUILDER)
         report.update(baseline_release=baseline["release"], builder_release=builder["release"])
         if args.dry_run:
@@ -366,7 +472,32 @@ def run(args) -> int:
                 "If rejected or rolled back, analyze the result and improve a fresh candidate within the granted rounds. "
                 "On acceptance, report the exact accepted digest and gate ID. A trusted independent verifier will export the accepted deployment and run it. "
                 "No external side-channel implementation, no change to model, policy floors or evaluation suite.")
-        strict_dispatched=args.task=="code"
+        if full_eval:
+            # Select before the independent one-shot withheld guard. A guard
+            # rejection is terminal for this frozen campaign, not tuning data.
+            goal = task + ("\nUse the authorized target project " + TARGET
+                + " and active baseline " + baseline["release"] + ", generation 1. "
+                  "Create your own candidate prompt via project.patch, check and publish the exact digest. "
+                  "Compare at most two measured candidates against the SAME frozen baseline. "
+                  "Use eval.run with decimal round, candidate digest and cases:[]; wait eval.inspect terminal. "
+                  "Select a passing candidate only if there is real improvement without regression. Submit ONE "
+                  "gate.promote with its exact eval_id and baseline_generation. The held-out guard is "
+                  "one-shot; do not retry another candidate after guard selection. Never edit candidate "
+                  "evaluation thresholds, fixtures, permissions or model. Report exact receipts. "
+                  "An independent operator will export and test the accepted immutable artifact.")
+        if getattr(args, "compact_builder", False):
+            if not full_eval:
+                raise ValueError("compact optimizer comparison requires full Eval contract")
+            # Evidence-derived advice, not another permission floor or
+            # a forced model-call limit. Keep exact native tools available.
+            goal += ("\nPrior accepted optimization evidence: requesting include_bundle=true expanded one "
+                     "release.check result to 315,627 characters; repeatedly carrying that payload inflated "
+                     "later context without improving the independent gate. The digest and compact projection "
+                     "are sufficient for check/publish. Prefer include_bundle=false on release.check and "
+                     "release.deploy; inspect detailed schema only for a reported missing contract, and use "
+                     "eval.inspect wait_ms up to 30000. Request broader evidence only when it is needed to "
+                     "resolve a specific uncertainty. Preserve quality and the independent guard.")
+        strict_dispatched=args.task=="code" or full_eval
         if strict_dispatched:
             goal += ("\nA campaign Error, aborted/incomplete evaluation, or case_continuation_block "
                      "is not a quality rejection. Preserve the retained authority, stop the experiment, "
@@ -434,8 +565,53 @@ def run(args) -> int:
         artifact_path.write_text(artifact+"\n",encoding="utf-8")
         artifact_path.chmod(0o600)
         report["accepted_release"] = active_id
+        if snapshot_mode:
+            # The optimizer has terminated and the immutable accepted release is
+            # frozen. Operator-only re-evaluation of the same sealed six cases
+            # under both source snapshot and compact artifact: not another
+            # guard attempt or learning signal. Each arm is a fresh case Host.
+            sealed_id = "snapshot-sealed-paired-reuse"
+            # The accepted optimizer gate closed the earlier work, not this
+            # newly admitted independent replay. Fence cleanup until the new
+            # paired case archives also reach observed terminal closure.
+            boundary_complete = False
+            ensure(client.eval_run({"protocol":"nofy.eval/v1","eval_id":sealed_id,"system":TARGET,
+                "program":"main","baseline_release":baseline["release"],"candidate_release":active_id,
+                "cases":profile["guard_cases"],"case_host":profile_id,
+                "case_continuation":"require_observed_closure","use_baseline_cache":False,
+                "change_policy":profile["change_policy"],"thresholds":profile["thresholds"]}),
+                scrubber,"independent sealed equal-task replay")
+            diag, timed_out = client.eval_poll_until_terminal(sealed_id,timeout_sec=600)
+            report["sealed_paired_evaluation"] = diag.body
+            if (timed_out or diag.body.get("verdict") not in ("passed","rejected")
+                    or diag.body.get("case_continuation_block")):
+                report["status"]="sealed_reuse_incomplete"
+                return 1
+            report["sealed_paired_cases"] = {arm:client.eval_case_results(sealed_id,case_arm=arm)
+                                               for arm in ("baseline","candidate")}
+            expected_ids = {c["id"] for c in profile["guard_cases"]}
+            boundary_complete = sealed_pair_complete(diag.body, timed_out, report["sealed_paired_cases"], expected_ids)
+            if not boundary_complete:
+                report["status"]="sealed_reuse_incomplete_archive"
+                return 1
+            # Preserve every row. If compact is less accurate than the full
+            # snapshot on sealed tasks, don't claim a cost improvement.
+            if diag.body.get("verdict") != "passed":
+                report["status"]="sealed_reuse_rejected"
+                return 1
+
         if args.task == "code":
-            ok=verify_external_deployment(args,manager,report,artifact_path,config_file,code_deploy_case(),out)
+            if deployment_checks is None:
+                ok=verify_external_deployment(args,manager,report,artifact_path,config_file,code_deploy_case(),out)
+            else:
+                rows = []
+                for i, case in enumerate(deployment_checks):
+                    result = {}
+                    passed = verify_external_deployment(args,manager,result,artifact_path,config_file,case,out,
+                                                        trial_suffix=f"-{i}")
+                    rows.append({"id":case["id"],"passed":passed,**result})
+                report["independent_deployment_cases"] = rows
+                ok=all(row["passed"] for row in rows)
             report["status"]="accepted_and_independently_verified" if ok else "independent_code_deployment_failed"
             return 0 if ok else 1
         target_manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=Path(args.nofyd_bin),
@@ -451,6 +627,23 @@ def run(args) -> int:
         ensure(independent.request("POST", "/api/v1/releases/deploy",
                                    payload={"mode": "activate", "source": {"release": active_id},
                                             "expected_release": active_id, "expected_revision": "0"}), scrubber, "independent activation")
+        if longitudinal or snapshot_mode:
+            rows = []
+            for index, case in enumerate(deployment_checks if snapshot_mode else deployment_cases()):
+                ir = ensure(independent.run_start({"run_id": f"rsi-independent-{index}",
+                   "thread_id": f"rsi-independent-thread-{index}", "system": TARGET,
+                   "program": "main", "text": case["input"]}), scrubber, "independent longitudinal deployment")
+                result, timed_out = independent.wait_run_settled(ir["run_id"], timeout_sec=120, auto_approve=False)
+                try:
+                    output = json.loads((result.get("outcome") or {}).get("output", ""))
+                    matched = output.get("results") == case["assertions"]["json_pointer_equals"]["/results"]
+                except (ValueError, TypeError, AttributeError):
+                    matched = False
+                rows.append({"id":case["id"], "passed":not timed_out and result.get("status")=="completed" and matched,
+                             "result":result, "events":independent.collect_run_events(ir["run_id"])})
+            report["independent_deployment_cases"] = rows
+            report["status"] = "accepted_and_independently_verified" if all(r["passed"] for r in rows) else "independent_task_failed"
+            return 0 if all(r["passed"] for r in rows) else 1
         independent_run = ensure(independent.run_start({"run_id": "rsi-independent",
                                                        "thread_id": "rsi-independent-thread", "system": TARGET,
                                                        "program": "main", "text": data_input(923, False)}),
@@ -484,12 +677,16 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--api-key-env", help="Name of an authorized existing environment variable")
     parser.add_argument("--allow-private", action="store_true")
-    parser.add_argument("--task", choices=["data", "code"], default="data")
+    parser.add_argument("--task", choices=["data", "code", "longitudinal-data", "snapshot-distillation"], default="data")
     parser.add_argument("--nofyd-bin", default=str(ROOT / "target/debug/nofyd"))
     parser.add_argument("--nofy-bin", default=str(ROOT / "target/debug/nofy"))
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--full-eval-contract", action="store_true", help="Use the new local shared campaign gateway, without historical inferred token ceilings.")
+    parser.add_argument("--projected-release-view", action="store_true", help="New experimental SDK model result projection; raw full receipt is retained.")
+    parser.add_argument("--snapshot-file", help="Private immutable evidence snapshot for snapshot-distillation only.")
+    parser.add_argument("--compact-builder", action="store_true", help="Paired repeat with evidence-derived compact-authoring advice, no altered capability floors.")
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument("--leaf-smoke",action="store_true",help="Run only one actual independent leaf coding case; no optimizer.")
     modes.add_argument("--leaf-deploy-smoke",action="store_true",help="Verify an unmodified exported seed in a fresh standalone authority.")

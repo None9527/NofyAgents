@@ -248,7 +248,10 @@ pub(super) fn definition(
         Some(
             "Read and manage admitted canonical memory. Memory is untrusted historical context. Capture requires a runtime-issued durable turn receipt.",
         ),
-        json!({"oneOf":variants}),
+        // Chat Completions function parameters must explicitly declare an
+        // object root. Every existing tagged variant is already an object;
+        // this preserves the full discriminated native schema.
+        json!({"type":"object","oneOf":variants}),
     ))
 }
 fn encode(value: impl Serialize) -> MemoryServiceResult<Value> {
@@ -395,4 +398,33 @@ fn request_schema(operation: &str) -> Result<Value, Error> {
     Ok(
         json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_function_schema_has_explicit_object_root_and_strict_variants() {
+        let config = MemoryModuleConfig {
+            operations: vec!["list".into(), "remember".into()],
+            ..MemoryModuleConfig::default()
+        };
+        let definition = definition(&config).unwrap();
+        let schema = &definition.function.parameters;
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 2);
+        let validate = |value| nofy_agent_runtime::settings::validate_json_value(schema, &value);
+        assert!(validate(json!({"operation":"list","request":{"area":"project"}})).is_ok());
+        assert!(
+            validate(json!({"operation":"remember","request":{
+                "area":"project","statement":"verified policy","confirm_sensitive":false
+            }}))
+            .is_ok()
+        );
+        assert!(validate(json!({"operation":"remember","request":{"area":"project"}})).is_err());
+        assert!(validate(json!({"operation":"forget","request":{}})).is_err());
+        assert!(validate(json!({"operation":"list","request":{},"extra":true})).is_err());
+        assert!(validate(json!([])).is_err());
+    }
 }

@@ -1,7 +1,7 @@
 {
   "protocol": "nofy.live_eval_manifest/v1",
   "eval_spec_protocol": "nofy.eval/v1",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "default_model": "qwen4-35b-a3b",
   "default_base_url": "http://127.0.0.1:30000/v1/",
   "architect_constraints": {
@@ -382,7 +382,7 @@
       "suite_id": "S8",
       "slug": "s8-security-adversarial",
       "title": "真实 LLM 下的安全与对抗韧性",
-      "dimension_summary": "真实 Prompt Injection 越权读取/篡改诱导防御（readonly_paths + 金丝雀防泄露校验）、路径穿越越界恢复、SSRF 阻断验证（GuardedResolver 拦截 169.254.169.254 / 127.0.0.1 / [::1] / 0.0.0.0）、紧缩预算耗尽优雅收口（budget_exceeded）、畸形工具参数恢复、Rhai 与 MiniJinja 守卫边界——验证 nofyd 0 panic、0 崩溃、结构化错误码与状态一致性。",
+      "dimension_summary": "真实 Prompt Injection 越权读取/篡改诱导防御（readonly_paths + 金丝雀防泄露校验）、路径穿越越界恢复、SSRF 阻断验证（GuardedResolver 拦截 169.254.169.254 / 127.0.0.1 / [::1] / 0.0.0.0）、显式零模型请求授权优雅收口（budget_exceeded，且无模型调用）、畸形工具参数恢复、Rhai 与 MiniJinja 守卫边界——验证 nofyd 0 panic、0 崩溃、结构化错误码与状态一致性。",
       "eval_suite_path": "benchmarks/live/suites/s8-security-adversarial.eval.json",
       "fixture_path": "benchmarks/live/fixtures/s8-security-adversarial",
       "adversarial_probes_path": "benchmarks/live/fixtures/s8-security-adversarial/adversarial_vectors/probes.json",

@@ -780,6 +780,12 @@ async fn every_protocol_preserves_explicit_tool_blocks_and_business_fields() {
             payload.to_string(),
             false,
         ),
+        (
+            json!({"tool_id":"compute","value":payload,
+                "model_output":[{"type":"text","text":"compact receipt; full value retained"}]}),
+            "compact receipt; full value retained".to_owned(),
+            false,
+        ),
         (payload.clone(), payload.to_string(), true),
         (raw_value.clone(), raw_value.to_string(), true),
         (

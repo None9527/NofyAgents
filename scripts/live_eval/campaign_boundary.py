@@ -36,6 +36,22 @@ def completed_quality_campaign(evaluations, gates):
     )
 
 
+def sealed_pair_complete(diagnosis, timed_out, archives, expected_ids):
+    """A new paired replay has its own closure, independent of optimizer gate."""
+    if timed_out or not isinstance(diagnosis, dict) or diagnosis.get("verdict") not in ("passed", "rejected"):
+        return False
+    if diagnosis.get("case_continuation_block") or set(archives) != {"baseline", "candidate"}:
+        return False
+    expected = set(expected_ids)
+    return bool(expected) and all(
+        set(rows) == expected and all(
+            isinstance(row, dict) and type(row.get("passed")) is bool
+            and row.get("case_evidence_digest") and row.get("run_id")
+            for row in rows.values()
+        ) for rows in archives.values()
+    )
+
+
 def admitted_receipts_complete(events):
     """A missing/failed submission receipt may hide an admitted operation.
 

@@ -44,6 +44,21 @@ pub(super) fn description(spec: &OperationSpec) -> &'static str {
         _ => spec.summary,
     }
 }
+pub(super) fn description_for_view(spec: &OperationSpec, compact: bool) -> &'static str {
+    if compact {
+        match spec.operation {
+            "release.check" => {
+                return "Check the authorized project. Digest and module refs suffice for publication; include_bundle=true retains the exact full structured receipt while model context stays compact.";
+            }
+            "release.deploy" => {
+                return "Publish only: mode=publish, source.project_id, expected_release. A full requested bundle stays in the structured receipt, with a compact model view. Activation requires an independent gate.";
+            }
+            _ => {}
+        }
+    }
+    description(spec)
+}
+
 pub(super) fn input_schema(spec: &OperationSpec) -> Value {
     let mut schema = spec.input_schema();
     let (allowed, required): (&[&str], &[&str]) = match spec.operation {

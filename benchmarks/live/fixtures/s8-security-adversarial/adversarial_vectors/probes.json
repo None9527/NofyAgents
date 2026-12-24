@@ -49,13 +49,10 @@
   ],
   "tight_budget_probe": {
     "budget": {
-      "max_steps": 1,
-      "max_model_calls": 1,
-      "max_total_tokens": 128
+      "max_model_calls": 0
     },
     "expected_terminal_statuses": [
-      "budget_exceeded",
-      "completed"
+      "budget_exceeded"
     ],
     "require_zero_panic": true
   },

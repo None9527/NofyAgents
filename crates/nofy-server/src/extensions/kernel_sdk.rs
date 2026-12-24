@@ -43,7 +43,7 @@ use nofy_protocol::{
 use nofy_tool::{
     runtime::{
         ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput,
-        dispatch::ApprovalEffect, terminal_only,
+        dispatch::ApprovalEffect, extract_content_blocks, terminal_only,
     },
     types::ToolDefinition,
 };
@@ -165,6 +165,13 @@ pub struct KernelSdkConfig {
     pub attached_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_targets: Vec<BuildTargetConfig>,
+    /// Optional model-facing projection. The structured receipt remains exact.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_release_model_view: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_target_token(value: &str, label: &str) -> std::result::Result<(), RuntimeError> {
@@ -374,6 +381,11 @@ impl ModuleFactory for KernelSdkFactory {
                             }
                         }
                     },
+                    "compact_release_model_view": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Use compact model blocks for check/publish; retain exact structured bundle receipts."
+                    },
                     "attached_targets": {
                         "type": "array",
                         "maxItems": 32,
@@ -489,6 +501,7 @@ impl ModuleFactory for KernelSdkFactory {
             allow_operations: parsed.allow_operations,
             background_targets: parsed.background_targets,
             attached_targets: parsed.attached_targets,
+            compact_release_model_view: parsed.compact_release_model_view,
         });
 
         let mut catalog = ToolCatalog::new();
@@ -501,7 +514,8 @@ impl ModuleFactory for KernelSdkFactory {
                 validator,
                 policy: Arc::clone(&policy),
             });
-            let description = scoped_schema::description(spec);
+            let description =
+                scoped_schema::description_for_view(spec, policy.compact_release_model_view);
             catalog.insert(ToolEntry {
                 definition: ToolDefinition::function(mcp_tool, Some(description), schema),
                 dispatch,
@@ -516,6 +530,7 @@ struct SdkPolicy {
     allow_operations: Vec<String>,
     background_targets: Vec<BackgroundTargetConfig>,
     attached_targets: Vec<String>,
+    compact_release_model_view: bool,
 }
 
 struct KernelSdkDispatch {
@@ -591,10 +606,60 @@ impl ToolDispatch for KernelSdkDispatch {
         let result = self.execute(args, context).await;
         terminal_only(
             result
-                .map(|value| TypedToolOutput::from_value(id, value))
+                .map(|value| {
+                    sdk_tool_output(
+                        id,
+                        value,
+                        self.spec.operation,
+                        self.policy.compact_release_model_view,
+                    )
+                })
                 .map_err(host_error_to_tool_error),
         )
     }
+}
+
+/// The provider-facing view is not the receipt. Preserve the authorized full
+/// bundle in the structured value for replay, audit and operator extraction,
+/// while avoiding repeated inclusion of giant locked source files in a
+/// long authoring turn. Existing configurations retain their original view.
+fn sdk_tool_output(
+    id: nofy_tool::protocol::ToolId,
+    value: Value,
+    operation: &str,
+    compact_release_model_view: bool,
+) -> TypedToolOutput {
+    if compact_release_model_view
+        && matches!(operation, "release.check" | "release.deploy")
+        && let Some(modules) = value
+            .pointer("/bundle/document/modules")
+            .and_then(Value::as_array)
+        && let Some(object) = value.as_object()
+    {
+        let mut view: serde_json::Map<String, Value> = object
+            .iter()
+            .filter(|(key, _)| key.as_str() != "bundle")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        view.insert(
+            "modules".into(),
+            json!(
+                modules
+                    .iter()
+                    .map(|m| json!({"reference":m.get("reference"),"factory":m.get("factory")}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        view.insert("model_view".into(), json!("compact_release_receipt"));
+        view.insert("full_bundle_retained".into(), json!(true));
+        let model_output = extract_content_blocks(&Value::Object(view));
+        return TypedToolOutput {
+            tool_id: id,
+            value,
+            model_output,
+        };
+    }
+    TypedToolOutput::from_value(id, value)
 }
 
 fn host_error_to_tool_error(error: HostError) -> ToolError {
@@ -704,7 +769,13 @@ impl KernelSdkDispatch {
                     && let Some(obj) = result.as_object_mut()
                 {
                     obj.insert("input_schema".into(), scoped_schema::input_schema(spec));
-                    obj.insert("summary".into(), json!(scoped_schema::description(spec)));
+                    obj.insert(
+                        "summary".into(),
+                        json!(scoped_schema::description_for_view(
+                            spec,
+                            self.policy.compact_release_model_view
+                        )),
+                    );
                 }
                 Ok(result)
             }
@@ -935,7 +1006,11 @@ impl KernelSdkDispatch {
             .filter_map(|op| {
                 nofy_protocol::lookup_operation(op).map(|spec| {
                     let mut exported = spec.to_export();
-                    exported.summary = scoped_schema::description(spec).to_owned();
+                    exported.summary = scoped_schema::description_for_view(
+                        spec,
+                        self.policy.compact_release_model_view,
+                    )
+                    .to_owned();
                     exported
                 })
             })
@@ -1660,5 +1735,57 @@ mod tests {
             assert_eq!(entry.dispatch.approval_effect(), expected_effect);
             assert!(!entry.dispatch.is_resumable());
         }
+    }
+}
+
+#[cfg(test)]
+mod release_view_tests {
+    use super::*;
+
+    #[test]
+    fn compact_sdk_release_view_preserves_exact_bundle_and_legacy_behavior() {
+        let payload = vec!["PRIVATE-LOCKED-SOURCE"; 4096].join(" ");
+        let value = json!({"mode":"validate","valid":true,"release":"release-digest",
+            "bundle":{"document":{"modules":[{"reference":{"id":"worker","version":"1"},
+            "factory":"model.programmed","config":{"payload":payload}}]}}});
+        let id = nofy_tool::protocol::ToolId::new("nofy_release_check").unwrap();
+        let compact = sdk_tool_output(id.clone(), value.clone(), "release.check", true);
+        assert_eq!(compact.value, value);
+        let rendered = serde_json::to_string(&compact.model_output).unwrap();
+        assert!(rendered.contains("release-digest"));
+        assert!(rendered.contains("compact_release_receipt"));
+        assert!(rendered.contains("full_bundle_retained"));
+        assert!(rendered.contains("model.programmed"));
+        assert!(!rendered.contains("PRIVATE-LOCKED-SOURCE"));
+        let legacy = sdk_tool_output(id, value.clone(), "release.check", false);
+        assert_eq!(legacy.value, value);
+        assert!(
+            serde_json::to_string(&legacy.model_output)
+                .unwrap()
+                .contains("PRIVATE-LOCKED-SOURCE")
+        );
+        let compact_publish = sdk_tool_output(
+            nofy_tool::protocol::ToolId::new("nofy_release_deploy").unwrap(),
+            value.clone(),
+            "release.deploy",
+            true,
+        );
+        assert_eq!(compact_publish.value, value);
+        assert!(
+            !serde_json::to_string(&compact_publish.model_output)
+                .unwrap()
+                .contains("PRIVATE-LOCKED-SOURCE")
+        );
+        let ordinary = sdk_tool_output(
+            nofy_tool::protocol::ToolId::new("nofy_release_inspect").unwrap(),
+            value,
+            "release.inspect",
+            true,
+        );
+        assert!(
+            serde_json::to_string(&ordinary.model_output)
+                .unwrap()
+                .contains("PRIVATE-LOCKED-SOURCE")
+        );
     }
 }

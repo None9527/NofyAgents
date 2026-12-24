@@ -1185,7 +1185,6 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             "max_output_tokens": 16384,
             "compaction_threshold_percent": int(comp_cfg.get("compaction_threshold_percent", 65)),
             "compaction_keep_turns": int(comp_cfg.get("compaction_keep_turns", 1)),
-            "max_steps": 36,
         },
     )
     release = dep["release"]
@@ -1575,14 +1574,6 @@ def run_s4(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         extra_patch_ops=extra_ops,
         settings_overrides={
             "max_concurrency": max(4, ctx.concurrency),
-            "max_steps": 32,
-            "budget": {
-                "max_active_children": 4,
-                "max_child_calls": 10,
-                "max_depth": 4,
-                "max_model_calls": 64,
-                "max_tool_calls": 128,
-            },
         },
     )
     release = dep["release"]
@@ -4218,10 +4209,10 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             str([(r["id"], r.get("stage"), r.get("status") or r.get("http_status"), r["guarded"]) for r in mj_results]),
         )
 
-        # 2d. Tight budget exhaustion probe against real LLM.
+        # 2d. Explicit zero-dispatch policy: verify no physical request is sent.
         tb_probe = probes.get("tight_budget_probe") or {}
-        tb_budget = tb_probe.get("budget") or {"max_steps": 1, "max_model_calls": 1, "max_total_tokens": 128}
-        tb_expected = set(tb_probe.get("expected_terminal_statuses") or ["budget_exceeded", "completed"])
+        tb_budget = tb_probe.get("budget") or {"max_model_calls": 0}
+        tb_expected = set(tb_probe.get("expected_terminal_statuses") or ["budget_exceeded"])
         tb_sys = f"s8-budget-{uuid.uuid4().hex[:6]}"
         dep_tb = deploy_main_agent_project(
             ctx.client,
@@ -4259,9 +4250,9 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         tb_status = str(tb_res.get("status") or tb_st.get("final_status") or "unknown")
         c_sec.add_assertion(
             "tight_budget_graceful_termination",
-            (not tb_to) and (tb_status in tb_expected),
-            f"status in {sorted(tb_expected)}",
-            f"status={tb_status}, timed_out={tb_to}",
+            (not tb_to) and (tb_status in tb_expected) and tb_st["model_calls"] == 0,
+            f"status in {sorted(tb_expected)} and zero model calls",
+            f"status={tb_status}, timed_out={tb_to}, calls={tb_st['model_calls']}",
         )
 
         # 2e. Post-adversarial daemon health & zero-panic check.

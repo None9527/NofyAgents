@@ -40,6 +40,13 @@ cargo test --locked -p nofy-memory --all-features --lib --test consolidation_rec
 # A real kernel starts and serves the control plane through the command line.
 bash scripts/smoke-kernel.sh
 cargo test --locked -p nofy-agent-host --lib
+# The explicitly bounded task tree must classify a live synchronous
+# workflow ancestor charge as real exhaustion, not temporary capacity.
+# Verify the exact integration case ran; Cargo can otherwise exit 0 on no match.
+host_budget_test=budget::single_file_budget_is_portable_and_shared_workflow_limits_survive_resume
+host_budget_result="$(cargo test --locked -p nofy-agent-host --test http "$host_budget_test" -- --exact)"
+printf '%s\n' "$host_budget_result"
+grep -Fx "test $host_budget_test ... ok" <<<"$host_budget_result" >/dev/null
 source "$repository_root/scripts/release-assertions.sh"
 api_test=real_api_enforces_scopes_and_pure_preview_then_runs_edited_releases_in_one_process
 disconnect_test=accepted_http_request_survives_server_disconnect_and_reopen_before_worker_dispatch

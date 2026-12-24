@@ -1771,6 +1771,11 @@ impl Model for CandidateScriptModel {
             return Ok(run_evolution_script(&request));
         }
         let project = json!({"project_id":"candidate"});
+        let projected = request.messages.iter().any(|message| {
+            matches!(
+                message, Message::User { content } if content == "build projected"
+            )
+        });
         let first = tool_result(&request, "check1")
             .map(|v| unwrap_tool_ok(&v)["release"].clone())
             .unwrap_or(Value::Null);
@@ -1807,7 +1812,7 @@ impl Model for CandidateScriptModel {
             (
                 "check2",
                 "nofy_release_check",
-                json!({"mode":"plan","source":project}),
+                json!({"mode":"plan","source":project,"include_bundle":projected}),
             ),
             (
                 "activate",
@@ -1817,7 +1822,7 @@ impl Model for CandidateScriptModel {
             (
                 "publish",
                 "nofy_release_deploy",
-                json!({"mode":"publish","source":project,"expected_release":second}),
+                json!({"mode":"publish","source":project,"expected_release":second,"include_bundle":projected}),
             ),
             (
                 "publish_again",
@@ -1863,6 +1868,15 @@ impl ModuleFactory for CandidateScriptFactory {
 
 #[tokio::test]
 async fn in_process_candidate_authoring_preserves_checked_identity_and_activation_boundary() {
+    verify_candidate_authoring(false).await;
+}
+
+#[tokio::test]
+async fn compact_release_view_keeps_exact_receipt_through_agent_execution() {
+    verify_candidate_authoring(true).await;
+}
+
+async fn verify_candidate_authoring(projected: bool) {
     use nofy_agent_runtime::system::{SystemDocument, content_digest};
     let dir = private_tempdir();
     let evidence = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1919,6 +1933,7 @@ async fn in_process_candidate_authoring_preserves_checked_identity_and_activatio
         {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"Build a candidate."}},
         {"reference":r("sdk"),"factory":"tool.kernel_sdk","config":{
             "allow_operations":["project.create","project.patch","project.list","release.check","release.deploy"],
+            "compact_release_model_view":projected,
             "build_targets":[{"project_id":"candidate","system":"candidate","mutable_factories":["prompt.static"],"pinned_module_digests":[pin]}]
         }}
     ],"programs":{"main":{"kind":"agent","definition":{"name":"main","model":r("model"),"prompt":r("prompt"),"tool_packs":[r("sdk")],"settings":{"max_steps":32}}}}});
@@ -1930,7 +1945,7 @@ async fn in_process_candidate_authoring_preserves_checked_identity_and_activatio
     )
     .await;
     assert_eq!(status, 200, "{deployed}");
-    let (status, launched)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"builder-run","thread_id":"builder-thread","system":"builder","program":"main","text":"build"})).await;
+    let (status, launched)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"builder-run","thread_id":"builder-thread","system":"builder","program":"main","text":if projected {"build projected"} else {"build"}})).await;
     assert!(matches!(status, 200 | 202), "{launched}");
     let result = wait_run_result(&server, "builder-run").await;
     assert_eq!(result["status"], "completed", "{result}");
@@ -1951,6 +1966,22 @@ async fn in_process_candidate_authoring_preserves_checked_identity_and_activatio
         }
         assert!(unwrap_tool_ok(&results["check1"]).get("bundle").is_none());
         assert!(unwrap_tool_ok(&results["check1"])["modules"].is_array());
+        if projected {
+            for id in ["check2", "publish"] {
+                let value = unwrap_tool_ok(&results[id]);
+                assert!(
+                    value["bundle"]["document"]["modules"].is_array(),
+                    "{id}: full receipt missing"
+                );
+                let model_view = serde_json::to_string(&results[id]["model_output"]).unwrap();
+                assert!(model_view.contains("compact_release_receipt"));
+                assert!(model_view.contains("full_bundle_retained"));
+                assert!(
+                    !model_view.contains("improved candidate"),
+                    "{id}: raw source entered model view"
+                );
+            }
+        }
         let first = unwrap_tool_ok(&results["check1"])["release"].clone();
         let second = unwrap_tool_ok(&results["check2"])["release"].clone();
         assert!(first.is_string() && second.is_string(), "{results:?}");

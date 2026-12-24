@@ -198,8 +198,16 @@ class ExternalAgentDeterministicE2ETest(unittest.TestCase):
     """Run the full 6-capability Zero-Omni driver in offline deterministic mode."""
 
     def test_deterministic_zero_omni_six_capabilities(self) -> None:
+        # Respect the same Cargo target directory as the preceding native
+        # build, including shared target directories for isolated worktrees.
+        target = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+        if not target.is_absolute():
+            target = REPO_ROOT / target
+        suffix = ".exe" if sys.platform == "win32" else ""
         proc = subprocess.run(
-            [sys.executable, str(DRIVER_PATH), "--mode", "deterministic"],
+            [sys.executable, str(DRIVER_PATH), "--mode", "deterministic",
+             "--nofyd-bin", str(target / "debug" / ("nofyd" + suffix)),
+             "--nofy-bin", str(target / "debug" / ("nofy" + suffix))],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,

@@ -871,8 +871,8 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertEqual(settings["workspace_environment"]["executable"], "/usr/bin/python3")
         self.assertEqual(settings["command_environment"]["env"]["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertEqual(settings["model_settings"]["max_output_tokens"], 12288)
-        self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 12288)
-        self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
+        self.assertNotIn("endpoint_limits", conn)
+        self.assertIsNone(settings["max_steps"])
 
         # Explicit opt-in / opt-out for connection.allow_private_networks & model_retry & command_environment.
         priv_on = build_main_agent_settings(
@@ -907,8 +907,16 @@ class TestOmniConfigBuilder(unittest.TestCase):
             max_output_tokens=16384,
         )
         self.assertEqual(compact["model_settings"]["max_output_tokens"], 16384)
-        self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 16384)
-        self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
+        self.assertNotIn("endpoint_limits", compact["connection"])
+        self.assertIsNone(compact["max_steps"])
+        explicit = build_main_agent_settings(
+            system_name="explicit-bounded", base_url="http://127.0.0.1:30000/v1",
+            model="verified-model", workspace_enabled=False, command_enabled=False,
+            endpoint_limits={"max_input_tokens": 8192, "max_output_tokens": 4096},
+            max_steps=12)
+        self.assertEqual(explicit["connection"]["endpoint_limits"]["verified-model"],
+                         {"max_input_tokens": 8192, "max_output_tokens": 4096})
+        self.assertEqual(explicit["max_steps"], 12)
 
         cloud = build_main_agent_settings(
             system_name="omni-cloud",

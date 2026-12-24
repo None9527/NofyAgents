@@ -72,7 +72,8 @@ def build_main_agent_settings(
     context_window: int = 262144,
     workspace_enabled: bool = True,
     command_enabled: bool = True,
-    max_steps: int = 32,
+    max_steps: int | None = None,
+    endpoint_limits: dict[str, int] | None = None,
     budget: dict[str, Any] | None = None,
     model_retry: dict[str, Any] | None = None,
     allowed_tools: list[str] | None = None,
@@ -90,24 +91,24 @@ def build_main_agent_settings(
     norm_url = normalize_base_url(base_url)
     parsed = urllib.parse.urlparse(norm_url)
 
-    # `context_window` controls compaction thresholds (e.g. S3 uses 10240 to trigger compaction),
-    # whereas `endpoint_limits.max_input_tokens` reflects the physical model endpoint's input limit.
-    # Never clamp `max_output_tokens` down to `context_window // 2`, or reasoning models truncate mid-thought.
-    endpoint_max_input = max(262144, int(context_window))
-    effective_max_output = min(int(max_output_tokens), max(4096, endpoint_max_input // 2))
+    # Desired context/output settings are not a provider guarantee.
+    # Only the operator can supply verified physical endpoint limits.
+    effective_max_output = int(max_output_tokens)
+    if effective_max_output <= 0:
+        raise ValueError("max_output_tokens must be positive")
     conn: dict[str, Any] = {
         "base_url": norm_url,
         "models": [model],
-        "endpoint_limits": {
-            model: {
-                "max_input_tokens": endpoint_max_input,
-                "max_output_tokens": effective_max_output,
-            }
-        },
         "max_concurrency": max(1, min(32, int(max_concurrency))),
         "timeout_ms": 120000,
         "idle_timeout_ms": 60000,
     }
+    if endpoint_limits is not None:
+        if set(endpoint_limits) != {"max_input_tokens", "max_output_tokens"} or any(
+            type(value) is not int or value <= 0 for value in endpoint_limits.values()
+        ):
+            raise ValueError("endpoint_limits must be explicit positive physical maxima")
+        conn["endpoint_limits"] = {model: dict(endpoint_limits)}
     if parsed.scheme == "http":
         conn["allow_insecure_http"] = True
     if allow_private_networks is not None:
