@@ -493,9 +493,9 @@ local HTTP provider, rejects non-dry numeric-v2, and challenges every frozen
 artifact with byte tampering and a symlink substitution. This verifies
 preparation and integrity wiring, not live-model quality or cost.
 
-#### Exact execution rehearsal (synthetic only)
+#### Exact execution rehearsal (synthetic lane)
 
-The separate operator command consumes an already prepared numeric-v2 plan,
+The separate synthetic operator command consumes an already prepared numeric-v2 or numeric-v3-mirrored plan,
 not a regenerated graph:
 
 ```sh
@@ -558,3 +558,74 @@ replay. No existing retained live pilot is accessed.
 The Linux Eval-storage CI job explicitly runs the native scripted topology
 acceptance after building the actual daemon, helper and CLI; the generic
 Python unit suite alone does not count as native execution coverage.
+
+
+#### Explicitly approved live campaign (operator lane)
+
+The live lane uses the new numeric-v3-mirrored preregistration (single,
+serial, parallel on the first case; parallel, serial, single on the second).
+This reverses every pairwise order once without increasing the number of
+slots. It does not eliminate provider queue/cache carryover, balance every
+ordinal position, or establish generality from two training cases. The old
+numeric-v2 plan and digest remain valid as synthetic inspection material.
+
+Prepare the locked releases with `run-topology-live.py --study
+numeric-v3-mirrored --dry-run`, the intended HTTPS endpoint, model and a
+credential reference. For preparation only, use a non-secret placeholder
+environment value; the actual credential is not required for publication.
+Do not give the authoring daemon the real secret. The frozen release binds
+the provider URL, model, credential reference and strict native request
+limits, not a credential value.
+
+After explicit operator approval of the bounded experiment, create a
+separate owner-private authorization directory with an owner-private
+`authorization.json` containing the following exact fields:
+
+- `schema`: `nofy.live-topology-authorization/v1`
+- `approval_reference`: an operator-specific decision reference
+- `plan_digest`: the canonical digest of the newly prepared mirrored plan
+- `budget`: the exact preregistered budget object (6 training, at most 2
+  held-out executions, max 16 physical calls/100000 native total-token
+  reservations per case, 128 calls/800000 reservations for the campaign,
+  zero authoring calls)
+- `activation`: false
+
+Use the approved private environment variables
+`NOFY_RSI_LIVE_BASE_URL`, `NOFY_RSI_LIVE_MODEL`,
+`NOFY_RSI_LIVE_API_KEY`. Never place the key in an artifact or command-line
+argument. The live CLI requires an affirmative entry point and the exact
+matching authorization:
+
+```sh
+python3 scripts/run-topology-approved-live.py --approved-live \
+  --plan-dir /private/prepared --plan-digest EXPECTED_CANONICAL_DIGEST \
+  --approval-dir /private/authorization --preflight-only
+python3 scripts/run-topology-approved-live.py --approved-live \
+  --plan-dir /private/prepared --plan-digest EXPECTED_CANONICAL_DIGEST \
+  --approval-dir /private/authorization --out-dir /private/fresh-execution
+```
+
+The static preflight does not dispatch or consume the authorization. The
+live path rejects the old rotation, any mismatch with the approved HTTPS
+provider/model, extra credentials, private-network allowance, remotely
+acquired runtime modules, and seeded/evolving agents. It snapshots and
+revalidates exact artifacts and performs native structural admission with a
+credential-free environment before writing the irreversible local execution
+intent into the separate authorization, source, execution and snapshot
+directories. An already consumed authorization refuses another execution
+even if the plan directory was copied; this is a local operator record,
+not a distributed one-shot service. Only the scoped Native Case Host
+credential variable is added to the dispatch environment. Raw diagnostics
+and fixtures remain in private directories; report output is scrubbed.
+The same strict native case classification, per-slot evidence, holdout
+gate, and no-activation rule apply. Native reservation caps constrain
+admission, not a third-party monetary invoice or proof of provider billing.
+A provider may expose cache usage separately; absent counters are unknown,
+not zero. Latency is reported, not independently sufficient for promotion.
+
+The opt-in offline integration verifies real locked-release preflight
+against a non-dispatched HTTPS listener, tests endpoint/model/key rejection,
+simulates an unknown first slot and proves the same authorization cannot
+execute a copied plan. The mirrored synthetic full campaign verifies
+native selection, exact case order, holdout and withholding paths without
+charging the real provider. Neither is real-model quality evidence.

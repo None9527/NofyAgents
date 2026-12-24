@@ -8,6 +8,7 @@ import stat
 
 from . import controlled_topology as control
 
+STUDIES = ("numeric-v2", "numeric-v3-mirrored")
 TRAIN = ("independent-telemetry", "coupled-billing")
 HOLDOUT = ("independent-shipping", "coupled-expiry")
 NUMERIC_CEILING = {"max_model_calls": 16, "max_total_tokens": 100000}
@@ -64,7 +65,14 @@ def artifact(out, name):
             json.loads(payload, object_pairs_hook=unique_object))
 
 
-def prepare(out, report, train, holds, write_json):
+def arm_order(study):
+    if study not in STUDIES:
+        raise ValueError("unsupported prepared study")
+    orders = (control.ARMS, control.ARMS[::-1]) if study == "numeric-v3-mirrored" else (control.order(0), control.order(1))
+    return {cid: list(order) for cid, order in zip(TRAIN, orders)}
+
+
+def prepare(out, report, train, holds, write_json, *, study="numeric-v2"):
     if [c["id"] for c in train] != list(TRAIN) or [c["id"] for c in holds] != list(HOLDOUT):
         raise ValueError("incorrect numeric study cohort")
     if report["budget_ceiling"] != BUDGET or report["activation"] is not None:
@@ -84,10 +92,10 @@ def prepare(out, report, train, holds, write_json):
     profile, data = artifact(out, "case-host-profile.json")
     if data["blueprint"]["native_budget_ceiling"] != NUMERIC_CEILING:
         raise ValueError("profile ceiling mismatch")
-    plan = {"schema": "nofy.topology-plan/v1", "study": "numeric-v2",
+    plan = {"schema": "nofy.topology-plan/v1", "study": study,
             "disposition": "prepared_only_no_execution_authority",
             "train": list(TRAIN), "holdout": list(HOLDOUT),
-            "arm_order": {cid: list(control.order(i)) for i, cid in enumerate(TRAIN)},
+            "arm_order": arm_order(study),
             "cases": cases, "arms": arms, "profile": {**profile, "identity": report["profile"]},
             "budget": BUDGET, "native_case_ceiling": NUMERIC_CEILING,
             "analyst_max_steps": 4, "writer_max_steps": 12, "gate": GATE}
@@ -99,10 +107,10 @@ def verify(out, expected_digest):
     _, plan = artifact(out, "topology-plan.json")
     if digest(plan) != expected_digest:
         raise ValueError("prepared plan digest mismatch")
-    if (plan["schema"] != "nofy.topology-plan/v1" or plan["study"] != "numeric-v2"
+    if (plan["schema"] != "nofy.topology-plan/v1" or plan["study"] not in STUDIES
             or plan["disposition"] != "prepared_only_no_execution_authority"
             or plan["train"] != list(TRAIN) or plan["holdout"] != list(HOLDOUT)
-            or plan["arm_order"] != {cid: list(control.order(i)) for i, cid in enumerate(TRAIN)}
+            or plan["arm_order"] != arm_order(plan["study"])
             or plan["budget"] != BUDGET or plan["native_case_ceiling"] != NUMERIC_CEILING
             or plan["gate"] != GATE or plan["analyst_max_steps"] != 4 or plan["writer_max_steps"] != 12):
         raise ValueError("prepared policy disagreement")

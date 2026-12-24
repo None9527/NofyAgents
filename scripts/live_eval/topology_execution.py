@@ -1,7 +1,8 @@
 """Trusted operator execution of one exact prepared numeric topology plan.
 
-This adapter is restricted to isolated, credential-free loopback simulations.
-It is not a paid-provider execution grant or a new Runtime execution loop.
+The synthetic lane is credential-free loopback only. The distinct live lane
+requires an exact prepared plan and one local operator authorization record.
+Neither lane is a new Runtime execution loop.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 
 from . import controlled_topology as control, topology_plan
 from .security import SecretScrubber
+from .omni import normalize_base_url
 
 MARKER = "execution-intent.json"
 # This is the fixed leaf coding registry, not an extensible provider policy.
@@ -99,6 +101,117 @@ def local_provider(snapshot, plan):
     return next(iter(urls))
 
 
+LIVE_REF = "RSI_LIVE_MODEL"
+LIVE_CHILD_ENV = "NOFY_CASE_SECRET_STRUCTURE_MODEL"
+LIVE_APPROVAL = "authorization.json"
+
+
+def live_provider(snapshot, plan, *, base_url, model):
+    """Allow only the exact approved HTTPS provider/model and native leaf grant."""
+    if plan["study"] != "numeric-v3-mirrored":
+        raise ValueError("live study requires mirrored preregistration")
+    url = normalize_base_url(base_url)
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.path.rstrip("/") != "/v1" or not model or model.strip() != model):
+        raise ValueError("approved live provider must use an exact HTTPS v1 endpoint")
+    _, profile = topology_plan.artifact(snapshot, plan["profile"]["file"])
+    if (profile.get("credential_authority") != "local"
+            or profile.get("credential_env") != {LIVE_REF: LIVE_CHILD_ENV}
+            or profile.get("seed_projects") or profile.get("evolution_profiles")):
+        raise ValueError("live profile requires exactly one scoped model credential")
+    for arm in control.ARMS:
+        _, deployment = topology_plan.artifact(snapshot, plan["arms"][arm]["file"])
+        if deployment.get("runtime_sources") != []:
+            raise ValueError("live execution forbids remote runtime acquisition")
+        doc = deployment["system"]["document"]
+        modules = doc["modules"]
+        if any(m["factory"] not in LEAF_FACTORIES for m in modules):
+            raise ValueError("live execution requires the frozen leaf coding registry")
+        if any(program.get("document", {}).get("modules") for program in doc["programs"].values()):
+            raise ValueError("unexpected inline fixture module")
+        connections = [m for m in modules if m["factory"] == "resource.model_connection"]
+        models = [m for m in modules if m["factory"] == "model.programmed"]
+        protocols = [m for m in modules if m["factory"] == "resource.model_protocol"]
+        if len(connections) != 1 or len(models) != 1 or len(protocols) != 1:
+            raise ValueError("live lane requires one connected model and protocol")
+        connection = connections[0]["config"]
+        expected = {"api_key_ref": LIVE_REF, "base_url": url, "models": [model],
+                    "endpoint_limits": {model: {"max_input_tokens": 16384, "max_output_tokens": 2048}},
+                    "max_concurrency": 2, "timeout_ms": 120000, "idle_timeout_ms": 60000,
+                    "allow_private_networks": False}
+        if connection != expected:
+            raise ValueError("live model endpoint, limits or credential mismatch")
+        if (models[0]["config"] != {"model": model}
+                or models[0]["dependencies"] != {"connection": connections[0]["reference"],
+                                                   "protocol": protocols[0]["reference"]}):
+            raise ValueError("programmed model does not bind the frozen provider")
+    return url
+
+
+def live_approval(path, plan_digest):
+    if path.is_symlink():
+        raise ValueError("authorization directory cannot be a symlink")
+    path = path.resolve(strict=True)
+    require_private_directory(path)
+    if os.path.lexists(path / MARKER):
+        raise ValueError("authorization already consumed; no retry")
+    file = path / LIVE_APPROVAL
+    st = file.lstat()
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+            or stat.S_IMODE(st.st_mode) & 0o077):
+        raise ValueError("authorization record must be owner-private")
+    _, record = topology_plan.artifact(path, LIVE_APPROVAL)
+    ref = record.get("approval_reference")
+    if (not isinstance(ref, str) or not ref.strip() or len(ref) > 256
+            or record != {"schema": "nofy.live-topology-authorization/v1",
+                          "approval_reference": ref, "plan_digest": plan_digest,
+                          "budget": topology_plan.BUDGET, "activation": False}):
+        raise ValueError("authorization must bind the exact digest and campaign ceiling")
+    return path, record
+
+
+def live_environment():
+    # Fixed names; no user-supplied environment variable reference and no proxies.
+    # The native local credential provider gets the single scoped key only.
+    key = os.environ.get("NOFY_RSI_LIVE_API_KEY", "")
+    url = os.environ.get("NOFY_RSI_LIVE_BASE_URL", "")
+    model = os.environ.get("NOFY_RSI_LIVE_MODEL", "")
+    if not key.strip() or key != key.strip() or not url or not model:
+        raise ValueError("missing approved live provider environment")
+    env = synthetic_environment()
+    env[LIVE_CHILD_ENV] = key
+    return env, url, model, key
+
+
+def validate_live_preflight(args):
+    """Static native admission, no authorization consumption and no case Host."""
+    if os.name != "posix":
+        raise ValueError("live prepared execution requires POSIX")
+    source = Path(args.plan_dir)
+    if source.is_symlink():
+        raise ValueError("prepared plan directory cannot be a symlink")
+    source = source.resolve(strict=True)
+    require_private_directory(source)
+    if os.path.lexists(source / MARKER):
+        raise ValueError("prepared directory already consumed")
+    plan = topology_plan.verify(source, args.plan_digest)
+    live_approval(Path(args.approval_dir), args.plan_digest)
+    _, url, model, key = live_environment()
+    live_provider(source, plan, base_url=url, model=model)
+    reject_key_in_artifacts(source, plan, key)
+    native_preflight(str(Path(args.nofyd_bin).resolve(strict=True)), source, plan, synthetic_environment())
+
+
+def reject_key_in_artifacts(source, plan, key):
+    filenames = ["topology-plan.json", plan["profile"]["file"],
+                 *(arm["file"] for arm in plan["arms"].values()),
+                 *(case["file"] for case in plan["cases"].values())]
+    if any(key.encode() in topology_plan.read_artifact(source, name) for name in filenames):
+        raise ValueError("credential material in prepared artifact")
+
+
 def invoke_retaining_case(command, env, out, prefix, timeout):
     # A watchdog is not proof of cancellation or closure. Unlike
     # subprocess.run(timeout=...), never SIGKILL the CLI on expiration.
@@ -142,9 +255,9 @@ def native_preflight(binary, snapshot, plan, env):
         raise RuntimeError("preflight unexpectedly created a case authority")
 
 
-def execute(args, trial_fn):
-    if os.name != "posix" or not args.synthetic_local:
-        raise ValueError("currently only explicit POSIX synthetic-local execution is supported")
+def execute(args, trial_fn, *, approved_live=False):
+    if os.name != "posix" or (approved_live == bool(getattr(args, "synthetic_local", False))):
+        raise ValueError("exactly one explicit POSIX execution lane is required")
     source = Path(args.plan_dir)
     if source.is_symlink():
         raise ValueError("prepared plan directory cannot be a symlink")
@@ -153,12 +266,23 @@ def execute(args, trial_fn):
     if os.path.lexists(source / MARKER):
         raise ValueError("prepared directory already has an execution intent; no retry")
     plan = topology_plan.verify(source, args.plan_digest)
-    local_provider(source, plan)
+    authorization = None
+    if approved_live:
+        auth_path, authorization = live_approval(Path(args.approval_dir), args.plan_digest)
+        env, base_url, model, key = live_environment()
+        live_provider(source, plan, base_url=base_url, model=model)
+        reject_key_in_artifacts(source, plan, key)
+    else:
+        local_provider(source, plan)
+        env = synthetic_environment()
     # No generated/reinterpreted release, case, or profile. Take one bounded
     # exact snapshot, then reverify the approved digest and every copied byte.
     out = Path(args.out_dir).resolve()
     if source == out or source in out.parents or out in source.parents:
         raise ValueError("prepared and execution directories must be separate")
+    if approved_live and (auth_path == out or auth_path in out.parents or out in auth_path.parents
+                          or auth_path == source or auth_path in source.parents or source in auth_path.parents):
+        raise ValueError("authorization must be separate from prepared and execution directories")
     out.mkdir(mode=0o700, exist_ok=False)
     require_private_directory(out)
     sync_directory(out.parent)
@@ -171,22 +295,35 @@ def execute(args, trial_fn):
     for filename in filenames:
         write_bytes(snapshot / filename, topology_plan.read_artifact(source, filename))
     plan = topology_plan.verify(snapshot, args.plan_digest)
-    scrubber = SecretScrubber([local_provider(snapshot, plan)])
-    env = synthetic_environment()
+    if approved_live:
+        scrubber = SecretScrubber([live_provider(snapshot, plan, base_url=base_url, model=model), key])
+        reject_key_in_artifacts(snapshot, plan, key)
+        if live_approval(auth_path, args.plan_digest)[1] != authorization:
+            raise ValueError("authorization changed before admission")
+    else:
+        scrubber = SecretScrubber([local_provider(snapshot, plan)])
     args.nofyd_bin = str(Path(args.nofyd_bin).resolve(strict=True))
-    native_preflight(args.nofyd_bin, snapshot, plan, env)
+    native_preflight(args.nofyd_bin, snapshot, plan, synthetic_environment())
     # Exclusive point of no return. No resume, no replay, no automatic
     # recovery across an unknown boundary. This marker is local to the
     # prepared directory; it is not a distributed cross-copy lease.
     execution_id = uuid.uuid4().hex
     campaign = {"schema": "nofy.topology-execution-intent/v1", "execution_id": execution_id,
                 "plan_digest": args.plan_digest, "execution_directory": str(out),
-                "mode": "synthetic_local", "budget": plan["budget"], "activation": False}
+                "mode": "approved_live" if approved_live else "synthetic_local",
+                "budget": plan["budget"], "activation": False}
+    if approved_live:
+        campaign["approval_reference"] = authorization["approval_reference"]
+        # Consumption across plan copies on this operator machine. A lost
+        # write or a later failure is deliberately not permission to retry.
+        if live_approval(auth_path, args.plan_digest)[1] != authorization:
+            raise ValueError("authorization changed before admission")
+        write_json(auth_path / MARKER, campaign)
     write_json(source / MARKER, campaign)
     write_json(out / MARKER, campaign)
     # The snapshot is inspection material, not another executable plan.
     write_json(snapshot / MARKER, campaign)
-    report = {"status": "incomplete", "mode": "prepared_numeric_v2_synthetic_local",
+    report = {"status": "incomplete", "mode": "prepared_approved_live" if approved_live else "prepared_numeric_v2_synthetic_local",
               "execution_id": execution_id, "prepared_plan_digest": args.plan_digest,
               "native_preflight": True, "activation": None, "budget_ceiling": plan["budget"],
               "releases": {arm: value["release"] for arm, value in plan["arms"].items()},

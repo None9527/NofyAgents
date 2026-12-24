@@ -5,6 +5,10 @@ skill. Provider receives no external credential, uses fixed reference edits,
 and confirms real readonly/atomic write tool calls through the runtime.
 """
 import hashlib
+import shutil
+import socketserver
+from types import SimpleNamespace
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -159,6 +163,86 @@ class NativeTopologyTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_approved_live_static_binding_and_single_use(self):
+        connections = []
+        class NoDispatch(socketserver.BaseRequestHandler):
+            def handle(self):
+                connections.append(True)
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), NoDispatch) as server, tempfile.TemporaryDirectory() as tmp:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                root = Path(tmp)
+                source = root / "prepared"
+                auth = root / "authorization"
+                auth.mkdir(mode=0o700)
+                binary = os.environ["NOFY_TOPOLOGY_NATIVE_BIN"]
+                endpoint = f"https://127.0.0.1:{server.server_address[1]}/v1/"
+                model = "offline-live-contract"
+                dummy = "not-a-real-credential-test-only"
+                env = dict(os.environ, NOFY_FAKE_PREP="placeholder-only")
+                cmd = [sys.executable, str(SCRIPTS/"run-topology-live.py"),
+                       "--study", "numeric-v3-mirrored", "--dry-run", "--base-url", endpoint,
+                       "--model", model, "--api-key-env", "NOFY_FAKE_PREP",
+                       "--nofyd-bin", binary, "--nofy-bin", os.environ["NOFY_TOPOLOGY_CLIENT_BIN"],
+                       "--out-dir", str(source)]
+                run = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+                report = json.loads((source/"topology-report.json").read_bytes())
+                self.assertEqual(run.returncode, 0, report.get("error"))
+                digest = report["prepared_plan_digest"]
+                plan = topology_plan.verify(source, digest)
+                self.assertEqual(plan["arm_order"], {topology_plan.TRAIN[0]: ["single","serial","parallel"],
+                    topology_plan.TRAIN[1]: ["parallel","serial","single"]})
+                topology_execution.write_json(auth/topology_execution.LIVE_APPROVAL,
+                    {"schema":"nofy.live-topology-authorization/v1", "approval_reference":"offline-test",
+                     "plan_digest":digest, "budget":topology_plan.BUDGET, "activation":False})
+                approved = [sys.executable, str(SCRIPTS/"run-topology-approved-live.py"),
+                    "--approved-live", "--plan-dir", str(source), "--plan-digest", digest,
+                    "--approval-dir", str(auth), "--nofyd-bin", binary]
+                live_env = dict(os.environ, NOFY_RSI_LIVE_BASE_URL=endpoint, NOFY_RSI_LIVE_MODEL=model,
+                                NOFY_RSI_LIVE_API_KEY=dummy, HTTP_PROXY="https://not-allowed.invalid",
+                                NOFY_SECRET_OTHER="never-forward")
+                pre = subprocess.run(approved+["--preflight-only"], env=live_env,
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(pre.returncode, 0, pre.stderr)
+                self.assertFalse((auth/topology_execution.MARKER).exists())
+                self.assertFalse((source/topology_execution.MARKER).exists())
+                for key,wrong in (("NOFY_RSI_LIVE_BASE_URL","https://wrong.invalid/v1"),
+                        ("NOFY_RSI_LIVE_MODEL","wrong-model"), ("NOFY_RSI_LIVE_API_KEY","")):
+                    fail = subprocess.run(approved+["--preflight-only"], env=dict(live_env, **{key:wrong}),
+                                          capture_output=True,text=True,timeout=60)
+                    self.assertNotEqual(fail.returncode,0)
+                self.assertEqual(connections, [])
+                duplicate=root/"copy"
+                shutil.copytree(source,duplicate)
+                args=SimpleNamespace(plan_dir=str(source),plan_digest=digest,approval_dir=str(auth),
+                                     nofyd_bin=binary,out_dir=str(root/"execution"))
+                slots=[]
+                def unknown_case(args,out,case,arm,release,profile,env,scrubber,*,prepared):
+                    slots.append((case["id"],arm))
+                    self.assertEqual(env[topology_execution.LIVE_CHILD_ENV],dummy)
+                    self.assertNotIn("HTTP_PROXY",env)
+                    self.assertNotIn("NOFY_SECRET_OTHER",env)
+                    self.assertNotIn("NOFY_RSI_LIVE_API_KEY",env)
+                    self.assertNotIn(dummy, str(prepared))
+                    raise RuntimeError("simulated unknown case disposition")
+                with patch.dict(os.environ,live_env,clear=True):
+                    self.assertEqual(topology_execution.execute(args,unknown_case,approved_live=True),1)
+                    self.assertEqual(slots,[(topology_plan.TRAIN[0],"single")])
+                    self.assertTrue((auth/topology_execution.MARKER).exists())
+                    self.assertTrue((source/topology_execution.MARKER).exists())
+                    result=json.loads((root/"execution"/"topology-report.json").read_bytes())
+                    self.assertEqual(result["status"],"incomplete_unknown_slot")
+                    self.assertEqual(len(result["slots"]),1)
+                    with self.assertRaisesRegex(ValueError,"already consumed"):
+                        topology_execution.execute(SimpleNamespace(**{**vars(args),"plan_dir":str(duplicate),
+                            "out_dir":str(root/"repeat")}),unknown_case,approved_live=True)
+                self.assertEqual(connections,[])
+                self.assertNotIn(dummy,(root/"execution"/"topology-report.json").read_text())
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_prepared_numeric_exact_execution(self):
         fixtures=topology_fixtures.fixtures()
         errors=[]; lock=threading.Lock(); trace=[]
@@ -171,7 +255,7 @@ class NativeTopologyTest(unittest.TestCase):
                 binary=os.environ["NOFY_TOPOLOGY_NATIVE_BIN"]
                 def prepare(name):
                     out=root/name
-                    cmd=[sys.executable,str(SCRIPTS/"run-topology-live.py"),"--study","numeric-v2",
+                    cmd=[sys.executable,str(SCRIPTS/"run-topology-live.py"),"--study","numeric-v3-mirrored",
                          "--dry-run","--base-url",f"http://127.0.0.1:{server.server_port}/v1",
                          "--model","local-numeric-fixture","--allow-private","--nofyd-bin",binary,
                          "--nofy-bin",os.environ["NOFY_TOPOLOGY_CLIENT_BIN"],"--out-dir",str(out)]

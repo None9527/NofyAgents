@@ -164,10 +164,10 @@ def trial(args, out, case, arm, release, profile, env, scrubber, *, prepared=Non
 
 def run(args):
     study = getattr(args, "study", "full-v1")
-    if study == "numeric-v2" and not args.dry_run:
+    if study in topology_plan.STUDIES and not args.dry_run:
         raise ValueError("numeric-v2 is preparation only; no execution path is authorized")
-    ceiling = topology_plan.NUMERIC_CEILING if study == "numeric-v2" else NATIVE_CASE_CEILING
-    if study == "numeric-v2":
+    ceiling = topology_plan.NUMERIC_CEILING if study in topology_plan.STUDIES else NATIVE_CASE_CEILING
+    if study in topology_plan.STUDIES:
         args.case_ceiling_override = dict(ceiling)
     args.base_url = normalize_base_url(args.base_url)
     args.task = "code"
@@ -186,7 +186,7 @@ def run(args):
     try:
         client = NofyHttpClient(manager.start(), manager.token, scrubber=scrubber)
         _, child, refs = structured_coding.create_registry(rsi, client, scrubber, args, manager, TARGET, adaptive=True)
-        patches = control.ops(refs, analyst_max_steps=4 if study == "numeric-v2" else 3)
+        patches = control.ops(refs, analyst_max_steps=4 if study in topology_plan.STUDIES else 3)
         documents = {}
         for name in control.ARMS:
             digest, document = export_arm(client, scrubber, patches[name], name, out, manager)
@@ -208,7 +208,7 @@ def run(args):
             [args.nofyd_bin, "case-host-profile-id", "--file", str(profile)], text=True).strip()
         train = topology_fixtures.cases(rsi, "train")
         holds = topology_fixtures.cases(rsi, "guard")
-        if study == "numeric-v2":
+        if study in topology_plan.STUDIES:
             train = topology_plan.select_cases(train, topology_plan.TRAIN)
             holds = topology_plan.select_cases(holds, topology_plan.HOLDOUT)
         slots = len(train)*len(control.ARMS) + len(holds)
@@ -231,10 +231,10 @@ def run(args):
         if manager.omni_ws_dir.exists():
             raise RuntimeError("authoring workspace not retired")
         if args.dry_run:
-            if study == "numeric-v2":
+            if study in topology_plan.STUDIES:
                 report["study"] = study
-                report["arm_order"] = {case["id"]: control.order(index) for index, case in enumerate(train)}
-                plan = topology_plan.prepare(out, report, train, holds, private_json)
+                report["arm_order"] = topology_plan.arm_order(study)
+                plan = topology_plan.prepare(out, report, train, holds, private_json, study=study)
                 report["prepared_plan_digest"] = topology_plan.digest(plan)
                 topology_plan.verify(out, report["prepared_plan_digest"])
             report["status"] = "prepared_no_model_calls"
@@ -291,6 +291,6 @@ if __name__ == "__main__":
     parser.add_argument("--nofyd-bin",default=str(ROOT/"target/debug/nofyd"))
     parser.add_argument("--nofy-bin",default=str(ROOT/"target/debug/nofy"))
     parser.add_argument("--out-dir",required=True)
-    parser.add_argument("--study",choices=("full-v1","numeric-v2"),default="full-v1")
+    parser.add_argument("--study",choices=("full-v1",*topology_plan.STUDIES),default="full-v1")
     parser.add_argument("--dry-run",action="store_true")
     sys.exit(run(parser.parse_args()))
