@@ -21,7 +21,7 @@ from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager, find_state_dir_processes
 from live_eval.omni import normalize_base_url
 from live_eval.security import SecretScrubber
-from live_eval import controlled_topology as control, structured_coding, topology_fixtures
+from live_eval import controlled_topology as control, structured_coding, topology_fixtures, topology_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("topology_rsi", ROOT / "scripts/run-rsi-live.py")
@@ -142,6 +142,12 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
 
 
 def run(args):
+    study = getattr(args, "study", "full-v1")
+    if study == "numeric-v2" and not args.dry_run:
+        raise ValueError("numeric-v2 is preparation only; no execution path is authorized")
+    ceiling = topology_plan.NUMERIC_CEILING if study == "numeric-v2" else NATIVE_CASE_CEILING
+    if study == "numeric-v2":
+        args.case_ceiling_override = dict(ceiling)
     args.base_url = normalize_base_url(args.base_url)
     args.task = "code"
     args.coding_adaptive_matched = True  # opt into the same bounded length retry
@@ -159,7 +165,7 @@ def run(args):
     try:
         client = NofyHttpClient(manager.start(), manager.token, scrubber=scrubber)
         _, child, refs = structured_coding.create_registry(rsi, client, scrubber, args, manager, TARGET, adaptive=True)
-        patches = control.ops(refs)
+        patches = control.ops(refs, analyst_max_steps=4 if study == "numeric-v2" else 3)
         documents = {}
         for name in control.ARMS:
             digest, document = export_arm(client, scrubber, patches[name], name, out, manager)
@@ -175,19 +181,22 @@ def run(args):
         report["same_writer_and_pinned_authority"] = True
         # All three case authorities get the same pinned package grant.
         profile = out / "case-host-profile.json"
-        child["blueprint"]["native_budget_ceiling"] = dict(NATIVE_CASE_CEILING)
+        child["blueprint"]["native_budget_ceiling"] = dict(ceiling)
         private_json(profile, child)
         report["profile"] = subprocess.check_output(
             [args.nofyd_bin, "case-host-profile-id", "--file", str(profile)], text=True).strip()
         train = topology_fixtures.cases(rsi, "train")
         holds = topology_fixtures.cases(rsi, "guard")
+        if study == "numeric-v2":
+            train = topology_plan.select_cases(train, topology_plan.TRAIN)
+            holds = topology_plan.select_cases(holds, topology_plan.HOLDOUT)
         slots = len(train)*len(control.ARMS) + len(holds)
         report["budget_ceiling"] = {"training_executions":len(train)*len(control.ARMS),
-                                    "holdout_executions":len(holds), "physical_calls_per_case":NATIVE_CASE_CEILING["max_model_calls"],
-                                    "tokens_per_case":NATIVE_CASE_CEILING["max_total_tokens"], "authoring_model_calls":0,
+                                    "holdout_executions":len(holds), "physical_calls_per_case":ceiling["max_model_calls"],
+                                    "tokens_per_case":ceiling["max_total_tokens"], "authoring_model_calls":0,
                                     "max_case_authorities":slots,
-                                    "native_model_calls_upper_bound":slots*NATIVE_CASE_CEILING["max_model_calls"],
-                                    "native_total_tokens_upper_bound":slots*NATIVE_CASE_CEILING["max_total_tokens"]}
+                                    "native_model_calls_upper_bound":slots*ceiling["max_model_calls"],
+                                    "native_total_tokens_upper_bound":slots*ceiling["max_total_tokens"]}
         report["case_digests"] = {c["id"]:hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()
                                   for c in train+holds}
         active = client.release_list(view="active", system=TARGET)
@@ -201,6 +210,12 @@ def run(args):
         if manager.omni_ws_dir.exists():
             raise RuntimeError("authoring workspace not retired")
         if args.dry_run:
+            if study == "numeric-v2":
+                report["study"] = study
+                report["arm_order"] = {case["id"]: control.order(index) for index, case in enumerate(train)}
+                plan = topology_plan.prepare(out, report, train, holds, private_json)
+                report["prepared_plan_digest"] = topology_plan.digest(plan)
+                topology_plan.verify(out, report["prepared_plan_digest"])
             report["status"] = "prepared_no_model_calls"
             return 0
         for index, case in enumerate(train):
@@ -255,5 +270,6 @@ if __name__ == "__main__":
     parser.add_argument("--nofyd-bin",default=str(ROOT/"target/debug/nofyd"))
     parser.add_argument("--nofy-bin",default=str(ROOT/"target/debug/nofy"))
     parser.add_argument("--out-dir",required=True)
+    parser.add_argument("--study",choices=("full-v1","numeric-v2"),default="full-v1")
     parser.add_argument("--dry-run",action="store_true")
     sys.exit(run(parser.parse_args()))

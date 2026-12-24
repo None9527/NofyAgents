@@ -459,3 +459,36 @@ This is a proposal for a new plan, not the default existing topology driver
 It needs an explicitly prepared new bounded configuration, successful native
 CI, and the operator's approval before any actual API invocation. Dry-run
 preparation may only use an isolated synthetic or no-dispatch configuration.
+
+#### Offline numeric-v2 preparation
+
+The named preparation path is deliberately not an execution switch:
+
+```sh
+python3 scripts/run-topology-live.py --study numeric-v2 --dry-run \
+  --base-url http://127.0.0.1:9/v1 --model nofy-plan-synthetic \
+  --allow-private --out-dir /tmp/nofy-topology-numeric-plan
+```
+
+Use a fresh operator-private directory and a local synthetic provider. A
+non-dry numeric-v2 invocation rejects before creating any state. The
+existing full-v1 default is unchanged. Preparation registers the three
+releases without activation or model requests, locks the 16-call/100000
+token native governance floor and four-step readonly analysts, and persists
+each case fixture, the independent Host profile, deployment artifacts, and
+the exact rotation in topology-plan.json. The plan explicitly records its
+non-executable disposition, selection rule and aggregate ceiling. Its
+canonical digest is in topology-report.json. The manifest contains fixed
+relative artifact names and byte hashes; verification rejects changed or
+missing files, symlinks, wrong cohort, changed writer/scheduler relationships,
+and divergent root budget. The preparation manifest does not itself grant
+authority to consume paid API resources or activate any release. A future
+execution adapter must bind an approved plan digest, verify the actual native
+profile and release identities before dispatch, and use a fresh case
+authority for every preallocated slot; it must not regenerate the plan,
+relax an exhausted ceiling, or consume a held-out case before qualification.
+
+The synthetic integration test independently observes zero requests at a
+local HTTP provider, rejects non-dry numeric-v2, and challenges every frozen
+artifact with byte tampering and a symlink substitution. This verifies
+preparation and integrity wiring, not live-model quality or cost.

@@ -10,7 +10,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from live_eval import controlled_topology as control, topology_fixtures as fixtures
+from live_eval import controlled_topology as control, topology_fixtures as fixtures, topology_plan
 
 spec = importlib.util.spec_from_file_location("rsi_topology_test", SCRIPTS/"run-rsi-live.py")
 rsi = importlib.util.module_from_spec(spec)
@@ -18,6 +18,27 @@ spec.loader.exec_module(rsi)
 
 
 class ControlledTopologyTests(unittest.TestCase):
+    def test_numeric_cohort_and_execution_refusal(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        cases = fixtures.cases(rsi, "train")
+        selected = topology_plan.select_cases(cases, topology_plan.TRAIN)
+        self.assertEqual(tuple(case["id"] for case in selected), topology_plan.TRAIN)
+        with self.assertRaises(ValueError):
+            topology_plan.select_cases(cases[:-1], topology_plan.TRAIN)
+        with self.assertRaises(ValueError):
+            topology_plan.select_cases(cases + cases, topology_plan.TRAIN)
+        self.assertEqual(topology_plan.BUDGET["max_case_authorities"], 8)
+        self.assertEqual(topology_plan.BUDGET["native_model_calls_upper_bound"], 8 * 16)
+        self.assertEqual(topology_plan.BUDGET["native_total_tokens_upper_bound"], 8 * 100000)
+        spec = importlib.util.spec_from_file_location("topology_prepare_refusal", SCRIPTS/"run-topology-live.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with patch.object(runner, "NofyDaemonManager") as manager:
+            with self.assertRaisesRegex(ValueError, "preparation only"):
+                runner.run(SimpleNamespace(study="numeric-v2", dry_run=False))
+            manager.assert_not_called()
+
     def test_reference_mutants_and_diagnostic_independence(self):
         all_fixtures = fixtures.fixtures()
         self.assertEqual(len(all_fixtures),6)
@@ -72,6 +93,12 @@ class ControlledTopologyTests(unittest.TestCase):
                 "coder_tools":[ref("read"),ref("list"),ref("write")],"planner_floor":ref("floor"),
                 "fan_in_adapter":ref("adapter")}
         patches=control.ops(refs)
+        v2=control.ops(refs, analyst_max_steps=4)
+        self.assertEqual(v2["single"], patches["single"])
+        self.assertEqual([a["definition"]["settings"]["max_steps"] for a in
+                          v2["parallel"][-1]["definition"]["document"]["agents"]], [4,4,12])
+        with self.assertRaises(ValueError):
+            control.ops(refs, analyst_max_steps=0)
         doc=lambda name:{"programs":{"main":patches[name][-1]["definition"]}}
         control.validate_graph_change(doc("serial"),doc("parallel"))
         self.assertEqual(doc("single")["programs"]["main"]["document"]["agents"][0],

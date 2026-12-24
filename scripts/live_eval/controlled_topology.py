@@ -18,7 +18,9 @@ ANALYST = ("You are a readonly maintenance analyst for responsibility group {gro
            "Never edit or guess execution; keep your answer short.")
 
 
-def ops(refs):
+def ops(refs, analyst_max_steps=3):
+    if analyst_max_steps not in (3, 4):
+        raise ValueError("unsupported analyst step cap")
     # Reuse exact registered SDK fan-in graph, not a second bespoke schema.
     single, parallel = adaptive.candidate_ops(refs)
     def set_prompt(patches, id, text):
@@ -35,7 +37,7 @@ def ops(refs):
     graph["agents"][-1] = single_writer
     graph["workflows"][0]["nodes"][-1]["action"]["agent"] = single_writer["reference"]
     for agent in graph["agents"][:2]:
-        agent["definition"]["settings"]["max_steps"] = 3
+        agent["definition"]["settings"]["max_steps"] = analyst_max_steps
     serial = copy.deepcopy(parallel)
     serial[-1]["definition"]["document"]["workflows"][0]["parallelism"] = 1
     return {"single": single, "serial": serial, "parallel": parallel}

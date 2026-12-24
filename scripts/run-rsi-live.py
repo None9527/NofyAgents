@@ -228,6 +228,12 @@ def model_settings(args, system: str, *, workspace: Path | None, builder: bool =
                                       "max_duration_ms": 480000 if builder else (180000 if args.task=="code" else 90000)},
                               allowed_tools=["nofy_" + op.replace(".", "_") for op in OPS] if builder else (
                                   ["read_file", "edit_file", "write_file", "list_files", "search_files"] if workspace else ["agent_messages"]))
+    # Operator-only preparation may choose a distinct finite case ceiling.
+    override = getattr(args, "case_ceiling_override", None)
+    if override is not None:
+        if builder or override != {"max_model_calls": 16, "max_total_tokens": 100000}:
+            raise ValueError("unsupported native case ceiling override")
+        settings["budget"].update(override)
     # Reserve against this experiment's effective request limits, not the
     # helper's generic 262K endpoint cap, which would exceed the whole budget
     # before the first call is dispatched. The real provider can support more.

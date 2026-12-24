@@ -19,11 +19,71 @@ import uuid
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SCRIPTS))
-from live_eval import topology_fixtures
+from live_eval import topology_fixtures, topology_plan
 
 
 @unittest.skipUnless(os.getenv("NOFY_TOPOLOGY_NATIVE_BIN"),"opt-in real nofyd case Host")
 class NativeTopologyTest(unittest.TestCase):
+    def test_numeric_plan_is_frozen_and_never_dispatches(self):
+        requests = []
+        class NoDispatch(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def reject(self):
+                requests.append(self.path)
+                self.send_error(500)
+            do_GET = do_POST = do_HEAD = reject
+        with ThreadingHTTPServer(("127.0.0.1", 0), NoDispatch) as server, tempfile.TemporaryDirectory() as tmp:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                out = Path(tmp) / "prepared"
+                cmd = [sys.executable, str(SCRIPTS / "run-topology-live.py"),
+                       "--study", "numeric-v2", "--base-url", f"http://127.0.0.1:{server.server_port}/v1",
+                       "--model", "local-plan-only", "--allow-private",
+                       "--nofyd-bin", os.environ["NOFY_TOPOLOGY_NATIVE_BIN"],
+                       "--nofy-bin", os.environ["NOFY_TOPOLOGY_CLIENT_BIN"], "--out-dir", str(out)]
+                # Non-dry execution must fail before even creating a directory.
+                refused = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(out.exists())
+                completed = subprocess.run(cmd + ["--dry-run"], capture_output=True, text=True, timeout=90)
+                report = json.loads((out / "topology-report.json").read_text())
+                self.assertEqual(completed.returncode, 0, (completed.stderr, report.get("error")))
+                self.assertEqual(report["status"], "prepared_no_model_calls")
+                self.assertEqual(report["budget_ceiling"], topology_plan.BUDGET)
+                self.assertIsNone(report["activation"])
+                self.assertTrue(all(not rows for rows in report["rows"].values()))
+                digest = report["prepared_plan_digest"]
+                plan = topology_plan.verify(out, digest)
+                self.assertEqual(plan["train"], list(topology_plan.TRAIN))
+                self.assertEqual(plan["holdout"], list(topology_plan.HOLDOUT))
+                self.assertEqual(plan["profile"]["identity"], subprocess.check_output(
+                    [os.environ["NOFY_TOPOLOGY_NATIVE_BIN"], "case-host-profile-id", "--file",
+                     str(out / "case-host-profile.json")], text=True).strip())
+                with self.assertRaises(ValueError):
+                    topology_plan.verify(out, "wrong")
+                filenames = ["case-host-profile.json", "single-deployment.json",
+                             "serial-deployment.json", "parallel-deployment.json",
+                             *("plan-case-" + cid + ".json" for cid in topology_plan.TRAIN + topology_plan.HOLDOUT)]
+                for name in filenames:
+                    path = out / name
+                    before = path.read_bytes()
+                    path.write_bytes(before + bytes([32]))
+                    with self.assertRaises(ValueError, msg=name):
+                        topology_plan.verify(out, digest)
+                    path.write_bytes(before)
+                p = out / "plan-case-independent-telemetry.json"
+                hidden = out / "same-data.json"
+                p.rename(hidden)
+                p.symlink_to(hidden.name)
+                with self.assertRaises(ValueError):
+                    topology_plan.verify(out, digest)
+                self.assertEqual(requests, [])
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_scripted_three_arm_case_hosts(self):
         fixtures=topology_fixtures.fixtures()
         errors=[]
