@@ -450,6 +450,33 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         .expect("candidate model overlap evidence");
     assert_eq!(before_overlap.peak_completed_overlap, 1);
     assert_eq!(after_overlap.peak_completed_overlap, 2);
+    assert!(before_overlap.workflow_fan_in.is_none());
+    let proof = after_overlap
+        .workflow_fan_in
+        .as_ref()
+        .expect("committed two-input fan-in");
+    assert_eq!(proof.root_run_id, after.run_id);
+    assert_eq!(
+        proof.root_evidence_digest,
+        after_overlap.root_evidence_digest
+    );
+    assert_eq!(proof.parallelism, 2);
+    let [first_span, second_span, join_span, writer_span] = &proof.node_spans;
+    assert!(
+        first_span.end_cursor < join_span.start_cursor
+            && second_span.end_cursor < join_span.start_cursor
+            && join_span.end_cursor < writer_span.start_cursor
+    );
+    assert!(
+        first_span.start_cursor < second_span.end_cursor
+            && second_span.start_cursor < first_span.end_cursor
+    );
+    let projected = serde_json::to_string(proof).unwrap();
+    assert!(
+        !projected.contains(TASK)
+            && !projected.contains(FIX_PRICE)
+            && !projected.contains(FIX_RECEIPT)
+    );
     assert_eq!(
         Some(after_overlap.root_evidence_digest.as_str()),
         after.case_evidence_digest.as_deref()
@@ -483,6 +510,16 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
     let left = find("price");
     let right = find("receipt");
     let coder = find("integrator");
+    let producers = proof
+        .upstream
+        .iter()
+        .map(|r| r.run_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        producers,
+        std::collections::BTreeSet::from([left.run_id.as_str(), right.run_id.as_str()])
+    );
+    assert_eq!(proof.downstream.run_id, coder.run_id);
     let mut cursor = 0;
     let mut first = BTreeMap::new();
     let mut finished = BTreeMap::new();
@@ -532,6 +569,64 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
     assert_eq!(replay.case_evidence_digest, after.case_evidence_digest);
     assert_eq!(replay.case_verifier_evidence, after.case_verifier_evidence);
     assert_eq!(replay.model_overlap_evidence, after.model_overlap_evidence);
+    let archive_id = format!("fan-in-{}", after.run_id);
+    engine
+        .store()
+        .save_case_result(&archive_id, "candidate", None, &after)
+        .await
+        .unwrap();
+    let reopened = nofy_agent_eval::EvalStore::open(parent.state_dir()).unwrap();
+    let rows = reopened
+        .load_case_results(&archive_id, "candidate")
+        .await
+        .unwrap();
+    assert_eq!(rows.get(&after.case_id), Some(&after));
+    #[cfg(feature = "network-eval-storage")]
+    {
+        // The native DB integration script provides disposable URLs. A
+        // normal three-platform test still exercises the SQLite archive.
+        let pg = std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL");
+        let mysql = std::env::var("NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL");
+        match (pg, mysql) {
+            (Ok(pg), Ok(mysql)) => {
+                for (name, url) in [("PostgreSQL", pg), ("MySQL", mysql)] {
+                    let scratch = private_tempdir();
+                    let store = nofy_agent_eval::EvalStore::with_backend(
+                        scratch.path(),
+                        Arc::new(
+                            nofy_agent_eval::NetworkEvalBackend::connect(&url)
+                                .await
+                                .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    store
+                        .save_case_result(&archive_id, "candidate", None, &after)
+                        .await
+                        .unwrap();
+                    drop(store);
+                    let reopened = nofy_agent_eval::EvalStore::with_backend(
+                        scratch.path(),
+                        Arc::new(
+                            nofy_agent_eval::NetworkEvalBackend::connect(&url)
+                                .await
+                                .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    let retained = reopened
+                        .load_case_results(&archive_id, "candidate")
+                        .await
+                        .unwrap();
+                    assert_eq!(retained.get(&after.case_id), Some(&after));
+                    eprintln!("fan-in evidence archive verified on {name}");
+                }
+            }
+            (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {}
+            _ => panic!("native archive qualification requires both disposable database URLs"),
+        }
+    }
+
     assert_eq!(calls, state.calls.load(Ordering::SeqCst));
     assert_eq!(
         std::fs::read_to_string(source_dir.path().join("pricing.py")).unwrap(),

@@ -1,0 +1,134 @@
+"""Deterministic controls for the operator topology pilot."""
+import copy
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+from live_eval import controlled_topology as control, topology_fixtures as fixtures
+
+spec = importlib.util.spec_from_file_location("rsi_topology_test", SCRIPTS/"run-rsi-live.py")
+rsi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rsi)
+
+
+class ControlledTopologyTests(unittest.TestCase):
+    def test_reference_mutants_and_diagnostic_independence(self):
+        all_fixtures = fixtures.fixtures()
+        self.assertEqual(len(all_fixtures),6)
+        self.assertEqual(len({f.id for f in all_fixtures}),6)
+        for fixture in all_fixtures:
+            case = fixture.case(rsi)
+            self.assertEqual(len(fixture.files),4)
+            self.assertEqual(len(fixture.fixes),2)
+            self.assertEqual(case["workspace"]["readonly_paths"],["tests"])
+            self.assertEqual(case["verifier"]["args"],["-B","-m","unittest","discover","-s","tests"])
+            self.assertEqual(case["workspace"]["files"],{**fixture.files,
+                "tests/test_contract.py":case["workspace"]["files"]["tests/test_contract.py"]})
+            keys = list(fixture.fixes)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                test = root/"tests"/"test_contract.py"
+                test.parent.mkdir()
+                test.write_text(case["workspace"]["files"]["tests/test_contract.py"])
+                for variant in ([], keys[:1], keys[1:], keys):
+                    for name, source in fixture.repaired(variant).items():
+                        (root/name).write_text(source)
+                    run = subprocess.run([sys.executable,*case["verifier"]["args"]],cwd=root,
+                        capture_output=True,text=True,timeout=10)
+                    self.assertIn("Ran 4 tests",run.stderr,(fixture.id,variant,run.stderr))
+                    if variant == keys:
+                        self.assertEqual(run.returncode,0,(fixture.id,run.stderr))
+                    else:
+                        self.assertNotEqual(run.returncode,0,(fixture.id,variant))
+                        # No syntax/import error may masquerade as diagnosis.
+                        self.assertNotIn("ERROR:",run.stderr,run.stderr)
+                        if variant == keys[:1]:
+                            self.assertIn(f"FAIL: test_{fixture.diagnostic[1]}",run.stderr)
+                            if fixture.topology=="disjoint":
+                                self.assertNotIn(f"FAIL: test_{fixture.diagnostic[0]}",run.stderr)
+                        elif variant == keys[1:]:
+                            self.assertIn(f"FAIL: test_{fixture.diagnostic[0]}",run.stderr)
+                            if fixture.topology=="disjoint":
+                                self.assertNotIn(f"FAIL: test_{fixture.diagnostic[1]}",run.stderr)
+                        else:
+                            for idx in fixture.diagnostic:
+                                self.assertIn(f"FAIL: test_{idx}",run.stderr)
+                self.assertEqual(test.read_text(),case["workspace"]["files"]["tests/test_contract.py"])
+        for pair in {f.pair for f in all_fixtures}:
+            cohort = [f for f in all_fixtures if f.pair == pair]
+            self.assertEqual({f.topology for f in cohort},{"disjoint","coupled"})
+            sizes = [sum(len(s.splitlines()) for s in f.files.values()) for f in cohort]
+            self.assertLessEqual(max(sizes)-min(sizes),8)
+
+    def test_same_writer_and_scheduler_only(self):
+        ref = lambda id:{"id":id,"version":"1"}
+        refs = {"model":ref("model"),"cwd":ref("cwd"),"planner_tools":[ref("read"),ref("list")],
+                "coder_tools":[ref("read"),ref("list"),ref("write")],"planner_floor":ref("floor"),
+                "fan_in_adapter":ref("adapter")}
+        patches=control.ops(refs)
+        doc=lambda name:{"programs":{"main":patches[name][-1]["definition"]}}
+        control.validate_graph_change(doc("serial"),doc("parallel"))
+        self.assertEqual(doc("single")["programs"]["main"]["document"]["agents"][0],
+                         doc("parallel")["programs"]["main"]["document"]["agents"][-1])
+        altered=copy.deepcopy(doc("parallel"))
+        altered["programs"]["main"]["document"]["agents"][0]["definition"]["settings"]["max_steps"]=6
+        with self.assertRaises(ValueError): control.validate_graph_change(doc("serial"),altered)
+        writer_module={"reference":ref("candidate-coder"),"factory":"prompt.static","config":{"text":"writer"}}
+        a={**doc("single"),"modules":[writer_module],"required_governance":["fixed"]}
+        b={**doc("serial"),"modules":[writer_module,{"reference":ref("candidate-second"),"factory":"prompt.static"},
+                                      {"reference":ref("candidate-first"),"factory":"prompt.static"}],"required_governance":["fixed"]}
+        control.validate_writer_authority(a,b)
+        wrong=copy.deepcopy(b);wrong["required_governance"]=[]
+        with self.assertRaises(ValueError):control.validate_writer_authority(a,wrong)
+        self.assertEqual({control.order(i)[0] for i in range(3)},set(control.ARMS))
+        graph=doc("parallel")["programs"]["main"]["document"]
+        self.assertEqual(graph["workflows"][0]["nodes"][-1]["needs"],["join"])
+        self.assertEqual(graph["workflows"][0]["nodes"][-2]["needs"],["first","second"])
+        for agent in graph["agents"][:2]:
+            self.assertEqual(agent["definition"]["tool_packs"],refs["planner_tools"])
+            self.assertEqual(agent["definition"]["policies"],[refs["planner_floor"]])
+
+    def test_selection_verdict_complete_usage_and_no_reused_authority(self):
+        cases=fixtures.cases(rsi,"train")
+        def row(cid,arm,cost,peak):
+            span=lambda node,start,end:{"node":node,"start_cursor":start,"end_cursor":end,"start_ms":start,"end_ms":end}
+            witnesses=[{"run_id":"first","start_cursor":2,"end_cursor":5}]
+            if peak==2:witnesses.append({"run_id":"second","start_cursor":3,"end_cursor":6})
+            proof={"root_run_id":arm+cid,"root_evidence_digest":"root","parallelism":peak,"adapter_node":"join",
+                   "upstream":[{"node":"first","run_id":"first"},{"node":"second","run_id":"second"}],
+                   "downstream":{"node":"repair","run_id":"writer"},
+                   "node_spans":[span("first",1,7),span("second",2 if peak==2 else 8,12),span("join",13,14),span("repair",15,20)]}
+            return {"case_evidence":{"authority":arm+cid},"run_id":arm+cid,"passed":True,"business_passed":True,
+                    "usage_evidence_complete":True,"metrics":{"total_confirmed_tokens":cost,"wall_ms":100,"tool_calls":4},
+                    "elapsed_process_ms":120,"distinct_model_runs":1 if arm=="single" else 3,
+                    "case_evidence_digest":"root","model_overlap_evidence":{"root_evidence_digest":"root",
+                        "peak_completed_overlap":peak,"witnesses":witnesses,"workflow_fan_in":proof}}
+        rows={a:{c["id"]:row(c["id"],a,{"single":100,"serial":110,"parallel":80}[a],2 if a=="parallel" else 1)
+                 for c in cases} for a in control.ARMS}
+        summary=control.summarize(rows,cases)
+        self.assertEqual(control.selection(summary,rows),"parallel")
+        self.assertEqual(summary["disjoint"]["parallel"]["confirmed_tokens"],160)
+        self.assertEqual(summary["all"]["parallel"]["fork_join_ms_sum"],52)
+        self.assertTrue(summary["all"]["serial"]["fan_in_complete"])
+        altered=copy.deepcopy(rows["parallel"][cases[0]["id"]])
+        altered["model_overlap_evidence"]["workflow_fan_in"]["node_spans"][2]["start_cursor"]=6
+        self.assertIsNone(control.fan_in_span(altered,"parallel"))
+        cid=cases[0]["id"]
+        rows["parallel"][cid]["usage_evidence_complete"]=False
+        summary=control.summarize(rows,cases)
+        self.assertIsNone(summary["all"]["parallel"]["confirmed_tokens"])
+        self.assertIsNone(control.selection(summary,rows))
+        rows["parallel"][cid]["usage_evidence_complete"]=True
+        rows["serial"][cid]["model_overlap_evidence"]["root_evidence_digest"]="wrong"
+        self.assertIsNone(control.selection(control.summarize(rows,cases),rows))
+        rows["serial"][cid]["case_evidence"]["authority"]=rows["single"][cid]["case_evidence"]["authority"]
+        with self.assertRaises(ValueError):control.summarize(rows,cases)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,8 +61,7 @@ def standalone_case(rsi):
     "units.py converts F to Celsius, keeps C unchanged and rejects unknown units. alerts.py compares Celsius temperature with Celsius threshold inclusively, returns names in input order.")
 
 
-def goal(target,refs,baseline):
-    import json
+def candidate_ops(refs):
     ref=lambda id:{"id":id,"version":"1"}
     def agent(id,prompt,readonly=False):
         return {"reference":ref(id),"definition":{"name":id,"model":refs["model"],
@@ -87,6 +86,12 @@ def goal(target,refs,baseline):
                {"id":"join","needs":["first","second"],"action":{"kind":"prompt","prompt":refs["fan_in_adapter"]},
                 "input":{"from":"object","fields":{"task":{"from":"input"},"first":{"from":"node","node":"first","pointer":"/output"},"second":{"from":"node","node":"second","pointer":"/output"}}}},
                {"id":"repair","needs":["join"],"action":{"kind":"agent","agent":ref("integrator")},"input":{"from":"node","node":"join"}}],2)]
+    return single, fan_in
+
+
+def goal(target,refs,baseline):
+    import json
+    single, fan_in = candidate_ops(refs)
     return f"""Optimize the competent one-Agent cross-file maintenance Workflow for project {target}, already active baseline {baseline}, generation 1.
 You choose the candidate topology and author its prompts. A single Agent is fully valid; two readonly parallel analysts plus one integrator is another option. Do not force collaboration. Shared model, verifier, tools and total budget remain fixed. The single-effect-lane grant permits at most ONE writer node; never add dynamic tools, hooks, middleware, recipes, nested workflow, direct tool dispatch or retries of an entire writer node.
 These are TWO valid SDK patch examples, with actual registered refs already filled in; choose or modify ONE, write your own compact meaningful prompts in place of REPLACE. No need to inspect module/preset schemas, no need to inspect or export baseline deployment (not authorized). The baseline is a competent single Coder with read/edit/write/list/search and 12-step limit. Optimize the approach, not particular hidden cases.

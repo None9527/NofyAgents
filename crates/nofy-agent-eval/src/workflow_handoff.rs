@@ -375,3 +375,260 @@ pub(crate) fn recognize(
         node_cursors,
     })
 }
+
+/// A bounded, redacted fork/join witness for two model-backed producers,
+/// one data-bearing prompt fan-in and a downstream model-backed consumer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowFanInEvidence {
+    pub root_run_id: String,
+    pub root_evidence_digest: String,
+    pub workflow: ModuleRef,
+    pub parallelism: usize,
+    pub upstream: [WorkflowAgentEvidence; 2],
+    pub adapter: ModuleRef,
+    pub adapter_node: String,
+    pub adapter_run_id: String,
+    pub downstream: WorkflowAgentEvidence,
+    /// In upstream dependency order, adapter, downstream order.
+    pub node_spans: [WorkflowNodeSpan; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowNodeSpan {
+    pub node: String,
+    pub start_cursor: u64,
+    pub end_cursor: u64,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub(crate) fn eligible_fan_in(execution: &ExecutionRecord) -> bool {
+    matches!(&execution.snapshot.program, ProgramSnapshot::Workflow { snapshot, .. }
+        if snapshot.document.agents.len() == 3 && snapshot.document.workflows.len() == 1
+        && snapshot.document.workflows.first().is_some_and(|w| w.nodes.len() == 4))
+}
+
+pub(crate) fn recognize_fan_in(
+    execution: &ExecutionRecord,
+    children: &[ChildRunRecord],
+    facts: &[EventEnvelope],
+    completed: &BTreeSet<String>,
+    root_digest: &str,
+    overlap: &crate::model_overlap::ModelOverlapEvidence,
+) -> Option<WorkflowFanInEvidence> {
+    if execution.status != "completed"
+        || completed.len() != 3
+        || facts.len() != 8
+        || !eligible_fan_in(execution)
+        || overlap.root_evidence_digest != root_digest
+    {
+        return None;
+    }
+    let ProgramSnapshot::Workflow { snapshot, input } = &execution.snapshot.program else {
+        return None;
+    };
+    let workflow = snapshot.document.workflows.first()?;
+    let w = &workflow.reference;
+    if w != &snapshot.document.entry || !input.is_string() || !matches!(workflow.parallelism, 1 | 2)
+    {
+        return None;
+    }
+    let adapter = single(
+        workflow
+            .nodes
+            .iter()
+            .filter(|n| matches!(&n.action, NodeKind::Prompt { .. })),
+    )?;
+    let NodeKind::Prompt { prompt } = &adapter.action else {
+        return None;
+    };
+    let [first_id, second_id] = adapter.needs.as_slice() else {
+        return None;
+    };
+    if first_id == second_id {
+        return None;
+    }
+    let node = |id: &str| single(workflow.nodes.iter().filter(|n| n.id == id));
+    let first = node(first_id)?;
+    let second = node(second_id)?;
+    let downstream = single(
+        workflow
+            .nodes
+            .iter()
+            .filter(|n| n.needs == [adapter.id.clone()]),
+    )?;
+    if ![first, second].iter().all(|n| {
+        n.needs.is_empty() && matches!(&n.input, ValueBinding::Input{pointer} if pointer.is_empty())
+    }) || !matches!(&downstream.input, ValueBinding::Node{node,pointer} if node==&adapter.id && pointer.is_empty())
+    {
+        return None;
+    }
+    let agent_ref = |n: &NodeSpec| -> Option<ModuleRef> {
+        if let NodeKind::Agent { agent } = &n.action {
+            Some(agent.clone())
+        } else {
+            None
+        }
+    };
+    let refs = [
+        agent_ref(first)?,
+        agent_ref(second)?,
+        agent_ref(downstream)?,
+    ];
+    if refs[0] == refs[1] || refs[0] == refs[2] || refs[1] == refs[2] {
+        return None;
+    }
+    let ValueBinding::Object { fields } = &adapter.input else {
+        return None;
+    };
+    if fields.len() != 3 {
+        return None;
+    }
+    let (task_field, _) = single(
+        fields
+            .iter()
+            .filter(|(_, v)| matches!(v, ValueBinding::Input{pointer} if pointer.is_empty())),
+    )?;
+    let (first_field, _) = single(fields.iter().filter(|(_,v)| matches!(v, ValueBinding::Node{node,pointer} if node==first_id && pointer=="/output")))?;
+    let (second_field, _) = single(fields.iter().filter(|(_,v)| matches!(v, ValueBinding::Node{node,pointer} if node==second_id && pointer=="/output")))?;
+    // Every root node fact must occur exactly once and match the admitted
+    // graph, including attempt zero and actual data-bearing input/output.
+    let pair = |n: &NodeSpec| {
+        let start = single(
+            facts
+                .iter()
+                .filter(|e| fact(e, execution, w, "node_start", &n.id, "input").is_some()),
+        )?;
+        let end = single(
+            facts
+                .iter()
+                .filter(|e| fact(e, execution, w, "node_end", &n.id, "output").is_some()),
+        )?;
+        if start.cursor >= end.cursor || start.timestamp_ms > end.timestamp_ms {
+            return None;
+        }
+        let span = WorkflowNodeSpan {
+            node: n.id.clone(),
+            start_cursor: start.cursor,
+            end_cursor: end.cursor,
+            start_ms: start.timestamp_ms,
+            end_ms: end.timestamp_ms,
+        };
+        Some((
+            span,
+            fact(start, execution, w, "node_start", &n.id, "input")?,
+            fact(end, execution, w, "node_end", &n.id, "output")?,
+        ))
+    };
+    let (a, ai, ao) = pair(first)?;
+    let (b, bi, bo) = pair(second)?;
+    let (j, ji, jo) = pair(adapter)?;
+    let (d, di, _) = pair(downstream)?;
+    if ai != input
+        || bi != input
+        || a.end_cursor >= j.start_cursor
+        || b.end_cursor >= j.start_cursor
+        || j.end_cursor >= d.start_cursor
+        || a.end_ms > j.start_ms
+        || b.end_ms > j.start_ms
+        || j.end_ms > d.start_ms
+        || (workflow.parallelism == 1
+            && a.start_cursor < b.end_cursor
+            && b.start_cursor < a.end_cursor)
+    {
+        return None;
+    }
+    let ao = ao.get("output")?;
+    let bo = bo.get("output")?;
+    let ji = ji.as_object()?;
+    if ji.len() != 3
+        || ji.get(task_field)? != input
+        || ji.get(first_field)? != ao
+        || ji.get(second_field)? != bo
+        || !ao.is_string()
+        || !bo.is_string()
+        || !jo.is_string()
+        || di != jo
+    {
+        return None;
+    }
+    let identify = |n: &NodeSpec, reference: &ModuleRef| {
+        let def = single(
+            snapshot
+                .document
+                .agents
+                .iter()
+                .filter(|a| &a.reference == reference),
+        )?;
+        role(
+            &execution.run_id,
+            w,
+            n,
+            reference,
+            &def.definition,
+            children,
+            completed,
+        )
+    };
+    let u = [identify(first, &refs[0])?, identify(second, &refs[1])?];
+    let consumer = identify(downstream, &refs[2])?;
+    let role_bounded = |role: &WorkflowAgentEvidence| {
+        [&role.bindings, &role.tool_packs, &role.policies]
+            .iter()
+            .all(|set| {
+                set.len() <= 64
+                    && set
+                        .iter()
+                        .all(|id| bounded_identifier(id, "fan-in role module").is_ok())
+            })
+            && bounded_identifier(&role.model, "fan-in model").is_ok()
+            && bounded_identifier(&role.node, "fan-in node").is_ok()
+    };
+    if !u.iter().all(role_bounded) || !role_bounded(&consumer) {
+        return None;
+    }
+    if u[0].run_id == u[1].run_id || u.iter().any(|r| r.run_id == consumer.run_id) {
+        return None;
+    }
+    let adapter_control = direct(children, &execution.run_id, "workflow_prompt", &adapter.id)?;
+    if adapter_control.workflow_ref.as_ref()? != w {
+        return None;
+    }
+    // The claimed overlap must have actually occurred inside the corresponding
+    // completed node span, not on a writer or unlinked background model run.
+    if overlap.peak_completed_overlap > workflow.parallelism
+        || overlap.peak_completed_overlap != overlap.witnesses.len()
+        || overlap.witnesses.is_empty()
+    {
+        return None;
+    }
+    for witness in &overlap.witnesses {
+        let span = if witness.run_id == u[0].run_id {
+            &a
+        } else if witness.run_id == u[1].run_id {
+            &b
+        } else if witness.run_id == consumer.run_id && overlap.witnesses.len() == 1 {
+            &d
+        } else {
+            return None;
+        };
+        if !(span.start_cursor < witness.start_cursor
+            && witness.start_cursor < witness.end_cursor
+            && witness.end_cursor < span.end_cursor)
+        {
+            return None;
+        }
+    }
+    Some(WorkflowFanInEvidence {
+        root_run_id: execution.run_id.clone(),
+        root_evidence_digest: root_digest.into(),
+        workflow: w.clone(),
+        parallelism: workflow.parallelism,
+        upstream: u,
+        adapter: prompt.clone(),
+        adapter_node: adapter.id.clone(),
+        adapter_run_id: adapter_control.run_id.clone(),
+        downstream: consumer,
+        node_spans: [a, b, j, d],
+    })
+}

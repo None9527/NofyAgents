@@ -79,8 +79,11 @@ pub async fn extract_run_trace_with_evidence(
     let mut trace = ExtractedTrace::default();
     let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
     let mut failures = preserve_evidence.then(crate::model_failure_evidence::Tracker::default);
-    let observe_handoff =
-        preserve_evidence && execution.is_some_and(crate::workflow_handoff::eligible_snapshot);
+    let observe_handoff = preserve_evidence
+        && execution.is_some_and(|e| {
+            crate::workflow_handoff::eligible_snapshot(e)
+                || crate::workflow_handoff::eligible_fan_in(e)
+        });
     let mut after: u64 = 0;
     let mut first_ts: Option<u64> = None;
     let mut last_ts: Option<u64> = None;
@@ -113,11 +116,11 @@ pub async fn extract_run_trace_with_evidence(
             }
             last_ts = Some(env.timestamp_ms);
 
-            // Only the exact three-node candidate shape is eligible. Retain
-            // at most seven transient facts (the seventh proves noncanonical
-            // repetition); never persist their raw task/plan/output values.
+            // Exact direct handoff or two-input fan-in shapes only. Retain
+            // at most nine facts (the ninth proves noncanonical repetition);
+            // never persist raw task/plan/output values in the projection.
             if observe_handoff
-                && trace.workflow_node_facts.len() < 7
+                && trace.workflow_node_facts.len() < 9
                 && env.scope.run_id == run_id
                 && matches!(&env.event, RunEvent::Workflow{name,..} if name=="node_start" || name=="node_end")
             {

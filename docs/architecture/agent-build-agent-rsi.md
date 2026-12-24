@@ -664,3 +664,57 @@ requests; no automatic second campaign. The configured total-token ceilings
 are 100,000 per case and 240,000 for authoring (1,340,000 aggregate ceiling,
 not expected usage or independent billing). This pilot is not evidence
 of efficiency until a real paired evaluation completes.
+
+
+### Matched pilot results and controlled topology
+
+At `433d0cfa`, an actual-model optimizer selected a single writer. Both
+arms passed 4/4 train cases. Baseline/candidate confirmed tokens were
+46,833/95,310, tool calls 36/56, case wall sums 43,962/78,266 ms.
+Disjoint tokens 18,775/32,414; coupled 28,058/62,896. Both peak completed
+overlap one, all eight business/usage archives complete. Training rejected
+the cost regression, baseline remained active; neither holdout nor fresh
+deployment ran. The authored prompt prescribed repeated search and reread,
+consistent with extra steps but not a proven causal mechanism. These are
+two single-agent packages, not single versus multi-agent.
+
+The new operator experiment publishes three immutable deployments:
+A competent writer; B two readonly analysts feeding a pinned prompt
+adapter and identical writer with scheduler cap one; C exactly B with
+cap two. Published B/C documents must compare equal after changing that
+field alone. No authoring model calls or activation. Responsibility
+groups A/B are prompt-scoped; readonly capability is enforced by policy.
+No additional writer, dynamic dispatch or whole-writer retry.
+
+Two train pairs of four source files each and two faults distinguish
+independently diagnosable subsystem failures from shared-contract
+integration failures that survive either single repair. A separate
+record-processing pair is candidate-only holdout. Six cases, 24
+deterministic verifier runs check each original, both single mutants and
+fully repaired source, including expected diagnostic failure indices.
+Reference repairs stay operator-only, case quality is approximate.
+Rotate arm order, retire authoring Host, then run locked artifacts on
+fresh independent scoring Hosts with distinct trial authority.
+
+The optional bounded two-input fan-in witness extends completed model
+overlap. It checks frozen graph, exactly eight root node facts, distinct
+wrapper/control/leaf lineage and both actual upstream outputs plus
+original task in adapter input, with rendered output passed to writer.
+The receipt preserves only identifiers, role references, cursor intervals
+and timestamps, not raw task/plan text; missing/repeated facts and
+unrelated overlap do not give proof. Serial nodes must not overlap.
+Concurrent witnesses are bound to actual analyst leaf spans. Old archive
+rows do not acquire this evidence retroactively.
+
+Report quality, confirmed/unknown usage, fork-to-join and writer times,
+case wall sum and subprocess elapsed including admission and verification.
+Tool calls are not actual file mutation count. Host-observed overlap is
+not simultaneous provider compute. A/B measures delegation package
+overhead; B/C isolates scheduler configuration, subject to model/queue
+variation. No routing claim. Equal-pass candidates require at least
+5% fully evidenced token savings, or a pass gain without regression,
+and topology proof. A passing holdout remains research only, not
+activation. Twelve training executions and at most two untouched
+holdouts, 12 physical requests and 100,000 admitted tokens per case:
+168 requests/1.4M token theoretical ceiling. No authoring or automatic
+repeat after timeout/uncertain external execution.

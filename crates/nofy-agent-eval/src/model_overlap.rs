@@ -22,6 +22,8 @@ pub struct ModelOverlapEvidence {
     pub completed_spans: usize,
     /// Distinct completed run spans whose intervals have a common cursor cut.
     pub witnesses: Vec<ModelSpanEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_fan_in: Option<crate::workflow_handoff::WorkflowFanInEvidence>,
 }
 
 #[derive(Default)]
@@ -89,6 +91,7 @@ impl ModelOverlapTracker {
             peak_completed_overlap: peak.len(),
             completed_spans: self.spans.len(),
             witnesses: peak,
+            workflow_fan_in: None,
         })
     }
 }
@@ -119,6 +122,18 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn old_overlap_projection_does_not_gain_fan_in_evidence() {
+        let old = serde_json::json!({
+            "root_evidence_digest":"digest",
+            "peak_completed_overlap":1, "completed_spans":1,
+            "witnesses":[{"run_id":"a","start_cursor":1,"end_cursor":2}]
+        });
+        let decoded: ModelOverlapEvidence = serde_json::from_value(old.clone()).unwrap();
+        assert!(decoded.workflow_fan_in.is_none());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), old);
+    }
+
     #[test]
     fn completed_overlap_not_inferred_from_run_count_or_unsettled_start() {
         for (sequence, peak) in [

@@ -2039,6 +2039,16 @@ impl EvalEngine {
                 &trace.model_completed_runs,
                 digest,
             );
+            if let Some(overlap) = &mut trace.model_overlap_evidence {
+                overlap.workflow_fan_in = crate::workflow_handoff::recognize_fan_in(
+                    execution,
+                    &children,
+                    &trace.workflow_node_facts,
+                    &trace.model_completed_runs,
+                    digest,
+                    overlap,
+                );
+            }
         }
         trace.workflow_node_facts.clear();
 

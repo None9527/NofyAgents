@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Controlled topology research through real independent case Hosts.
+
+Unlike the RSI optimizer, this is an operator experiment: no model authors
+the graph, no release is activated, and no promotion gate or routing is
+claimed. Dry run publishes three exact releases without any model request.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from live_eval.client import NofyHttpClient
+from live_eval.daemon import NofyDaemonManager, find_state_dir_processes
+from live_eval.omni import normalize_base_url
+from live_eval.security import SecretScrubber
+from live_eval import controlled_topology as control, structured_coding, topology_fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("topology_rsi", ROOT / "scripts/run-rsi-live.py")
+rsi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rsi)
+TARGET = "controlled-topology-target"
+CASE_TIMEOUT_SEC = 220
+
+
+def private_json(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        path.chmod(0o600)
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+
+
+def export_arm(client, scrubber, patches, name, out, manager):
+    current = rsi.ensure(client.project_inspect(TARGET), scrubber, "inspect controlled project")
+    rsi.ensure(client.project_patch(TARGET, patches, expected_revision=current["revision"]),
+               scrubber, "patch controlled graph")
+    digest = rsi.ensure(client.release_check({"project_id": TARGET}), scrubber, "check arm")["release"]
+    result = rsi.ensure(client.request("POST", "/api/v1/releases/deploy", payload={
+        "mode": "publish", "source": {"project_id": TARGET}, "expected_release": digest,
+        "include_bundle": False}), scrubber, "publish arm")
+    if result["release"] != digest:
+        raise RuntimeError("publication identity mismatch")
+    response = client.release_inspect(digest, view="deployment")
+    rsi.ensure(response, scrubber, "export locked arm")
+    deployment = json.loads(response.raw)
+    if deployment["system"]["digest"] != digest:
+        raise RuntimeError("export identity mismatch")
+    material = json.dumps(deployment)
+    if any(secret and secret in material for secret in (manager.api_key_value, manager.token)):
+        raise RuntimeError("credential material in deployment")
+    private_json(out / (name + "-deployment.json"), deployment)
+    return digest, deployment["system"]["document"]
+
+
+def trial(args, out, case, arm, release, profile, env, scrubber):
+    prefix = case["id"] + "-" + arm
+    case_path = out / (prefix + "-case.json")
+    private_json(case_path, case)
+    state = out / (prefix + "-state")
+    state.mkdir(mode=0o700)
+    command = [args.nofyd_bin, "case-host-evaluate", "--profile-file", str(profile),
+               "--deployment", str(out / (arm + "-deployment.json")),
+               "--case-file", str(case_path), "--state-dir", str(state),
+               "--trial", prefix, "--program", "main"]
+    start = time.monotonic()
+    completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=CASE_TIMEOUT_SEC)
+    elapsed = round((time.monotonic() - start) * 1000)
+    try:
+        row = json.loads(completed.stdout)
+    except ValueError:
+        raise RuntimeError("independent scoring did not produce a result") from None
+    row["elapsed_process_ms"] = elapsed
+    row["process_exit_code"] = completed.returncode
+    control.validate_case(row, case, release)
+    if (completed.returncode == 0) != row["passed"]:
+        raise RuntimeError("independent scoring exit/result disagreement")
+    # Preserve terminal evidence even for a failed business result.
+    private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
+    residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
+    if residual:
+        raise RuntimeError("scoring authority still owns running processes; stop campaign, inspect state")
+    return row
+
+
+def run(args):
+    args.base_url = normalize_base_url(args.base_url)
+    args.task = "code"
+    args.coding_adaptive_matched = True  # opt into the same bounded length retry
+    scrubber = SecretScrubber([args.base_url])
+    if args.api_key_env:
+        scrubber.register(os.environ.get(args.api_key_env))
+    out = Path(args.out_dir).resolve()
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=Path(args.nofyd_bin), nofy_bin=Path(args.nofy_bin),
+                                scrubber=scrubber, api_key_env=args.api_key_env, api_key_ref=rsi.REF)
+    report = {"status": "incomplete", "mode": "controlled_topology", "dry_run": args.dry_run,
+              "claim": "fixed three-arm control, no activation or dynamic routing",
+              "provider_overlap_claim": "Host-observed completed spans only",
+              "rows": {a: {} for a in control.ARMS}, "holds": {}, "releases": {}, "arm_order": {}}
+    try:
+        client = NofyHttpClient(manager.start(), manager.token, scrubber=scrubber)
+        _, child, refs = structured_coding.create_registry(rsi, client, scrubber, args, manager, TARGET, adaptive=True)
+        patches = control.ops(refs)
+        documents = {}
+        for name in control.ARMS:
+            digest, document = export_arm(client, scrubber, patches[name], name, out, manager)
+            report["releases"][name] = digest
+            documents[name] = document
+        if len(set(report["releases"].values())) != 3:
+            raise RuntimeError("three distinct frozen releases required")
+        control.validate_graph_change(documents["serial"], documents["parallel"])
+        report["serial_parallel_scheduler_only"] = True
+        report["graph"] = {name: control.adaptive.inspect_graph(doc["programs"]["main"]) for name,doc in documents.items()}
+        control.validate_writer_authority(documents["single"], documents["serial"])
+        report["same_writer_definition"] = True
+        report["same_writer_and_pinned_authority"] = True
+        # All three case authorities get the same pinned package grant.
+        profile = out / "case-host-profile.json"
+        private_json(profile, child)
+        report["profile"] = subprocess.check_output(
+            [args.nofyd_bin, "case-host-profile-id", "--file", str(profile)], text=True).strip()
+        train = topology_fixtures.cases(rsi, "train")
+        holds = topology_fixtures.cases(rsi, "guard")
+        report["budget_ceiling"] = {"training_executions":len(train)*len(control.ARMS),
+                                    "holdout_executions":len(holds), "physical_calls_per_case":12,
+                                    "tokens_per_case":100000, "authoring_model_calls":0}
+        report["case_digests"] = {c["id"]:hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()
+                                  for c in train+holds}
+        active = client.release_list(view="active", system=TARGET)
+        if active.status != 200 or (active.body.get("active") or {}).get("release"):
+            raise RuntimeError("research control must not activate any release")
+        report["activation"] = None
+        env = os.environ.copy()
+        if args.api_key_env:
+            env["NOFY_CASE_SECRET_STRUCTURE_MODEL"] = manager.api_key_value
+        manager.cleanup()
+        if manager.omni_ws_dir.exists():
+            raise RuntimeError("authoring workspace not retired")
+        if args.dry_run:
+            report["status"] = "prepared_no_model_calls"
+            return 0
+        for index, case in enumerate(train):
+            report["arm_order"][case["id"]] = control.order(index)
+            for arm in control.order(index):
+                report["rows"][arm][case["id"]] = trial(args,out,case,arm,report["releases"][arm],profile,env,scrubber)
+        report["summary"] = control.summarize(report["rows"],train)
+        chosen = control.selection(report["summary"],report["rows"])
+        report["qualified_for_holdout"] = chosen
+        if chosen is None:
+            report["status"] = "no_qualified_candidate"
+            return 0
+        for case in holds:
+            report["holds"][case["id"]] = trial(args,out,case,chosen,report["releases"][chosen],profile,env,scrubber)
+        identities = [r["case_evidence"]["authority"] for arm in report["rows"].values() for r in arm.values()]
+        identities.extend(r["case_evidence"]["authority"] for r in report["holds"].values())
+        if len(identities) != len(set(identities)):
+            raise RuntimeError("holdout authority reused")
+        report["status"] = ("candidate_holdout_qualified_not_activated"
+                            if all(r["passed"] and r.get("usage_evidence_complete") is True
+                                   and control.fan_in_span(r,chosen) is not None
+                                   for r in report["holds"].values())
+                            else "candidate_holdout_rejected")
+        return 0
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        # Timeout's command can contain temporary paths; redact all known
+        # secret values before recording any failure and do not retry.
+        report["error"] = scrubber.scrub_text(exc)
+        return 1
+    finally:
+        manager.cleanup()
+        private_json(out / "topology-report.json", scrubber.scrub_obj(report))
+        print("Topology status:", report["status"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url",required=True)
+    parser.add_argument("--model",required=True)
+    parser.add_argument("--api-key-env")
+    parser.add_argument("--allow-private",action="store_true")
+    parser.add_argument("--nofyd-bin",default=str(ROOT/"target/debug/nofyd"))
+    parser.add_argument("--nofy-bin",default=str(ROOT/"target/debug/nofy"))
+    parser.add_argument("--out-dir",required=True)
+    parser.add_argument("--dry-run",action="store_true")
+    sys.exit(run(parser.parse_args()))
