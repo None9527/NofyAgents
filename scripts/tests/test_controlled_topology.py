@@ -95,12 +95,30 @@ class ControlledTopologyTests(unittest.TestCase):
             self.assertEqual(agent["definition"]["policies"],[refs["planner_floor"]])
 
     def test_retained_case_disposition_is_not_ledger_finalization(self):
+        def result(status, job, passed=False):
+            return {"status":status,"passed":passed,"run_id":"root","case_evidence":{"authority":"isolated"},
+                "case_evidence_digest":"root-digest","case_runtime_observation":{
+                    "state":"bound","run_id":"root","authority":"isolated","scored_root_evidence_digest":"root-digest",
+                    "job_submission_digest":"submission","job_status":job,"scored_execution_record_digest":"record",
+                    "observed_execution_record_digest":"record","root_tool_recovery":"not_observed",
+                     "attached_tool_recovery":"not_observed",
+                    "native_budget":{"page_exhausted":True,"root_ledgers":[{"active_operations":0,"active_children":0,
+                        "reserved":dict.fromkeys(("steps","model_calls","tool_calls","child_calls","input_tokens","output_tokens"),0)}]}}}
         for status in ("paused","budget_exceeded"):
-            self.assertEqual(control.disposition({"status":status},0),"retained_waiting")
-            self.assertEqual(control.disposition({"status":status},2),"retained_waiting")
-        self.assertEqual(control.disposition({"status":"completed","passed":False},0),"scored")
-        self.assertEqual(control.disposition({"status":"completed","passed":True},1),"retained_processes")
-        self.assertEqual(control.disposition({"status":"failed"},0),"retained_unclassified")
+            self.assertEqual(control.disposition(result(status,"waiting"),0),"retained_waiting")
+            self.assertEqual(control.disposition(result(status,"waiting"),2),"retained_waiting")
+            self.assertEqual(control.disposition({"status":status},0),"retained_unclassified")
+        self.assertEqual(control.disposition(result("completed","closed"),0),"scored")
+        self.assertEqual(control.disposition(result("completed","closed",True),1),"retained_processes")
+        self.assertEqual(control.disposition(result("failed","failed"),0),"retained_failed")
+        self.assertEqual(control.disposition(result("completed","waiting",True),0),"retained_waiting")
+        self.assertEqual(control.disposition({"status":"completed","passed":True},0),"retained_unclassified")
+        row=result("completed","closed",True)
+        for field, value in (("authority","wrong"),("observed_execution_record_digest","different"),
+                ("attached_tool_recovery","unknown"),("root_tool_recovery","present"),("native_budget",None)):
+            invalid=copy.deepcopy(row)
+            invalid["case_runtime_observation"][field]=value
+            self.assertEqual(control.disposition(invalid,0),"retained_unclassified")
         with self.assertRaises(ValueError):control.disposition({"status":"completed"},-1)
 
     def test_waiting_case_result_is_saved_with_disposition(self):
@@ -113,7 +131,12 @@ class ControlledTopologyTests(unittest.TestCase):
         row={"case_id":case["id"],"run_id":"root","case_evidence":{"authority":"isolated","release":"release"},
              "case_evidence_digest":"root-digest","case_effective_release":"effective","case_verifier_evidence":"verifier",
              "case_workspace_identity":"workspace","passed":False,"business_passed":False,"status":"budget_exceeded",
-             "metrics":{"total_confirmed_tokens":5,"wall_ms":10,"tool_calls":1}}
+             "metrics":{"total_confirmed_tokens":5,"wall_ms":10,"tool_calls":1},
+             "case_runtime_observation":{"state":"bound","run_id":"root","authority":"isolated",
+                 "scored_root_evidence_digest":"root-digest","job_submission_digest":"submission",
+                 "job_status":"waiting","scored_execution_record_digest":"record",
+                 "observed_execution_record_digest":"record","root_tool_recovery":"not_observed",
+                 "attached_tool_recovery":"unknown"}}
         result=SimpleNamespace(stdout=json.dumps(row),returncode=1,stderr="")
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)

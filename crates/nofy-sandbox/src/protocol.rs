@@ -125,6 +125,7 @@ pub enum DaemonRequest {
     },
     SessionList,
     CleanupEphemeral,
+    ShutdownIdle,
     Shutdown {
         force: bool,
     },
@@ -185,6 +186,9 @@ pub enum DaemonResponse {
         message: String,
     },
     CleanupDone,
+    IdleShutdown {
+        requested: bool,
+    },
     Count {
         count: usize,
     },

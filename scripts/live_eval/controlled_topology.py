@@ -99,11 +99,36 @@ def disposition(row, related_process_count):
     """
     if type(related_process_count) is not int or related_process_count < 0:
         raise ValueError("invalid process observation")
-    if row.get("status") in ("paused", "budget_exceeded"):
+    observation = row.get("case_runtime_observation") or {}
+    if (observation.get("state") != "bound"
+            or observation.get("run_id") != row.get("run_id")
+            or observation.get("authority") != (row.get("case_evidence") or {}).get("authority")
+            or observation.get("scored_root_evidence_digest") != row.get("case_evidence_digest")
+            or not observation.get("job_submission_digest")):
+        return "retained_unclassified"
+    job = observation.get("job_status")
+    if job == "waiting":
         return "retained_waiting"
+    if job == "failed":
+        return "retained_failed"
     if related_process_count:
         return "retained_processes"
-    if row.get("status") != "completed":
+    native = observation.get("native_budget") or {}
+    ledgers = native.get("root_ledgers")
+    # This particular pilot declares native root governance. Do not use
+    # absence/partial enumeration as evidence of settled reservations.
+    if (native.get("page_exhausted") is not True or not ledgers
+            or any(ledger.get("active_operations") != 0 or ledger.get("active_children") != 0
+                   or set(ledger.get("reserved") or {}) != {"steps","model_calls","tool_calls","child_calls","input_tokens","output_tokens"}
+                   or any(type(value) is not int or value != 0 for value in ledger["reserved"].values())
+                   for ledger in ledgers)):
+        return "retained_unclassified"
+    if (job != "closed"
+            or row.get("status") != "completed"
+            or not observation.get("scored_execution_record_digest")
+            or observation.get("scored_execution_record_digest") != observation.get("observed_execution_record_digest")
+            or observation.get("root_tool_recovery") != "not_observed"
+            or observation.get("attached_tool_recovery") != "not_observed"):
         return "retained_unclassified"
     return "scored"
 

@@ -231,6 +231,8 @@ pub fn run_daemon(config: DaemonConfig) -> Result<()> {
             session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
             active_one_shots: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            #[cfg(unix)]
+            admission: Mutex::new(()),
             last_activity_ms: AtomicU64::new(now_ms()),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -270,28 +272,9 @@ pub fn run_daemon(config: DaemonConfig) -> Result<()> {
                             break;
                         }
                         if idle_timeout_ms > 0
-                            && watch_state.active_conns.load(Ordering::Acquire) == 0
-                            && watch_state.active_one_shots.load(Ordering::Acquire) == 0
+                            && matches!(watch_state.try_stop_idle(0, Some(idle_timeout_ms)), Ok(true))
                         {
-                            match watch_state.has_non_terminal_sessions() {
-                                Ok(false) => {
-                                    let idle_for = now_ms().saturating_sub(
-                                        watch_state.last_activity_ms.load(Ordering::Acquire),
-                                    );
-                                    if idle_for >= idle_timeout_ms {
-                                        watch_state.stop.cancel();
-                                        break;
-                                    }
-                                }
-                                Ok(true) => {}
-                                Err(err) => {
-                                    eprintln!(
-                                        "nofy-proc-daemon: watchdog detected poisoned session state: {err}"
-                                    );
-                                    watch_state.stop.cancel();
-                                    break;
-                                }
-                            }
+                            break;
                         }
                     }
                 }
@@ -313,6 +296,9 @@ pub fn run_daemon(config: DaemonConfig) -> Result<()> {
                             continue;
                         }
                     };
+                    if !state.admit_connection()? {
+                        break;
+                    }
                     let state_conn = state.clone();
                     state.tasks.spawn(async move {
                         handle_connection(state_conn, stream).await;
@@ -379,12 +365,57 @@ struct DaemonState {
     session_slots: Arc<Semaphore>,
     active_one_shots: AtomicUsize,
     active_conns: AtomicUsize,
+    // Serialize listener admission with the idle-only stop decision.
+    #[cfg(unix)]
+    admission: Mutex<()>,
     last_activity_ms: AtomicU64,
     stop: CancellationToken,
     tasks: TaskTracker,
 }
 
 impl DaemonState {
+    #[cfg(unix)]
+    fn admit_connection(&self) -> Result<bool> {
+        let _admission = self.admission.lock().map_err(|_| {
+            SandboxError::Unavailable("daemon connection admission poisoned".into())
+        })?;
+        if self.stop.is_cancelled() {
+            return Ok(false);
+        }
+        // Count accepted sockets before spawning their async handler. An
+        // idle-stop command cannot race an accepted but unpolled request.
+        self.active_conns.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn try_stop_idle(&self, own_connections: usize, min_idle_ms: Option<u64>) -> Result<bool> {
+        let _admission = self.admission.lock().map_err(|_| {
+            SandboxError::Unavailable("daemon connection admission poisoned".into())
+        })?;
+        if self.stop.is_cancelled()
+            || self.active_conns.load(Ordering::Acquire) != own_connections
+            || self.active_one_shots.load(Ordering::Acquire) != 0
+            || self.has_non_terminal_sessions()?
+            || min_idle_ms.is_some_and(|ms| {
+                now_ms().saturating_sub(self.last_activity_ms.load(Ordering::Acquire)) < ms
+            })
+        {
+            return Ok(false);
+        }
+        // A journal entry is evidence of owned or unresolved process work.
+        // An idle-only request must not trigger a recovery sweep.
+        #[cfg(target_os = "linux")]
+        if let Some(store) = &self.cgroup_store
+            && store.pending()? != 0
+        {
+            return Ok(false);
+        }
+        self.stop.cancel();
+        Ok(true)
+    }
+
     fn touch(&self) {
         self.last_activity_ms.store(now_ms(), Ordering::Release);
     }
@@ -535,14 +566,12 @@ impl LiveSession {
 async fn handle_connection(state: Arc<DaemonState>, stream: tokio::net::UnixStream) {
     use std::os::fd::AsRawFd;
 
+    // Connection admission has already been counted by the accept loop.
+    let _conn_guard = ConnGuard(state.clone());
     // Mandatory peer UID validation before reading a single byte.
     if protocol::verify_peer_uid(stream.as_raw_fd()).is_err() {
         return;
     }
-
-    state.active_conns.fetch_add(1, Ordering::AcqRel);
-    state.touch();
-    let _conn_guard = ConnGuard(state.clone());
 
     let (mut reader, mut writer) = stream.into_split();
     let request: DaemonRequest = tokio::select! {
@@ -767,6 +796,13 @@ async fn handle_connection(state: Arc<DaemonState>, stream: tokio::net::UnixStre
             };
             let _ = write_frame(&mut writer, &response).await;
         }
+        DaemonRequest::ShutdownIdle => {
+            let response = match state.try_stop_idle(1, None) {
+                Ok(requested) => DaemonResponse::IdleShutdown { requested },
+                Err(err) => DaemonResponse::from_error(err),
+            };
+            let _ = write_frame(&mut writer, &response).await;
+        }
         DaemonRequest::Shutdown { force } => {
             let cancel_res = state.cancel_all_sessions(force);
             let has_active_res = if force {
@@ -790,16 +826,16 @@ async fn handle_connection(state: Arc<DaemonState>, stream: tokio::net::UnixStre
 struct ConnGuard(Arc<DaemonState>);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 struct OneShotGuard(Arc<DaemonState>);
 impl Drop for OneShotGuard {
     fn drop(&mut self) {
-        self.0.active_one_shots.fetch_sub(1, Ordering::AcqRel);
         self.0.touch();
+        self.0.active_one_shots.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2674,6 +2710,66 @@ mod tests {
         drop(listener);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn idle_stop_fences_accepted_but_unpolled_connections() {
+        let state = Arc::new(DaemonState {
+            own_exe: PathBuf::from("/bin/true"),
+            _own_exe_file: None,
+            #[cfg(target_os = "linux")]
+            cgroup_store: None,
+            sessions: Mutex::new(BTreeMap::new()),
+            session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            active_one_shots: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            admission: Mutex::new(()),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        });
+        assert!(state.admit_connection().unwrap());
+        let own = ConnGuard(state.clone());
+        assert!(state.admit_connection().unwrap());
+        let other = ConnGuard(state.clone());
+        assert!(!state.try_stop_idle(1, None).unwrap());
+        assert!(!state.stop.is_cancelled());
+        drop(other);
+        assert!(state.try_stop_idle(1, None).unwrap());
+        assert!(!state.admit_connection().unwrap());
+        drop(own);
+        assert_eq!(state.active_conns.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_stop_preserves_unresolved_process_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let _private = nofy_fs::private::ensure_private_dir(&journal).unwrap();
+        let root = journal.canonicalize().unwrap();
+        let store = crate::cgroup::linux::CgroupStore::open(&root).unwrap();
+        // A private test fixture representing an unresolved entry. No real
+        // cgroup or process is created; idle observation must not recover it.
+        let unresolved = root.join("job-test-pending");
+        std::fs::create_dir(&unresolved).unwrap();
+        let state = DaemonState {
+            own_exe: PathBuf::from("/bin/true"),
+            _own_exe_file: None,
+            cgroup_store: Some(store),
+            sessions: Mutex::new(BTreeMap::new()),
+            session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            active_one_shots: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            admission: Mutex::new(()),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        };
+        assert!(!state.try_stop_idle(0, None).unwrap());
+        assert!(!state.stop.is_cancelled());
+        assert!(unresolved.is_dir());
+    }
+
     #[test]
     fn poisoned_session_mutexes_return_unavailable_errors() {
         let state = Arc::new(DaemonState {
@@ -2685,6 +2781,8 @@ mod tests {
             session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
             active_one_shots: AtomicUsize::new(0),
             active_conns: AtomicUsize::new(0),
+            #[cfg(unix)]
+            admission: Mutex::new(()),
             last_activity_ms: AtomicU64::new(now_ms()),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),

@@ -58,6 +58,13 @@ use tokio_util::sync::CancellationToken;
 const FALLBACK_TICK: Duration = Duration::from_millis(500);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// A replay is historical evidence, not a current lifecycle observation.
+#[derive(Debug)]
+pub struct LockedCaseEvaluation {
+    pub result: CaseExecutionResult,
+    pub replayed: bool,
+}
+
 #[derive(Clone)]
 pub struct EvalEngine {
     store: EvalStore,
@@ -100,11 +107,8 @@ impl EvalEngine {
         self
     }
 
-    /// Run one externally supplied locked release using the exact same
-    /// independent case machinery as a paired Eval. The source need never
-    /// be installed into the scoring Host catalog or have its original
-    /// workspace path available. Durable case admission/recovery receipts are
-    /// retained; this standalone trial is not a promotion or a paired Eval.
+    /// Return the frozen score for a named independent trial, without
+    /// re-dispatching an already scored case.
     pub async fn evaluate_locked_case(
         &self,
         parent: &KernelContext,
@@ -115,6 +119,29 @@ impl EvalEngine {
         case: &EvalCaseSpec,
         shutdown: &CancellationToken,
     ) -> Result<CaseExecutionResult> {
+        Ok(self
+            .evaluate_locked_case_with_receipt(
+                parent, profile, trial, bundle, program, case, shutdown,
+            )
+            .await?
+            .result)
+    }
+
+    /// Run one externally supplied locked release using the exact same
+    /// independent case machinery as a paired Eval. The source need never
+    /// be installed into the scoring Host catalog or have its original
+    /// workspace path available. Durable case admission/recovery receipts are
+    /// retained; this standalone trial is not a promotion or a paired Eval.
+    pub async fn evaluate_locked_case_with_receipt(
+        &self,
+        parent: &KernelContext,
+        profile: &str,
+        trial: &str,
+        bundle: &SystemBundle,
+        program: &str,
+        case: &EvalCaseSpec,
+        shutdown: &CancellationToken,
+    ) -> Result<LockedCaseEvaluation> {
         crate::spec::bounded_identifier(trial, "standalone case trial")?;
         crate::spec::bounded_identifier(program, "standalone case program")?;
         case.validate()?;
@@ -1324,7 +1351,10 @@ impl EvalEngine {
                 )
                 .await
             {
-                Ok(case_result) => {
+                Ok(LockedCaseEvaluation {
+                    result: case_result,
+                    ..
+                }) => {
                     self.store
                         .save_case_result(&guard_eval_key, "guard", None, &case_result)
                         .await?;
@@ -1565,7 +1595,7 @@ impl EvalEngine {
                         )
                         .await
                     {
-                        Ok(res) => {
+                        Ok(LockedCaseEvaluation { result: res, .. }) => {
                             self.store
                                 .save_case_result(&eval_id, "baseline", None, &res)
                                 .await?;
@@ -1639,7 +1669,7 @@ impl EvalEngine {
                 )
                 .await
             {
-                Ok(res) => {
+                Ok(LockedCaseEvaluation { result: res, .. }) => {
                     let base_pass = baseline_results
                         .as_ref()
                         .and_then(|map| map.get(&case.id))
@@ -1699,7 +1729,7 @@ impl EvalEngine {
         case: &EvalCaseSpec,
         options: CaseRunOptions<'_>,
         shutdown: &CancellationToken,
-    ) -> Result<CaseExecutionResult> {
+    ) -> Result<LockedCaseEvaluation> {
         if let Some(profile) = options.case_host {
             let provider = self.case_host_provider(profile)?;
             let timeout_ms = case.timeout_ms.unwrap_or(options.default_timeout_ms);
@@ -1717,6 +1747,33 @@ impl EvalEngine {
             .with_protected_parent_root(parent.state_dir());
             let expected = request.evidence().clone();
             let parent_root = parent.state_dir().to_path_buf();
+            let standalone = arm == "standalone";
+            let _standalone_guard = if standalone {
+                let lock_root = parent_root.clone();
+                let lock_evidence = expected.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::case_host::admission_intent::lock_standalone_score(
+                            &lock_root,
+                            &lock_evidence,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        EvalError::Unavailable(format!("standalone scoring lock task: {e}"))
+                    })??,
+                )
+            } else {
+                None
+            };
+            if standalone
+                && let Some(result) = lookup_locked_score(&parent_root, &expected, &case.id).await?
+            {
+                return Ok(LockedCaseEvaluation {
+                    result,
+                    replayed: true,
+                });
+            }
             let lookup_root = parent_root.clone();
             let lookup_evidence = expected.clone();
             let prior = tokio::task::spawn_blocking(move || {
@@ -1743,8 +1800,9 @@ impl EvalEngine {
                     lease.deadline_unix_ms(),
                     lease.workspace(),
                 )?;
+                let persist_root = parent_root.clone();
                 tokio::task::spawn_blocking(move || {
-                    crate::case_host::admission_intent::persist(&parent_root, &intent)
+                    crate::case_host::admission_intent::persist(&persist_root, &intent)
                 })
                 .await
                 .map_err(|e| {
@@ -1770,17 +1828,29 @@ impl EvalEngine {
                 .await
             }
             .await;
-            // The child worker and all its resources must settle before any
-            // independent workspace or verifier observation is accepted.
+            // Join the child worker before observing its workspace or verifier.
+            // This is not proof of job closure or reservation settlement.
             let closed = lease.quiesce().await;
             let observation = match (result, closed) {
                 (Ok(observation), Ok(())) => observation,
                 (Err(error), _) | (_, Err(error)) => return Err(error),
             };
+            let root_evidence =
+                observation
+                    .trace
+                    .root_evidence_digest
+                    .clone()
+                    .ok_or_else(|| {
+                        EvalError::Invalid("independent case root evidence missing".into())
+                    })?;
+            let runtime = lease
+                .observe_runtime(root_evidence, observation.execution_record_digest.clone())
+                .await?;
             let mut result = self
                 .score_observation(parent, case, observation, Some(&lease), shutdown)
                 .await?;
             result.case_evidence = Some(expected.clone());
+            result.case_runtime_observation = Some(runtime);
             result.case_effective_release =
                 Some(lease.effective_bundle().unwrap_or(bundle).digest.clone());
             if let Some(ws) = lease.workspace() {
@@ -1830,7 +1900,24 @@ impl EvalEngine {
                     expected.authority, result.run_id
                 ));
             }
-            Ok(result)
+            if standalone {
+                let archived = result.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::case_host::admission_intent::persist_standalone_score(
+                        &parent_root,
+                        &expected,
+                        &archived,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    EvalError::Unavailable(format!("standalone score persist task: {e}"))
+                })??;
+            }
+            Ok(LockedCaseEvaluation {
+                result,
+                replayed: false,
+            })
         } else {
             let compiled = shared
                 .ok_or_else(|| EvalError::Invalid("shared case Host compilation missing".into()))?;
@@ -1839,8 +1926,13 @@ impl EvalEngine {
                     parent, eval_id, arm, compiled, program, case, options, shutdown, None,
                 )
                 .await?;
-            self.score_observation(parent, case, observation, None, shutdown)
-                .await
+            let result = self
+                .score_observation(parent, case, observation, None, shutdown)
+                .await?;
+            Ok(LockedCaseEvaluation {
+                result,
+                replayed: false,
+            })
         }
     }
 
@@ -2064,7 +2156,17 @@ impl EvalEngine {
             || independent.is_some_and(|(_, deadline, _, _)| {
                 trace.last_event_ms.is_none_or(|last| last > deadline)
             });
+        let execution_record_digest = if independent.is_some() {
+            wait_outcome
+                .execution
+                .as_ref()
+                .map(content_digest)
+                .transpose()?
+        } else {
+            None
+        };
         Ok(CaseRunObservation {
+            execution_record_digest,
             run_id,
             trace,
             timed_out,
@@ -2082,6 +2184,7 @@ impl EvalEngine {
         shutdown: &CancellationToken,
     ) -> Result<CaseExecutionResult> {
         let CaseRunObservation {
+            execution_record_digest: _,
             run_id,
             trace,
             timed_out,
@@ -2608,6 +2711,21 @@ fn short_sha256(parts: &[&str]) -> String {
     hex.get(..24).unwrap_or(&hex).to_owned()
 }
 
+async fn lookup_locked_score(
+    parent_state: &Path,
+    evidence: &crate::CaseEvidenceLocation,
+    case_id: &str,
+) -> Result<Option<CaseExecutionResult>> {
+    let root = parent_state.to_owned();
+    let evidence = evidence.clone();
+    let case_id = case_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::case_host::admission_intent::lookup_standalone_score(&root, &evidence, &case_id)
+    })
+    .await
+    .map_err(|e| EvalError::Unavailable(format!("standalone score lookup task: {e}")))?
+}
+
 struct CaseRunOptions<'a> {
     default_timeout_ms: u64,
     approval_policy: EvalApprovalPolicy,
@@ -2616,6 +2734,7 @@ struct CaseRunOptions<'a> {
 }
 
 struct CaseRunObservation {
+    execution_record_digest: Option<String>,
     run_id: String,
     trace: ExtractedTrace,
     timed_out: bool,

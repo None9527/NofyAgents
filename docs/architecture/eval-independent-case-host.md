@@ -112,3 +112,59 @@ nofyd case-host-evaluate --profile-file leaf-profile.json --deployment exported.
 This is a standalone verified case execution, not promotion or a paired Eval; it retains the independent case evidence rather than fabricating a parent catalog publication. Runtime paths remain explicitly operator-granted, so it is not an assertion that native binaries are portable across operating systems.
 
 The standalone path was exercised with the actual DeepSeek Flash model on a different percentage-clamping repair, an exported seed deployment and a retired original workspace. A fresh scoring Host with no source catalog re-bound and completed the release: 7,671 input + 715 output confirmed tokens, 4 model calls and 4 tool calls, zero tool errors and a passed Python verifier. That is an unmodified seed deployment proof, not an accepted optimized release. The deterministic standalone CLI regression additionally runs the same exported package twice with the same retained trial identity after retiring its source path; the effective release, run, root evidence and verifier receipt all match and the repair marker is written only once.
+
+## Standalone scoring boundary and native disposition
+
+A score and the runtime's current status are different facts. An independent
+worker join permits the verifier to inspect its retained workspace; it does
+not imply that a recoverable job, attached child, reservation or uncertain
+external effect is settled.
+
+The optional `case_runtime_observation` is a redacted point-in-time native
+read after worker join. It binds the original authority, run, job sequence
+and submission digest and compares the execution record from scoring with
+the record read after quiescence. JobMissing, QueryUnavailable and
+IdentityMismatch remain explicit; a score's string status never fabricates
+a native job status. Waiting and Failed are recoverable queue states;
+Closed is distinct from Cancelled and administrative Abandoned. The
+observed root/attached tool recovery flags are advisory, not reconciliation:
+empty paginated views with a continuation and query errors are Unknown.
+A bounded native budget page retains per-root-ledger reservations and active
+operations/child counts without retaining raw operation payloads. Page
+exhaustion is explicit. Overlapping governance scopes must not be added as
+if they were independent consumption, and this read cannot certify external
+BudgetStore settlement.
+
+A standalone score receipt is separately frozen in the parent-owned private
+case admission directory, before the independent authority guard is released.
+A per-authority parent lock also fences concurrent score lookup and child
+worker admission.
+The receipt binds the admission identity, effective release, workspace,
+scored root evidence and result digest. It is bounded, written durably with
+no replacement, checked on reopen, and returned as historical evidence with
+an explicit replay marker in the SDK's
+`evaluate_locked_case_with_receipt`. Replaying an already scored trial
+does not open a case worker, repeat model requests or dispatch a verifier.
+Changing the case/profile/release/trial means a different authority.
+A corrupted receipt fails closed rather than replaying or resubmitting.
+Paired Eval and Gate results continue to use the normal Eval persistence
+contract; the standalone receipt does not create a parent Eval or active
+release. A new live disposition query, not an archived receipt, is needed
+before any future operator-directed lifecycle mutation.
+
+Standalone helper shutdown uses an idle-only request, not the historical
+administrative shutdown operation that may cancel non-surviving sessions.
+The daemon serializes accepted socket admission with the idle-stop
+decision, checks for other accepted connections, active one-shots,
+nonterminal sessions and remaining Linux process-journal entries, and
+does not spawn a helper for cleanup. A Busy/unknown result never falls
+back to cancellation. Acceptance is not a physical-exit receipt.
+Only a fresh scored Closed job with a matching execution record, no observed
+tool recovery and a fully enumerated native budget page without active
+reservations is eligible for the standalone idle request. A verifier
+failure alone is not a reason to retain a physically idle helper, and a
+passing score alone does not authorize stopping a retained job. The score
+is delivered before helper housekeeping. Waiting/Failed/unknown or archived
+trials remain retained without implicit resume, cancellation or abandonment.
+Explicit operator finalization, with a separately durable lifecycle receipt,
+is a different operation and is not implemented by this scoring boundary.

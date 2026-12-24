@@ -472,6 +472,20 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         !unapproved_result.passed && unapproved_result.status == "paused",
         "{unapproved_result:?}"
     );
+    let paused = unapproved_result.case_runtime_observation.as_ref().unwrap();
+    assert_eq!(
+        paused.job_status,
+        Some(nofy_agent_runtime::runtime_contract::JobStatus::Waiting),
+        "{paused:?}"
+    );
+    assert!(!paused.closed_at_scored_record());
+    assert!(
+        paused
+            .native_budget
+            .as_ref()
+            .is_some_and(|budget| !budget.no_native_reservations_observed()),
+        "{paused:?}"
+    );
     let untouched = nofy_agent_eval::verifier::PreparedWorkspace::reopen_durable(
         unapproved.workspace.as_ref().unwrap(),
         &cases_root.join(&unapproved_result.case_evidence.as_ref().unwrap().authority),
@@ -558,6 +572,12 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         .unwrap();
     assert!(!mixed_failure.passed);
     assert!(!mixed_failure.usage_evidence_complete);
+    let interrupted_model = mixed_failure.case_runtime_observation.as_ref().unwrap();
+    assert!(
+        !interrupted_model.closed_at_scored_record(),
+        "{interrupted_model:?}"
+    );
+
     let proof = mixed_failure.model_failure_evidence.as_ref().unwrap();
     let mixed_leaf = proof
         .receipts
@@ -902,6 +922,11 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
     assert!(incorrect.workflow_handoff_evidence.is_some());
     assert_eq!(incorrect.business_passed, Some(false));
     assert!(!incorrect.passed);
+    let completed_but_failed = incorrect.case_runtime_observation.as_ref().unwrap();
+    assert!(
+        completed_but_failed.closed_at_scored_record(),
+        "{completed_but_failed:?}"
+    );
     assert_eq!(
         report(incorrect).verdict,
         nofy_agent_eval::EvalVerdict::Rejected

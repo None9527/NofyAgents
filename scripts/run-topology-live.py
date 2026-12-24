@@ -85,6 +85,14 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
     # A scored failure is not necessarily a terminal runtime job. Record
     # the observed boundary before deciding whether to admit another trial.
     residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
+    # Idle-stop acceptance is not physical exit. Allow a bounded grace
+    # period only for a fully observed closed scoring boundary; never
+    # wait/retry a paid case or attempt to terminate retained work.
+    if residual and control.disposition(row, 0) == "scored":
+        deadline = time.monotonic() + 3
+        while residual and time.monotonic() < deadline:
+            time.sleep(0.05)
+            residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
     row["related_process_count"] = len(residual)
     row["trial_disposition"] = control.disposition(row, len(residual))
     private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))

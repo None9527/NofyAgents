@@ -23,13 +23,15 @@ pub mod workflow_handoff;
 
 pub use case_host::{
     CaseEvidenceLocation, CaseGateObservation, CaseHostLease, CaseHostProvider, CaseHostRequest,
+    CaseJobObservationState, CaseRuntimeObservation, NativeBudgetObservation,
+    NativeBudgetReservation, RecoveryObservation,
 };
 pub use diagnosis::{
     AbSummary, AggregateMetrics, AssertionDiff, CaseClassification, CaseExecutionResult,
     CostRatios, CursorRange, EvalDiagnosis, EvalStage, EvalSubject, EvalVerdict,
     FailedCaseDiagnosis, FailureClass, VerifierFailureSummary, VerifierOutcome,
 };
-pub use engine::EvalEngine;
+pub use engine::{EvalEngine, LockedCaseEvaluation};
 pub use error::{EvalError, Result};
 pub use extension::EvalGateExtension;
 pub use policy::{PolicyPreflightReport, check_change_policy};

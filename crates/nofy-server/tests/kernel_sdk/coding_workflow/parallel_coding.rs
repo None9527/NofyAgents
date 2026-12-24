@@ -435,6 +435,42 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         before.passed && after.passed,
         "baseline={before:?} candidate={after:?}"
     );
+    use nofy_agent_eval::{CaseJobObservationState, RecoveryObservation};
+    use nofy_agent_runtime::runtime_contract::JobStatus;
+    for result in [&before, &after] {
+        let observed = result
+            .case_runtime_observation
+            .as_ref()
+            .expect("native job observation");
+        assert_eq!(
+            observed.state,
+            CaseJobObservationState::Bound,
+            "{observed:?}"
+        );
+        assert_eq!(observed.job_status, Some(JobStatus::Closed), "{observed:?}");
+        assert_eq!(observed.run_id, result.run_id);
+        assert_eq!(
+            Some(observed.scored_root_evidence_digest.as_str()),
+            result.case_evidence_digest.as_deref()
+        );
+        assert!(observed.closed_at_scored_record(), "{observed:?}");
+        let native = observed
+            .native_budget
+            .as_ref()
+            .expect("bounded native budget observation");
+        assert!(
+            !native.root_ledgers.is_empty() && native.no_native_reservations_observed(),
+            "{native:?}"
+        );
+        assert_eq!(
+            observed.root_tool_recovery,
+            RecoveryObservation::NotObserved
+        );
+        assert_eq!(
+            observed.attached_tool_recovery,
+            RecoveryObservation::NotObserved
+        );
+    }
     assert_eq!(before.distinct_model_runs, Some(1));
     assert_eq!(after.distinct_model_runs, Some(3));
     assert_eq!(before.business_passed, Some(true));
@@ -555,7 +591,7 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
     lease.close().await.unwrap();
     let calls = state.calls.load(Ordering::SeqCst);
     let replay = engine
-        .evaluate_locked_case(
+        .evaluate_locked_case_with_receipt(
             &parent.context(),
             provider.profile(),
             "parallel-candidate",
@@ -566,6 +602,12 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         )
         .await
         .unwrap();
+    assert!(replay.replayed);
+    let replay = replay.result;
+    assert_eq!(
+        replay, after,
+        "standalone score is immutable, including lifecycle evidence and metrics"
+    );
     assert_eq!(replay.case_evidence_digest, after.case_evidence_digest);
     assert_eq!(replay.case_verifier_evidence, after.case_verifier_evidence);
     assert_eq!(replay.model_overlap_evidence, after.model_overlap_evidence);
@@ -632,4 +674,146 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         std::fs::read_to_string(source_dir.path().join("pricing.py")).unwrap(),
         "PARENT_SENTINEL"
     );
+
+    // The two readonly specialists execute their first read, then exhaust
+    // their own one-step caps. The integrator must never be admitted.
+    let (budget_doc, _) = parallel_doc(source_dir.path(), root, true);
+    let mut budget_doc = serde_json::to_value(budget_doc).unwrap();
+    for agent in &mut budget_doc["programs"]["main"]["document"]["agents"]
+        .as_array_mut()
+        .unwrap()[..2]
+    {
+        agent["definition"]["settings"]["max_steps"] = json!(1);
+    }
+    let limited = parent
+        .context()
+        .prepare_candidate_document(serde_json::from_value(budget_doc).unwrap())
+        .await
+        .unwrap();
+    let limited_score = engine
+        .evaluate_locked_case_with_receipt(
+            &parent.context(),
+            provider.profile(),
+            "parallel-local-cap",
+            &limited,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    assert!(!limited_score.replayed);
+    let limited_score = limited_score.result;
+    assert!(!limited_score.passed, "{limited_score:?}");
+    assert_eq!(limited_score.status, "budget_exceeded", "{limited_score:?}");
+    let observed = limited_score.case_runtime_observation.as_ref().unwrap();
+    assert_eq!(
+        observed.state,
+        CaseJobObservationState::Bound,
+        "{observed:?}"
+    );
+    assert_eq!(
+        observed.job_status,
+        Some(JobStatus::Waiting),
+        "{observed:?}"
+    );
+    assert!(!observed.closed_at_scored_record());
+    let held = observed
+        .native_budget
+        .as_ref()
+        .expect("retained reservation evidence");
+    assert!(held.page_exhausted, "{held:?}");
+    assert!(!held.no_native_reservations_observed(), "{held:?}");
+    assert!(
+        held.root_ledgers
+            .iter()
+            .any(|scope| scope.active_children > 0),
+        "{held:?}"
+    );
+    let stopped_calls = state.calls.load(Ordering::SeqCst);
+    assert_eq!(stopped_calls - calls, 2, "never admit the integrator");
+    let request = CaseHostRequest::new(
+        provider.profile(),
+        "parallel-local-cap",
+        "standalone",
+        &case.id,
+        "main",
+        &content_digest(&case).unwrap(),
+        &limited,
+        90000,
+    )
+    .unwrap()
+    .with_workspace(case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let retained = provider.open(request).await.unwrap();
+    retained
+        .context()
+        .runtime_queries()
+        .execution_job(&limited_score.run_id)
+        .await
+        .unwrap()
+        .map(|job| {
+            assert_eq!(job.status, JobStatus::Waiting);
+            assert_eq!(Some(job.digest), observed.job_submission_digest.clone());
+        })
+        .expect("retained native job");
+    let workspace = retained.workspace().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("pricing.py")).unwrap(),
+        PRICING
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("receipt.py")).unwrap(),
+        RECEIPT
+    );
+    retained.close().await.unwrap();
+    let reopened_engine = EvalEngine::open(parent.state_dir())
+        .unwrap()
+        .with_case_host_provider(provider.clone());
+    let frozen = reopened_engine
+        .evaluate_locked_case_with_receipt(
+            &parent.context(),
+            provider.profile(),
+            "parallel-local-cap",
+            &limited,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    assert!(frozen.replayed);
+    assert_eq!(frozen.result, limited_score);
+    assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
+
+    // A frozen result is tamper-evident. A missing/corrupt digest cannot
+    // cause the evaluator to rerun the case, even though the job is Waiting.
+    let score_path = parent
+        .state_dir()
+        .join("eval/case-admission-intents")
+        .join(format!(
+            "{}.score",
+            limited_score.case_evidence.as_ref().unwrap().authority
+        ));
+    let mut encoded: Value = serde_json::from_slice(&std::fs::read(&score_path).unwrap()).unwrap();
+    encoded["result"]["passed"] = json!(true);
+    std::fs::write(&score_path, serde_json::to_vec(&encoded).unwrap()).unwrap();
+    let error = reopened_engine
+        .evaluate_locked_case_with_receipt(
+            &parent.context(),
+            provider.profile(),
+            "parallel-local-cap",
+            &limited,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, nofy_agent_eval::EvalError::Conflict(_)),
+        "{error}"
+    );
+    assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
 }

@@ -303,7 +303,7 @@ async fn run_locked_case(
     let ctx = host.context();
     let worker = tokio::spawn(async move { host.run_worker(worker_stop, 2).await });
     let result = engine
-        .evaluate_locked_case(
+        .evaluate_locked_case_with_receipt(
             &ctx,
             provider.profile(),
             &trial,
@@ -315,23 +315,53 @@ async fn run_locked_case(
         .await;
     stop.cancel();
     worker.await??;
-    let result = result?;
-    if nofy_sandbox::platform_supported() && result.passed {
-        // This command owns a non-listening, dedicated scoring authority.
-        // Ask the idle helpers to stop without forcing any retained work.
-        ctx.loader().daemon.shutdown_daemon(false).await?;
+    let scored = result?;
+    let result = scored.result;
+    // Deliver the frozen historical score independently of helper cleanup.
+    println!("{}", serde_json::to_string(&result)?);
+    let completed = result
+        .case_runtime_observation
+        .as_ref()
+        .is_some_and(|observation| {
+            observation.closed_at_scored_record()
+                && observation.root_tool_recovery
+                    == nofy_agent_eval::RecoveryObservation::NotObserved
+                && observation.attached_tool_recovery
+                    == nofy_agent_eval::RecoveryObservation::NotObserved
+                && observation
+                    .native_budget
+                    .as_ref()
+                    .is_some_and(|budget| budget.no_native_reservations_observed())
+        });
+    if nofy_sandbox::platform_supported() && !scored.replayed && completed {
+        // Scoring and cleanup are independent. A verifier failure may still
+        // have a Closed job. Never use the administrative shutdown command
+        // here; it can cancel non-surviving sessions.
+        if ctx
+            .loader()
+            .daemon
+            .shutdown_idle_if_running()
+            .await
+            .is_err()
+        {
+            eprintln!("scoring helper idle shutdown unavailable; score retained");
+        }
         if let Some(evidence) = &result.case_evidence {
             let child = state
                 .join("eval")
                 .join("case-hosts")
                 .join(&evidence.authority)
                 .join("host");
-            nofy_sandbox::DaemonClient::open_for_state_dir(&child)?
-                .shutdown_daemon(false)
-                .await?;
+            match nofy_sandbox::DaemonClient::open_for_state_dir(&child) {
+                Ok(client) => {
+                    if client.shutdown_idle_if_running().await.is_err() {
+                        eprintln!("case helper idle shutdown unavailable; score retained");
+                    }
+                }
+                Err(_) => eprintln!("case helper unavailable; score retained"),
+            }
         }
     }
-    println!("{}", serde_json::to_string(&result)?);
     if !result.passed {
         return Err("standalone case failed verification".into());
     }

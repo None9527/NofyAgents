@@ -4,7 +4,10 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
-use nofy_sandbox::{DaemonClient, NamespaceLimits, RuntimeSpec, SandboxSpec, SingleProcessProfile};
+use nofy_sandbox::{
+    DaemonClient, IdleShutdownOutcome, NamespaceLimits, RuntimeSpec, SandboxSpec,
+    SingleProcessProfile,
+};
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -278,6 +281,10 @@ while True:
         .unwrap();
     assert!(ack1_dup.deduplicated);
 
+    assert_eq!(
+        client_v2.shutdown_idle_if_running().await.unwrap(),
+        IdleShutdownOutcome::Busy
+    );
     // Reusing `input_seq = 1` with DIFFERENT bytes -> MUST return Conflict!
     let conflict = client_v2
         .session_write(&session_id, 1, b"DIFFERENT\n".to_vec(), false)
@@ -424,6 +431,14 @@ async fn one_shot_single_process_cancels_and_reaps_cleanly_via_daemon() {
     .await
     .unwrap();
 
+    assert_eq!(
+        client.shutdown_idle_if_running().await.unwrap(),
+        IdleShutdownOutcome::Busy
+    );
+    assert!(
+        !handle.is_finished(),
+        "idle admission must not cancel a running operation"
+    );
     cancel_trigger.cancel();
     let err = handle.await.unwrap().unwrap_err();
     assert!(err.to_string().contains("cancelled"), "{err}");
@@ -444,7 +459,30 @@ async fn one_shot_single_process_cancels_and_reaps_cleanly_via_daemon() {
     .await
     .unwrap();
 
-    client.shutdown_daemon(true).await.unwrap();
+    // A briefly draining command connection may still be counted. Once
+    // idle, the daemon admits only its own stop request, without spawning.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.shutdown_idle_if_running().await.unwrap() {
+                IdleShutdownOutcome::Requested => break,
+                IdleShutdownOutcome::Busy => tokio::time::sleep(Duration::from_millis(20)).await,
+                IdleShutdownOutcome::NotListening => panic!("daemon disappeared before idle stop"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.socket_path().exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        client.shutdown_idle_if_running().await.unwrap(),
+        IdleShutdownOutcome::NotListening
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

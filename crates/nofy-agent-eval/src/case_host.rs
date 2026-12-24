@@ -10,6 +10,11 @@ use nofy_agent_runtime::system::{SystemBundle, content_digest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub mod admission_intent;
+mod runtime_observation;
+pub use runtime_observation::{
+    CaseJobObservationState, CaseRuntimeObservation, NativeBudgetObservation,
+    NativeBudgetReservation, RecoveryObservation,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -278,6 +283,26 @@ impl CaseHostLease {
             cancel,
         )
         .await
+    }
+
+    /// The score and this post-worker native observation are separate facts.
+    pub(crate) async fn observe_runtime(
+        &self,
+        root_evidence: String,
+        execution_record: Option<String>,
+    ) -> Result<CaseRuntimeObservation> {
+        if self.worker.is_some() {
+            return Err(EvalError::Invalid(
+                "case runtime observation requires a joined worker".into(),
+            ));
+        }
+        Ok(runtime_observation::observe(
+            self.ctx.runtime_queries(),
+            &self.evidence,
+            root_evidence,
+            execution_record,
+        )
+        .await)
     }
 
     pub async fn observe_gate(&self, assertion: &CaseGateAssertion) -> Result<CaseGateObservation> {

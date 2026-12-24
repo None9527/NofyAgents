@@ -17,7 +17,9 @@ pub mod sandbox_fs;
 pub mod seccomp;
 pub mod types;
 
-pub use client::{DaemonClient, HelperBinding, ProcessTreeManager, QuiesceGuard};
+pub use client::{
+    DaemonClient, HelperBinding, IdleShutdownOutcome, ProcessTreeManager, QuiesceGuard,
+};
 pub use confine::{
     admit_sandbox, cgroup_v2_mounted, platform_supported, supports_cache_maintenance,
     supports_runtime_image_host, supports_runtime_image_platform, tree_probe,

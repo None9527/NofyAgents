@@ -627,6 +627,9 @@ pub struct CaseExecutionResult {
     pub case_verifier_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_gate_observation: Option<crate::CaseGateObservation>,
+    /// Native job disposition observed after joining the independent worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_runtime_observation: Option<crate::CaseRuntimeObservation>,
     pub status: String,
     pub passed: bool,
     /// None means the required business evidence was not obtained.

@@ -2,7 +2,8 @@
 //! first managed run can be submitted. An entirely lost child authority must
 //! not be mistaken for an unstarted attempt on parent recovery.
 use super::CaseEvidenceLocation;
-use crate::{EvalError, Result, verifier::PreparedWorkspace};
+use crate::{CaseExecutionResult, EvalError, Result, verifier::PreparedWorkspace};
+use nofy_agent_runtime::system::content_digest;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -178,9 +179,172 @@ pub(crate) fn fence_dispatch(
     nofy_fs::durable::sync_directory(&dir).map_err(unavailable)
 }
 
+// A standalone score is a historical receipt, not a live job query.
+// Store it with the parent-owned admission fence while the provider's
+// exclusive authority guard still protects the case. A crash after score
+// publication cannot lead to another model or verifier dispatch on replay.
+const MAX_SCORE_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneScoreReceipt {
+    version: u32,
+    digest: String,
+    result: CaseExecutionResult,
+}
+
+fn score_binding(
+    intent: &CaseAdmissionIntent,
+    case_id: &str,
+    result: &CaseExecutionResult,
+) -> Result<()> {
+    let runtime_bound = result
+        .case_runtime_observation
+        .as_ref()
+        .is_some_and(|runtime| {
+            runtime.authority == intent.evidence.authority
+                && runtime.run_id == result.run_id
+                && Some(runtime.scored_root_evidence_digest.as_str())
+                    == result.case_evidence_digest.as_deref()
+        });
+    if result.case_evidence.as_ref() != Some(&intent.evidence)
+        || result.case_id != case_id
+        || result.run_id != intent.evidence.run_id()
+        || result.case_effective_release.as_deref() != Some(intent.effective_release.as_str())
+        || result.case_workspace_identity.as_deref()
+            != intent
+                .workspace
+                .as_ref()
+                .map(|(_, identity)| identity.as_str())
+        || !runtime_bound
+    {
+        return Err(EvalError::Conflict(
+            "standalone score identity changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize the complete standalone scoring boundary in the parent before
+/// opening a child worker. A concurrent caller cannot miss a score and
+/// recover a native job after another caller has already frozen it.
+pub(crate) fn lock_standalone_score(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+) -> Result<fs::File> {
+    let dir = directory(parent_state);
+    let _guard = nofy_fs::private::ensure_private_dir(&dir).map_err(unavailable)?;
+    let path = receipt_path(&dir, evidence)?.with_extension("score-lock");
+    let file = nofy_fs::private::open_private_lock_file(&path).map_err(unavailable)?;
+    nofy_fs::private::verify_private_open_file(&file, &path).map_err(unavailable)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if nofy_fs::durable::lock_contended(&error) {
+            EvalError::Conflict("standalone scoring authority busy".into())
+        } else {
+            unavailable(error)
+        }
+    })?;
+    Ok(file)
+}
+
+pub(crate) fn lookup_standalone_score(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+    case_id: &str,
+) -> Result<Option<CaseExecutionResult>> {
+    let dir = directory(parent_state);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unavailable(e)),
+        Ok(_) => {}
+    }
+    let _guard = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let path = receipt_path(&dir, evidence)?.with_extension("score");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unavailable(e)),
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(EvalError::Invalid("standalone score not regular".into())),
+    }
+    let file = nofy_fs::path::open_no_follow_nonblocking(fs::OpenOptions::new().read(true), &path)
+        .map_err(unavailable)?;
+    nofy_fs::private::verify_private_open_file(&file, &path).map_err(unavailable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SCORE_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unavailable)?;
+    if bytes.len() as u64 > MAX_SCORE_RECEIPT_BYTES {
+        return Err(EvalError::Invalid("standalone score exceeds bound".into()));
+    }
+    let receipt: StandaloneScoreReceipt = serde_json::from_slice(&bytes)
+        .map_err(|_| EvalError::Conflict("standalone score malformed".into()))?;
+    let intent = lookup(parent_state, evidence)?
+        .ok_or_else(|| EvalError::Conflict("standalone score missing admission binding".into()))?;
+    if receipt.version != 1 || content_digest(&receipt.result)? != receipt.digest {
+        return Err(EvalError::Conflict(
+            "standalone score digest changed".into(),
+        ));
+    }
+    score_binding(&intent, case_id, &receipt.result)?;
+    Ok(Some(receipt.result))
+}
+
+pub(crate) fn persist_standalone_score(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+    result: &CaseExecutionResult,
+) -> Result<()> {
+    let intent = lookup(parent_state, evidence)?
+        .ok_or_else(|| EvalError::Conflict("standalone score missing admission binding".into()))?;
+    score_binding(&intent, &result.case_id, result)?;
+    if let Some(existing) = lookup_standalone_score(parent_state, evidence, &result.case_id)? {
+        if existing == *result {
+            return Ok(());
+        }
+        return Err(EvalError::Conflict(
+            "standalone score already frozen".into(),
+        ));
+    }
+    let dir = directory(parent_state);
+    let _guard = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let path = receipt_path(&dir, evidence)?.with_extension("score");
+    let receipt = StandaloneScoreReceipt {
+        version: 1,
+        digest: content_digest(result)?,
+        result: result.clone(),
+    };
+    let bytes = serde_json::to_vec(&receipt).map_err(unavailable)?;
+    if bytes.len() as u64 > MAX_SCORE_RECEIPT_BYTES {
+        return Err(EvalError::Invalid("standalone score exceeds bound".into()));
+    }
+    let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(unavailable)?;
+    file.write_all(&bytes).map_err(unavailable)?;
+    file.as_file().sync_all().map_err(unavailable)?;
+    nofy_fs::durable::persist_new_file(file, &path).map_err(unavailable)?;
+    nofy_fs::durable::sync_directory(&dir).map_err(unavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_score_lock_fences_concurrent_open() {
+        let dir = tempfile::tempdir().unwrap();
+        nofy_fs::private::ensure_private_dir(&dir.path().join("eval")).unwrap();
+        let evidence = CaseEvidenceLocation {
+            profile: "a".repeat(64),
+            authority: "b".repeat(64),
+            release: "c".repeat(64),
+        };
+        let guard = lock_standalone_score(dir.path(), &evidence).unwrap();
+        assert!(matches!(
+            lock_standalone_score(dir.path(), &evidence),
+            Err(EvalError::Conflict(_))
+        ));
+        drop(guard);
+        lock_standalone_score(dir.path(), &evidence).unwrap();
+    }
+
     #[test]
     fn dispatch_marker_never_repeats_missing_managed_receipt() {
         let d = tempfile::tempdir().unwrap();

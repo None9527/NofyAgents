@@ -39,6 +39,15 @@ const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_TREE_OWNERS: u32 = 2;
 
+/// Reply to an idle-only shutdown observation. Requested is not a
+/// confirmation of physical daemon exit; NotListening is not process proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleShutdownOutcome {
+    Requested,
+    Busy,
+    NotListening,
+}
+
 /// Immutable pinned binding for the `nofy-proc-daemon` executable.
 /// Verified via full streaming SHA-256 and pinned by FD (`/proc/self/fd/<fd>`)
 /// on Linux so atomic on-disk binary upgrades never break running hosts.
@@ -1157,6 +1166,65 @@ impl DaemonClient {
                 "unexpected cleanup_ephemeral response: {other:?}"
             ))),
         }
+    }
+
+    /// Ask an existing daemon to stop only if it can atomically prove
+    /// no other admitted connections, one-shots, live sessions or journal
+    /// entries. Never spawns a daemon and never falls back to cancellation.
+    #[cfg(unix)]
+    pub async fn shutdown_idle_if_running(&self) -> Result<IdleShutdownOutcome> {
+        use std::io::ErrorKind;
+        use std::os::fd::AsRawFd;
+        match self.verify_socket_path() {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(IdleShutdownOutcome::NotListening);
+            }
+            Err(error) => return Err(fs_util::unavailable(error)),
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = match tokio::net::UnixStream::connect(&self.0.socket_path).await {
+                Ok(stream) => stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(IdleShutdownOutcome::NotListening);
+                }
+                Err(error) => return Err(fs_util::unavailable(error)),
+            };
+            protocol::verify_peer_uid(stream.as_raw_fd()).map_err(fs_util::unavailable)?;
+            write_frame(&mut stream, &DaemonRequest::ShutdownIdle)
+                .await
+                .map_err(fs_util::unavailable)?;
+            match read_frame(&mut stream)
+                .await
+                .map_err(fs_util::unavailable)?
+            {
+                DaemonResponse::IdleShutdown { requested: true } => {
+                    Ok(IdleShutdownOutcome::Requested)
+                }
+                DaemonResponse::IdleShutdown { requested: false } => Ok(IdleShutdownOutcome::Busy),
+                DaemonResponse::Error {
+                    error_kind,
+                    message,
+                } => Err(DaemonResponse::into_error(error_kind, message)),
+                _ => Err(SandboxError::Unavailable(
+                    "unexpected idle shutdown response".into(),
+                )),
+            }
+        })
+        .await
+        .map_err(|_| SandboxError::Unavailable("idle shutdown observation timed out".into()))?
+    }
+
+    #[cfg(not(unix))]
+    pub async fn shutdown_idle_if_running(&self) -> Result<IdleShutdownOutcome> {
+        Err(SandboxError::Unavailable(
+            "isolation_unavailable: idle shutdown requires Unix Domain Sockets".into(),
+        ))
     }
 
     /// Requests the daemon to shut down (when `force == false`, stays alive if
