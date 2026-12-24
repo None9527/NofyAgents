@@ -212,6 +212,9 @@ pub struct BudgetSummary {
     pub blocked: Option<BudgetDenial>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub amended: bool,
+    /// Unresolved native claim observation index, never authorization count.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub tracked_claims: std::collections::BTreeSet<String>,
 }
 pub(crate) fn effective_limits(
     requested: &BudgetLimits,
@@ -420,6 +423,19 @@ pub trait BudgetStore: Send + Sync {
                 scope: spec.scope.clone(),
             },
         })
+    }
+    /// Native fenced worker liveness is advisory; expiry does not settle a claim.
+    fn tracks_capacity_liveness(&self) -> bool {
+        false
+    }
+    async fn has_live_capacity(&self, _scope: &BudgetScope) -> Result<bool, Error> {
+        Ok(false)
+    }
+    async fn refresh_capacity_liveness(
+        &self,
+        _reservations: &[BudgetReservation],
+    ) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Actual usage and original effect receipt must settle all native floors
     /// together. A custom store cannot pretend separate ledgers are atomic.

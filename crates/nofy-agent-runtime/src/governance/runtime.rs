@@ -246,6 +246,7 @@ pub(crate) struct HeldBudget {
     pub reservation: BudgetReservation,
     stop: Option<Arc<BudgetStopRecorder>>,
     activity: Option<Arc<super::capacity::Attempt>>,
+    remote_heartbeat: Option<Arc<super::capacity::RemoteHeartbeat>>,
 }
 pub(crate) enum GroupAdmission {
     Ready(Vec<HeldBudget>),
@@ -289,6 +290,7 @@ pub(crate) async fn reserve(
         unbounded_tokens,
     };
     let mut rechecked_unobserved = false;
+    let mut remote_backoff_ms = 50u64;
     loop {
         if context.cancel.is_cancelled() {
             return Err(cancellation(context));
@@ -326,6 +328,12 @@ pub(crate) async fn reserve(
                 for guard in activity_guards.iter().flatten() {
                     guard.activate();
                 }
+                let tracked = reservations
+                    .iter()
+                    .zip(&activity_guards)
+                    .filter_map(|(r, g)| g.is_some().then_some(r.clone()))
+                    .collect::<Vec<_>>();
+                let remote_heartbeat = super::capacity::heartbeat(first.store.clone(), tracked);
                 return Ok(GroupAdmission::Ready(
                     entries
                         .into_iter()
@@ -336,6 +344,7 @@ pub(crate) async fn reserve(
                             reservation,
                             stop: BudgetStopRecorder::current(context),
                             activity,
+                            remote_heartbeat: remote_heartbeat.clone(),
                         })
                         .collect(),
                 ));
@@ -368,6 +377,46 @@ pub(crate) async fn reserve(
                             }
                             continue;
                         }
+                    }
+                    // Native proof allows waiting across processes. The
+                    // proof only says a worker is current, not that an
+                    // external provider stopped. Expiry cannot release it.
+                    if first.store.tracks_capacity_liveness()
+                        && crate::governance::await_resource(
+                            context,
+                            first.store.has_live_capacity(&scope),
+                        )
+                        .await?
+                    {
+                        rechecked_unobserved = false;
+                        let observation =
+                            crate::governance::await_resource(context, first.store.inspect(&scope))
+                                .await?;
+                        loop {
+                            tokio::select! {biased;
+                                _=context.cancel.cancelled()=>return Err(cancellation(context)),
+                                _=tokio::time::sleep(std::time::Duration::from_millis(remote_backoff_ms))=>{}
+                            }
+                            remote_backoff_ms = (remote_backoff_ms * 2).min(500);
+                            // Read while capacity is unchanged. Do not turn
+                            // every remote heartbeat poll into another durable
+                            // admission denial or a fresh logical operation.
+                            let current = crate::governance::await_resource(
+                                context,
+                                first.store.inspect(&scope),
+                            )
+                            .await?;
+                            if current != observation
+                                || !crate::governance::await_resource(
+                                    context,
+                                    first.store.has_live_capacity(&scope),
+                                )
+                                .await?
+                            {
+                                break;
+                            }
+                        }
+                        continue;
                     }
                     // Close the race where a settlement committed just before
                     // observation. Never spin on a durable unknown reservation.
@@ -434,6 +483,10 @@ pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Resul
         if let Some(activity) = &item.activity {
             activity.release();
         }
+        if let Some(heartbeat) = &item.remote_heartbeat {
+            heartbeat.stop();
+        }
+
         if let Some(denial) = &summary.blocked {
             blocked = true;
             if let Some(stop) = &item.stop {
@@ -584,6 +637,126 @@ mod capacity_tests {
         assert_eq!(summary.operation_count, 1);
         assert_eq!(summary.reserved.model_calls, 1);
         assert_eq!(summary.used.model_calls, 0);
+    }
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn remote_worker_claim_waits_without_local_signal_and_cancellation_is_prompt() {
+        use crate::{durable::SqliteStore, lease::LeaseAuthority};
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("capacity.sqlite");
+        let a = SqliteStore::open(&path).unwrap();
+        let b = SqliteStore::open(&path).unwrap();
+        let lease_a = a
+            .acquire_lease("worker-a".into(), "owner-a".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let lease_b = b
+            .acquire_lease("worker-b".into(), "owner-b".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let owner = a.fenced_state(&lease_a).unwrap();
+        let reader = Arc::new(b.fenced_state(&lease_b).unwrap());
+        let spec = BudgetSpec {
+            scope: BudgetScope {
+                root_run_id: "real-shared-task".into(),
+                identity: "floor".into(),
+            },
+            limits: BudgetLimits {
+                max_concurrent_operations: Some(1),
+                ..Default::default()
+            },
+        };
+        let req = BudgetRequest {
+            operation_id: "a".into(),
+            fingerprint: "a".into(),
+            reserve: cost(),
+            depth: 0,
+            activity: BudgetActivity::Operation,
+            unbounded_tokens: false,
+        };
+        let BudgetGroupDecision::Ready(held) = owner
+            .admit_group(&[spec.clone()], &req, false)
+            .await
+            .unwrap()
+        else {
+            panic!("native first claim")
+        };
+        assert!(reader.has_live_capacity(&spec.scope).await.unwrap());
+        let mut ctx = RunContext::new("worker-b", "second");
+        ctx.capabilities.insert(BudgetControl {
+            entries: vec![BudgetEntry {
+                store: reader.clone(),
+                spec: spec.clone(),
+            }],
+            ..Default::default()
+        });
+        let child = ctx.clone();
+        let waiter = tokio::spawn(async move { start(&child, "second").await });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!waiter.is_finished(), "remote worker is positively live");
+        let events = reader.events(&spec.scope, 0, 64).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "denied" && e.operation_id == "second")
+                .count(),
+            1,
+            "read-only polling"
+        );
+        owner
+            .settle_group(
+                &held,
+                BudgetReceipt {
+                    used: cost(),
+                    value: serde_json::json!("a"),
+                },
+            )
+            .await
+            .unwrap();
+        let second = ready(
+            tokio::time::timeout(Duration::from_secs(3), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            reader
+                .inspect(&spec.scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_operations,
+            1
+        );
+        // Cancel a separate waiter while B owns the slot. It cannot claim IO.
+        let mut cancelled = ctx.clone();
+        cancelled.cancel = ctx.cancel.child_token();
+        let token = cancelled.cancel.clone();
+        let waiter = tokio::spawn(async move { start(&cancelled, "cancelled-wait").await });
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        token.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::Cancelled)
+        ));
+        settle(
+            &second,
+            BudgetReceipt {
+                used: cost(),
+                value: serde_json::json!("b"),
+            },
+        )
+        .await
+        .unwrap();
+        let summary = reader.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.used.model_calls, 2);
+        assert!(summary.tracked_claims.is_empty());
+        assert_eq!(summary.operation_count, 2);
     }
     #[tokio::test]
     async fn cancellation_of_waiter_never_claims_an_operation() {

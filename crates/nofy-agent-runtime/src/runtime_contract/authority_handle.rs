@@ -147,6 +147,18 @@ impl Checkpointer for FencedRuntimeState {
 }
 #[async_trait::async_trait]
 impl BudgetStore for FencedRuntimeState {
+    fn tracks_capacity_liveness(&self) -> bool {
+        BudgetStore::tracks_capacity_liveness(self.0.as_ref())
+    }
+    async fn has_live_capacity(&self, scope: &BudgetScope) -> Result<bool, Error> {
+        BudgetStore::has_live_capacity(self.0.as_ref(), scope).await
+    }
+    async fn refresh_capacity_liveness(
+        &self,
+        reservations: &[BudgetReservation],
+    ) -> Result<bool, Error> {
+        BudgetStore::refresh_capacity_liveness(self.0.as_ref(), reservations).await
+    }
     fn is_durable(&self) -> bool {
         BudgetStore::is_durable(self.0.as_ref())
     }

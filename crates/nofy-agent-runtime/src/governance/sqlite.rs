@@ -214,7 +214,10 @@ async fn admit_group(
             }
             let (decision, transitions) = plan_group(inputs, &request, controlled_resume, now)?;
             for (scope, steps) in transitions {
-                for transition in steps {
+                for mut transition in steps {
+                    if let Some(lease) = &lease {
+                        track_claim(&mut transition, lease, now)?;
+                    }
                     write(tx, &scope.key(), &request.operation_id, &transition)?;
                 }
             }
@@ -222,6 +225,57 @@ async fn admit_group(
                 check_lease(tx, lease, clock.now_ms())?;
             }
             Ok(decision)
+        })
+        .await
+}
+async fn has_live_capacity(
+    store: &SqliteStore,
+    lease: &Lease,
+    scope: &BudgetScope,
+) -> Result<bool, Error> {
+    let lease = lease.clone();
+    let clock = store.clock.clone();
+    let key = scope.key();
+    store.read_transaction(move|tx|{
+        let now=clock.now_ms();
+        check_lease(tx,&lease,now)?;
+        let Some(root)=summary(tx,&key)? else{return Ok(false);};
+        for id in root.tracked_claims{
+            let op=operation(tx,&key,&id)?.ok_or_else(||invalid("tracked operation missing"))?;
+            let Some(live)=op.liveness else{continue;};
+            if op.receipt.is_some() || !op.dispatched || live.until_ms<=now{continue;}
+            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_leases WHERE key=?1 AND owner=?2 AND fence=?3 AND expires_ms>?4)",params![live.lease_key,live.lease_owner,live.lease_fence,i64::try_from(now).map_err(db_error)?],|r|r.get(0)).map_err(db_error)?;
+            if active{return Ok(true);}
+        }
+        Ok(false)
+    }).await
+}
+async fn refresh_capacity_liveness(
+    store: &SqliteStore,
+    lease: &Lease,
+    reservations: &[BudgetReservation],
+) -> Result<bool, Error> {
+    validate_group_reservations(reservations)?;
+    let reservations = reservations.to_vec();
+    let lease = lease.clone();
+    let clock = store.clock.clone();
+    store
+        .transaction(move |tx| {
+            let now = clock.now_ms();
+            check_lease(tx, &lease, now)?;
+            let mut refreshed = false;
+            for r in reservations {
+                let key = r.scope.key();
+                let root = summary(tx, &key)?.ok_or_else(|| invalid("budget root missing"))?;
+                let op = operation(tx, &key, &r.request.operation_id)?
+                    .ok_or_else(|| invalid("budget operation missing"))?;
+                if let Some(t) = refresh_claim(root, op, &r, &lease, now)? {
+                    write(tx, &key, &r.request.operation_id, &t)?;
+                    refreshed = true;
+                }
+            }
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(refreshed)
         })
         .await
 }
@@ -392,6 +446,18 @@ impl BudgetStore for SqliteStore {
 }
 #[async_trait::async_trait]
 impl BudgetStore for GuardedCheckpointer {
+    fn tracks_capacity_liveness(&self) -> bool {
+        true
+    }
+    async fn has_live_capacity(&self, scope: &BudgetScope) -> Result<bool, Error> {
+        has_live_capacity(&self.store, &self.lease, scope).await
+    }
+    async fn refresh_capacity_liveness(
+        &self,
+        reservations: &[BudgetReservation],
+    ) -> Result<bool, Error> {
+        refresh_capacity_liveness(&self.store, &self.lease, reservations).await
+    }
     fn storage_identity(&self) -> Option<String> {
         Some(self.store.logical_identity().to_owned())
     }

@@ -346,7 +346,10 @@ async fn admit_group(
         let mut cursor = *cursors
             .get(&scope)
             .ok_or_else(|| invalid("budget group cursor missing"))?;
-        for transition in steps {
+        for mut transition in steps {
+            if let Some(proof) = proof {
+                track_claim(&mut transition, proof, now)?;
+            }
             write_transition(
                 core,
                 &mut tx,
@@ -365,6 +368,81 @@ async fn admit_group(
     }
     finish(core, tx, proof).await?;
     Ok(decision)
+}
+async fn has_live_capacity(
+    core: &NetworkRuntimeCore,
+    proof: &Lease,
+    scope: &BudgetScope,
+) -> Result<bool, Error> {
+    let mut tx = begin(core, Some(proof)).await?;
+    let root = locked_root(core, &mut tx, scope).await?;
+    let now = core.now(&mut tx).await?;
+    let mut active = false;
+    if let Some(root) = root {
+        for id in root.summary.tracked_claims {
+            let op = operation(core, &mut tx, scope, &id)
+                .await?
+                .ok_or_else(|| invalid("tracked operation missing"))?;
+            let Some(live) = op.liveness else {
+                continue;
+            };
+            if op.receipt.is_some() || !op.dispatched || live.until_ms <= now as u64 {
+                continue;
+            }
+            // Advisory read: never lock another worker's lease while the
+            // shared budget root is locked.
+            let stmt=core.query("SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=$1","SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=?");
+            if let Some(row) = sqlx::query(stmt)
+                .bind(digest_key(&live.lease_key))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+            {
+                if row.try_get::<String, _>("original_key").map_err(db_error)? == live.lease_key
+                    && row.try_get::<String, _>("owner").map_err(db_error)? == live.lease_owner
+                    && row.try_get::<i64, _>("fence").map_err(db_error)? == live.lease_fence
+                    && row.try_get::<i64, _>("expires_ms").map_err(db_error)? > now
+                {
+                    active = true;
+                    break;
+                }
+            }
+        }
+    }
+    finish(core, tx, Some(proof)).await?;
+    Ok(active)
+}
+async fn refresh_capacity_liveness(
+    core: &NetworkRuntimeCore,
+    proof: &Lease,
+    reservations: &[BudgetReservation],
+) -> Result<bool, Error> {
+    validate_group_reservations(reservations)?;
+    let mut tx = begin(core, Some(proof)).await?;
+    let now = core.now(&mut tx).await? as u64;
+    let mut refreshed = false;
+    for r in reservations {
+        let root = locked_root(core, &mut tx, r.scope())
+            .await?
+            .ok_or_else(|| invalid("budget root missing"))?;
+        let op = operation(core, &mut tx, r.scope(), &r.request().operation_id)
+            .await?
+            .ok_or_else(|| invalid("budget operation missing"))?;
+        if let Some(t) = refresh_claim(root.summary, op, r, proof, now)? {
+            write_transition(
+                core,
+                &mut tx,
+                r.scope(),
+                &r.request().operation_id,
+                root.cursor,
+                &t,
+            )
+            .await?;
+            refreshed = true;
+        }
+    }
+    finish(core, tx, Some(proof)).await?;
+    Ok(refreshed)
 }
 async fn settle_group(
     core: &NetworkRuntimeCore,
@@ -536,6 +614,18 @@ impl BudgetStore for NetworkRuntimeCore {
 }
 #[async_trait::async_trait]
 impl BudgetStore for NetworkFencedState {
+    fn tracks_capacity_liveness(&self) -> bool {
+        true
+    }
+    async fn has_live_capacity(&self, scope: &BudgetScope) -> Result<bool, Error> {
+        has_live_capacity(&self.core, &self.proof, scope).await
+    }
+    async fn refresh_capacity_liveness(
+        &self,
+        reservations: &[BudgetReservation],
+    ) -> Result<bool, Error> {
+        refresh_capacity_liveness(&self.core, &self.proof, reservations).await
+    }
     fn storage_identity(&self) -> Option<String> {
         Some(self.core.authority_identity().into())
     }

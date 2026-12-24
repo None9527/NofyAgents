@@ -422,3 +422,20 @@ async fn native_postgres_long_ledger_contract() {
 async fn native_mysql_long_ledger_contract() {
     long_native_ledger(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
 }
+
+async fn native_fenced_capacity(url: &str) {
+    let a = NetworkRuntimeCore::connect(url).await.unwrap();
+    let b = NetworkRuntimeCore::connect(url).await.unwrap();
+    group_contract::fenced_capacity_contract(&a, &b, &format!("capacity-{}", uuid::Uuid::new_v4()))
+        .await;
+}
+#[tokio::test]
+#[ignore = "native PostgreSQL contract"]
+async fn native_postgres_fenced_capacity_contract() {
+    native_fenced_capacity(&std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").unwrap()).await;
+}
+#[tokio::test]
+#[ignore = "native MySQL contract"]
+async fn native_mysql_fenced_capacity_contract() {
+    native_fenced_capacity(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
+}

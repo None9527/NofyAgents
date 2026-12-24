@@ -124,3 +124,154 @@ pub async fn atomic_group_contract(store: &dyn BudgetStore, root: &str) {
             .all(|s| s.used.model_calls == 2 && s.reserved == BudgetCost::default())
     );
 }
+
+/// Distinct workers share one explicit slot. Losing local liveness is not a
+/// terminal provider receipt and must not admit a different operation.
+pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthority>(
+    a: &A,
+    b: &A,
+    prefix: &str,
+) {
+    use std::time::Duration;
+    let lease_a = a
+        .acquire_lease(
+            format!("{prefix}-thread-a"),
+            "owner-a".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let lease_b = b
+        .acquire_lease(
+            format!("{prefix}-thread-b"),
+            "owner-b".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let state_a = a.fenced_state(&lease_a).unwrap();
+    let state_b = b.fenced_state(&lease_b).unwrap();
+    assert!(state_a.tracks_capacity_liveness() && state_b.tracks_capacity_liveness());
+    let spec = BudgetSpec {
+        scope: BudgetScope {
+            root_run_id: format!("{prefix}-shared"),
+            identity: "slot".into(),
+        },
+        limits: BudgetLimits {
+            max_concurrent_operations: Some(1),
+            ..Default::default()
+        },
+    };
+    let req = |id: &str| BudgetRequest {
+        operation_id: id.into(),
+        fingerprint: format!("fp:{id}"),
+        reserve: BudgetCost {
+            model_calls: 1,
+            ..Default::default()
+        },
+        depth: 0,
+        activity: BudgetActivity::Operation,
+        unbounded_tokens: false,
+    };
+    let first = req("first");
+    let second = req("second");
+    let BudgetGroupDecision::Ready(old) = state_a
+        .admit_group(&[spec.clone()], &first, false)
+        .await
+        .unwrap()
+    else {
+        panic!("first dispatch")
+    };
+    assert!(state_b.has_live_capacity(&spec.scope).await.unwrap());
+    assert!(state_a.refresh_capacity_liveness(&old).await.unwrap());
+    assert!(
+        matches!(state_b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+    );
+    // Host loss: no local proof remains, and the original provider effect
+    // has not been observed as terminal. A different request is still denied.
+    a.release_lease(&lease_a).await.unwrap();
+    assert!(!state_b.has_live_capacity(&spec.scope).await.unwrap());
+    assert!(state_a.refresh_capacity_liveness(&old).await.is_err());
+    assert!(
+        matches!(state_b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+    );
+    let before = state_b.inspect(&spec.scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            before.used.model_calls,
+            before.reserved.model_calls,
+            before.active_operations
+        ),
+        (0, 1, 1)
+    );
+    // A trusted terminal receipt for the exact original claim may reconcile
+    // without claiming a fresh dispatch. No inference from expired lease.
+    assert!(matches!(
+        state_b
+            .admit_group(&[spec.clone()], &first, false)
+            .await
+            .unwrap(),
+        BudgetGroupDecision::Uncertain { .. }
+    ));
+    let BudgetGroupDecision::Ready(reconciled) = state_b
+        .admit_group(&[spec.clone()], &first, true)
+        .await
+        .unwrap()
+    else {
+        panic!("trusted original evidence")
+    };
+    assert!(
+        !state_b
+            .refresh_capacity_liveness(&reconciled)
+            .await
+            .unwrap(),
+        "new fence cannot revive old claim"
+    );
+    let receipt = BudgetReceipt {
+        used: first.reserve,
+        value: json!({"observed":"terminal"}),
+    };
+    state_b
+        .settle_group(&reconciled, receipt.clone())
+        .await
+        .unwrap();
+    let BudgetGroupDecision::Ready(new) = state_b
+        .admit_group(&[spec.clone()], &second, false)
+        .await
+        .unwrap()
+    else {
+        panic!("second now allowed")
+    };
+    assert!(state_b.has_live_capacity(&spec.scope).await.unwrap());
+    // Duplicate terminal A evidence must never touch B's current permit.
+    state_b.settle_group(&reconciled, receipt).await.unwrap();
+    let observed = state_b.inspect(&spec.scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            observed.used.model_calls,
+            observed.reserved.model_calls,
+            observed.active_operations
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        observed.tracked_claims.into_iter().collect::<Vec<_>>(),
+        vec!["second"]
+    );
+    state_b
+        .settle_group(
+            &new,
+            BudgetReceipt {
+                used: second.reserve,
+                value: json!({"observed":"second terminal"}),
+            },
+        )
+        .await
+        .unwrap();
+    let end = state_b.inspect(&spec.scope).await.unwrap().unwrap();
+    assert_eq!(end.used.model_calls, 2);
+    assert_eq!(end.active_operations, 0);
+    assert!(end.tracked_claims.is_empty());
+    assert!(!state_b.has_live_capacity(&spec.scope).await.unwrap());
+    b.release_lease(&lease_b).await.unwrap();
+}

@@ -210,6 +210,7 @@ mod tests {
             last_seen_ms: 0,
             blocked: None,
             amended: false,
+            tracked_claims: Default::default(),
         }
     }
     #[test]

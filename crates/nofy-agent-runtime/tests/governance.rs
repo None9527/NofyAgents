@@ -362,6 +362,81 @@ mod sqlite {
         }
     }
     #[tokio::test]
+    async fn heartbeat_expiry_does_not_release_claim_even_with_current_owner_lease() {
+        use nofy_agent_runtime::lease::LeaseAuthority;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("heartbeat.sqlite");
+        let clock = Arc::new(TestClock(AtomicU64::new(1000)));
+        let a = SqliteStore::open_with_clock(&path, clock.clone()).unwrap();
+        let b = SqliteStore::open_with_clock(&path, clock.clone()).unwrap();
+        let lease_a = a
+            .acquire_lease("a".into(), "owner-a".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let lease_b = b
+            .acquire_lease("b".into(), "owner-b".into(), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let a = a.fenced_state(&lease_a).unwrap();
+        let b = b.fenced_state(&lease_b).unwrap();
+        let spec = BudgetSpec {
+            scope: BudgetScope {
+                root_run_id: "shared-clock".into(),
+                identity: "slot".into(),
+            },
+            limits: BudgetLimits {
+                max_concurrent_operations: Some(1),
+                ..Default::default()
+            },
+        };
+        let first = request("a", 2, 2);
+        let BudgetGroupDecision::Ready(held) =
+            a.admit_group(&[spec.clone()], &first, false).await.unwrap()
+        else {
+            panic!("first")
+        };
+        assert!(b.has_live_capacity(&spec.scope).await.unwrap());
+        clock.0.store(11000, Ordering::SeqCst);
+        assert!(a.refresh_capacity_liveness(&held).await.unwrap());
+        clock.0.store(20000, Ordering::SeqCst);
+        assert!(
+            b.has_live_capacity(&spec.scope).await.unwrap(),
+            "fresh heartbeat survives original expiry"
+        );
+        clock.0.store(27000, Ordering::SeqCst);
+        assert!(
+            !b.has_live_capacity(&spec.scope).await.unwrap(),
+            "stale heartbeat is not live even though lease remains"
+        );
+        let second = request("second", 2, 2);
+        assert!(
+            matches!(b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+        );
+        let s = b.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                s.used.model_calls,
+                s.reserved.model_calls,
+                s.active_operations
+            ),
+            (0, 1, 1)
+        );
+        // Only the actual observed operation receipt permits another dispatch.
+        a.settle_group(
+            &held,
+            BudgetReceipt {
+                used: first.reserve,
+                value: json!({"observed":true}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            b.admit_group(&[spec], &second, false).await.unwrap(),
+            BudgetGroupDecision::Ready(_)
+        ));
+    }
+    #[tokio::test]
     async fn same_contract_is_atomic_and_persistent_in_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         contract(Arc::new(
@@ -570,4 +645,14 @@ async fn sqlite_long_ledger_survives_reopen_and_exact_replay() {
     drop(store);
     let reopened = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
     long_contract::verify(&reopened, &proof).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_native_fenced_capacity_survives_worker_loss() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("capacity.sqlite");
+    let a = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
+    let b = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
+    group_contract::fenced_capacity_contract(&a, &b, "fenced-capacity").await;
 }

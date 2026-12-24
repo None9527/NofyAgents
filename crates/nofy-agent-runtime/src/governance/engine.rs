@@ -6,7 +6,93 @@ pub(super) struct Operation {
     pub receipt: Option<BudgetReceipt>,
     #[serde(default)]
     pub dispatched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<DispatchLiveness>,
 }
+/// Local worker evidence, not proof that a remote provider stopped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct DispatchLiveness {
+    pub lease_key: String,
+    pub lease_owner: String,
+    pub lease_fence: i64,
+    pub until_ms: u64,
+}
+
+#[cfg(feature = "sqlite")]
+pub(super) fn track_claim(
+    transition: &mut Transition,
+    lease: &crate::lease::Lease,
+    now: u64,
+) -> Result<(), Error> {
+    if !super::capacity::may_contend(&transition.summary.spec.limits)
+        || transition
+            .event
+            .as_ref()
+            .is_none_or(|event| event.kind != "dispatch_claimed")
+    {
+        return Ok(());
+    }
+    let op = transition
+        .operation
+        .as_mut()
+        .ok_or_else(|| invalid("claimed operation missing"))?;
+    if op.request.activity != BudgetActivity::Operation {
+        return Ok(());
+    }
+    op.liveness = Some(DispatchLiveness {
+        lease_key: lease.key().into(),
+        lease_owner: lease.owner().into(),
+        lease_fence: lease.fence(),
+        until_ms: now
+            .checked_add(super::capacity::REMOTE_TTL_MS)
+            .ok_or_else(|| invalid("capacity heartbeat overflow"))?,
+    });
+    transition
+        .summary
+        .tracked_claims
+        .insert(op.request.operation_id.clone());
+    Ok(())
+}
+#[cfg(feature = "sqlite")]
+pub(super) fn refresh_claim(
+    summary: BudgetSummary,
+    mut operation: Operation,
+    reservation: &BudgetReservation,
+    lease: &crate::lease::Lease,
+    now: u64,
+) -> Result<Option<Transition>, Error> {
+    if summary.spec.scope != reservation.scope || operation.request != reservation.request {
+        return Err(invalid("capacity heartbeat changed original reservation"));
+    }
+    if operation.receipt.is_some() || !operation.dispatched {
+        return Ok(None);
+    }
+    let Some(live) = operation.liveness.as_mut() else {
+        return Ok(None);
+    };
+    if live.lease_key != lease.key()
+        || live.lease_owner != lease.owner()
+        || live.lease_fence != lease.fence()
+    {
+        return Ok(None);
+    }
+    if !summary
+        .tracked_claims
+        .contains(&operation.request.operation_id)
+    {
+        return Err(invalid("tracked operation index missing"));
+    }
+    live.until_ms = now
+        .checked_add(super::capacity::REMOTE_TTL_MS)
+        .ok_or_else(|| invalid("capacity heartbeat overflow"))?;
+    Ok(Some(Transition {
+        summary,
+        operation: Some(operation),
+        decision: None,
+        event: None,
+    }))
+}
+
 pub(super) struct Transition {
     pub summary: BudgetSummary,
     pub operation: Option<Operation>,
@@ -155,6 +241,7 @@ pub(super) fn enroll(
             last_seen_ms: now,
             blocked: None,
             amended: false,
+            tracked_claims: Default::default(),
         },
     };
     summary.last_seen_ms = now.max(summary.last_seen_ms);
@@ -309,6 +396,7 @@ pub(super) fn reserve(
             request: request.clone(),
             receipt: None,
             dispatched: false,
+            liveness: None,
         }),
         decision: Some(BudgetDecision::Granted(BudgetReservation {
             scope: spec.scope.clone(),
@@ -555,6 +643,10 @@ pub(super) fn settle(
         summary.blocked = Some(exceeded);
     }
     let cost = receipt.used;
+    summary
+        .tracked_claims
+        .remove(&operation.request.operation_id);
+    operation.liveness = None;
     operation.receipt = Some(receipt);
     let denied = summary.blocked.clone();
     Ok(Transition {

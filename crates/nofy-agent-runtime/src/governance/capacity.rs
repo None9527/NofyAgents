@@ -96,7 +96,7 @@ pub(super) fn track(
         active: AtomicBool::new(false),
     })))
 }
-fn may_contend(limits: &BudgetLimits) -> bool {
+pub(super) fn may_contend(limits: &BudgetLimits) -> bool {
     limits.max_concurrent_operations.is_some()
         || limits.max_steps.is_some()
         || limits.max_model_calls.is_some()
@@ -110,4 +110,37 @@ pub(super) fn temporary(denial: &BudgetDenial) -> bool {
         denial.reason.as_str(),
         "capacity_contended" | "reserved_capacity"
     )
+}
+
+// Only explicitly bounded native operations send worker-heartbeats.
+// Expiry never frees capacity or usage.
+pub(super) const REMOTE_TTL_MS: u64 = 15_000;
+pub(super) struct RemoteHeartbeat(tokio::task::JoinHandle<()>);
+impl RemoteHeartbeat {
+    pub(super) fn stop(&self) {
+        self.0.abort();
+    }
+}
+impl Drop for RemoteHeartbeat {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+pub(super) fn heartbeat(
+    store: Arc<dyn BudgetStore>,
+    reservations: Vec<BudgetReservation>,
+) -> Option<Arc<RemoteHeartbeat>> {
+    if reservations.is_empty() || !store.tracks_capacity_liveness() {
+        return None;
+    }
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(REMOTE_TTL_MS / 3)).await;
+            match store.refresh_capacity_liveness(&reservations).await {
+                Ok(true) => {}
+                _ => break,
+            }
+        }
+    });
+    Some(Arc::new(RemoteHeartbeat(task)))
 }
