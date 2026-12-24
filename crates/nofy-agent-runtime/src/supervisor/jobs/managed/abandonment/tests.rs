@@ -11,6 +11,119 @@ use support::*;
 #[path = "closed_receipts.rs"]
 mod closed_receipts;
 
+/// HTTP action polling resolves the work identity and reads the receipt.
+/// Neither operation should take the writable SQLite connection, and the
+/// scheduler/evaluator's other pure lifecycle views must use the same read
+/// rail. A reserved native write transaction is deliberately held throughout
+/// this observation: no sleep or increased management deadline can mask a
+/// query that still claims the writer connection.
+#[tokio::test]
+async fn lifecycle_observers_do_not_claim_or_wait_for_write_transactions() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (registry, system) =
+        build_system(&store, &directory.path().join("effects"), started, false);
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "root", "thread", "safe"), &system)
+        .await
+        .unwrap();
+    supervisor
+        .execute_submitted(&registry, "root")
+        .await
+        .unwrap();
+    let action = abandon("read-rail-action", "root", "closed root remains unchanged");
+    store.enqueue_managed_action(action.clone()).await.unwrap();
+
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let writer_store = store.clone();
+    let writer = tokio::spawn(async move {
+        writer_store
+            .transaction(move |_tx| {
+                held_tx.send(()).unwrap();
+                release_rx.blocking_recv().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    held_rx.await.unwrap();
+    let before = store.committed_write_transactions();
+    let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..4 {
+            assert_eq!(store.work_root_run("root").await.unwrap(), "root");
+            assert_eq!(
+                store.locate_work("root").await.unwrap().as_deref(),
+                Some("root")
+            );
+            let _ = store.work_session("root").await.unwrap();
+            assert_eq!(
+                store.execution_job("root").await.unwrap().unwrap().status,
+                JobStatus::Closed
+            );
+            assert_eq!(
+                store.managed_run("root").await.unwrap().unwrap().status,
+                JobStatus::Closed
+            );
+            assert_eq!(store.managed_runs(0, 10).await.unwrap().len(), 1);
+            assert!(store.managed_queue_heads(0, 10).await.unwrap().is_empty());
+            assert!(store.runnable_managed(10).await.unwrap().is_empty());
+            let receipt = store
+                .managed_action(&action.command_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.action.command_id, action.command_id);
+            assert!(!receipt.finished);
+            assert_eq!(
+                store.managed_action_heads(0, 10).await.unwrap()[0].2,
+                action.command_id
+            );
+            assert_eq!(
+                store.pending_managed_actions(10).await.unwrap()[0]
+                    .action
+                    .command_id,
+                action.command_id
+            );
+            assert!(store.abandonment("root").await.unwrap().is_none());
+            assert!(store.root_recovery_target("root").await.unwrap().is_none());
+            assert!(
+                store
+                    .child_recovery_targets("root", None, 10)
+                    .await
+                    .unwrap()
+                    .targets
+                    .is_empty()
+            );
+            assert!(!store.budget_page("", 10).await.unwrap().ledgers.is_empty());
+        }
+        assert_eq!(
+            store.committed_write_transactions(),
+            before,
+            "the read rail committed a write transaction"
+        );
+    })
+    .await;
+    // Release even if the regression timed out; never leave a blocked writer
+    // or turn a late observation into a passing assertion.
+    release_tx.send(()).unwrap();
+    writer.await.unwrap();
+    observed.expect("lifecycle observation contended for the write connection");
+    assert_eq!(store.committed_write_transactions(), before + 1);
+    let settled = supervisor
+        .execute_managed_action(&ModuleRegistry::default(), &action.command_id)
+        .await
+        .unwrap();
+    assert!(settled.finished);
+    assert!(settled.outcome.is_some());
+    assert!(
+        settled.abandonment.is_none(),
+        "a read observer must not change the original job"
+    );
+}
+
 #[tokio::test]
 async fn unknown_effect_abandonment_fences_preserves_and_seals_with_atomic_receipts() {
     for unmetered in [false, true] {

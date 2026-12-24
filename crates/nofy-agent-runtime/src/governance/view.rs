@@ -90,7 +90,7 @@ impl SqliteStore {
             return Err(Error::Composition("invalid budget page bounds".into()));
         }
         let after = after.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut statement = tx
                 .prepare(
                     "SELECT key,payload FROM agent_runtime_budget_roots

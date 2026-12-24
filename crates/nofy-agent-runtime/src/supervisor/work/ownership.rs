@@ -242,13 +242,13 @@ impl SqliteStore {
     pub async fn work_session(&self, run: &str) -> Result<Option<String>, Error> {
         bounded_name(run)?;
         let run = run.to_owned();
-        self.transaction(move |tx| session_of(tx, &run)).await
+        self.read_transaction(move |tx| session_of(tx, &run)).await
     }
 
     pub async fn work_root_run(&self, id: &str) -> Result<String, Error> {
         bounded_name(id)?;
         let id = id.to_owned();
-        self.transaction(move |tx| resolve_run(tx, &id)).await
+        self.read_transaction(move |tx| resolve_run(tx, &id)).await
     }
 
     pub async fn locate_work(&self, id: &str) -> Result<Option<String>, Error> {
@@ -256,7 +256,7 @@ impl SqliteStore {
             return Err(Error::Composition("invalid work identity".into()));
         }
         let id = id.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let root = resolve_run(tx, &id)?;
             let exists: bool = tx
                 .query_row(

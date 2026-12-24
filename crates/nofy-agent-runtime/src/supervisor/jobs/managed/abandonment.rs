@@ -55,7 +55,7 @@ fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Abandonment>,
 impl SqliteStore {
     pub async fn abandonment(&self, run_id: &str) -> Result<Option<Abandonment>, Error> {
         let id = run_id.to_owned();
-        self.transaction(move |tx| read(tx, &id)).await
+        self.read_transaction(move |tx| read(tx, &id)).await
     }
 }
 

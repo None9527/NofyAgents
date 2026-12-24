@@ -82,7 +82,7 @@ impl SqliteStore {
             ));
         }
         let after = i64::try_from(after).map_err(db_error)?;
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let sql = format!(
                 "SELECT a.sequence, a.run_id, a.command_id
                  FROM agent_runtime_commands a
@@ -109,7 +109,7 @@ impl SqliteStore {
 
     pub async fn managed_action(&self, id: &str) -> Result<Option<ManagedActionRecord>, Error> {
         let id = id.to_owned();
-        self.transaction(move |tx| read(tx, &id)).await
+        self.read_transaction(move |tx| read(tx, &id)).await
     }
 
     pub async fn pending_managed_actions(
@@ -121,7 +121,7 @@ impl SqliteStore {
                 "action page limit must be 1..=256".into(),
             ));
         }
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let sql = format!(
                 "SELECT a.command_id FROM agent_runtime_commands a
                  WHERE {READY_ACTION}

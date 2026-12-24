@@ -91,7 +91,7 @@ impl SqliteStore {
     ) -> Result<Vec<(u64, String)>, Error> {
         page(limit)?;
         let after = i64::try_from(after).map_err(db_error)?;
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let sql = format!(
                 "SELECT j.sequence, j.run_id
                  FROM agent_runtime_jobs j
@@ -117,13 +117,13 @@ impl SqliteStore {
 
     pub async fn managed_run(&self, run_id: &str) -> Result<Option<ManagedRun>, Error> {
         let id = run_id.to_owned();
-        self.transaction(move |tx| run(tx, &id)).await
+        self.read_transaction(move |tx| run(tx, &id)).await
     }
 
     pub async fn managed_runs(&self, after: u64, limit: usize) -> Result<Vec<ManagedRun>, Error> {
         page(limit)?;
         let after = i64::try_from(after).map_err(db_error)?;
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut statement = tx
                 .prepare(
                     "SELECT run_id FROM agent_runtime_jobs
@@ -145,7 +145,7 @@ impl SqliteStore {
     /// Any selected recovery enters the original checkpoint protocol.
     pub async fn runnable_managed(&self, limit: usize) -> Result<Vec<ManagedRun>, Error> {
         page(limit)?;
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let sql = format!(
                 "SELECT j.run_id FROM agent_runtime_jobs j
                  WHERE j.managed_payload IS NOT NULL

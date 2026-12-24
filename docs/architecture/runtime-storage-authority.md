@@ -26,6 +26,34 @@ publishes observer notifications. Dropping any is a semantic change.
 | Event evidence | supervisor/storage.rs record_events_batch and events; durable/observe.rs | Append under lease; monotonic committed cursors, root lineage, durable payload; notification is a hint. |
 | Retention/placement | durable/retention, durable/placement, durable/transport.rs; Host runtime_history | Admission and authority handoff must be atomic with durable state; logical snapshot and fenced activation. |
 
+## Lifecycle observation rail (2026-12-24)
+
+The SQLite action receipt endpoint resolves a work/root identity and reads
+the durable management command. Those pure reads, and the scheduler's
+managed queue/action projections, previously used the same
+`transaction_scoped` / BEGIN IMMEDIATE rail as mutations. A poll therefore
+claimed the writable connection and traversed mutation-side commit
+machinery even when it performed no write.
+
+The management poll, job/status queue reads, work identity resolution,
+abandonment lookup, recovery target views and native budget-page reads
+now use the existing query-only read connection with a deferred
+transaction. Placement/admission checks, original receipt digests and
+native query bounds remain in place. Actual lease acquisition, native
+command admission/claim/ack, reconciliation and settlement remain on the
+fenced mutation rail; a SELECT result cannot grant execution authority.
+The network authority contracts have not changed.
+
+The local regression holds a reserved native write transaction while
+reading a real initialized managed job, pending abandonment command and
+the lifecycle projections. The reads must finish before the held writer
+is released, commit zero additional write transactions, and leave the
+original management command available for its exact native result. This
+verifies a real contention boundary without relaxing any Host management
+deadline. A Windows CI Hook-recovery timeout motivated examination of the
+poll path, but the write-rail reuse alone does not establish the cause of
+that particular timeout.
+
 ## First mutation boundary: leased execution state
 
 - The backend-neutral LeaseAuthority contract produces one fenced state carrying

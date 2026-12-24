@@ -33,7 +33,7 @@ impl SqliteStore {
     ) -> Result<Option<RootRecoveryTarget>, Error> {
         crate::system::bounded_name(root)?;
         let root = root.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             // One field per SELECT column, in column order.
             struct RootRow {
                 thread_id: String,

@@ -28,7 +28,7 @@ impl SqliteStore {
         let after = after
             .map(|id| crate::supervisor::child_key(&root, id))
             .unwrap_or_default();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut statement = tx.prepare("SELECT
                 json_extract(c.payload,'$.root_run_id'),json_extract(c.payload,'$.run_id'),json_extract(c.payload,'$.thread_id'),
                 COALESCE(json_extract(c.payload,'$.kind'),'agent'),p.revision,json_extract(p.payload,'$.version'),

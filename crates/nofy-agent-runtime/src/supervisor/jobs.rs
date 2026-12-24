@@ -182,7 +182,7 @@ impl SqliteStore {
 
     pub async fn execution_job(&self, run_id: &str) -> Result<Option<ExecutionJobRecord>, Error> {
         let run_id = run_id.to_string();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let row: Option<(u64, String, String, String)> = tx
                 .query_row(
                     "SELECT sequence, digest, payload, status
