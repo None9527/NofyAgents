@@ -399,6 +399,10 @@ async fn scoped_builder_publishes_two_agent_workflow_and_clean_host_reuses_relea
             .cloned()
             .collect(),
         allow_prompt_changes: true,
+        native_budget_ceiling: Some(nofy_agent_eval::NativeCaseBudgetCeiling {
+            max_model_calls: 4,
+            max_total_tokens: 20000,
+        }),
         leaf_process: None,
         structure: Some(grant.clone()),
     };
@@ -412,6 +416,9 @@ async fn scoped_builder_publishes_two_agent_workflow_and_clean_host_reuses_relea
     );
     let profile:nofy_server::extensions::EvolutionProfile=serde_json::from_value(json!({
         "id":"structure-campaign","system":TARGET,"program":"main","round_limit":1,"allow_promotion":true,
+        "campaign":{"mode":"formation"},"case_continuation":"require_observed_closure","guard_before_activation":true,
+        "campaign_budget":{"case_ceiling":{"max_model_calls":4,"max_total_tokens":20000},
+            "max_case_authorities":3,"max_model_calls":12,"max_total_tokens":60000},
         "cases":[case("alpha","  Alpha ","alpha"),case("delta"," DeLTa ","delta")],"thresholds":{"min_pass_rate":1.0},
         "change_policy":{},"guard_cases":[case("beta"," BETA ","beta")],"guard_thresholds":{"min_pass_rate":1.0},
         "case_host":provider.profile()
@@ -979,6 +986,10 @@ async fn optimization_campaign(
             .cloned()
             .collect(),
         allow_prompt_changes: true,
+        native_budget_ceiling: Some(nofy_agent_eval::NativeCaseBudgetCeiling {
+            max_model_calls: 4,
+            max_total_tokens: 20000,
+        }),
         leaf_process: None,
         structure: Some(comparator_grant),
     };
@@ -1002,6 +1013,19 @@ async fn optimization_campaign(
         "guard_cases":[case("beta"," BETA ","beta")],"guard_thresholds":{"min_pass_rate":1.0}
     })).unwrap();
     profile.guard_before_activation = pre_guard.then_some(true);
+    if pre_guard && race == GuardRace::None {
+        profile.case_continuation =
+            Some(nofy_agent_eval::CaseContinuationPolicy::RequireObservedClosure);
+        profile.campaign_budget = Some(nofy_server::extensions::CampaignBudgetEnvelope {
+            case_ceiling: nofy_agent_eval::NativeCaseBudgetCeiling {
+                max_model_calls: 4,
+                max_total_tokens: 20000,
+            },
+            max_case_authorities: 13,
+            max_model_calls: 52,
+            max_total_tokens: 260000,
+        });
+    }
     let final_id = profile.gate_id_for_round(1).unwrap();
     assert_eq!(final_id, profile.gate_id_for_round(3).unwrap());
     let parent = build_campaign_host(

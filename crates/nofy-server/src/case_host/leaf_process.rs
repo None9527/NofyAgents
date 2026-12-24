@@ -313,6 +313,10 @@ pub(crate) fn verify_rebound_lock(
     if let Some(grant) = &policy.structure {
         crate::structure::validate_document(grant, &effective.document)?;
     }
+    policy.validate_budget_floor(
+        &definitions(&effective.document)?,
+        &effective.document.required_governance,
+    )?;
     policy.validate_modules_at(
         effective
             .lock

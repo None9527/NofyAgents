@@ -6,14 +6,15 @@ use crate::ServerBuilder;
 use leaf_process::LeafBoundary;
 use nofy_agent_eval::{
     CaseEvidenceLocation, CaseHostLease, CaseHostProvider, CaseHostRequest, EvalError,
-    case_host::now_ms, verifier::PreparedWorkspace,
+    NativeCaseBudgetCeiling, case_host::now_ms, verifier::PreparedWorkspace,
 };
 use nofy_agent_host::{
     KernelHost,
     auth::{Authorizer, Scope},
 };
 use nofy_agent_runtime::{
-    registry::{ModuleDefinition, ModuleRegistry},
+    governance::BudgetLimits,
+    registry::{ModuleDefinition, ModuleRef, ModuleRegistry},
     system::{ProgramDefinition, SystemBundle, content_digest},
 };
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,9 @@ pub struct IndependentCaseBlueprint {
     pub pinned_module_digests: BTreeSet<String>,
     #[serde(default)]
     pub allow_prompt_changes: bool,
+    /// Opt-in native per-case ceiling, part of the provider profile digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_budget_ceiling: Option<NativeCaseBudgetCeiling>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_process: Option<leaf_process::LeafProcessGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +152,14 @@ impl IndependentCaseHostProvider {
             }
         }
         let child_profiles = setup.evolution_profiles();
+        if let Some(ceiling) = blueprint.native_budget_ceiling {
+            ceiling.validate()?;
+            if !child_profiles.is_empty() {
+                return Err(EvalError::Invalid(
+                    "native budget bounded cases cannot mount child evolution profiles".into(),
+                ));
+            }
+        }
         if blueprint.leaf_process.is_some() && !child_profiles.is_empty() {
             return Err(EvalError::Invalid(
                 "leaf process profiles cannot mount authoring evolution profiles".into(),
@@ -187,11 +199,60 @@ impl IndependentCaseHostProvider {
                 stack.extend(document.modules.iter().cloned());
             }
         }
+        self.blueprint
+            .validate_budget_floor(&stack, &bundle.document.required_governance)?;
         self.blueprint.validate_modules(stack)
     }
 }
 
 impl IndependentCaseBlueprint {
+    /// Both dimensions must be present in one required connected native
+    /// governance floor. Merely pinning an unused module does not meter a run.
+    pub(crate) fn validate_budget_floor(
+        &self,
+        modules: &[ModuleDefinition],
+        required: &[ModuleRef],
+    ) -> nofy_agent_eval::Result<()> {
+        let Some(ceiling) = self.native_budget_ceiling else {
+            return Ok(());
+        };
+        let bounded = required.iter().any(|reference| {
+            let Some(module) = modules.iter().find(|m| &m.reference == reference) else {
+                return false;
+            };
+            if module.factory != "governance.budget" {
+                return false;
+            }
+            let Some(ledger) = module.dependencies.get("budget") else {
+                return false;
+            };
+            if !modules
+                .iter()
+                .any(|m| &m.reference == ledger && m.factory == "resource.budget")
+            {
+                return false;
+            }
+            let Some(limits) = module.config.get("limits") else {
+                return false;
+            };
+            let Ok(limits) = serde_json::from_value::<BudgetLimits>(limits.clone()) else {
+                return false;
+            };
+            limits
+                .max_model_calls
+                .is_some_and(|n| n <= ceiling.max_model_calls)
+                && limits
+                    .max_total_tokens
+                    .is_some_and(|n| n <= ceiling.max_total_tokens)
+        });
+        if !bounded {
+            return Err(EvalError::Invalid(
+                "independent case release lacks its required native budget ceiling".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_modules(&self, stack: Vec<ModuleDefinition>) -> nofy_agent_eval::Result<()> {
         self.validate_modules_at(stack, None)
     }
@@ -243,6 +304,9 @@ impl IndependentCaseBlueprint {
                 return Err(EvalError::Invalid("independent case Host does not grant workspace/process/dynamic assembly resources".into()));
             }
             if module.factory == "tool.kernel_sdk" {
+                if self.native_budget_ceiling.is_some() {
+                    return Err(EvalError::Invalid("native budget bounded cases cannot mount kernel SDK authoring or nested eval".into()));
+                }
                 if self.leaf_process.is_some() || self.structure.is_some() {
                     return Err(EvalError::Invalid(
                         "leaf process authority does not grant kernel SDK authoring".into(),
@@ -316,11 +380,19 @@ impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
         use nofy_agent_host::extension::AdmissionTarget;
         use nofy_agent_runtime::program::ProgramSnapshot;
         if let AdmissionTarget::Program(program) = target {
-            let modules = match &program.snapshot.program {
-                ProgramSnapshot::Agent { snapshot } => &snapshot.modules,
-                ProgramSnapshot::Tool { snapshot, .. } => &snapshot.modules,
-                ProgramSnapshot::Event { snapshot } => &snapshot.modules,
-                ProgramSnapshot::Workflow { snapshot, .. } => &snapshot.modules,
+            let (modules, governance) = match &program.snapshot.program {
+                ProgramSnapshot::Agent { snapshot } => {
+                    (&snapshot.modules, &snapshot.required_governance)
+                }
+                ProgramSnapshot::Tool { snapshot, .. } => {
+                    (&snapshot.modules, &snapshot.required_governance)
+                }
+                ProgramSnapshot::Event { snapshot } => {
+                    (&snapshot.modules, &snapshot.host.required_governance)
+                }
+                ProgramSnapshot::Workflow { snapshot, .. } => {
+                    (&snapshot.modules, &snapshot.required_governance)
+                }
             };
             let mut definitions: Vec<_> = modules.iter().map(|m| m.definition.clone()).collect();
             match &program.snapshot.program {
@@ -332,6 +404,9 @@ impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
                 }
                 _ => {}
             }
+            self.0
+                .validate_budget_floor(&definitions, governance)
+                .map_err(EvalError::into_host_error)?;
             self.0
                 .validate_modules_at(definitions, self.1.as_ref())
                 .map_err(EvalError::into_host_error)?;
@@ -474,6 +549,19 @@ impl CaseHostProvider for IndependentCaseHostProvider {
             .await?;
         Ok(result)
     }
+    fn native_budget_ceiling(&self) -> Option<NativeCaseBudgetCeiling> {
+        self.blueprint.native_budget_ceiling
+    }
+
+    fn validate_budgeted_bundle(&self, bundle: &SystemBundle) -> nofy_agent_eval::Result<()> {
+        if self.blueprint.native_budget_ceiling.is_none() {
+            return Err(EvalError::Invalid(
+                "independent case provider has no native budget ceiling".into(),
+            ));
+        }
+        self.validate_bundle(bundle)
+    }
+
     async fn open(&self, request: CaseHostRequest) -> nofy_agent_eval::Result<CaseHostLease> {
         if self.blueprint.leaf_process.is_some() {
             if request.workspace().is_none() || request.protected_parent_root().is_none() {
@@ -722,6 +810,68 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn budget_floor_requires_both_caps_on_a_required_native_connected_module() {
+        let reference = |id| ModuleRef::new(id, "1");
+        let ledger: ModuleDefinition = serde_json::from_value(json!({
+            "reference":reference("ledger"),"factory":"resource.budget","config":{}
+        }))
+        .unwrap();
+        let quota: ModuleDefinition = serde_json::from_value(json!({
+            "reference":reference("quota"),"factory":"governance.budget",
+            "config":{"limits":{"max_model_calls":4,"max_total_tokens":20000}},
+            "dependencies":{"budget":reference("ledger")}
+        }))
+        .unwrap();
+        let policy = IndependentCaseBlueprint {
+            pinned_module_digests: BTreeSet::new(),
+            allow_prompt_changes: false,
+            native_budget_ceiling: Some(NativeCaseBudgetCeiling {
+                max_model_calls: 4,
+                max_total_tokens: 20000,
+            }),
+            leaf_process: None,
+            structure: None,
+        };
+        let floor = [reference("quota")];
+        assert!(
+            policy
+                .validate_budget_floor(&[quota.clone(), ledger.clone()], &floor)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_budget_floor(&[quota.clone(), ledger.clone()], &[])
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_budget_floor(std::slice::from_ref(&quota), &floor)
+                .is_err()
+        );
+        for limits in [
+            json!({"max_model_calls":5,"max_total_tokens":20000}),
+            json!({"max_model_calls":4,"max_total_tokens":20001}),
+            json!({"max_model_calls":4}),
+            json!({"max_total_tokens":20000}),
+        ] {
+            let mut unsafe_quota = quota.clone();
+            unsafe_quota.config = json!({"limits":limits});
+            assert!(
+                policy
+                    .validate_budget_floor(&[unsafe_quota, ledger.clone()], &floor)
+                    .is_err()
+            );
+        }
+        let mut not_native = ledger.clone();
+        not_native.factory = "resource.custom".into();
+        assert!(
+            policy
+                .validate_budget_floor(&[quota, not_native], &floor)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn exact_pins_do_not_override_the_case_authority_effect_boundary() {
         let module = |factory: &str, config: serde_json::Value| -> ModuleDefinition {
             serde_json::from_value(json!({"reference":{"id":"fixture","version":"1"},
@@ -743,6 +893,7 @@ mod tests {
                 .map(|module| content_digest(module).unwrap())
                 .collect(),
             allow_prompt_changes: false,
+            native_budget_ceiling: None,
             leaf_process: None,
             structure: None,
         };
@@ -783,6 +934,7 @@ mod tests {
                 .map(|m| content_digest(m).unwrap())
                 .collect(),
             allow_prompt_changes: false,
+            native_budget_ceiling: None,
             structure: None,
             leaf_process: Some(leaf_process::LeafProcessGrant {
                 helper_path: protected.join("helper"),

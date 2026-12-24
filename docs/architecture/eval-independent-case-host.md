@@ -346,3 +346,116 @@ case-host-finalize --score-file command. Both reads verify admission/score
 bindings and reject missing, malformed or changed evidence without creating
 state. Finalization still requires the exact configured provider, explicit
 reason and acknowledge-unresolved, and does not change historical scores.
+
+
+### Static bounded evaluation campaign
+
+An operator can optionally bind a native per-case ceiling to an independent
+case Host blueprint:
+
+    "native_budget_ceiling": {"max_model_calls": 12, "max_total_tokens": 100000}
+
+At locked-release preflight, case admission, and effective program admission,
+both limits must be present on a required connected native governance.budget
+with a resource.budget ledger; an unused pinned module or a different resource
+does not qualify. Native request-bound reservation already includes driver
+retry bounds; missing request bounds prevent a model dispatch under a hard
+token cap. The actual configuration can be tighter than the ceiling. Such a
+case provider may not mount child authoring profiles or Kernel SDK authoring
+tools, which could launch separately metered evaluations. The optional field
+is part of the provider identity; absence preserves old identities.
+
+A scoped explicit formation or optimization profile can additionally include:
+
+    "campaign_budget": {
+      "case_ceiling": {"max_model_calls": 12, "max_total_tokens": 100000},
+      "max_case_authorities": 5,
+      "max_model_calls": 60,
+      "max_total_tokens": 500000
+    }
+
+Profile admission checks the installed provider's case ceiling and checked
+integer arithmetic for *all* authorized slots: formation one training arm per
+round; optimization two; and at most one held-out guard if promotion is
+allowed. Strict observed closure and pre-activation guards are required. The
+locked baseline and candidate are preflighted before Eval admission, and
+the exact profile baseline is immutable; a formation submission never
+implicitly picks up a concurrently activated comparator. The generation CAS
+still governs promotion. Each slot has its durable unique evaluation or gate
+identity; retry reuses its score or command receipt. This static envelope
+does not use aggregate confirmed usage to admit new rounds or recycle unused
+capacity, so no cross-ledger sum or refund is inferred from an unknown case.
+Dynamic shared-credit pool admission, if later required, belongs in a
+transactional EvalPersistence domain operation, not Runtime's Agent loop.
+
+The structural driver declares the bound before deriving the case profile ID
+and records it separately from measured quality, confirmed tokens, elapsed
+time, and human development effort. It excludes the optimizer's own separately
+governed root, post-selection fresh deployment verification, other campaigns,
+external non-model effects, and provider billing. It describes native model
+request-bound admissions under trusted model factory/request contracts,
+not a claim that an external provider cannot over-report or overbill.
+An unknown receipt remains unknown and strict continuation stops.
+
+
+The frozen score also records the declared native case ceiling and separately
+observed per-scope effective limits, charged usage (which can include
+conservative accounting), outstanding reservations, amendments and blocked
+status. Strict continuation requires a compatible observed bounded root
+ledger for a capped case and refuses absent, amended, blocked, or individually
+over-ceiling evidence. Overlapping root scopes are never summed; the required
+floor at admission is the enforcement mechanism, not a guessed aggregate
+from the read-only ledger projection. Native charges are not provider-confirmed
+tokens, physical dispatch receipts, or bills. Historical scores without the
+optional evidence retain their original digest.
+
+The read-only status view includes strict_boundary_at_score: null means the
+strict historical classifier found no block (not current or external settlement);
+a typed reason means no further bounded trial can be admitted from that evidence.
+The standalone topology controller additionally checks exact frozen-score
+identity through this existing native classifier before its next trial.
+It records the static total case and native-call/token reservation bounds
+and stops on incomplete usage or uncertain classification even after a
+quality-passing case.
+
+
+### Proposed next controlled topology experiment (not authorized to execute)
+
+Do not retry, resume, seal, or clean up the old retained pilot. The next study
+would use a new private authority and a previously undispatched matched pair:
+independent-telemetry (disjoint) and coupled-billing (coupled). Reserve
+independent-shipping and coupled-expiry as held-out cases for at most one
+selected arm. The two training cases provide a matched diagnostic contrast,
+not a general performance benchmark.
+
+Freeze three releases: A single writer, B two readonly specialists then the
+same writer with serial scheduling, C the byte-identical B graph except
+parallel scheduling of the two specialists. Pin the same model and tool
+contracts, exact writer definition and global budget in all three. Proposed
+readonly local step cap is four rather than three; the previous three-step
+boundary stopped one real case, and that case remains untouched. Proposed
+native root ceiling for each new case is 16 model requests and 100000 token
+reservations, including internal retry bounds. The native ledger may stop
+earlier; a ceiling is not an entitlement to consume every request. There are
+six training executions and at most two held-out executions, thus an upper
+bound of eight case authorities, 128 native model requests, and 800000
+native token reservations. No model authoring or release activation is part
+of this controlled comparison. This bound is not a provider invoice.
+
+Pre-register exact deployment digests, provider profile identity, case
+fixture digests, rotated arm order, the shared floor and writer pin, and the
+bound before the first model dispatch. Among completed training arms require
+no regression, all candidate cases passing, and either quality gain or at
+least 5 percent confirmed-token improvement over A. B must show serial
+completed-span evidence, C must show actual overlapping completed spans and
+an exact fan-in proof. Record wall time separately; speed alone does not
+qualify the candidate. Only the selected qualifying arm gets the two held-out
+cases; both must pass and have complete accounting. Stop immediately on a
+retained/unknown boundary, incomplete accounting or missing exact score; do
+not retry the same external operation or infer costs from an absent receipt.
+
+This is a proposal for a new plan, not the default existing topology driver
+(which retains its original all-fixture plan and 12-call/3-local-step floor).
+It needs an explicitly prepared new bounded configuration, successful native
+CI, and the operator's approval before any actual API invocation. Dry-run
+preparation may only use an isolated synthetic or no-dispatch configuration.

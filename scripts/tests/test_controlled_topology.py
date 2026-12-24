@@ -150,6 +150,25 @@ class ControlledTopologyTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()),saved)
             self.assertEqual(saved["status"],"budget_exceeded")
 
+    def test_strict_native_status_must_match_the_original_frozen_score(self):
+        runner_spec=importlib.util.spec_from_file_location("topology_runner_boundary",SCRIPTS/"run-topology-live.py")
+        runner=importlib.util.module_from_spec(runner_spec);runner_spec.loader.exec_module(runner)
+        ceiling=runner.NATIVE_CASE_CEILING
+        row={"case_id":"one","case_evidence":{"authority":"a"},"passed":True,
+             "case_runtime_observation":{"state":"bound"},"native_case_budget_ceiling":ceiling}
+        status={"case_id":"one","evidence":row["case_evidence"],"quality_passed":True,
+                "native_at_score":row["case_runtime_observation"],"original_score_digest":rsi.canonical_digest(row),
+                "finalization_observation":"no_intent_observed","strict_boundary_at_score":None}
+        self.assertIsNone(runner.strict_boundary_observation(row,status,ceiling))
+        status["strict_boundary_at_score"]="model_usage_unknown"
+        self.assertEqual(runner.strict_boundary_observation(row,status,ceiling),"model_usage_unknown")
+        missing=copy.deepcopy(status);missing.pop("strict_boundary_at_score")
+        with self.assertRaises(ValueError):runner.strict_boundary_observation(row,missing,ceiling)
+        wrong=copy.deepcopy(status);wrong["original_score_digest"]="wrong"
+        with self.assertRaises(ValueError):runner.strict_boundary_observation(row,wrong,ceiling)
+        changed=copy.deepcopy(status);changed["finalization_observation"]="intent_observed"
+        with self.assertRaises(ValueError):runner.strict_boundary_observation(row,changed,ceiling)
+
     def test_selection_verdict_complete_usage_and_no_reused_authority(self):
         cases=fixtures.cases(rsi,"train")
         def row(cid,arm,cost,peak):

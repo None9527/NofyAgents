@@ -237,6 +237,9 @@ pub struct RetainedCaseStatus {
     pub original_score_digest: String,
     pub quality_passed: bool,
     pub native_at_score: Option<super::CaseRuntimeObservation>,
+    /// Null means the strict historical case classifier found no block.
+    /// It does not attest external settlement or current execution state.
+    pub strict_boundary_at_score: Option<crate::CaseBoundaryReason>,
     pub finalization_observation: CaseFinalizationObservation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_id: Option<String>,
@@ -300,6 +303,12 @@ pub fn inspect_retained_case(
         case_id: case_id.into(),
         original_score_digest: score_digest,
         quality_passed: score.passed,
+        strict_boundary_at_score: crate::CaseContinuationBlock::assess(
+            Some(crate::CaseContinuationPolicy::RequireObservedClosure),
+            "independent",
+            &score,
+        )
+        .map(|block| block.reason),
         native_at_score: score.case_runtime_observation,
         finalization_observation: observation,
         command_id,

@@ -3,7 +3,7 @@
 //! worker does not settle reservations, close a job, or abandon a run.
 use super::CaseEvidenceLocation;
 use nofy_agent_runtime::{
-    governance::BudgetCost,
+    governance::{BudgetCost, BudgetLimits},
     history::ExecutionRecord,
     runtime_contract::{
         ExecutionJobRecord, JobStatus, RuntimeQueries, run_outcome_status, validate_job_run,
@@ -35,6 +35,16 @@ pub enum RecoveryObservation {
 pub struct NativeBudgetReservation {
     pub scope_digest: String,
     pub reserved: BudgetCost,
+    /// Per-scope native accounting may charge a conservative unknown bound.
+    /// Never sum overlapping scopes or call these confirmed provider tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_used: Option<BudgetCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limits: Option<BudgetLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<bool>,
     pub active_operations: u32,
     pub active_children: u32,
 }
@@ -202,6 +212,10 @@ pub(super) async fn observe(
                 Ok(NativeBudgetReservation {
                     scope_digest: content_digest(&ledger.spec.scope)?,
                     reserved: ledger.reserved,
+                    charged_used: Some(ledger.used),
+                    effective_limits: Some(ledger.spec.limits),
+                    amended: Some(ledger.amended),
+                    blocked: Some(ledger.blocked.is_some()),
                     active_operations: ledger.active_operations,
                     active_children: ledger.active_children,
                 })
@@ -258,6 +272,10 @@ mod tests {
         observed.root_ledgers.push(NativeBudgetReservation {
             scope_digest: "scope".into(),
             reserved: BudgetCost::default(),
+            charged_used: None,
+            effective_limits: None,
+            amended: None,
+            blocked: None,
             active_operations: 0,
             active_children: 1,
         });

@@ -3,6 +3,7 @@ use super::{candidate::BuildTargetConfig, ensure_root_run, forbidden, validate_t
 use nofy_agent_eval::{
     CaseContinuationPolicy, ChangePolicy, EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec,
     EvalEngine, EvalRunRequest, EvalThresholds, EvalVerdict, GateAbortRequest, GatePromoteRequest,
+    NativeCaseBudgetCeiling,
 };
 use nofy_agent_host::{HostError, Result, extension::KernelContext};
 use nofy_agent_runtime::{
@@ -28,6 +29,80 @@ pub enum EvolutionCampaign {
         baseline_release: String,
         baseline_generation: nofy_protocol::ExactU64,
     },
+}
+
+/// A static, conservative operator-approved envelope for this exact campaign.
+/// Fixed slots and at most one final guard bind the number of case
+/// authorities. This is not a provider invoice, shared account quota,
+/// confirmed token use, or the builder's own root budget.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CampaignBudgetEnvelope {
+    pub case_ceiling: NativeCaseBudgetCeiling,
+    pub max_case_authorities: u64,
+    pub max_model_calls: u64,
+    pub max_total_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+struct CampaignBudgetPlan {
+    case_authorities_upper_bound: u64,
+    native_model_calls_upper_bound: u64,
+    native_total_tokens_upper_bound: u64,
+}
+
+impl CampaignBudgetEnvelope {
+    fn plan(self, spec: &EvolutionProfile) -> Result<CampaignBudgetPlan> {
+        self.case_ceiling
+            .validate()
+            .map_err(|e| e.into_host_error())?;
+        let arms = match spec.campaign {
+            Some(EvolutionCampaign::Formation) => 1u64,
+            Some(EvolutionCampaign::Optimization { .. }) => 2u64,
+            None => {
+                return Err(HostError::Invalid(
+                    "campaign budget requires an explicit formation or optimization campaign"
+                        .into(),
+                ));
+            }
+        };
+        if spec.case_continuation != Some(CaseContinuationPolicy::RequireObservedClosure)
+            || (spec.allow_promotion && spec.guard_before_activation != Some(true))
+        {
+            return Err(HostError::Invalid("campaign budget requires strict independent continuation and pre-activation guards".into()));
+        }
+        let overflow = || HostError::Invalid("campaign native budget arithmetic overflow".into());
+        let cases = u64::from(spec.round_limit)
+            .checked_mul(arms)
+            .and_then(|v| v.checked_mul(spec.cases.len() as u64))
+            .and_then(|v| {
+                v.checked_add(if spec.allow_promotion {
+                    spec.guard_cases.len() as u64
+                } else {
+                    0
+                })
+            })
+            .ok_or_else(overflow)?;
+        let calls = cases
+            .checked_mul(self.case_ceiling.max_model_calls)
+            .ok_or_else(overflow)?;
+        let tokens = cases
+            .checked_mul(self.case_ceiling.max_total_tokens)
+            .ok_or_else(overflow)?;
+        if cases > self.max_case_authorities
+            || calls > self.max_model_calls
+            || tokens > self.max_total_tokens
+        {
+            return Err(HostError::Invalid(
+                "campaign budget does not cover all authorized case slots".into(),
+            ));
+        }
+        Ok(CampaignBudgetPlan {
+            case_authorities_upper_bound: cases,
+            native_model_calls_upper_bound: calls,
+            native_total_tokens_upper_bound: tokens,
+        })
+    }
 }
 
 /// One host-authorized campaign. Immutable profile content forms its identity.
@@ -57,6 +132,8 @@ pub struct EvolutionProfile {
     /// An explicit operator decision and part of the immutable profile identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_continuation: Option<CaseContinuationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_budget: Option<CampaignBudgetEnvelope>,
 }
 impl EvolutionProfile {
     /// Exact immutable gate identity usable by trusted independent case assertions.
@@ -75,6 +152,7 @@ struct Profile {
     // One admission at a time within this Host's trusted profile. Durable
     // Eval records, not this mutex, decide after restart whether to proceed.
     admission: tokio::sync::Mutex<()>,
+    budget_plan: Option<CampaignBudgetPlan>,
 }
 impl Profile {
     fn new(mut spec: EvolutionProfile) -> Result<Self> {
@@ -195,11 +273,16 @@ impl Profile {
                 }
             }
         }
+        let budget_plan = spec
+            .campaign_budget
+            .map(|budget| budget.plan(&spec))
+            .transpose()?;
         let identity = content_digest(&spec)?;
         Ok(Self {
             spec,
             identity,
             admission: tokio::sync::Mutex::new(()),
+            budget_plan,
         })
     }
     fn eval_id(&self, round: u16) -> String {
@@ -300,6 +383,19 @@ impl EvolutionService {
             engine
                 .validate_case_host(profile.spec.case_host.as_deref(), &profile.spec.guard_cases)
                 .map_err(|e| e.into_host_error())?;
+            if let Some(budget) = profile.spec.campaign_budget {
+                let host = profile.spec.case_host.as_deref().ok_or_else(|| {
+                    HostError::Invalid("campaign budget requires an independent case Host".into())
+                })?;
+                let installed = engine
+                    .native_case_budget(host)
+                    .map_err(|e| e.into_host_error())?;
+                if !budget.case_ceiling.covers(installed) {
+                    return Err(HostError::Invalid(
+                        "case provider ceiling exceeds approved campaign case ceiling".into(),
+                    ));
+                }
+            }
             if map.insert(profile.spec.id.clone(), profile).is_some() {
                 return Err(HostError::Invalid("duplicate evolution profile".into()));
             }
@@ -341,6 +437,7 @@ impl EvolutionService {
             json!({"id":p.spec.id,"system":p.spec.system,"program":p.spec.program,"round_limit":p.spec.round_limit,"allow_promotion":p.spec.allow_promotion,
             "campaign":p.spec.campaign,"final_guard_one_shot":p.spec.campaign.is_some(),
             "case_continuation":p.spec.case_continuation,
+            "campaign_budget":p.spec.campaign_budget,"campaign_budget_plan":p.budget_plan,
             "round_input":"eval_id must be a decimal round number within round_limit; omit all suite overrides and pass cases: []; inspect the returned eval_id"})).collect()
     }
     fn target<'a>(
@@ -612,15 +709,30 @@ impl EvolutionService {
         {
             reject_live_authoring(&ctx.control().export(base).await?)?;
         }
+        if p.budget_plan.is_some() {
+            let host = p.spec.case_host.as_deref().ok_or_else(|| {
+                HostError::Invalid("campaign budget requires an independent case Host".into())
+            })?;
+            self.engine
+                .preflight_budgeted_case_bundle(host, &published)
+                .map_err(|e| e.into_host_error())?;
+            if let Some(base) = &baseline {
+                let baseline_bundle = ctx.control().export(base).await?;
+                self.engine
+                    .preflight_budgeted_case_bundle(host, &baseline_bundle)
+                    .map_err(|e| e.into_host_error())?;
+            }
+        }
         let request = p.eval_request(round, bundle.digest, baseline, generation);
-        let (receipt, _) = self
-            .engine
-            .submit_eval(ctx, request)
-            .await
-            .map_err(|e| e.into_host_error())?;
-        // Formation's default Eval API resolves an active baseline if one
-        // appeared during submission. Such a raced receipt cannot qualify
-        // for a formation campaign or a final promotion.
+        let (receipt, _) = if p.spec.campaign.is_some() {
+            self.engine.submit_eval_exact_baseline(ctx, request).await
+        } else {
+            self.engine.submit_eval(ctx, request).await
+        }
+        .map_err(|e| e.into_host_error())?;
+        // Explicit campaigns bind the stored baseline exactly. A competing
+        // activation can only affect the later generation CAS, not create a
+        // surprise comparison arm.
         p.validate_baseline(receipt.baseline_release.as_deref(), generation)?;
         let mut value = json!(receipt);
         value
@@ -1027,6 +1139,93 @@ mod campaign_tests {
         let mut invalid = form.spec;
         invalid.thresholds.min_token_savings_if_equal_pass = Some(0.1);
         assert!(Profile::new(invalid).is_err());
+    }
+
+    #[test]
+    fn campaign_budget_is_exact_static_checked_envelope() {
+        let mut spec = profile(Some(json!({"mode":"formation"})));
+        spec.case_continuation = Some(CaseContinuationPolicy::RequireObservedClosure);
+        spec.guard_before_activation = Some(true);
+        let ceiling = NativeCaseBudgetCeiling {
+            max_model_calls: 4,
+            max_total_tokens: 20000,
+        };
+        let budget = CampaignBudgetEnvelope {
+            case_ceiling: ceiling,
+            max_case_authorities: 4,
+            max_model_calls: 16,
+            max_total_tokens: 80000,
+        };
+        spec.campaign_budget = Some(budget);
+        let bounded = Profile::new(spec.clone()).unwrap();
+        assert_eq!(
+            bounded.budget_plan,
+            Some(CampaignBudgetPlan {
+                case_authorities_upper_bound: 4,
+                native_model_calls_upper_bound: 16,
+                native_total_tokens_upper_bound: 80000
+            })
+        );
+        let mut invalid = spec.clone();
+        invalid.case_continuation = None;
+        assert!(Profile::new(invalid).is_err());
+        let mut invalid = spec.clone();
+        invalid.guard_before_activation = None;
+        assert!(Profile::new(invalid).is_err());
+        for tighter in [
+            CampaignBudgetEnvelope {
+                max_case_authorities: 3,
+                ..budget
+            },
+            CampaignBudgetEnvelope {
+                max_model_calls: 15,
+                ..budget
+            },
+            CampaignBudgetEnvelope {
+                max_total_tokens: 79999,
+                ..budget
+            },
+            CampaignBudgetEnvelope {
+                case_ceiling: NativeCaseBudgetCeiling {
+                    max_model_calls: u64::MAX,
+                    max_total_tokens: 1,
+                },
+                ..budget
+            },
+        ] {
+            let mut invalid = spec.clone();
+            invalid.campaign_budget = Some(tighter);
+            assert!(Profile::new(invalid).is_err());
+        }
+        spec.campaign = Some(EvolutionCampaign::Optimization {
+            baseline_release: "a".repeat(64),
+            baseline_generation: nofy_protocol::ExactU64::new(1),
+        });
+        spec.thresholds.forbid_any_regression = true;
+        spec.thresholds.min_token_savings_if_equal_pass = Some(0.05);
+        assert!(Profile::new(spec.clone()).is_err());
+        spec.campaign_budget = Some(CampaignBudgetEnvelope {
+            case_ceiling: ceiling,
+            max_case_authorities: 7,
+            max_model_calls: 28,
+            max_total_tokens: 140000,
+        });
+        assert_eq!(
+            Profile::new(spec)
+                .unwrap()
+                .budget_plan
+                .unwrap()
+                .case_authorities_upper_bound,
+            7
+        );
+        assert!(ceiling.covers(NativeCaseBudgetCeiling {
+            max_model_calls: 3,
+            max_total_tokens: 20000
+        }));
+        assert!(!ceiling.covers(NativeCaseBudgetCeiling {
+            max_model_calls: 5,
+            max_total_tokens: 20000
+        }));
     }
 
     #[tokio::test]

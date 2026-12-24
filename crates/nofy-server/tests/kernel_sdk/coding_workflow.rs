@@ -326,6 +326,7 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
             IndependentCaseBlueprint {
                 pinned_module_digests: Default::default(),
                 allow_prompt_changes: false,
+                native_budget_ceiling: None,
                 structure: Some(grant()),
                 leaf_process: Some(LeafProcessGrant {
                     helper_path: placeholder.clone(),
@@ -373,6 +374,7 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
             .map(|m| content_digest(m).unwrap())
             .collect(),
         allow_prompt_changes: false,
+        native_budget_ceiling: None,
         structure: Some(grant()),
         leaf_process: Some(leaf.clone()),
     };
@@ -1017,6 +1019,10 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
                     .map(|module| content_digest(module).unwrap())
                     .collect(),
                 allow_prompt_changes: false,
+                native_budget_ceiling: Some(nofy_agent_eval::NativeCaseBudgetCeiling {
+                    max_model_calls: 12,
+                    max_total_tokens: 65536,
+                }),
                 structure: Some(grant()),
                 leaf_process: Some(leaf.clone()),
             },
@@ -1045,6 +1051,45 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
         .await
         .unwrap();
     let system = bundle.document.name.clone();
+    // Exact pins on the quota module aren't enough: the release must
+    // require that native root floor. Refuse before workspace/child state.
+    let mut unmetered = document.clone();
+    unmetered.required_governance.clear();
+    let unmetered_bundle = parent
+        .context()
+        .prepare_candidate_document(unmetered)
+        .await
+        .unwrap();
+    let deny_case = case("ceiling-floor-missing");
+    let denied = CaseHostRequest::new(
+        provider.profile(),
+        "ceiling-preflight",
+        "candidate",
+        &deny_case.id,
+        "main",
+        &content_digest(&deny_case).unwrap(),
+        &unmetered_bundle,
+        deny_case.timeout_ms.unwrap(),
+    )
+    .unwrap()
+    .with_workspace(deny_case.workspace.as_ref())
+    .unwrap()
+    .with_protected_parent_root(parent.state_dir());
+    let denied_path = parent
+        .state_dir()
+        .join("eval/case-hosts")
+        .join(&denied.evidence().authority);
+    let error = provider
+        .open(denied)
+        .await
+        .err()
+        .expect("unmetered release must be refused");
+    assert!(
+        error.to_string().contains("required native budget ceiling"),
+        "{error}"
+    );
+    assert!(!denied_path.exists());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
     let mut variant = serde_json::to_value(document).unwrap();
     variant["programs"]["main"]["document"]["agents"][0]["definition"]["settings"]["max_steps"] =
         json!(9);
@@ -1335,6 +1380,42 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
         })
         .await
         .unwrap();
+    // A scoped formation admission with an exact absent comparator
+    // never picks up the active release into a surprise baseline arm.
+    let exact = request("strict-exact-formation", None, vec![case("formation-only")]);
+    let (receipt, created) = engine
+        .submit_eval_exact_baseline(&parent.context(), exact.clone())
+        .await
+        .unwrap();
+    assert!(created);
+    assert!(receipt.baseline_release.is_none());
+    assert_eq!(
+        await_eval(&engine, "strict-exact-formation").await.verdict,
+        EvalVerdict::Passed
+    );
+    assert!(
+        engine
+            .store()
+            .load_case_results("strict-exact-formation", "baseline")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .store()
+            .load_case_results("strict-exact-formation", "candidate")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let (replay, created) = engine
+        .submit_eval_exact_baseline(&parent.context(), exact)
+        .await
+        .unwrap();
+    assert!(!created);
+    assert!(replay.baseline_release.is_none());
     engine
         .submit_eval(
             &parent.context(),
@@ -1357,6 +1438,34 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
         .await
         .unwrap();
     let closed = scored.get("train-closed").unwrap();
+    assert_eq!(
+        closed.native_case_budget_ceiling,
+        Some(nofy_agent_eval::NativeCaseBudgetCeiling {
+            max_model_calls: 12,
+            max_total_tokens: 65536
+        })
+    );
+    assert!(
+        closed
+            .case_runtime_observation
+            .as_ref()
+            .unwrap()
+            .native_budget
+            .as_ref()
+            .unwrap()
+            .root_ledgers
+            .iter()
+            .any(|ledger| {
+                ledger.effective_limits.as_ref().is_some_and(|l| {
+                    l.max_model_calls == Some(12) && l.max_total_tokens == Some(65536)
+                }) && ledger
+                    .charged_used
+                    .as_ref()
+                    .is_some_and(|u| u.model_calls > 0 && u.model_calls <= 12)
+                    && ledger.amended == Some(false)
+                    && ledger.blocked == Some(false)
+            })
+    );
     let policy = Some(nofy_agent_eval::CaseContinuationPolicy::RequireObservedClosure);
     let assess = |row: &nofy_agent_eval::CaseExecutionResult| {
         nofy_agent_eval::CaseContinuationBlock::assess(policy, "candidate", row).map(|b| b.reason)
@@ -1417,7 +1526,10 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
     assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
     // Merely deleting usage fields from an old score is never zero starts.
     row.model_start_count = None;
-    assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
+    assert_eq!(
+        assess(&row),
+        Some(CaseBoundaryReason::NativeBudgetCeilingUnverified)
+    );
     row = closed.clone();
     row.model_failure_evidence.as_mut().unwrap().omitted = 1;
     assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
@@ -1428,6 +1540,25 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
     row.metrics.total_confirmed_tokens = 0;
     row.metrics.confirmed_input_tokens = 0;
     row.metrics.confirmed_output_tokens = 0;
+    assert!(
+        assess(&row).is_some(),
+        "native model charges contradict a zero-model trace"
+    );
+    for ledger in &mut row
+        .case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .native_budget
+        .as_mut()
+        .unwrap()
+        .root_ledgers
+    {
+        if let Some(used) = &mut ledger.charged_used {
+            used.model_calls = 0;
+            used.input_tokens = 0;
+            used.output_tokens = 0;
+        }
+    }
     assert_eq!(
         assess(&row),
         None,
@@ -1444,6 +1575,38 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
         }))
         .unwrap()
     };
+    // Missing original frozen training evidence between Eval PASS and
+    // promotion must never authorize even a guard model request.
+    let frozen = parent
+        .state_dir()
+        .join("eval/case-admission-intents")
+        .join(format!(
+            "{}.score",
+            closed.case_evidence.as_ref().unwrap().authority
+        ));
+    let hidden = frozen.with_extension("test-hidden");
+    std::fs::rename(&frozen, &hidden).unwrap();
+    let before = count.load(Ordering::SeqCst);
+    engine
+        .submit_gate(
+            &parent.context(),
+            gate("strict-missing-before-promote", true),
+        )
+        .await
+        .unwrap();
+    let rejected = await_gate(&engine, "strict-missing-before-promote").await;
+    std::fs::rename(&hidden, &frozen).unwrap();
+    assert_eq!(rejected.state, PromotionGateState::Rejected);
+    assert!(rejected.apply_receipt.is_none());
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    assert!(
+        engine
+            .store()
+            .load_case_results("guard-strict-missing-before-promote", "guard")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     engine
         .submit_gate(&parent.context(), gate("strict-pre-guard", true))
         .await

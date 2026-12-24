@@ -27,6 +27,29 @@ BUILDER = "structured-live-builder"
 REF = rsi.REF
 
 
+def native_campaign_budget(profile, case_ceiling):
+    """Pre-register the exact static native bound of the authorized slots.
+
+    The independent provider and Host verify the case floor again. This is
+    deliberately not measured usage, an external invoice, builder budget,
+    or the separate post-selection fresh-host deployment verification.
+    """
+    mode=(profile.get("campaign") or {}).get("mode")
+    if mode not in ("formation","optimization"):
+        raise ValueError("native budget requires an explicit campaign")
+    calls=case_ceiling["max_model_calls"]
+    tokens=case_ceiling["max_total_tokens"]
+    rounds=profile["round_limit"]
+    if any(type(v) is not int or v<=0 for v in (calls,tokens,rounds)):
+        raise ValueError("positive integer native campaign budget required")
+    cases=rounds*len(profile["cases"])*(1 if mode=="formation" else 2)
+    cases+=len(profile["guard_cases"]) if profile.get("allow_promotion") else 0
+    if not 0<cases<=2**64-1 or cases*calls>2**64-1 or cases*tokens>2**64-1:
+        raise ValueError("native campaign budget overflow")
+    return {"case_ceiling":dict(case_ceiling),"max_case_authorities":cases,
+            "max_model_calls":cases*calls,"max_total_tokens":cases*tokens}
+
+
 def payment(case_id, raw, amount, domestic):
     normalized = f"amount={amount};domestic={str(domestic).lower()}"
     label = "MOSS" if amount < 500 else "ORCHID" if domestic else "CEDAR"
@@ -233,13 +256,20 @@ def run(args):
             child["blueprint"]["structure"]["max_workflow_agents"]=3
         elif not coding:
             profile=campaign()
+        # Both limits correspond to the frozen required native quota, not
+        # the optimizer's own root budget or a provider price estimate.
+        case_ceiling={"max_model_calls":12 if coding else 4,
+                      "max_total_tokens":100000 if coding else 40000}
+        profile["case_continuation"]="require_observed_closure"
+        profile["guard_before_activation"]=True
+        profile["campaign_budget"]=native_campaign_budget(profile,case_ceiling)
+        child["blueprint"]["native_budget_ceiling"]=case_ceiling
+        report["native_eval_campaign_budget"]=copy.deepcopy(profile["campaign_budget"])
         profile_file=manager.work_dir/"structure-case-profile.json"
         profile_file.write_text(json.dumps(child))
         profile_file.chmod(0o600)
         profile_id=subprocess.check_output([args.nofyd_bin,"case-host-profile-id","--file",str(profile_file)],text=True).strip()
         profile["case_host"]=profile_id
-        profile["case_continuation"]="require_observed_closure"
-        profile["guard_before_activation"]=True
         manager.case_host_profile=child
         manager.evolution_profiles=[profile]
         if args.api_key_env:

@@ -8,8 +8,8 @@ pub mod session_titles;
 
 pub use authoring::AuthoringExtension;
 pub use kernel_sdk::{
-    BackgroundTargetConfig, BuildTargetConfig, EvolutionCampaign, EvolutionProfile,
-    ExplicitBackgroundTarget, KernelSdkConfig, KernelSdkExtension,
+    BackgroundTargetConfig, BuildTargetConfig, CampaignBudgetEnvelope, EvolutionCampaign,
+    EvolutionProfile, ExplicitBackgroundTarget, KernelSdkConfig, KernelSdkExtension,
 };
 pub use memory::MemoryExtension;
 pub use session_titles::SessionTitleExtension;

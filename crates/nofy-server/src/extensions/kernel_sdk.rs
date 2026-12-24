@@ -13,7 +13,7 @@ mod evolution;
 mod scoped_schema;
 pub use candidate::BuildTargetConfig;
 use evolution::EvolutionService;
-pub use evolution::{EvolutionCampaign, EvolutionProfile};
+pub use evolution::{CampaignBudgetEnvelope, EvolutionCampaign, EvolutionProfile};
 
 use crate::extensions::authoring::{self, ArchiveCache, factory_kinds};
 use axum::http::HeaderMap;

@@ -2675,6 +2675,7 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
             IndependentCaseBlueprint {
                 pinned_module_digests: pins,
                 allow_prompt_changes: true,
+                native_budget_ceiling: None,
                 leaf_process: None,
                 structure: None,
             },
@@ -3248,6 +3249,7 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
             IndependentCaseBlueprint {
                 pinned_module_digests: Default::default(),
                 allow_prompt_changes: false,
+                native_budget_ceiling: None,
                 structure: None,
                 leaf_process: Some(LeafProcessGrant {
                     helper_path: placeholder.clone(),
@@ -3334,6 +3336,7 @@ async fn leaf_process_rebind_executes_and_replays_actual_code_repair() {
             IndependentCaseBlueprint {
                 pinned_module_digests: pins,
                 allow_prompt_changes: false,
+                native_budget_ceiling: None,
                 structure: None,
                 leaf_process: Some(LeafProcessGrant {
                     runtime_mounts: mounts,

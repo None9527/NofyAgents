@@ -25,7 +25,7 @@ pub mod workflow_handoff;
 pub use case_host::{
     CaseEvidenceLocation, CaseGateObservation, CaseHostLease, CaseHostProvider, CaseHostRequest,
     CaseJobObservationState, CaseRuntimeObservation, NativeBudgetObservation,
-    NativeBudgetReservation, RecoveryObservation,
+    NativeBudgetReservation, NativeCaseBudgetCeiling, RecoveryObservation,
 };
 pub use continuation::{CaseBoundaryReason, CaseContinuationBlock};
 pub use diagnosis::{

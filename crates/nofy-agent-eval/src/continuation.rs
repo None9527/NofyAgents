@@ -18,6 +18,8 @@ pub enum CaseBoundaryReason {
     ToolRecoveryUnknown,
     NativeBudgetUnknown,
     NativeReservationsPresent,
+    NativeBudgetCeilingUnverified,
+    NativeBudgetCeilingExceeded,
     ModelUsageUnknown,
 }
 
@@ -110,6 +112,51 @@ fn boundary_reason(result: &CaseExecutionResult) -> Option<CaseBoundaryReason> {
     if !budget.no_native_reservations_observed() {
         return Some(NativeReservationsPresent);
     }
+    // Bounded providers have a required native floor at admission. At score
+    // time retain individually observed compatible ledgers, never add
+    // overlapping scopes or infer an external invoice.
+    if let Some(ceiling) = result.native_case_budget_ceiling {
+        if ceiling.validate().is_err() {
+            return Some(NativeBudgetCeilingUnverified);
+        }
+        let Some(starts) = result.model_start_count else {
+            return Some(NativeBudgetCeilingUnverified);
+        };
+        let mut compatible = false;
+        for ledger in &budget.root_ledgers {
+            let (Some(used), Some(limits), Some(amended), Some(blocked)) = (
+                &ledger.charged_used,
+                &ledger.effective_limits,
+                ledger.amended,
+                ledger.blocked,
+            ) else {
+                return Some(NativeBudgetCeilingUnverified);
+            };
+            if used.model_calls > ceiling.max_model_calls
+                || used
+                    .input_tokens
+                    .checked_add(used.output_tokens)
+                    .is_none_or(|tokens| tokens > ceiling.max_total_tokens)
+            {
+                return Some(NativeBudgetCeilingExceeded);
+            }
+            if amended || blocked {
+                return Some(NativeBudgetCeilingUnverified);
+            }
+            compatible |= limits
+                .max_model_calls
+                .is_some_and(|n| n <= ceiling.max_model_calls)
+                && limits
+                    .max_total_tokens
+                    .is_some_and(|n| n <= ceiling.max_total_tokens)
+                && used.model_calls >= starts
+                && used.input_tokens >= result.metrics.confirmed_input_tokens
+                && used.output_tokens >= result.metrics.confirmed_output_tokens;
+        }
+        if !compatible {
+            return Some(NativeBudgetCeilingUnverified);
+        }
+    }
     // A completed model usage receipt does not account for a separate
     // failed physical request. Retain unknown/omitted failure evidence.
     let Some(failures) = &result.model_failure_evidence else {
@@ -133,7 +180,12 @@ fn boundary_reason(result: &CaseExecutionResult) -> Option<CaseBoundaryReason> {
     let no_model_activity = result.model_start_count == Some(0)
         && result.model_usage_event_count == Some(0)
         && result.metrics.total_confirmed_tokens == 0
-        && failures.receipts.is_empty();
+        && failures.receipts.is_empty()
+        && budget.root_ledgers.iter().all(|ledger| {
+            ledger.charged_used.as_ref().is_none_or(|used| {
+                used.model_calls == 0 && used.input_tokens == 0 && used.output_tokens == 0
+            })
+        });
     if !result.usage_evidence_complete && !no_model_activity {
         return Some(ModelUsageUnknown);
     }
@@ -200,6 +252,57 @@ mod tests {
         let policy = Some(CaseContinuationPolicy::RequireObservedClosure);
         assert!(score.passed);
         assert!(CaseContinuationBlock::assess(policy, "candidate", &score).is_none());
+        score.native_case_budget_ceiling = Some(crate::NativeCaseBudgetCeiling {
+            max_model_calls: 4,
+            max_total_tokens: 20000,
+        });
+        assert_eq!(
+            CaseContinuationBlock::assess(policy, "candidate", &score)
+                .unwrap()
+                .reason,
+            CaseBoundaryReason::NativeBudgetCeilingUnverified
+        );
+        let budget = score
+            .case_runtime_observation
+            .as_mut()
+            .unwrap()
+            .native_budget
+            .as_mut()
+            .unwrap();
+        budget.root_ledgers.push(crate::NativeBudgetReservation {
+            scope_digest: "a".repeat(64),
+            reserved: nofy_agent_runtime::governance::BudgetCost::default(),
+            charged_used: Some(nofy_agent_runtime::governance::BudgetCost::default()),
+            effective_limits: Some(nofy_agent_runtime::governance::BudgetLimits {
+                max_model_calls: Some(4),
+                max_total_tokens: Some(20000),
+                ..Default::default()
+            }),
+            amended: Some(false),
+            blocked: Some(false),
+            active_operations: 0,
+            active_children: 0,
+        });
+        assert!(CaseContinuationBlock::assess(policy, "candidate", &score).is_none());
+        score
+            .case_runtime_observation
+            .as_mut()
+            .unwrap()
+            .native_budget
+            .as_mut()
+            .unwrap()
+            .root_ledgers[0]
+            .charged_used
+            .as_mut()
+            .unwrap()
+            .model_calls = 5;
+        assert_eq!(
+            CaseContinuationBlock::assess(policy, "candidate", &score)
+                .unwrap()
+                .reason,
+            CaseBoundaryReason::NativeBudgetCeilingExceeded
+        );
+        score.native_case_budget_ceiling = None;
         score.model_usage_event_count = None;
         assert_eq!(
             CaseContinuationBlock::assess(policy, "candidate", &score)

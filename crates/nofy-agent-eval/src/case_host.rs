@@ -149,12 +149,48 @@ impl CaseHostRequest {
     }
 }
 
+/// A trusted independent provider's upper bound on native model requests and
+/// native admitted token reservations per case authority. This is not an
+/// external provider invoice or a sum of independently scoped ledgers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCaseBudgetCeiling {
+    pub max_model_calls: u64,
+    pub max_total_tokens: u64,
+}
+impl NativeCaseBudgetCeiling {
+    pub fn validate(self) -> Result<()> {
+        if self.max_model_calls == 0 || self.max_total_tokens == 0 {
+            return Err(EvalError::Invalid(
+                "native case budget ceiling requires positive limits".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn covers(self, other: Self) -> bool {
+        self.max_model_calls >= other.max_model_calls
+            && self.max_total_tokens >= other.max_total_tokens
+    }
+}
+
 #[async_trait::async_trait]
 pub trait CaseHostProvider: Send + Sync {
     /// Validate the immutable operator-selected environment identity. Missing
     /// configuration must never fall back to the live Host.
     fn validate_profile(&self, profile: &str) -> Result<()>;
     async fn open(&self, request: CaseHostRequest) -> Result<CaseHostLease>;
+    /// Trusted capability claim, bound to the provider's immutable profile.
+    /// A bounded campaign must not silently fall back to an unbounded Host.
+    fn native_budget_ceiling(&self) -> Option<NativeCaseBudgetCeiling> {
+        None
+    }
+    /// Read-only preflight of a locked release; open must revalidate it.
+    fn validate_budgeted_bundle(&self, _bundle: &SystemBundle) -> Result<()> {
+        Err(EvalError::Invalid(
+            "independent case provider does not support native budget bounds".into(),
+        ))
+    }
     /// Optional trusted-only retained administration. Never substitute open(),
     /// a full child worker, or a model-driven control action.
     async fn abandon_retained(

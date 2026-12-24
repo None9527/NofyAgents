@@ -1184,6 +1184,22 @@ class CampaignReceiptTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): structured_coding.verify_graph(main,refs)
         self.assertFalse(structured_coding.complete_case_evidence({"passed":True,"distinct_model_runs":2},"source"))
 
+    def test_native_campaign_budget_counts_pair_arms_and_one_holdout(self):
+        spec=importlib.util.spec_from_file_location("structure_live_budget",SCRIPTS_DIR/"run-structure-live.py")
+        module=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cap={"max_model_calls":4,"max_total_tokens":40000}
+        formation=module.campaign()
+        self.assertEqual(module.native_campaign_budget(formation,cap),{
+            "case_ceiling":cap,"max_case_authorities":4,"max_model_calls":16,"max_total_tokens":160000})
+        paired=module.optimization_campaign("f"*64)
+        self.assertEqual(module.native_campaign_budget(paired,cap),{
+            "case_ceiling":cap,"max_case_authorities":20,"max_model_calls":80,"max_total_tokens":800000})
+        with self.assertRaises(ValueError):
+            module.native_campaign_budget(formation,{"max_model_calls":2**64-1,"max_total_tokens":1})
+        with self.assertRaises(ValueError):
+            module.native_campaign_budget(formation,{"max_model_calls":True,"max_total_tokens":1})
+
     def test_structural_optimization_profile_has_matched_contract_and_one_final_guard(self):
         spec = importlib.util.spec_from_file_location("structure_live_test", SCRIPTS_DIR / "run-structure-live.py")
         module = importlib.util.module_from_spec(spec)

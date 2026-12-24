@@ -60,6 +60,27 @@ def export_arm(client, scrubber, patches, name, out, manager):
     return digest, deployment["system"]["document"]
 
 
+NATIVE_CASE_CEILING = {"max_model_calls": 12, "max_total_tokens": 100000}
+
+
+def strict_boundary_observation(raw, status, expected_ceiling):
+    # Use the native frozen-score classifier, not a second implementation of
+    # provider accounting in Python. A missing observation is never approval.
+    if (raw.get("native_case_budget_ceiling") != expected_ceiling
+            or status.get("evidence") != raw.get("case_evidence")
+            or status.get("case_id") != raw.get("case_id")
+            or status.get("original_score_digest") != rsi.canonical_digest(raw)
+            or status.get("quality_passed") is not raw.get("passed")
+            or status.get("native_at_score") != raw.get("case_runtime_observation")
+            or status.get("finalization_observation") != "no_intent_observed"
+            or "strict_boundary_at_score" not in status):
+        raise ValueError("missing or mismatched frozen native boundary inspection")
+    reason = status["strict_boundary_at_score"]
+    if reason is not None and (not isinstance(reason,str) or not reason):
+        raise ValueError("invalid native boundary reason")
+    return reason
+
+
 def trial(args, out, case, arm, release, profile, env, scrubber):
     prefix = case["id"] + "-" + arm
     case_path = out / (prefix + "-case.json")
@@ -74,7 +95,8 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
     completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=CASE_TIMEOUT_SEC)
     elapsed = round((time.monotonic() - start) * 1000)
     try:
-        row = json.loads(completed.stdout)
+        raw = json.loads(completed.stdout)
+        row = dict(raw)
     except ValueError:
         raise RuntimeError("independent scoring did not produce a result") from None
     row["elapsed_process_ms"] = elapsed
@@ -95,6 +117,26 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
             residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
     row["related_process_count"] = len(residual)
     row["trial_disposition"] = control.disposition(row, len(residual))
+    if row["trial_disposition"] == "scored":
+        # A Closed score and zero observed reservations alone are not proof
+        # of complete native model accounting. Inspect the immutable score
+        # using the same strict classifier as paired Eval/guard continuation.
+        inspect = [args.nofyd_bin, "case-host-inspect", "--state-dir", str(state),
+                   "--authority", row["case_evidence"]["authority"],
+                   "--case-id", row["case_id"]]
+        try:
+            observed = subprocess.run(inspect, capture_output=True, text=True, timeout=15)
+            if observed.returncode != 0:
+                raise RuntimeError("native boundary inspection failed")
+            status = json.loads(observed.stdout)
+            reason = strict_boundary_observation(raw, status, NATIVE_CASE_CEILING)
+            row["strict_boundary_at_score"] = reason
+            row["original_score_digest"] = status["original_score_digest"]
+            if reason is not None:
+                row["trial_disposition"] = "retained_unclassified"
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+            row["trial_disposition"] = "retained_unclassified"
+            row["native_boundary_error"] = scrubber.scrub_text(error)
     private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
     return row
 
@@ -133,14 +175,19 @@ def run(args):
         report["same_writer_and_pinned_authority"] = True
         # All three case authorities get the same pinned package grant.
         profile = out / "case-host-profile.json"
+        child["blueprint"]["native_budget_ceiling"] = dict(NATIVE_CASE_CEILING)
         private_json(profile, child)
         report["profile"] = subprocess.check_output(
             [args.nofyd_bin, "case-host-profile-id", "--file", str(profile)], text=True).strip()
         train = topology_fixtures.cases(rsi, "train")
         holds = topology_fixtures.cases(rsi, "guard")
+        slots = len(train)*len(control.ARMS) + len(holds)
         report["budget_ceiling"] = {"training_executions":len(train)*len(control.ARMS),
-                                    "holdout_executions":len(holds), "physical_calls_per_case":12,
-                                    "tokens_per_case":100000, "authoring_model_calls":0}
+                                    "holdout_executions":len(holds), "physical_calls_per_case":NATIVE_CASE_CEILING["max_model_calls"],
+                                    "tokens_per_case":NATIVE_CASE_CEILING["max_total_tokens"], "authoring_model_calls":0,
+                                    "max_case_authorities":slots,
+                                    "native_model_calls_upper_bound":slots*NATIVE_CASE_CEILING["max_model_calls"],
+                                    "native_total_tokens_upper_bound":slots*NATIVE_CASE_CEILING["max_total_tokens"]}
         report["case_digests"] = {c["id"]:hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()
                                   for c in train+holds}
         active = client.release_list(view="active", system=TARGET)

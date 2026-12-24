@@ -301,6 +301,7 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
             IndependentCaseBlueprint {
                 pinned_module_digests: Default::default(),
                 allow_prompt_changes: false,
+                native_budget_ceiling: None,
                 structure: Some(parallel_grant()),
                 leaf_process: Some(LeafProcessGrant {
                     helper_path: placeholder.clone(),
@@ -347,6 +348,7 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
             .map(|m| content_digest(m).unwrap())
             .collect(),
         allow_prompt_changes: false,
+        native_budget_ceiling: None,
         structure: Some(parallel_grant()),
         leaf_process: Some(leaf.clone()),
     };

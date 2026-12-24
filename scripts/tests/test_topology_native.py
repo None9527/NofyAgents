@@ -158,6 +158,7 @@ class NativeTopologyTest(unittest.TestCase):
                 observed=json.loads(status.stdout)
                 self.assertEqual(observed["finalization_observation"],"no_intent_observed")
                 self.assertEqual(observed["native_at_score"]["job_status"],"waiting")
+                self.assertEqual(observed["strict_boundary_at_score"],"retained_job")
                 self.assertEqual(observed["quality_passed"],score["passed"])
                 exported=subprocess.run(inspect+["--view","score"],capture_output=True,text=True,timeout=15)
                 self.assertEqual(exported.returncode,0,exported.stderr)

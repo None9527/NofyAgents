@@ -642,6 +642,9 @@ pub struct CaseExecutionResult {
     /// Native job disposition observed after joining the independent worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_runtime_observation: Option<crate::CaseRuntimeObservation>,
+    /// Immutable provider-declared native ceiling, absent on legacy profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_case_budget_ceiling: Option<crate::NativeCaseBudgetCeiling>,
     pub status: String,
     pub passed: bool,
     /// None means the required business evidence was not obtained.

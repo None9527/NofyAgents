@@ -195,6 +195,27 @@ impl EvalEngine {
         Ok(())
     }
 
+    pub fn native_case_budget(&self, profile: &str) -> Result<crate::NativeCaseBudgetCeiling> {
+        let ceiling = self
+            .case_host_provider(profile)?
+            .native_budget_ceiling()
+            .ok_or_else(|| {
+                EvalError::Invalid("independent case provider has no native budget ceiling".into())
+            })?;
+        ceiling.validate()?;
+        Ok(ceiling)
+    }
+
+    pub fn preflight_budgeted_case_bundle(
+        &self,
+        profile: &str,
+        bundle: &SystemBundle,
+    ) -> Result<()> {
+        self.native_case_budget(profile)?;
+        self.case_host_provider(profile)?
+            .validate_budgeted_bundle(bundle)
+    }
+
     pub fn store(&self) -> &EvalStore {
         &self.store
     }
@@ -237,6 +258,27 @@ impl EvalEngine {
         ctx: &KernelContext,
         request: EvalRunRequest,
     ) -> Result<(EvalSubmitReceipt, bool)> {
+        self.submit_eval_with_baseline_resolution(ctx, request, false)
+            .await
+    }
+
+    /// Scoped campaigns bind the baseline before admission. In formation
+    /// None means no comparison arm, never a raced active release.
+    pub async fn submit_eval_exact_baseline(
+        &self,
+        ctx: &KernelContext,
+        request: EvalRunRequest,
+    ) -> Result<(EvalSubmitReceipt, bool)> {
+        self.submit_eval_with_baseline_resolution(ctx, request, true)
+            .await
+    }
+
+    async fn submit_eval_with_baseline_resolution(
+        &self,
+        ctx: &KernelContext,
+        request: EvalRunRequest,
+        exact: bool,
+    ) -> Result<(EvalSubmitReceipt, bool)> {
         request.validate()?;
         self.validate_case_host(request.case_host.as_deref(), &request.cases)?;
         validate_cases_eager(&request.cases, ctx.state_dir()).await?;
@@ -258,6 +300,7 @@ impl EvalEngine {
                 let _ = load_release_for_system(ctx, &request.system, base).await?;
                 Some(base.clone())
             }
+            None if exact => None,
             None => current_active_release(ctx, &request.system)
                 .await?
                 .map(|a| a.release),
@@ -288,12 +331,17 @@ impl EvalEngine {
             .insert_eval_run(
                 eval_id,
                 req_digest,
-                resolved_baseline,
+                resolved_baseline.clone(),
                 request,
                 initial_diag,
             )
             .await?;
 
+        if exact && record.baseline_release != resolved_baseline {
+            return Err(EvalError::Conflict(
+                "existing evaluation baseline does not match exact admission".into(),
+            ));
+        }
         Ok((
             EvalSubmitReceipt {
                 eval_id: record.eval_id,
@@ -937,7 +985,9 @@ impl EvalEngine {
                         EvalError::NotFound(format!("linked eval {eval_id} missing"))
                     })?;
                 let diag = diagnosis_for_record(&evidence)?;
-                let cases = self.store.load_case_results(eval_id, "candidate").await?;
+                let cases = self
+                    .load_promotion_arm(ctx, &evidence, "candidate", &evidence.candidate_release)
+                    .await?;
                 let passed = cases.values().filter(|result| result.passed).count();
                 let count = evidence.request.cases.len();
                 let minimum = evidence.request.thresholds.min_pass_rate.unwrap_or(1.0);
@@ -947,7 +997,16 @@ impl EvalEngine {
                 let paired_evidence_matches = if evidence.baseline_release.is_some()
                     && !diag.ab_summary.baseline_cache_hit
                 {
-                    let baseline = self.store.load_case_results(eval_id, "baseline").await?;
+                    let baseline = self
+                        .load_promotion_arm(
+                            ctx,
+                            &evidence,
+                            "baseline",
+                            evidence.baseline_release.as_deref().ok_or_else(|| {
+                                EvalError::Conflict("paired promotion baseline missing".into())
+                            })?,
+                        )
+                        .await?;
                     let (checked, _) = evaluate_ab_gate(
                         eval_id.to_owned(),
                         EvalStage::Completed,
@@ -1016,7 +1075,7 @@ impl EvalEngine {
                         .guard_diagnosis
                         .as_ref()
                         .is_some_and(|d| d.verdict == EvalVerdict::Passed)
-                        || (explicit_pre_guard
+                        || ((explicit_pre_guard || evidence.request.case_continuation.is_some())
                             && !self
                                 .pre_activation_guard_matches(ctx, &gate, &evidence)
                                 .await?)
@@ -1135,6 +1194,46 @@ impl EvalEngine {
         }
     }
 
+    async fn load_promotion_arm(
+        &self,
+        ctx: &KernelContext,
+        evidence: &EvalRunRecord,
+        arm: &str,
+        release: &str,
+    ) -> Result<BTreeMap<String, CaseExecutionResult>> {
+        if evidence.request.case_continuation.is_none() {
+            return self.store.load_case_results(&evidence.eval_id, arm).await;
+        }
+        let profile =
+            evidence.request.case_host.as_deref().ok_or_else(|| {
+                EvalError::Conflict("strict promotion case provider missing".into())
+            })?;
+        let bundle = load_release_for_system(ctx, &evidence.system, release).await?;
+        let rows = self
+            .load_projected_scores(
+                ctx,
+                &evidence.eval_id,
+                arm,
+                &bundle,
+                &evidence.program,
+                &evidence.request.cases,
+                Some(profile),
+                evidence
+                    .request
+                    .case_timeout_ms
+                    .unwrap_or(DEFAULT_CASE_TIMEOUT_MS),
+                true,
+            )
+            .await?;
+        if CaseContinuationBlock::archived(evidence.request.case_continuation, arm, &rows).is_some()
+        {
+            return Err(EvalError::Conflict(
+                "strict promotion case continuation evidence blocked".into(),
+            ));
+        }
+        Ok(rows)
+    }
+
     async fn pre_activation_guard_matches(
         &self,
         ctx: &KernelContext,
@@ -1151,6 +1250,7 @@ impl EvalEngine {
             return Ok(false);
         }
         self.validate_case_host(Some(profile), &gate.request.guard_cases)?;
+        let ceiling = self.case_host_provider(profile)?.native_budget_ceiling();
         let key = format!("guard-{}", gate.gate_id);
         let program = gate
             .request
@@ -1196,9 +1296,24 @@ impl EvalEngine {
                 || row.run_id != request.evidence().run_id()
                 || row.case_effective_release.is_none()
                 || row.case_evidence_digest.is_none()
+                || row.native_case_budget_ceiling != ceiling
                 || row.scoring_version != crate::diagnosis::SCORING_VERSION
             {
                 return Ok(false);
+            }
+            if evidence.request.case_continuation.is_some() {
+                let frozen =
+                    lookup_locked_score(ctx.state_dir(), request.evidence(), &case.id).await?;
+                if frozen.as_ref() != Some(row)
+                    || CaseContinuationBlock::assess(
+                        evidence.request.case_continuation,
+                        "guard",
+                        row,
+                    )
+                    .is_some()
+                {
+                    return Ok(false);
+                }
             }
         }
         let thresholds = gate
@@ -1809,6 +1924,7 @@ impl EvalEngine {
         let Some(profile) = profile else {
             return self.store.load_case_results(eval_id, arm).await;
         };
+        let ceiling = self.case_host_provider(profile)?.native_budget_ceiling();
         let rows = self.store.archived_case_results(eval_id, arm).await?;
         for (id, row) in &rows {
             let case = cases.iter().find(|case| case.id == *id).ok_or_else(|| {
@@ -1828,6 +1944,7 @@ impl EvalEngine {
             if row.case_id != *id
                 || row.case_evidence.as_ref() != Some(expected.evidence())
                 || row.run_id != expected.evidence().run_id()
+                || row.native_case_budget_ceiling != ceiling
                 || row.scoring_version != crate::diagnosis::SCORING_VERSION
             {
                 return Err(EvalError::Conflict(
@@ -1866,6 +1983,7 @@ impl EvalEngine {
     ) -> Result<LockedCaseEvaluation> {
         if let Some(profile) = options.case_host {
             let provider = self.case_host_provider(profile)?;
+            let ceiling = provider.native_budget_ceiling();
             let timeout_ms = case.timeout_ms.unwrap_or(options.default_timeout_ms);
             let request = CaseHostRequest::new(
                 profile,
@@ -1892,6 +2010,11 @@ impl EvalEngine {
             .await
             .map_err(|e| EvalError::Unavailable(format!("independent scoring lock task: {e}")))??;
             if let Some(result) = lookup_locked_score(&parent_root, &expected, &case.id).await? {
+                if result.native_case_budget_ceiling != ceiling {
+                    return Err(EvalError::Conflict(
+                        "frozen score native case ceiling changed".into(),
+                    ));
+                }
                 // Standalone replay is historical. A campaign cannot use a
                 // stale scoring protocol as new promotion evidence.
                 if arm != "standalone"
@@ -1981,6 +2104,7 @@ impl EvalEngine {
                 .await?;
             result.case_evidence = Some(expected.clone());
             result.case_runtime_observation = Some(runtime);
+            result.native_case_budget_ceiling = ceiling;
             result.case_effective_release =
                 Some(lease.effective_bundle().unwrap_or(bundle).digest.clone());
             if let Some(ws) = lease.workspace() {
