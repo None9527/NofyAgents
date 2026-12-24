@@ -7,6 +7,7 @@
 
 mod attached;
 pub mod case_host;
+pub mod continuation;
 pub mod diagnosis;
 pub mod engine;
 pub mod error;
@@ -26,6 +27,7 @@ pub use case_host::{
     CaseJobObservationState, CaseRuntimeObservation, NativeBudgetObservation,
     NativeBudgetReservation, RecoveryObservation,
 };
+pub use continuation::{CaseBoundaryReason, CaseContinuationBlock};
 pub use diagnosis::{
     AbSummary, AggregateMetrics, AssertionDiff, CaseClassification, CaseExecutionResult,
     CostRatios, CursorRange, EvalDiagnosis, EvalStage, EvalSubject, EvalVerdict,
@@ -36,9 +38,9 @@ pub use error::{EvalError, Result};
 pub use extension::EvalGateExtension;
 pub use policy::{PolicyPreflightReport, check_change_policy};
 pub use spec::{
-    CaseAssertions, CaseGateAssertion, ChangePolicy, DIAGNOSIS_MAX_BYTES, EVAL_REPORT_PROTOCOL,
-    EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec, EvalRunRequest, EvalThresholds,
-    GateAbortRequest, GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS,
+    CaseAssertions, CaseContinuationPolicy, CaseGateAssertion, ChangePolicy, DIAGNOSIS_MAX_BYTES,
+    EVAL_REPORT_PROTOCOL, EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec, EvalRunRequest,
+    EvalThresholds, GateAbortRequest, GatePromoteRequest, HardRedlines, MAX_AUTO_APPROVAL_STEPS,
     PromotionGateState, RelativeCostBounds, STDERR_TAIL_MAX_BYTES, SandboxVerifierSpec,
     WorkspaceFixture,
 };

@@ -229,6 +229,7 @@ class NofyDaemonManager:
         self._log_files: list[Path] = []
         self._active_log_fh: Any = None
         self._cleaned_up: bool = False
+        self._retained_receipt: dict[str, Any] | None = None
         self._atexit_registered: bool = False
 
     def verify_binaries(self) -> None:
@@ -530,6 +531,44 @@ class NofyDaemonManager:
             exclude.add(self.proc.pid)
         related = [p for p in self.list_related_processes() if p["pid"] not in exclude]
         return len(related), related
+
+    def retain_unresolved(self, *, timeout_sec: float = 8.0) -> dict[str, Any]:
+        """Preserve an incomplete campaign. Request only graceful parent stop.
+
+        This is not a case disposition/abandonment or process-tree cleanup.
+        Never escalate to SIGKILL, enumerate and kill child helpers, or remove
+        retained state. A pending parent stop is reported, not inferred.
+        """
+        if self._retained_receipt is not None:
+            return dict(self._retained_receipt)
+        if self._cleaned_up:
+            raise RuntimeError("cannot retain an already cleaned authority")
+        self._cleaned_up = True  # also fence the registered atexit cleanup
+        self.keep_state = True
+        proc = self.proc
+        requested = False
+        stop_error = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                requested = True
+                proc.wait(timeout=timeout_sec)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+            except OSError as error:
+                stop_error = type(error).__name__
+        if self._active_log_fh is not None:
+            self._active_log_fh.close()
+            self._active_log_fh = None
+        self._retained_receipt = {
+            "state_dir": str(self.state_dir) if self.state_dir is not None else None,
+            "parent_pid": proc.pid if proc is not None else None,
+            "parent_stop_requested": requested,
+            "parent_stop_error": stop_error,
+            "parent_exit_observed": proc is not None and proc.poll() is not None,
+            "retained_for_operator": True,
+        }
+        return dict(self._retained_receipt)
 
     def cleanup(self) -> dict[str, Any]:
         """Full idempotent teardown: stop nofyd, terminate any residual nofy-proc-daemon, remove tempdir."""

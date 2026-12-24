@@ -1,8 +1,8 @@
 //! Trusted experiment profiles are supplied by the Host, never by a candidate.
 use super::{candidate::BuildTargetConfig, ensure_root_run, forbidden, validate_target_token};
 use nofy_agent_eval::{
-    ChangePolicy, EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec, EvalEngine, EvalRunRequest,
-    EvalThresholds, EvalVerdict, GateAbortRequest, GatePromoteRequest,
+    CaseContinuationPolicy, ChangePolicy, EVAL_SPEC_PROTOCOL, EvalApprovalPolicy, EvalCaseSpec,
+    EvalEngine, EvalRunRequest, EvalThresholds, EvalVerdict, GateAbortRequest, GatePromoteRequest,
 };
 use nofy_agent_host::{HostError, Result, extension::KernelContext};
 use nofy_agent_runtime::{
@@ -54,6 +54,9 @@ pub struct EvolutionProfile {
     pub allow_promotion: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_host: Option<String>,
+    /// An explicit operator decision and part of the immutable profile identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_continuation: Option<CaseContinuationPolicy>,
 }
 impl EvolutionProfile {
     /// Exact immutable gate identity usable by trusted independent case assertions.
@@ -69,6 +72,9 @@ impl EvolutionProfile {
 struct Profile {
     spec: EvolutionProfile,
     identity: String,
+    // One admission at a time within this Host's trusted profile. Durable
+    // Eval records, not this mutex, decide after restart whether to proceed.
+    admission: tokio::sync::Mutex<()>,
 }
 impl Profile {
     fn new(mut spec: EvolutionProfile) -> Result<Self> {
@@ -130,6 +136,11 @@ impl Profile {
         spec.change_policy
             .validate()
             .map_err(|e| e.into_host_error())?;
+        if spec.case_continuation.is_some() && spec.case_host.is_none() {
+            return Err(HostError::Invalid(
+                "case continuation policy requires independent case evaluation".into(),
+            ));
+        }
         if spec.guard_before_activation == Some(true) && spec.case_host.is_none() {
             return Err(HostError::Invalid(
                 "pre-activation guards require independent case evaluation".into(),
@@ -185,7 +196,11 @@ impl Profile {
             }
         }
         let identity = content_digest(&spec)?;
-        Ok(Self { spec, identity })
+        Ok(Self {
+            spec,
+            identity,
+            admission: tokio::sync::Mutex::new(()),
+        })
     }
     fn eval_id(&self, round: u16) -> String {
         format!("rsi-{}-{round}", self.identity)
@@ -255,6 +270,7 @@ impl Profile {
             thresholds: self.spec.thresholds.clone(),
             use_baseline_cache: false,
             case_host: self.spec.case_host.clone(),
+            case_continuation: self.spec.case_continuation,
             case_timeout_ms: None,
             approval_policy: Some(
                 self.spec
@@ -324,6 +340,7 @@ impl EvolutionService {
         targets.iter().filter_map(|t|t.evaluation_profile.as_ref()).filter_map(|id|self.profiles.get(id)).map(|p|
             json!({"id":p.spec.id,"system":p.spec.system,"program":p.spec.program,"round_limit":p.spec.round_limit,"allow_promotion":p.spec.allow_promotion,
             "campaign":p.spec.campaign,"final_guard_one_shot":p.spec.campaign.is_some(),
+            "case_continuation":p.spec.case_continuation,
             "round_input":"eval_id must be a decimal round number within round_limit; omit all suite overrides and pass cases: []; inspect the returned eval_id"})).collect()
     }
     fn target<'a>(
@@ -398,6 +415,65 @@ impl EvolutionService {
         Ok(rec)
     }
 
+    async fn check_continuation_rounds(&self, p: &Profile, required_through: u16) -> Result<()> {
+        if p.spec.case_continuation.is_none() {
+            return Ok(());
+        }
+        for round in 1..=p.spec.round_limit {
+            let existing = self
+                .engine
+                .store()
+                .get_eval_run(&p.eval_id(round))
+                .await
+                .map_err(|e| e.into_host_error())?;
+            if existing.is_none() {
+                if round <= required_through {
+                    return Err(forbidden(
+                        "evolution_prior_round_missing",
+                        "strict campaign requires sequential rounds",
+                    ));
+                }
+                continue;
+            }
+            let rec = self.load_eval(p, round).await?;
+            if !matches!(rec.verdict.as_deref(), Some("passed" | "rejected")) {
+                return Err(forbidden(
+                    "evolution_campaign_continuation_blocked",
+                    "an earlier or concurrent evaluation has not completed quality evaluation; retained authorities remain preserved",
+                ));
+            }
+        }
+        for round in p.gate_slots() {
+            if let Some(gate) = self
+                .engine
+                .store()
+                .get_gate(&p.gate_id(round))
+                .await
+                .map_err(|e| e.into_host_error())?
+            {
+                let gate = self.load_gate(p, &gate.gate_id).await?;
+                let guard_quality_complete = gate.guard_diagnosis.as_ref().is_some_and(|d| {
+                    d.case_continuation_block.is_none()
+                        && matches!(d.verdict, EvalVerdict::Passed | EvalVerdict::Rejected)
+                });
+                if !guard_quality_complete
+                    || !matches!(
+                        gate.state,
+                        nofy_agent_eval::PromotionGateState::Accepted
+                            | nofy_agent_eval::PromotionGateState::Rejected
+                            | nofy_agent_eval::PromotionGateState::RolledBack
+                    )
+                {
+                    return Err(forbidden(
+                        "evolution_campaign_continuation_blocked",
+                        "a guard is incomplete or retained; no new trial or selection is authorized",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn submit(
         &self,
         ctx: &KernelContext,
@@ -434,6 +510,11 @@ impl EvolutionService {
             .ok_or_else(|| {
                 HostError::Invalid("eval_id must name a configured decimal round".into())
             })?;
+        let _admission = if p.spec.case_continuation.is_some() {
+            Some(p.admission.lock().await)
+        } else {
+            None
+        };
         // Retry uses the original stored request, not the newly active generation.
         if self
             .engine
@@ -462,6 +543,7 @@ impl EvolutionService {
                 "baseline_release":rec.baseline_release,"baseline_generation":eval_generation(&rec)?.to_string()}),
             );
         }
+        self.check_continuation_rounds(p, round - 1).await?;
         // This admission check avoids starting new trials after final selection.
         // The single gate primary key, not this preflight, is the atomic
         // exclusion against a second holdout evaluation.
@@ -666,6 +748,11 @@ impl EvolutionService {
                 "promotion requires an authorized profile and fixed independent guard suite",
             ));
         }
+        let _admission = if p.spec.case_continuation.is_some() {
+            Some(p.admission.lock().await)
+        } else {
+            None
+        };
         let rec = self.load_eval(p, round).await?;
         if rec.verdict.as_deref() != Some(EvalVerdict::Passed.as_str())
             || rec.candidate_release != input.candidate_release
@@ -699,6 +786,7 @@ impl EvolutionService {
             }
             return gate_projection(nofy_agent_eval::GateStatusView::from(&g));
         }
+        self.check_continuation_rounds(p, round).await?;
         let active = Self::baseline(ctx, &input.system).await?;
         if active.as_ref().map(|a| &a.0) != rec.baseline_release.as_ref()
             || active.map(|a| a.1).unwrap_or(0) != eval_generation(&rec)?
@@ -827,11 +915,18 @@ fn eval_generation(rec: &nofy_agent_eval::EvalRunRecord) -> Result<u64> {
         })
 }
 fn gate_projection(view: nofy_agent_eval::GateStatusView) -> Result<Value> {
+    let continuation_blocked = view
+        .guard_diagnosis
+        .as_ref()
+        .is_some_and(|d| d.case_continuation_block.is_some());
     let mut v = serde_json::to_value(view).map_err(|e| HostError::Invalid(e.to_string()))?;
     if let Some(obj) = v.as_object_mut() {
         // Report the actual state and receipts, not withheld case inputs or verifier diagnostics.
         obj.remove("guard_diagnosis");
         obj.remove("error");
+        if continuation_blocked {
+            obj.insert("case_continuation_blocked".into(), Value::Bool(true));
+        }
     }
     Ok(v)
 }
@@ -932,6 +1027,207 @@ mod campaign_tests {
         let mut invalid = form.spec;
         invalid.thresholds.min_token_savings_if_equal_pass = Some(0.1);
         assert!(Profile::new(invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_trial_admission_uses_durable_prior_quality_not_empty_round_slots() {
+        use nofy_agent_eval::{
+            CaseBoundaryReason, CaseContinuationBlock, EvalDiagnosis, EvalStage, EvalSubject,
+            FailureClass,
+        };
+        let mut spec = profile(Some(json!({"mode":"formation"})));
+        let legacy = Profile::new(spec.clone()).unwrap();
+        spec.case_continuation = Some(CaseContinuationPolicy::RequireObservedClosure);
+        let p = Profile::new(spec.clone()).unwrap();
+        assert_ne!(legacy.identity, p.identity);
+        assert_eq!(
+            p.eval_request(1, "a".repeat(64), None, 0).case_continuation,
+            spec.case_continuation
+        );
+        let mut invalid = spec.clone();
+        invalid.case_host = None;
+        assert!(Profile::new(invalid).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let service = EvolutionService {
+            engine: EvalEngine::open(root.path()).unwrap(),
+            profiles: BTreeMap::new(),
+        };
+        assert!(service.check_continuation_rounds(&p, 0).await.is_ok());
+        assert!(service.check_continuation_rounds(&p, 1).await.is_err());
+        let request = p.eval_request(1, "a".repeat(64), None, 0);
+        let id = p.eval_id(1);
+        let mut diag = EvalDiagnosis::pending(
+            id.clone(),
+            EvalStage::Queued,
+            EvalSubject {
+                system: request.system.clone(),
+                program: request.program.clone(),
+                candidate_release: request.candidate_release.clone(),
+                baseline_release: None,
+                changed_modules: Vec::new(),
+            },
+            request.cases.len(),
+        );
+        service
+            .engine
+            .store()
+            .insert_eval_run(
+                id.clone(),
+                content_digest(&request).unwrap(),
+                None,
+                request,
+                diag.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(service.check_continuation_rounds(&p, 1).await.is_err());
+        diag.stage = EvalStage::Completed;
+        diag.verdict = EvalVerdict::Rejected;
+        // An ordinary completed quality rejection permits another trial.
+        service
+            .engine
+            .store()
+            .complete_eval_run(&id, &diag, None)
+            .await
+            .unwrap();
+        assert!(service.check_continuation_rounds(&p, 1).await.is_ok());
+        let next = p.eval_request(2, "b".repeat(64), None, 0);
+        let id2 = p.eval_id(2);
+        let mut diag2 = EvalDiagnosis::pending(
+            id2.clone(),
+            EvalStage::Queued,
+            EvalSubject {
+                system: next.system.clone(),
+                program: next.program.clone(),
+                candidate_release: next.candidate_release.clone(),
+                baseline_release: None,
+                changed_modules: Vec::new(),
+            },
+            next.cases.len(),
+        );
+        service
+            .engine
+            .store()
+            .insert_eval_run(
+                id2.clone(),
+                content_digest(&next).unwrap(),
+                None,
+                next,
+                diag2.clone(),
+            )
+            .await
+            .unwrap();
+        // Even selection of round one is refused while round two is incomplete.
+        assert!(service.check_continuation_rounds(&p, 1).await.is_err());
+        diag2.stage = EvalStage::Completed;
+        diag2.verdict = EvalVerdict::Error;
+        diag2.primary_failure_class = Some(FailureClass::CaseContinuationBlocked);
+        diag2.case_continuation_block = Some(CaseContinuationBlock {
+            arm: "candidate".into(),
+            case_id: "train".into(),
+            authority: Some("c".repeat(64)),
+            reason: CaseBoundaryReason::RetainedJob,
+            quality_passed: true,
+        });
+        service
+            .engine
+            .store()
+            .complete_eval_run(&id2, &diag2, None)
+            .await
+            .unwrap();
+        let reopened = EvolutionService {
+            engine: EvalEngine::open(root.path()).unwrap(),
+            profiles: BTreeMap::new(),
+        };
+        assert!(reopened.check_continuation_rounds(&p, 1).await.is_err());
+        assert!(reopened.check_continuation_rounds(&p, 2).await.is_err());
+
+        let mut second = spec;
+        second.id = "unclassified-guard-profile".into();
+        let p = Profile::new(second).unwrap();
+        let req = p.eval_request(1, "d".repeat(64), None, 0);
+        let id = p.eval_id(1);
+        let mut diag = EvalDiagnosis::pending(
+            id.clone(),
+            EvalStage::Queued,
+            EvalSubject {
+                system: req.system.clone(),
+                program: req.program.clone(),
+                candidate_release: req.candidate_release.clone(),
+                baseline_release: None,
+                changed_modules: Vec::new(),
+            },
+            req.cases.len(),
+        );
+        reopened
+            .engine
+            .store()
+            .insert_eval_run(
+                id.clone(),
+                content_digest(&req).unwrap(),
+                None,
+                req,
+                diag.clone(),
+            )
+            .await
+            .unwrap();
+        diag.stage = EvalStage::Completed;
+        diag.verdict = EvalVerdict::Passed;
+        reopened
+            .engine
+            .store()
+            .complete_eval_run(&id, &diag, None)
+            .await
+            .unwrap();
+        let eval = reopened.load_eval(&p, 1).await.unwrap();
+        let gate = EvolutionService::gate_request(&p, 1, &eval).unwrap();
+        reopened
+            .engine
+            .store()
+            .insert_gate_with_inline_eval(
+                p.gate_id(1),
+                content_digest(&gate).unwrap(),
+                None,
+                None,
+                id,
+                nofy_agent_eval::PromotionGateState::Rejected,
+                gate,
+                None,
+            )
+            .await
+            .unwrap();
+        // A terminal gate state alone is not a completed guard. A fault
+        // before case score or diagnosis cannot authorize another trial.
+        assert!(reopened.check_continuation_rounds(&p, 1).await.is_err());
+        let mut guard_diag = diag.clone();
+        guard_diag.verdict = EvalVerdict::Error;
+        guard_diag.primary_failure_class = Some(FailureClass::CaseContinuationBlocked);
+        guard_diag.case_continuation_block = Some(CaseContinuationBlock {
+            arm: "guard".into(),
+            case_id: "private-guard".into(),
+            authority: Some("e".repeat(64)),
+            reason: CaseBoundaryReason::RetainedJob,
+            quality_passed: true,
+        });
+        reopened
+            .engine
+            .store()
+            .record_gate_guard_diagnosis(
+                &p.gate_id(1),
+                nofy_agent_eval::PromotionGateState::Rejected,
+                &guard_diag,
+                Some("private-guard diagnostic".into()),
+            )
+            .await
+            .unwrap();
+        let gate = reopened.load_gate(&p, &p.gate_id(1)).await.unwrap();
+        let scoped = gate_projection(nofy_agent_eval::GateStatusView::from(&gate)).unwrap();
+        assert_eq!(
+            scoped.get("case_continuation_blocked"),
+            Some(&Value::Bool(true))
+        );
+        assert!(scoped.get("guard_diagnosis").is_none());
+        assert!(!scoped.to_string().contains("private-guard"));
     }
 
     #[test]

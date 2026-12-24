@@ -3,6 +3,7 @@
 
 use crate::{
     case_host::{CaseHostLease, CaseHostProvider, CaseHostRequest},
+    continuation::CaseContinuationBlock,
     diagnosis::{
         AbSummary, CaseClassification, CaseExecutionResult, EvalDiagnosis, EvalStage, EvalSubject,
         EvalVerdict, FailureClass, VerifierOutcome, truncate_utf8_prefix, truncate_utf8_tail,
@@ -1289,18 +1290,19 @@ impl EvalEngine {
         };
 
         let bundle = load_release_for_system(ctx, &gate.system, &gate.candidate_release).await?;
-        let guard_profile = if let Some(eval_id) = &gate.eval_id {
+        let guard_eval_request = if let Some(eval_id) = &gate.eval_id {
             self.store
                 .get_eval_run(eval_id)
                 .await?
                 .ok_or_else(|| EvalError::Invalid("guard evaluation record missing".into()))?
                 .request
-                .case_host
         } else {
             return Err(EvalError::Invalid(
                 "guard evaluation identity missing".into(),
             ));
         };
+        let guard_profile = guard_eval_request.case_host;
+        let guard_policy = guard_eval_request.case_continuation;
         if gate.request.guard_before_activation == Some(true) && guard_profile.is_none() {
             return Err(EvalError::Invalid(
                 "pre-activation guards require independent case evaluation".into(),
@@ -1323,9 +1325,15 @@ impl EvalEngine {
                 &gate.request.guard_cases,
                 guard_profile.as_deref(),
                 DEFAULT_CASE_TIMEOUT_MS,
+                guard_policy.is_some(),
             )
             .await?;
 
+        if let Some(block) = CaseContinuationBlock::archived(guard_policy, "guard", &results) {
+            return self
+                .block_guard_case(&gate, &program, &guard_eval_key, pre_activation, block)
+                .await;
+        }
         for case in &gate.request.guard_cases {
             if self.is_gate_aborted(&gate.gate_id).await? {
                 self.store
@@ -1366,6 +1374,19 @@ impl EvalEngine {
                     self.store
                         .save_case_result(&guard_eval_key, "guard", None, &case_result)
                         .await?;
+                    if let Some(block) =
+                        CaseContinuationBlock::assess(guard_policy, "guard", &case_result)
+                    {
+                        return self
+                            .block_guard_case(
+                                &gate,
+                                &program,
+                                &guard_eval_key,
+                                pre_activation,
+                                block,
+                            )
+                            .await;
+                    }
                     results.insert(case.id.clone(), case_result);
                 }
                 Err(EvalError::Cancelled) => {
@@ -1505,6 +1526,7 @@ impl EvalEngine {
                 stage: EvalStage::PolicyCheck,
                 primary_failure_class: Some(FailureClass::ChangePolicyViolation),
                 subject,
+                case_continuation_block: None,
                 ab_summary: AbSummary {
                     total_cases: req.cases.len(),
                     threshold_breaches: policy_report.violations.clone(),
@@ -1583,8 +1605,14 @@ impl EvalEngine {
                         &req.cases,
                         req.case_host.as_deref(),
                         default_timeout,
+                        req.case_continuation.is_some(),
                     )
                     .await?;
+                if let Some(block) =
+                    CaseContinuationBlock::archived(req.case_continuation, "baseline", &results)
+                {
+                    return self.block_eval_case(&eval_id, block).await;
+                }
                 for case in &req.cases {
                     if let Some(gid) = gate_id
                         && self.is_gate_aborted(gid).await?
@@ -1618,6 +1646,13 @@ impl EvalEngine {
                             self.store
                                 .save_case_result(&eval_id, "baseline", None, &res)
                                 .await?;
+                            if let Some(block) = CaseContinuationBlock::assess(
+                                req.case_continuation,
+                                "baseline",
+                                &res,
+                            ) {
+                                return self.block_eval_case(&eval_id, block).await;
+                            }
                             results.insert(case.id.clone(), res);
                         }
                         Err(EvalError::Cancelled) => {
@@ -1668,8 +1703,14 @@ impl EvalEngine {
                 &req.cases,
                 req.case_host.as_deref(),
                 default_timeout,
+                req.case_continuation.is_some(),
             )
             .await?;
+        if let Some(block) =
+            CaseContinuationBlock::archived(req.case_continuation, "candidate", &candidate_results)
+        {
+            return self.block_eval_case(&eval_id, block).await;
+        }
         for case in &req.cases {
             if let Some(gid) = gate_id
                 && self.is_gate_aborted(gid).await?
@@ -1708,6 +1749,11 @@ impl EvalEngine {
                     self.store
                         .save_case_result(&eval_id, "candidate", Some(class), &res)
                         .await?;
+                    if let Some(block) =
+                        CaseContinuationBlock::assess(req.case_continuation, "candidate", &res)
+                    {
+                        return self.block_eval_case(&eval_id, block).await;
+                    }
                     candidate_results.insert(case.id.clone(), res);
                 }
                 Err(EvalError::Cancelled) => {
@@ -1758,6 +1804,7 @@ impl EvalEngine {
         cases: &[EvalCaseSpec],
         profile: Option<&str>,
         default_timeout: u64,
+        require_frozen: bool,
     ) -> Result<BTreeMap<String, CaseExecutionResult>> {
         let Some(profile) = profile else {
             return self.store.load_case_results(eval_id, arm).await;
@@ -1787,13 +1834,18 @@ impl EvalEngine {
                     "independent eval archive identity or scoring version changed".into(),
                 ));
             }
-            if let Some(frozen) =
-                lookup_locked_score(parent.state_dir(), expected.evidence(), id).await?
-                && frozen != *row
-            {
-                return Err(EvalError::Conflict(
-                    "independent eval projection differs from frozen score".into(),
-                ));
+            match lookup_locked_score(parent.state_dir(), expected.evidence(), id).await? {
+                Some(frozen) if frozen != *row => {
+                    return Err(EvalError::Conflict(
+                        "independent eval projection differs from frozen score".into(),
+                    ));
+                }
+                None if require_frozen => {
+                    return Err(EvalError::Conflict(
+                        "strict independent eval projection lacks its original frozen score".into(),
+                    ));
+                }
+                _ => {}
             }
         }
         Ok(rows)
@@ -2557,6 +2609,65 @@ impl EvalEngine {
         diag.stage = EvalStage::Completed;
         self.store
             .complete_eval_run(eval_id, &diag, Some("aborted".into()))
+            .await
+    }
+
+    async fn block_eval_case(&self, eval_id: &str, block: CaseContinuationBlock) -> Result<()> {
+        let rec = self
+            .store
+            .get_eval_run(eval_id)
+            .await?
+            .ok_or_else(|| EvalError::NotFound("blocked evaluation disappeared".into()))?;
+        let mut diag = diagnosis_for_record(&rec)?;
+        if diag.verdict.is_terminal() {
+            return Ok(());
+        }
+        diag.verdict = EvalVerdict::Error;
+        diag.stage = EvalStage::Completed;
+        diag.primary_failure_class = Some(FailureClass::CaseContinuationBlocked);
+        diag.case_continuation_block = Some(block);
+        let diag = diag.compact_to_budget()?;
+        self.store
+            .complete_eval_run(eval_id, &diag, Some("case_continuation_blocked".into()))
+            .await
+    }
+
+    async fn block_guard_case(
+        &self,
+        gate: &PromotionGateRecord,
+        program: &str,
+        guard_eval_key: &str,
+        pre_activation: bool,
+        block: CaseContinuationBlock,
+    ) -> Result<()> {
+        let subject = EvalSubject {
+            system: gate.system.clone(),
+            program: program.into(),
+            candidate_release: gate.candidate_release.clone(),
+            baseline_release: gate.baseline_release.clone(),
+            changed_modules: Vec::new(),
+        };
+        let mut diag = EvalDiagnosis::pending(
+            guard_eval_key.into(),
+            EvalStage::GuardCheck,
+            subject,
+            gate.request.guard_cases.len(),
+        );
+        diag.verdict = EvalVerdict::Error;
+        diag.primary_failure_class = Some(FailureClass::CaseContinuationBlocked);
+        diag.case_continuation_block = Some(block);
+        let diag = diag.compact_to_budget()?;
+        self.store
+            .record_gate_guard_diagnosis(
+                &gate.gate_id,
+                if pre_activation {
+                    PromotionGateState::Rejected
+                } else {
+                    PromotionGateState::RollingBack
+                },
+                &diag,
+                Some("case_continuation_blocked".into()),
+            )
             .await
     }
 

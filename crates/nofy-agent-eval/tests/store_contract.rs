@@ -184,6 +184,64 @@ async fn exercise(a: &EvalStore, b: &EvalStore) {
             .get(&winner.case_id),
         Some(winner)
     );
+    // A retained score remains a quality fact, while the authoritative Eval
+    // status stops scheduling it. Exercise the same JSON contract across SQL
+    // clients without requiring a generic transaction or backend-specific API.
+    let policy = nofy_agent_eval::CaseContinuationPolicy::RequireObservedClosure;
+    let mut strict = request("strict-boundary");
+    strict.case_host = Some("b".repeat(64));
+    strict.case_continuation = Some(policy);
+    strict.use_baseline_cache = false;
+    let mut blocked_diag = pending("strict-boundary", &strict);
+    a.insert_eval_run(
+        "strict-boundary".into(),
+        "strict-content".into(),
+        None,
+        strict.clone(),
+        blocked_diag.clone(),
+    )
+    .await
+    .unwrap();
+    a.save_case_result("strict-boundary", "candidate", class, &independent)
+        .await
+        .unwrap();
+    let block =
+        nofy_agent_eval::CaseContinuationBlock::assess(Some(policy), "candidate", &independent)
+            .unwrap();
+    assert_eq!(
+        block.reason,
+        nofy_agent_eval::CaseBoundaryReason::MissingOrUnboundObservation
+    );
+    blocked_diag.verdict = nofy_agent_eval::EvalVerdict::Error;
+    blocked_diag.stage = EvalStage::Completed;
+    blocked_diag.primary_failure_class =
+        Some(nofy_agent_eval::FailureClass::CaseContinuationBlocked);
+    blocked_diag.case_continuation_block = Some(block);
+    b.complete_eval_run(
+        "strict-boundary",
+        &blocked_diag,
+        Some("case_continuation_blocked".into()),
+    )
+    .await
+    .unwrap();
+    let terminal = a.get_eval_run("strict-boundary").await.unwrap().unwrap();
+    assert_eq!(terminal.request, strict);
+    assert_eq!(terminal.verdict.as_deref(), Some("error"));
+    assert_eq!(terminal.diagnosis.as_ref(), Some(&blocked_diag));
+    assert_eq!(
+        b.load_case_results("strict-boundary", "candidate")
+            .await
+            .unwrap()
+            .get(&independent.case_id),
+        Some(&independent)
+    );
+    assert!(
+        !a.list_pending_evals()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.eval_id == "strict-boundary")
+    );
     let inline = request("inline");
     let gate: GatePromoteRequest = serde_json::from_value(json!({
         "gate_id":"gate", "system":"contract-system",

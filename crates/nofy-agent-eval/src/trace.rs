@@ -32,6 +32,8 @@ pub struct ExtractedTrace {
     pub last_event_ms: Option<u64>,
     pub root_evidence_digest: Option<String>,
     pub usage_evidence_complete: bool,
+    pub model_start_count: Option<u64>,
+    pub model_usage_event_count: Option<u64>,
     #[doc(hidden)]
     pub confirmed_usage_receipts: u64,
     #[doc(hidden)]
@@ -76,7 +78,10 @@ pub async fn extract_run_trace_with_evidence(
         hash.update(b"nofy-case-root-evidence/v1");
         hash
     });
-    let mut trace = ExtractedTrace::default();
+    let mut trace = ExtractedTrace {
+        model_usage_event_count: Some(0),
+        ..Default::default()
+    };
     let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
     let mut failures = preserve_evidence.then(crate::model_failure_evidence::Tracker::default);
     let observe_handoff = preserve_evidence
@@ -180,6 +185,7 @@ pub async fn extract_run_trace_with_evidence(
         }
     }
 
+    trace.model_start_count = Some(model_started_count);
     trace.usage_evidence_complete = model_started_count > 0
         && trace.confirmed_usage_receipts == model_started_count
         && !trace.usage_incomplete;
@@ -257,6 +263,9 @@ fn observe_event(
             output_tokens,
             info,
         } => {
+            if let Some(count) = &mut trace.model_usage_event_count {
+                *count = count.saturating_add(1);
+            }
             // Strictly exclude unconfirmed `reserved_upper_bound` reservations.
             match classify_fallback_usage(&info.provider) {
                 FallbackUsageHandling::Confirmed => {
@@ -656,6 +665,8 @@ pub fn score_case_execution(
         case_workspace_identity: None,
         case_effective_release: None,
         usage_evidence_complete: trace.usage_evidence_complete,
+        model_start_count: trace.model_start_count,
+        model_usage_event_count: trace.model_usage_event_count,
         distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
         workflow_handoff_evidence: trace.workflow_handoff_evidence,
         model_overlap_evidence: trace.model_overlap_evidence,
@@ -1267,6 +1278,7 @@ pub fn evaluate_ab_gate(
             primary_failure
         },
         subject,
+        case_continuation_block: None,
         ab_summary: summary,
         policy_violations: Vec::new(),
         failed_cases,
@@ -1433,6 +1445,8 @@ mod tests {
                 case_workspace_identity: None,
                 case_effective_release: None,
                 usage_evidence_complete: false,
+                model_start_count: None,
+                model_usage_event_count: None,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,
@@ -1474,6 +1488,8 @@ mod tests {
                 case_workspace_identity: None,
                 case_effective_release: None,
                 usage_evidence_complete: false,
+                model_start_count: None,
+                model_usage_event_count: None,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,

@@ -271,3 +271,58 @@ a separate policy question: an accurately scored intentional approval pause
 or local step-cap outcome can still leave a recoverable native job. A frozen
 score alone is neither a settlement proof nor authorization to continue
 another paid trial.
+
+
+### Campaign continuation is not case quality
+
+A trusted independent Eval request or operator-owned RSI EvolutionProfile can
+set the following field:
+
+    "case_continuation": "require_observed_closure"
+
+The policy belongs to the immutable request/profile identity, not to an
+Agent-editable case, prompt, threshold, or candidate. The live campaign
+generators now explicitly select it; old profiles without the field retain
+their existing identity and observe-only semantics. A shared Host cannot
+select this policy.
+
+A frozen case score remains the quality fact, including when an explicitly
+expected pause passes its assertion. Before dispatching another case in any
+baseline, candidate, or guard arm, the Eval engine requires bound native
+job closure at the same scored execution record, observed absence of root
+and attached recovery targets, an exhausted native budget page without
+observed reservations, and confirmed model usage evidence (or a complete
+trace observing zero model starts and zero usage events). Omitted or unknown
+model failure receipts also stop the campaign. Missing or ambiguous observations stop
+continuation. These are native evidence bounds, not a proof of external
+settlement, physical process exit, or safe deletion.
+
+The engine archives the immutable score before recording the terminal Eval
+Error with a typed case_continuation_block (arm, case, authority, reason,
+and original quality result). A restart reads all archived rows for the arm
+before new dispatch. Strict campaigns require the exact immutable parent
+score receipt for every archived row; old observe-only archives retain
+legacy read compatibility. A failed parent disposition write cannot cause a held
+case to be silently skipped. A blocked pre-activation guard rejects the gate;
+a blocked post-activation guard uses the existing rollback rail. Neither
+changes that case's quality score. No automatic resume, abandonment, or
+cleanup follows. Operator-only retained finalization remains separate and
+does not turn a historical blocked trial into a passed evaluation.
+
+Strict RSI profiles require sequential completed quality trials; a running,
+aborted, errored or missing prior round cannot be bypassed by choosing a
+later round number, and a retained guard or incomplete trial blocks a new
+selection. Same-Host submission and selection admission is serialized;
+durable Eval/Guard receipts are rechecked after restart. The scoped model
+cannot override the policy. A scoped guard status exposes only a boolean
+case_continuation_blocked, not the withheld case or verifier diagnostics.
+An operator can explicitly authorize a fresh
+campaign after reviewing retained evidence; cross-Host distributed
+admission fencing is a separate deployment concern.
+
+Operator live drivers also retain their private parent authority when a
+strict campaign boundary is blocked or unclassified. They distinguish
+incomplete/retained cases from measured quality rejection, request only a
+graceful parent stop, and preserve state and child evidence. They do not
+invoke generic force-cleanup or erase the workspace based on a missing
+receipt or a builder completion claim.

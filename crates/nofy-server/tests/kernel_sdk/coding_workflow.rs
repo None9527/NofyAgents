@@ -971,3 +971,523 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
 
 #[path = "coding_workflow/parallel_coding.rs"]
 mod parallel_coding;
+
+/// The scoring fact survives both a parent storage failure and evaluator
+/// restart. A strict campaign must not dispatch any remaining arm or guard.
+#[tokio::test]
+async fn strict_case_continuation_preserves_passed_pause_and_fences_every_arm() {
+    run_strict_case_continuation(None).await;
+    #[cfg(feature = "network-eval-storage")]
+    match (
+        std::env::var("NOFY_TEST_CASE_HOST_POSTGRES_EVAL_URL"),
+        std::env::var("NOFY_TEST_CASE_HOST_MYSQL_EVAL_URL"),
+    ) {
+        (Ok(pg), Ok(mysql)) => {
+            run_strict_case_continuation(Some(&pg)).await;
+            eprintln!("strict case continuation verified with PostgreSQL Eval authority");
+            run_strict_case_continuation(Some(&mysql)).await;
+            eprintln!("strict case continuation verified with MySQL Eval authority");
+        }
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {}
+        _ => panic!("Both disposable Eval database URLs are required"),
+    }
+}
+async fn run_strict_case_continuation(eval_url: Option<&str>) {
+    use nofy_agent_eval::{
+        CaseBoundaryReason, EvalRunRequest, EvalVerdict, FailureClass, GatePromoteRequest,
+        PromotionGateState,
+    };
+    use nofy_agent_runtime::control::ApplyCommand;
+    if !nofy_sandbox::platform_supported() {
+        return;
+    }
+    let parent_dir = private_tempdir();
+    let original = private_tempdir();
+    let root = parent_dir.path().ancestors().last().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (document, leaf) = fixture_doc(original.path(), root);
+    let setup = Arc::new(Setup(count.clone()));
+    let provider = Arc::new(
+        IndependentCaseHostProvider::new(
+            parent_dir.path().join("eval/case-hosts"),
+            IndependentCaseBlueprint {
+                pinned_module_digests: document
+                    .modules
+                    .iter()
+                    .map(|module| content_digest(module).unwrap())
+                    .collect(),
+                allow_prompt_changes: false,
+                structure: Some(grant()),
+                leaf_process: Some(leaf.clone()),
+            },
+            setup.clone(),
+        )
+        .unwrap(),
+    );
+    let builder = ServerBuilder::new(parent_dir.path(), auth())
+        .with_registry(setup.registry().unwrap().unwrap())
+        .with_case_host_provider(provider.clone())
+        .with_loader_helper(&leaf.helper_path);
+    #[cfg(feature = "network-eval-storage")]
+    let builder = if let Some(url) = eval_url {
+        builder.with_eval_backend(Arc::new(
+            nofy_agent_eval::NetworkEvalBackend::connect(url)
+                .await
+                .unwrap(),
+        ))
+    } else {
+        builder
+    };
+    let parent = builder.build().await.unwrap();
+    let bundle = parent
+        .context()
+        .prepare_candidate_document(document.clone())
+        .await
+        .unwrap();
+    let system = bundle.document.name.clone();
+    let mut variant = serde_json::to_value(document).unwrap();
+    variant["programs"]["main"]["document"]["agents"][0]["definition"]["settings"]["max_steps"] =
+        json!(9);
+    let other = parent
+        .context()
+        .prepare_candidate_document(serde_json::from_value(variant).unwrap())
+        .await
+        .unwrap();
+    parent.control().import(bundle.clone()).await.unwrap();
+    parent.control().import(other.clone()).await.unwrap();
+
+    let mut expected_pause = case("intentional-pause");
+    expected_pause.approval_policy = Some(nofy_agent_eval::EvalApprovalPolicy::FailOnPause);
+    expected_pause.verifier = None;
+    expected_pause.assertions =
+        serde_json::from_value(json!({"expected_status":"paused"})).unwrap();
+    let later = case("must-not-dispatch");
+    let request = |id: &str, baseline: Option<&str>, cases: Vec<EvalCaseSpec>| -> EvalRunRequest {
+        serde_json::from_value(json!({
+            "eval_id":id,"system":system,"program":"main",
+            "candidate_release":other.digest,"baseline_release":baseline,
+            "case_host":provider.profile(),"case_continuation":"require_observed_closure",
+            "use_baseline_cache":false,"cases":cases,"thresholds":{"min_pass_rate":1.0}
+        }))
+        .unwrap()
+    };
+    let engine = make_strict_engine(parent.state_dir(), eval_url, provider.clone()).await;
+    let db = parent.state_dir().join("eval/eval.sqlite");
+    let ddl = |sql: &str| {
+        let conn =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(sql).unwrap();
+    };
+    // Simulate a crash after the row is committed but before durable campaign
+    // disposition. A retry/restart must read the archived row first.
+    if eval_url.is_none() {
+        ddl(concat!(
+            "CREATE TRIGGER hold_strict_disposition BEFORE UPDATE ON eval_runs ",
+            "WHEN NEW.eval_id='strict-candidate' AND NEW.verdict='error' ",
+            "BEGIN SELECT RAISE(ABORT,'synthetic disposition failure'); END;"
+        ));
+    }
+    let submitted = request(
+        "strict-candidate",
+        None,
+        vec![expected_pause.clone(), later.clone()],
+    );
+    engine
+        .submit_eval(&parent.context(), submitted.clone())
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn({
+        let engine = engine.clone();
+        let context = parent.context();
+        let stop = stop.clone();
+        async move { engine.run_background_loop(context, stop).await.unwrap() }
+    });
+    let retained = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let rows = engine
+                .store()
+                .load_case_results("strict-candidate", "candidate")
+                .await
+                .unwrap();
+            if let Some(row) = rows.get("intentional-pause") {
+                break row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(retained.passed, "{retained:?}");
+    let calls = count.load(Ordering::SeqCst);
+    assert!(calls > 0);
+    if eval_url.is_some() {
+        assert_eq!(
+            await_eval(&engine, "strict-candidate").await.verdict,
+            EvalVerdict::Error
+        );
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    let pending = engine
+        .store()
+        .get_eval_run("strict-candidate")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.status,
+        if eval_url.is_none() {
+            "evaluating"
+        } else {
+            "error"
+        }
+    );
+    let evidence = retained.case_evidence.as_ref().unwrap();
+    let sentinel = parent
+        .state_dir()
+        .join("eval/case-hosts")
+        .join(&evidence.authority)
+        .join("host/loader/process-sessions/strict-replay-sentinel.json");
+    std::fs::write(&sentinel, b"synthetic invalid session must not be opened").unwrap();
+    if eval_url.is_none() {
+        ddl("DROP TRIGGER hold_strict_disposition;");
+    }
+    let engine = make_strict_engine(parent.state_dir(), eval_url, provider.clone()).await;
+    let stop = CancellationToken::new();
+    let worker = tokio::spawn({
+        let engine = engine.clone();
+        let context = parent.context();
+        let stop = stop.clone();
+        async move { engine.run_background_loop(context, stop).await.unwrap() }
+    });
+    async fn await_eval(engine: &EvalEngine, id: &str) -> nofy_agent_eval::EvalDiagnosis {
+        tokio::time::timeout(Duration::from_secs(100), async {
+            loop {
+                let diagnosis = engine.inspect_eval(id, 1000).await.unwrap();
+                if diagnosis.verdict.is_terminal() {
+                    break diagnosis;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    async fn await_gate(engine: &EvalEngine, id: &str) -> nofy_agent_eval::GateStatusView {
+        tokio::time::timeout(Duration::from_secs(100), async {
+            loop {
+                let gate = engine.inspect_gate(id, 1000).await.unwrap();
+                if gate.state.is_terminal() {
+                    break gate;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let blocked = await_eval(&engine, "strict-candidate").await;
+    assert_eq!(blocked.verdict, EvalVerdict::Error);
+    assert_eq!(
+        blocked.primary_failure_class,
+        Some(FailureClass::CaseContinuationBlocked)
+    );
+    let block = blocked.case_continuation_block.unwrap();
+    assert_eq!(block.reason, CaseBoundaryReason::RetainedJob);
+    assert_eq!(block.arm, "candidate");
+    assert!(block.quality_passed);
+    let rows = engine
+        .store()
+        .load_case_results("strict-candidate", "candidate")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.get("intentional-pause"), Some(&retained));
+    assert_eq!(count.load(Ordering::SeqCst), calls);
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"synthetic invalid session must not be opened"
+    );
+    let mut changed = submitted;
+    changed.case_continuation = None;
+    assert!(matches!(
+        engine.submit_eval(&parent.context(), changed).await,
+        Err(nofy_agent_eval::EvalError::Conflict(_))
+    ));
+
+    // A strict request cannot continue from a projection without its original
+    // parent score receipt, even if the stored row is shaped like the new arm.
+    let missing = request(
+        "strict-missing-score",
+        None,
+        vec![expected_pause.clone(), later.clone()],
+    );
+    let expected = CaseHostRequest::new(
+        provider.profile(),
+        "strict-missing-score",
+        "candidate",
+        &expected_pause.id,
+        "main",
+        &content_digest(&expected_pause).unwrap(),
+        &other,
+        expected_pause.timeout_ms.unwrap(),
+    )
+    .unwrap()
+    .with_workspace(expected_pause.workspace.as_ref())
+    .unwrap();
+    let mut projected = retained.clone();
+    projected.run_id = expected.evidence().run_id();
+    projected.case_evidence = Some(expected.evidence().clone());
+    engine
+        .store()
+        .save_case_result("strict-missing-score", "candidate", None, &projected)
+        .await
+        .unwrap();
+    engine
+        .submit_eval(&parent.context(), missing)
+        .await
+        .unwrap();
+    let invalid = await_eval(&engine, "strict-missing-score").await;
+    assert_eq!(invalid.verdict, EvalVerdict::Error);
+    assert!(
+        invalid
+            .ab_summary
+            .threshold_breaches
+            .iter()
+            .any(|b| b.contains("lacks its original frozen score"))
+    );
+    assert_eq!(count.load(Ordering::SeqCst), calls);
+
+    // A baseline boundary must prevent both later baseline and candidate.
+    engine
+        .submit_eval(
+            &parent.context(),
+            request(
+                "strict-baseline",
+                Some(&bundle.digest),
+                vec![expected_pause.clone(), later.clone()],
+            ),
+        )
+        .await
+        .unwrap();
+    let base_blocked = await_eval(&engine, "strict-baseline").await;
+    let block = base_blocked.case_continuation_block.unwrap();
+    assert_eq!(block.arm, "baseline");
+    assert!(block.quality_passed);
+    assert_eq!(
+        engine
+            .store()
+            .load_case_results("strict-baseline", "baseline")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        engine
+            .store()
+            .load_case_results("strict-baseline", "candidate")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A completed quality suite permits a gate; its held-out pause passes
+    // the assertion but can never authorize an activation or keep one.
+    let active = parent
+        .control()
+        .apply(ApplyCommand {
+            command_id: "strict-initial".into(),
+            system: system.clone(),
+            release: bundle.digest.clone(),
+            expected_generation: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .submit_eval(
+            &parent.context(),
+            request(
+                "strict-complete",
+                Some(&bundle.digest),
+                vec![case("train-closed")],
+            ),
+        )
+        .await
+        .unwrap();
+    let trained = await_eval(&engine, "strict-complete").await;
+    assert_eq!(trained.verdict, EvalVerdict::Passed, "{trained:?}");
+    // Closure evidence is independent of quality and includes more than a
+    // successful job or an empty process list. Exercise classification
+    // mutations against a real archived completed score.
+    let scored = engine
+        .store()
+        .load_case_results("strict-complete", "candidate")
+        .await
+        .unwrap();
+    let closed = scored.get("train-closed").unwrap();
+    let policy = Some(nofy_agent_eval::CaseContinuationPolicy::RequireObservedClosure);
+    let assess = |row: &nofy_agent_eval::CaseExecutionResult| {
+        nofy_agent_eval::CaseContinuationBlock::assess(policy, "candidate", row).map(|b| b.reason)
+    };
+    assert_eq!(assess(closed), None);
+    let mut row = closed.clone();
+    row.case_runtime_observation = None;
+    assert_eq!(
+        assess(&row),
+        Some(CaseBoundaryReason::MissingOrUnboundObservation)
+    );
+    assert!(nofy_agent_eval::CaseContinuationBlock::assess(None, "candidate", &row).is_none());
+    row = closed.clone();
+    row.case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .observed_execution_record_digest = Some("different".into());
+    assert_eq!(
+        assess(&row),
+        Some(CaseBoundaryReason::ScoredRecordNotClosed)
+    );
+    row = closed.clone();
+    row.case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .attached_tool_recovery = nofy_agent_eval::RecoveryObservation::Unknown;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ToolRecoveryUnknown));
+    row = closed.clone();
+    row.case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .root_tool_recovery = nofy_agent_eval::RecoveryObservation::Present;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ToolRecoveryPresent));
+    row = closed.clone();
+    row.case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .native_budget
+        .as_mut()
+        .unwrap()
+        .page_exhausted = false;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::NativeBudgetUnknown));
+    row = closed.clone();
+    row.case_runtime_observation
+        .as_mut()
+        .unwrap()
+        .native_budget
+        .as_mut()
+        .unwrap()
+        .root_ledgers[0]
+        .active_operations = 1;
+    assert_eq!(
+        assess(&row),
+        Some(CaseBoundaryReason::NativeReservationsPresent)
+    );
+    row = closed.clone();
+    row.usage_evidence_complete = false;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
+    // Merely deleting usage fields from an old score is never zero starts.
+    row.model_start_count = None;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
+    row = closed.clone();
+    row.model_failure_evidence.as_mut().unwrap().omitted = 1;
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
+    row = closed.clone();
+    row.usage_evidence_complete = false;
+    row.model_start_count = Some(0);
+    row.model_usage_event_count = Some(0);
+    row.metrics.total_confirmed_tokens = 0;
+    row.metrics.confirmed_input_tokens = 0;
+    row.metrics.confirmed_output_tokens = 0;
+    assert_eq!(
+        assess(&row),
+        None,
+        "complete no-model activity trace is admissible"
+    );
+    row.model_usage_event_count = Some(1);
+    assert_eq!(assess(&row), Some(CaseBoundaryReason::ModelUsageUnknown));
+    let gate = |id: &str, before: bool| -> GatePromoteRequest {
+        serde_json::from_value(json!({
+            "gate_id":id,"system":system,"candidate_release":other.digest,
+            "baseline_release":bundle.digest,"expected_generation":active.active.generation,
+            "eval_id":"strict-complete","guard_before_activation":before,
+            "guard_cases":[expected_pause.clone(),later.clone()]
+        }))
+        .unwrap()
+    };
+    engine
+        .submit_gate(&parent.context(), gate("strict-pre-guard", true))
+        .await
+        .unwrap();
+    let pre = await_gate(&engine, "strict-pre-guard").await;
+    assert_eq!(pre.state, PromotionGateState::Rejected, "{pre:?}");
+    assert!(pre.apply_receipt.is_none());
+    let block = pre
+        .guard_diagnosis
+        .unwrap()
+        .case_continuation_block
+        .unwrap();
+    assert_eq!(block.arm, "guard");
+    assert!(block.quality_passed);
+    assert_eq!(
+        engine
+            .store()
+            .load_case_results("guard-strict-pre-guard", "guard")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let catalog = parent.control().inspect().await.unwrap().unwrap();
+    assert_eq!(catalog.data.active[&system].release, bundle.digest);
+
+    engine
+        .submit_gate(&parent.context(), gate("strict-post-guard", false))
+        .await
+        .unwrap();
+    let post = await_gate(&engine, "strict-post-guard").await;
+    assert_eq!(post.state, PromotionGateState::RolledBack, "{post:?}");
+    assert!(post.apply_receipt.is_some() && post.rollback_receipt.is_some());
+    let block = post
+        .guard_diagnosis
+        .unwrap()
+        .case_continuation_block
+        .unwrap();
+    assert_eq!(block.reason, CaseBoundaryReason::RetainedJob);
+    assert!(block.quality_passed);
+    assert_eq!(
+        engine
+            .store()
+            .load_case_results("guard-strict-post-guard", "guard")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let catalog = parent.control().inspect().await.unwrap().unwrap();
+    assert_eq!(catalog.data.active[&system].release, bundle.digest);
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+async fn make_strict_engine(
+    root: &Path,
+    eval_url: Option<&str>,
+    provider: Arc<IndependentCaseHostProvider>,
+) -> EvalEngine {
+    #[cfg(feature = "network-eval-storage")]
+    if let Some(url) = eval_url {
+        let backend = Arc::new(
+            nofy_agent_eval::NetworkEvalBackend::connect(url)
+                .await
+                .unwrap(),
+        );
+        return EvalEngine::with_store(
+            nofy_agent_eval::EvalStore::with_backend(root, backend).unwrap(),
+        )
+        .with_case_host_provider(provider);
+    }
+    assert!(eval_url.is_none());
+    EvalEngine::open(root)
+        .unwrap()
+        .with_case_host_provider(provider)
+}

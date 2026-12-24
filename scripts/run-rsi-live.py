@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.omni import build_omni_settings, normalize_base_url
@@ -247,6 +248,8 @@ def run(args) -> int:
     report: dict[str, Any] = {"task": args.task, "model": args.model, "dry_run": args.dry_run,
                               "status": "incomplete"}
     target_manager = None
+    strict_dispatched=False
+    boundary_complete=False
     out = Path(args.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     try:
@@ -286,6 +289,8 @@ def run(args) -> int:
             config_file.chmod(0o600)
             profile_id=subprocess.check_output([args.nofyd_bin,"case-host-profile-id","--file",str(config_file)],text=True).strip()
             profile["case_host"]=profile_id
+            profile["case_continuation"]="require_observed_closure"
+            profile["guard_before_activation"]=True
             manager.case_host_profile=case_config
             manager.evolution_profiles=[profile]
             if args.api_key_env:
@@ -305,12 +310,20 @@ def run(args) -> int:
                 report["status"]="standalone_seed_deployment_verified" if ok else "standalone_seed_deployment_failed"
                 return 0 if ok else 1
             if args.leaf_smoke and not args.dry_run:
+                strict_dispatched=True
                 ensure(client.eval_run({"eval_id":"leaf-real-smoke","system":TARGET,"program":"main","candidate_release":baseline["release"],
-                    "cases":[profile["cases"][0]],"case_host":profile_id,"use_baseline_cache":False,"approval_policy":"auto_approve_effects","thresholds":{"min_pass_rate":1.0}}),scrubber,"real leaf smoke")
+                    "cases":[profile["cases"][0]],"case_host":profile_id,"case_continuation":"require_observed_closure","use_baseline_cache":False,"approval_policy":"auto_approve_effects","thresholds":{"min_pass_rate":1.0}}),scrubber,"real leaf smoke")
                 diag,timed_out=client.eval_poll_until_terminal("leaf-real-smoke",timeout_sec=240)
                 reports=client.eval_case_results("leaf-real-smoke")
                 report["evaluation"]=diag.body
                 report["cases"]=reports
+                blocks=continuation_blocks([diag.body],[])
+                if blocks:
+                    report["case_continuation_blocks"]=blocks
+                boundary_complete=not timed_out and completed_quality_campaign([diag.body],[])
+                if not boundary_complete:
+                    report["status"]="real_leaf_smoke_incomplete_retained_case"
+                    return 1
                 scored=reports.get(profile["cases"][0]["id"],{})
                 if timed_out or diag.body.get("verdict")!="passed" or not scored.get("case_verifier_evidence") or scored.get("case_effective_release")==baseline["release"]:
                     report["status"]="real_leaf_smoke_failed"
@@ -339,6 +352,11 @@ def run(args) -> int:
                 "If rejected or rolled back, analyze the result and improve a fresh candidate within the granted rounds. "
                 "On acceptance, report the exact accepted digest and gate ID. A trusted independent verifier will export the accepted deployment and run it. "
                 "No external side-channel implementation, no change to model, policy floors or evaluation suite.")
+        strict_dispatched=args.task=="code"
+        if strict_dispatched:
+            goal += ("\nA campaign Error, aborted/incomplete evaluation, or case_continuation_block "
+                     "is not a quality rejection. Preserve the retained authority, stop the experiment, "
+                     "and do not try another round or promotion.")
         started = ensure(client.run_start({"run_id": "rsi-live-optimizer", "thread_id": "rsi-live-thread",
                                            "system": BUILDER, "program": "main", "text": goal}), scrubber, "start optimizer")
         run_id = started["run_id"]
@@ -352,12 +370,13 @@ def run(args) -> int:
             response=client.eval_inspect(eid,wait_ms=0)
             if response.status==200:
                 report["paired_evaluations"].append(response.body)
-        if timed_out:
-            report["status"] = "optimizer_timeout"
-            return 1
-        if result.get("status") != "completed":
-            report["status"] = "optimizer_" + str(result.get("status") or "unsettled")
-            return 1
+        if not strict_dispatched:
+            if timed_out:
+                report["status"] = "optimizer_timeout"
+                return 1
+            if result.get("status") != "completed":
+                report["status"] = "optimizer_" + str(result.get("status") or "unsettled")
+                return 1
         # Read gate receipts from committed run evidence, never trust prose saying
         # success. Require the live active digest and independently accepted gate.
         gate_ids = campaign_receipt_ids(events,"nofy_gate_promote","gate_id")
@@ -370,6 +389,17 @@ def run(args) -> int:
             report["gates"].append(gate)
             if gate.get("state") == "accepted" and gate.get("candidate_release") == active_id:
                 accepted = gate
+        if strict_dispatched:
+            blocks=continuation_blocks(report["paired_evaluations"],report["gates"])
+            if blocks:
+                report["case_continuation_blocks"]=blocks
+            boundary_complete=(not timed_out and result.get("status")=="completed"
+                and len(report["paired_evaluations"])==len(eval_ids)
+                and admitted_receipts_complete(events)
+                and completed_quality_campaign(report["paired_evaluations"],report["gates"]))
+            if not boundary_complete:
+                report["status"]="optimizer_incomplete_retained_case"
+                return 1
         if not accepted or active_id == baseline["release"]:
             report["status"] = "no_accepted_improvement"
             return 1
@@ -425,7 +455,10 @@ def run(args) -> int:
     finally:
         if target_manager is not None:
             target_manager.cleanup()
-        manager.cleanup()
+        if strict_dispatched and not boundary_complete:
+            report["retained_authority"]=manager.retain_unresolved()
+        else:
+            manager.cleanup()
         (out / "rsi-report.json").write_text(json.dumps(scrubber.scrub_obj(report), ensure_ascii=False, indent=2)+"\n",
                                             encoding="utf-8")
         print("RSI status:", report["status"])

@@ -641,6 +641,14 @@ impl EvalThresholds {
     }
 }
 
+/// Trusted campaign policy, independent of a case's quality assertions.
+/// An absent policy preserves the historical observe-only request identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseContinuationPolicy {
+    RequireObservedClosure,
+}
+
 /// Request payload for `POST /api/v1/evals`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -664,6 +672,8 @@ pub struct EvalRunRequest {
     /// Exact operator-configured independent environment identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_continuation: Option<CaseContinuationPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +718,11 @@ impl EvalRunRequest {
                     "independent case Hosts require a fresh paired baseline".into(),
                 ));
             }
+        }
+        if self.case_continuation.is_some() && self.case_host.is_none() {
+            return Err(EvalError::Invalid(
+                "case continuation policy requires an independent case Host".into(),
+            ));
         }
         self.change_policy.validate()?;
         self.thresholds.validate()?;

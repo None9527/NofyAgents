@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -735,6 +736,52 @@ class TestTelemetryAndFrictionClassification(unittest.TestCase):
 
 
 class TestDaemonProcessCleanup(unittest.TestCase):
+    def test_retained_campaign_never_force_cleans_or_deletes(self) -> None:
+        from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            mgr=NofyDaemonManager(repo_root=ROOT,nofyd_bin=path/"nofyd")
+            mgr.work_dir=path
+            mgr.state_dir=path/"state"
+            mgr.state_dir.mkdir()
+            evidence=mgr.state_dir/"score.json"
+            evidence.write_text("immutable")
+            proc=Mock()
+            proc.pid=123
+            proc.poll.return_value=None
+            proc.wait.side_effect=subprocess.TimeoutExpired("synthetic",0.01)
+            mgr.proc=proc
+            with patch("live_eval.daemon.force_kill_state_dir_processes") as kill, patch("live_eval.daemon.shutil.rmtree") as delete:
+                retained=mgr.retain_unresolved(timeout_sec=0.01)
+                self.assertEqual(mgr.retain_unresolved(),retained)
+                mgr.cleanup()
+                proc.terminate.assert_called_once()
+                proc.kill.assert_not_called()
+                kill.assert_not_called()
+                delete.assert_not_called()
+                self.assertTrue(retained["parent_stop_requested"])
+                self.assertFalse(retained["parent_exit_observed"])
+                self.assertEqual(evidence.read_text(),"immutable")
+        held={"eval_id":"one","verdict":"error","case_continuation_block":{
+            "case_id":"pause","arm":"candidate","reason":"retained_job","quality_passed":True}}
+        quality={"eval_id":"two","verdict":"passed"}
+        rollback={"gate_id":"g","state":"rolled_back","guard_diagnosis":{
+            "verdict":"error","case_continuation_block":held["case_continuation_block"]}}
+        self.assertFalse(completed_quality_campaign([held],[]))
+        self.assertFalse(completed_quality_campaign([quality],[rollback]))
+        self.assertFalse(completed_quality_campaign([quality],[{"state":"rolled_back"}]))
+        self.assertEqual(len(continuation_blocks([held],[rollback])),2)
+        self.assertTrue(completed_quality_campaign([{"verdict":"rejected"}],[]))
+        self.assertTrue(completed_quality_campaign([quality],[{"state":"rolled_back","guard_diagnosis":{"verdict":"rejected"}}]))
+        start={"scope":{"run_id":"root"},"event":{"type":"tool_started","call":{"id":"one","name":"nofy_eval_run"}}}
+        end={"scope":{"run_id":"root"},"event":{"type":"tool_completed","call_id":"one","is_error":False,
+            "result":{"tool_id":"nofy_eval_run","value":{"eval_id":"rsi-"+"a"*64+"-1"}}}}
+        self.assertFalse(admitted_receipts_complete([start]))
+        self.assertFalse(admitted_receipts_complete([end]))
+        self.assertTrue(admitted_receipts_complete([start,end]))
+        end["event"]["is_error"]=True
+        self.assertFalse(admitted_receipts_complete([start,end]))
+
     def test_state_dir_process_scanner_and_force_cleanup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nofy-cleanup-test-") as tmp:
             state_dir = Path(tmp) / "state"

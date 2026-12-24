@@ -79,6 +79,7 @@ pub enum FailureClass {
     RunTimeout,
     RunFailed,
     GuardCheckFailed,
+    CaseContinuationBlocked,
 }
 
 impl FailureClass {
@@ -97,6 +98,7 @@ impl FailureClass {
             Self::RunTimeout => "run_timeout",
             Self::RunFailed => "run_failed",
             Self::GuardCheckFailed => "guard_check_failed",
+            Self::CaseContinuationBlocked => "case_continuation_blocked",
         }
     }
 }
@@ -347,6 +349,9 @@ pub struct EvalDiagnosis {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_failure_class: Option<FailureClass>,
     pub subject: EvalSubject,
+    /// An incomplete campaign is not a failed quality assertion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_continuation_block: Option<crate::CaseContinuationBlock>,
     pub ab_summary: AbSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policy_violations: Vec<String>,
@@ -372,6 +377,7 @@ impl EvalDiagnosis {
             stage,
             primary_failure_class: None,
             subject,
+            case_continuation_block: None,
             ab_summary: AbSummary {
                 total_cases,
                 ..AbSummary::default()
@@ -613,6 +619,12 @@ pub struct CaseExecutionResult {
     /// receipts and no reserved/unknown model usage was observed.
     #[serde(default)]
     pub usage_evidence_complete: bool,
+    /// Count from the complete committed event trace; None on historical scores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_start_count: Option<u64>,
+    /// Every committed usage event, including context compaction or zero counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_usage_event_count: Option<u64>,
     /// Number of distinct runtime runs with model completion evidence; None for old reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distinct_model_runs: Option<u64>,
@@ -712,6 +724,7 @@ mod tests {
                 baseline_release: Some("b".repeat(64)),
                 changed_modules: (0..100).map(|i| format!("module:long-name-{i}")).collect(),
             },
+            case_continuation_block: None,
             ab_summary: AbSummary {
                 total_cases: 80,
                 candidate_passed: 0,
@@ -808,6 +821,7 @@ mod tests {
                     .map(|i| format!("模块_{i}_{}", "变更".repeat(25)))
                     .collect(),
             },
+            case_continuation_block: None,
             ab_summary: AbSummary {
                 total_cases: 24,
                 candidate_passed: 0,

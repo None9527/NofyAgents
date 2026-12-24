@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.omni import normalize_base_url
@@ -202,6 +203,8 @@ def run(args):
     report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"mode":mode,
             "claim":"fixed model-authored package across matched dependency strata; not dynamic routing" if matched else "matched adaptive cross-file comparison" if args.coding_adaptive else "matched whole-package coding comparison" if args.coding_optimize else
                     "matched structural optimization" if paired else "new formation, not measured improvement"}
+    strict_dispatched=False
+    boundary_complete=False
     try:
         client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
         baseline=None
@@ -235,6 +238,8 @@ def run(args):
         profile_file.chmod(0o600)
         profile_id=subprocess.check_output([args.nofyd_bin,"case-host-profile-id","--file",str(profile_file)],text=True).strip()
         profile["case_host"]=profile_id
+        profile["case_continuation"]="require_observed_closure"
+        profile["guard_before_activation"]=True
         manager.case_host_profile=child
         manager.evolution_profiles=[profile]
         if args.api_key_env:
@@ -261,6 +266,10 @@ def run(args):
         goal=(adaptive_coding.goal(TARGET,coding_refs,baseline) if args.coding_adaptive else
               structured_coding_optimization.goal(TARGET,coding_refs,baseline) if args.coding_optimize
               else structured_coding.goal(TARGET,coding_refs) if coding else optimization_goal(baseline) if args.optimize else GOAL)
+        goal += ("\nCase continuation is a trusted independent policy. A campaign Error, "
+            "aborted/incomplete evaluation, or case_continuation_block is not a quality rejection. "
+            "Stop authoring and report the retained boundary; do not try another round or promotion.")
+        strict_dispatched=True
         started=rsi.ensure(client.run_start({"run_id":"structure-builder","thread_id":"structure-thread",
             "system":BUILDER,"program":"main","text":goal}),scrubber,"start builder")
         result,timed_out=client.wait_run_settled(started["run_id"],timeout_sec=args.timeout,auto_approve=False)
@@ -269,7 +278,8 @@ def run(args):
         active=client.release_list(view="active",system=TARGET)
         active_id=(active.body.get("active") or {}).get("release") if active.status==200 else None
         report["evaluations"]=[]
-        for eid in sorted(rsi.campaign_receipt_ids(events,"nofy_eval_run","eval_id")):
+        eval_ids=sorted(rsi.campaign_receipt_ids(events,"nofy_eval_run","eval_id"))
+        for eid in eval_ids:
             response=client.eval_inspect(eid,wait_ms=0)
             if response.status==200:
                 report["evaluations"].append(response.body)
@@ -279,6 +289,18 @@ def run(args):
             gate=rsi.ensure(client.gate_status(gid,wait_ms=0),scrubber,"read gate")
             report["gates"].append(gate)
             if gate.get("state")=="accepted" and gate.get("candidate_release")==active_id:accepted=gate
+        blocks=continuation_blocks(report["evaluations"],report["gates"])
+        if blocks:
+            report["case_continuation_blocks"]=blocks
+            report["status"]=f"{mode}_incomplete_retained_case"
+            return 1
+        boundary_complete=(not timed_out and result.get("status")=="completed"
+            and len(report["evaluations"])==len(eval_ids)
+            and admitted_receipts_complete(events)
+            and completed_quality_campaign(report["evaluations"],report["gates"]))
+        if not boundary_complete:
+            report["status"]=f"{mode}_incomplete_retained_case"
+            return 1
         if args.coding_adaptive:
             report["paired_archives"]=adaptive_coding.paired_evidence(client,report["evaluations"],profile,baseline)
             report["active_after_trial"]=active_id
@@ -431,7 +453,10 @@ def run(args):
         print(report["error"],file=sys.stderr)
         return 1
     finally:
-        manager.cleanup()
+        if strict_dispatched and not boundary_complete:
+            report["retained_authority"]=manager.retain_unresolved()
+        else:
+            manager.cleanup()
         (out/f"{mode}-report.json").write_text(json.dumps(scrubber.scrub_obj(report),ensure_ascii=False,indent=2)+"\n")
         print("Structure status:", report["status"])
 
