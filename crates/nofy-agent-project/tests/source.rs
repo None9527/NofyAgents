@@ -875,7 +875,7 @@ fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explic
 }
 
 #[test]
-fn omni_guardrails_retry_renders_bounded_defaults_and_respects_overrides() {
+fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits() {
     let schema = fresh_omni_preset().json("settings.schema.json").unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
 
@@ -912,7 +912,7 @@ fn omni_guardrails_retry_renders_bounded_defaults_and_respects_overrides() {
             .clone()
     };
 
-    // 1. Default guardrails retry policy is bounded and preserves budget hard limits.
+    // 1. Technical transport retries stay bounded, but the default product only meters usage.
     let default_quota = render_quota_config(json!({}));
     assert_eq!(
         default_quota["retry"],
@@ -922,8 +922,25 @@ fn omni_guardrails_retry_renders_bounded_defaults_and_respects_overrides() {
             "max_delay_ms": 10000
         })
     );
-    assert_eq!(default_quota["limits"]["max_model_calls"], json!(64));
-    assert_eq!(default_quota["limits"]["max_tool_calls"], json!(128));
+    assert_eq!(default_quota["limits"], json!({}));
+    let explicit = render_quota_config(json!({
+        "budget": {"max_model_calls": 64, "max_tool_calls": 128}
+    }));
+    assert_eq!(
+        explicit["limits"],
+        json!({"max_model_calls": 64, "max_tool_calls": 128})
+    );
+    let json_source_with_step_limit = |key: &str, value: Value| {
+        let mut settings = json!({"model":"m", "connection":{"base_url":"https://example.invalid/v1","models":["m"],"header_credentials":{}}});
+        settings[key] = value;
+        settings
+    };
+    for key in ["max_steps", "child_max_steps", "assembly_max_steps"] {
+        assert_eq!(schema["properties"][key]["default"], Value::Null);
+        assert!(validator.is_valid(&json_source_with_step_limit(key, json!(8))));
+        assert!(validator.is_valid(&json_source_with_step_limit(key, Value::Null)));
+        assert!(!validator.is_valid(&json_source_with_step_limit(key, json!(0))));
+    }
 
     // 2. Partial override (e.g. disabling retry with max_attempts: 1) merges onto defaults.
     let disabled_retry = render_quota_config(json!({

@@ -567,10 +567,19 @@ async fn model_free_tool_root_uses_hashed_v2_scope_and_descendants_inherit_it() 
 #[test]
 fn absent_identity_keeps_old_json_and_legacy_or_unknown_schemes_are_rejected() {
     let original = json!({"max_steps":32,"model":{}});
-    assert_eq!(serde_json::to_value(Settings::default()).unwrap(), original);
+    // Explicit historical bounds retain their serialized identity. Newly
+    // constructed definitions do not silently acquire a business step cap.
+    let old: Settings = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(old).unwrap(), original);
+    let old: DefinitionSettings = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(old).unwrap(), original);
     assert_eq!(
-        serde_json::to_value(DefinitionSettings::default()).unwrap(),
-        original
+        serde_json::to_value(Settings::default()).unwrap()["max_steps"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        serde_json::to_value(DefinitionSettings::default()).unwrap()["max_steps"],
+        serde_json::Value::Null
     );
     let tool = json!({"schema_version":1,"name":"tool","tool_packs":[],"tool_sources":[],"policies":[],"governance":[],"hooks":[],"bindings":[],"checkpointer":null});
     let definition: nofy_agent_runtime::tool_program::ToolRuntimeDefinition =

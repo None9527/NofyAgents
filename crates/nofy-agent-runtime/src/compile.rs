@@ -8,9 +8,6 @@ use serde_json::Value;
 fn version_one() -> u32 {
     1
 }
-fn default_steps() -> usize {
-    32
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,8 +17,8 @@ pub struct DefinitionSettings {
         skip_serializing_if = "crate::settings::InputDelivery::is_default"
     )]
     pub input_delivery: crate::settings::InputDelivery,
-    #[serde(default = "default_steps")]
-    pub max_steps: usize,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
     #[serde(default)]
     pub model: serde_json::Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,7 +33,7 @@ impl Default for DefinitionSettings {
     fn default() -> Self {
         Self {
             input_delivery: Default::default(),
-            max_steps: default_steps(),
+            max_steps: None,
             model: Default::default(),
             scope_identity: None,
             tool_argument_coercion: Default::default(),
@@ -181,7 +178,7 @@ pub fn compile_agent(
             definition.schema_version
         )));
     }
-    if definition.name.trim().is_empty() || definition.settings.max_steps == 0 {
+    if definition.name.trim().is_empty() || definition.settings.max_steps == Some(0) {
         return Err(Error::Composition(
             "agent name and positive max_steps required".into(),
         ));

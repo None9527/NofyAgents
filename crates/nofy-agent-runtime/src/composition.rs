@@ -463,10 +463,12 @@ pub fn sequence_agent(name: impl Into<String>, agents: &[Agent]) -> Result<Agent
         .prompt("sequence")
         .tools("sequence")
         .settings(crate::Settings {
-            max_steps: agents
-                .len()
-                .checked_add(1)
-                .ok_or_else(|| Error::Composition("too many sequence stages".into()))?,
+            max_steps: Some(
+                agents
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Composition("too many sequence stages".into()))?,
+            ),
             ..Default::default()
         })
         .compile(&components)

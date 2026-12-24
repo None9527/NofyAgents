@@ -174,7 +174,7 @@ async fn budget_stop_evidence_distinguishes_agent_steps_from_ledger_denial() {
             script(calls.clone(), Some("effect")),
             vec![ToolEntry::typed(Effect(effects.clone()))],
             Settings {
-                max_steps: if local { 1 } else { 4 },
+                max_steps: Some(if local { 1 } else { 4 }),
                 ..Default::default()
             },
         )
@@ -990,4 +990,65 @@ async fn response_transport_retry_replay_after_reopen_does_not_redispatch_or_dou
     assert_eq!(summary.used.output_tokens, 3);
     assert_eq!(summary.reserved, BudgetCost::default());
     assert_eq!(summary.active_operations, 0);
+}
+
+// A productive tool loop must cross the old default boundary; an explicitly
+// selected local limit still has exactly the previous stopping semantics.
+struct ProductiveLoop(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl Model for ProductiveLoop {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(if n < 40 {
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: format!("productive-{n}"),
+                    name: "effect".into(),
+                    arguments: json!({}),
+                }],
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            }
+        } else {
+            ModelResponse {
+                output: "finished".into(),
+                ..Default::default()
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn productive_default_loop_has_no_fixed_step_limit_but_explicit_limit_still_applies() {
+    for max_steps in [None, Some(32)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let agent = build_with_settings(
+            Arc::new(ProductiveLoop(calls.clone())),
+            vec![ToolEntry::typed(Effect(effects.clone()))],
+            Settings {
+                max_steps,
+                ..Default::default()
+            },
+        );
+        let result = agent
+            .invoke(RunInput::new("complete 40 operations"), context())
+            .await
+            .unwrap();
+        match max_steps {
+            None => {
+                assert!(
+                    matches!(result, RunOutcome::Completed { output, .. } if output == "finished")
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 41);
+                assert_eq!(effects.load(Ordering::SeqCst), 40);
+            }
+            Some(_) => {
+                assert!(matches!(result, RunOutcome::BudgetExceeded { .. }));
+                assert_eq!(calls.load(Ordering::SeqCst), 32);
+                assert_eq!(effects.load(Ordering::SeqCst), 32);
+            }
+        }
+    }
 }

@@ -8,10 +8,14 @@
     "additionalProperties": false,
     "properties": {
       "max_steps": {
-        "type": "integer",
+        "type": [
+          "integer",
+          "null"
+        ],
         "minimum": 1,
         "maximum": 256,
-        "default": 32
+        "default": null,
+        "description": "Optional explicit local step limit; null uses the shared task resource authority."
       },
       "max_nodes": {
         "type": "integer",

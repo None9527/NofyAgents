@@ -6,8 +6,8 @@ use nofy_agent_runtime::{
     hooks::{EventCatalog, HookBus, HookRegistration},
 };
 
-fn default_steps() -> usize {
-    32
+fn default_steps() -> Option<usize> {
+    Some(32)
 }
 fn stable_digest(value: impl Serialize) -> Result<String, Error> {
     fn canonical(value: Value) -> Value {
@@ -56,11 +56,15 @@ pub struct SkillExecutionSpec {
     #[serde(default)]
     pub model_settings: serde_json::Map<String, Value>,
     #[serde(default = "default_steps")]
-    pub max_steps: usize,
+    pub max_steps: Option<usize>,
 }
 impl SkillExecutionSpec {
     pub(super) fn dependencies(&self) -> Result<BTreeMap<String, ModuleKind>, Error> {
-        if self.max_steps == 0 || self.max_steps > 4096 || self.models.len() > 1024 {
+        if self
+            .max_steps
+            .is_some_and(|steps| steps == 0 || steps > 4096)
+            || self.models.len() > 1024
+        {
             return Err(Error::Composition(
                 "invalid scoped skill step/model limits".into(),
             ));
@@ -157,7 +161,7 @@ pub(super) fn schema() -> Value {
     fields.insert("model_settings".into(), json!({"type":"object"}));
     fields.insert(
         "max_steps".into(),
-        json!({"type":"integer","minimum":1,"maximum":4096}),
+        json!({"type":["integer","null"],"minimum":1,"maximum":4096}),
     );
     json!({"anyOf":[{"type":"null"},{"type":"object","required":["default_model"],"additionalProperties":false,"properties":fields}]})
 }

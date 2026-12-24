@@ -118,14 +118,8 @@
             "maximum": 4294967295
           }
         },
-        "default": {
-          "max_model_calls": 64,
-          "max_tool_calls": 128,
-          "max_child_calls": 8,
-          "max_active_children": 4,
-          "max_depth": 4
-        },
-        "description": "Shared root ledger limits. The child does not receive a fresh independent budget."
+        "default": {},
+        "description": "Optional explicit ceilings; keeping the object empty enables metering without fixed business quotas."
       },
       "retry": {
         "type": "object",

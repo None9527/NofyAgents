@@ -97,12 +97,15 @@ impl RunHost for AgentHost<'_> {
                 state: self.state.clone(),
             }));
         }
-        if self.state.pending_model.is_none() && self.state.steps >= self.agent.settings.max_steps {
+        if self.state.pending_model.is_none()
+            && let Some(max_steps) = self.agent.settings.max_steps
+            && self.state.steps >= max_steps
+        {
             crate::governance::BudgetStopRecorder::record(
                 &self.context,
                 crate::governance::BudgetStopReason::AgentStepLimit {
                     steps: self.state.steps,
-                    max_steps: self.agent.settings.max_steps,
+                    max_steps,
                 },
             );
             return Ok(Step::Complete(RunOutcome::BudgetExceeded {

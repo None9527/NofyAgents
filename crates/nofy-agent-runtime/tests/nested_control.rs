@@ -121,7 +121,7 @@ fn parent(
         .tools("effects")
         .policy("approval")
         .settings(Settings {
-            max_steps: child_budget,
+            max_steps: Some(child_budget),
             ..Default::default()
         })
         .compile(&c)

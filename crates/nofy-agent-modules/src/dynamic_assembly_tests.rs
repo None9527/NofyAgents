@@ -247,7 +247,7 @@ impl Fixture {
             config: Config {
                 name: "assemble".into(),
                 bindings: BTreeMap::new(),
-                max_steps: 8,
+                max_steps: Some(8),
                 max_nodes: 8,
             },
             frozen: registry

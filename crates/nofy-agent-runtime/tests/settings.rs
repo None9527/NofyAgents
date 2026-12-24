@@ -28,7 +28,7 @@ async fn settings_layers_are_ordered_explicit_and_isolated() {
     let (a, b) = tokio::join!(resolver.resolve(&context_a), resolver.resolve(&context_b));
     let a = a.unwrap();
     let b = b.unwrap();
-    assert_eq!(a.max_steps, 10);
+    assert_eq!(a.max_steps, Some(10));
     assert_eq!(
         a.model,
         json!({"temperature":0.8,"tags":["new"],"nested":{"a":1,"b":2},"tenant":"a"})
@@ -43,7 +43,7 @@ async fn invalid_sources_fail_closed_and_defaults_need_no_sources() {
             .await
             .unwrap()
             .max_steps,
-        32
+        None
     );
     for value in [json!([]), json!({"max_steps":0})] {
         let resolver = SettingsResolver::new(vec![Arc::new(StaticSettings(value))]);

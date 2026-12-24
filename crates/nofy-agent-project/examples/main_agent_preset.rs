@@ -764,18 +764,12 @@ fn base_settings_schema() -> Value {
                     "nofy_package_init"
                 ]
             },
-            "assembly_max_steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 32},
+            "assembly_max_steps": {"type": ["integer", "null"], "minimum": 1, "maximum": 256, "default": null, "description": "Optional explicit local step limit; null imposes no fixed step limit."},
             "budget": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Shared root ledger limits. The child does not receive a fresh independent budget.",
-                "default": {
-                    "max_active_children": 4,
-                    "max_child_calls": 8,
-                    "max_depth": 4,
-                    "max_model_calls": 64,
-                    "max_tool_calls": 128
-                },
+                "description": "Optional explicit shared execution ceilings; an empty object meters usage without fixed business quotas.",
+                "default": {},
                 "properties": {
                     "max_active_children": u32_or_null,
                     "max_child_calls": safe_int_or_null,
@@ -799,9 +793,9 @@ fn base_settings_schema() -> Value {
                 "description": "Additional child restriction, intersected with the root floor. Nonempty by design; the underlying skill API treats an empty list as unrestricted.",
                 "default": ["agent_messages"]
             },
-            "child_max_steps": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 16},
+            "child_max_steps": {"type": ["integer", "null"], "minimum": 1, "maximum": 4096, "default": null, "description": "Optional explicit local step limit; null imposes no fixed step limit."},
             "max_nodes": {"type": "integer", "minimum": 1, "maximum": 128, "default": 64},
-            "max_steps": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 32},
+            "max_steps": {"type": ["integer", "null"], "minimum": 1, "maximum": 4096, "default": null, "description": "Optional explicit local step limit; null imposes no fixed step limit."},
             "model": {"type": "string", "minLength": 1, "description": "A model admitted by connection.models."},
             "model_retry": {
                 "type": "object",

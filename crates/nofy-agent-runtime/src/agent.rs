@@ -89,7 +89,7 @@ impl AgentBuilder {
         self
     }
     pub fn compile(self, components: &Components) -> Result<Agent, Error> {
-        if self.name.is_empty() || self.settings.max_steps == 0 {
+        if self.name.is_empty() || self.settings.max_steps == Some(0) {
             return Err(Error::Composition(
                 "name and positive max_steps required".into(),
             ));

@@ -40,7 +40,8 @@ impl ToolArgumentCoercion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub max_steps: usize,
+    /// Optional explicit bound; None leaves progress decisions to the Agent.
+    pub max_steps: Option<usize>,
     pub model: Value,
     #[serde(skip_serializing_if = "InputDelivery::is_default")]
     pub input_delivery: InputDelivery,
@@ -53,7 +54,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            max_steps: 32,
+            max_steps: None,
             model: Value::Object(Default::default()),
             input_delivery: InputDelivery::default(),
             scope_identity: None,
@@ -89,7 +90,7 @@ impl Settings {
     pub fn from_value(value: Value) -> Result<Self, crate::Error> {
         let settings: Self =
             serde_json::from_value(value).map_err(|e| crate::Error::Composition(e.to_string()))?;
-        if settings.max_steps == 0 {
+        if settings.max_steps == Some(0) {
             return Err(crate::Error::Composition(
                 "max_steps must be positive".into(),
             ));

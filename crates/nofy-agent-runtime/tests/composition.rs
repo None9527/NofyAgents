@@ -370,7 +370,7 @@ async fn checkpoints_reject_concurrent_overwrites_and_changed_specs() {
         .prompt("prompt")
         .tools("business")
         .settings(Settings {
-            max_steps: 5,
+            max_steps: Some(5),
             ..Default::default()
         })
         .compile(&c)
@@ -511,7 +511,7 @@ async fn model_requests_stop_at_the_configured_budget() {
         .tools("business")
         .policy("deny")
         .settings(Settings {
-            max_steps: 1,
+            max_steps: Some(1),
             ..Default::default()
         })
         .compile(&c)

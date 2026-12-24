@@ -24,8 +24,8 @@ pub struct DynamicAssemblyFactory;
 fn invalid(message: impl Into<String>) -> Error {
     Error::Composition(message.into())
 }
-fn steps() -> usize {
-    64
+fn steps() -> Option<usize> {
+    Some(64)
 }
 fn nodes() -> usize {
     64
@@ -37,7 +37,7 @@ struct Config {
     name: String,
     bindings: BTreeMap<String, ModuleKind>,
     #[serde(default = "steps")]
-    max_steps: usize,
+    max_steps: Option<usize>,
     #[serde(default = "nodes")]
     max_nodes: usize,
 }
@@ -57,7 +57,7 @@ impl ModuleFactory for DynamicAssemblyFactory {
             config_schema: json!({"type":"object","additionalProperties":false,"required":["name","bindings"],"properties":{
                 "name":{"type":"string","minLength":1,"maxLength":128},
                 "bindings":{"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"enum":["model","tool_pack","prompt"]}},
-                "max_steps":{"type":"integer","minimum":1,"maximum":256},
+                "max_steps":{"type":["integer","null"],"minimum":1,"maximum":256},
                 "max_nodes":{"type":"integer","minimum":1,"maximum":128}}}),
             input_schema: None,
             output_schema: None,
@@ -124,7 +124,10 @@ impl ModuleFactory for DynamicAssemblyFactory {
         let description = format!(
             "Compile and execute a model-authored AgentDocument or WorkflowDocument. Available dependencies: {}. Local modules may only use prompt.static with no dependencies. Agents may select these models, prompts and tool packs, literal prompts and model settings; no bindings, permissions, checkpointers, scope identity, or other authority changes. Limits: {} steps/agent, {} total workflow nodes, 16 agents, 16 tool runtimes, 8 workflows, parallelism <=8. Dynamic Human nodes and pause-on-error are unsupported. Re-enter exactly the same arguments on resume. Workflow input is wrapped automatically.",
             json!(choices),
-            config.max_steps,
+            config.max_steps.map_or_else(
+                || "no fixed limit (shared task authority)".into(),
+                |n| n.to_string()
+            ),
             config.max_nodes
         );
         let prompt_ref = ModuleRef::new("instructions", "1");
@@ -265,8 +268,11 @@ impl Assembly {
         if agent.name.trim().is_empty()
             || agent.name.len() > 128
             || agent.name.chars().any(char::is_control)
-            || agent.settings.max_steps == 0
-            || agent.settings.max_steps > self.config.max_steps
+            || agent.settings.max_steps == Some(0)
+            || self
+                .config
+                .max_steps
+                .is_some_and(|cap| agent.settings.max_steps.is_some_and(|steps| steps > cap))
             || agent.settings.scope_identity.is_some()
             || agent.settings.input_delivery.duplex
             || agent.session_policy.is_some()
@@ -284,6 +290,10 @@ impl Assembly {
             return Err(invalid(
                 "dynamic agent changes authority or exceeds its bounds",
             ));
+        }
+        // A dynamically authored definition cannot remove an explicit host ceiling.
+        if agent.settings.max_steps.is_none() {
+            agent.settings.max_steps = self.config.max_steps;
         }
         self.allowed(&agent.model, ModuleKind::Model)?;
         if !prompts.contains(&agent.prompt) {

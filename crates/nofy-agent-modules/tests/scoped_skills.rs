@@ -234,7 +234,7 @@ impl Fixture {
             .prompt("prompt")
             .tools("skills")
             .settings(Settings {
-                max_steps: 8,
+                max_steps: Some(8),
                 model: json!({"temperature":0.1,"reasoning_effort":"low"}),
                 ..Default::default()
             })
@@ -726,7 +726,7 @@ fn scoped_skill_worker() {
                 .prompt("p")
                 .tools("skills")
                 .settings(Settings {
-                    max_steps: 8,
+                    max_steps: Some(8),
                     model: json!({"reasoning_effort":"low"}),
                     ..Default::default()
                 })

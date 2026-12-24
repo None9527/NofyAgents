@@ -92,21 +92,19 @@
       "uniqueItems": true
     },
     "assembly_max_steps": {
-      "default": 32,
+      "default": null,
+      "description": "Optional explicit local step limit; null imposes no fixed step limit.",
       "maximum": 256,
       "minimum": 1,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "budget": {
       "additionalProperties": false,
-      "default": {
-        "max_active_children": 4,
-        "max_child_calls": 8,
-        "max_depth": 4,
-        "max_model_calls": 64,
-        "max_tool_calls": 128
-      },
-      "description": "Shared root ledger limits. The child does not receive a fresh independent budget.",
+      "default": {},
+      "description": "Optional explicit shared execution ceilings; an empty object meters usage without fixed business quotas.",
       "properties": {
         "max_active_children": {
           "maximum": 4294967295,
@@ -215,10 +213,14 @@
       "uniqueItems": true
     },
     "child_max_steps": {
-      "default": 16,
+      "default": null,
+      "description": "Optional explicit local step limit; null imposes no fixed step limit.",
       "maximum": 4096,
       "minimum": 1,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "command_enabled": {
       "default": false,
@@ -513,10 +515,14 @@
       "type": "integer"
     },
     "max_steps": {
-      "default": 32,
+      "default": null,
+      "description": "Optional explicit local step limit; null imposes no fixed step limit.",
       "maximum": 4096,
       "minimum": 1,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "model": {
       "description": "A model admitted by connection.models.",
