@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from . import controlled_topology as control, topology_plan
 from .security import SecretScrubber
-from .omni import normalize_base_url
+from .main_agent import normalize_base_url
 
 MARKER = "execution-intent.json"
 # This is the fixed leaf coding registry, not an extensible provider policy.

@@ -496,10 +496,20 @@ pub(super) async fn request(
 }
 
 pub(super) async fn submit(base: &str, release: &Value, id: &str, input: Value) -> Value {
+    submit_for_system(base, "omni", release, id, input).await
+}
+
+pub(super) async fn submit_for_system(
+    base: &str,
+    system: &str,
+    release: &Value,
+    id: &str,
+    input: Value,
+) -> Value {
     post(
         base,
         "/runs",
-        json!({"run_id":id,"thread_id":id,"system":"omni",
+        json!({"run_id":id,"thread_id":id,"system":system,
         "release":release,"program":"command-check","parameters":input}),
     )
     .await;

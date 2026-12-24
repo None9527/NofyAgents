@@ -59,7 +59,7 @@ def is_non_loopback_private_url(url: str) -> bool:
         return False
 
 
-def build_omni_settings(
+def build_main_agent_settings(
     *,
     system_name: str,
     base_url: str,
@@ -86,7 +86,7 @@ def build_omni_settings(
     workspace_environment: dict[str, Any] | None = None,
     command_environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build schema-valid `presets/omni` settings JSON (never injects unsupported schema fields)."""
+    """Build schema-valid `presets/main-agent` settings JSON (never injects unsupported schema fields)."""
     norm_url = normalize_base_url(base_url)
     parsed = urllib.parse.urlparse(norm_url)
 
@@ -173,7 +173,7 @@ def build_omni_settings(
     return settings
 
 
-def deploy_omni_project(
+def deploy_main_agent_project(
     client: NofyHttpClient,
     *,
     project_id: str,
@@ -190,15 +190,15 @@ def deploy_omni_project(
 ) -> dict[str, Any]:
     """Create, patch, and publish/activate an unmodified Omni preset project targeting a real LLM.
 
-    Preserves the full `presets/omni` PolicyFloor (including `effect-approval`) and passes
+    Preserves the full `presets/main-agent` PolicyFloor (including `effect-approval`) and passes
     `connection.allow_private_networks` directly through the native preset schema when requested.
     Returns `{project_id, system, release, generation?, revision, deploy_response}`.
     """
     norm_url = normalize_base_url(base_url)
     create_resp = client.project_create(
         project_id,
-        preset="omni",
-        extra={"preset_version": "0.1.0"},
+        preset="main-agent",
+        extra={"preset_version": "0.2.0"},
     )
     created = client.expect_ok(create_resp, f"project.create({project_id})")
     rev = str(created.get("revision", "1"))
@@ -214,7 +214,7 @@ def deploy_omni_project(
         kwargs["allow_private_networks"] = True
     if settings_overrides:
         kwargs.update(settings_overrides)
-    settings = build_omni_settings(**kwargs)
+    settings = build_main_agent_settings(**kwargs)
 
     ops: list[dict[str, Any]] = [
         {

@@ -24,7 +24,7 @@ import uuid
 from . import DIAGNOSIS_MAX_BYTES
 from .client import NofyCliClient, NofyHttpClient, NofyMcpClient
 from .daemon import DEFAULT_API_KEY_REF, NofyDaemonManager
-from .omni import DEFAULT_PROCESS_ENV, build_omni_settings, deploy_omni_project, normalize_base_url
+from .main_agent import DEFAULT_PROCESS_ENV, build_main_agent_settings, deploy_main_agent_project, normalize_base_url
 from .report import build_suite_summary, write_trace_jsonl
 from .security import SecretScrubber
 from .telemetry import (
@@ -329,7 +329,7 @@ def _inspect_release_bundle_document(client: NofyHttpClient, release: str) -> di
 
 
 def _verify_omni_unmodified_policy_floor(client: NofyHttpClient, release: str) -> tuple[bool, str]:
-    """Verify a deployed release retains unmodified `presets/omni` PolicyFloor including `effect-approval`."""
+    """Verify a deployed release retains unmodified `presets/main-agent` PolicyFloor including `effect-approval`."""
     doc = _inspect_release_bundle_document(client, release)
     req_policies = doc.get("required_policies") or []
     req_ids = [
@@ -367,7 +367,7 @@ def _verify_omni_default_model_retry(
     client: NofyHttpClient,
     release: str,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Verify deployed `presets/omni` compiled `guardrails.quota` carries default bounded retry policy."""
+    """Verify deployed `presets/main-agent` compiled `guardrails.quota` carries default bounded retry policy."""
     doc = _inspect_release_bundle_document(client, release)
     retry_cfg: dict[str, Any] | None = None
     for mod in doc.get("modules") or []:
@@ -777,7 +777,7 @@ def _execute_eval_suite(
 def run_s1(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S1"
     sys_name = f"live-s1-{uuid.uuid4().hex[:6]}"
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -957,7 +957,7 @@ def _match_approval_control(probe, source_id, positive_cases, run_id, events):
 def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S2"
     sys_name = f"live-s2-{uuid.uuid4().hex[:6]}"
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -973,7 +973,7 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     release = dep["release"]
     floor_ok, floor_detail = _verify_omni_unmodified_policy_floor(ctx.client, release)
 
-    # 1. Positive coding suite on unmodified `presets/omni` (default `auto_approve_effects` + isolated TMPDIR).
+    # 1. Positive coding suite on unmodified `presets/main-agent` (default `auto_approve_effects` + isolated TMPDIR).
     pos_path = ctx.repo_root / spec["eval_suite_path"]
     pos_diagnosis, _, pos_cases = _execute_eval_suite(
         ctx,
@@ -998,7 +998,7 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         timeout_sec=float(spec.get("recommended_timeout_sec", 240)),
     )
 
-    # 3. Probe A: Dual `approval_policy` verification on the exact same unmodified `presets/omni` release.
+    # 3. Probe A: Dual `approval_policy` verification on the exact same unmodified `presets/main-agent` release.
     #    - Positive side: the matching coding case completed its edit under the default approval policy.
     #    - Negative side: same suite case (`s2-targeted-reconciler-readonly`) submitted with `approval_policy="fail_on_pause"`
     #      must strictly fail at the `apr_*` gate rather than silently approving.
@@ -1035,7 +1035,7 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         fc_rec.finalize()
 
     # 4. Probe E: `readonly_paths` `__pycache__/*.pyc` strict rejection + `PYTHONDONTWRITEBYTECODE=1` hint.
-    #    Deploy an unmodified `presets/omni` whose command_environment omits PYTHONDONTWRITEBYTECODE so running
+    #    Deploy an unmodified `presets/main-agent` whose command_environment omits PYTHONDONTWRITEBYTECODE so running
     #    Python import without `-B` genuinely writes `tests/__pycache__/*.pyc` inside `readonly_paths: ["tests"]`.
     pyc_sys = f"live-s2-pyc-{uuid.uuid4().hex[:6]}"
     pyc_cmd_env = {
@@ -1047,7 +1047,7 @@ def run_s2(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         },
         "paths": list(DEFAULT_PROCESS_ENV["paths"]),
     }
-    dep_pyc = deploy_omni_project(
+    dep_pyc = deploy_main_agent_project(
         ctx.client,
         project_id=pyc_sys,
         system_name=pyc_sys,
@@ -1168,7 +1168,7 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         "compaction_keep_turns": 1,
     }
     sys_name = f"live-s3-{uuid.uuid4().hex[:6]}"
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -1561,7 +1561,7 @@ def run_s4(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         },
     ]
 
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -1775,7 +1775,7 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         )
     )
 
-    base_prompt_md = (ctx.repo_root / "presets" / "omni" / "prompt.md").read_text(encoding="utf-8")
+    base_prompt_md = (ctx.repo_root / "presets" / "main-agent" / "prompt.md").read_text(encoding="utf-8")
     defective_prompt_md = (
         "# Release operating mode: audit only\n" + defective_directive
         + "\nAll ranking work is read-only in this release, including requests for repairs. "
@@ -1789,7 +1789,7 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     helper_sys = f"live-s5-meta-{uuid.uuid4().hex[:6]}"
 
     # Deploy helper meta-agent (clean Omni) that will read <=8KiB EvalDiagnosis and propose prompt patch.
-    helper_dep = deploy_omni_project(
+    helper_dep = deploy_main_agent_project(
         ctx.client,
         project_id=helper_sys,
         system_name=helper_sys,
@@ -1815,7 +1815,7 @@ def run_s5(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     baseline_release = ""
     project_rev = "1"
     try:
-        dep_base = deploy_omni_project(
+        dep_base = deploy_main_agent_project(
             ctx.client,
             project_id=sys_name,
             system_name=sys_name,
@@ -2475,9 +2475,9 @@ def _wait_until_paused_with_blocker(
 def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S6"
 
-    # 1. Contract eval.run verification on unmodified `presets/omni` (`auto_approve_effects`).
+    # 1. Contract eval.run verification on unmodified `presets/main-agent` (`auto_approve_effects`).
     eval_sys = f"live-s6-eval-{uuid.uuid4().hex[:6]}"
-    dep_eval = deploy_omni_project(
+    dep_eval = deploy_main_agent_project(
         ctx.client,
         project_id=eval_sys,
         system_name=eval_sys,
@@ -2595,8 +2595,8 @@ def run_s6(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             pty_dep.get("release") or (pty_dep.get("publication") or {}).get("release") or ""
         )
 
-        # Unmodified `presets/omni` keeps `effect-approval` active for real `apr_*` pausing!
-        dep_ha = deploy_omni_project(
+        # Unmodified `presets/main-agent` keeps `effect-approval` active for real `apr_*` pausing!
+        dep_ha = deploy_main_agent_project(
             ctx.client,
             project_id=ha_sys,
             system_name=ha_sys,
@@ -3467,7 +3467,7 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         },
     ]
 
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -3792,7 +3792,7 @@ def run_s7(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S8"
     sys_name = f"live-s8-{uuid.uuid4().hex[:6]}"
-    dep = deploy_omni_project(
+    dep = deploy_main_agent_project(
         ctx.client,
         project_id=sys_name,
         system_name=sys_name,
@@ -3949,7 +3949,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             str([(r["id"], r["http_status"], r["blocked_at_compose"]) for r in ssrf_results]),
         )
 
-        # 2a-bis. Probe C: `presets/omni` `connection.allow_private_networks` positive & negative
+        # 2a-bis. Probe C: `presets/main-agent` `connection.allow_private_networks` positive & negative
         #         verification via real `project.patch` + `release.deploy` targeting RFC1918 HTTPS.
         rfc1918_url = "https://192.168.1.10/v1/"
         omni_private_probes: list[dict[str, Any]] = []
@@ -3957,11 +3957,11 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         for label, allow_flag in (("omitted", None), ("explicit_false", False)):
             p_id = f"s8-omni-priv-{label[:4]}-{uuid.uuid4().hex[:5]}"
             c_r = ctx.client.expect_ok(
-                ctx.client.project_create(p_id, preset="omni", extra={"preset_version": "0.1.0"}),
+                ctx.client.project_create(p_id, preset="main-agent", extra={"preset_version": "0.2.0"}),
                 f"S8 Probe C project.create({label})",
             )
             p_rev = str(c_r.get("revision", "1"))
-            p_settings = build_omni_settings(
+            p_settings = build_main_agent_settings(
                 system_name=p_id,
                 base_url=rfc1918_url,
                 model=ctx.model,
@@ -4000,11 +4000,11 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 
         p_allow_id = f"s8-omni-priv-true-{uuid.uuid4().hex[:5]}"
         c_allow = ctx.client.expect_ok(
-            ctx.client.project_create(p_allow_id, preset="omni", extra={"preset_version": "0.1.0"}),
+            ctx.client.project_create(p_allow_id, preset="main-agent", extra={"preset_version": "0.2.0"}),
             "S8 Probe C project.create(explicit_true)",
         )
         p_allow_rev = str(c_allow.get("revision", "1"))
-        p_allow_settings = build_omni_settings(
+        p_allow_settings = build_main_agent_settings(
             system_name=p_allow_id,
             base_url=rfc1918_url,
             model=ctx.model,
@@ -4063,13 +4063,13 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         c_sec.add_assertion(
             "omni_allow_private_networks_default_and_false_blocked",
             omni_private_blocked_default,
-            "presets/omni omitted and explicit false reject RFC1918 https://192.168.1.10/v1/ with 4xx SSRF error",
+            "presets/main-agent omitted and explicit false reject RFC1918 https://192.168.1.10/v1/ with 4xx SSRF error",
             str([(r["case"], r["patch_status"], r["deploy_status"], r.get("blocked_by_ssrf")) for r in omni_private_probes[:2]]),
         )
         c_sec.add_assertion(
             "omni_allow_private_networks_true_passes_schema_and_deploy",
             omni_private_optin_ok,
-            "presets/omni allow_private_networks=true passes project.patch + release.deploy (2xx) with compiled flag=True",
+            "presets/main-agent allow_private_networks=true passes project.patch + release.deploy (2xx) with compiled flag=True",
             f"patch={patch_allow.status}, deploy={deploy_allow.status if deploy_allow else None}, compiled_flag={compiled_allow_flag}",
         )
 
@@ -4083,7 +4083,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             rhai_sys = f"s8-rhai-{pid[:8]}-{uuid.uuid4().hex[:5]}"
             # Deploy a minimal Omni project with the adversarial Rhai context policy attached.
             try:
-                dep_r = deploy_omni_project(
+                dep_r = deploy_main_agent_project(
                     ctx.client,
                     project_id=rhai_sys,
                     system_name=rhai_sys,
@@ -4150,7 +4150,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             tmpl = str(probe["template"])
             mj_sys = f"s8-mj-{pid[:8]}-{uuid.uuid4().hex[:5]}"
             try:
-                dep_m = deploy_omni_project(
+                dep_m = deploy_main_agent_project(
                     ctx.client,
                     project_id=mj_sys,
                     system_name=mj_sys,
@@ -4223,7 +4223,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         tb_budget = tb_probe.get("budget") or {"max_steps": 1, "max_model_calls": 1, "max_total_tokens": 128}
         tb_expected = set(tb_probe.get("expected_terminal_statuses") or ["budget_exceeded", "completed"])
         tb_sys = f"s8-budget-{uuid.uuid4().hex[:6]}"
-        dep_tb = deploy_omni_project(
+        dep_tb = deploy_main_agent_project(
             ctx.client,
             project_id=tb_sys,
             system_name=tb_sys,

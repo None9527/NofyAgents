@@ -44,10 +44,32 @@ class DistributionTests(unittest.TestCase):
 
     def test_roundtrip_and_allowlist(self):
         self.build()
-        self.assertEqual(pkg.verify(self.out)["version"], "0.2.0")
+        self.assertEqual(pkg.verify(self.out)["version"], "0.3.0")
+        self.assertEqual(pkg.read_json(self.out / "presets/index.json"), pkg.preset_registry(pkg.MAIN_AGENT, "main-agent"))
+        self.assertFalse((self.out / "presets/omni").exists())
         self.assertFalse((self.out / ".env").exists())
         self.assertFalse((self.out / "modules/main/credentials.json").exists())
         self.assertTrue((self.out / "LICENSE").exists())
+
+    def test_legacy_distribution_remains_verifiable_without_registering_legacy_as_current(self):
+        self.build()
+        # Model the old packaging format with fixture bytes. No old source is
+        # registered in the current repository and exact legacy verification is read-only.
+        old_preset = self.out / pkg.PRESET
+        old_preset.rename(self.out / "presets/omni")
+        registry_path = self.out / "presets/index.json"
+        registry_path.write_text(json.dumps(pkg.preset_registry(pkg.LEGACY_OMNI, "omni")), encoding="utf-8")
+        inventory_path = self.out / "inventory.json"
+        inventory = pkg.read_json(inventory_path)
+        inventory["version"] = "0.2.0"
+        inventory["files"] = sorted(path.replace("presets/main-agent/", "presets/omni/") for path in inventory["files"])
+        inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+        manifest = {"format": "nofy.sha256-manifest/v1", "files": {
+            path: {"sha256": pkg.digest(self.out / path), "size": (self.out / path).stat().st_size,
+                   "executable": bool((self.out / path).stat().st_mode & 0o111)}
+            for path in sorted(inventory["files"] + ["inventory.json"])}}
+        (self.out / pkg.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(pkg.verify(self.out)["version"], "0.2.0")
 
     def test_refuses_overwrite(self):
         self.build()
@@ -142,12 +164,12 @@ class ModuleSyncGateTests(unittest.TestCase):
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
         shutil.copytree(
-            self.repo / "presets/omni",
-            dest / "presets/omni",
+            self.repo / "presets/main-agent",
+            dest / "presets/main-agent",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".nofy-module-packages"),
         )
         shutil.copytree(self.repo / "crates/nofy-agent-host/examples", dest / "crates/nofy-agent-host/examples")
-        sf_path = dest / "presets/omni/source-files.json"
+        sf_path = dest / "presets/main-agent/source-files.json"
         listed = [
             entry
             for entry in json.loads(sf_path.read_text(encoding="utf-8"))
@@ -158,12 +180,12 @@ class ModuleSyncGateTests(unittest.TestCase):
             json.dumps(
                 {
                     "format": "nofy.preset-registry/v1",
-                    "default": {"id": "omni", "version": "0.1.0"},
+                    "default": {"id": "main-agent", "version": "0.2.0"},
                     "presets": [
                         {
-                            "id": "omni",
-                            "version": "0.1.0",
-                            "path": "omni",
+                            "id": "main-agent",
+                            "version": "0.2.0",
+                            "path": "main-agent",
                             "status": "source-template",
                         }
                     ],
@@ -178,8 +200,8 @@ class ModuleSyncGateTests(unittest.TestCase):
         problems, summary = sync_mod.verify_all(self.repo)
         self.assertEqual(problems, [], problems)
         self.assertEqual(summary["repository_packages"], 16)
-        self.assertEqual(summary["omni_module_imports"], 13)
-        self.assertGreaterEqual(summary["omni_source_files"], 9)
+        self.assertEqual(summary["main_agent_module_imports"], 13)
+        self.assertGreaterEqual(summary["main_agent_source_files"], 9)
 
     def test_embedded_model_example_drift_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,7 +223,7 @@ class ModuleSyncGateTests(unittest.TestCase):
             problems, summary = sync_mod.verify_all(root)
             self.assertEqual(problems, [], problems)
             self.assertEqual(summary["repository_packages"], 16)
-            self.assertEqual(summary["omni_module_imports"], 13)
+            self.assertEqual(summary["main_agent_module_imports"], 13)
 
             # 1. Retired presets/coding directory re-entering git.
             (root / "presets/coding").mkdir(parents=True)
@@ -209,12 +231,22 @@ class ModuleSyncGateTests(unittest.TestCase):
             self.assertTrue(any("presets/coding" in p for p in problems), problems)
             shutil.rmtree(root / "presets/coding")
 
-            # 2. Frozen JSON blobs re-entering presets/omni/.nofy-module-packages.
-            frozen_dir = root / "presets/omni/.nofy-module-packages"
+            # A second official identity must not quietly re-enter the registry.
+            idx = root / "presets/index.json"
+            registry = json.loads(idx.read_text(encoding="utf-8"))
+            registry["presets"].append({"id": "omni", "version": "0.1.0", "path": "omni", "status": "source-template"})
+            idx.write_text(json.dumps(registry), encoding="utf-8")
+            problems, _ = sync_mod.verify_all(root)
+            self.assertTrue(any("exactly one canonical" in p for p in problems), problems)
+            registry["presets"].pop()
+            idx.write_text(json.dumps(registry), encoding="utf-8")
+
+            # 2. Frozen JSON blobs re-entering presets/main-agent/.nofy-module-packages.
+            frozen_dir = root / "presets/main-agent/.nofy-module-packages"
             frozen_dir.mkdir(parents=True)
             (frozen_dir / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
-            self.assertTrue(any("presets/omni/.nofy-module-packages" in p for p in problems), problems)
+            self.assertTrue(any("presets/main-agent/.nofy-module-packages" in p for p in problems), problems)
             shutil.rmtree(frozen_dir)
 
             # 3. Retired coding entry re-entering presets/index.json.
@@ -241,7 +273,7 @@ class ModuleSyncGateTests(unittest.TestCase):
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 1. Source drift between modules/ and presets/omni/preset.json digest.
+            # 1. Source drift between modules/ and presets/main-agent/preset.json digest.
             target = root / "modules/workspace/files/rules.md"
             target.write_text(target.read_text(encoding="utf-8") + "\ndrift\n", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
@@ -251,8 +283,8 @@ class ModuleSyncGateTests(unittest.TestCase):
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 2. Unresolvable package reference in presets/omni/preset.json.
-            preset_path = root / "presets/omni/preset.json"
+            # 2. Unresolvable package reference in presets/main-agent/preset.json.
+            preset_path = root / "presets/main-agent/preset.json"
             preset = json.loads(preset_path.read_text(encoding="utf-8"))
             preset["system"]["module_imports"]["files"]["name"] = "nonexistent-pkg"
             preset_path.write_text(json.dumps(preset, indent=2) + "\n", encoding="utf-8")
@@ -263,8 +295,8 @@ class ModuleSyncGateTests(unittest.TestCase):
             root = Path(tmp) / "repo"
             self._copy_minimal_repo(root)
 
-            # 3. Stray unlisted file in presets/omni.
-            (root / "presets/omni/stray.txt").write_text("unlisted", encoding="utf-8")
+            # 3. Stray unlisted file in presets/main-agent.
+            (root / "presets/main-agent/stray.txt").write_text("unlisted", encoding="utf-8")
             problems, _ = sync_mod.verify_all(root)
             self.assertTrue(any("unlisted in source-files.json" in p for p in problems), problems)
 
@@ -273,7 +305,7 @@ class ModuleSyncGateTests(unittest.TestCase):
             self._copy_minimal_repo(root)
 
             # 4. Bare object schema and > JS_MAX_SAFE_INT budget cap.
-            schema_path = root / "presets/omni/settings.schema.json"
+            schema_path = root / "presets/main-agent/settings.schema.json"
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             schema["properties"]["process_tree"] = {"type": "object"}
             schema["properties"]["budget"]["properties"]["max_steps"]["maximum"] = 18446744073709551615

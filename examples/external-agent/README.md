@@ -1,6 +1,6 @@
 # Zero-Omni External Agent Example (`Config Compliance Auditor`)
 
-This self-contained example proves the architectural boundary **Kernel != Omni**: a third-party agent can run directly on `nofyd` with **zero dependency on `presets/omni`**, **zero dependency on `modules/main-agent` or `modules/workspace/files`**, **zero Rust kernel modifications**, and **without passing `--preset-dir` or `--module-dir` when launching `nofyd`**.
+This self-contained example proves the architectural boundary **Kernel != Omni**: a third-party agent can run directly on `nofyd` with **zero dependency on `presets/main-agent`**, **zero dependency on `modules/main-agent` or `modules/workspace/files`**, **zero Rust kernel modifications**, and **without passing `--preset-dir` or `--module-dir` when launching `nofyd`**.
 
 Everything in this directory uses only the public `nofy.kernel` HTTP API, `nofy.deployment/v1` declarative system documents, `nofy.eval/v1` evaluation/promotion gates, `nofy` CLI, and `nofy mcp serve`.
 
@@ -31,7 +31,7 @@ Running [`driver.py`](driver.py) executes six live assertions end to end against
 
 | # | OS Capability | What Is Verified Live |
 | :--- | :--- | :--- |
-| **1** | **Zero-Omni Boot** | `nofyd` starts strictly without `--preset-dir` or `--module-dir`; `GET /api/v1/protocol` returns `nofy.kernel` rev `1.0`; zero Omni presets/systems exist (`project.create(preset="omni")` fails with `4xx`). |
+| **1** | **Zero-Omni Boot** | `nofyd` starts strictly without `--preset-dir` or `--module-dir`; `GET /api/v1/protocol` returns `nofy.kernel` rev `1.0`; zero Omni presets/systems exist (`project.create(preset="main-agent")` fails with `4xx`). |
 | **2** | **PolicyFloor & Workspace Confinement** | (a) A rogue program attaching an unauthorized `delete_all` tool is blocked by `policy.tool_scope` (`tool outside configured scope: delete_all`) before dispatch and never executes; (b) `inspect_config(path="../escape.json")` is denied (`path_denied`) and never leaks outside-workspace data, plus symlink escape is rejected (`symlink_denied`). |
 | **3** | **`apr_*` Approval + Real `SIGKILL` Cold-Restart Recovery** | `write_audit_stamp` pauses with a durable `apr_*` approval before side effects occur; `nofyd` is terminated with real `SIGKILL` (`kill -9`) and cold-restarted on the same `state_dir` (new PID, still zero `--preset-dir`/`--module-dir`); the exact same `apr_*` survives, and after one approval `audit.log` contains strictly 1 record (`stamps == 1`). |
 | **4** | **Shared Budget Ledger Closure** | `resource.budget` + `governance.budget` are enforced in the active release; committed runtime telemetry across sessions and evals satisfies `confirmed_input_tokens > 0`, `confirmed_output_tokens > 0`, and `budget_accounting_error == 0`. |

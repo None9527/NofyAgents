@@ -19,7 +19,7 @@ from typing import Any
 from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
-from live_eval.omni import build_omni_settings, normalize_base_url
+from live_eval.main_agent import build_main_agent_settings, normalize_base_url
 from live_eval.security import SecretScrubber
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,8 +127,8 @@ def ensure(response, scrubber, label: str) -> dict:
     return response.body
 
 
-def create_omni(client, scrubber, project: str, settings: dict, prompt: str | None = None) -> dict:
-    created = ensure(client.project_create(project, preset="omni", extra={"agent": "main"}), scrubber, "create project")
+def create_main_agent(client, scrubber, project: str, settings: dict, prompt: str | None = None) -> dict:
+    created = ensure(client.project_create(project, preset="main-agent", extra={"agent": "main"}), scrubber, "create project")
     ops = [{"op": "configure", "agent": "main", "settings": settings}]
     if prompt is not None:
         ops.append({"op": "put_file", "path": "prompt.md", "content": prompt})
@@ -141,7 +141,7 @@ def create_leaf_project(client, scrubber, args, settings, prompt, *, target=TARG
     # boundary: unused SDK/dynamic-assembly/delegate declarations must be
     # absent from the locked release, not merely hidden from the model.
     template="rsi-leaf-source-template"
-    create_omni(client,scrubber,template,settings,prompt)
+    create_main_agent(client,scrubber,template,settings,prompt)
     compiled=client.release_check({"project_id":template})
     ensure(compiled,scrubber,"resolve Omni workspace modules")
     document=json.loads(compiled.raw)["bundle"]["document"]
@@ -216,7 +216,7 @@ def verify_external_deployment(args,manager,report,artifact_path,profile_file,ca
 
 
 def model_settings(args, system: str, *, workspace: Path | None, builder: bool = False) -> dict:
-    settings = build_omni_settings(system_name=system, base_url=args.base_url, model=args.model,
+    settings = build_main_agent_settings(system_name=system, base_url=args.base_url, model=args.model,
                               workspace_dir=workspace, api_key_ref=REF if args.api_key_env else None,
                               allow_private_networks=args.allow_private, workspace_enabled=workspace is not None,
                               command_enabled=False if args.task == "code" else workspace is not None, max_concurrency=2,
@@ -264,7 +264,7 @@ def run(args) -> int:
         if args.task=="code":
             create_leaf_project(client,scrubber,args,target_settings,seed_prompt)
         else:
-            create_omni(client, scrubber, TARGET, target_settings, seed_prompt)
+            create_main_agent(client, scrubber, TARGET, target_settings, seed_prompt)
         checked = client.release_check({"project_id": TARGET})
         baseline_check = ensure(checked, scrubber, "check seed")
         # The ordinary response body is scrubbed deliberately. Exact locked
@@ -343,7 +343,7 @@ def run(args) -> int:
                   "required_governance": doc.get("required_governance", [])}
         builder_settings = model_settings(args, BUILDER, workspace=None, builder=True)
         builder_settings.update(sdk_operations=OPS, sdk_build_targets=[target])
-        create_omni(client, scrubber, BUILDER, builder_settings)
+        create_main_agent(client, scrubber, BUILDER, builder_settings)
         builder = activate(client, scrubber, BUILDER)
         report.update(baseline_release=baseline["release"], builder_release=builder["release"])
         if args.dry_run:

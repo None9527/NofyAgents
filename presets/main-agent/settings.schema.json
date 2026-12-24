@@ -1306,6 +1306,37 @@
                 "maxProperties": 32,
                 "minProperties": 1,
                 "type": "object"
+              },
+              "single_effect_lane": {
+                "additionalProperties": false,
+                "properties": {
+                  "effect_tool_packs": {
+                    "items": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "read_only_tool_packs": {
+                    "items": {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "type": "array",
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "read_only_tool_packs",
+                  "effect_tool_packs"
+                ],
+                "type": "object"
               }
             },
             "required": [
@@ -1352,7 +1383,7 @@
       "uniqueItems": true
     },
     "system_name": {
-      "default": "omni",
+      "default": "main-agent",
       "minLength": 1,
       "type": "string"
     },

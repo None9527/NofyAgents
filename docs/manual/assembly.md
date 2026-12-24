@@ -15,7 +15,7 @@
 ```
 
 ```json
-{"preset": "omni", "config": {"version": "0.1.0"}}
+{"preset": "main-agent", "config": {"version": "0.1.0"}}
 ```
 
 ```json
@@ -27,7 +27,7 @@
 - 查询 `preset` 返回公开 `settings_schema`、初始参数与配置说明，无需阅读预设实现文件；
 - 查询 `package` 返回不可变摘要、公开参数/输入端口与导出名。
 
-对应 CLI 命令：`nofy schema --operation project.patch`、`nofy schema --factory tool.http_connected --factory-config '{"path":"search","method":"POST"}'`、`nofy schema --preset omni`、`nofy schema --package '{"repository":"local","name":"workspace-files","version":"0.1.0"}'`。
+对应 CLI 命令：`nofy schema --operation project.patch`、`nofy schema --factory tool.http_connected --factory-config '{"path":"search","method":"POST"}'`、`nofy schema --preset main-agent`、`nofy schema --package '{"repository":"local","name":"workspace-files","version":"0.1.0"}'`。
 
 ## 标准三步单轨装配与闭环演进
 
@@ -86,7 +86,7 @@
   - 崩溃或写入结果未确认（`result_unconfirmed` / `committed_unconfirmed` / `unknown`）时，绝不更换新 `idempotency_key` 盲目重放外部副作用，而是按 `view="recovery"` 暴露的对账目标经 `nofy_run_control(action="reconcile", reconcile_kind="model"|"hook"|"root_tool"|"child", receipt={...})` 提交外部真实回执恢复。
   - 新增工具不会自动放宽系统级 `required_policies`（`PolicyFloor`），须同步配置 `policy.tool_scope` 允许名单；子代理始终继承根策略与共享预算。
 
-## 参考用户态（`presets/omni`）与零 Omni 独立接入
+## 参考用户态（`presets/main-agent`）与零 Omni 独立接入
 
-- **参考用户态 `omni@0.1.0`**：位于 `presets/omni`，开发态直接从 `modules/module-repository.json` 解析 `module_imports`。它挂载唯一统一进程内 SDK 工厂 **`tool.kernel_sdk`**（取代已退役的零散 SDK 工厂）、受限动态装配工具 `tool.dynamic_assembly`（`assemble`）、根内子代理消息板 `tool.agent_messages`、上下文压缩、持久人工门控及工作区/命令隔离模块。详见 [Omni Agent 手册](../../presets/omni/README.md)与[独立交付包](main-agent-distribution.md)。
-- **零 Omni 第三方独立 Agent**：内核与 `presets/omni` 零耦合。外部开发者可完全不传 `--preset-dir` 与 `--module-dir` 启动 `nofyd`，直接通过 `release.deploy`（`source: {"document": ...}`）或 `project.*` 装配任意独立第三方 Agent 并获得全部 OS 能力，详见[零 Omni 外部第三方 Agent 示例](../../examples/external-agent/README.md)。
+- **参考用户态 `main-agent@0.2.0`**：位于 `presets/main-agent`，开发态直接从 `modules/module-repository.json` 解析 `module_imports`。它挂载唯一统一进程内 SDK 工厂 **`tool.kernel_sdk`**（取代已退役的零散 SDK 工厂）、受限动态装配工具 `tool.dynamic_assembly`（`assemble`）、根内子代理消息板 `tool.agent_messages`、上下文压缩、持久人工门控及工作区/命令隔离模块。详见 [Nofy Agent 手册](../../presets/main-agent/README.md)与[独立交付包](main-agent-distribution.md)。
+- **零 Omni 第三方独立 Agent**：内核与 `presets/main-agent` 零耦合。外部开发者可完全不传 `--preset-dir` 与 `--module-dir` 启动 `nofyd`，直接通过 `release.deploy`（`source: {"document": ...}`）或 `project.*` 装配任意独立第三方 Agent 并获得全部 OS 能力，详见[零 Omni 外部第三方 Agent 示例](../../examples/external-agent/README.md)。

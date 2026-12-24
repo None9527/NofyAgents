@@ -27,7 +27,7 @@ Nofy splits the problem cleanly into **an immutable kernel** and **a mutable, ga
 
 ## Architecture at a Glance
 
-Nofy enforces a strict separation between the **immutable Rust microkernel** (zero preset/business coupling, zero macros binding userland) and the **declarative userland** (`presets/omni` is simply the reference userland system running on top of the kernel). To see a standalone third-party agent running on `nofyd` with **zero Omni dependencies** (no `--preset-dir`, no `--module-dir`, zero kernel Rust changes), see the [Zero-Omni External Agent Example](examples/external-agent/README.md).
+Nofy enforces a strict separation between the **immutable Rust microkernel** (zero preset/business coupling, zero macros binding userland) and the **declarative userland** (`presets/main-agent` is simply the reference userland system running on top of the kernel). To see a standalone third-party agent running on `nofyd` with **no built-in Agent dependencies** (no `--preset-dir`, no `--module-dir`, zero kernel Rust changes), see the [Standalone External Agent Example](examples/external-agent/README.md).
 
 ```mermaid
 flowchart TB
@@ -52,7 +52,7 @@ flowchart TB
   end
 
   subgraph Userland["Mutable Declarative Userland (Grows via patch -> eval -> promote)"]
-    OMNI["Reference Userland (presets/omni)"]
+    MAIN_AGENT["Reference Userland (presets/main-agent)"]
     MODS["Declarative Modules (workspace-files / workspace-command / memory / compaction)"]
     MODELS["Provider-Agnostic Models (OpenAI Chat & Responses / Anthropic / Local Qwen, vLLM, sglang)"]
   end
@@ -68,7 +68,7 @@ flowchart TB
   RT --> NET
   EVAL --> PROC
   Kernel -. "loads & governs" .-> Userland
-  OMNI -. "self-evolves through" .-> ABI
+  MAIN_AGENT -. "self-evolves through" .-> ABI
 ```
 
 ---
@@ -133,8 +133,8 @@ Verify connectivity and inspect the live `nofy.kernel` contract:
 ### 2. Build, deploy, and run a userland agent in 3 steps
 
 ```sh
-# Create a declarative project from the reference omni userland preset, patch settings, and activate
-nofy --toolset build project create coder --preset omni
+# Create a declarative project from the official Nofy Agent userland preset, patch settings, and activate
+nofy --toolset build project create coder --preset main-agent
 nofy --toolset build project patch coder --ops @ops.json
 nofy --toolset build release check --mode plan --source '{"project_id":"coder"}'
 nofy --toolset build release deploy --mode activate --source '{"project_id":"coder"}'
@@ -174,7 +174,7 @@ Nofy is gated by static architectural ratchets, deterministic sandbox replay ben
 | **Workspace & Binary Topology** | `scripts/verify-framework-boundaries.py` | **18 crates** in a 5-layer unidirectional DAG; **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`); zero `omni` coupling in `crates/*/src/` |
 | **Zero-Panic Static Ratchets** | `scripts/verify-lint-ratchets.py` | `panic = "abort"` enforced at **`0 / 0 / 0 / 0 / 0`** (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal hygiene |
 | **Contract & Schema Gates** | `scripts/verify-contract.py` | 43 SDK ops / 41 MCP tools / 45 routes / 21 error codes bijection, MCP byte budgets, **53** tool `input_schema`s guarded against `required+nullable` XML-parser deadlocks, and active-docs contract/link consistency (Gate 6) |
-| **Zero-Omni External Agent Proof** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | Standalone third-party agent booting `nofyd` without `--preset-dir`/`--module-dir` and zero kernel Rust changes: proves `PolicyFloor`, `SIGKILL` recovery, budget rollup, `eval.run`/`gate.promote`, and MCP interoperability independent of `presets/omni` |
+| **Standalone External Agent Proof** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | Standalone third-party agent booting `nofyd` without `--preset-dir`/`--module-dir` and zero kernel Rust changes: proves `PolicyFloor`, `SIGKILL` recovery, budget rollup, `eval.run`/`gate.promote`, and MCP interoperability independent of `presets/main-agent` |
 | **PR Replay Sandbox Gate (L1–L4)** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | Frozen L1–L4 suites & fixtures ([`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)), real `nofy-proc-daemon` `SandboxVerifier`, `0` budget error, `<= 8 KiB` `EvalDiagnosis` |
 | **Live-LLM Eval Suite (S1–S8)** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8-dimension real-LLM evaluation ([`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)): streaming/tools, L1 sandbox + `readonly_paths` tamper, L2 compaction/`steer`/`branch`, L3 parallel subagents, L4 RSI A/B promote & auto-rollback, `SIGKILL` PTY survival + idempotent approval & 4-way uncertain-effect reconciliation, cross-session memory + CLI/MCP/HTTP/SSE parity, and prompt-injection/SSRF/Rhai/MiniJinja security probes |
 
@@ -209,7 +209,7 @@ Nofy is an active **developer preview** intentionally kept small as a **Seed**:
 
 - [Getting Started (English)](docs/getting-started.en.md) / [开始使用（中文）](docs/getting-started.md)
 - [CLI & MCP Handbook](docs/manual/README.md) · [CLI Reference](docs/manual/cli.md) · [MCP Server Guide](docs/manual/mcp.md)
-- [Module Integration](docs/manual/modules.md) · [Sessions & Branching](docs/manual/sessions.md) · [Reference Userland (`presets/omni`)](presets/omni/README.md) · [Zero-Omni External Agent Example](examples/external-agent/README.md)
+- [Module Integration](docs/manual/modules.md) · [Sessions & Branching](docs/manual/sessions.md) · [Reference Userland (`presets/main-agent`)](presets/main-agent/README.md) · [Standalone External Agent Example](examples/external-agent/README.md)
 - [Frozen L1–L4 Benchmarks](benchmarks/文件说明.md) · [Live-LLM S1–S8 Eval Pack](benchmarks/live/文件说明.md)
 - [Crate & Directory Guide](文件说明.md) · [Release Scope](docs/release-notes.md)
 

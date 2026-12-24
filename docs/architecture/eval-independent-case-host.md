@@ -6,7 +6,7 @@ Status: the in-process independent case Host slice is implemented below; the ori
 
 A release containing tool.kernel_sdk development or gate capabilities currently resolves through the live server's registry. EvalEngine's shared-Host path rebinds workspace resources for each case, but that does not isolate a capability whose factory captures the live ProjectStore, EvalEngine or KernelContext. Cloning the compiled program or registry would copy those captured handles. No amount of prompt instruction, project name filtering, or read-only test files fixes that boundary. The current RSI profile therefore rejects live authoring in targets evaluated in the shared Host.
 
-For Main Agent evaluating a version of itself, the tests must still be able to exercise real construction, Eval and gate operations, but only against an independently seeded experimental universe. The same component contract should work for non-Omni Agent architectures.
+For Main Agent evaluating a version of itself, the tests must still be able to exercise real construction, Eval and gate operations, but only against an independently seeded experimental universe. The same component contract should work for non-Nofy Agent architectures.
 
 ## Proposed port and authority model
 

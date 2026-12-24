@@ -45,7 +45,7 @@ chmod 600 "$NOFY_STATE_DIR/access-token" "$NOFY_STATE_DIR/access.json"
   --listen 127.0.0.1:7331
 ```
 
-保持该终端运行。`Ctrl+C` 停止内核，状态仍保存在私有目录。启动本身不连接模型，也不会产生模型调用。若仅接入完全独立的第三方 Agent（不依赖内置预设与模块仓），也可以省略 `--preset-dir` 与 `--module-dir`，详见[零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)。
+保持该终端运行。`Ctrl+C` 停止内核，状态仍保存在私有目录。启动本身不连接模型，也不会产生模型调用。若仅接入完全独立的第三方 Agent（不依赖内置预设与模块仓），也可以省略 `--preset-dir` 与 `--module-dir`，详见[独立外部第三方 Agent 示例](../examples/external-agent/README.md)。
 
 ## 4. 使用 CLI
 
@@ -58,12 +58,12 @@ NOFY_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nofy"
   --token-file "$NOFY_STATE_DIR/access-token"
 
 ./target/debug/nofy --toolset build project create coder \
-  --preset omni \
+  --preset main-agent \
   --endpoint http://127.0.0.1:7331 \
   --token-file "$NOFY_STATE_DIR/access-token"
 ```
 
-`nofy` 默认只暴露 `run` 工具集；涉及工程、发布与包管理时传 `--toolset build`（或组合如 `--toolset run,build`）。上例基于参考用户态 `omni` 创建受管源码工程 `coder`（省略 `--preset omni` 则创建允许缺项的空工程，不会虚构默认模型或凭据）。随后按[模块手册](manual/modules.md)和 [CLI 手册](manual/cli.md)通过 `project patch` 配置模型/工作区、经 `credential put` 注入密钥，再执行 `release check`、`release deploy` 与 `session send`。
+`nofy` 默认只暴露 `run` 工具集；涉及工程、发布与包管理时传 `--toolset build`（或组合如 `--toolset run,build`）。上例基于官方预设 `main-agent` 创建受管源码工程 `coder`（省略 `--preset main-agent` 则创建允许缺项的空工程，不会虚构默认模型或凭据）。随后按[模块手册](manual/modules.md)和 [CLI 手册](manual/cli.md)通过 `project patch` 配置模型/工作区、经 `credential put` 注入密钥，再执行 `release check`、`release deploy` 与 `session send`。
 
 重复使用时可以运行 `nofy login` 设置 [CLI profile](manual/cli.md#连接与通用选项)，只保存端点和令牌来源。
 
@@ -85,7 +85,7 @@ codex mcp add nofy -- "$PWD/target/debug/nofy" mcp serve \
 
 ## 6. 模型、隔离与交付前提
 
-- [omni 预设](../presets/omni/文件说明.md)是唯一登记的默认源码预设模板；pi 等完整复现预设尚未发布。不依赖 Omni 的第三方独立接入见[零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)。
+- [Nofy Agent 预设](../presets/main-agent/文件说明.md)是唯一登记的默认源码预设模板；pi 等完整复现预设尚未发布。不依赖官方 Agent 的第三方独立接入见[独立外部第三方 Agent 示例](../examples/external-agent/README.md)。
 - 模型 API key 仅通过 [CLI 私有凭据入口](manual/cli.md)（`nofy --toolset ops credential put`）单独注入，声明只引用凭据名称，永不进入 MCP 载荷或源码包。
 - [完整系统示例](../crates/nofy-agent-host/examples)展示原生 `nofy.deployment/v1` 声明；[契约操作源码](../crates/nofy-protocol/src/operations.rs)（及 `nofy contract export`）提供唯一 `nofy.kernel` 输入／输出契约。
 - 源码归档只交付源码和普通依赖清单，不安装或打包 Python、GCC、库，也不设置包体配额。

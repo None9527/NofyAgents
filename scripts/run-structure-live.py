@@ -14,7 +14,7 @@ import sys
 from live_eval.campaign_boundary import admitted_receipts_complete, completed_quality_campaign, continuation_blocks
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
-from live_eval.omni import normalize_base_url
+from live_eval.main_agent import normalize_base_url
 from live_eval.security import SecretScrubber
 from live_eval import adaptive_coding, matched_coding, structured_coding, structured_coding_optimization
 
@@ -82,7 +82,7 @@ def create_registry(client, scrubber, args):
     # The operator floor admits only these two frozen graph dispatch names.
     settings["allowed_tools"]=["workflow_execute","workflow_agent"]
     settings["budget"]={"max_model_calls":4,"max_total_tokens":40000,"max_duration_ms":90000}
-    rsi.create_omni(client,scrubber,template,settings,"Unconfigured placeholder; not deployed.")
+    rsi.create_main_agent(client,scrubber,template,settings,"Unconfigured placeholder; not deployed.")
     checked=client.release_check({"project_id":template})
     rsi.ensure(checked,scrubber,"check registered capabilities")
     document=json.loads(checked.raw)["bundle"]["document"]
@@ -287,7 +287,7 @@ def run(args):
                 "train_arm_cases":2*len(profile["cases"]),"guard_cases":len(profile["guard_cases"]),
                 "fresh_cases":1,"completion_length_retries_per_request":1}
         builder.update(sdk_operations=rsi.OPS,sdk_build_targets=[target])
-        rsi.create_omni(client,scrubber,BUILDER,builder)
+        rsi.create_main_agent(client,scrubber,BUILDER,builder)
         deployed=rsi.activate(client,scrubber,BUILDER)
         report.update(builder_release=deployed["release"],case_host_profile=profile_id)
         if args.dry_run:

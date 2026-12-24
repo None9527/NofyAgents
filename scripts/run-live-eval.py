@@ -2,7 +2,7 @@
 """One-click self-bootstrapping Live-LLM comprehensive evaluation runner (S1-S8).
 
 Bootstraps an isolated private 0700 state_dir, launches real `nofyd` + sibling
-`nofy-proc-daemon`, configures `presets/omni` against any real OpenAI-compatible
+`nofy-proc-daemon`, configures `presets/main-agent` against any real OpenAI-compatible
 LLM endpoint, executes selected S1-S8 suites end-to-end, guarantees zero lingering
 processes on exit, and writes sanitized `report.json`, Chinese `report.md`, and
 per-case JSONL traces to `--out-dir`.
@@ -25,7 +25,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import DEFAULT_API_KEY_REF, NofyDaemonManager
-from live_eval.omni import normalize_base_url
+from live_eval.main_agent import normalize_base_url
 from live_eval.report import assemble_report, build_suite_summary, write_reports, write_trace_jsonl
 from live_eval.security import SecretScrubber
 from live_eval.suites import LiveEvalContext, SUITE_DISPATCH

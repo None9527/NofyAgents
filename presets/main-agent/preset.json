@@ -732,7 +732,7 @@
               }
             }
           },
-          "name": "omni",
+          "name": "main-agent",
           "prompt": {
             "$module": "omni-prompt"
           },

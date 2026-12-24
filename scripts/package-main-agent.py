@@ -15,8 +15,14 @@ import sys
 BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache__",
            "credentials.json", "state", "runs", ".env"}
 MANIFEST = "SHA256SUMS.json"
-PRESET = "presets/omni"
-OMNI = {"id": "omni", "version": "0.1.0"}
+PRESET = "presets/main-agent"
+MAIN_AGENT = {"id": "main-agent", "version": "0.2.0"}
+LEGACY_OMNI = {"id": "omni", "version": "0.1.0"}
+
+
+def preset_registry(coordinate, path):
+    return {"format": "nofy.preset-registry/v1", "default": coordinate,
+            "presets": [{**coordinate, "path": path, "status": "source-template"}]}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -354,13 +360,16 @@ def verify(output):
     if not mandatory.issubset(records):
         raise ValueError("missing required binaries or registries")
     registry = read_json(output / "presets/index.json")
-    if registry == {"format": "nofy.preset-registry/v1", "default": OMNI,
-                    "presets": [{**OMNI, "path": "omni", "status": "source-template"}]}:
-        selected, packages = collect_sources(output)
+    if registry == preset_registry(MAIN_AGENT, "main-agent") and inventory.get("version") == "0.3.0":
+        preset = PRESET
+    elif registry == preset_registry(LEGACY_OMNI, "omni") and inventory.get("version") == "0.2.0":
+        # Verification only: never redirect old source coordinates or ship a second default.
+        preset = "presets/omni"
     else:
-        raise ValueError("invalid preset registry")
-    verify_frozen_preset_imports(output)
-    if not selected.issubset(records) or packages != inventory.get("packages"):
+        raise ValueError("invalid preset registry or distribution version")
+    selected, packages = collect_sources(output, preset=preset)
+    verify_frozen_preset_imports(output, preset=preset)
+    if set(records) != selected | mandatory | {"inventory.json"} or packages != inventory.get("packages"):
         raise ValueError("source package inventory mismatch")
     if sorted(records.keys() - {"inventory.json"}) != inventory.get("files"):
         raise ValueError("file inventory mismatch")
@@ -407,10 +416,8 @@ def assemble(root, output, cli, host, kernel_version, platform):
         with destination.open("xb") as dst:
             dst.write(data)
         destination.chmod(0o644)
-    write_json(output / "presets/index.json", {
-        "format": "nofy.preset-registry/v1", "default": OMNI,
-        "presets": [{**OMNI, "path": "omni", "status": "source-template"}]})
-    inventory = {"format": "nofy.main-agent-distribution/v1", "version": "0.2.0",
+    write_json(output / "presets/index.json", preset_registry(MAIN_AGENT, "main-agent"))
+    inventory = {"format": "nofy.main-agent-distribution/v1", "version": "0.3.0",
                  "kernel_version": kernel_version, "platform": platform,
                  "binary_metadata": "operator-supplied; compatibility not automatically proven",
                  "packages": packages, "files": all_entries}

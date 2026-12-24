@@ -45,7 +45,7 @@ In the same terminal, from the repository root:
   --listen 127.0.0.1:7331
 ```
 
-Keep the terminal open. `Ctrl+C` stops the process while preserving state. Starting the kernel does not invoke a model. If you are running a standalone third-party agent without built-in presets or module repositories, you can omit `--preset-dir` and `--module-dir` entirely; see the [Zero-Omni External Agent Example](../examples/external-agent/README.md).
+Keep the terminal open. `Ctrl+C` stops the process while preserving state. Starting the kernel does not invoke a model. If you are running a standalone third-party agent without built-in presets or module repositories, you can omit `--preset-dir` and `--module-dir` entirely; see the [Standalone External Agent Example](../examples/external-agent/README.md).
 
 ## 4. Use CLI
 
@@ -58,12 +58,12 @@ NOFY_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nofy"
   --token-file "$NOFY_STATE_DIR/access-token"
 
 ./target/debug/nofy --toolset build project create coder \
-  --preset omni \
+  --preset main-agent \
   --endpoint http://127.0.0.1:7331 \
   --token-file "$NOFY_STATE_DIR/access-token"
 ```
 
-`nofy` defaults to `--toolset run`; pass `--toolset build` (or a combination like `--toolset run,build`) for project, release, and package commands. The example above creates a managed source project `coder` from the reference `omni` userland preset (omit `--preset omni` to create an empty incomplete project without fabricated defaults). Next, patch model/workspace settings with `project patch`, inject secrets via `nofy --toolset ops credential put`, then run `release check`, `release deploy`, and `session send`. See the [module guide](manual/modules.md) and [CLI reference](manual/cli.md). Use `nofy login` to save a [CLI profile](manual/cli.md) that stores only the endpoint and token source.
+`nofy` defaults to `--toolset run`; pass `--toolset build` (or a combination like `--toolset run,build`) for project, release, and package commands. The example above creates a managed source project `coder` from the reference `main-agent` userland preset (omit `--preset main-agent` to create an empty incomplete project without fabricated defaults). Next, patch model/workspace settings with `project patch`, inject secrets via `nofy --toolset ops credential put`, then run `release check`, `release deploy`, and `session send`. See the [module guide](manual/modules.md) and [CLI reference](manual/cli.md). Use `nofy login` to save a [CLI profile](manual/cli.md) that stores only the endpoint and token source.
 
 ## 5. Connect Codex through MCP
 
@@ -81,7 +81,7 @@ Reload MCP configuration in the client, then discover tools and call `nofy_descr
 
 ## 6. Models, isolation, and source delivery
 
-- The registered [omni preset](../presets/omni/README.md) is the single default source baseline. Complete pi and other reference presets have not been released. For an independent agent with zero Omni dependencies, see the [Zero-Omni External Agent Example](../examples/external-agent/README.md).
+- The registered [main-agent preset](../presets/main-agent/README.md) is the single default source baseline. Complete pi and other reference presets have not been released. For an independent agent with no built-in Agent dependencies, see the [Standalone External Agent Example](../examples/external-agent/README.md).
 - Inject model credentials separately through the [private CLI credential interface](manual/cli.md) (`nofy --toolset ops credential put`). Declarations keep references only and secrets never enter MCP payloads.
 - [System examples](../crates/nofy-agent-host/examples) and the [contract operation registry](../crates/nofy-protocol/src/operations.rs) (also exported via `nofy contract export`) document native declarations and `nofy.kernel` input/output contracts.
 - Source archives contain source and ordinary dependency lists. Users install interpreters, compilers, and libraries; archives have no package-size quota.

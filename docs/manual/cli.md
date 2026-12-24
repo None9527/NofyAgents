@@ -63,7 +63,7 @@ nofy contract export
 
 ```sh
 # 基于默认参考用户态 omni 创建受管源码工程（省略 --preset 则创建允许缺项的空工程）
-nofy --toolset build project create coder --preset omni
+nofy --toolset build project create coder --preset main-agent
 
 # 或从本地工程目录上传初始化
 nofy --toolset build project create coder --directory ./coder

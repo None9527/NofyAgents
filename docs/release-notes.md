@@ -18,8 +18,8 @@
   - 5 项会话操作（`session.send` / `session.list` / `session.inspect` / `session.branch` / `session.mutate`）、`run.input`（`steer` / `follow_up` / `host_tool`）与并行 `attached` / `background` 子代理协作（零误差共享预算账本）；
   - `nofy-agent-eval` 提供隔离工作区 `SandboxVerifier`、字节级 SHA-256 `readonly_paths` 防篡改、`approval_policy`（`auto_approve_effects` / `fail_on_pause`）、`<= 8 KiB` `EvalDiagnosis`、配对 A/B `eval.run` 与原子 `gate.promote`（回归自动 `RolledBack`，在途会话 `Turn-Boundary Immutable Pinning`）。
 - **参考用户态与零 Omni 独立外部 Agent**：
-  - 默认参考用户态 `presets/omni`（`omni@0.1.0`）、16 包版本化模块仓库（`modules/module-repository.json`）与可选独立托管入口（`nofy_agent_runtime::managed::run`）；
-  - [零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)：完全脱离 `presets/omni` 与 `modules/main-agent`，启动 `nofyd` 不传 `--preset-dir` / `--module-dir`、零修改内核 Rust 代码即可接入全部 Agent-Native OS 原语。
+  - 默认参考用户态 `presets/main-agent`（`main-agent@0.2.0`，历史版本 `omni@0.1.0` 已退出活跃预设注册表）、16 包版本化模块仓库（`modules/module-repository.json`）与可选独立托管入口（`nofy_agent_runtime::managed::run`）；
+  - [零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)：完全脱离 `presets/main-agent` 与 `modules/main-agent`，启动 `nofyd` 不传 `--preset-dir` / `--module-dir`、零修改内核 Rust 代码即可接入全部 Agent-Native OS 原语。
 
 ## 静态门禁与实测验证体系
 
@@ -39,6 +39,6 @@
 - **开发者预览（Seed 定位）**：当前预览不包含已发布的前端 Web/桌面控制台，主要通过 CLI、MCP（stdio / Streamable HTTP）、HTTP/SSE API 与嵌入式 Rust SDK 使用；`nofyd dev-proxy` 仅作开发态反向代理，工作区本地 `web/` 不纳入本预览发布。
 - **Linux 优先隔离**：派生进程工具在 Linux 上默认通过 `resource.process_namespace_limits`（user/PID/mount/network namespace + Landlock + seccomp）隔离，**无需 cgroup v2**；cgroup v2 委派仅用于可选的 `resource.process_tree_limits` 整树聚合配额后端。跨平台底座（`nofy-fs`、`nofy-isolation` 等）覆盖 Linux/macOS/Windows 控制面，但 macOS/Windows 的原生工作进程隔离与持久 PTY 尚未实现，按 fail-closed 明确拒绝（见[平台矩阵](architecture/platforms.md)）。
 - **单机常驻微内核**：定位为基于 SQLite WAL 的单机高可靠常驻守护进程，不提供多节点分布式集群调度或多租户权限隔离（访问令牌作用域覆盖整个实例）。
-- **有限内置预设**：`presets/omni` 是当前唯一登记的默认参考用户态；pi、Codex、OpenCode 等完整行为复现预设尚未发布。源码归档只交付声明与普通依赖清单，运行环境（Python、GCC、外部库等）与模型服务由使用者自行准备。
+- **有限内置预设**：`presets/main-agent` 是当前唯一登记的默认参考用户态；pi、Codex、OpenCode 等完整行为复现预设尚未发布。源码归档只交付声明与普通依赖清单，运行环境（Python、GCC、外部库等）与模型服务由使用者自行准备。
 
 [启动指南](getting-started.md) · [开发手册](manual/README.md) · [零 Omni 外部示例](../examples/external-agent/README.md) · [文件说明](../文件说明.md)

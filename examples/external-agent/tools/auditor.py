@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone external Python tool package for the Zero-Omni Config Compliance Auditor.
 
-Completely independent of `modules/workspace/files` and `presets/omni`.
+Completely independent of `modules/workspace/files` and `presets/main-agent`.
 Exposes two FD-confined tools invoked by Nofy `tool.process`:
   1. `inspect_config` (read_only): strict relative-path & O_NOFOLLOW JSON config inspection.
   2. `write_audit_stamp` (non_idempotent): CAS-checked atomic `audit_stamp.json` write +

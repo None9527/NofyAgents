@@ -155,7 +155,7 @@ step "describe kernel" run describe
 expect_field protocol nofy.kernel
 step "read operation schema" build schema --operation release.deploy
 expect_field operation release.deploy
-step "project.create" build project create smoke --preset omni
+step "project.create" build project create smoke --preset main-agent
 expect_field project_id smoke
 step "project.patch" build project patch smoke --ops "@$work/patch-ops.json"
 expect_field inspection.status complete

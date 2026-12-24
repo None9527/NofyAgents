@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from live_eval.daemon import NofyDaemonManager
 from live_eval.client import NofyHttpClient
-from live_eval.omni import deploy_omni_project
+from live_eval.main_agent import deploy_main_agent_project
 from live_eval.report import build_suite_summary
 from live_eval.security import SecretScrubber
 from live_eval.suites import S5_ALLOWED_TOOLS, _business_test_failed, _execute_eval_suite, _match_approval_control, _wait_until_paused_with_blocker, _worker_exchange
@@ -328,7 +328,7 @@ class ProcessEvidence(unittest.TestCase):
             }
             for name, tools, expected in (("confirm-omitted", ["ask_user"], "failed"),
                                           ("confirm-release", list(S5_ALLOWED_TOOLS), "paused")):
-                release = deploy_omni_project(client,project_id=name,system_name=name,
+                release = deploy_main_agent_project(client,project_id=name,system_name=name,
                     base_url="http://127.0.0.1:9/v1",model="unused-by-tool-program",workspace_dir=manager.omni_ws_dir,
                     has_api_key=False,api_key_ref="",allow_private=True,deploy_mode="publish",
                     extra_patch_ops=[native_confirmation],settings_overrides={"command_enabled":False,"allowed_tools":tools})

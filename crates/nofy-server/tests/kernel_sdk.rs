@@ -187,8 +187,8 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(protocol["protocol"], "nofy.kernel");
     let presets = protocol["presets"].as_array().expect("presets array");
     assert!(
-        presets.iter().any(|p| p["id"] == "omni"),
-        "expected omni preset in protocol metadata: {protocol}"
+        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.2.0",
+        "expected exactly one canonical main-agent preset in protocol metadata: {protocol}"
     );
     assert!(protocol["repositories"].is_array());
 
@@ -208,12 +208,12 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
         &server,
         reqwest::Method::POST,
         "/api/v1/schema",
-        json!({ "preset": "omni" }),
+        json!({ "preset": "main-agent" }),
     )
     .await;
     assert_eq!(status, 200, "{preset_schema}");
     assert_eq!(preset_schema["kind"], "preset");
-    assert_eq!(preset_schema["preset"], "omni");
+    assert_eq!(preset_schema["preset"], "main-agent");
     assert!(preset_schema["inspection"].is_object());
 
     // 4. MemoryExtension operates strictly via /api/v1/resources/{inspect,apply}.

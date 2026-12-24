@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
-from live_eval.omni import deploy_omni_project
+from live_eval.main_agent import deploy_main_agent_project
 from live_eval.telemetry import measured_run_stats
 
 
@@ -100,7 +100,7 @@ class PausedAccounting(unittest.TestCase):
                 target = workspace / "approval.txt"
                 target.write_text("before\n")
                 name = "pause-" + uuid4().hex[:8]
-                dep = deploy_omni_project(client, project_id=name, system_name=name, model="controlled-parent",
+                dep = deploy_main_agent_project(client, project_id=name, system_name=name, model="controlled-parent",
                     workspace_dir=workspace, base_url=f"http://127.0.0.1:{relay.server_port}/v1",
                     settings_overrides={"max_concurrency": 4})
                 run = client.expect_ok(client.session_send({"system": name, "release": dep["release"],

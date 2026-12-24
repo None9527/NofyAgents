@@ -584,8 +584,8 @@ class ContractGateTests(unittest.TestCase):
                 f"[workspace]\nmembers = [{members}]\n",
                 encoding="utf-8",
             )
-            (root / "presets/omni").mkdir(parents=True)
-            (root / "presets/omni/README.md").write_text("# Omni\n", encoding="utf-8")
+            (root / "presets/main-agent").mkdir(parents=True)
+            (root / "presets/main-agent/README.md").write_text("# Omni\n", encoding="utf-8")
             (root / "examples/external-agent").mkdir(parents=True)
             (root / "examples/external-agent/README.md").write_text("# External\n", encoding="utf-8")
             (root / "docs/manual").mkdir(parents=True)
@@ -593,7 +593,7 @@ class ContractGateTests(unittest.TestCase):
             core_body = (
                 "# Nofy\n\n"
                 "Protocol `nofy.kernel` rev 1.0: 43 SDK ops / 41 MCP tools / 18 crates.\n"
-                "[`presets/omni`](presets/omni/README.md) · "
+                "[`presets/main-agent`](presets/main-agent/README.md) · "
                 "[External](examples/external-agent/README.md) · "
                 "[CLI](docs/manual/cli.md#usage) · "
                 "[Envelope](nofy://schemas/envelope) · "
@@ -621,7 +621,7 @@ class ContractGateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "docs/manual/cli.md").write_text(
-                "# CLI\n## usage\n```sh\nnofy --toolset build project create coder --preset omni\n```\n",
+                "# CLI\n## usage\n```sh\nnofy --toolset build project create coder --preset main-agent\n```\n",
                 encoding="utf-8",
             )
 

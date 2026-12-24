@@ -19,7 +19,7 @@ import threading
 
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
-from live_eval.omni import normalize_base_url
+from live_eval.main_agent import normalize_base_url
 from live_eval.security import SecretScrubber
 
 ROOT = Path(__file__).resolve().parents[1]

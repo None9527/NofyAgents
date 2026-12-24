@@ -838,7 +838,7 @@ fn base_settings_schema() -> Value {
                     "required_governance":{"type":"array","items":{"type":"object"}}
                 }}
             },
-            "system_name": {"type": "string", "minLength": 1, "default": "omni"}
+            "system_name": {"type": "string", "minLength": 1, "default": "main-agent"}
         }
     })
 }
@@ -926,7 +926,7 @@ fn main() -> Result<()> {
                     "kind": "agent",
                     "definition": {
                         "schema_version": 1,
-                        "name": "omni",
+                        "name": "main-agent",
                         "prompt": reference("omni-prompt"),
                         "model": main_model_ref,
                         "tool_packs": [
@@ -1390,15 +1390,15 @@ fn main() -> Result<()> {
     source.put_json("settings.schema.json", &schema)?;
     source.files.insert(
         "prompt.md".into(),
-        File::text(include_str!("../../../presets/omni/prompt.md")),
+        File::text(include_str!("../../../presets/main-agent/prompt.md")),
     );
     source.files.insert(
         "README.md".into(),
-        File::text(include_str!("../../../presets/omni/README.md")),
+        File::text(include_str!("../../../presets/main-agent/README.md")),
     );
     source.files.insert(
         "文件说明.md".into(),
-        File::text(include_str!("../../../presets/omni/文件说明.md")),
+        File::text(include_str!("../../../presets/main-agent/文件说明.md")),
     );
     source.refresh_manifest()?;
     complete(&source)?;

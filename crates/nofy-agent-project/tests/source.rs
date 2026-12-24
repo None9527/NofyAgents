@@ -343,12 +343,30 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "legacy presets/coding directory must not exist"
     );
     assert!(
-        !root.join("omni/.nofy-module-packages").exists(),
-        "dev repo presets/omni must not check in frozen .nofy-module-packages blobs"
+        !root.join("main-agent/.nofy-module-packages").exists(),
+        "dev repo presets/main-agent must not check in frozen .nofy-module-packages blobs"
     );
     let registry = TemplateRegistry::open(&root).unwrap();
+    assert!(!root.join("omni").exists());
+    let index = registry.list().unwrap();
+    assert_eq!(index["presets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        index["default"],
+        json!({"id":"main-agent","version":"0.2.0"})
+    );
+    assert!(registry.get("omni", Some("0.1.0"), None).is_err());
+    let canonical = registry.get("main-agent", Some("0.2.0"), None).unwrap();
+    let declaration = canonical.json(&canonical.declaration).unwrap();
+    assert_eq!(
+        declaration["system"]["programs"].as_object().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        declaration["system"]["programs"]["main"]["definition"]["name"],
+        "main-agent"
+    );
     let mut source = registry
-        .get("omni", Some("0.1.0"), Some("assistant"))
+        .get("main-agent", Some("0.2.0"), Some("assistant"))
         .unwrap();
     nofy_agent_project::repository::verify_package_sources(&source).unwrap();
     source.settings_json = Some(
@@ -519,7 +537,7 @@ fn fresh_omni_preset() -> Source {
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("omni", Some("0.1.0"), Some("assistant"))
+        .get("main-agent", Some("0.2.0"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {

@@ -22,21 +22,22 @@ REQUIRED_TYPED_OBJECTS = (
 )
 FORBIDDEN_PATHS = (
     ("presets/coding", "retired `coding` preset must not re-enter the repository"),
+    ("presets/omni", "retired Omni source must not coexist with the canonical main-agent preset"),
     (
-        "presets/omni/.nofy-module-packages",
+        "presets/main-agent/.nofy-module-packages",
         "in-repo frozen module package blobs are forbidden; resolve from `modules/` directly and materialize only in dist bundles",
     ),
     (
         "docs/manual/omni-agent.md",
-        "retired Omni manual mirror copy must not exist; link to `presets/omni/README.md` directly",
+        "retired Omni manual mirror copy must not exist; link to `presets/main-agent/README.md` directly",
     ),
     (
         "docs/manual/omni-agent-prompt.md",
-        "retired Omni prompt mirror copy must not exist; link to `presets/omni/prompt.md` directly",
+        "retired Omni prompt mirror copy must not exist; link to `presets/main-agent/prompt.md` directly",
     ),
     (
         "docs/manual/omni-agent-files.md",
-        "retired Omni file-guide mirror copy must not exist; link to `presets/omni/文件说明.md` directly",
+        "retired Omni file-guide mirror copy must not exist; link to `presets/main-agent/文件说明.md` directly",
     ),
 )
 
@@ -339,32 +340,32 @@ def check_max_safe_integers(node, path: str, problems: list[str]) -> None:
 
 
 def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
-    omni_schema_path = root / "presets/omni/settings.schema.json"
+    omni_schema_path = root / "presets/main-agent/settings.schema.json"
     try:
         ensure_regular_no_symlink(omni_schema_path, root)
         omni_schema = json.loads(omni_schema_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        problems.append(f"presets/omni/settings.schema.json: {exc}")
+        problems.append(f"presets/main-agent/settings.schema.json: {exc}")
         return
 
     props = omni_schema.get("properties", {})
     for key in REQUIRED_TYPED_OBJECTS:
         prop = props.get(key)
         if not isinstance(prop, dict):
-            problems.append(f"presets/omni/settings.schema.json: missing property {key!r}")
+            problems.append(f"presets/main-agent/settings.schema.json: missing property {key!r}")
             continue
         if prop.get("type") != "object":
-            problems.append(f"presets/omni/settings.schema.json: property {key!r} must have type 'object'")
+            problems.append(f"presets/main-agent/settings.schema.json: property {key!r} must have type 'object'")
         nested = prop.get("properties")
         if not isinstance(nested, dict) or not nested:
             problems.append(
-                f"presets/omni/settings.schema.json: property {key!r} must define nested 'properties' (not bare object)"
+                f"presets/main-agent/settings.schema.json: property {key!r} must define nested 'properties' (not bare object)"
             )
 
-    check_max_safe_integers(omni_schema, "presets/omni/settings.schema.json", problems)
+    check_max_safe_integers(omni_schema, "presets/main-agent/settings.schema.json", problems)
 
     # Check dead coordination.tools wire stays removed from Omni main-tools.
-    omni_preset_path = root / "presets/omni/preset.json"
+    omni_preset_path = root / "presets/main-agent/preset.json"
     try:
         omni_preset = json.loads(omni_preset_path.read_text(encoding="utf-8"))
         for mod in omni_preset.get("system", {}).get("modules", []):
@@ -372,10 +373,10 @@ def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
             if body.get("reference", {}).get("$module") == "main-tools":
                 if "tasks" in body.get("dependencies", {}) or "tasks" in body.get("config", {}).get("packs", []):
                     problems.append(
-                        "presets/omni/preset.json: main-tools still wires dead coordination.tools ('tasks')"
+                        "presets/main-agent/preset.json: main-tools still wires dead coordination.tools ('tasks')"
                     )
     except (OSError, ValueError) as exc:
-        problems.append(f"presets/omni/preset.json: {exc}")
+        problems.append(f"presets/main-agent/preset.json: {exc}")
 
 
 def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
@@ -390,6 +391,12 @@ def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
             ensure_regular_no_symlink(index_path, root)
             index = json.loads(index_path.read_text(encoding="utf-8"))
             presets = index.get("presets", [])
+            coordinate = {"id": "main-agent", "version": "0.2.0"}
+            ref = presets[0] if isinstance(presets, list) and len(presets) == 1 else {}
+            if (index.get("format") != "nofy.preset-registry/v1" or index.get("default") != coordinate
+                    or not isinstance(ref, dict) or any(ref.get(k) != v for k,v in coordinate.items())
+                    or ref.get("path") != "main-agent" or ref.get("status") != "source-template"):
+                problems.append("presets/index.json: expected exactly one canonical main-agent@0.2.0 source template")
             if isinstance(presets, list):
                 for entry in presets:
                     if isinstance(entry, dict) and entry.get("id") == "coding":
@@ -440,14 +447,14 @@ def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     problems: list[str] = []
     verify_forbidden_artifacts(root, problems)
     catalog = load_module_repository(root, problems)
-    omni_imports = verify_preset_module_imports(root, "presets/omni", catalog, problems)
-    omni_files = verify_source_files_sync(root, "presets/omni", problems)
+    omni_imports = verify_preset_module_imports(root, "presets/main-agent", catalog, problems)
+    omni_files = verify_source_files_sync(root, "presets/main-agent", problems)
     verify_schemas_and_wiring(root, problems)
     examples = verify_embedded_model_examples(root, problems)
     summary = {
         "repository_packages": len(catalog),
-        "omni_module_imports": omni_imports,
-        "omni_source_files": omni_files,
+        "main_agent_module_imports": omni_imports,
+        "main_agent_source_files": omni_files,
         "embedded_model_examples": examples,
     }
     return problems, summary
@@ -461,8 +468,8 @@ def main() -> int:
         return 1
     print(
         f"module sync: {summary['repository_packages']} repository packages, "
-        f"{summary['omni_module_imports']} omni module imports resolved, "
-        f"{summary['omni_source_files']} omni source files verified, "
+        f"{summary['main_agent_module_imports']} main-agent module imports resolved, "
+        f"{summary['main_agent_source_files']} main-agent source files verified, "
         f"{summary['embedded_model_examples']} embedded model examples verified"
     )
     return 0

@@ -1,4 +1,4 @@
-# Omni Agent source distribution
+# Nofy Agent source distribution
 
 This offline assembler packages existing binaries and explicitly declared source packages. It does not compile or replace the Nofy kernel, install software, configure security, start services, or contact a network.
 
@@ -10,28 +10,28 @@ From the repository root, with Python 3.10 or newer:
 python3 scripts/package-main-agent.py \
   --repo . \
   --cli /path/to/compiled/nofy \
-  --host /path/to/compiled/nofy-agent-host \
+  --host /path/to/compiled/nofyd \
   --kernel-version 0.1.0 \
   --platform linux-x86_64-gnu \
-  --output /existing/parent/nofy-main-agent-0.2.0
-python3 scripts/package-main-agent.py --check /existing/parent/nofy-main-agent-0.2.0
+  --output /existing/parent/nofy-main-agent-0.3.0
+python3 scripts/package-main-agent.py --check /existing/parent/nofy-main-agent-0.3.0
 ```
 
 On Windows, supply Windows binaries and a platform such as windows-x86_64; filenames receive .exe. On macOS use a macos- target. The script works from explicit paths and never guesses target compatibility. Platform and kernel version are operator declarations, not binary inspection results. A successful checksum check does not prove native Windows/macOS isolation, clean-machine installation, architecture compatibility, dependency availability, or runtime readiness. The selected kernel binaries must already implement the required runtime. Shared library dependencies are not collected automatically.
 
 ## Inventory
 
-- bin/nofy and bin/nofy-agent-host (or their .exe equivalents).
+- bin/nofy and bin/nofyd (or their .exe equivalents).
 - LICENSE and THIRD-PARTY-NOTICES, copied explicitly from the repository.
 - modules/module-repository.json and every referenced package's source-files.json allowlist.
-- presets/omni from its source-files.json allowlist.
-- A minimal presets/index.json with Omni 0.1.0 as the default project preset.
+- presets/main-agent from its source-files.json allowlist.
+- A minimal presets/index.json with main-agent@0.2.0 as the only default project preset. Version 0.2.0 distributions with the old Omni registry remain verifiable but are not emitted by the new assembler.
 - inventory.json recording distribution version, declared kernel version/target, package identities and files.
 - SHA256SUMS.json recording each payload's SHA256, byte size and executable flag, including inventory.json.
 
-The host handles loader worker entry points itself and passes its own current_exe as the loader helper (crates/nofy-agent-host/src/main.rs). A separate worker executable is not required by that entry point. Runtime-image building/signing utilities are not required for this source distribution.
+The host handles loader worker entry points itself and passes its own current_exe as the loader helper (crates/nofy-server/src/main.rs). A separate worker executable is not required by that entry point. Runtime-image building/signing utilities are not required for this source distribution.
 
-The bundle carries source declarations. Keep access tokens, provider credentials, private state and runtime databases outside the distribution. Configure the model, workspace resources and SDK connection as needed. [Omni Agent setup](../../presets/omni/README.md)
+The bundle carries source declarations. Keep access tokens, provider credentials, private state and runtime databases outside the distribution. Configure the model, workspace resources and SDK connection as needed. [Nofy Agent setup](../../presets/main-agent/README.md)
 
 Only declared source files are copied, never entire trees. Dotfiles, credentials.json, state/runs, ref, node_modules, .git, target, build and dist are rejected in declared paths. The sole dot-directory exception is an explicitly declared .nofy-module-packages/ followed by a 64-lowercase-hex .json filename, used for frozen package artifacts. Path escapes, noncanonical paths and symlink/junction inputs are refused. These checks are not a general secret scanner: maintainers must review all declared source contents before shipping. License notices must also be reviewed for the actual supplied binaries.
 

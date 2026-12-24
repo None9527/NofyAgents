@@ -358,7 +358,7 @@ fn omni_source(
     store
         .synchronize("nofy", &repo.revision, packages, revision)
         .unwrap();
-    let mut source = templates().get("omni", Some("0.1.0"), None).unwrap();
+    let mut source = templates().get("main-agent", Some("0.2.0"), None).unwrap();
     assert_eq!(imports(&source).unwrap().len(), 13);
     verify_package_sources(&source).unwrap();
     assert!(
@@ -496,7 +496,7 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
     );
     assert!(build(&tampered, &kinds).is_err());
     let mut provider = templates()
-        .get("omni", Some("0.1.0"), Some("assistant"))
+        .get("main-agent", Some("0.2.0"), Some("assistant"))
         .unwrap();
     let configure_op: PatchOp = serde_json::from_value(json!({
         "op": "configure",

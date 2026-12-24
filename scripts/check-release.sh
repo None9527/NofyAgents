@@ -8,6 +8,13 @@ cargo fmt --all --check
 python3 scripts/verify-format-blindspots.py
 python3 scripts/verify-sqlite-journal.py
 python3 scripts/verify-module-sync.py
+# The single active product declaration is generated, not a parallel hand-maintained template.
+preset_tmp="$(mktemp -d)"
+trap 'rm -r -- "$preset_tmp"' EXIT
+cargo run --locked -p nofy-agent-project --example main_agent_preset -- "$preset_tmp/source"
+diff -r presets/main-agent "$preset_tmp/source"
+rm -r -- "$preset_tmp"
+trap - EXIT
 cargo check --workspace --all-features --all-targets --locked
 # Build the standalone sandbox daemon (`nofy-proc-daemon`), resident server (`nofyd`), and CLI
 # before integration tests and contract verification run.

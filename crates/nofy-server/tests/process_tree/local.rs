@@ -1,6 +1,6 @@
 //! Actual user-installed Python modules and GCC, without dependency images.
 #![allow(clippy::disallowed_methods)] // test fixture processes are killed or waited on by the test that spawns them
-use super::command::{approve, module, post, request, submit};
+use super::command::{approve, module, post, request, submit_for_system};
 use super::*;
 
 fn environment(dependency: &Path) -> Value {
@@ -17,7 +17,7 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
         .unwrap();
     let mut source = nofy_agent_project::TemplateRegistry::open(&presets)
         .unwrap()
-        .get("omni", Some("0.1.0"), None)
+        .get("main-agent", Some("0.2.0"), None)
         .unwrap();
     let mut allowed_tools =
         source.json("settings.schema.json").unwrap()["properties"]["allowed_tools"]["default"]
@@ -96,11 +96,15 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
     system
 }
 
+async fn submit(base: &str, release: &Value, id: &str, input: Value) -> Value {
+    submit_for_system(base, "main-agent", release, id, input).await
+}
+
 async fn tool_run(base: &str, release: &Value, id: &str, program: &str) -> Value {
     post(
         base,
         "/runs",
-        json!({"run_id":id,"thread_id":id,"system":"omni","release":release,"program":program}),
+        json!({"run_id":id,"thread_id":id,"system":"main-agent","release":release,"program":program}),
     )
     .await;
     settled(base, id).await
@@ -198,7 +202,7 @@ async fn run(work: &Path, config: Config) {
     let (status, imported) = publish_as(&base, package, ADMIN).await;
     assert_eq!(status, 200, "{imported}");
     let release = imported["release"].clone();
-    let apply = json!({"mode":"activate","idempotency_key":"local-activate","system":"omni","source":{"release":release}});
+    let apply = json!({"mode":"activate","idempotency_key":"local-activate","system":"main-agent","source":{"release":release}});
     let activated = post(&base, "/releases/deploy", apply.clone()).await;
     assert_eq!(post(&base, "/releases/deploy", apply).await, activated);
     let mut records = BTreeMap::new();
@@ -327,7 +331,7 @@ print(json.dumps(checks))
         reqwest::Method::POST,
         "/runs",
         json!({"run_id":"local-missing-env","thread_id":"local-missing-env",
-        "system":"omni","release":release,"program":"single-check"}),
+        "system":"main-agent","release":release,"program":"single-check"}),
     )
     .await;
     assert!(status >= 400, "{unavailable}");
@@ -383,7 +387,7 @@ print(json.dumps(checks))
     post(
         cli_base,
         "/runs",
-        json!({"run_id":"local-effect-once","thread_id":"local-effect-once","system":"omni",
+        json!({"run_id":"local-effect-once","thread_id":"local-effect-once","system":"main-agent",
         "release":release,"program":"command-check","parameters":once_args}),
     )
     .await;

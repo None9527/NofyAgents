@@ -19,7 +19,7 @@ import time
 
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager, find_state_dir_processes
-from live_eval.omni import normalize_base_url
+from live_eval.main_agent import normalize_base_url
 from live_eval.security import SecretScrubber
 from live_eval import controlled_topology as control, structured_coding, topology_fixtures, topology_plan
 

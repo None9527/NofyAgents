@@ -27,7 +27,7 @@ Nofy 将问题彻底切分为**不可变微内核（Immutable Microkernel）**�
 
 ## 架构总览：内核守边界，用户态靠门禁生长
 
-Nofy 在代码与依赖层面强制隔离**不可变 Rust 微内核**（`crates/*/src/` 零 `omni` 硬编码、零宏耦合）与**声明式用户态**（[`presets/omni`](presets/omni/README.md) 只是挂载在微内核之上的默认参考用户态）。如需直观验证“内核不依赖 Omni、不改一行 Rust 内核代码即可接入独立 Agent”，请参阅完全脱离 `presets/omni` 与 `modules/main-agent`、且不传 `--preset-dir`/`--module-dir` 的[零 Omni 外部第三方 Agent 示例](examples/external-agent/README.md)。
+Nofy 在代码与依赖层面强制隔离**不可变 Rust 微内核**（`crates/*/src/` 零 `omni` 硬编码、零宏耦合）与**声明式用户态**（[`presets/main-agent`](presets/main-agent/README.md) 只是挂载在微内核之上的默认参考用户态）。如需直观验证“内核不依赖官方 Agent、不改一行 Rust 内核代码即可接入独立 Agent”，请参阅完全脱离 `presets/main-agent` 与 `modules/main-agent`、且不传 `--preset-dir`/`--module-dir` 的[独立外部第三方 Agent 示例](examples/external-agent/README.md)。
 
 ```mermaid
 flowchart TB
@@ -52,7 +52,7 @@ flowchart TB
   end
 
   subgraph Userland["可生长声明式用户态 (经 patch -> eval -> promote 演进)"]
-    OMNI["参考用户态 (presets/omni)"]
+    MAIN_AGENT["参考用户态 (presets/main-agent)"]
     MODS["声明式模块包 (workspace-files / workspace-command / memory / compaction)"]
     MODELS["多协议模型接入 (OpenAI Chat & Responses / Anthropic / 本地 Qwen, vLLM, sglang)"]
   end
@@ -68,7 +68,7 @@ flowchart TB
   RT --> NET
   EVAL --> PROC
   Kernel -. "加载与治理" .-> Userland
-  OMNI -. "通过系统调用自演进" .-> ABI
+  MAIN_AGENT -. "通过系统调用自演进" .-> ABI
 ```
 
 ---
@@ -133,8 +133,8 @@ chmod 600 /tmp/nofy-access.json
 ### 2. 三步构建、发布并运行用户态 Agent
 
 ```sh
-# 基于参考用户态 omni 创建声明式工程、打补丁并发布激活
-nofy --toolset build project create coder --preset omni
+# 基于官方 Nofy Agent 创建声明式工程、打补丁并发布激活
+nofy --toolset build project create coder --preset main-agent
 nofy --toolset build project patch coder --ops @ops.json
 nofy --toolset build release check --mode plan --source '{"project_id":"coder"}'
 nofy --toolset build release deploy --mode activate --source '{"project_id":"coder"}'
@@ -174,7 +174,7 @@ Nofy 的每一条原语都有静态棘轮、确定性沙盒回放基准与 8 维
 | **工作区与二进制边界** | `scripts/verify-framework-boundaries.py` | **18 个 Rust 包**五层单向 DAG、**3 个二进制**（`nofyd` / `nofy-proc-daemon` / `nofy`）；`crates/*/src/` 零 `omni` 耦合 |
 | **零 panic 生产棘轮** | `scripts/verify-lint-ratchets.py` | 全仓 `panic = "abort"`，静态锁死 **`0 / 0 / 0 / 0 / 0`**（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0` |
 | **契约与工具 Schema 门禁** | `scripts/verify-contract.py` | 43 SDK / 41 MCP / 45 路由 / 21 错误码双向闭合、MCP 字节预算棘轮、**53 个**工具 `input_schema` 严禁 `required+nullable`（根绝 XML 工具解析死锁），以及活跃文档契约一致性与零断链门禁（Gate 6） |
-| **零 Omni 外部 Agent 实证** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | 零修改内核 Rust、启动 `nofyd` 不传 `--preset-dir`/`--module-dir` 接入独立第三方 Agent，端到端实证 `PolicyFloor`、`SIGKILL` 恢复、共享预算、`eval.run`/`gate.promote` 与 MCP 互通 |
+| **独立外部 Agent 实证** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | 零修改内核 Rust、启动 `nofyd` 不传 `--preset-dir`/`--module-dir` 接入独立第三方 Agent，端到端实证 `PolicyFloor`、`SIGKILL` 恢复、共享预算、`eval.run`/`gate.promote` 与 MCP 互通 |
 | **PR 确定性沙盒门禁（L1–L4）** | `NOFY_REQUIRE_SANDBOX=1 python3 scripts/run-benchmarks.py --mode replay` | 冻结 L1–L4 套件与夹具（[`benchmarks/baselines/omni.json`](benchmarks/baselines/omni.json)），真实 `nofy-proc-daemon` 沙盒验证、零预算误差、`<= 8 KiB` 诊断 |
 | **8 维度真机 LLM 评测（S1–S8）** | `python3 scripts/run-live-eval.py --base-url ... --model ... --suites all` | 8 维度真机评测体系（[`benchmarks/live/文件说明.md`](benchmarks/live/文件说明.md)）：流式/工具、L1 沙盒与 `readonly_paths` 防篡改、L2 压缩/`steer`/`branch`、L3 多代理并行、L4 RSI 配对 A/B 晋升与自动回滚、真 `SIGKILL` PTY 存活 + 审批幂等恢复与不确定副作用 4 路对账、跨会话记忆与 CLI/MCP/HTTP/SSE 同构、Prompt Injection / SSRF / Rhai / MiniJinja 安全探针 |
 
@@ -209,7 +209,7 @@ Nofy 处于可用的**开发者预览阶段**，刻意保持 **Seed（最小种�
 
 - [快速上手（中文）](docs/getting-started.md) · [Getting Started (English)](docs/getting-started.en.md)
 - [CLI / MCP 总手册](docs/manual/README.md) · [CLI 参考](docs/manual/cli.md) · [MCP 接入指南](docs/manual/mcp.md)
-- [模块接入](docs/manual/modules.md) · [会话与分支](docs/manual/sessions.md) · [参考用户态（`presets/omni`）](presets/omni/README.md) · [零 Omni 外部第三方 Agent 示例](examples/external-agent/README.md)
+- [模块接入](docs/manual/modules.md) · [会话与分支](docs/manual/sessions.md) · [参考用户态（`presets/main-agent`）](presets/main-agent/README.md) · [独立外部第三方 Agent 示例](examples/external-agent/README.md)
 - [冻结 L1–L4 基准套件](benchmarks/文件说明.md) · [真机 LLM S1–S8 评测集](benchmarks/live/文件说明.md)
 - [源码与目录说明](文件说明.md) · [当前版本范围](docs/release-notes.md)
 

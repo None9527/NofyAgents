@@ -707,7 +707,7 @@ def verify_single_track(root: Path, contract: dict, problems: list[str]) -> None
                         )
 
     # Check Omni preset uses single `tool.kernel_sdk` and zero legacy SDK/task factories.
-    omni_preset = root / "presets/omni/preset.json"
+    omni_preset = root / "presets/main-agent/preset.json"
     if omni_preset.is_file():
         raw = omni_preset.read_text(encoding="utf-8")
         for banned in (
@@ -718,7 +718,7 @@ def verify_single_track(root: Path, contract: dict, problems: list[str]) -> None
             "binding.agent_tasks",
         ):
             if banned in raw:
-                problems.append(f"single-track: presets/omni/preset.json still references `{banned}`")
+                problems.append(f"single-track: presets/main-agent/preset.json still references `{banned}`")
 
 
 def _resolve_local_ref(ref: str, root_schema: dict) -> object | None:

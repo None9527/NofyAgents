@@ -3,7 +3,7 @@
 //!
 //! Every test exercises the production `nofyd` process over real HTTP APIs,
 //! real SQLite WAL cold restarts, and real `SIGKILL` (`kill -9`) — with zero
-//! test backdoors in production code and zero dependency on `presets/omni`.
+//! test backdoors in production code and zero dependency on `presets/main-agent`.
 
 use axum::{Json, Router, routing::post as route_post};
 use futures::stream;

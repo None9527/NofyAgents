@@ -39,9 +39,9 @@ from live_eval.daemon import (
     find_state_dir_processes,
     force_kill_state_dir_processes,
 )
-from live_eval.omni import (
-    build_omni_settings,
-    deploy_omni_project,
+from live_eval.main_agent import (
+    build_main_agent_settings,
+    deploy_main_agent_project,
     is_loopback_url,
     is_non_loopback_private_url,
     normalize_base_url,
@@ -854,7 +854,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertFalse(is_non_loopback_private_url("http://127.0.0.1:30000/v1/"))
         self.assertTrue(is_non_loopback_private_url("http://192.168.1.50:8000/v1/"))
 
-        settings = build_omni_settings(
+        settings = build_main_agent_settings(
             system_name="omni-live",
             base_url="http://127.0.0.1:30000/v1",
             model="qwen4-35b-a3b",
@@ -863,9 +863,9 @@ class TestOmniConfigBuilder(unittest.TestCase):
         conn = settings["connection"]
         self.assertEqual(conn["base_url"], "http://127.0.0.1:30000/v1/")
         self.assertTrue(conn["allow_insecure_http"])
-        # Omitted by default so presets/omni preserves strict SSRF default (false).
+        # Omitted by default so presets/main-agent preserves strict SSRF default (false).
         self.assertNotIn("allow_private_networks", conn)
-        # Omitted by default so presets/omni applies default model_retry (max_attempts=3).
+        # Omitted by default so presets/main-agent applies default model_retry (max_attempts=3).
         self.assertNotIn("model_retry", settings)
         self.assertEqual(settings["command_isolation"], "namespace")
         self.assertEqual(settings["workspace_environment"]["executable"], "/usr/bin/python3")
@@ -875,7 +875,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertEqual(conn["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
 
         # Explicit opt-in / opt-out for connection.allow_private_networks & model_retry & command_environment.
-        priv_on = build_omni_settings(
+        priv_on = build_main_agent_settings(
             system_name="omni-priv-on",
             base_url="https://192.168.1.10/v1",
             model="qwen4-35b-a3b",
@@ -887,7 +887,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertIs(priv_on["connection"]["allow_private_networks"], True)
         self.assertEqual(priv_on["model_retry"]["max_attempts"], 2)
 
-        priv_off = build_omni_settings(
+        priv_off = build_main_agent_settings(
             system_name="omni-priv-off",
             base_url="https://192.168.1.10/v1",
             model="qwen4-35b-a3b",
@@ -897,7 +897,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         )
         self.assertIs(priv_off["connection"]["allow_private_networks"], False)
 
-        compact = build_omni_settings(
+        compact = build_main_agent_settings(
             system_name="omni-compact",
             base_url="http://127.0.0.1:30000/v1",
             model="qwen4-35b-a3b",
@@ -910,7 +910,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_output_tokens"], 16384)
         self.assertEqual(compact["connection"]["endpoint_limits"]["qwen4-35b-a3b"]["max_input_tokens"], 262144)
 
-        cloud = build_omni_settings(
+        cloud = build_main_agent_settings(
             system_name="omni-cloud",
             base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
             model="qwen-plus",
@@ -921,7 +921,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertNotIn("allow_insecure_http", cloud["connection"])
         self.assertEqual(cloud["connection"]["api_key_ref"], "LIVE_MODEL_KEY")
 
-    def test_deploy_omni_project_preserves_effect_approval_and_uses_native_private_opt_in(self) -> None:
+    def test_deploy_main_agent_project_preserves_effect_approval_and_uses_native_private_opt_in(self) -> None:
         recorded: list[tuple[str, str, dict[str, object]]] = []
         secret = "deploy-test-token-777"
 
@@ -954,7 +954,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         t.start()
         try:
             client = NofyHttpClient(f"http://127.0.0.1:{port}", secret)
-            res = deploy_omni_project(
+            res = deploy_main_agent_project(
                 client,
                 project_id="priv-proj",
                 system_name="priv-sys",

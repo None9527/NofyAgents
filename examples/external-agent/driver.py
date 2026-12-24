@@ -3,7 +3,7 @@
 
 Proves that Nofy's immutable Rust microkernel (`nofyd` + `nofy-proc-daemon` + `nofy`)
 delivers all 6 Agent-Native OS capabilities to an independent third-party agent:
-  - Zero `presets/omni` dependency
+  - Zero `presets/main-agent` dependency
   - Zero `modules/main-agent` / `modules/workspace/files` dependency
   - Zero Rust kernel changes
   - Launches `nofyd` WITHOUT `--preset-dir` and WITHOUT `--module-dir`
@@ -1721,7 +1721,7 @@ def run_all_checks(
         omni_probe_resp = client.request(
             "POST",
             "/api/v1/projects",
-            payload={"project_id": "omni-should-not-exist", "preset": "omni"},
+            payload={"project_id": "omni-should-not-exist", "preset": "main-agent"},
         )
         no_preset_flag = "--preset-dir" not in daemon.last_launch_argv
         no_module_flag = "--module-dir" not in daemon.last_launch_argv

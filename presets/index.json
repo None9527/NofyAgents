@@ -1,13 +1,16 @@
 {
   "format": "nofy.preset-registry/v1",
-  "default": {"id": "omni", "version": "0.1.0"},
+  "default": {
+    "id": "main-agent",
+    "version": "0.2.0"
+  },
   "presets": [
     {
-      "id": "omni",
-      "version": "0.1.0",
-      "path": "omni",
+      "id": "main-agent",
+      "version": "0.2.0",
+      "path": "main-agent",
       "status": "source-template",
-      "description": "Omni Agent with collaboration, scoped SDK discovery and optional workspace tools."
+      "description": "Nofy Agent, the single official userland Agent with collaboration, scoped SDK discovery and optional workspace tools."
     }
   ]
 }

@@ -1,12 +1,12 @@
-# Omni 内核编排架构
+# Nofy Agent 编排架构
 
-Omni 持有用户目标，决定把工作直接做完、委派子 Agent，还是运行 Workflow。Host 进程内提供统一的任务查询和控制，内核持久化执行身份、状态、权限和回执。Workflow 在自己的 DAG 内推进节点，子 Agent 在自己的模型循环内完成目标。Omni 依据结果决定下一步，并负责验证和交付。
+Nofy Agent 持有用户目标，决定把工作直接做完、委派子 Agent，还是运行 Workflow。Host 进程内提供统一的任务查询和控制，内核持久化执行身份、状态、权限和回执。Workflow 在自己的 DAG 内推进节点，子 Agent 在自己的模型循环内完成目标。Nofy Agent 依据结果决定下一步，并负责验证和交付。
 
 ## 当前实现
 
 | 入口 | 已接入的行为 |
 | --- | --- |
-| `work.targets`、`work.start` | 已发布的 Omni 工具模块以 `background_targets` 声明允许的 Agent 和 Workflow。准入冻结精确的 release 与 program，并在现有托管队列事务内将独立运行登记给会话。 |
+| `work.targets`、`work.start` | 已发布的 Nofy Agent 工具模块以 `background_targets` 声明允许的 Agent 和 Workflow。准入冻结精确的 release 与 program，并在现有托管队列事务内将独立运行登记给会话。 |
 | `work.list`、`work.inspect` | Supervisor 从持久记录生成根、子运行、Workflow 节点及阻塞。会话查询返回各回合和该会话拥有的后台根。运行树查询返回指定根的节点。 |
 | `work.wait` | 从同作用域的持久水位读取变化。状态、审批、停车和管理回执在原提交事务写入变化日志。分页和等待均有上限。 |
 | `work.control` | 依据工作身份与版本登记原生控制。运行目标支持取消、恢复和带票据的模型重试，人工节点接受有执行权限的操作者回复。 |
@@ -16,7 +16,7 @@ Omni 持有用户目标，决定把工作直接做完、委派子 Agent，还是
 
 ```mermaid
 flowchart TD
-    U[用户目标] --> O[Omni · programs.main]
+    U[用户目标] --> O[Nofy Agent · programs.main]
     O --> S[内部 SDK · 发现、查询、启动、等待、控制]
     S --> V[运行树视图]
     S --> K[Supervisor · 授权、准入、持久控制]
@@ -37,7 +37,7 @@ flowchart TD
 | --- | --- | --- |
 | 一套任务视图 | 在 Supervisor 聚合根运行、后代记录、任务意图、Workflow 节点及阻塞回执。首版从现有持久记录读取，按稳定键分页。 | `run.inspect` 已返回根、后代和停车状态，`RunLineage` 提供根与父身份。 [运行查询](../../../crates/nofy-agent-host/src/api/runs.rs) · [事件身份](../../../crates/nofy-agent-runtime/src/events.rs) |
 | 两类执行器 | 子 Agent 走已有任务作用域及可恢复派发，Workflow 走编译后的图及节点检查点。挂起、取消和恢复分派到持有该执行身份的控制器。 | 子任务已有 `spawn/poll/wait/cancel/list`，Workflow 已产生控制节点记录，Agent 节点已有子调用链。 [子任务工具](../../../crates/nofy-agent-runtime/src/tasks/declarative.rs) · [Workflow 节点](../../../crates/nofy-agent-runtime/src/workflow/graph/tree.rs) · [Agent 节点](../../../crates/nofy-agent-runtime/src/workflow/graph/node.rs) |
-| 一份操作契约 | Omni 通过进程内 SDK 调用同一套用例。CLI、MCP 从共享操作目录获取 Schema 和可见操作，按调用身份实施授权。 | SDK 已有 `OperationView` 和运行工具集，控制已使用持久命令与回执。 [工具集](../../../crates/nofy-agent-client/src/toolset.rs) · [控制命令](../../../crates/nofy-agent-runtime/src/supervisor/jobs/managed.rs) |
+| 一份操作契约 | Nofy Agent 通过进程内 SDK 调用同一套用例。CLI、MCP 从共享操作目录获取 Schema 和可见操作，按调用身份实施授权。 | SDK 已有 `OperationView` 和运行工具集，控制已使用持久命令与回执。 [工具集](../../../crates/nofy-agent-client/src/toolset.rs) · [控制命令](../../../crates/nofy-agent-runtime/src/supervisor/jobs/managed.rs) |
 
 ## 身份与所有权
 
@@ -81,10 +81,10 @@ flowchart TD
 
 ## 一次协调回合
 
-1. Omni 读用户目标及当前 `work.list`。现有任务能复用时先读取它的结果与版本，再从 `work.targets` 选取仍需启动的目标。
-2. 独立的开放式判断交给子 Agent，数据依赖明确的多步执行交给 Workflow。Omni 可以并行提交相互独立的工作，准入由内核按作用域、预算和并发容量执行。具体 DAG 就绪判定留在 Workflow 执行器。
+1. Nofy Agent 读用户目标及当前 `work.list`。现有任务能复用时先读取它的结果与版本，再从 `work.targets` 选取仍需启动的目标。
+2. 独立的开放式判断交给子 Agent，数据依赖明确的多步执行交给 Workflow。Nofy Agent 可以并行提交相互独立的工作，准入由内核按作用域、预算和并发容量执行。具体 DAG 就绪判定留在 Workflow 执行器。
 3. 遇到阻塞时用 `work.inspect` 取原始回执。等待审批时把正确的审批目标交给授权方。未知外部效果进入既有对账流程，结算后才从恢复票据决定下一步。
-4. 有可用进展时由 `work.wait` 返回变化，Omni 继续核验。等待超时保留当前工作。会话后台任务可以跨回合继续，当前回合只汇合本次调用内的临时任务。
+4. 有可用进展时由 `work.wait` 返回变化，Nofy Agent 继续核验。等待超时保留当前工作。会话后台任务可以跨回合继续，当前回合只汇合本次调用内的临时任务。
 
 ## 一致性与权限
 
@@ -100,16 +100,16 @@ flowchart TD
 flowchart LR
     A[任务身份与只读投影] --> B[进程内 SDK 查询与等待]
     A --> C[启动及控制适配]
-    B --> D[Omni 混合编排验收]
+    B --> D[Nofy Agent 混合编排验收]
     C --> D
     D --> E[CLI 与 MCP 契约一致性]
 ```
 
 | 里程碑 | 验收 |
 | --- | --- |
-| 1 · 感知 | 一个 Omni 根运行下展示子 Agent、Workflow、节点及审批目标。重启后用作用域重新查询，状态和执行身份吻合。一次上下文压缩后复查成功。 |
+| 1 · 感知 | 一个 Nofy Agent 根运行下展示子 Agent、Workflow、节点及审批目标。重启后用作用域重新查询，状态和执行身份吻合。一次上下文压缩后复查成功。 |
 | 2 · 管理 | 重复启动只产生一次派发。验证等待超时、取消受理及结算、审批恢复、陈旧控制和未决效果对账。验证隔离分支无法控制其他运行。 |
-| 3 · 调度 | 本机 NInfer Qwen 27B 只接收目标和操作授权，自行发现并并行启动已授权的子 Agent 和 Workflow。验证 Workflow 调用子 Agent，子 Agent 发起获准 Workflow，Omni 发现阻塞、续跑并交付。用任务树、审批、预算和最终产物的真实回执验收。 |
+| 3 · 调度 | 本机 NInfer Qwen 27B 只接收目标和操作授权，自行发现并并行启动已授权的子 Agent 和 Workflow。验证 Workflow 调用子 Agent，子 Agent 发起获准 Workflow，Nofy Agent 发现阻塞、续跑并交付。用任务树、审批、预算和最终产物的真实回执验收。 |
 | 4 · 接口一致 | 同一授权下，内部 SDK、CLI 和 MCP 的工具可见性、Schema、状态和命令回执吻合。MCP 继续作为外部访问入口。 |
 
 实施顺序为 `C → A → X`。先确认任务身份及权威状态来源，再把查询和控制接入 Supervisor，最后在真机做混合调度及恢复验收。

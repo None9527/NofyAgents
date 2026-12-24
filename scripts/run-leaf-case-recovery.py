@@ -16,7 +16,7 @@ import subprocess
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.security import SecretScrubber
-from live_eval.omni import DEFAULT_PROCESS_ENV
+from live_eval.main_agent import DEFAULT_PROCESS_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
 
