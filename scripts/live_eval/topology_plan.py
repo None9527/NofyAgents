@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 
 from . import controlled_topology as control
 
@@ -33,12 +35,33 @@ def select_cases(cases, ids):
     return [by_id[cid] for cid in ids]
 
 
-def artifact(out, name):
+def read_artifact(out, name):
     path = out / name
     if path.is_symlink() or not path.is_file():
         raise ValueError("prepared artifact missing or unsafe")
-    payload = path.read_bytes()
-    return {"file": name, "sha256": hashlib.sha256(payload).hexdigest()}, json.loads(payload)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("prepared artifact is not a regular file")
+        payload = stream.read(32 * 1024 * 1024 + 1)
+        if len(payload) > 32 * 1024 * 1024:
+            raise ValueError("prepared artifact exceeds bound")
+        return payload
+
+
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate prepared JSON object member")
+        value[key] = item
+    return value
+
+
+def artifact(out, name):
+    payload = read_artifact(out, name)
+    return ({"file": name, "sha256": hashlib.sha256(payload).hexdigest()},
+            json.loads(payload, object_pairs_hook=unique_object))
 
 
 def prepare(out, report, train, holds, write_json):

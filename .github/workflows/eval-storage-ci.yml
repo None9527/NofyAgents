@@ -11,6 +11,12 @@ on:
       - "crates/nofy-protocol/**"
       - "crates/nofy-agent-project/**"
       - "presets/omni/**"
+      - "scripts/live_eval/**"
+      - "scripts/run-rsi-live.py"
+      - "scripts/run-topology-live.py"
+      - "scripts/run-topology-prepared.py"
+      - "scripts/tests/test_controlled_topology.py"
+      - "scripts/tests/test_topology_native.py"
       - "Cargo.lock"
       - ".github/workflows/eval-storage-ci.yml"
   pull_request:
@@ -22,6 +28,12 @@ on:
       - "crates/nofy-protocol/**"
       - "crates/nofy-agent-project/**"
       - "presets/omni/**"
+      - "scripts/live_eval/**"
+      - "scripts/run-rsi-live.py"
+      - "scripts/run-topology-live.py"
+      - "scripts/run-topology-prepared.py"
+      - "scripts/tests/test_controlled_topology.py"
+      - "scripts/tests/test_topology_native.py"
       - "Cargo.lock"
       - ".github/workflows/eval-storage-ci.yml"
 
@@ -120,6 +132,11 @@ jobs:
         run: cargo build --locked -p nofy-server -p nofy-cli -p nofy-sandbox
       - name: Verify no duplicate independent leaf effects across owned nofyd SIGKILL
         run: python3 scripts/run-leaf-case-recovery.py --nofyd-bin target/debug/nofyd --nofy-bin target/debug/nofy --out "$RUNNER_TEMP/nofy-leaf-recovery.json"
+      - name: Validate exact prepared topology execution with local scripted provider
+        env:
+          NOFY_TOPOLOGY_NATIVE_BIN: ${{ github.workspace }}/target/debug/nofyd
+          NOFY_TOPOLOGY_CLIENT_BIN: ${{ github.workspace }}/target/debug/nofy
+        run: python3 -m unittest discover -s scripts/tests -p test_topology_native.py
       - name: Run SQLite contract
         run: cargo test --locked -p nofy-agent-eval --features network-storage --test store_contract
       - name: Run real PostgreSQL and MySQL contract cases

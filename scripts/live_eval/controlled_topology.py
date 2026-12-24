@@ -254,6 +254,6 @@ def selection(summary, rows):
                 continue
         if (arm["passed"] > baseline["passed"] or
                 (baseline["confirmed_tokens"] > 0 and
-                 arm["confirmed_tokens"] <= baseline["confirmed_tokens"] * 0.95)):
+                 arm["confirmed_tokens"] * 100 <= baseline["confirmed_tokens"] * 95)):
             qualified.append(name)
     return min(qualified, key=lambda a: (overall[a]["confirmed_tokens"], a)) if qualified else None

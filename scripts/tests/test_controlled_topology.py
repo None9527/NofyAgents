@@ -10,7 +10,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from live_eval import controlled_topology as control, topology_fixtures as fixtures, topology_plan
+from live_eval import controlled_topology as control, topology_fixtures as fixtures, topology_plan, topology_execution
 
 spec = importlib.util.spec_from_file_location("rsi_topology_test", SCRIPTS/"run-rsi-live.py")
 rsi = importlib.util.module_from_spec(spec)
@@ -18,6 +18,58 @@ spec.loader.exec_module(rsi)
 
 
 class ControlledTopologyTests(unittest.TestCase):
+    def test_synthetic_execution_excludes_remote_credentials_and_proxies(self):
+        from unittest.mock import patch
+        import os
+        from types import SimpleNamespace
+        with patch.dict(os.environ, {"NOFY_CASE_SECRET_TEST": "never-forward", "HTTP_PROXY": "http://proxy.invalid",
+                                     "PATH": "/usr/bin", "NOFY_SECRET_OTHER": "never-forward"}, clear=True):
+            self.assertEqual(topology_execution.synthetic_environment(),
+                {"PATH": "/usr/bin", "NO_PROXY": "127.0.0.1,::1", "no_proxy": "127.0.0.1,::1"})
+        plan = {"profile": {"file": "profile.json"}, "arms": {a: {"file": a+".json"} for a in control.ARMS}}
+        profile = {"credential_authority": "local", "credential_env": {}}
+        def deployment(url, *, credentials=None, factory="resource.model_connection"):
+            return {"runtime_sources": [], "system": {"document": {"programs": {"main": {}},
+                "modules": [{"factory": factory, "config": {"base_url": url, "header_credentials": credentials or {}}}]}}}
+        def check(value, p=None):
+            with patch.object(topology_plan, "artifact", side_effect=lambda out,name:
+                    ({}, p or profile) if name == "profile.json" else ({}, value)):
+                return topology_execution.local_provider(None, plan)
+        self.assertEqual(check(deployment("http://127.0.0.1:8123/v1/")), "http://127.0.0.1:8123/v1/")
+        for url in ("http://localhost:8123/v1", "http://127.0.0.1.example.invalid/v1",
+                    "https://example.invalid/v1", "http://user@127.0.0.1:8123/v1",
+                    "http://127.0.0.1:8123/v1?next=external", "http://127.0.0.1/v1"):
+            with self.assertRaises(ValueError, msg=url):
+                check(deployment(url))
+        with self.assertRaises(ValueError):
+            check(deployment("http://127.0.0.1:8123/v1", credentials={"Authorization":"ref"}))
+        with self.assertRaises(ValueError):
+            check(deployment("http://127.0.0.1:8123/v1", factory="tool.http"))
+        with self.assertRaises(ValueError):
+            check(deployment("http://127.0.0.1:8123/v1"), dict(profile, credential_env={"ref":"NOFY_CASE_SECRET_TEST"}))
+        with self.assertRaises(ValueError):
+            topology_execution.execute(SimpleNamespace(synthetic_local=False), lambda *a: None)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX durable synthetic adapter")
+    def test_prepared_watchdog_records_process_without_killing(self):
+        from unittest.mock import MagicMock, patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            child=MagicMock(pid=101)
+            child.wait.side_effect=subprocess.TimeoutExpired("nofyd",1)
+            with patch.object(topology_execution.subprocess,"Popen",return_value=child):
+                with self.assertRaisesRegex(RuntimeError,"disposition unknown"):
+                    topology_execution.invoke_retaining_case(["nofyd"],{},root,"synthetic",1)
+            child.kill.assert_not_called()
+            child.terminate.assert_not_called()
+            self.assertEqual(json.loads((root/"synthetic-process.json").read_text())["pid"],101)
+            # A durable marker itself is never silently replaced.
+            marker=root/"marker.json"
+            topology_execution.write_json(marker,{"state":"unknown"})
+            with self.assertRaises(FileExistsError):
+                topology_execution.write_json(marker,{"state":"closed"})
+            self.assertEqual(json.loads(marker.read_text()),{"state":"unknown"})
+
     def test_numeric_cohort_and_execution_refusal(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -218,6 +270,13 @@ class ControlledTopologyTests(unittest.TestCase):
         self.assertEqual(summary["disjoint"]["parallel"]["confirmed_tokens"],160)
         self.assertEqual(summary["all"]["parallel"]["fork_join_ms_sum"],52)
         self.assertTrue(summary["all"]["serial"]["fan_in_complete"])
+        boundary=copy.deepcopy(rows)
+        for row in boundary["parallel"].values():
+            row["metrics"]["total_confirmed_tokens"]=95
+        self.assertEqual(control.selection(control.summarize(boundary,cases),boundary),"parallel")
+        for row in boundary["parallel"].values():
+            row["metrics"]["total_confirmed_tokens"]=96
+        self.assertIsNone(control.selection(control.summarize(boundary,cases),boundary))
         altered=copy.deepcopy(rows["parallel"][cases[0]["id"]])
         altered["model_overlap_evidence"]["workflow_fan_in"]["node_spans"][2]["start_cursor"]=6
         self.assertIsNone(control.fan_in_span(altered,"parallel"))

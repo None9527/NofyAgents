@@ -81,18 +81,32 @@ def strict_boundary_observation(raw, status, expected_ceiling):
     return reason
 
 
-def trial(args, out, case, arm, release, profile, env, scrubber):
+def trial(args, out, case, arm, release, profile, env, scrubber, *, prepared=None):
+    # Legacy operator pilot writes its own input; exact prepared execution
+    # dispatches the byte-identical snapshot and a fresh explicit trial ID.
     prefix = case["id"] + "-" + arm
-    case_path = out / (prefix + "-case.json")
-    private_json(case_path, case)
+    if prepared is None:
+        case_path = out / (prefix + "-case.json")
+        private_json(case_path, case)
+        deployment_path = out / (arm + "-deployment.json")
+        trial_id = prefix
+        ceiling = NATIVE_CASE_CEILING
+    else:
+        case_path = prepared["case_path"]
+        deployment_path = prepared["deployment_path"]
+        trial_id = prepared["trial_id"]
+        ceiling = prepared["ceiling"]
     state = out / (prefix + "-state")
     state.mkdir(mode=0o700)
     command = [args.nofyd_bin, "case-host-evaluate", "--profile-file", str(profile),
-               "--deployment", str(out / (arm + "-deployment.json")),
+               "--deployment", str(deployment_path),
                "--case-file", str(case_path), "--state-dir", str(state),
-               "--trial", prefix, "--program", "main"]
+               "--trial", trial_id, "--program", "main"]
     start = time.monotonic()
-    completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=CASE_TIMEOUT_SEC)
+    if prepared is None:
+        completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=CASE_TIMEOUT_SEC)
+    else:
+        completed = prepared["invoke"](command, env, out, prefix, CASE_TIMEOUT_SEC)
     elapsed = round((time.monotonic() - start) * 1000)
     try:
         raw = json.loads(completed.stdout)
@@ -102,6 +116,10 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
     row["elapsed_process_ms"] = elapsed
     row["process_exit_code"] = completed.returncode
     control.validate_case(row, case, release)
+    if prepared is not None and (row["case_evidence"].get("profile") != prepared["profile_id"]
+            or row["run_id"] != "case-run-" + row["case_evidence"]["authority"]
+            or row.get("native_case_budget_ceiling") != ceiling):
+        raise ValueError("prepared case native identity mismatch")
     if (completed.returncode == 0) != row["passed"]:
         raise RuntimeError("independent scoring exit/result disagreement")
     # A scored failure is not necessarily a terminal runtime job. Record
@@ -117,7 +135,7 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
             residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
     row["related_process_count"] = len(residual)
     row["trial_disposition"] = control.disposition(row, len(residual))
-    if row["trial_disposition"] == "scored":
+    if row["trial_disposition"] == "scored" or prepared is not None:
         # A Closed score and zero observed reservations alone are not proof
         # of complete native model accounting. Inspect the immutable score
         # using the same strict classifier as paired Eval/guard continuation.
@@ -125,19 +143,22 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
                    "--authority", row["case_evidence"]["authority"],
                    "--case-id", row["case_id"]]
         try:
-            observed = subprocess.run(inspect, capture_output=True, text=True, timeout=15)
+            observed = subprocess.run(inspect, env=env if prepared is not None else None,
+                                      capture_output=True, text=True, timeout=15)
             if observed.returncode != 0:
                 raise RuntimeError("native boundary inspection failed")
             status = json.loads(observed.stdout)
-            reason = strict_boundary_observation(raw, status, NATIVE_CASE_CEILING)
+            reason = strict_boundary_observation(raw, status, ceiling)
             row["strict_boundary_at_score"] = reason
             row["original_score_digest"] = status["original_score_digest"]
-            if reason is not None:
+            if reason is not None and row["trial_disposition"] == "scored":
                 row["trial_disposition"] = "retained_unclassified"
         except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
-            row["trial_disposition"] = "retained_unclassified"
+            if row["trial_disposition"] == "scored":
+                row["trial_disposition"] = "retained_unclassified"
             row["native_boundary_error"] = scrubber.scrub_text(error)
-    private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
+    write_result = private_json if prepared is None else prepared["write_result"]
+    write_result(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
     return row
 
 

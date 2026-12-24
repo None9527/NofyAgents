@@ -19,7 +19,82 @@ import uuid
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SCRIPTS))
-from live_eval import topology_fixtures, topology_plan
+from live_eval import topology_execution, topology_fixtures, topology_plan
+
+
+def scripted_provider(fixtures, errors, lock, counts, force_waiting, trace, *, numeric=False, omit_usage=None):
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+        def do_POST(self):
+            try:
+                request=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                contents=json.dumps(request["messages"],ensure_ascii=False)
+                fixture=next(f for f in fixtures if f.task in contents)
+                available={t["function"]["name"] for t in request.get("tools",[])}
+                writer="write_file" in available
+                previous=[call["function"]["name"] for m in request["messages"]
+                          for call in m.get("tool_calls",[])]
+                calls=[]
+                keys=list(fixture.fixes)
+                handed_off = "Readonly analysis complete." in contents
+                if force_waiting.is_set() and (not numeric or not writer or handed_off):
+                    if writer:
+                        raise ValueError("retained fixture must not admit the writer")
+                    calls=[("read_file",{"path":keys[0]})]
+                elif not previous:
+                    targets=keys if writer else [keys[1] if "responsibility group B in the task" in contents else keys[0]]
+                    calls=[("read_file",{"path":name}) for name in targets]
+                elif writer and "write_file" not in previous:
+                    targets=fixture.repaired(keys)
+                    calls=[("write_file",{"path":name,"content":targets[name],
+                          "expected_sha256":hashlib.sha256(fixture.files[name].encode()).hexdigest()}) for name in keys]
+                elif writer:
+                    if sum(name=="write_file" for name in previous)!=2:
+                        raise ValueError("expected two scoped file writes")
+                else:
+                    if "write_file" in previous:
+                        raise ValueError("readonly tool authority changed")
+                with lock:
+                    trace.append((fixture.id, "writer" if writer else "analyst", handed_off))
+                    counts["requests"]+=1
+                    counts["read"]+=sum(n=="read_file" for n,_ in calls)
+                    counts["write"]+=sum(n=="write_file" for n,_ in calls)
+                # Deterministic artificial service time exposes scheduler
+                # overlap without depending on provider queue behavior.
+                time.sleep(0.18)
+                call_id=uuid.uuid4().hex
+                if calls:
+                    delta={"role":"assistant","tool_calls":[{"index":i,"id":f"call_{call_id}_{i}",
+                        "type":"function","function":{"name":n,"arguments":json.dumps(a)}} for i,(n,a) in enumerate(calls)]}
+                    finish="tool_calls"
+                else:
+                    delta={"role":"assistant","content":"Verified source inspection and targeted repair." if writer else "Readonly analysis complete."}
+                    finish="stop"
+                prompt_tokens = 100 if numeric and writer and not handed_off else 10
+                frames=[{"id":"test_"+call_id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]},
+                        {"id":"test_"+call_id,"choices":[],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":5}}]
+                if omit_usage is not None and omit_usage.is_set():
+                    frames=frames[:1]
+                if request.get("stream"):
+                    data=("".join("data: "+json.dumps(x)+"\n\n" for x in frames)+"data: [DONE]\n\n").encode()
+                    content_type="text/event-stream"
+                else:
+                    message={k:v for k,v in delta.items()}
+                    if "tool_calls" in message:
+                        message["tool_calls"]=[{k:v for k,v in row.items() if k!="index"} for row in message["tool_calls"]]
+                    response={"id":"test_"+call_id,"choices":[{"index":0,"message":message,"finish_reason":finish}]}
+                    if omit_usage is None or not omit_usage.is_set():
+                        response["usage"]={"prompt_tokens":prompt_tokens,"completion_tokens":5}
+                    data=json.dumps(response).encode()
+                    content_type="application/json"
+                self.send_response(200)
+                self.send_header("Content-Type",content_type);self.send_header("Content-Length",str(len(data)))
+                self.end_headers();self.wfile.write(data)
+            except Exception as exc:
+                errors.append(str(exc))
+                self.send_error(500)
+    return Provider
 
 
 @unittest.skipUnless(os.getenv("NOFY_TOPOLOGY_NATIVE_BIN"),"opt-in real nofyd case Host")
@@ -84,76 +159,167 @@ class NativeTopologyTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_prepared_numeric_exact_execution(self):
+        fixtures=topology_fixtures.fixtures()
+        errors=[]; lock=threading.Lock(); trace=[]
+        counts={"read":0,"write":0,"requests":0}; waiting=threading.Event(); omit_usage=threading.Event()
+        provider=scripted_provider(fixtures,errors,lock,counts,waiting,trace,numeric=True,omit_usage=omit_usage)
+        with ThreadingHTTPServer(("127.0.0.1",0),provider) as server, tempfile.TemporaryDirectory() as tmp:
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                root=Path(tmp)
+                binary=os.environ["NOFY_TOPOLOGY_NATIVE_BIN"]
+                def prepare(name):
+                    out=root/name
+                    cmd=[sys.executable,str(SCRIPTS/"run-topology-live.py"),"--study","numeric-v2",
+                         "--dry-run","--base-url",f"http://127.0.0.1:{server.server_port}/v1",
+                         "--model","local-numeric-fixture","--allow-private","--nofyd-bin",binary,
+                         "--nofy-bin",os.environ["NOFY_TOPOLOGY_CLIENT_BIN"],"--out-dir",str(out)]
+                    before=counts.copy()
+                    run=subprocess.run(cmd,capture_output=True,text=True,timeout=90)
+                    report=json.loads((out/"topology-report.json").read_text())
+                    self.assertEqual(run.returncode,0,(run.stderr,report.get("error")))
+                    self.assertEqual(counts,before,"preparation must never dispatch")
+                    return out,report["prepared_plan_digest"]
+                def command(source,digest,out):
+                    return [sys.executable,str(SCRIPTS/"run-topology-prepared.py"),"--synthetic-local",
+                            "--plan-dir",str(source),"--plan-digest",digest,"--out-dir",str(out),
+                            "--nofyd-bin",binary]
+                source,digest=prepare("frozen-plan")
+                plan=topology_plan.verify(source,digest)
+                out=root/"execution"
+                wrong=subprocess.run(command(source,"wrong",out),capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(wrong.returncode,0)
+                self.assertFalse(out.exists())
+                self.assertEqual(counts["requests"],0)
+                # Native must independently reject a changed advertised lock
+                # even if an operator mistakenly hashes the changed bytes.
+                corrupt=root/"bad-deployment.json"
+                changed=json.loads((source/"parallel-deployment.json").read_bytes())
+                changed["system"]["digest"]="0"*64
+                corrupt.write_text(json.dumps(changed))
+                preflight=[binary,"case-host-preflight","--profile-file",str(source/"case-host-profile.json"),
+                           "--deployment",str(corrupt),"--program","main","--case-file",
+                           str(source/"plan-case-independent-telemetry.json")]
+                refused=subprocess.run(preflight,cwd=root,capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(refused.returncode,0)
+                self.assertFalse((root/"case-hosts").exists())
+                self.assertEqual(counts["requests"],0)
+                self.assertFalse((source/topology_execution.MARKER).exists())
+                result=subprocess.run(command(source,digest,out),capture_output=True,text=True,timeout=240)
+                report=json.loads((out/"topology-report.json").read_text())
+                self.assertEqual(result.returncode,0,(result.stderr,report.get("error")))
+                self.assertFalse(errors,errors)
+                self.assertEqual(report["status"],"candidate_holdout_qualified_not_activated",report)
+                self.assertTrue(report["native_preflight"])
+                self.assertIsNone(report["activation"])
+                self.assertEqual(report["prepared_plan_digest"],digest)
+                self.assertEqual(report["budget_ceiling"],topology_plan.BUDGET)
+                self.assertEqual(report["qualified_for_holdout"],"parallel")
+                self.assertEqual(set(report["holds"]),set(topology_plan.HOLDOUT))
+                self.assertEqual(len(report["slots"]),8)
+                expected=[(cid,arm) for cid in plan["train"] for arm in plan["arm_order"][cid]]
+                expected += [(cid,"parallel") for cid in plan["holdout"]]
+                self.assertEqual([(s["intent"]["case_id"],s["intent"]["arm"]) for s in report["slots"]],expected)
+                self.assertEqual(len({s["receipt"]["authority"] for s in report["slots"]}),8)
+                self.assertTrue(all(s["disposition"]=="scored" and s["receipt"]["quality_passed"]
+                                    and s["receipt"]["original_score_digest"] for s in report["slots"]))
+                for slot in report["slots"]:
+                    index=slot["intent"]["index"]
+                    self.assertEqual(json.loads((out/f"slot-{index:02d}-intent.json").read_text()),slot["intent"])
+                    self.assertEqual(json.loads((out/f"slot-{index:02d}-receipt.json").read_text()),slot["receipt"])
+                    self.assertEqual(slot["intent"]["profile"],plan["profile"]["identity"])
+                    self.assertEqual(slot["intent"]["release"],plan["arms"][slot["intent"]["arm"]]["release"])
+                self.assertEqual(topology_plan.verify(out/"frozen",digest),plan)
+                self.assertEqual(json.loads((source/topology_execution.MARKER).read_text()),
+                                 json.loads((out/topology_execution.MARKER).read_text()))
+                self.assertEqual(counts["write"],16)
+                self.assertEqual(counts["requests"],48)
+                first_holdout=next(i for i,item in enumerate(trace) if item[0] in topology_plan.HOLDOUT)
+                self.assertEqual(first_holdout,34)
+                before=counts.copy()
+                replay=root/"must-not-replay"
+                repeated=subprocess.run(command(source,digest,replay),capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(repeated.returncode,0)
+                self.assertFalse(replay.exists())
+                snapshot_replay=root/"must-not-execute-snapshot"
+                repeated=subprocess.run(command(out/"frozen",digest,snapshot_replay),capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(repeated.returncode,0)
+                self.assertFalse(snapshot_replay.exists())
+                self.assertEqual(counts,before)
+                # New, separate synthetic plan: the first single writer
+                # closes, then a readonly analyst is forced to its local
+                # step cap. No parallel arm, second case or holdout follows.
+                stopped_source,stopped_digest=prepare("stopped-plan")
+                waiting.set()
+                stopped=root/"stopped-execution"
+                before=len(trace)
+                run=subprocess.run(command(stopped_source,stopped_digest,stopped),
+                                   capture_output=True,text=True,timeout=180)
+                report=json.loads((stopped/"topology-report.json").read_text())
+                self.assertEqual(run.returncode,1,(run.stderr,report.get("error")))
+                self.assertEqual(report["status"],"incomplete_retained_case",report)
+                self.assertEqual(len(report["slots"]),2)
+                self.assertEqual(report["slots"][0]["disposition"],"scored")
+                self.assertEqual(report["slots"][1]["disposition"],"retained_waiting")
+                self.assertEqual(report["slots"][1]["receipt"]["status"],"retained_waiting")
+                self.assertTrue(report["slots"][1]["receipt"]["original_score_digest"])
+                self.assertEqual({r[0] for r in trace[before:]},{topology_plan.TRAIN[0]})
+                self.assertFalse((stopped/"slot-03-intent.json").exists())
+                self.assertFalse(report["holds"])
+                self.assertFalse(errors,errors)
+                before=counts.copy()
+                repeated=subprocess.run(command(stopped_source,stopped_digest,root/"must-not-resume"),
+                                       capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(repeated.returncode,0)
+                self.assertEqual(counts,before)
+                # Independent new plan: the provider returns a tool-call
+                # choice without required usage. Native bounded execution
+                # rejects it as usage_unavailable, accounts the reserved
+                # request conservatively and retains the failed authority.
+                waiting.clear(); omit_usage.set()
+                unknown_source,unknown_digest=prepare("unknown-usage-plan")
+                unknown=root/"unknown-usage-execution"
+                before=len(trace)
+                run=subprocess.run(command(unknown_source,unknown_digest,unknown),
+                                   capture_output=True,text=True,timeout=120)
+                report=json.loads((unknown/"topology-report.json").read_text())
+                self.assertEqual(run.returncode,1,(run.stderr,report.get("error")))
+                self.assertEqual(report["status"],"incomplete_retained_case",report)
+                self.assertEqual(len(report["slots"]),1)
+                self.assertEqual(report["slots"][0]["disposition"],"retained_failed")
+                row=report["rows"]["single"][topology_plan.TRAIN[0]]
+                self.assertFalse(row["passed"],row)
+                self.assertEqual(row["status"],"failed")
+                self.assertFalse(row["usage_evidence_complete"])
+                self.assertEqual(row["model_start_count"],1)
+                self.assertEqual(row["model_usage_event_count"],0)
+                self.assertEqual(row["metrics"]["total_confirmed_tokens"],0)
+                self.assertEqual(row["strict_boundary_at_score"],"retained_job")
+                self.assertEqual([(r["category"],r["code"],r["retryable"]) for r in
+                                  row["model_failure_evidence"]["receipts"]],
+                                 [("protocol","usage_unavailable",False)])
+                observation=row["case_runtime_observation"]
+                self.assertEqual(observation["job_status"],"failed")
+                self.assertTrue(any(l["charged_used"]["model_calls"]==1
+                                    and l["charged_used"]["input_tokens"]>0
+                                    and l["charged_used"]["output_tokens"]>0
+                                    for l in observation["native_budget"]["root_ledgers"]))
+                self.assertEqual(len(trace[before:]),1)
+                self.assertEqual({r[0] for r in trace[before:]},{topology_plan.TRAIN[0]})
+                self.assertFalse((unknown/"slot-02-intent.json").exists())
+                self.assertFalse(report["holds"])
+                self.assertFalse(errors,errors)
+            finally:
+                server.shutdown();thread.join(timeout=5)
+
     def test_scripted_three_arm_case_hosts(self):
         fixtures=topology_fixtures.fixtures()
         errors=[]
         lock=threading.Lock()
         counts={"read":0,"write":0,"requests":0}
         force_waiting=threading.Event()
-        class Provider(BaseHTTPRequestHandler):
-            def log_message(self,*args):
-                pass
-            def do_POST(self):
-                try:
-                    request=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                    contents=json.dumps(request["messages"],ensure_ascii=False)
-                    fixture=next(f for f in fixtures if f.task in contents)
-                    available={t["function"]["name"] for t in request.get("tools",[])}
-                    writer="write_file" in available
-                    previous=[call["function"]["name"] for m in request["messages"]
-                              for call in m.get("tool_calls",[])]
-                    calls=[]
-                    keys=list(fixture.fixes)
-                    if force_waiting.is_set():
-                        if writer:
-                            raise ValueError("retained fixture must not admit the writer")
-                        calls=[("read_file",{"path":keys[0]})]
-                    elif not previous:
-                        targets=keys if writer else [keys[1] if "responsibility group B in the task" in contents else keys[0]]
-                        calls=[("read_file",{"path":name}) for name in targets]
-                    elif writer and "write_file" not in previous:
-                        targets=fixture.repaired(keys)
-                        calls=[("write_file",{"path":name,"content":targets[name],
-                              "expected_sha256":hashlib.sha256(fixture.files[name].encode()).hexdigest()}) for name in keys]
-                    elif writer:
-                        if sum(name=="write_file" for name in previous)!=2:
-                            raise ValueError("expected two scoped file writes")
-                    else:
-                        if "write_file" in previous:
-                            raise ValueError("readonly tool authority changed")
-                    with lock:
-                        counts["requests"]+=1
-                        counts["read"]+=sum(n=="read_file" for n,_ in calls)
-                        counts["write"]+=sum(n=="write_file" for n,_ in calls)
-                    # Deterministic artificial service time exposes scheduler
-                    # overlap without depending on provider queue behavior.
-                    time.sleep(0.18)
-                    call_id=uuid.uuid4().hex
-                    if calls:
-                        delta={"role":"assistant","tool_calls":[{"index":i,"id":f"call_{call_id}_{i}",
-                            "type":"function","function":{"name":n,"arguments":json.dumps(a)}} for i,(n,a) in enumerate(calls)]}
-                        finish="tool_calls"
-                    else:
-                        delta={"role":"assistant","content":"Verified source inspection and targeted repair." if writer else "Readonly analysis complete."}
-                        finish="stop"
-                    frames=[{"id":"test_"+call_id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]},
-                            {"id":"test_"+call_id,"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}]
-                    if request.get("stream"):
-                        data=("".join("data: "+json.dumps(x)+"\n\n" for x in frames)+"data: [DONE]\n\n").encode()
-                        content_type="text/event-stream"
-                    else:
-                        message={k:v for k,v in delta.items()}
-                        if "tool_calls" in message:
-                            message["tool_calls"]=[{k:v for k,v in row.items() if k!="index"} for row in message["tool_calls"]]
-                        data=json.dumps({"id":"test_"+call_id,"choices":[{"index":0,"message":message,"finish_reason":finish}],
-                                         "usage":{"prompt_tokens":10,"completion_tokens":5}}).encode()
-                        content_type="application/json"
-                    self.send_response(200)
-                    self.send_header("Content-Type",content_type);self.send_header("Content-Length",str(len(data)))
-                    self.end_headers();self.wfile.write(data)
-                except Exception as exc:
-                    errors.append(str(exc))
-                    self.send_error(500)
+        Provider=scripted_provider(fixtures,errors,lock,counts,force_waiting,[])
         with ThreadingHTTPServer(("127.0.0.1",0),Provider) as server, tempfile.TemporaryDirectory() as tmp:
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
             try:

@@ -492,3 +492,69 @@ The synthetic integration test independently observes zero requests at a
 local HTTP provider, rejects non-dry numeric-v2, and challenges every frozen
 artifact with byte tampering and a symlink substitution. This verifies
 preparation and integrity wiring, not live-model quality or cost.
+
+#### Exact execution rehearsal (synthetic only)
+
+The separate operator command consumes an already prepared numeric-v2 plan,
+not a regenerated graph:
+
+```sh
+python3 scripts/run-topology-prepared.py --synthetic-local \
+  --plan-dir /private/prepared --plan-digest EXPECTED_CANONICAL_DIGEST \
+  --out-dir /private/fresh-execution
+```
+
+This entry point is intentionally limited to a credential-free literal
+loopback HTTP provider and the fixed leaf coding registry. The isolated
+scripted HTTP fixture is the intended caller. External providers, credential
+references, seeded projects, evolution profiles and externally acquired
+runtime sources are rejected; subprocess environments do not inherit API
+keys or proxy settings. It is not a permission to use a paid provider, and
+it is not a general-purpose security sandbox for arbitrary user programs.
+
+The controller snapshots the exact approved artifact bytes in a fresh private
+directory, rechecks the canonical digest and artifact hashes, and uses
+`nofyd case-host-preflight --profile-file ... --deployment ... --program main
+--case-file ...` for **all three releases and all four fixture inputs before
+dispatch**. Native preflight parses and verifies the locked bundle, confirms
+the same trusted structure, pinned modules and connected budget floor, and
+returns the native profile identity, release identity, program, case IDs and
+case ceiling. It constructs no Host, case directory, registry, model or
+worker. Preflight is structural validation, not a guarantee of subsequent
+resource availability or successful execution; execution revalidates its
+own admission boundary.
+
+A no-replace, fsynced campaign intent in the original prepared directory
+fences a second invocation from that directory; the distinct execution
+directory and its frozen snapshot preserve the same intent, so the snapshot
+is not a second runnable plan. This is a local operator one-shot marker, not a distributed lease or a guarantee against copying the
+manifest to another directory. Every preallocated slot has its own durable
+intent before dispatch and a receipt binding the actual independent
+authority, run, original frozen score digest (when observed), enriched
+result bytes and disposition. The case CLI receives the copied exact
+fixture/release/profile bytes and a fresh trial ID; it cannot substitute a
+newly authored release. The Rust frozen classifier must establish strict
+closure before another slot is admitted. A timeout leaves the spawned case
+CLI alone and preserves the process/slot intent as unknown; no silent kill,
+retry, resume or automatic finalization occurs. Unknown or retained slots
+stop the study, including any held-out dispatch. A completed quality
+failure is different from an unresolved execution boundary.
+
+The synthetic acceptance fixture covers the full 6-training + 2-held-out
+path with all independent verifiers passing and a deliberately scripted
+usage difference to exercise selection. It proves the registration,
+execution, bounded selection, held-out isolation and no-activation
+mechanics, **not** a genuine model-quality or token-efficiency difference.
+A second independently prepared synthetic plan forces a readonly analyst
+to its step limit; execution stops after the first completed single-writer
+slot and the retained serial slot, with no third slot, second case or guard.
+A third independent synthetic plan emits a tool-call choice without the
+required provider usage. The bounded native model protocol rejects it as
+usage_unavailable without retry, records zero confirmed usage separately
+from a conservative nonzero native charge, and retains the failed slot.
+No second slot is admitted. Prepared sources and inspection snapshots refuse
+replay. No existing retained live pilot is accessed.
+
+The Linux Eval-storage CI job explicitly runs the native scripted topology
+acceptance after building the actual daemon, helper and CLI; the generic
+Python unit suite alone does not count as native execution coverage.

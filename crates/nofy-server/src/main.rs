@@ -77,6 +77,17 @@ enum Command {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Validate a bounded locked release and case inputs without opening any Host.
+    CaseHostPreflight {
+        #[arg(long)]
+        profile_file: PathBuf,
+        #[arg(long)]
+        deployment: PathBuf,
+        #[arg(long)]
+        program: String,
+        #[arg(long = "case-file", required = true)]
+        case_files: Vec<PathBuf>,
+    },
     /// Execute an exported locked deployment in an independent retained fixture
     /// without importing its original machine-local workspace into this Host.
     CaseHostEvaluate {
@@ -243,6 +254,12 @@ async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Erro
             println!("{}", provider.profile());
             Ok(())
         }
+        Some(Command::CaseHostPreflight {
+            profile_file,
+            deployment,
+            program,
+            case_files,
+        }) => preflight_locked_case(profile_file, deployment, program, case_files),
         Some(Command::CaseHostEvaluate {
             profile_file,
             deployment,
@@ -378,6 +395,86 @@ async fn finalize_locked_case(
     Ok(())
 }
 
+fn read_standalone_input(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file =
+        nofy_fs::path::open_no_follow_nonblocking(std::fs::OpenOptions::new().read(true), path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "standalone input must be a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "standalone input exceeds bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn preflight_locked_case(
+    profile_file: PathBuf,
+    deployment: PathBuf,
+    program: String,
+    case_files: Vec<PathBuf>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use nofy_agent_eval::{EvalCaseSpec, case_host::CaseHostProvider};
+    use nofy_agent_host::loader::deployment::DeploymentFile;
+    use nofy_agent_runtime::system::SystemFile;
+    use nofy_server::case_host::config::CaseHostFile;
+    use std::collections::BTreeSet;
+
+    if case_files.is_empty() || case_files.len() > 64 {
+        return Err("case preflight requires 1 to 64 inputs".into());
+    }
+    let profile: CaseHostFile =
+        serde_json::from_slice(&read_standalone_input(&profile_file, 4 * 1024 * 1024)?)?;
+    let deployment =
+        DeploymentFile::from_json(&read_standalone_input(&deployment, 32 * 1024 * 1024)?)?;
+    if !deployment.runtime_sources.is_empty() {
+        return Err("standalone case does not grant external runtime acquisition".into());
+    }
+    let SystemFile::Locked(bundle) = deployment.system else {
+        return Err("standalone case requires a locked exported release".into());
+    };
+    if !bundle.lock.programs.contains_key(&program) {
+        return Err("standalone case program missing from locked release".into());
+    }
+    // Construction validates the immutable profile but neither opens a
+    // registry nor touches the designated authority path.
+    let provider = profile.into_provider(std::env::current_dir()?.join("case-hosts"))?;
+    provider.validate_budgeted_bundle(&bundle)?;
+    let ceiling = provider
+        .native_budget_ceiling()
+        .ok_or("case preflight requires a budget")?;
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in case_files {
+        let case: EvalCaseSpec =
+            serde_json::from_slice(&read_standalone_input(&path, 32 * 1024 * 1024)?)?;
+        case.validate()?;
+        if !seen.insert(case.id.clone()) {
+            return Err("duplicate case preflight identity".into());
+        }
+        ids.push(case.id);
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "profile": provider.profile(),
+            "release": bundle.digest,
+            "program": program,
+            "case_ids": ids,
+            "native_case_budget_ceiling": ceiling,
+        })
+    );
+    Ok(())
+}
+
 async fn run_locked_case(
     profile_file: PathBuf,
     deployment: PathBuf,
@@ -390,31 +487,13 @@ async fn run_locked_case(
     use nofy_agent_host::{auth::Scope, loader::deployment::DeploymentFile};
     use nofy_agent_runtime::system::SystemFile;
     use nofy_server::case_host::config::CaseHostFile;
-    use std::{collections::BTreeSet, io::Read, path::Path};
-    fn bounded(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
-        let file = nofy_fs::path::open_no_follow_nonblocking(
-            std::fs::OpenOptions::new().read(true),
-            path,
-        )?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "standalone input must be a regular file",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(max + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "standalone input exceeds bound",
-            ));
-        }
-        Ok(bytes)
-    }
-    let profile: CaseHostFile = serde_json::from_slice(&bounded(&profile_file, 4 * 1024 * 1024)?)?;
-    let case: EvalCaseSpec = serde_json::from_slice(&bounded(&case_file, 32 * 1024 * 1024)?)?;
-    let deployment = DeploymentFile::from_json(&bounded(&deployment, 32 * 1024 * 1024)?)?;
+    use std::collections::BTreeSet;
+    let profile: CaseHostFile =
+        serde_json::from_slice(&read_standalone_input(&profile_file, 4 * 1024 * 1024)?)?;
+    let case: EvalCaseSpec =
+        serde_json::from_slice(&read_standalone_input(&case_file, 32 * 1024 * 1024)?)?;
+    let deployment =
+        DeploymentFile::from_json(&read_standalone_input(&deployment, 32 * 1024 * 1024)?)?;
     if !deployment.runtime_sources.is_empty() {
         return Err("standalone case does not grant external runtime acquisition".into());
     }
