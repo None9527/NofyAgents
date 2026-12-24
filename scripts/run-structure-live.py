@@ -15,7 +15,7 @@ from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
 from live_eval.omni import normalize_base_url
 from live_eval.security import SecretScrubber
-from live_eval import adaptive_coding, structured_coding, structured_coding_optimization
+from live_eval import adaptive_coding, matched_coding, structured_coding, structured_coding_optimization
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("rsi_live", ROOT / "scripts/run-rsi-live.py")
@@ -194,11 +194,13 @@ def run(args):
         scrubber=scrubber,api_key_env=args.api_key_env,api_key_ref=REF,concurrency=4)
     out=Path(args.out_dir).resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    matched=getattr(args,"coding_adaptive_matched",False)
+    args.coding_adaptive=args.coding_adaptive or matched
     coding=args.coding or args.coding_optimize or args.coding_adaptive
     paired=args.optimize or args.coding_optimize or args.coding_adaptive
-    mode="coding_adaptive" if args.coding_adaptive else "coding_optimization" if args.coding_optimize else "coding_formation" if args.coding else "optimization" if args.optimize else "formation"
+    mode="coding_adaptive_matched" if matched else "coding_adaptive" if args.coding_adaptive else "coding_optimization" if args.coding_optimize else "coding_formation" if args.coding else "optimization" if args.optimize else "formation"
     report={"status":"incomplete","dry_run":args.dry_run,"model":args.model,"mode":mode,
-            "claim":"matched adaptive cross-file comparison" if args.coding_adaptive else "matched whole-package coding comparison" if args.coding_optimize else
+            "claim":"fixed model-authored package across matched dependency strata; not dynamic routing" if matched else "matched adaptive cross-file comparison" if args.coding_adaptive else "matched whole-package coding comparison" if args.coding_optimize else
                     "matched structural optimization" if paired else "new formation, not measured improvement"}
     try:
         client=NofyHttpClient(manager.start(),manager.token,scrubber=scrubber)
@@ -208,7 +210,8 @@ def run(args):
             target,child,coding_refs=structured_coding.create_registry(rsi,client,scrubber,args,manager,TARGET,adaptive=args.coding_adaptive)
             if args.coding_optimize or args.coding_adaptive:
                 baseline=structured_coding_optimization.seed_comparator(rsi,client,scrubber,TARGET,coding_refs)
-                profile=(adaptive_coding.campaign(rsi,TARGET,baseline) if args.coding_adaptive else
+                profile=(matched_coding.campaign(rsi,TARGET,baseline) if matched else
+                         adaptive_coding.campaign(rsi,TARGET,baseline) if args.coding_adaptive else
                          structured_coding_optimization.campaign(rsi,TARGET,baseline,coding_refs))
                 target["evaluation_profile"]=profile["id"]
                 report["baseline_release"]=baseline
@@ -243,6 +246,11 @@ def run(args):
             # endpoint limits and aggregate builder token budget stay fixed.
             builder["model_settings"]["max_output_tokens"]=8192
             builder["connection"]["endpoint_limits"][args.model]["max_output_tokens"]=8192
+        if matched:
+            builder["model_settings"]["completion_length_retries"]=1
+            report["budget_ceiling"]={"builder_model_calls":40,"case_model_calls":12,
+                "train_arm_cases":2*len(profile["cases"]),"guard_cases":len(profile["guard_cases"]),
+                "fresh_cases":1,"completion_length_retries_per_request":1}
         builder.update(sdk_operations=rsi.OPS,sdk_build_targets=[target])
         rsi.create_omni(client,scrubber,BUILDER,builder)
         deployed=rsi.activate(client,scrubber,BUILDER)
@@ -274,6 +282,20 @@ def run(args):
         if args.coding_adaptive:
             report["paired_archives"]=adaptive_coding.paired_evidence(client,report["evaluations"],profile,baseline)
             report["active_after_trial"]=active_id
+            if matched:
+                report["dependency_strata"]={eid:matched_coding.summarize(archive,profile["cases"]) for eid,archive in report["paired_archives"].items()}
+                report["tested_candidate_graphs"]={}
+                for evaluation in report["evaluations"]:
+                    if evaluation.get("verdict") not in ("passed","rejected"):
+                        continue
+                    digest=evaluation["subject"]["candidate_release"]
+                    exported=client.release_inspect(digest,view="deployment")
+                    rsi.ensure(exported,scrubber,"read tested candidate graph")
+                    deployed_system=json.loads(exported.raw)["system"]
+                    if deployed_system["digest"]!=digest:
+                        raise RuntimeError("tested candidate release identity mismatch")
+                    report["tested_candidate_graphs"][evaluation["eval_id"]]=adaptive_coding.inspect_graph(
+                        deployed_system["document"]["programs"]["main"])
         elif args.coding_optimize:
             report["paired_archives"]=structured_coding_optimization.paired_evidence(
                 client,report["evaluations"],profile,baseline,coding_refs)
@@ -295,7 +317,11 @@ def run(args):
                     and archive.get(evaluated[0]["eval_id"],{}).get("business_complete") and not report["gates"]):
                     report["status"]="coding_adaptive_business_rejection_usage_incomplete"
                     return 0
-                if len(report["gates"])==1 and report["gates"][0].get("state")=="rolled_back":
+                if len(report["gates"])==1 and (report["gates"][0].get("state")=="rolled_back" or
+                    (matched and report["gates"][0].get("state")=="rejected"
+                     and report["gates"][0].get("guard_before_activation") is True
+                     and report["gates"][0].get("promoted_generation") is None
+                     and (report["gates"][0].get("guard_diagnosis") or {}).get("verdict")=="rejected")):
                     rejected_gate=report["gates"][0]
                     if archive.get(rejected_gate.get("eval_id"),{}).get("complete"):
                         report["guards"]=client.eval_case_results(rejected_gate["eval_id"],gate_id=rejected_gate["gate_id"])
@@ -371,7 +397,8 @@ def run(args):
         standalone_profile.write_text(json.dumps(child))
         standalone_profile.chmod(0o600)
         case_file=out/"standalone-case.json"
-        fresh=(adaptive_coding.standalone_case(rsi) if args.coding_adaptive else
+        fresh=(matched_coding.standalone_case(rsi) if matched else
+               adaptive_coding.standalone_case(rsi) if args.coding_adaptive else
                structured_coding_optimization.standalone_case(rsi) if args.coding_optimize else
                structured_coding.standalone_case(rsi) if coding else payment("standalone","Transfer 0923 dollars to a recipient abroad",923,False))
         case_file.write_text(json.dumps(fresh))
@@ -425,4 +452,5 @@ if __name__=="__main__":
     task.add_argument("--coding",action="store_true",help="Form two real tool-backed coding specialists with a pinned handoff adapter and independent verifier.")
     task.add_argument("--coding-optimize",action="store_true",help="Compare a competent one-Agent coding workflow with an authored linked candidate, same verifier and budget.")
     task.add_argument("--coding-adaptive",action="store_true",help="Compare an adaptive direct single-effect-lane cross-file workflow against a competent control.")
+    task.add_argument("--coding-adaptive-matched",action="store_true",help="Compare one authored package over new matched independent/dependent tasks, with pre-activation holdout.")
     sys.exit(run(parser.parse_args()))

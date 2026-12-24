@@ -1370,6 +1370,66 @@ def alerts(readings,threshold):
         self.assertFalse(opt.arm_complete({"failed":failed},[{"id":"failed"}],"candidate"))
 
 
+    def test_matched_topology_fixtures_mutation_and_stratification(self):
+        import ast
+        from live_eval import matched_coding as matched
+        spec=importlib.util.spec_from_file_location("matched_rsi_test",SCRIPTS_DIR/"run-rsi-live.py")
+        rsi=importlib.util.module_from_spec(spec);spec.loader.exec_module(rsi)
+        profile=matched.campaign(rsi,"target","a"*64)
+        self.assertTrue(profile["guard_before_activation"])
+        self.assertEqual(len(profile["cases"]),4)
+        self.assertEqual(len(profile["guard_cases"]),2)
+        cases=profile["cases"]+profile["guard_cases"]+[matched.standalone_case(rsi)]
+        self.assertEqual(len({case["id"] for case in cases}),7)
+        by_id={spec[3]:spec for spec in matched.fixtures()}
+        for case in cases:
+            _,pair,topology,cid,a,b,_,_=by_id[case["id"]]
+            self.assertEqual(case["tags"][1:],["pair:"+pair,"topology:"+topology])
+            self.assertEqual(case["workspace"]["readonly_paths"],["tests"])
+            files=case["workspace"]["files"]
+            self.assertEqual(set(files),{a[0],b[0],"tests/test_contract.py"})
+            self.assertEqual((files[a[0]],files[b[0]]),(a[1],b[1]))
+            self.assertNotEqual(a[1],a[2]);self.assertNotEqual(b[1],b[2])
+            deps={n.module for n in ast.walk(ast.parse(b[1])) if isinstance(n,ast.ImportFrom)}
+            self.assertEqual(a[0][:-3] in deps,topology=="coupled")
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                for name,source in files.items():
+                    path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(source)
+                command=[sys.executable,*case["verifier"]["args"]]
+                for first,second in [(1,1),(2,1),(1,2),(2,2)]:
+                    (root/a[0]).write_text(a[first]);(root/b[0]).write_text(b[second])
+                    result=subprocess.run(command,cwd=root,capture_output=True,text=True,timeout=10)
+                    self.assertIn("Ran 4 tests",result.stderr,(cid,first,second,result.stderr))
+                    if first==second==2:
+                        self.assertEqual(result.returncode,0,result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode,0,(cid,first,second))
+                        self.assertIn("FAIL:",result.stderr)
+                self.assertEqual((root/"tests/test_contract.py").read_text(),files["tests/test_contract.py"])
+        for split in ("train","guard"):
+            specs=[s for s in matched.fixtures() if s[0]==split]
+            for pair in {s[1] for s in specs}:
+                pair_specs=[s for s in specs if s[1]==pair]
+                self.assertEqual({s[2] for s in pair_specs},{"disjoint","coupled"})
+                sizes=[sum(len(m[1].splitlines()) for m in s[4:6]) for s in pair_specs]
+                self.assertLessEqual(max(sizes)-min(sizes),4)
+        ids=[c["id"] for c in profile["cases"]]
+        def row(usage=True):
+            return {"passed":True,"business_passed":True,"usage_evidence_complete":usage,
+                    "metrics":{"total_confirmed_tokens":11,"wall_ms":20,"tool_calls":3}}
+        base={cid:row() for cid in ids}
+        candidate={cid:row() for cid in ids}
+        candidate["catalog-labels"]=row(False)
+        archive={"baseline":base,"candidate":candidate,"business_complete":True}
+        result=matched.summarize(archive,profile["cases"])
+        self.assertIsNone(result["disjoint"]["candidate"]["confirmed_tokens"])
+        self.assertEqual(result["coupled"]["candidate"]["confirmed_tokens"],22)
+        self.assertEqual(result["disjoint"]["baseline"]["case_wall_ms_sum"],40)
+        self.assertIsNone(result["coupled"]["candidate"]["peak_completed_overlap"])
+        archive["business_complete"]=False
+        self.assertIsNone(matched.summarize(archive,profile["cases"])["coupled"]["candidate"])
+
     def test_paired_case_archive_provenance(self):
         from live_eval.client import HttpResponse
         client = NofyHttpClient("http://127.0.0.1:9", "fake-token")

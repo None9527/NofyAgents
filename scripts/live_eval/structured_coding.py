@@ -75,6 +75,8 @@ def create_registry(rsi, client, scrubber, args, manager, target, *, adaptive=Fa
     # used by the verified leaf Agent campaign. No command, SDK, or assembly
     # capability retained in the target.
     settings=rsi.model_settings(args,target,workspace=manager.omni_ws_dir)
+    if getattr(args,"coding_adaptive_matched",False):
+        settings["model_settings"]["completion_length_retries"]=1
     settings["allowed_tools"]=["workflow_execute","workflow_agent",*READ_TOOLS,*WRITE_TOOLS]
     rsi.create_leaf_project(client,scrubber,args,settings,"Unconfigured coding workspace.",target=target)
     inspected=rsi.ensure(client.project_inspect(target),scrubber,"inspect registered coding source")

@@ -620,3 +620,47 @@ zero effects, makes no third request, and uses the same conservative budget
 receipt on replay. Independent nested-case failure extraction and exact
 SQLite, PostgreSQL and MySQL Eval archive round trips keep the known counts
 and unknown remainder separate, without provider text or fabricated usage.
+
+
+### Matched topology qualification (operator experiment)
+
+The earlier adaptive campaign contained only cross-file dependency cases.
+The new opt-in `--coding-adaptive-matched` pilot includes two training pairs
+(text and numeric tasks), one separate record-processing holdout pair, and
+a separately deployed routing case. Each paired case has two source files,
+one faulty expression per file, four readonly verifier tests, and the same
+tool, model, case budget and timeout policies. Each pair is approximately
+matched by source size and domain, not by claimed equal cognitive difficulty.
+Disjoint functions have no cross-file import; coupled functions invoke the
+other file. Reference repairs are local operator fixtures, never part of
+the submitted case workspace, prompt or deployment. A deterministic mutation
+test runs each original, both single-file repair variants, and the fully
+repaired source: only both repaired files pass the unchanged verifier.
+
+The optimizer authors one fixed package and can choose a single competent
+writer or readonly specialists feeding one writer. The model is not forced
+to collaborate. A single candidate evaluated across both strata does not
+constitute task-adaptive dispatch or isolate a causal topology effect from
+prompt changes. The operator records the tested graph even on training
+rejection. Train comparison uses fresh matched arm archives and reports both
+business and overall pass counts, confirmed tokens only when the relevant
+arm's usage is complete, tool calls, completed model overlap if witnessed,
+and sum of case wall times (not campaign elapsed time or writer-only time).
+Tool-call counts are not counts of actual file mutations. Small synthetic
+cases only qualify the experimental path, not a general recommendation for
+large codebases. The independent holdout is checked before activation; it
+is candidate-only qualification, not a second A/B trial. One fresh artifact
+deployment case is likewise candidate-only. Negative or inconclusive
+results retain the original baseline. No case, model, budget or verifier
+is rewritten after observing outcomes.
+
+Both measured arms share one optional completion-length retry per logical
+request, within the existing physical call and token reservation caps.
+The builder also uses this bounded policy. At most one authored trial:
+8 paired training executions, 2 holdout executions only after training
+passes, and 1 deployment case only after gate acceptance. With 12 physical
+model requests per case and 40 for authoring, the maximum is 172 admitted
+requests; no automatic second campaign. The configured total-token ceilings
+are 100,000 per case and 240,000 for authoring (1,340,000 aggregate ceiling,
+not expected usage or independent billing). This pilot is not evidence
+of efficiency until a real paired evaluation completes.
