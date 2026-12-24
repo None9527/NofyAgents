@@ -198,7 +198,7 @@ def deploy_main_agent_project(
     create_resp = client.project_create(
         project_id,
         preset="main-agent",
-        extra={"preset_version": "0.2.0"},
+        extra={"preset_version": "0.3.0"},
     )
     created = client.expect_ok(create_resp, f"project.create({project_id})")
     rev = str(created.get("revision", "1"))

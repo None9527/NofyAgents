@@ -39,7 +39,7 @@ pub async fn fill(store: &dyn BudgetStore, prefix: &str) -> Proof {
     for n in 0..8201 {
         let req = request(&format!("call-{n}"));
         let BudgetGroupDecision::Ready(reservations) = store
-            .admit_group(&[spec.clone()], &req, false)
+            .admit_group(std::slice::from_ref(&spec), &req, false)
             .await
             .unwrap()
         else {
@@ -67,10 +67,10 @@ pub async fn verify(store: &dyn BudgetStore, proof: &Proof) {
     assert_eq!(summary.used.model_calls, 8201);
     assert_eq!(summary.reserved, BudgetCost::default());
     assert!(
-        matches!(store.admit_group(&[spec.clone()],first,false).await.unwrap(),BudgetGroupDecision::Replay(r) if r==*receipt)
+        matches!(store.admit_group(std::slice::from_ref(spec),first,false).await.unwrap(),BudgetGroupDecision::Replay(r) if r==*receipt)
     );
     assert!(
-        matches!(store.admit_group(&[spec.clone()],&request("extra"),false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.dimension=="model_calls")
+        matches!(store.admit_group(std::slice::from_ref(spec),&request("extra"),false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.dimension=="model_calls")
     );
     let mut count = 0;
     let mut after = 0;

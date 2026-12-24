@@ -150,10 +150,18 @@ def create_leaf_project(client, scrubber, args, settings, prompt, *, target=TARG
     definition["bindings"]=[r for r in definition.get("bindings",[]) if r["id"]=="files.cwd"]
     definition["context_policies"]=[]
     definition.pop("recipe",None)
-    roots=[definition["model"],definition["prompt"],*definition["tool_packs"],*definition["bindings"],
-           *definition.get("context_sources",[]),*document.get("required_policies",[]),*document.get("required_governance",[])]
     key=lambda r:(r["id"],r["version"])
     by_ref={key(m["reference"]):m for m in document["modules"]}
+    # The independent leaf experiment retains workspace rules, not the official
+    # Main Agent's advisory task-resource context or future template extensions.
+    # Keep the preregistered native leaf registry closed without broadening its
+    # allow-list or changing any already-prepared release.
+    definition["context_sources"]=[
+        r for r in definition.get("context_sources",[])
+        if by_ref[key(r)]["factory"]=="context.rules"
+    ]
+    roots=[definition["model"],definition["prompt"],*definition["tool_packs"],*definition["bindings"],
+           *definition["context_sources"],*document.get("required_policies",[]),*document.get("required_governance",[])]
     retained={}
     while roots:
         ref=roots.pop()

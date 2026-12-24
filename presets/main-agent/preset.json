@@ -35,7 +35,7 @@
             "$module": "child-tools"
           }
         },
-        "digest": "96e698b9d0e6a88ec1b4fccdfaab6727e15ea3fa4b936b8ce0fdffec25324fbb",
+        "digest": "b9fc546792c7017e48ca74b32cf2f9144e01a520bde2a734381636727bbeef7b",
         "exports": {
           "tools": "tools"
         },
@@ -52,7 +52,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.2.0"
       },
       "command": {
         "bindings": {},
@@ -199,7 +199,7 @@
             "$module": "child-tools"
           }
         },
-        "digest": "7f1a49660ca82e34e4f8f52d9f7d9a352bb467128f333fa93732e24b31275f27",
+        "digest": "c05f30d0b96422257b0c3e5e88b9e5e82d59d0caebc5d089a20f300ad445e47f",
         "exports": {
           "tools": "delegate"
         },
@@ -219,7 +219,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.2.0"
       },
       "files": {
         "bindings": {},
@@ -266,7 +266,7 @@
       },
       "guardrails": {
         "bindings": {},
-        "digest": "4ea184c7ce1e56675d9ec48aed7a82621653135f10d6402a1df20a3ce73f3ee1",
+        "digest": "050eb2523b55cc258db2eedff62cd44e54ae1538c31e158d1bb77fc6deb814d6",
         "exports": {
           "floor": "floor",
           "quota": "quota"
@@ -289,7 +289,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.2.0"
       },
       "human": {
         "bindings": {},

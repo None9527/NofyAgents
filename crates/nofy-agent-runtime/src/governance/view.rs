@@ -180,10 +180,9 @@ fn recovered_model_usage(
     if matches.len() != 1 {
         return Ok(Value::Null);
     }
-    let composition = matches
-        .into_iter()
-        .next()
-        .expect("one verified composition");
+    let Some(composition) = matches.into_iter().next() else {
+        return Ok(Value::Null);
+    };
     let recovery = crate::identity::key_hash("model-recovery-v1", &[&composition, thread, run]);
     let journal = crate::identity::key_hash("model-evidence-v1", &[&recovery]);
     let usage: Option<(u64,u64)> = tx.query_row(

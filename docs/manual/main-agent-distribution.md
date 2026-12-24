@@ -13,8 +13,8 @@ python3 scripts/package-main-agent.py \
   --host /path/to/compiled/nofyd \
   --kernel-version 0.1.0 \
   --platform linux-x86_64-gnu \
-  --output /existing/parent/nofy-main-agent-0.3.0
-python3 scripts/package-main-agent.py --check /existing/parent/nofy-main-agent-0.3.0
+  --output /existing/parent/nofy-main-agent-0.4.0
+python3 scripts/package-main-agent.py --check /existing/parent/nofy-main-agent-0.4.0
 ```
 
 On Windows, supply Windows binaries and a platform such as windows-x86_64; filenames receive .exe. On macOS use a macos- target. The script works from explicit paths and never guesses target compatibility. Platform and kernel version are operator declarations, not binary inspection results. A successful checksum check does not prove native Windows/macOS isolation, clean-machine installation, architecture compatibility, dependency availability, or runtime readiness. The selected kernel binaries must already implement the required runtime. Shared library dependencies are not collected automatically.
@@ -25,7 +25,7 @@ On Windows, supply Windows binaries and a platform such as windows-x86_64; filen
 - LICENSE and THIRD-PARTY-NOTICES, copied explicitly from the repository.
 - modules/module-repository.json and every referenced package's source-files.json allowlist.
 - presets/main-agent from its source-files.json allowlist.
-- A minimal presets/index.json with main-agent@0.2.0 as the only default project preset. This tool only emits and verifies the current canonical distribution. Historical distributions may be checked with their original packager; ordinary Runtime release import remains independent of the source preset.
+- A minimal presets/index.json with main-agent@0.3.0 as the only default project preset. This tool only emits and verifies the current canonical distribution. Historical distributions may be checked with their original packager; ordinary Runtime release import remains independent of the source preset.
 - inventory.json recording distribution version, declared kernel version/target, package identities and files.
 - SHA256SUMS.json recording each payload's SHA256, byte size and executable flag, including inventory.json.
 

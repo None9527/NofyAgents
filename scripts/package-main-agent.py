@@ -16,7 +16,7 @@ BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache_
            "credentials.json", "state", "runs", ".env"}
 MANIFEST = "SHA256SUMS.json"
 PRESET = "presets/main-agent"
-MAIN_AGENT = {"id": "main-agent", "version": "0.2.0"}
+MAIN_AGENT = {"id": "main-agent", "version": "0.3.0"}
 
 
 def preset_registry(coordinate, path):
@@ -359,7 +359,7 @@ def verify(output):
     if not mandatory.issubset(records):
         raise ValueError("missing required binaries or registries")
     registry = read_json(output / "presets/index.json")
-    if registry != preset_registry(MAIN_AGENT, "main-agent") or inventory.get("version") != "0.3.0":
+    if registry != preset_registry(MAIN_AGENT, "main-agent") or inventory.get("version") != "0.4.0":
         raise ValueError("invalid preset registry or distribution version; use the original packager for a historical distribution")
     selected, packages = collect_sources(output)
     verify_frozen_preset_imports(output)
@@ -411,7 +411,7 @@ def assemble(root, output, cli, host, kernel_version, platform):
             dst.write(data)
         destination.chmod(0o644)
     write_json(output / "presets/index.json", preset_registry(MAIN_AGENT, "main-agent"))
-    inventory = {"format": "nofy.main-agent-distribution/v1", "version": "0.3.0",
+    inventory = {"format": "nofy.main-agent-distribution/v1", "version": "0.4.0",
                  "kernel_version": kernel_version, "platform": platform,
                  "binary_metadata": "operator-supplied; compatibility not automatically proven",
                  "packages": packages, "files": all_entries}

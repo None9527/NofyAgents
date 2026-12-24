@@ -396,12 +396,12 @@ def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
             ensure_regular_no_symlink(index_path, root)
             index = json.loads(index_path.read_text(encoding="utf-8"))
             presets = index.get("presets", [])
-            coordinate = {"id": "main-agent", "version": "0.2.0"}
+            coordinate = {"id": "main-agent", "version": "0.3.0"}
             ref = presets[0] if isinstance(presets, list) and len(presets) == 1 else {}
             if (index.get("format") != "nofy.preset-registry/v1" or index.get("default") != coordinate
                     or not isinstance(ref, dict) or any(ref.get(k) != v for k,v in coordinate.items())
                     or ref.get("path") != "main-agent" or ref.get("status") != "source-template"):
-                problems.append("presets/index.json: expected exactly one canonical main-agent@0.2.0 source template")
+                problems.append("presets/index.json: expected exactly one canonical main-agent@0.3.0 source template")
             if isinstance(presets, list):
                 for entry in presets:
                     if isinstance(entry, dict) and entry.get("id") == "coding":

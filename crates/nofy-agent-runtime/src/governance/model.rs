@@ -139,17 +139,6 @@ where
         ));
     }
     let unbounded_tokens = bound.max_input_tokens.is_none() || bound.max_output_tokens.is_none();
-    if unbounded_tokens
-        && control.entries.iter().any(|entry| {
-            entry.spec.limits.max_input_tokens.is_some()
-                || entry.spec.limits.max_output_tokens.is_some()
-                || entry.spec.limits.max_total_tokens.is_some()
-        })
-    {
-        return Err(Error::Composition(
-            "hard token budgets require an installed model request bound".into(),
-        ));
-    }
     let fingerprint = recovery::fingerprint(&request)?;
     let recovery = context.capabilities.get::<ModelRecovery>();
     let generation = match &recovery {
@@ -177,7 +166,7 @@ where
             output_tokens: bound.max_output_tokens.unwrap_or(0),
             ..Default::default()
         };
-        let evidence = evidence::AttemptEvidence::new(
+        let mut evidence = evidence::AttemptEvidence::new(
             recovery.clone(),
             context,
             operation_id,
@@ -203,7 +192,17 @@ where
                 if reason.get("kind").and_then(serde_json::Value::as_str)
                     == Some("budget_uncertain") =>
             {
-                evidence.note().await?;
+                if let (Some(reserved), Some(unbounded)) = (
+                    reason.get("original_reservation").filter(|v| !v.is_null()),
+                    reason
+                        .get("original_unbounded_tokens")
+                        .and_then(Value::as_bool),
+                ) {
+                    let previous: BudgetCost = serde_json::from_value(reserved.clone())
+                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    evidence.original_reservation(previous, unbounded);
+                    evidence.note().await?;
+                }
                 return Err(Error::GovernancePaused(reason));
             }
             other => other?,
@@ -215,6 +214,30 @@ where
                     .map_err(|e| Error::Checkpoint(format!("invalid model budget receipt: {e}")))?
             }
             runtime::GroupAdmission::Ready(held) => {
+                // Existing dispatched attempts can only enter this branch
+                // under exact reconciliation evidence. Preserve their original
+                // reservation/accounting; never dispatch using an obsolete bound.
+                let (original_reserved, original_unbounded) = held
+                    .first()
+                    .map(|h| {
+                        (
+                            h.reservation.request().reserve,
+                            h.reservation.request().unbounded_tokens,
+                        )
+                    })
+                    .unwrap_or((reserved, unbounded_tokens));
+                if held.iter().any(|h| {
+                    h.reservation.request().reserve != original_reserved
+                        || h.reservation.request().unbounded_tokens != original_unbounded
+                }) || (evidence.result.is_none()
+                    && (original_reserved != reserved || original_unbounded != unbounded_tokens))
+                {
+                    return Err(Error::Checkpoint(
+                        "model budget original reservation changed".into(),
+                    ));
+                }
+                let reserved = original_reserved;
+                evidence.original_reservation(reserved, original_unbounded);
                 evidence.note().await?;
                 let mut attempt_context = context.clone();
                 let timing = (model.tracks_dispatch() && evidence.result.is_none()).then(|| {

@@ -428,6 +428,11 @@ async fn native_fenced_capacity(url: &str) {
     let b = NetworkRuntimeCore::connect(url).await.unwrap();
     group_contract::fenced_capacity_contract(&a, &b, &format!("capacity-{}", uuid::Uuid::new_v4()))
         .await;
+    group_contract::historical_model_bounds_contract(
+        &a,
+        &format!("historical-{}", uuid::Uuid::new_v4()),
+    )
+    .await;
 }
 #[tokio::test]
 #[ignore = "native PostgreSQL contract"]

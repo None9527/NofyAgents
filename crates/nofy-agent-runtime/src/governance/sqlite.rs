@@ -236,19 +236,44 @@ async fn has_live_capacity(
     let lease = lease.clone();
     let clock = store.clock.clone();
     let key = scope.key();
-    store.read_transaction(move|tx|{
-        let now=clock.now_ms();
-        check_lease(tx,&lease,now)?;
-        let Some(root)=summary(tx,&key)? else{return Ok(false);};
-        for id in root.tracked_claims{
-            let op=operation(tx,&key,&id)?.ok_or_else(||invalid("tracked operation missing"))?;
-            let Some(live)=op.liveness else{continue;};
-            if op.receipt.is_some() || !op.dispatched || live.until_ms<=now{continue;}
-            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_runtime_leases WHERE key=?1 AND owner=?2 AND fence=?3 AND expires_ms>?4)",params![live.lease_key,live.lease_owner,live.lease_fence,i64::try_from(now).map_err(db_error)?],|r|r.get(0)).map_err(db_error)?;
-            if active{return Ok(true);}
-        }
-        Ok(false)
-    }).await
+    store
+        .read_transaction(move |tx| {
+            let now = clock.now_ms();
+            check_lease(tx, &lease, now)?;
+            let Some(root) = summary(tx, &key)? else {
+                return Ok(false);
+            };
+            for id in root.tracked_claims {
+                let op = operation(tx, &key, &id)?
+                    .ok_or_else(|| invalid("tracked operation missing"))?;
+                let Some(live) = op.liveness else {
+                    continue;
+                };
+                if op.receipt.is_some() || !op.dispatched || live.until_ms <= now {
+                    continue;
+                }
+                let active: bool = tx
+                    .query_row(
+                        concat!(
+                            "SELECT EXISTS(SELECT 1 FROM agent_runtime_leases ",
+                            "WHERE key=?1 AND owner=?2 AND fence=?3 AND expires_ms>?4)"
+                        ),
+                        params![
+                            live.lease_key,
+                            live.lease_owner,
+                            live.lease_fence,
+                            i64::try_from(now).map_err(db_error)?
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if active {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
 }
 async fn refresh_capacity_liveness(
     store: &SqliteStore,
@@ -533,10 +558,14 @@ pub(crate) fn settle_background_job(
     let root = submission
         .resource_root_run_id()
         .ok_or_else(|| invalid("background resource root missing"))?;
-    let mut query=tx.prepare("SELECT r.key FROM agent_runtime_budget_roots r
-        WHERE json_extract(r.key,'$.root_run_id')=?1 AND EXISTS(
-            SELECT 1 FROM agent_runtime_budget_operations o WHERE o.root_key=r.key AND o.operation_key=?2)
-        LIMIT 257").map_err(db_error)?;
+    let mut query = tx
+        .prepare(concat!(
+            "SELECT r.key FROM agent_runtime_budget_roots r ",
+            "WHERE json_extract(r.key,'$.root_run_id')=?1 AND EXISTS(",
+            "SELECT 1 FROM agent_runtime_budget_operations o ",
+            "WHERE o.root_key=r.key AND o.operation_key=?2) LIMIT 257"
+        ))
+        .map_err(db_error)?;
     let rows = query
         .query_map(params![root, request.operation_id], |r| {
             r.get::<_, String>(0)

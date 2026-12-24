@@ -311,13 +311,30 @@ pub(crate) async fn reserve(
         match decision {
             BudgetGroupDecision::Ready(reservations) => {
                 if reservations.len() != entries.len()
-                    || reservations
-                        .iter()
-                        .zip(&entries)
-                        .any(|(r, e)| r.scope() != &e.spec.scope)
+                    || reservations.iter().zip(&entries).any(|(r, e)| {
+                        r.scope() != &e.spec.scope
+                            || !(super::fingerprint::same_child_request(r.request(), &request)
+                                || (controlled_resume
+                                    && super::engine::same_dispatched_model_identity(
+                                        r.request(),
+                                        &request,
+                                    )))
+                    })
                 {
                     return Err(Error::Checkpoint(
                         "budget group returned mismatched authority".into(),
+                    ));
+                }
+                if !controlled_resume
+                    && unbounded_tokens
+                    && specs.iter().any(|s| {
+                        s.limits.max_input_tokens.is_some()
+                            || s.limits.max_output_tokens.is_some()
+                            || s.limits.max_total_tokens.is_some()
+                    })
+                {
+                    return Err(Error::Composition(
+                        "hard token budgets require an installed model request bound".into(),
                     ));
                 }
                 for guard in activity_guards.iter().flatten() {
@@ -355,8 +372,8 @@ pub(crate) async fn reserve(
                     // A failed admission does not own any capacity. Release
                     // our own mark before deciding if other work can settle.
                     drop(activity_guards);
-                    if let Some((signal, change)) =
-                        position.and_then(|i| signals[i].as_ref().zip(changes[i].as_mut()))
+                    if let Some((signal, change)) = position
+                        .and_then(|i| signals.get(i)?.as_ref().zip(changes.get_mut(i)?.as_mut()))
                     {
                         // Any committed operation change since admission
                         // began merits a fresh check before sleeping.
@@ -427,9 +444,15 @@ pub(crate) async fn reserve(
                 BudgetStopRecorder::ledger_denied(context, phase, &scope, &denial);
                 return Err(Error::BudgetExceeded);
             }
-            BudgetGroupDecision::Uncertain { scope } => {
+            BudgetGroupDecision::Uncertain {
+                scope,
+                original_request,
+            } => {
                 return Err(Error::GovernancePaused(
-                    serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":scope}),
+                    serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":scope,
+                        "original_reservation":original_request.as_ref().map(|r|r.reserve),
+                        "original_unbounded_tokens":original_request.as_ref().map(|r|r.unbounded_tokens)
+                    }),
                 ));
             }
         }
@@ -611,7 +634,7 @@ mod capacity_tests {
         };
         assert!(matches!(
             store
-                .admit_group(&[spec.clone()], &unknown, false)
+                .admit_group(std::slice::from_ref(&spec), &unknown, false)
                 .await
                 .unwrap(),
             BudgetGroupDecision::Ready(_)
@@ -671,7 +694,7 @@ mod capacity_tests {
             unbounded_tokens: false,
         };
         let BudgetGroupDecision::Ready(held) = owner
-            .admit_group(&[spec.clone()], &req, false)
+            .admit_group(std::slice::from_ref(&spec), &req, false)
             .await
             .unwrap()
         else {

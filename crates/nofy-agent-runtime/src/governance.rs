@@ -56,7 +56,7 @@ pub(crate) fn background_lifecycle_request(
         unbounded_tokens: false,
     })
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn background_terminal_request(
     submission: &crate::runtime_contract::ProgramSubmission,
     status: crate::runtime_contract::JobStatus,
@@ -380,6 +380,7 @@ pub enum BudgetGroupDecision {
     },
     Uncertain {
         scope: BudgetScope,
+        original_request: Option<BudgetRequest>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -424,6 +425,17 @@ pub trait BudgetStore: Send + Sync {
                 "budget store must implement atomic multi-floor admission".into(),
             ));
         };
+        // Custom single-floor stores do not claim native replay-bound
+        // compatibility. Fresh hard authority still needs a proven maximum.
+        if request.unbounded_tokens
+            && (spec.limits.max_input_tokens.is_some()
+                || spec.limits.max_output_tokens.is_some()
+                || spec.limits.max_total_tokens.is_some())
+        {
+            return Err(Error::Composition(
+                "hard token budgets require an installed model request bound".into(),
+            ));
+        }
         let reservation = match self.reserve(spec, request).await? {
             BudgetDecision::Granted(r) | BudgetDecision::Uncertain(r) => r,
             BudgetDecision::Replay(r) => return Ok(BudgetGroupDecision::Replay(r)),
@@ -466,6 +478,7 @@ pub trait BudgetStore: Send + Sync {
             }
             BudgetClaim::Uncertain => BudgetGroupDecision::Uncertain {
                 scope: spec.scope.clone(),
+                original_request: Some(reservation.request.clone()),
             },
         })
     }

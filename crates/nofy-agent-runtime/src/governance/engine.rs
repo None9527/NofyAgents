@@ -18,7 +18,7 @@ pub(super) struct DispatchLiveness {
     pub until_ms: u64,
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(super) fn track_claim(
     transition: &mut Transition,
     lease: &crate::lease::Lease,
@@ -53,7 +53,7 @@ pub(super) fn track_claim(
         .insert(op.request.operation_id.clone());
     Ok(())
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(super) fn refresh_claim(
     summary: BudgetSummary,
     mut operation: Operation,
@@ -247,6 +247,25 @@ pub(super) fn enroll(
     summary.last_seen_ms = now.max(summary.last_seen_ms);
     Ok(summary)
 }
+/// Bounds can change across an adapter correction. Only the exact already
+/// dispatched model attempt may reuse the old token reservation; purpose,
+/// request digest, physical dispatch count and operation scope cannot change.
+pub(super) fn same_dispatched_model_identity(old: &BudgetRequest, next: &BudgetRequest) -> bool {
+    if old.activity != BudgetActivity::Operation
+        || old.reserve.model_calls == 0
+        || old.reserve.tool_calls != 0
+        || old.reserve.child_calls != 0
+        || old.fingerprint.len() != 64
+        || !old.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let mut expected = old.clone();
+    expected.reserve.input_tokens = next.reserve.input_tokens;
+    expected.reserve.output_tokens = next.reserve.output_tokens;
+    expected.unbounded_tokens = next.unbounded_tokens;
+    expected == *next
+}
 pub(super) fn reserve(
     spec: &BudgetSpec,
     old: Option<BudgetSummary>,
@@ -254,13 +273,17 @@ pub(super) fn reserve(
     request: &BudgetRequest,
     now: u64,
 ) -> Result<Transition, Error> {
+    // A previously dispatched exact attempt may replay or reconcile its
+    // original reservation even if a new adapter cannot prove that bound.
+    // This exception never authorizes a fresh or previously unclaimed call.
     if request.unbounded_tokens
         && (spec.limits.max_input_tokens.is_some()
             || spec.limits.max_output_tokens.is_some()
             || spec.limits.max_total_tokens.is_some())
+        && operation.as_ref().is_none_or(|op| !op.dispatched)
     {
-        return Err(invalid(
-            "unbounded model usage cannot enter a token-limited scope",
+        return Err(Error::Composition(
+            "hard token budgets require an installed model request bound".into(),
         ));
     }
     if spec.scope.root_run_id.trim().is_empty()
@@ -279,7 +302,10 @@ pub(super) fn reserve(
     }
     let mut summary = enroll(spec, old, now)?;
     if let Some(operation) = operation {
-        if !super::fingerprint::same_child_request(&operation.request, request) {
+        if !(super::fingerprint::same_child_request(&operation.request, request)
+            || (operation.dispatched
+                && same_dispatched_model_identity(&operation.request, request)))
+        {
             return Err(invalid(
                 "budget operation identity reused with changed request",
             ));
@@ -314,35 +340,34 @@ pub(super) fn reserve(
         .is_some_and(|maximum| request.depth > maximum)
     {
         Some(denial("limit_exceeded", "depth"))
-    } else if request.activity == BudgetActivity::Operation
-        && spec
-            .limits
-            .max_concurrent_operations
-            .is_some_and(|maximum| summary.active_operations >= maximum)
-    {
-        Some(denial(
-            if spec.limits.max_concurrent_operations == Some(0) {
-                "limit_exceeded"
-            } else {
-                "capacity_contended"
-            },
-            "concurrent_operations",
-        ))
-    } else if request.activity == BudgetActivity::Child
-        && spec
-            .limits
-            .max_active_children
-            .is_some_and(|maximum| summary.active_children >= maximum)
-    {
-        Some(denial("limit_exceeded", "active_children"))
     } else {
-        // Distinguish actual exhaustion from resource claims that may
-        // still settle. A logical parent child claim cannot wait for its
-        // own descendant, so child_calls remains a strict explicit limit.
+        // True cumulative exhaustion takes priority over temporary capacity.
         let actual = summary.used.add(request.reserve)?;
         if let Some(hard) = exceeds(&spec.limits, actual)? {
             Some(hard)
+        } else if request.activity == BudgetActivity::Operation
+            && spec
+                .limits
+                .max_concurrent_operations
+                .is_some_and(|maximum| summary.active_operations >= maximum)
+        {
+            Some(denial(
+                if spec.limits.max_concurrent_operations == Some(0) {
+                    "limit_exceeded"
+                } else {
+                    "capacity_contended"
+                },
+                "concurrent_operations",
+            ))
+        } else if request.activity == BudgetActivity::Child
+            && spec
+                .limits
+                .max_active_children
+                .is_some_and(|maximum| summary.active_children >= maximum)
+        {
+            Some(denial("limit_exceeded", "active_children"))
         } else {
+            // A logical child must not wait for its own ancestor's permit.
             let projected = actual.add(summary.reserved)?;
             exceeds(&spec.limits, projected)?.map(|mut d| {
                 if d.dimension != "child_calls" {
@@ -665,7 +690,7 @@ pub(super) fn settle(
 }
 /// Settle only the exact native child lifecycle, never an unknown model/tool
 /// effect. A job terminal transition is the evidence for this logical slot.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(super) fn settle_background_transition(
     summary: BudgetSummary,
     op: Operation,
@@ -695,7 +720,10 @@ pub(super) struct GroupInput {
 pub(super) fn validate_group_specs(specs: &[BudgetSpec]) -> Result<(), Error> {
     if specs.is_empty()
         || specs.len() > 256
-        || specs.windows(2).any(|pair| pair[0].scope >= pair[1].scope)
+        || specs.windows(2).any(|pair| match pair {
+            [first, second] => first.scope >= second.scope,
+            _ => true,
+        })
     {
         return Err(invalid(
             "budget group requires 1..256 unique canonically ordered scopes",
@@ -706,9 +734,12 @@ pub(super) fn validate_group_specs(specs: &[BudgetSpec]) -> Result<(), Error> {
 pub(super) fn validate_group_reservations(reservations: &[BudgetReservation]) -> Result<(), Error> {
     if reservations.is_empty()
         || reservations.len() > 256
-        || reservations.windows(2).any(|pair| {
-            pair[0].scope >= pair[1].scope
-                || pair[0].request.operation_id != pair[1].request.operation_id
+        || reservations.windows(2).any(|pair| match pair {
+            [first, second] => {
+                first.scope >= second.scope
+                    || first.request.operation_id != second.request.operation_id
+            }
+            _ => true,
         })
     {
         return Err(invalid(
@@ -776,7 +807,17 @@ pub(super) fn plan_group(
                         )?],
                     ));
                 }
-                _ => return Ok((BudgetGroupDecision::Uncertain { scope }, vec![])),
+                _ => {
+                    return Ok((
+                        BudgetGroupDecision::Uncertain {
+                            scope,
+                            original_request: operation
+                                .filter(|op| op.dispatched)
+                                .map(|op| op.request),
+                        },
+                        vec![],
+                    ));
+                }
             }
         }
         return Ok((BudgetGroupDecision::Replay(receipt), transitions));
@@ -836,7 +877,13 @@ pub(super) fn plan_group(
                 }
             }
             BudgetClaim::Uncertain => {
-                return Ok((BudgetGroupDecision::Uncertain { scope }, vec![]));
+                return Ok((
+                    BudgetGroupDecision::Uncertain {
+                        scope,
+                        original_request: Some(reservation.request.clone()),
+                    },
+                    vec![],
+                ));
             }
             BudgetClaim::Denied(denial) => {
                 return Ok((

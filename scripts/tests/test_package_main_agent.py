@@ -44,7 +44,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_roundtrip_and_allowlist(self):
         self.build()
-        self.assertEqual(pkg.verify(self.out)["version"], "0.3.0")
+        self.assertEqual(pkg.verify(self.out)["version"], "0.4.0")
         self.assertEqual(pkg.read_json(self.out / "presets/index.json"), pkg.preset_registry(pkg.MAIN_AGENT, "main-agent"))
         self.assertFalse((self.out / "presets/omni").exists())
         self.assertFalse((self.out / ".env").exists())
@@ -181,11 +181,11 @@ class ModuleSyncGateTests(unittest.TestCase):
             json.dumps(
                 {
                     "format": "nofy.preset-registry/v1",
-                    "default": {"id": "main-agent", "version": "0.2.0"},
+                    "default": {"id": "main-agent", "version": "0.3.0"},
                     "presets": [
                         {
                             "id": "main-agent",
-                            "version": "0.2.0",
+                            "version": "0.3.0",
                             "path": "main-agent",
                             "status": "source-template",
                         }

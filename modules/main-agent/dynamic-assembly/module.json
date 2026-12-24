@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "dynamic-assembly",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compile and run a bounded Agent or Workflow from declarations over explicitly bound models and tools.",
   "parameters_schema": {
     "type": "object",

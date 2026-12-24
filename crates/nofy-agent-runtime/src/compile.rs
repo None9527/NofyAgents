@@ -9,7 +9,7 @@ fn version_one() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefinitionSettings {
     #[serde(
@@ -28,17 +28,6 @@ pub struct DefinitionSettings {
         skip_serializing_if = "crate::settings::ToolArgumentCoercion::is_default"
     )]
     pub tool_argument_coercion: crate::settings::ToolArgumentCoercion,
-}
-impl Default for DefinitionSettings {
-    fn default() -> Self {
-        Self {
-            input_delivery: Default::default(),
-            max_steps: None,
-            model: Default::default(),
-            scope_identity: None,
-            tool_argument_coercion: Default::default(),
-        }
-    }
 }
 
 /// Versioned declarative configuration entry point for compiling an `Agent`;

@@ -390,8 +390,10 @@ mod sqlite {
             },
         };
         let first = request("a", 2, 2);
-        let BudgetGroupDecision::Ready(held) =
-            a.admit_group(&[spec.clone()], &first, false).await.unwrap()
+        let BudgetGroupDecision::Ready(held) = a
+            .admit_group(std::slice::from_ref(&spec), &first, false)
+            .await
+            .unwrap()
         else {
             panic!("first")
         };
@@ -410,7 +412,7 @@ mod sqlite {
         );
         let second = request("second", 2, 2);
         assert!(
-            matches!(b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+            matches!(b.admit_group(std::slice::from_ref(&spec),&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
         );
         let s = b.inspect(&spec.scope).await.unwrap().unwrap();
         assert_eq!(
@@ -655,4 +657,5 @@ async fn sqlite_native_fenced_capacity_survives_worker_loss() {
     let a = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
     let b = nofy_agent_runtime::durable::SqliteStore::open(&path).unwrap();
     group_contract::fenced_capacity_contract(&a, &b, "fenced-capacity").await;
+    group_contract::historical_model_bounds_contract(&a, "sqlite").await;
 }

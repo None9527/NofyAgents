@@ -176,7 +176,7 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
     let first = req("first");
     let second = req("second");
     let BudgetGroupDecision::Ready(old) = state_a
-        .admit_group(&[spec.clone()], &first, false)
+        .admit_group(std::slice::from_ref(&spec), &first, false)
         .await
         .unwrap()
     else {
@@ -185,7 +185,7 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
     assert!(state_b.has_live_capacity(&spec.scope).await.unwrap());
     assert!(state_a.refresh_capacity_liveness(&old).await.unwrap());
     assert!(
-        matches!(state_b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+        matches!(state_b.admit_group(std::slice::from_ref(&spec),&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
     );
     // Host loss: no local proof remains, and the original provider effect
     // has not been observed as terminal. A different request is still denied.
@@ -193,7 +193,7 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
     assert!(!state_b.has_live_capacity(&spec.scope).await.unwrap());
     assert!(state_a.refresh_capacity_liveness(&old).await.is_err());
     assert!(
-        matches!(state_b.admit_group(&[spec.clone()],&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
+        matches!(state_b.admit_group(std::slice::from_ref(&spec),&second,false).await.unwrap(),BudgetGroupDecision::Denied{denial,..} if denial.reason=="capacity_contended")
     );
     let before = state_b.inspect(&spec.scope).await.unwrap().unwrap();
     assert_eq!(
@@ -208,13 +208,13 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
     // without claiming a fresh dispatch. No inference from expired lease.
     assert!(matches!(
         state_b
-            .admit_group(&[spec.clone()], &first, false)
+            .admit_group(std::slice::from_ref(&spec), &first, false)
             .await
             .unwrap(),
         BudgetGroupDecision::Uncertain { .. }
     ));
     let BudgetGroupDecision::Ready(reconciled) = state_b
-        .admit_group(&[spec.clone()], &first, true)
+        .admit_group(std::slice::from_ref(&spec), &first, true)
         .await
         .unwrap()
     else {
@@ -236,7 +236,7 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
         .await
         .unwrap();
     let BudgetGroupDecision::Ready(new) = state_b
-        .admit_group(&[spec.clone()], &second, false)
+        .admit_group(std::slice::from_ref(&spec), &second, false)
         .await
         .unwrap()
     else {
@@ -274,4 +274,100 @@ pub async fn fenced_capacity_contract<A: nofy_agent_runtime::lease::LeaseAuthori
     assert!(end.tracked_claims.is_empty());
     assert!(!state_b.has_live_capacity(&spec.scope).await.unwrap());
     b.release_lease(&lease_b).await.unwrap();
+}
+
+/// Historical model bound corrections may not redispatch an accepted attempt
+/// or apply its earlier, smaller bound to a genuinely fresh operation.
+pub async fn historical_model_bounds_contract(store: &dyn BudgetStore, prefix: &str) {
+    let spec = BudgetSpec {
+        scope: BudgetScope {
+            root_run_id: format!("{prefix}-old-bound"),
+            identity: "meter".into(),
+        },
+        limits: BudgetLimits {
+            max_total_tokens: Some(100),
+            ..Default::default()
+        },
+    };
+    let old = BudgetRequest {
+        operation_id: "old-attempt".into(),
+        fingerprint: "a".repeat(64),
+        reserve: BudgetCost {
+            model_calls: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        },
+        depth: 0,
+        activity: BudgetActivity::Operation,
+        unbounded_tokens: false,
+    };
+    let BudgetGroupDecision::Ready(original) = store
+        .admit_group(std::slice::from_ref(&spec), &old, false)
+        .await
+        .unwrap()
+    else {
+        panic!("original")
+    };
+    let mut corrected = old.clone();
+    corrected.reserve.input_tokens = 0;
+    corrected.reserve.output_tokens = 0;
+    corrected.unbounded_tokens = true;
+    assert!(
+        matches!(store.admit_group(std::slice::from_ref(&spec),&corrected,false).await.unwrap(),BudgetGroupDecision::Uncertain{original_request:Some(r),..} if r==old)
+    );
+    let BudgetGroupDecision::Ready(reconciled) = store
+        .admit_group(std::slice::from_ref(&spec), &corrected, true)
+        .await
+        .unwrap()
+    else {
+        panic!("exact evidence")
+    };
+    assert_eq!(reconciled[0].request(), &old);
+    let receipt = BudgetReceipt {
+        used: BudgetCost {
+            model_calls: 1,
+            input_tokens: 3,
+            output_tokens: 2,
+            ..Default::default()
+        },
+        value: json!({"observed":true}),
+    };
+    store
+        .settle_group(&reconciled, receipt.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(store.admit_group(std::slice::from_ref(&spec),&corrected,false).await.unwrap(),BudgetGroupDecision::Replay(r) if r==receipt)
+    );
+    assert!(matches!(
+        store.claim(&original[0]).await.unwrap(),
+        BudgetClaim::Replay(_)
+    ));
+    let mut fresh = corrected.clone();
+    fresh.operation_id = "fresh".into();
+    assert!(
+        store
+            .admit_group(std::slice::from_ref(&spec), &fresh, false)
+            .await
+            .is_err()
+    );
+    let mut changed = corrected.clone();
+    changed.fingerprint = "b".repeat(64);
+    assert!(
+        store
+            .admit_group(std::slice::from_ref(&spec), &changed, false)
+            .await
+            .is_err()
+    );
+    let final_state = store.inspect(&spec.scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            final_state.operation_count,
+            final_state.used.model_calls,
+            final_state.used.input_tokens,
+            final_state.used.output_tokens
+        ),
+        (1, 1, 3, 2)
+    );
 }

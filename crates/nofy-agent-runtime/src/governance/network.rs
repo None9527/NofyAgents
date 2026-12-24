@@ -391,21 +391,28 @@ async fn has_live_capacity(
             }
             // Advisory read: never lock another worker's lease while the
             // shared budget root is locked.
-            let stmt=core.query("SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=$1","SELECT original_key,owner,fence,expires_ms FROM nofy_runtime_leases_v1 WHERE key_hash=?");
+            let stmt = core.query(
+                concat!(
+                    "SELECT original_key,owner,fence,expires_ms ",
+                    "FROM nofy_runtime_leases_v1 WHERE key_hash=$1"
+                ),
+                concat!(
+                    "SELECT original_key,owner,fence,expires_ms ",
+                    "FROM nofy_runtime_leases_v1 WHERE key_hash=?"
+                ),
+            );
             if let Some(row) = sqlx::query(stmt)
                 .bind(digest_key(&live.lease_key))
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_error)?
+                && row.try_get::<String, _>("original_key").map_err(db_error)? == live.lease_key
+                && row.try_get::<String, _>("owner").map_err(db_error)? == live.lease_owner
+                && row.try_get::<i64, _>("fence").map_err(db_error)? == live.lease_fence
+                && row.try_get::<i64, _>("expires_ms").map_err(db_error)? > now
             {
-                if row.try_get::<String, _>("original_key").map_err(db_error)? == live.lease_key
-                    && row.try_get::<String, _>("owner").map_err(db_error)? == live.lease_owner
-                    && row.try_get::<i64, _>("fence").map_err(db_error)? == live.lease_fence
-                    && row.try_get::<i64, _>("expires_ms").map_err(db_error)? > now
-                {
-                    active = true;
-                    break;
-                }
+                active = true;
+                break;
             }
         }
     }
@@ -753,9 +760,19 @@ pub(crate) async fn settle_background_job(
     let root = submission
         .resource_root_run_id()
         .ok_or_else(|| invalid("background resource root missing"))?;
-    let stmt=core.query(
-        "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r WHERE (r.original_key::jsonb->>'root_run_id')=$1 AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o WHERE o.root_hash=r.key_hash AND o.operation_hash=$2) LIMIT 257",
-        "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r WHERE JSON_UNQUOTE(JSON_EXTRACT(r.original_key,'$.root_run_id'))=? AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o WHERE o.root_hash=r.key_hash AND o.operation_hash=?) LIMIT 257"
+    let stmt = core.query(
+        concat!(
+            "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r ",
+            "WHERE (r.original_key::jsonb->>'root_run_id')=$1 ",
+            "AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o ",
+            "WHERE o.root_hash=r.key_hash AND o.operation_hash=$2) LIMIT 257"
+        ),
+        concat!(
+            "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r ",
+            "WHERE JSON_UNQUOTE(JSON_EXTRACT(r.original_key,'$.root_run_id'))=? ",
+            "AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o ",
+            "WHERE o.root_hash=r.key_hash AND o.operation_hash=?) LIMIT 257"
+        ),
     );
     let rows = sqlx::query_scalar::<_, String>(stmt)
         .bind(root)

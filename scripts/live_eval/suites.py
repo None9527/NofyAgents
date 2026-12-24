@@ -3957,7 +3957,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         for label, allow_flag in (("omitted", None), ("explicit_false", False)):
             p_id = f"s8-omni-priv-{label[:4]}-{uuid.uuid4().hex[:5]}"
             c_r = ctx.client.expect_ok(
-                ctx.client.project_create(p_id, preset="main-agent", extra={"preset_version": "0.2.0"}),
+                ctx.client.project_create(p_id, preset="main-agent", extra={"preset_version": "0.3.0"}),
                 f"S8 Probe C project.create({label})",
             )
             p_rev = str(c_r.get("revision", "1"))
@@ -4000,7 +4000,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 
         p_allow_id = f"s8-omni-priv-true-{uuid.uuid4().hex[:5]}"
         c_allow = ctx.client.expect_ok(
-            ctx.client.project_create(p_allow_id, preset="main-agent", extra={"preset_version": "0.2.0"}),
+            ctx.client.project_create(p_allow_id, preset="main-agent", extra={"preset_version": "0.3.0"}),
             "S8 Probe C project.create(explicit_true)",
         )
         p_allow_rev = str(c_allow.get("revision", "1"))

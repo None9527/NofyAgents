@@ -1,6 +1,6 @@
 # Adaptive Resource Governance
 
-Status: implementation plan, not a statement of completed capabilities.
+Status: adaptive resource governance implementation under final native and cross-platform validation. This document separates the intended architecture from explicitly bounded exceptional paths.
 
 ## Product contract
 
@@ -73,7 +73,14 @@ exceeding a hard ceiling is a typed task stop. A temporary conflict because
 live reservations consume the remaining availability is a capacity wait if
 those reservations can settle; wait with cancellation and wake on change.
 Unknown dispatch/charge state requires reconciliation, not optimistic release
-or endless retry. Permit release and durable charge reconciliation are separate.
+or endless retry. A native, explicitly bounded operation claim tracks a
+short worker heartbeat under its exact persisted lease fence; contention can
+wait across Host processes while that proof remains current. A missing or
+expired proof never frees the reservation. The liveness proof does not attest
+remote provider termination or provider-wide independent-task capacity.
+A background child's logical slot settles with the original native terminal
+job in one transaction, not with worker loss, pause or retry; separately
+unresolved provider and tool effects remain untouched. Permit release and durable charge reconciliation are separate.
 If waiting descendants would occupy all worker permits their parents need,
 release only the appropriate physical execution permit; do not discard their
 logical ownership or durable effect reservations.
@@ -89,8 +96,13 @@ supported modes, not a desired response size. Request
 retries, malformed/truncated tool responses and confirmed usage are accounted
 for separately, without executing incomplete tool batches.
 
-Long task operation records need bounded, paged access and safe archival/
-compaction based on a durable replay boundary. A storage-size threshold is not
+Long task operation records use individually keyed receipts, checked
+cumulative counters, and bounded pagination rather than an 8,192-operation
+business quota. Unmetered model receipts use per-attempt checkpoints, with
+read-only legacy aggregate lookup; an accepted original receipt is not replayed
+as a new dispatch. Exceptional retry-command and operator-reconciliation
+journals still have explicit storage-size bounds; archival/compaction of these
+management records must preserve accepted identities and unresolved claims. A storage-size threshold is not
 a business quota. Preserve outcome/effect identity and cumulative consumption;
 unsettled records cannot be pruned as if they were receipts.
 

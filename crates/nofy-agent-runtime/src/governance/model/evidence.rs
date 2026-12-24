@@ -41,6 +41,12 @@ impl AttemptEvidence {
             result,
         })
     }
+    pub fn original_reservation(&mut self, reserved: BudgetCost, unbounded_tokens: bool) {
+        if let Some(target) = &mut self.target {
+            target.reserved = reserved;
+            target.unbounded_tokens = unbounded_tokens;
+        }
+    }
     pub async fn note(&self) -> Result<(), Error> {
         if let (Some(journal), Some(target)) = (&self.journal, &self.target) {
             journal.note_model_attempt(target.clone()).await?;

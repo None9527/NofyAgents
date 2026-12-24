@@ -71,7 +71,7 @@ impl ExecutionSnapshot {
     /// dependency closure to survive unchanged. This is a conservative native
     /// admission check, not a claim that different declarations are equivalent.
     /// Extra authority floors are allowed; an independent user task is exempt.
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn verify_continuation_governance(&self, origin: &Self) -> Result<(), Error> {
         use crate::registry::ModuleRef;
         use std::collections::{BTreeMap, BTreeSet};

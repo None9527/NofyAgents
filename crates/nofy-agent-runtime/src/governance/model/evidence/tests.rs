@@ -530,3 +530,164 @@ async fn failure_evidence_settles_once_and_issues_the_original_explicit_retry_ti
         2
     );
 }
+
+#[tokio::test]
+async fn changed_model_bounds_replay_and_reconcile_old_dispatched_attempts_only() {
+    struct UnknownBound(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for UnknownBound {
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("an old claim or fresh unproven hard-bound request must not dispatch")
+        }
+    }
+    let model = UnknownBound(AtomicUsize::new(0));
+    let store = Arc::new(InMemoryBudgetStore::default());
+    let profile = Arc::new(
+        GovernanceProfile::new(
+            Arc::new(
+                InstalledBudget::install(
+                    store.clone(),
+                    BudgetLimits::default(),
+                    "old-model-bound",
+                    1,
+                )
+                .unwrap(),
+            ),
+            BudgetLimits {
+                max_total_tokens: Some(100),
+                ..Default::default()
+            },
+            ModelRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let mut context = RunContext::new("thread", "run");
+    let _guard = runtime::prepare(std::slice::from_ref(&profile), &mut context, false)
+        .await
+        .unwrap();
+    let journal = ModelRecovery::new(
+        Arc::new(InMemoryCheckpointer::default()),
+        "composition",
+        &context,
+    );
+    context.capabilities.insert(journal.clone());
+    let control = context.capabilities.get::<BudgetControl>().unwrap();
+    let spec = &control.entries[0].spec;
+    let old = |id: &str| BudgetRequest {
+        operation_id: serde_json::to_string(&(id, 0u32)).unwrap(),
+        fingerprint: recovery::fingerprint(&request()).unwrap(),
+        reserve: BudgetCost {
+            steps: 1,
+            model_calls: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        },
+        depth: 0,
+        activity: BudgetActivity::Operation,
+        unbounded_tokens: false,
+    };
+    let sample = |id: &'static str| {
+        sample_model(&model, request(), &context, id, true, |_| async { Ok(()) })
+    };
+    let old_claim = old("pending");
+    let BudgetGroupDecision::Ready(held) = store
+        .admit_group(std::slice::from_ref(spec), &old_claim, false)
+        .await
+        .unwrap()
+    else {
+        panic!("old dispatched")
+    };
+    // First recover a crash between durable dispatch claim and recording its
+    // reconciliation target. The target must use the old native bound.
+    assert!(matches!(
+        sample("pending").await,
+        Err(Error::GovernancePaused(_))
+    ));
+    let targets = journal.model_targets().await.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].reserved, old_claim.reserve);
+    assert!(!targets[0].unbounded_tokens);
+    // Exact operator evidence settles only this original claim, never IO.
+    journal
+        .accept_model_evidence(
+            ModelReconciliation {
+                ticket: targets[0].ticket.clone(),
+                result: ModelReconciliationResult::Completed {
+                    response: response("old result"),
+                },
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sample("pending").await.unwrap().output, "old result");
+    assert_eq!(sample("pending").await.unwrap().output, "old result");
+    let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            summary.used.model_calls,
+            summary.used.input_tokens,
+            summary.used.output_tokens
+        ),
+        (1, 3, 2)
+    );
+    assert_eq!(summary.reserved, BudgetCost::default());
+    assert!(journal.model_targets().await.unwrap().is_empty());
+    // Another old complete receipt whose primary checkpoint was lost.
+    let completed = old("completed");
+    let BudgetGroupDecision::Ready(cached) = store
+        .admit_group(std::slice::from_ref(spec), &completed, false)
+        .await
+        .unwrap()
+    else {
+        panic!("old completed")
+    };
+    store
+        .settle_group(
+            &cached,
+            BudgetReceipt {
+                used: BudgetCost {
+                    steps: 1,
+                    model_calls: 1,
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..Default::default()
+                },
+                value: serde_json::to_value(CachedModel::Completed {
+                    response: response("cached"),
+                })
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sample("completed").await.unwrap().output, "cached");
+    // No proof: neither a fresh operation nor an old unclaimed reservation
+    // can be dispatched against a hard token ceiling.
+    assert!(matches!(sample("fresh").await, Err(Error::Composition(_))));
+    let unclaimed = old("unclaimed");
+    let BudgetDecision::Granted(unclaimed_reservation) =
+        store.reserve(spec, &unclaimed).await.unwrap()
+    else {
+        panic!("old unclaimed")
+    };
+    assert!(matches!(
+        sample("unclaimed").await,
+        Err(Error::Composition(_))
+    ));
+    assert!(
+        matches!(
+            store.claim(&unclaimed_reservation).await.unwrap(),
+            BudgetClaim::Dispatch
+        ),
+        "new refusal did not claim old reservation"
+    );
+    // Original completed dispatch cannot be claimed again.
+    assert!(matches!(
+        store.claim(&held[0]).await.unwrap(),
+        BudgetClaim::Replay(_)
+    ));
+    assert_eq!(model.0.load(Ordering::SeqCst), 0);
+}
