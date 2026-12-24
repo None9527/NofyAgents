@@ -634,6 +634,9 @@ pub struct CaseExecutionResult {
     pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_failure_evidence: Option<crate::model_failure_evidence::ModelFailureEvidence>,
+    /// Exact scope and cause of observed budget stops, not recovery authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_stop_evidence: Option<crate::budget_stop_evidence::BudgetStopEvidence>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_verifier_evidence: Option<String>,

@@ -105,6 +105,9 @@ impl Tool for Effect {
     }
 }
 fn build(model: Arc<dyn Model>, tools: Vec<ToolEntry>) -> Agent {
+    build_with_settings(model, tools, Settings::default())
+}
+fn build_with_settings(model: Arc<dyn Model>, tools: Vec<ToolEntry>, settings: Settings) -> Agent {
     let mut components = Components::default();
     components.models.insert("model".into(), model);
     components
@@ -116,6 +119,7 @@ fn build(model: Arc<dyn Model>, tools: Vec<ToolEntry>) -> Agent {
     }
     components.tool_packs.insert("tools".into(), catalog);
     AgentBuilder::new("governed")
+        .settings(settings)
         .model("model")
         .prompt("prompt")
         .tools("tools")
@@ -149,6 +153,71 @@ fn scope(profile: &GovernanceProfile) -> BudgetScope {
 }
 fn context() -> RunContext {
     RunContext::new("thread", "run")
+}
+
+#[tokio::test]
+async fn budget_stop_evidence_distinguishes_agent_steps_from_ledger_denial() {
+    for local in [true, false] {
+        let ledger = Arc::new(InMemoryBudgetStore::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let p = profile(
+            ledger.clone(),
+            BudgetLimits {
+                max_model_calls: Some(if local { 4 } else { 1 }),
+                ..Default::default()
+            },
+            1,
+            0,
+        );
+        let agent = build_with_settings(
+            script(calls.clone(), Some("effect")),
+            vec![ToolEntry::typed(Effect(effects.clone()))],
+            Settings {
+                max_steps: if local { 1 } else { 4 },
+                ..Default::default()
+            },
+        )
+        .with_governance(p.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let result = agent
+            .stream(RunInput::new("go"), context(), tx)
+            .await
+            .unwrap();
+        assert!(matches!(result, RunOutcome::BudgetExceeded { .. }));
+        let mut terminations = vec![];
+        while let Some(event) = rx.recv().await {
+            if let events::RunEvent::Terminated {
+                status: events::RunStatus::BudgetExceeded,
+                reason: Some(reason),
+            } = event
+            {
+                terminations.push(
+                    serde_json::from_value::<BudgetStopReason>(reason["budget_stop"].clone())
+                        .unwrap(),
+                );
+            }
+        }
+        let expected = if local {
+            BudgetStopReason::AgentStepLimit {
+                steps: 1,
+                max_steps: 1,
+            }
+        } else {
+            BudgetStopReason::LedgerDenied {
+                phase: BudgetDenialPhase::Reserve,
+                scope_digest: nofy_agent_runtime::system::content_digest(&scope(&p)).unwrap(),
+                dimension: "model_calls".into(),
+                denial: "limit_exceeded".into(),
+            }
+        };
+        assert_eq!(terminations, vec![expected]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        let summary = ledger.inspect(&scope(&p)).await.unwrap().unwrap();
+        assert_eq!(summary.used.model_calls, 1);
+        assert!(summary.blocked.is_none());
+    }
 }
 
 struct WaitingBound {

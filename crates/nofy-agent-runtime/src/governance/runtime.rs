@@ -142,12 +142,27 @@ pub(crate) async fn prepare(
             _ = context.cancel.cancelled() => return Err(Error::Cancelled),
             result = entry.store.enroll(&entry.spec) => result?,
         };
-        if summary.blocked.is_some() {
+        if let Some(denial) = &summary.blocked {
+            BudgetStopRecorder::ledger_denied(
+                context,
+                BudgetDenialPhase::Enroll,
+                &entry.spec.scope,
+                denial,
+            );
             return Err(Error::BudgetExceeded);
         }
         if let Some(deadline) = summary.deadline_ms {
             let available = deadline.saturating_sub(summary.last_seen_ms);
             if available == 0 {
+                BudgetStopRecorder::ledger_denied(
+                    context,
+                    BudgetDenialPhase::Enroll,
+                    &entry.spec.scope,
+                    &BudgetDenial {
+                        reason: "deadline_exceeded".into(),
+                        dimension: "duration".into(),
+                    },
+                );
                 return Err(Error::BudgetExceeded);
             }
             remaining = Some(remaining.map_or(available, |current| current.min(available)));
@@ -172,6 +187,7 @@ pub(crate) fn cancellation(context: &RunContext) -> Error {
         .get::<BudgetControl>()
         .is_some_and(|control| control.expired.load(Ordering::SeqCst))
     {
+        BudgetStopRecorder::record(context, BudgetStopReason::InheritedDeadline);
         Error::BudgetExceeded
     } else {
         Error::Cancelled
@@ -181,6 +197,7 @@ pub(crate) fn cancellation(context: &RunContext) -> Error {
 pub(crate) struct HeldBudget {
     pub entry: BudgetEntry,
     pub reservation: BudgetReservation,
+    stop: Option<Arc<BudgetStopRecorder>>,
 }
 pub(crate) enum GroupAdmission {
     Ready(Vec<HeldBudget>),
@@ -203,7 +220,7 @@ pub(crate) async fn reserve(
     }
     let mut held = Vec::new();
     let mut replay = None::<BudgetReceipt>;
-    let mut denied = false;
+    let mut denied = None;
     for entry in &control.entries {
         let request = BudgetRequest {
             operation_id: operation_id.into(),
@@ -218,6 +235,7 @@ pub(crate) async fn reserve(
                 .push(HeldBudget {
                     entry: entry.clone(),
                     reservation,
+                    stop: BudgetStopRecorder::current(context),
                 }),
             BudgetDecision::Replay(receipt) => {
                 if replay.as_ref().is_some_and(|previous| previous != &receipt) {
@@ -227,7 +245,11 @@ pub(crate) async fn reserve(
                 }
                 replay = Some(receipt);
             }
-            BudgetDecision::Denied(_) => denied = true,
+            BudgetDecision::Denied(denial) => {
+                if denied.is_none() {
+                    denied = Some((entry.spec.scope.clone(), denial));
+                }
+            }
         }
     }
     if let Some(receipt) = replay {
@@ -239,7 +261,8 @@ pub(crate) async fn reserve(
         }
         return Ok(GroupAdmission::Replay(receipt));
     }
-    if denied {
+    if let Some((scope, denial)) = denied {
+        BudgetStopRecorder::ledger_denied(context, BudgetDenialPhase::Reserve, &scope, &denial);
         return Err(Error::BudgetExceeded);
     }
     for item in &held {
@@ -256,11 +279,22 @@ pub(crate) async fn reserve(
             }
             BudgetClaim::Uncertain if controlled_resume => {
                 let summary = item.entry.store.enroll(&item.entry.spec).await?;
-                if summary.blocked.is_some()
-                    || summary
+                let denial = summary.blocked.or_else(|| {
+                    summary
                         .deadline_ms
-                        .is_some_and(|deadline| summary.last_seen_ms >= deadline)
-                {
+                        .filter(|deadline| summary.last_seen_ms >= *deadline)
+                        .map(|_| BudgetDenial {
+                            reason: "deadline_exceeded".into(),
+                            dimension: "duration".into(),
+                        })
+                });
+                if let Some(denial) = denial {
+                    BudgetStopRecorder::ledger_denied(
+                        context,
+                        BudgetDenialPhase::Resume,
+                        &item.entry.spec.scope,
+                        &denial,
+                    );
                     return Err(Error::BudgetExceeded);
                 }
             }
@@ -269,7 +303,15 @@ pub(crate) async fn reserve(
                     serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":item.entry.spec.scope}),
                 ));
             }
-            BudgetClaim::Denied(_) => return Err(Error::BudgetExceeded),
+            BudgetClaim::Denied(denial) => {
+                BudgetStopRecorder::ledger_denied(
+                    context,
+                    BudgetDenialPhase::Claim,
+                    &item.entry.spec.scope,
+                    &denial,
+                );
+                return Err(Error::BudgetExceeded);
+            }
         }
     }
     Ok(GroupAdmission::Ready(held))
@@ -277,13 +319,17 @@ pub(crate) async fn reserve(
 pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Result<(), Error> {
     let mut blocked = false;
     for item in held {
-        blocked |= item
+        let summary = item
             .entry
             .store
             .settle(&item.reservation, receipt.clone())
-            .await?
-            .blocked
-            .is_some();
+            .await?;
+        if let Some(denial) = &summary.blocked {
+            blocked = true;
+            if let Some(stop) = &item.stop {
+                stop.observe_ledger(BudgetDenialPhase::Settle, &item.entry.spec.scope, denial);
+            }
+        }
     }
     if blocked {
         return Err(Error::BudgetExceeded);

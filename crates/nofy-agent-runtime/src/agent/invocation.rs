@@ -11,6 +11,9 @@ impl Agent {
         // still propagates down, while a child can settle its own control result
         // without cancelling and dropping its awaiting parent first.
         context.cancel = context.cancel.child_token();
+        let budget_stop = Arc::new(crate::governance::BudgetStopRecorder::new(
+            context.run_id.clone(),
+        ));
         let mut budget_guard = None;
         let mut driver_started = false;
         let mut mailbox_cancel = None;
@@ -158,6 +161,7 @@ impl Agent {
                     "cancel cursor requires an installed mailbox".into(),
                 ));
             }
+            context.capabilities.insert_arc(budget_stop.clone());
             budget_guard = Some(
                 crate::governance::runtime_prepare(
                     &self.governance,
@@ -283,7 +287,10 @@ impl Agent {
             Ok(RunOutcome::Completed { .. }) => (RunStatus::Completed, None),
             Ok(RunOutcome::Paused { reason, .. }) => (RunStatus::Paused, Some(reason.clone())),
             Ok(RunOutcome::Cancelled { .. }) => (RunStatus::Cancelled, None),
-            Ok(RunOutcome::BudgetExceeded { .. }) => (RunStatus::BudgetExceeded, None),
+            Ok(RunOutcome::BudgetExceeded { .. }) => (
+                RunStatus::BudgetExceeded,
+                Some(json!({"budget_stop": budget_stop.reason()})),
+            ),
             Err(Error::ModelFailure(error)) => (
                 RunStatus::Failed,
                 Some(json!({"error":error.to_string(),"model_failure":error})),

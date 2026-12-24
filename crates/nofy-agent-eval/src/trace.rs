@@ -44,6 +44,7 @@ pub struct ExtractedTrace {
     pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
     pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
     pub model_failure_evidence: Option<crate::model_failure_evidence::ModelFailureEvidence>,
+    pub budget_stop_evidence: Option<crate::budget_stop_evidence::BudgetStopEvidence>,
 
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
@@ -84,6 +85,7 @@ pub async fn extract_run_trace_with_evidence(
     };
     let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
     let mut failures = preserve_evidence.then(crate::model_failure_evidence::Tracker::default);
+    let mut budget_stops = preserve_evidence.then(crate::budget_stop_evidence::Tracker::default);
     let observe_handoff = preserve_evidence
         && execution.is_some_and(|e| {
             crate::workflow_handoff::eligible_snapshot(e)
@@ -135,6 +137,9 @@ pub async fn extract_run_trace_with_evidence(
                 tracker.observe(env);
             }
             if let Some(tracker) = &mut failures {
+                tracker.observe(env);
+            }
+            if let Some(tracker) = &mut budget_stops {
                 tracker.observe(env);
             }
             observe_event(
@@ -206,6 +211,9 @@ pub async fn extract_run_trace_with_evidence(
     }
     if let (Some(tracker), Some(digest)) = (failures, trace.root_evidence_digest.as_deref()) {
         trace.model_failure_evidence = Some(tracker.finish(digest));
+    }
+    if let (Some(tracker), Some(digest)) = (budget_stops, trace.root_evidence_digest.as_deref()) {
+        trace.budget_stop_evidence = tracker.finish(digest);
     }
     let event_wall = match (first_ts, last_ts) {
         (Some(s), Some(e)) => e.saturating_sub(s),
@@ -671,6 +679,7 @@ pub fn score_case_execution(
         workflow_handoff_evidence: trace.workflow_handoff_evidence,
         model_overlap_evidence: trace.model_overlap_evidence,
         model_failure_evidence: trace.model_failure_evidence,
+        budget_stop_evidence: trace.budget_stop_evidence,
         case_verifier_evidence: None,
         case_gate_observation: None,
         case_runtime_observation: None,
@@ -1452,6 +1461,7 @@ mod tests {
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,
                 model_failure_evidence: None,
+                budget_stop_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_runtime_observation: None,
@@ -1496,6 +1506,7 @@ mod tests {
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,
                 model_failure_evidence: None,
+                budget_stop_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_runtime_observation: None,

@@ -629,3 +629,42 @@ simulates an unknown first slot and proves the same authorization cannot
 execute a copied plan. The mirrored synthetic full campaign verifies
 native selection, exact case order, holdout and withholding paths without
 charging the real provider. Neither is real-model quality evidence.
+
+
+#### Budget-stop origin evidence
+
+The shared ledger governs admitted physical operations, whereas an Agent's
+configured step ceiling and a recipe limit are separate local execution
+constraints. A nested Agent can stop at its own step ceiling while the
+root ledger is below its model-call or token ceiling. In particular, a
+parent workflow can observe budget_exceeded with a Waiting job and an open
+child reservation even though no provider request is still active.
+
+Native Agent invocations now attach an optional structured budget_stop
+reason to their existing Terminated/budget_exceeded event. The recorder
+is scoped to the exact invocation identity, observes the first concrete
+cause, and is not inherited as authority by a child. It distinguishes
+the locally observed step counter/limit, recipe stop, shared deadline,
+and an observed ledger denial (phase, bounded dimension/reason and native
+scope digest). Custom/unrecognized denial text is not propagated into
+the score. An enclosing propagated stop for which no direct cause was
+observed remains unclassified. It must not pretend to be the original
+leaf. Absence of evidence in a historical event is likewise unknown.
+
+Independent case scoring projects bounded receipts containing the
+committed event cursor, run/parent/node identity and structured cause,
+bound to the full root evidence digest. At most 32 receipts are retained;
+additional events are counted separately. This is diagnostic metadata
+only: the original status, score, immutable frozen result, native ledger,
+and strict continuation classifier remain authoritative. Old frozen
+scores omit the new optional field and do not acquire synthetic evidence.
+
+A budget-exceeded or paused Agent is not automatically abandoned. The
+native ChildGroupReceipt policy settles it only under the existing
+authorized cancellation condition; otherwise the child/parent and held
+reservation remain recoverable. Do not translate a local step stop into
+a global budget amendment, release the reservation based on process exit,
+or automatically continue a paid campaign. The separately authorized
+operator can decide recovery versus abandonment using the exact native
+authority. The next stage must specify local-ceiling exhaustion recovery
+semantics before changing native lifecycle behavior.

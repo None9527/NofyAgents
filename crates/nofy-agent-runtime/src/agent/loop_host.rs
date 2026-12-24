@@ -17,6 +17,10 @@ impl RunHost for AgentHost<'_> {
             self.closing = false;
         }
         if self.state.recipe_progress.halted.is_some() {
+            crate::governance::BudgetStopRecorder::record(
+                &self.context,
+                crate::governance::BudgetStopReason::RecipeLimit,
+            );
             return Err(Error::BudgetExceeded);
         }
         if let Some(control) = self.drain_recipe().await? {
@@ -94,6 +98,13 @@ impl RunHost for AgentHost<'_> {
             }));
         }
         if self.state.pending_model.is_none() && self.state.steps >= self.agent.settings.max_steps {
+            crate::governance::BudgetStopRecorder::record(
+                &self.context,
+                crate::governance::BudgetStopReason::AgentStepLimit {
+                    steps: self.state.steps,
+                    max_steps: self.agent.settings.max_steps,
+                },
+            );
             return Ok(Step::Complete(RunOutcome::BudgetExceeded {
                 state: self.state.clone(),
             }));

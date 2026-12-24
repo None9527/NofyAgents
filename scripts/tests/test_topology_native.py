@@ -348,6 +348,20 @@ class NativeTopologyTest(unittest.TestCase):
                 self.assertEqual(report["slots"][1]["disposition"],"retained_waiting")
                 self.assertEqual(report["slots"][1]["receipt"]["status"],"retained_waiting")
                 self.assertTrue(report["slots"][1]["receipt"]["original_score_digest"])
+                retained=report["rows"]["serial"][topology_plan.TRAIN[0]]
+                evidence=retained["budget_stop_evidence"]
+                self.assertEqual(evidence["root_evidence_digest"],retained["case_evidence_digest"])
+                self.assertEqual(evidence["omitted"],0)
+                leaves=[r for r in evidence["receipts"] if r["reason"]["kind"]=="agent_step_limit"]
+                self.assertEqual(len(leaves),1)
+                self.assertTrue(leaves[0]["parent_run_id"])
+                self.assertEqual(leaves[0]["reason"],{"kind":"agent_step_limit","steps":4,"max_steps":4})
+                self.assertTrue(any(r["run_id"]==retained["run_id"] and r["reason"]["kind"]=="unclassified"
+                                    for r in evidence["receipts"]))
+                ledger=retained["case_runtime_observation"]["native_budget"]["root_ledgers"][0]
+                self.assertLess(ledger["charged_used"]["model_calls"],ledger["effective_limits"]["max_model_calls"])
+                self.assertEqual(ledger["active_children"],1)
+
                 self.assertEqual({r[0] for r in trace[before:]},{topology_plan.TRAIN[0]})
                 self.assertFalse((stopped/"slot-03-intent.json").exists())
                 self.assertFalse(report["holds"])

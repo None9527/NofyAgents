@@ -228,6 +228,10 @@ impl AgentHost<'_> {
                     self.state.recipe_progress.halted = Some(reason);
                     self.state.recipe_progress.pending = None;
                     self.commit().await?;
+                    crate::governance::BudgetStopRecorder::record(
+                        &self.context,
+                        crate::governance::BudgetStopReason::RecipeLimit,
+                    );
                     return Err(Error::BudgetExceeded);
                 }
                 StageAction::RejectTool { reason } => {

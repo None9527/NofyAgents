@@ -4,6 +4,9 @@ use crate::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod budget_stop;
+pub(crate) use budget_stop::BudgetStopRecorder;
+pub use budget_stop::{BudgetDenialPhase, BudgetStopReason};
 mod engine;
 mod fingerprint;
 pub(crate) use fingerprint::child_fingerprint;

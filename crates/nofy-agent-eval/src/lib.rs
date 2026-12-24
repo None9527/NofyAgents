@@ -6,6 +6,7 @@
 //! managed via `nofy-sqlite-journal` and `ExtensionLifecycle::managed_sqlite_files`.
 
 mod attached;
+pub mod budget_stop_evidence;
 pub mod case_host;
 pub mod continuation;
 pub mod diagnosis;
