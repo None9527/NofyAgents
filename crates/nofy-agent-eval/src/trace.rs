@@ -41,6 +41,7 @@ pub struct ExtractedTrace {
     pub workflow_node_facts: Vec<EventEnvelope>,
     pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
     pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
+    pub model_failure_evidence: Option<crate::model_failure_evidence::ModelFailureEvidence>,
 
     pub tool_names: BTreeSet<String>,
     pub successful_tools: BTreeSet<String>,
@@ -77,6 +78,7 @@ pub async fn extract_run_trace_with_evidence(
     });
     let mut trace = ExtractedTrace::default();
     let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
+    let mut failures = preserve_evidence.then(crate::model_failure_evidence::Tracker::default);
     let observe_handoff =
         preserve_evidence && execution.is_some_and(crate::workflow_handoff::eligible_snapshot);
     let mut after: u64 = 0;
@@ -122,6 +124,9 @@ pub async fn extract_run_trace_with_evidence(
                 trace.workflow_node_facts.push(env.clone());
             }
             if let Some(tracker) = &mut overlap {
+                tracker.observe(env);
+            }
+            if let Some(tracker) = &mut failures {
                 tracker.observe(env);
             }
             observe_event(
@@ -189,6 +194,9 @@ pub async fn extract_run_trace_with_evidence(
     }
     if let (Some(tracker), Some(root_digest)) = (overlap, trace.root_evidence_digest.as_deref()) {
         trace.model_overlap_evidence = tracker.finish(root_digest);
+    }
+    if let (Some(tracker), Some(digest)) = (failures, trace.root_evidence_digest.as_deref()) {
+        trace.model_failure_evidence = Some(tracker.finish(digest));
     }
     let event_wall = match (first_ts, last_ts) {
         (Some(s), Some(e)) => e.saturating_sub(s),
@@ -550,6 +558,13 @@ pub fn score_case_execution(
         ));
     }
 
+    if trace.model_failure_evidence.as_ref().is_some_and(|proof| {
+        proof.receipts.iter().any(|row| {
+            row.category == "protocol" && row.code.as_deref() == Some("completion_length")
+        })
+    }) {
+        hints.push("provider output limit prevented an admissible completion; reduce per-step output or emit one smaller complete tool call at a time".into());
+    }
     check_assertions(&case.assertions, &trace, &mut diffs, &mut hints);
 
     if let Some(vf) = &verifier {
@@ -641,6 +656,7 @@ pub fn score_case_execution(
         distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
         workflow_handoff_evidence: trace.workflow_handoff_evidence,
         model_overlap_evidence: trace.model_overlap_evidence,
+        model_failure_evidence: trace.model_failure_evidence,
         case_verifier_evidence: None,
         case_gate_observation: None,
         timeout_workspace_files: BTreeMap::new(),
@@ -1416,6 +1432,7 @@ mod tests {
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,
+                model_failure_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),
@@ -1455,6 +1472,7 @@ mod tests {
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
                 model_overlap_evidence: None,
+                model_failure_evidence: None,
                 case_verifier_evidence: None,
                 case_gate_observation: None,
                 case_id: "c1".into(),

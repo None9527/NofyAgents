@@ -457,3 +457,91 @@ archives and consider bounded recovery of an incomplete provider response
 before any tool effect can be dispatched. A completion length error is
 not a safe completed tool call; recovery must not bypass effect approval,
 receipt fencing or token accounting.
+
+## Model completion limit: explicit pre-effect recovery
+
+The adaptive coding case exposed a concrete protocol failure:
+Chat Completions ended at its token limit with incomplete JSON tool
+arguments. A valid-looking prefix is not an invocation. The existing
+lexical repair deliberately does not invent closing braces, quotes or
+arguments. The new optional model setting is:
+
+    {"completion_length_retries": 1}
+
+Zero (default) retains the fail-closed behavior; one or two explicitly
+allow a fresh, independently metered model exchange after a settled
+length-limited response, before any local call from that response is
+admitted. This option does not increase max_output_tokens. The new
+request includes a short corrective instruction to produce one smaller
+complete local call, without retaining the discarded assistant
+invocations, fabricated tool results or incomplete JSON in durable
+history. If a truncated batch contains an otherwise complete sibling,
+the entire batch is discarded before retry; only the later complete
+response can reach tool validation, governance and approval. Provider
+hosted tools are not eligible because their side effects cannot be
+assumed to be absent, and the option cannot be combined with the
+explicitly permissive complete_partial length policy.
+
+Chat Completions, Responses and Messages share the same bounded protocol
+policy. Their wire reducers distinguish length-limited empty argument
+fragments from a genuinely complete empty object: in particular an
+empty Messages tool-use stream placeholder at the cap cannot be
+silently coerced into an admissible call. Normal lexical normalization
+for a nontruncated empty argument remains compatible. Missing,
+invalid, or all-zero provider usage rejects the response without a
+new retry. These rules are not a retry for network timeout, auth,
+uncertain provider transport or an already-dispatched external effect.
+
+The declared physical request admission includes the opt-in length
+retries in addition to the existing structured-finalization repairs
+and protocol fallbacks. Each retry uses the same model and response
+cap, within the admitted total requests and governor reservation.
+Confirmed provider usage of prior complete exchanges is accumulated
+into the final successful response, including the discarded length
+attempt, while only the final completed response's calls/messages are
+exposed. A terminal length failure with positive confirmed usage now
+also carries a compact numeric driver-owned receipt (input/output
+tokens and physical request count), rather than losing those reported
+counts. Raw protocol failure details cannot populate this reserved
+receipt key. The existing failed-run budget settlement remains
+conservative; an operator must not equate reservations with billed
+tokens, and failure usage is not fabricated into a successful
+ModelUsage receipt or an Eval cost saving.
+
+Independent Eval case archives now include model_failure_evidence:
+a bounded redacted projection of committed root/leaf model
+termination events, associated with the exact root evidence digest.
+It retains run ID/cursor, allowlisted category/code, retryability,
+HTTP status when valid, and the separately labeled numeric
+confirmed-response usage if present. Unknown provider codes are
+classified as other; raw messages, arguments and details are not
+retained in this projection. Missing historical projection and an
+observed empty receipt set remain distinguishable. A compact
+training diagnosis can give a fixed completion_length recovery hint
+without injecting provider text or exposing withheld guard data.
+
+Deterministic acceptance exercises actual protocol programs, local
+synthetic JSON/SSE providers and the ordinary Agent/approval/governor
+path. Across the three wire protocols a partial call is never exposed
+as completed, a later valid call is admitted only after a fresh
+exchange and both positive usage counts are returned. Tests also
+cover default rejection, bounded exhaustion, missing usage,
+conflicting hosted/partial policies, complete sibling discard,
+cancellation while retry is in flight, insufficient pre-dispatch
+budget (zero transport requests), and a reconstructed Agent resuming
+from its checkpoint after approval (one effect, no repeat model call).
+The retained independent real-tool coding fixture injects a scoped
+nested model failure and verifies that the original leaf code and
+numeric receipt survive archive and replay without provider text.
+These are deterministic transport/execution tests, not a new paid
+comparison on the previously withheld task suite. The model module
+source digests and pinned Omni imports are updated together.
+
+For streaming consumers the transport emits an explicit
+completion_length_retry status after the completed rejected response
+and before issuing the new request, with the discarded physical
+request index and confirmed numeric usage. Earlier streaming deltas
+are observational and may be displayed, but must be treated as
+discarded; they never become a committed ToolCall. Tests assert the
+status exactly once and preserve the default acceptance of an
+explicitly complete empty JSON object at the cap.

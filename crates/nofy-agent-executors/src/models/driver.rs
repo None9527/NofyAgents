@@ -55,10 +55,17 @@ struct StreamReduction {
     finished: bool,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RetryReason {
+    CompletionLength,
+}
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finished {
     response: Option<ModelResponse>,
     next: Option<Exchange>,
+    failure: Option<nofy_agent_runtime::model::ModelFailure>,
+    retry_reason: Option<RetryReason>,
     #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
@@ -337,8 +344,13 @@ async fn execute(
                 crate::models::errors::HttpFailureOutcome::Next(value) => {
                     let result: Finished = serde_json::from_value(value)
                         .map_err(|_| failure("http_error_contract"))?;
-                    match (result.response, result.next) {
-                        (None, Some(next)) => {
+                    match (
+                        result.response,
+                        result.next,
+                        result.failure,
+                        result.retry_reason,
+                    ) {
+                        (None, Some(next), None, None) => {
                             tokens(&mut input_tokens, result.input_tokens)?;
                             tokens(&mut output_tokens, result.output_tokens)?;
                             exchange = next;
@@ -446,8 +458,13 @@ async fn execute(
         };
         let result: Finished =
             serde_json::from_value(value).map_err(|_| failure("finish_contract"))?;
-        match (result.response, result.next) {
-            (Some(mut response), None) => {
+        match (
+            result.response,
+            result.next,
+            result.failure,
+            result.retry_reason,
+        ) {
+            (Some(mut response), None, None, None) => {
                 if result.input_tokens != 0 || result.output_tokens != 0 {
                     return Err(failure("ambiguous_usage"));
                 }
@@ -471,10 +488,39 @@ async fn execute(
                     .map_err(|_| Error::Cancelled)?;
                 return Ok(());
             }
-            (None, Some(next)) => {
+            (None, Some(next), None, retry_reason) => {
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
+                if matches!(retry_reason, Some(RetryReason::CompletionLength)) {
+                    // Previous deltas are observational only; tell consumers
+                    // to discard this response before a new provider call.
+                    tx.send(Ok(ModelChunk::Delta(ModelDelta::Status{
+                        name:"completion_length_retry".into(),
+                        data:json!({"discarded_request":calls,"confirmed_input_tokens":result.input_tokens,
+                            "confirmed_output_tokens":result.output_tokens})
+                    }))).await.map_err(|_|Error::Cancelled)?;
+                }
                 exchange = next;
+            }
+            (None, None, Some(mut terminal), None) => {
+                // Only the known completed-response length-failure path
+                // may use this contract. The narrow receipt is assembled
+                // here, never copied from a provider's arbitrary details.
+                if terminal.category != "protocol"
+                    || terminal.code.as_deref() != Some("completion_length")
+                    || terminal.retryable
+                    || terminal.status.is_some()
+                    || !terminal.details.is_null()
+                    || terminal.message.len() > 4096
+                {
+                    return Err(failure("finish_contract"));
+                }
+                tokens(&mut input_tokens, result.input_tokens)?;
+                tokens(&mut output_tokens, result.output_tokens)?;
+                terminal.details = json!({"_model_runtime_failure_usage":{
+                    "input_tokens":input_tokens,"output_tokens":output_tokens,
+                    "physical_requests":calls}});
+                return Err(terminal.into());
             }
             _ => return Err(failure("finish_contract")),
         }

@@ -11,6 +11,7 @@ pub mod diagnosis;
 pub mod engine;
 pub mod error;
 pub mod extension;
+pub mod model_failure_evidence;
 pub mod model_overlap;
 pub mod policy;
 mod read_fallback;

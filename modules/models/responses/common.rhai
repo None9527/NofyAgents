@@ -96,12 +96,16 @@ fn admit(request, backend, endpoint, max_requests) {
     if s.tool_choice == "required" && names.len() == 0 && (s.hosted_tools ?? []).len() == 0 {
         reject("tool_choice", "required tool choice has no available tool");
     }
+    let length_retries = s.completion_length_retries ?? 0;
+    if length_retries > 0 && ((s.hosted_tools ?? []).len() > 0 || (s.length_policy ?? "complete_tool_calls") == "complete_partial") {
+        reject("invalid_settings", "completion length recovery requires local tools and cannot combine with complete_partial");
+    }
     let strict_fallback = if (s.strict_tools ?? "off") == "prefer" && request.tools.len() > 0 { 1 } else { 0 };
     let format_fallback = if backend != "messages" && s.json_schema != () && has_any_tools(request, s)
         && (s.structured_output_fallback ?? "auto") == "auto" { 1 } else { 0 };
     let calls = (if s.json_schema == () { 1 } else { 1 + (s.structured_output_retries ?? 2) })
         + (if backend == "messages" && (s.hosted_tools ?? []).len() > 0 { s.hosted_tool_rounds ?? 2 } else { 0 })
-        + strict_fallback + format_fallback;
+        + strict_fallback + format_fallback + length_retries;
     if max_requests != () && calls > max_requests {
         reject("invalid_settings", "combined retries, hosted tool rounds, and fallbacks require "
             + calls.to_string() + " requests, exceeding protocol limit " + max_requests.to_string());
@@ -122,6 +126,7 @@ fn http_error(args, backend) {
             let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
                 #{strict_disabled: strict_off, format_disabled: true});
             next.state.hosted_rounds = st.hosted_rounds ?? 0;
+            next.state.length_retries_used = st.length_retries_used ?? 0;
             return #{next: next, input_tokens: 0, output_tokens: 0};
         }
         if (s.strict_tools ?? "off") == "prefer" && !strict_off
@@ -129,6 +134,7 @@ fn http_error(args, backend) {
             let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
                 #{strict_disabled: true, format_disabled: format_off});
             next.state.hosted_rounds = st.hosted_rounds ?? 0;
+            next.state.length_retries_used = st.length_retries_used ?? 0;
             return #{next: next, input_tokens: 0, output_tokens: 0};
         }
     }
@@ -188,6 +194,51 @@ fn check_index(index) {
         reject("stream_index", "provider content/tool index is outside the bounded range");
     }
 }
+fn length_stop(stop) {
+    stop == "length" || stop == "max_tokens" || stop == "max_output_tokens"
+}
+fn truncated_entry(request) {
+    let s = settings(request);
+    if (s.length_policy ?? "complete_tool_calls") == "complete_partial" { return (); }
+    return #{length_truncated: true};
+}
+fn length_retry_counted(state, input_tokens, output_tokens, message) {
+    let s = settings(state.request);
+    if input_tokens == 0 && output_tokens == 0 {
+        reject("completion_length", "provider response truncated without positive confirmed usage; not retried");
+    }
+    let used = state.length_retries_used ?? 0;
+    if used >= (s.completion_length_retries ?? 0) {
+        // Already settled response. The Rust driver owns aggregation across
+        // physical requests and attaches only bounded numeric usage.
+        return #{failure: #{category:"protocol",message:message,status:(),retryable:false,
+            retry_after_ms:(),code:"completion_length",details:()},input_tokens:input_tokens,output_tokens:output_tokens};
+    }
+    // This is a fresh model request, not a tool replay. Never retain any
+    // partial assistant invocation or synthesize its tool result.
+    let request = state.request;
+    request.messages.push(#{role: "user", content:
+        "The previous response exceeded the output limit and was discarded before any local tool call executed. Produce a shorter complete response. If tools are needed, emit only one complete small local tool call at a time; do not batch large edits or repeat reasoning."});
+    let next = make_exchange(state.model, request, state.trail, state.attempt, state.admission,
+        #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
+    next.state.hosted_rounds = state.hosted_rounds ?? 0;
+    next.state.length_retries_used = used + 1;
+    #{next: next, input_tokens: input_tokens, output_tokens: output_tokens, retry_reason:"completion_length"}
+}
+fn length_retry(state, usage, input_key, output_key, cached, message) {
+    // No retry after an incomplete bill. Both attempts must fit the same
+    // conservative admission and carry validated provider usage.
+    if type_of(usage) != "map" || type_of(usage[input_key]) != "i64" || usage[input_key] < 0
+        || type_of(usage[output_key]) != "i64" || usage[output_key] < 0 {
+        reject("completion_length", "provider response truncated without confirmed usage; not retried");
+    }
+    let input_tokens = token_count(usage, input_key, true);
+    if cached {
+        input_tokens += token_count(usage, "cache_creation_input_tokens", false)
+            + token_count(usage, "cache_read_input_tokens", false);
+    }
+    length_retry_counted(state, input_tokens, token_count(usage, output_key, true), message)
+}
 fn parsed_call_entry(id, name, arguments, request, stop_reason) {
     if type_of(id) != "string" || id == "" || type_of(name) != "string" || name == "" {
         reject("tool_call", "provider tool call requires a nonempty id and name");
@@ -200,6 +251,9 @@ fn parsed_call_entry(id, name, arguments, request, stop_reason) {
     let trimmed = text;
     trimmed.trim();
     if repair_mode != "strict" && trimmed == "" {
+        // An empty terminal fragment at the output ceiling is not evidence
+        // of an intentionally empty object, even for a no-argument tool.
+        if length_stop(stop_reason) { return truncated_entry(request); }
         return #{invocation: #{id: id, name: name, arguments: #{}}, malformed: ()};
     }
     let res = json_parse_detailed(text);
@@ -230,13 +284,7 @@ fn parsed_call_entry(id, name, arguments, request, stop_reason) {
     if err == () {
         return #{invocation: #{id: id, name: name, arguments: res.value}, malformed: ()};
     }
-    let truncated = stop_reason == "length" || stop_reason == "max_tokens" || stop_reason == "max_output_tokens";
-    if truncated {
-        if (s.length_policy ?? "complete_tool_calls") == "complete_partial" {
-            return ();
-        }
-        reject("completion_length", "provider truncated tool call arguments at token limit");
-    }
+    if length_stop(stop_reason) { return truncated_entry(request); }
     if policy == "fail" {
         reject("tool_arguments", "provider tool arguments are not complete JSON: " + err.message);
     }
@@ -299,7 +347,8 @@ fn finish(state, response) {
     }
     if response.info.stop_reason == "length" && !schema_complete_at_cap && policy != "complete_partial"
         && !(policy == "complete_tool_calls" && response.tool_calls.len() > 0) {
-        reject("completion_length", "provider stopped before completing an admissible answer");
+        return length_retry_counted(state, response.input_tokens, response.output_tokens,
+            "provider stopped before completing an admissible answer");
     }
     let error = "";
     if s.json_schema != () && response.info.refusal == () {
@@ -353,8 +402,12 @@ fn finish(state, response) {
         let next = make_exchange(state.model, state.request, state.trail, state.attempt + 1, state.admission,
             #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
         next.state.hosted_rounds = state.hosted_rounds ?? 0;
+        next.state.length_retries_used = state.length_retries_used ?? 0;
         return #{next: next, input_tokens: response.input_tokens, output_tokens: response.output_tokens};
     }
     response.messages = state.trail + response.messages;
+    if (state.length_retries_used ?? 0) > 0 {
+        response.info.provider.completion_length_retries_used = state.length_retries_used;
+    }
     #{response: response}
 }

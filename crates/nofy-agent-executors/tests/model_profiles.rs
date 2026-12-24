@@ -28,6 +28,7 @@ enum Wire {
     Json(Value),
     Sse(Vec<(String, String)>),
     Error(u16, Value),
+    Wait(Arc<tokio::sync::Notify>),
 }
 #[derive(Default)]
 struct Capture {
@@ -61,6 +62,10 @@ async fn provider(
             Json(value),
         )
             .into_response(),
+        Wire::Wait(gate) => {
+            gate.notified().await;
+            Json(chat("late")).into_response()
+        }
         Wire::Sse(frames) => {
             Sse::new(futures::stream::iter(frames.into_iter().map(
                 |(event, data)| Ok::<_, Infallible>(Event::default().event(event).data(data)),
@@ -1305,6 +1310,398 @@ fn wire_tool_call(profile: &str, id: &str, name: &str, args: &str, truncated: bo
             ),
         ]),
         _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn opt_in_length_recovery_discards_partial_call_and_accounts_fresh_request() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        for streaming in [false, true] {
+            if profile == "messages" && !streaming {
+                continue;
+            }
+            let wire = |id: &str, args: &str, truncated: bool| match wire_tool_call(
+                profile, id, "edit", args, truncated,
+            ) {
+                Wire::Json(body) if streaming => frames(profile, body),
+                other => other,
+            };
+            let server = server(vec![
+                wire("partial_unexecuted", "{\"path\":\"secret-partial", true),
+                wire("fresh_complete", "{\"path\":\"safe\"}", false),
+            ])
+            .await;
+            let model = model(&server.url, profile);
+            let req = request(
+                json!({"stream":streaming,"max_output_tokens":64,"completion_length_retries":1}),
+            );
+            let bound = model
+                .request_bound(&req, &RunContext::default())
+                .await
+                .unwrap();
+            assert_eq!(bound.max_calls, 2);
+            assert_eq!(bound.max_output_tokens, Some(128));
+            let mut stream = model.stream(req, &RunContext::default()).await.unwrap();
+            let mut statuses = Vec::new();
+            let mut result = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk.unwrap() {
+                    ModelChunk::Delta(ModelDelta::Status { name, data })
+                        if name == "completion_length_retry" =>
+                    {
+                        statuses.push(data)
+                    }
+                    ModelChunk::Completed(response) => {
+                        assert!(result.is_none());
+                        result = Some(response);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                statuses,
+                vec![
+                    json!({"discarded_request":1,"confirmed_input_tokens":10,"confirmed_output_tokens":5})
+                ]
+            );
+            let result = result.unwrap();
+            assert_eq!(result.tool_calls.len(), 1, "{profile}");
+            assert_eq!(result.tool_calls[0].id, "fresh_complete");
+            assert_eq!(result.tool_calls[0].arguments, json!({"path":"safe"}));
+            assert!(result.malformed_tool_calls.is_empty());
+            assert_eq!((result.input_tokens, result.output_tokens), (20, 10));
+            assert_eq!(model.calls_used(&result), Some(2));
+            assert_eq!(result.info.provider["completion_length_retries_used"], 1);
+            let published = serde_json::to_string(&result.messages).unwrap();
+            assert!(
+                !published.contains("partial_unexecuted")
+                    && !published.contains("secret-partial")
+                    && !published.contains("previous response exceeded")
+            );
+            let requests = server.capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let first = &requests[0].1;
+            let second = &requests[1].1;
+            assert_eq!(first["model"], second["model"]);
+            let output_key = match profile {
+                "chat_completions" => "max_completion_tokens",
+                "responses" => "max_output_tokens",
+                _ => "max_tokens",
+            };
+            assert_eq!(first[output_key], second[output_key]);
+            assert!(
+                second
+                    .to_string()
+                    .contains("only one complete small local tool call")
+            );
+            assert!(
+                !second.to_string().contains("partial_unexecuted")
+                    && !second.to_string().contains("secret-partial")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn length_recovery_is_bounded_and_requires_confirmed_usage() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        let streaming = profile == "messages";
+        let server = server(vec![
+            wire_tool_call(
+                profile,
+                "blank",
+                "ping",
+                if profile == "messages" { "" } else { "   " },
+                true,
+            ),
+            wire_tool_call(profile, "partial1", "edit", "{\"path\":", true),
+            wire_tool_call(profile, "partial2", "edit", "{\"path\":", true),
+            wire_tool_call(profile, "explicit_empty", "ping", "{}", true),
+        ])
+        .await;
+        let model = model(&server.url, profile);
+        let default_error = model
+            .complete(request(json!({"stream":streaming})), &RunContext::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(default_error),
+            "completion_length",
+            "{profile}"
+        );
+        let exhausted = model
+            .complete(
+                request(json!({"stream":streaming,"completion_length_retries":1})),
+                &RunContext::default(),
+            )
+            .await
+            .unwrap_err();
+        let Error::ModelFailure(exhausted) = exhausted else {
+            panic!("typed model failure");
+        };
+        assert_eq!(exhausted.code.as_deref(), Some("completion_length"));
+        assert_eq!(
+            exhausted.details["_model_runtime_failure_usage"],
+            json!({"input_tokens":20,"output_tokens":10,"physical_requests":2})
+        );
+        let complete = model
+            .complete(request(json!({"stream":streaming})), &RunContext::default())
+            .await
+            .unwrap();
+        assert_eq!(complete.tool_calls.len(), 1);
+        assert_eq!(complete.tool_calls[0].id, "explicit_empty");
+        assert_eq!(complete.tool_calls[0].arguments, json!({}));
+        assert_eq!(server.capture.requests.lock().unwrap().len(), 4);
+        for settings in [
+            json!({"completion_length_retries":1,"length_policy":"complete_partial"}),
+            json!({"completion_length_retries":1,"hosted_tools":[{"type":"web_search"}]}),
+        ] {
+            assert!(
+                model
+                    .request_bound(&request(settings), &RunContext::default())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let Wire::Json(mut body) =
+        wire_tool_call("chat_completions", "partial", "edit", "{\"path\":", true)
+    else {
+        unreachable!()
+    };
+    body.as_object_mut().unwrap().remove("usage");
+    let server = server(vec![Wire::Json(body)]).await;
+    let model = model(&server.url, "chat_completions");
+    let err = model
+        .complete(
+            request(json!({"stream":false,"completion_length_retries":1})),
+            &RunContext::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure_code(err), "completion_length");
+    assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn truncated_batch_discards_even_complete_sibling_and_cancel_never_completes_retry() {
+    for profile in ["chat_completions", "responses"] {
+        let Wire::Json(mut truncated) =
+            wire_tool_call(profile, "truncated", "edit", "{\"path\":", true)
+        else {
+            unreachable!()
+        };
+        if profile == "chat_completions" {
+            truncated["choices"][0]["message"]["tool_calls"].as_array_mut().unwrap().insert(0,
+                json!({"id":"complete_but_discarded","type":"function","function":{"name":"edit","arguments":"{\"path\":\"other\"}"}}));
+        } else {
+            truncated["output"].as_array_mut().unwrap().insert(0,
+                json!({"type":"function_call","call_id":"complete_but_discarded","name":"edit","arguments":"{\"path\":\"other\"}"}));
+        }
+        let server = server(vec![
+            Wire::Json(truncated),
+            wire_tool_call(profile, "fresh", "edit", "{\"path\":\"safe\"}", false),
+        ])
+        .await;
+        let model = model(&server.url, profile);
+        let response = model
+            .complete(
+                request(json!({"stream":false,"completion_length_retries":1})),
+                &RunContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "fresh");
+        assert!(
+            !serde_json::to_string(&response.messages)
+                .unwrap()
+                .contains("complete_but_discarded")
+        );
+    }
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let server = server(vec![
+        wire_tool_call("chat_completions", "partial", "edit", "{\"path\":", true),
+        Wire::Wait(gate.clone()),
+    ])
+    .await;
+    let model = model(&server.url, "chat_completions");
+    let ctx = RunContext::default();
+    let cancel = ctx.cancel.clone();
+    let task = tokio::spawn(async move {
+        model
+            .complete(
+                request(json!({"stream":false,"completion_length_retries":1})),
+                &ctx,
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while server.capture.requests.lock().unwrap().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    gate.notify_one();
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admission() {
+    use nofy_agent_runtime::{
+        Admission, AgentBuilder, Components, InMemoryCheckpointer, Policy, RunInput, RunOutcome,
+        RunState, Settings, StaticPrompt, ToolCall, ToolCatalog, ToolEntry, governance::*,
+    };
+    use nofy_tool::{
+        protocol::ToolId,
+        runtime::{ToolCallContext, ToolDispatch, ToolStream, TypedToolOutput, terminal_only},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Effect(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl ToolDispatch for Effect {
+        async fn call(
+            &self,
+            id: ToolId,
+            args: Value,
+            _: ToolCallContext,
+        ) -> ToolStream<TypedToolOutput> {
+            assert_eq!(args, json!({"path":"safe"}));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            terminal_only(Ok(TypedToolOutput::from_value(
+                id,
+                json!({"performed":true}),
+            )))
+        }
+    }
+    struct Approve(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Policy for Approve {
+        async fn admit(
+            &self,
+            call: &ToolCall,
+            _: &RunState,
+            _: &RunContext,
+        ) -> Result<Admission, Error> {
+            assert_eq!(call.id, "fresh_complete");
+            assert_eq!(call.arguments, json!({"path":"safe"}));
+            Ok(if self.0.load(Ordering::SeqCst) {
+                Admission::Allow
+            } else {
+                Admission::Pause(json!({"kind":"fixture_approval"}))
+            })
+        }
+    }
+
+    for limit in [1, 4] {
+        let server = server(if limit == 1 {
+            vec![]
+        } else {
+            vec![
+                wire_tool_call(
+                    "chat_completions",
+                    "partial_unexecuted",
+                    "edit",
+                    "{\"path\":",
+                    true,
+                ),
+                wire_tool_call(
+                    "chat_completions",
+                    "fresh_complete",
+                    "edit",
+                    "{\"path\":\"safe\"}",
+                    false,
+                ),
+                Wire::Json(chat("done")),
+            ]
+        })
+        .await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let approved = Arc::new(AtomicBool::new(false));
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let budget = BudgetLimits {
+            max_model_calls: Some(limit),
+            ..Default::default()
+        };
+        let resource = InstalledBudget::install(store.clone(), budget, "length-retry", 1).unwrap();
+        let profile = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(resource),
+                BudgetLimits::default(),
+                ModelRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut parts = Components::default();
+        parts
+            .models
+            .insert("model".into(), model(&server.url, "chat_completions"));
+        parts
+            .prompts
+            .insert("prompt".into(), Arc::new(StaticPrompt("test".into())));
+        parts
+            .policies
+            .insert("approval".into(), Arc::new(Approve(approved.clone())));
+        let mut tools = ToolCatalog::new();
+        tools.insert(ToolEntry{
+            definition:nofy_tool::types::ToolDefinition::function("edit",Some("edit"),json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"}}})),
+            dispatch:Arc::new(Effect(count.clone()))
+        }).unwrap();
+        parts.tool_packs.insert("tools".into(), tools);
+        let checkpointer = Arc::new(InMemoryCheckpointer::default());
+        let build = || {
+            AgentBuilder::new("length-retry").model("model").prompt("prompt").tools("tools").policy("approval")
+            .settings(Settings{model:json!({"stream":false,"max_output_tokens":64,"completion_length_retries":1}),..Default::default()})
+            .compile(&parts).unwrap().with_governance(profile.clone()).with_checkpointer(checkpointer.clone())
+        };
+        let result = build()
+            .invoke(RunInput::new("repair"), RunContext::new("thread", "root"))
+            .await
+            .unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        if limit == 1 {
+            assert!(
+                matches!(result, RunOutcome::BudgetExceeded { .. }),
+                "{result:?}"
+            );
+            assert!(server.capture.requests.lock().unwrap().is_empty());
+        } else {
+            assert!(matches!(result, RunOutcome::Paused { .. }), "{result:?}");
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+            approved.store(true, Ordering::SeqCst);
+            let resumed = build()
+                .invoke(RunInput::resume(), RunContext::new("thread", "root"))
+                .await
+                .unwrap();
+            assert!(
+                matches!(resumed, RunOutcome::Completed { .. }),
+                "{resumed:?}"
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 3);
+            let budget = store
+                .inspect(&BudgetScope {
+                    root_run_id: "root".into(),
+                    identity: profile.identity().into(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(budget.used.model_calls, 3);
+            assert_eq!(
+                (budget.used.input_tokens, budget.used.output_tokens),
+                (23, 12)
+            );
+            assert_eq!(budget.reserved, BudgetCost::default());
+        }
     }
 }
 

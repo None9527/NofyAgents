@@ -182,6 +182,12 @@ fn event(state, frame) {
                     block._raw_arguments = raw_arg;
                 }
             }
+            if block.type == "tool_use" && state.arguments[data.index] == "" && block.input == #{} {
+                // Messages uses an empty placeholder before streaming local
+                // tool input. At a terminal output cap, no argument delta
+                // cannot prove an intentionally complete empty object.
+                block._empty_argument_stream = true;
+            }
             state.stopped[data.index] = true;
         } else {
             let delta = data.delta;
@@ -242,11 +248,15 @@ fn final_response(state) {
             output += block.text;
             clean_content.push(block);
         } else if block.type == "tool_use" {
-            let raw_arg = if block.contains("_raw_arguments") { block._raw_arguments } else { json_stringify(block.input) };
+            let raw_arg = if block.contains("_raw_arguments") { block._raw_arguments }
+                else if stop == "length" && (block._empty_argument_stream ?? false) { "" }
+                else { json_stringify(block.input) };
             let entry = parsed_call_entry(block.id, block.name, raw_arg, state.request, stop);
             if entry == () { continue; }
+            if entry.length_truncated ?? false { return length_retry(state, state.usage, "input_tokens", "output_tokens", true, "provider truncated tool call arguments at token limit"); }
             let clean = block;
             if clean.contains("_raw_arguments") { clean.remove("_raw_arguments"); }
+            if clean.contains("_empty_argument_stream") { clean.remove("_empty_argument_stream"); }
             clean.input = entry.invocation.arguments;
             clean_content.push(clean);
             calls.push(entry.invocation);
@@ -257,7 +267,7 @@ fn final_response(state) {
     }
     let refusal = if reason == "refusal" { "provider refused the response" } else { () };
     if output == "" && calls.len() == 0 && refusal == () {
-        if stop == "length" { reject("completion_length", "provider stopped before completing an admissible answer"); }
+        if stop == "length" { return length_retry(state, state.usage, "input_tokens", "output_tokens", true, "provider stopped before completing an admissible answer"); }
         reject("empty_response", "Messages returned no text or tool call");
     }
     state.message.content = clean_content;

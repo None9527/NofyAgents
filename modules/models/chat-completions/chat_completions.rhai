@@ -176,6 +176,7 @@ fn final_response(state) {
     for invocation in state.message.tool_calls ?? [] {
         let entry = parsed_call_entry(invocation.id, invocation.function.name, invocation.function.arguments, state.request, stop);
         if entry == () { continue; }
+        if entry.length_truncated ?? false { return length_retry(state, state.usage, "prompt_tokens", "completion_tokens", false, "provider truncated tool call arguments at token limit"); }
         calls.push(entry.invocation);
         if entry.malformed != () {
             malformed[entry.invocation.id] = entry.malformed;
@@ -197,7 +198,7 @@ fn final_response(state) {
     let refusal = state.message.refusal;
     if refusal == () && stop == "content_filter" { refusal = "provider refused the response"; }
     if output == "" && calls.len() == 0 && refusal == () {
-        if stop == "length" { reject("completion_length", "provider stopped before completing an admissible answer"); }
+        if stop == "length" { return length_retry(state, state.usage, "prompt_tokens", "completion_tokens", false, "provider stopped before completing an admissible answer"); }
         reject("empty_response", "Chat Completions returned no text or tool call");
     }
     state.metadata.usage = state.usage;

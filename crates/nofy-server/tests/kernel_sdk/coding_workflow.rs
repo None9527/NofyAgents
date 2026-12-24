@@ -47,6 +47,24 @@ impl Model for CodingModel {
         _: &RunContext,
     ) -> Result<ModelResponse, RuntimeError> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        if request
+            .messages
+            .iter()
+            .any(|m| matches!(m,Message::User{content} if content=="fixture provider truncation"))
+        {
+            return Err(RuntimeError::ModelFailure(
+                nofy_agent_runtime::model::ModelFailure {
+                    category: "protocol".into(),
+                    code: Some("completion_length".into()),
+                    message: "fixture-private-provider-message".into(),
+                    status: None,
+                    retryable: false,
+                    retry_after_ms: None,
+                    details: json!({"_model_runtime_failure_usage":{"input_tokens":10,"output_tokens":5,"physical_requests":1},
+                    "raw":"fixture-private-arguments"}),
+                },
+            ));
+        }
         let planner = request
             .messages
             .iter()
@@ -447,6 +465,66 @@ async fn structured_coding_leaf_executes_real_role_scoped_tools_and_clean_replay
         BEFORE
     );
     drop(untouched);
+    let mut truncated = case("truncated-provider");
+    truncated.parameters = Some(json!("fixture provider truncation"));
+    let failed = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-truncated",
+            &bundle,
+            "main",
+            &truncated,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!failed.passed);
+    assert_eq!(failed.business_passed, Some(false));
+    let proof = failed
+        .model_failure_evidence
+        .as_ref()
+        .expect("operator failure archive");
+    assert_eq!(
+        Some(proof.root_evidence_digest.as_str()),
+        failed.case_evidence_digest.as_deref()
+    );
+    let leaf_receipt = proof
+        .receipts
+        .iter()
+        .find(|r| r.code.as_deref() == Some("completion_length"))
+        .expect("nested leaf failure code");
+    assert_ne!(leaf_receipt.run_id, failed.run_id);
+    assert_eq!(leaf_receipt.category, "protocol");
+    assert!(!leaf_receipt.retryable);
+    let usage = leaf_receipt.confirmed_response_usage.as_ref().unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.physical_requests
+        ),
+        (10, 5, 1)
+    );
+    let projected = serde_json::to_string(proof).unwrap();
+    assert!(!projected.contains("fixture-private"));
+    let failed_replay = engine
+        .evaluate_locked_case(
+            &parent.context(),
+            provider.profile(),
+            "coding-truncated",
+            &bundle,
+            "main",
+            &truncated,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.model_failure_evidence,
+        failed_replay.model_failure_evidence
+    );
+
     let sample = case("train");
     let first = engine
         .evaluate_locked_case(

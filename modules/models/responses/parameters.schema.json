@@ -195,6 +195,15 @@
         "off"
       ],
       "description": "How structured output handles providers that reject native response_format/text.format alongside tools: 'auto' (default) retries without native format on HTTP 400/422 format conflicts while keeping tools intact and validating locally; 'prompt' omits native format upfront when tools are present; 'off' enforces native format only."
+    },
+    "completion_length_retries": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 2,
+      "description": "Opt-in pre-effect retry of provider output truncated at the token limit; prior usage must be confirmed."
     }
   }
 }

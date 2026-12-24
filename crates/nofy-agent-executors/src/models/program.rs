@@ -357,8 +357,11 @@ impl Protocol {
 }
 fn typed_failure(value: Value) -> Result<Error, Error> {
     count_encoded(&value, 65536)?;
-    let failure: ModelFailure =
+    let mut failure: ModelFailure =
         serde_json::from_value(value).map_err(|_| failure("failure_contract"))?;
+    if let Some(details) = failure.details.as_object_mut() {
+        details.remove("_model_runtime_failure_usage");
+    }
     if failure.category.is_empty()
         || failure.category == nofy_agent_runtime::model::MODEL_EVALUATOR_FAILURE_CATEGORY
         || failure.category.len() > 128

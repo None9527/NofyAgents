@@ -162,6 +162,7 @@ fn final_response(state) {
         } else if item.type == "function_call" {
             let entry = parsed_call_entry(item.call_id, item.name, item.arguments, state.request, prelim_stop);
             if entry == () { continue; }
+            if entry.length_truncated ?? false { return length_retry(state, response.usage ?? #{}, "input_tokens", "output_tokens", false, "provider truncated tool call arguments at token limit"); }
             calls.push(entry.invocation);
             if entry.malformed != () {
                 malformed[entry.invocation.id] = entry.malformed;
@@ -181,7 +182,7 @@ fn final_response(state) {
         else if refusal != () || response.incomplete_details?.reason == "content_filter" { "content_filter" }
         else if calls.len() > 0 { "tool_calls" } else { "stop" };
     if stop == "length" && output == "" && calls.len() == 0 && refusal == () {
-        reject("completion_length", "provider stopped before completing an admissible answer");
+        return length_retry(state, response.usage ?? #{}, "input_tokens", "output_tokens", false, "provider stopped before completing an admissible answer");
     }
     if !assistant && calls.len() == 0 { reject("empty_response", "Responses has neither an assistant message nor a local tool call"); }
     if output == "" && calls.len() == 0 && refusal == () { reject("empty_response", "Responses returned no text or tool call"); }

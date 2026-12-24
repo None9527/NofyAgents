@@ -238,6 +238,7 @@ async fn case_view(
             "distinct_model_runs": r.distinct_model_runs,
             "workflow_handoff_evidence": r.workflow_handoff_evidence,
             "model_overlap_evidence": r.model_overlap_evidence,
+            "model_failure_evidence": r.model_failure_evidence,
             "case_verifier_evidence": r.case_verifier_evidence,
             "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
