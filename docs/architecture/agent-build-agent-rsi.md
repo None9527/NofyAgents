@@ -117,10 +117,12 @@ current project content. A rolled-back or aborted final selection is still
 consumed. An admission preflight stops new trials after final selection; this
 check is not a cross-store transaction barrier for an already concurrent
 trial. Regardless of such races, only one candidate can receive this profile's
-final guard. The gate uses the existing guard-before-first-activation behavior for formation
-and provisional activation / rollback for an already active comparator, not a
-new evaluator or scheduler. Operators requiring no provisional exposure during
-optimization must use an isolated campaign authority.
+final guard. First activation retains its existing guard-before-apply behavior.
+An already active comparator defaults to provisional activation / rollback for
+backward compatibility, but the operator can request an independent
+pre-activation guard using guard_before_activation: true. This is a Gate
+request field and an operator-owned EvolutionProfile field, not a scoped
+optimizer override. No new evaluator or scheduler is required.
 
 The deterministic tests register a three-node comparator and a two-node
 candidate bound, while the independent evaluator admits both. Two passed trials
@@ -545,3 +547,36 @@ are observational and may be displayed, but must be treated as
 discarded; they never become a committed ToolCall. Tests assert the
 status exactly once and preserve the default acceptance of an
 explicitly complete empty JSON object at the cap.
+
+
+### Independent guard before production activation
+
+Opting in to guard_before_activation requires a nonempty guard suite and
+a registered independent case Host, including for inline and linked Eval
+requests. The guard executes the pinned candidate in that isolated authority
+while the existing production release remains active. Guard failure or an
+abort before apply does not create a promotion or rollback receipt and does
+not increment the production generation. The guard case records are bound
+to the exact candidate, independent authority, program, case digest,
+workspace and timeout; the gate checks the stored identity and exact case
+set and recalculates the configured threshold verdict and aggregate evidence
+before CAS. A concurrent external activation supersedes the gate without
+activating the candidate. A successful guard gets one apply; the durable
+apply receipt transitions the gate to Accepted without rerunning the guard.
+If apply has already committed when an abort arrives, recovery records the
+actual receipt and rolls back against its promoted generation; this is not
+an imaginary atomic transaction across the two stores.
+
+The structural optimization integration probes block the independent guard
+at actual model execution and inspect the production activation before
+releasing it. Successful and failing guards, duplicate final selection,
+post-terminal Host replacement, abort and competing activation are checked.
+The original provisional/rollback tests stay in place; actual PostgreSQL and
+MySQL integration tests exercise the new pre-activation mode.
+
+The previous completion-recovery commit exposed drift between the canonical
+model module and embedded standalone Host examples in full workspace CI. All
+eight bundled examples now embed the exact current Chat Completions protocol
+source and settings schema, and the module synchronization gate checks
+these artifacts, including a deliberately stale fixture. This preserves
+strict artifact identity rather than weakening the original Host assertion.

@@ -47,6 +47,8 @@ pub struct EvolutionProfile {
     pub guard_cases: Vec<EvalCaseSpec>,
     pub guard_thresholds: EvalThresholds,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_before_activation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<EvalApprovalPolicy>,
     #[serde(default)]
     pub allow_promotion: bool,
@@ -128,6 +130,11 @@ impl Profile {
         spec.change_policy
             .validate()
             .map_err(|e| e.into_host_error())?;
+        if spec.guard_before_activation == Some(true) && spec.case_host.is_none() {
+            return Err(HostError::Invalid(
+                "pre-activation guards require independent case evaluation".into(),
+            ));
+        }
         if let Some(campaign) = &spec.campaign {
             if spec.case_host.is_none() {
                 return Err(HostError::Invalid(
@@ -587,6 +594,7 @@ impl EvolutionService {
             guard_cases: p.spec.guard_cases.clone(),
             guard_program: Some(p.spec.program.clone()),
             guard_thresholds: Some(p.spec.guard_thresholds.clone()),
+            guard_before_activation: p.spec.guard_before_activation,
             idempotency_key: None,
         })
     }
@@ -642,6 +650,7 @@ impl EvolutionService {
             || input.guard_cases.is_some()
             || input.guard_program.is_some()
             || input.guard_thresholds.is_some()
+            || input.guard_before_activation.is_some()
             || input.idempotency_key.is_some()
             || input
                 .gate_id

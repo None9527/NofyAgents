@@ -122,7 +122,12 @@ mod tests {
     #[test]
     fn scoped_schema_exposes_only_campaign_authority() {
         let gate = input_schema(lookup_operation("gate.promote").unwrap());
-        for forbidden in ["idempotency_key", "eval", "protocol"] {
+        for forbidden in [
+            "idempotency_key",
+            "eval",
+            "protocol",
+            "guard_before_activation",
+        ] {
             assert!(gate["properties"].get(forbidden).is_none());
         }
         for required in ["eval_id", "expected_revision", "candidate_release"] {

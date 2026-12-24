@@ -82,6 +82,8 @@ pub struct GateStatusView {
     pub expected_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promoted_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_before_activation: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rolled_back_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +113,7 @@ impl From<&PromotionGateRecord> for GateStatusView {
             baseline_release: rec.baseline_release.clone(),
             expected_generation: rec.expected_generation,
             promoted_generation: rec.promoted_generation,
+            guard_before_activation: rec.request.guard_before_activation,
             rolled_back_generation: rec.rolled_back_generation,
             eval_id: rec.eval_id.clone(),
             state: rec.state,

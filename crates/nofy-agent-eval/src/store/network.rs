@@ -781,6 +781,16 @@ impl EvalPersistence for NetworkEvalBackend {
                 PromotionGateState::Accepted
             } else if row.abort_requested {
                 PromotionGateState::RollingBack
+            } else if row.request.guard_before_activation == Some(true) {
+                if row
+                    .guard_diagnosis
+                    .as_ref()
+                    .is_some_and(|d| d.verdict == crate::EvalVerdict::Passed)
+                {
+                    PromotionGateState::Accepted
+                } else {
+                    PromotionGateState::RollingBack
+                }
             } else {
                 PromotionGateState::GuardCheck
             };

@@ -2675,6 +2675,29 @@ async fn test_10_poison_pill_validation_and_queue_isolation() {
         .await;
     assert_eq!(st_gp, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{b_gp}");
 
+    // Explicit pre-activation guards must not silently fall through to a
+    // shared Host or accept an empty suite.
+    for (id, guards) in [
+        ("pre-guard-empty", json!([])),
+        ("pre-guard-shared-host", json!([{"id":"g1","input":"hi"}])),
+    ] {
+        let (status, body) = h
+            .submit_gate(json!({
+                "gate_id": id,
+                "system": "q-sys",
+                "candidate_release": cand_rel,
+                "guard_before_activation": true,
+                "eval": {
+                    "system": "q-sys", "program":"main", "candidate_release": cand_rel,
+                    "cases":[{"id":"c1","input":"hi"}]
+                },
+                "guard_cases": guards,
+            }))
+            .await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert_eq!(h.active_system("q-sys").await["release"], base_rel);
+
     // 2. Maximum-length 128-byte gate_id with inline eval derives a bounded <= 128-byte eval_id.
     let long_gate_id = format!("g-{}", "a".repeat(126));
     assert_eq!(long_gate_id.len(), 128);
@@ -3882,4 +3905,93 @@ async fn mysql_host_flow() {
         nofy_agent_eval::NetworkDialect::MySql,
     )
     .await;
+}
+
+// Fault-injection test at the two-store commit boundary: the control
+// receipt exists, but the Eval store has not recorded it yet. The passing
+// pre-guard record is synthetic here; independent guard execution and
+// evidence validation are tested through the actual SDK campaigns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_activation_guard_apply_receipt_recovery_honors_late_abort() {
+    let h = TestHarness::start(2, false).await;
+    let base = h
+        .import_system(system_doc(
+            "pre-recover",
+            "MODE=baseline",
+            false,
+            false,
+            false,
+        ))
+        .await;
+    let candidate = h
+        .import_system(system_doc(
+            "pre-recover",
+            "MODE=candidate_v2",
+            false,
+            false,
+            false,
+        ))
+        .await;
+    h.apply_release("pre-recover-init", "pre-recover", &base, None)
+        .await;
+    let gate_id = "pre-recover-gate";
+    h.apply_release(
+        &format!("eval-gate-promote-{gate_id}"),
+        "pre-recover",
+        &candidate,
+        Some(1),
+    )
+    .await;
+    let (temp, state_dir) = h.shutdown().await;
+    {
+        let store = nofy_agent_eval::EvalStore::open(&state_dir).unwrap();
+        let request: nofy_agent_eval::GatePromoteRequest = serde_json::from_value(json!({
+            "gate_id":gate_id, "system":"pre-recover", "candidate_release":candidate,
+            "baseline_release":base, "expected_generation":1, "eval_id":"pre-recover-eval",
+            "guard_before_activation":true, "guard_cases":[{"id":"guard","input":"hi"}]
+        }))
+        .unwrap();
+        store
+            .insert_gate(
+                gate_id.into(),
+                content_digest(&request).unwrap(),
+                Some(base.clone()),
+                Some(1),
+                Some("pre-recover-eval".into()),
+                PromotionGateState::GuardCheck,
+                request,
+            )
+            .await
+            .unwrap();
+        let mut diag = EvalDiagnosis::pending(
+            format!("guard-{gate_id}"),
+            EvalStage::GuardCheck,
+            EvalSubject {
+                system: "pre-recover".into(),
+                program: "main".into(),
+                candidate_release: candidate.clone(),
+                baseline_release: Some(base.clone()),
+                changed_modules: vec![],
+            },
+            1,
+        );
+        diag.verdict = EvalVerdict::Passed;
+        store
+            .record_gate_guard_diagnosis(gate_id, PromotionGateState::Promoting, &diag, None)
+            .await
+            .unwrap();
+        store
+            .request_gate_abort(gate_id, Some("after apply before Eval receipt".into()))
+            .await
+            .unwrap();
+    }
+    let h = TestHarness::start_in(temp, state_dir, 2, false, ModelHooks::new()).await;
+    let gate = h.inspect_gate(gate_id, 15000).await;
+    assert_eq!(gate.state, PromotionGateState::RolledBack, "{gate:?}");
+    assert_eq!(gate.promoted_generation, Some(2));
+    assert_eq!(gate.rolled_back_generation, Some(3));
+    assert_eq!(gate.guard_diagnosis.unwrap().verdict, EvalVerdict::Passed);
+    assert_eq!(h.active_system("pre-recover").await["generation"], 3);
+    assert_eq!(h.active_system("pre-recover").await["release"], base);
+    h.shutdown().await;
 }

@@ -1006,6 +1006,8 @@ pub struct GatePromoteInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_thresholds: Option<JsonObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_before_activation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 }
 

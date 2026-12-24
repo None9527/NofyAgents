@@ -56,9 +56,15 @@ fn module_ops(model: &str, workflow: bool) -> Value {
     json!(ops)
 }
 
+#[derive(Default)]
+struct GuardProbe {
+    entered: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
 struct WorkerModel {
     input_tokens: u64,
     fail_guard: bool,
+    probe: Option<Arc<GuardProbe>>,
 }
 #[async_trait::async_trait]
 impl Model for WorkerModel {
@@ -99,6 +105,13 @@ impl Model for WorkerModel {
             .messages
             .iter()
             .any(|v| matches!(v, Message::System { content } if content.contains("Verify label.")));
+        if normalize
+            && raw.trim().eq_ignore_ascii_case("beta")
+            && let Some(probe) = &self.probe
+        {
+            probe.entered.notify_one();
+            probe.proceed.notified().await;
+        }
         let output = if normalize {
             raw.trim().to_ascii_lowercase()
         } else if verify {
@@ -140,6 +153,7 @@ impl ModuleFactory for WorkerFactory {
         Ok(ModuleInstance::Model(Arc::new(WorkerModel {
             input_tokens: config["input_tokens"].as_u64().unwrap_or(5),
             fail_guard: config["fail_guard"].as_bool().unwrap_or(false),
+            probe: None,
         })))
     }
 }
@@ -271,6 +285,35 @@ impl ModuleFactory for BuilderFactory {
         Ok(ModuleInstance::Model(Arc::new(BuilderModel(
             self.0.clone(),
         ))))
+    }
+}
+struct ProbedWorkerFactory(Arc<GuardProbe>);
+impl ModuleFactory for ProbedWorkerFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        WorkerFactory.descriptor()
+    }
+    fn build(
+        &self,
+        config: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, RuntimeError> {
+        Ok(ModuleInstance::Model(Arc::new(WorkerModel {
+            input_tokens: config["input_tokens"].as_u64().unwrap_or(5),
+            fail_guard: config["fail_guard"].as_bool().unwrap_or(false),
+            probe: Some(self.0.clone()),
+        })))
+    }
+}
+struct ProbedWorkerSetup(Arc<GuardProbe>);
+#[async_trait::async_trait]
+impl CaseHostSetup for ProbedWorkerSetup {
+    fn identity(&self) -> &str {
+        "structured-case-worker-probed/v1"
+    }
+    fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        let mut reg = native::registry(Arc::new(NoCredentials))?;
+        reg.register_factory(Arc::new(ProbedWorkerFactory(self.0.clone())))?;
+        Ok(Some(reg))
     }
 }
 struct WorkerSetup;
@@ -838,7 +881,18 @@ async fn wait_optimization_result(
     })
 }
 
-async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardRace {
+    None,
+    Abort,
+    CompetingActivation,
+}
+async fn optimization_campaign(
+    fail_guard: bool,
+    pre_guard: bool,
+    race: GuardRace,
+    urls: Option<(&str, &str)>,
+) {
     let dir = private_tempdir();
     let evidence = Arc::new(Mutex::new(BTreeMap::new()));
     let mut reg = native::registry(Arc::new(NoCredentials)).unwrap();
@@ -928,15 +982,16 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
         leaf_process: None,
         structure: Some(comparator_grant),
     };
+    let probe = pre_guard.then(|| Arc::new(GuardProbe::default()));
+    let setup: Arc<dyn CaseHostSetup> = if let Some(probe) = &probe {
+        Arc::new(ProbedWorkerSetup(probe.clone()))
+    } else {
+        Arc::new(WorkerSetup)
+    };
     let provider = Arc::new(
-        IndependentCaseHostProvider::new(
-            dir.path().join("cases"),
-            blueprint,
-            Arc::new(WorkerSetup),
-        )
-        .unwrap(),
+        IndependentCaseHostProvider::new(dir.path().join("cases"), blueprint, setup).unwrap(),
     );
-    let profile:nofy_server::extensions::EvolutionProfile=serde_json::from_value(json!({
+    let mut profile:nofy_server::extensions::EvolutionProfile=serde_json::from_value(json!({
         "id":"structural-optimization","system":TARGET,"program":"main","round_limit":3,
         "campaign":{"mode":"optimization","baseline_release":baseline,"baseline_generation":"1"},
         "allow_promotion":true,"case_host":provider.profile(),
@@ -946,6 +1001,7 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
             "allowed_modules":["program:main","worker-a","worker-b","normalize-prompt","label-prompt","verify-prompt"]},
         "guard_cases":[case("beta"," BETA ","beta")],"guard_thresholds":{"min_pass_rate":1.0}
     })).unwrap();
+    profile.guard_before_activation = pre_guard.then_some(true);
     let final_id = profile.gate_id_for_round(1).unwrap();
     assert_eq!(final_id, profile.gate_id_for_round(3).unwrap());
     let parent = build_campaign_host(
@@ -989,7 +1045,107 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
         "run_id":"optimization","thread_id":"optimization","system":"structure-optimizer","program":"main","text":"Optimize with two trials"
     })).await;
     assert!(matches!(status, 200 | 202), "{body}");
+    if let Some(probe) = &probe {
+        tokio::time::timeout(Duration::from_secs(90), probe.entered.notified())
+            .await
+            .expect("independent guard must enter before candidate activation");
+        let (_, mid) = req(
+            &server,
+            reqwest::Method::GET,
+            &format!("/api/v1/gates/{final_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(mid["state"], "guard_check", "{mid}");
+        assert!(mid.get("promoted_generation").is_none());
+        let ctl = parent.control().inspect().await.unwrap().unwrap();
+        assert_eq!(ctl.data.active[TARGET].release, baseline);
+        assert_eq!(ctl.data.active[TARGET].generation, 1);
+        assert!(
+            !ctl.data
+                .commands
+                .contains_key(&format!("eval-gate-promote-{final_id}"))
+        );
+        match race {
+            GuardRace::None => {}
+            GuardRace::Abort => {
+                let (status, body) = req(
+                    &server,
+                    reqwest::Method::POST,
+                    &format!("/api/v1/gates/{final_id}/abort"),
+                    json!({"reason":"operator cancelled pre-guard"}),
+                )
+                .await;
+                assert!(matches!(status, 200 | 202), "{status}: {body}");
+            }
+            GuardRace::CompetingActivation => {
+                let other = {
+                    let e = evidence.lock().unwrap();
+                    unwrap_tool_ok(&e["publish1"])["release"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                parent
+                    .control()
+                    .apply(nofy_agent_runtime::control::ApplyCommand {
+                        command_id: "operator-competing-activation".into(),
+                        system: TARGET.into(),
+                        release: other,
+                        expected_generation: Some(1),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        probe.proceed.notify_one();
+    }
     let result = wait_optimization_result(&server, "optimization", &evidence).await;
+    if race != GuardRace::None {
+        assert_eq!(result["status"], "completed", "{result}");
+        let (_, done) = req(
+            &server,
+            reqwest::Method::GET,
+            &format!("/api/v1/gates/{final_id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            done["state"],
+            match race {
+                GuardRace::Abort => "aborted",
+                GuardRace::CompetingActivation => "superseded",
+                GuardRace::None => unreachable!(),
+            }
+        );
+        let ctl = parent.control().inspect().await.unwrap().unwrap();
+        assert!(
+            !ctl.data
+                .commands
+                .contains_key(&format!("eval-gate-promote-{final_id}"))
+        );
+        assert!(
+            !ctl.data
+                .commands
+                .contains_key(&format!("eval-gate-rollback-{final_id}"))
+        );
+        assert_eq!(
+            ctl.data.active[TARGET].generation,
+            if race == GuardRace::Abort { 1 } else { 2 }
+        );
+        if race == GuardRace::Abort {
+            assert_eq!(ctl.data.active[TARGET].release, baseline);
+        } else {
+            assert_eq!(
+                ctl.data.active[TARGET],
+                ctl.data.commands["operator-competing-activation"].active
+            );
+        }
+        assert!(done.get("promoted_generation").is_none());
+        stop.cancel();
+        worker.await.unwrap();
+        return;
+    }
     assert_eq!(result["status"], "completed", "{result}");
     let (chosen, guard_state, eval_id) = {
         let e = evidence.lock().unwrap();
@@ -1054,7 +1210,9 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
     };
     assert_eq!(
         guard_state,
-        if fail_guard {
+        if fail_guard && pre_guard {
+            "rejected"
+        } else if fail_guard {
             "rolled_back"
         } else {
             "accepted"
@@ -1116,7 +1274,44 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
             chosen.as_str()
         }
     );
-    assert_eq!(active.generation, if fail_guard { 3 } else { 2 });
+    assert_eq!(
+        active.generation,
+        if fail_guard && pre_guard {
+            1
+        } else if fail_guard {
+            3
+        } else {
+            2
+        }
+    );
+    let promote_command = format!("eval-gate-promote-{final_id}");
+    let rollback_command = format!("eval-gate-rollback-{final_id}");
+    assert_eq!(
+        ctl.data.commands.contains_key(&promote_command),
+        !(fail_guard && pre_guard)
+    );
+    assert_eq!(
+        ctl.data.commands.contains_key(&rollback_command),
+        fail_guard && !pre_guard
+    );
+    let (_, gate_receipt) = req(
+        &server,
+        reqwest::Method::GET,
+        &format!("/api/v1/gates/{final_id}"),
+        Value::Null,
+    )
+    .await;
+    if pre_guard {
+        assert_eq!(gate_receipt["guard_before_activation"], true);
+        assert_eq!(
+            gate_receipt["guard_diagnosis"]["verdict"],
+            if fail_guard { "rejected" } else { "passed" }
+        );
+        if fail_guard {
+            assert!(gate_receipt.get("promoted_generation").is_none());
+            assert!(gate_receipt.get("rollback_receipt").is_none());
+        }
+    }
     let bundle = parent.control().export(&chosen).await.unwrap();
     let ProgramDefinition::Workflow { document, .. } = &bundle.document.programs["main"] else {
         panic!("not workflow")
@@ -1250,28 +1445,47 @@ async fn optimization_campaign(fail_guard: bool, urls: Option<(&str, &str)>) {
 
 #[tokio::test]
 async fn structural_optimization_paired_trials_select_one_final_guard() {
-    optimization_campaign(false, None).await;
+    optimization_campaign(false, false, GuardRace::None, None).await;
 }
 
 #[tokio::test]
 async fn structural_optimization_guard_rollback_still_seals_campaign() {
-    optimization_campaign(true, None).await;
+    optimization_campaign(true, false, GuardRace::None, None).await;
 }
 
 #[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL structural optimization runtime and Eval databases"]
-async fn postgres_structural_optimization_paired_trials_select_one_final_guard() {
+async fn postgres_structural_optimization_paired_trials_pre_activation_guard() {
     let rt = std::env::var("NOFY_TEST_STRUCT_OPT_POSTGRES_RUNTIME_URL").unwrap();
     let ev = std::env::var("NOFY_TEST_STRUCT_OPT_POSTGRES_EVAL_URL").unwrap();
-    optimization_campaign(false, Some((&rt, &ev))).await;
+    optimization_campaign(false, true, GuardRace::None, Some((&rt, &ev))).await;
 }
 
 #[cfg(all(feature = "network-runtime-storage", feature = "network-eval-storage"))]
 #[tokio::test]
 #[ignore = "requires disposable MySQL structural optimization runtime and Eval databases"]
-async fn mysql_structural_optimization_guard_rollback_still_seals_campaign() {
+async fn mysql_structural_optimization_pre_activation_rejection_still_seals_campaign() {
     let rt = std::env::var("NOFY_TEST_STRUCT_OPT_MYSQL_RUNTIME_URL").unwrap();
     let ev = std::env::var("NOFY_TEST_STRUCT_OPT_MYSQL_EVAL_URL").unwrap();
-    optimization_campaign(true, Some((&rt, &ev))).await;
+    optimization_campaign(true, true, GuardRace::None, Some((&rt, &ev))).await;
+}
+
+#[tokio::test]
+async fn structural_optimization_pre_guard_passes_and_activates_once() {
+    optimization_campaign(false, true, GuardRace::None, None).await;
+}
+
+#[tokio::test]
+async fn structural_optimization_pre_guard_rejects_without_activation() {
+    optimization_campaign(true, true, GuardRace::None, None).await;
+}
+
+#[tokio::test]
+async fn structural_optimization_pre_guard_abort_never_activates() {
+    optimization_campaign(false, true, GuardRace::Abort, None).await;
+}
+#[tokio::test]
+async fn structural_optimization_pre_guard_competing_activation_supersedes() {
+    optimization_campaign(false, true, GuardRace::CompetingActivation, None).await;
 }

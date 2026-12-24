@@ -146,6 +146,7 @@ class ModuleSyncGateTests(unittest.TestCase):
             dest / "presets/omni",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".nofy-module-packages"),
         )
+        shutil.copytree(self.repo / "crates/nofy-agent-host/examples", dest / "crates/nofy-agent-host/examples")
         sf_path = dest / "presets/omni/source-files.json"
         listed = [
             entry
@@ -179,6 +180,19 @@ class ModuleSyncGateTests(unittest.TestCase):
         self.assertEqual(summary["repository_packages"], 16)
         self.assertEqual(summary["omni_module_imports"], 13)
         self.assertGreaterEqual(summary["omni_source_files"], 9)
+
+    def test_embedded_model_example_drift_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            self._copy_minimal_repo(root)
+            path = root / "crates/nofy-agent-host/examples/system.json"
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            protocol = next(mod for mod in doc["system"]["modules"] if mod["reference"]["id"] == "protocol-code")
+            protocol["config"]["bundle"]["files"]["common.rhai"] += "\n// stale source"
+            path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            problems, summary = sync_mod.verify_all(root)
+            self.assertTrue(any("system.json: embedded model protocol differs" in p for p in problems), problems)
+            self.assertEqual(summary["embedded_model_examples"], 7)
 
     def test_clean_fixture_passes_and_rejects_retired_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:

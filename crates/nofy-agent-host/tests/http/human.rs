@@ -92,7 +92,9 @@ pub(super) async fn gate_id(server: &Serving, root: &str) -> String {
     let rec = recovery(server, root).await;
     let gate = rec["human_gates"][0]["gate_id"]
         .as_str()
-        .unwrap()
+        .unwrap_or_else(|| {
+            panic!("paused run lacks an actionable Human gate: result={state}; recovery={rec}")
+        })
         .to_owned();
     assert!(gate.starts_with("hum_") && gate.len() == 20, "{rec}");
     gate

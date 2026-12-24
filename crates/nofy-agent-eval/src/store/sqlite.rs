@@ -729,7 +729,11 @@ impl EvalPersistence for SqliteEvalBackend {
             conn.execute(
                 "UPDATE promotion_gates
                  SET state = CASE WHEN ?7 THEN 'accepted'
-                                      WHEN abort_requested = 1 THEN ?1 ELSE ?2 END,
+                                      WHEN abort_requested = 1 THEN ?1
+                                      WHEN json_extract(request_json, '$.guard_before_activation') = 1
+                                          THEN CASE WHEN json_extract(guard_diagnosis_json, '$.verdict') = 'passed'
+                                              THEN 'accepted' ELSE ?1 END
+                                      ELSE ?2 END,
                      promoted_generation = ?3,
                      apply_receipt_json = ?4,
                      error_message = CASE

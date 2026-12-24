@@ -409,6 +409,12 @@ impl EvalEngine {
                     "referenced eval baseline_release does not match gate baseline_release".into(),
                 ));
             }
+            if request.guard_before_activation == Some(true) && eval_rec.request.case_host.is_none()
+            {
+                return Err(EvalError::Invalid(
+                    "pre-activation guards require an independent case Host".into(),
+                ));
+            }
             self.validate_case_host(eval_rec.request.case_host.as_deref(), &request.guard_cases)?;
             resolved_baseline = eval_rec.baseline_release.clone();
             (existing_eval_id.clone(), eval_rec.program, None)
@@ -421,6 +427,11 @@ impl EvalEngine {
             }
             eval_req.validate()?;
             self.validate_case_host(eval_req.case_host.as_deref(), &eval_req.cases)?;
+            if request.guard_before_activation == Some(true) && eval_req.case_host.is_none() {
+                return Err(EvalError::Invalid(
+                    "pre-activation guards require an independent case Host".into(),
+                ));
+            }
             self.validate_case_host(eval_req.case_host.as_deref(), &request.guard_cases)?;
             validate_cases_eager(&eval_req.cases, ctx.state_dir()).await?;
             if !candidate_bundle
@@ -860,6 +871,19 @@ impl EvalEngine {
                     .await?
                     .and_then(|view| view.data.commands.get(&promote_cmd_id).cloned())
                 {
+                    if existing_receipt.command.system != gate.system
+                        || existing_receipt.command.release != gate.candidate_release
+                        || existing_receipt.command.expected_generation != gate.expected_generation
+                    {
+                        self.store
+                            .update_gate_state(
+                                &gate.gate_id,
+                                PromotionGateState::Rejected,
+                                Some("promotion command identity conflict".into()),
+                            )
+                            .await?;
+                        return Ok(true);
+                    }
                     self.store
                         .record_gate_promoted(&gate.gate_id, &existing_receipt)
                         .await?;
@@ -951,15 +975,41 @@ impl EvalEngine {
                         .await?;
                     return Ok(true);
                 }
-                if active.is_none()
-                    && !gate.request.guard_cases.is_empty()
-                    && !gate
+                let explicit_pre_guard = gate.request.guard_before_activation == Some(true);
+                if (active.is_none() || explicit_pre_guard) && !gate.request.guard_cases.is_empty()
+                {
+                    if gate.guard_diagnosis.is_none() {
+                        self.store
+                            .update_gate_state(&gate.gate_id, PromotionGateState::GuardCheck, None)
+                            .await?;
+                        return Ok(true);
+                    }
+                    if !gate
                         .guard_diagnosis
                         .as_ref()
                         .is_some_and(|d| d.verdict == EvalVerdict::Passed)
-                {
+                        || (explicit_pre_guard
+                            && !self
+                                .pre_activation_guard_matches(ctx, &gate, &evidence)
+                                .await?)
+                    {
+                        self.store.update_gate_state(
+                            &gate.gate_id, PromotionGateState::Rejected,
+                            Some("promotion requires matching committed pre-activation guard evidence".into()),
+                        ).await?;
+                        return Ok(true);
+                    }
+                }
+                // The independent guard can take time; honor a subsequently
+                // committed abort before attempting CAS. A still later abort
+                // races the control receipt and is settled by the store.
+                if self.is_gate_aborted(&gate.gate_id).await? {
                     self.store
-                        .update_gate_state(&gate.gate_id, PromotionGateState::GuardCheck, None)
+                        .update_gate_state(
+                            &gate.gate_id,
+                            PromotionGateState::Aborted,
+                            Some("aborted prior to activation".into()),
+                        )
                         .await?;
                     return Ok(true);
                 }
@@ -1057,13 +1107,97 @@ impl EvalEngine {
         }
     }
 
+    async fn pre_activation_guard_matches(
+        &self,
+        ctx: &KernelContext,
+        gate: &PromotionGateRecord,
+        evidence: &EvalRunRecord,
+    ) -> Result<bool> {
+        let (Some(profile), Some(diag)) = (
+            evidence.request.case_host.as_deref(),
+            gate.guard_diagnosis.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        if gate.request.guard_cases.is_empty() {
+            return Ok(false);
+        }
+        self.validate_case_host(Some(profile), &gate.request.guard_cases)?;
+        let key = format!("guard-{}", gate.gate_id);
+        let program = gate
+            .request
+            .guard_program
+            .as_deref()
+            .unwrap_or(&evidence.program);
+        let subject = EvalSubject {
+            system: gate.system.clone(),
+            program: program.into(),
+            candidate_release: gate.candidate_release.clone(),
+            baseline_release: gate.baseline_release.clone(),
+            changed_modules: Vec::new(),
+        };
+        if diag.eval_id != key
+            || diag.stage != EvalStage::GuardCheck
+            || diag.subject != subject
+            || diag.verdict != EvalVerdict::Passed
+        {
+            return Ok(false);
+        }
+        let bundle = load_release_for_system(ctx, &gate.system, &gate.candidate_release).await?;
+        let rows = self.store.load_case_results(&key, "guard").await?;
+        if rows.len() != gate.request.guard_cases.len() {
+            return Ok(false);
+        }
+        for case in &gate.request.guard_cases {
+            let Some(row) = rows.get(&case.id) else {
+                return Ok(false);
+            };
+            let request = CaseHostRequest::new(
+                profile,
+                &key,
+                "guard",
+                &case.id,
+                program,
+                &content_digest(case)?,
+                &bundle,
+                case.timeout_ms.unwrap_or(DEFAULT_CASE_TIMEOUT_MS),
+            )?
+            .with_workspace(case.workspace.as_ref())?;
+            if row.case_id != case.id
+                || row.case_evidence.as_ref() != Some(request.evidence())
+                || row.run_id != request.evidence().run_id()
+                || row.case_effective_release.is_none()
+                || row.case_evidence_digest.is_none()
+                || row.scoring_version != crate::diagnosis::SCORING_VERSION
+            {
+                return Ok(false);
+            }
+        }
+        let thresholds = gate
+            .request
+            .guard_thresholds
+            .clone()
+            .unwrap_or_else(EvalThresholds::guard_default);
+        let (checked, _) = evaluate_ab_gate(
+            key,
+            EvalStage::GuardCheck,
+            subject,
+            &gate.request.guard_cases,
+            &rows,
+            None,
+            false,
+            &thresholds,
+        )?;
+        Ok(checked.verdict == EvalVerdict::Passed && checked.ab_summary == diag.ab_summary)
+    }
+
     async fn run_guard_check(
         &self,
         ctx: &KernelContext,
         gate: PromotionGateRecord,
         shutdown: &CancellationToken,
     ) -> Result<()> {
-        // A first activation has no rollback target. Its guards execute before apply.
+        // First activation, or an explicit independent pre-activation guard, runs before apply.
         let pre_activation = gate.promoted_generation.is_none();
         let aborted = if pre_activation {
             PromotionGateState::Aborted
@@ -1083,6 +1217,20 @@ impl EvalEngine {
         }
 
         if gate.request.guard_cases.is_empty() {
+            if gate.request.guard_before_activation == Some(true) {
+                self.store
+                    .update_gate_state(
+                        &gate.gate_id,
+                        if pre_activation {
+                            PromotionGateState::Rejected
+                        } else {
+                            PromotionGateState::RollingBack
+                        },
+                        Some("pre-activation guard suite missing".into()),
+                    )
+                    .await?;
+                return Ok(());
+            }
             if !self
                 .store
                 .try_mark_gate_accepted(&gate.gate_id, None)
@@ -1126,6 +1274,11 @@ impl EvalEngine {
                 "guard evaluation identity missing".into(),
             ));
         };
+        if gate.request.guard_before_activation == Some(true) && guard_profile.is_none() {
+            return Err(EvalError::Invalid(
+                "pre-activation guards require independent case evaluation".into(),
+            ));
+        }
         self.validate_case_host(guard_profile.as_deref(), &gate.request.guard_cases)?;
         let shared_guard = if guard_profile.is_none() {
             Some(compile_bundle(ctx, bundle.clone()).await?)

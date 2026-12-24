@@ -749,6 +749,9 @@ pub struct GatePromoteRequest {
     pub guard_program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_thresholds: Option<EvalThresholds>,
+    /// Run independent guard cases against the pinned candidate before activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_before_activation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
 }
@@ -822,7 +825,10 @@ impl GatePromoteRequest {
         if let Some(thresholds) = &self.guard_thresholds {
             thresholds.validate()?;
         }
-        validate_case_suite(&self.guard_cases, false)?;
+        validate_case_suite(
+            &self.guard_cases,
+            self.guard_before_activation == Some(true),
+        )?;
         for case in &self.guard_cases {
             if let Some(ws) = &case.workspace {
                 total_fixture_bytes = total_fixture_bytes.saturating_add(ws.estimated_bytes());

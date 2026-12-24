@@ -400,6 +400,42 @@ def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
             problems.append(f"presets/index.json: {exc}")
 
 
+def verify_embedded_model_examples(root: Path, problems: list[str]) -> int:
+    # Standalone examples intentionally embed their executable protocol
+    # files. Treat these as packaged artifacts, not independent sources.
+    examples = root / "crates/nofy-agent-host/examples"
+    canonical = root / "modules/models/chat-completions"
+    names = ("common.rhai", "chat_completions.rhai", "parameters.schema.json")
+    try:
+        expected = {
+            name: ensure_regular_no_symlink(canonical / name, root).read_text(encoding="utf-8")
+            for name in names
+        }
+    except (OSError, ValueError) as exc:
+        problems.append(f"modules/models/chat-completions: {exc}")
+        return 0
+    checked = 0
+    for name in (
+        "system.json", "http-system.json", "workflow-system.json",
+        "model-journal-system.json", "model-recovery-system.json",
+        "semantic-memory-system.json", "memory-learning-system.json", "memory-transfer-system.json",
+    ):
+        path = examples / name
+        try:
+            doc = json.loads(ensure_regular_no_symlink(path, root).read_text(encoding="utf-8"))
+            modules = [
+                mod for mod in doc["system"]["modules"]
+                if mod["reference"].get("id") == "protocol-code"
+            ]
+            if len(modules) != 1 or modules[0]["config"]["bundle"]["files"] != expected:
+                raise ValueError("embedded model protocol differs from canonical module")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            problems.append(f"{path.relative_to(root)}: {exc}")
+        else:
+            checked += 1
+    return checked
+
+
 def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     problems: list[str] = []
     verify_forbidden_artifacts(root, problems)
@@ -407,10 +443,12 @@ def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     omni_imports = verify_preset_module_imports(root, "presets/omni", catalog, problems)
     omni_files = verify_source_files_sync(root, "presets/omni", problems)
     verify_schemas_and_wiring(root, problems)
+    examples = verify_embedded_model_examples(root, problems)
     summary = {
         "repository_packages": len(catalog),
         "omni_module_imports": omni_imports,
         "omni_source_files": omni_files,
+        "embedded_model_examples": examples,
     }
     return problems, summary
 
@@ -424,7 +462,8 @@ def main() -> int:
     print(
         f"module sync: {summary['repository_packages']} repository packages, "
         f"{summary['omni_module_imports']} omni module imports resolved, "
-        f"{summary['omni_source_files']} omni source files verified"
+        f"{summary['omni_source_files']} omni source files verified, "
+        f"{summary['embedded_model_examples']} embedded model examples verified"
     )
     return 0
 
