@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod budget_stop;
+mod capacity;
 pub(crate) use budget_stop::BudgetStopRecorder;
 pub use budget_stop::{BudgetDenialPhase, BudgetStopReason};
 mod engine;

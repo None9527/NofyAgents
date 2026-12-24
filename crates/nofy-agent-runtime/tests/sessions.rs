@@ -1067,3 +1067,132 @@ async fn background_child_inherits_original_user_task_and_program_local_governan
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn background_depth_and_explicit_child_count_cannot_reset_at_a_new_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, base, calls, _, _) = setup(dir.path(), 10);
+    let mut doc = base.bundle.document.clone();
+    let budget = doc
+        .modules
+        .iter_mut()
+        .find(|m| m.reference.id == "budget")
+        .unwrap();
+    budget.config["limits"]["max_child_calls"] = json!(1);
+    budget.config["limits"]["max_depth"] = json!(1);
+    let system = compile_system(doc, &registry).unwrap();
+    let resolved = system
+        .registry()
+        .resolve(&[ModuleRef::new("budget", "1")])
+        .unwrap();
+    let ModuleInstance::Governance(profile) = &resolved.instances[&ModuleRef::new("budget", "1")]
+    else {
+        panic!("profile")
+    };
+    let scope = BudgetScope {
+        root_run_id: "one".into(),
+        identity: profile.identity().into(),
+    };
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "one"), &system)
+        .await
+        .unwrap();
+    supervisor.create_session(session()).await.unwrap();
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "one")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    let child = supervisor
+        .start_work(
+            "conversation",
+            "one",
+            "first-child",
+            request(&system, "ignored"),
+            &system,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_job(&child.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .submission
+            .resource_depth(),
+        1
+    );
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, &child.run_id)
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    let nested = supervisor
+        .start_work(
+            "conversation",
+            &child.run_id,
+            "too-deep",
+            request(&system, "ignored"),
+            &system,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_job(&nested.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .submission
+            .resource_depth(),
+        2
+    );
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, &nested.run_id)
+            .await
+            .unwrap(),
+        Some(RunOutcome::BudgetExceeded { .. })
+    ));
+    let second = supervisor
+        .start_work(
+            "conversation",
+            "one",
+            "too-many",
+            request(&system, "ignored"),
+            &system,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, &second.run_id)
+            .await
+            .unwrap(),
+        Some(RunOutcome::BudgetExceeded { .. })
+    ));
+    let summary = store.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(summary.used.model_calls, 2);
+    assert_eq!(summary.used.child_calls, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let events = BudgetStore::events(&store, &scope, 0, 64).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.denial.as_ref().is_some_and(|d| d.dimension == "depth"))
+    );
+    assert!(events.iter().any(|e| {
+        e.denial
+            .as_ref()
+            .is_some_and(|d| d.dimension == "child_calls")
+    }));
+}

@@ -865,7 +865,7 @@ async fn native_session_contract(url: &str) {
         db.enqueue_owned_managed_job(r.clone(), s.clone(), Some(o.clone()))
     }))
     .await;
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 4);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
     let admitted = items
         .iter()
         .zip(results.iter())
@@ -902,13 +902,16 @@ async fn native_session_contract(url: &str) {
         .await
         .unwrap();
     assert_eq!(receipt.run.sequence, replay.run.sequence);
-    let rejected = items
-        .iter()
-        .zip(results.iter())
-        .find(|(_, r)| r.is_err())
-        .unwrap()
-        .0;
-    assert!(a.execution_job(&rejected.0.run_id).await.unwrap().is_none());
+    for (request, _, _) in &items {
+        assert_eq!(
+            a.execution_job(&request.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            JobStatus::Queued
+        );
+    }
     let sibling = admitted.get(1).unwrap().0;
     assert!(
         !a.work_can_control(&request.run_id, &sibling.0.run_id)
@@ -930,6 +933,7 @@ async fn native_session_contract(url: &str) {
         job.submission.resource_root_run_id(),
         Some(title_root.as_str())
     );
+    assert_eq!(job.submission.resource_depth(), 1);
     let run_record = ExecutionRecord {
         thread_id: request.thread_id.clone(),
         ..record(&job)
@@ -965,6 +969,7 @@ async fn native_session_contract(url: &str) {
         child_job.submission.resource_root_run_id(),
         Some(title_root.as_str())
     );
+    assert_eq!(child_job.submission.resource_depth(), 2);
     assert!(
         b.work_can_control(&request.run_id, &child.run_id)
             .await

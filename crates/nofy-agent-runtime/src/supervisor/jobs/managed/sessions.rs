@@ -1239,7 +1239,7 @@ impl SqliteStore {
             ensure_managed_run_capacity(tx, now, None)?;
             let mut submission = submission.clone();
             submission.require_unbound_resource_root()?;
-            submission.bind_resource_root(resource_root)?;
+            submission.bind_resource_root(resource_root, 0)?;
             let job = insert(tx, Saved { submission }, now, true)?;
             let req_hash = request_digest(&managed_req)?;
             attach_managed_request(tx, &managed_req, &req_hash)?;

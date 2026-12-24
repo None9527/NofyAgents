@@ -9,7 +9,7 @@ pub use crate::runtime_contract::WorkAdmission;
 
 pub(in crate::supervisor) type WorkOwnership = crate::runtime_contract::OwnedWorkAdmission<Lease>;
 
-const WORK_OWNER_CAPACITY: u64 = 64;
+const WORK_OWNER_RETAIN_TARGET: u64 = 64;
 const WORK_OWNER_PRUNE_BATCH: i64 = 16;
 
 const PRUNE_TERMINAL_WORK_OWNERS_SQL: &str = "DELETE FROM agent_runtime_children
@@ -146,38 +146,21 @@ impl crate::runtime_contract::OwnedWorkAdmission<Lease> {
                 |row| row.get(0),
             )
             .map_err(db_error)?;
-        if count >= WORK_OWNER_CAPACITY {
-            let needed = i64::try_from(count.saturating_sub(WORK_OWNER_CAPACITY).saturating_add(1))
-                .unwrap_or(i64::MAX);
-            let limit = needed.max(WORK_OWNER_PRUNE_BATCH);
+        if count >= WORK_OWNER_RETAIN_TARGET {
+            // This is only a retention target for settled records. A live
+            // or queued task is never rejected to meet a history-size target;
+            // the existing managed queue and worker scheduler own capacity.
             let now_i64 = i64::try_from(now).map_err(db_error)?;
-            let pruned = tx
-                .execute(
-                    PRUNE_TERMINAL_WORK_OWNERS_SQL,
-                    params![&self.session_id, &self.origin, now_i64, limit],
-                )
-                .map_err(db_error)?;
-            if count.saturating_sub(pruned as u64) >= WORK_OWNER_CAPACITY {
-                return Err(Error::Checkpoint(
-                    "background work capacity or run identity conflict".into(),
-                ));
-            }
-        }
-        let active: u64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM agent_runtime_children w
-                 JOIN agent_runtime_jobs j ON j.run_id = w.run_id
-                 WHERE w.mode = 'background'
-                   AND w.session_id = ?1
-                   AND j.status NOT IN ('closed', 'cancelled', 'abandoned')",
-                [&self.session_id],
-                |row| row.get(0),
+            tx.execute(
+                PRUNE_TERMINAL_WORK_OWNERS_SQL,
+                params![
+                    &self.session_id,
+                    &self.origin,
+                    now_i64,
+                    WORK_OWNER_PRUNE_BATCH
+                ],
             )
             .map_err(db_error)?;
-        if active >= 4 {
-            return Err(Error::Composition(
-                "session already owns four unsettled background runs".into(),
-            ));
         }
         tx.execute(
             "INSERT INTO agent_runtime_children(

@@ -235,7 +235,14 @@ pub(super) fn reserve(
             .max_concurrent_operations
             .is_some_and(|maximum| summary.active_operations >= maximum)
     {
-        Some(denial("limit_exceeded", "concurrent_operations"))
+        Some(denial(
+            if spec.limits.max_concurrent_operations == Some(0) {
+                "limit_exceeded"
+            } else {
+                "capacity_contended"
+            },
+            "concurrent_operations",
+        ))
     } else if request.activity == BudgetActivity::Child
         && spec
             .limits
@@ -244,8 +251,21 @@ pub(super) fn reserve(
     {
         Some(denial("limit_exceeded", "active_children"))
     } else {
-        let projected = summary.used.add(summary.reserved)?.add(request.reserve)?;
-        exceeds(&spec.limits, projected)?
+        // Distinguish actual exhaustion from resource claims that may
+        // still settle. A logical parent child claim cannot wait for its
+        // own descendant, so child_calls remains a strict explicit limit.
+        let actual = summary.used.add(request.reserve)?;
+        if let Some(hard) = exceeds(&spec.limits, actual)? {
+            Some(hard)
+        } else {
+            let projected = actual.add(summary.reserved)?;
+            exceeds(&spec.limits, projected)?.map(|mut d| {
+                if d.dimension != "child_calls" {
+                    d.reason = "reserved_capacity".into();
+                }
+                d
+            })
+        }
     };
     if let Some(denied) = denied {
         return Ok(Transition {

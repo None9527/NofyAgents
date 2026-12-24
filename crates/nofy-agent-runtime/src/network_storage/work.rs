@@ -223,7 +223,7 @@ impl NetworkRuntimeCore {
                 .await?
                 .ok_or_else(|| invalid("background original job missing"))?;
             if let Some(root) = job.submission.resource_root_run_id() {
-                submission.bind_resource_root(root.to_owned())?;
+                submission.bind_resource_root(root.to_owned(), job.submission.resource_depth())?;
             }
             if (crate::runtime_contract::SavedJobSubmission {
                 submission: submission.clone(),
@@ -284,39 +284,10 @@ impl NetworkRuntimeCore {
             return Err(invalid("invalid background owner capacity"));
         }
         if count >= 64 {
-            let needed = count.saturating_sub(64).saturating_add(1).max(16);
-            let pruned = self
-                .prune_background_owners(&mut tx, &work.session_id, &work.origin, needed)
+            // Prune only settled history. Live/queued work remains admitted
+            // under the existing managed queue, independent of history size.
+            self.prune_background_owners(&mut tx, &work.session_id, &work.origin, 16)
                 .await?;
-            if count.saturating_sub(pruned) >= 64 {
-                return Err(invalid(
-                    "background owner capacity exceeded; all remaining work referenced, unsettled or leased",
-                ));
-            }
-        }
-        let stmt = self.query(
-            concat!(
-                "SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN ",
-                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
-                "w.session_hash=$1 AND w.mode='background' AND j.status ",
-                "NOT IN('closed','cancelled','abandoned')",
-            ),
-            concat!(
-                "SELECT COUNT(*) FROM nofy_runtime_children_v1 w JOIN ",
-                "nofy_runtime_jobs_v1 j ON j.run_hash=w.child_hash WHERE ",
-                "w.session_hash=? AND w.mode='background' AND j.status ",
-                "NOT IN('closed','cancelled','abandoned')",
-            ),
-        );
-        let active: i64 = sqlx::query_scalar(stmt)
-            .bind(digest_key(&work.session_id))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        if !(0..4).contains(&active) {
-            return Err(Error::Composition(
-                "session already owns four unsettled background runs".into(),
-            ));
         }
         let origin_job = self
             .read_job(&mut tx, &work.origin, false)
@@ -326,7 +297,12 @@ impl NetworkRuntimeCore {
             .snapshot
             .verify_background_governance(&origin_job.submission.snapshot)?;
         let resource_root = self.resource_root_for_run(&mut tx, &work.origin).await?;
-        submission.bind_resource_root(resource_root)?;
+        let depth = origin_job
+            .submission
+            .resource_depth()
+            .checked_add(1)
+            .ok_or_else(|| invalid("background resource depth overflow"))?;
+        submission.bind_resource_root(resource_root, depth)?;
         let job: ProgramJobRecord = self
             .enqueue_job_in_tx(&mut tx, submission, Some((&request, &hash)), false)
             .await?;

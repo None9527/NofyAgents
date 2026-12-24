@@ -23,6 +23,8 @@ pub(crate) struct SupervisedBudgetBackend {
     pub root_run_id: String,
     /// Set only by the supervisor after fenced session membership admission.
     pub ledger_root_run_id: String,
+    /// Frozen background depth; the execution thread is not a new task.
+    pub resource_depth: u32,
     pub store: Arc<dyn BudgetStore>,
 }
 pub(crate) struct RunBudgetGuard(Option<tokio::task::JoinHandle<()>>);
@@ -52,6 +54,10 @@ pub(crate) async fn prepare(
                 base_delay_ms: 0,
                 max_delay_ms: 60_000,
             },
+            depth: context
+                .capabilities
+                .get::<SupervisedBudgetBackend>()
+                .map_or(0, |b| b.resource_depth),
             ..Default::default()
         });
     let root = context.capabilities.get::<RunLineage>().map_or_else(
@@ -179,7 +185,48 @@ pub(crate) async fn prepare(
         })
     });
     context.capabilities.insert(control);
-    Ok(RunBudgetGuard(timer))
+    let guard = RunBudgetGuard(timer);
+    if let Some(supervised) = context.capabilities.get::<SupervisedBudgetBackend>()
+        && supervised.resource_depth > 0
+        && supervised.root_run_id == context.run_id
+    {
+        // Charge the deterministic start of a background descendant once on
+        // the original task, without claiming a parent-held concurrency slot.
+        // No external effect occurs between this claim and its exact receipt,
+        // so a lost acknowledgment can replay/settle the same start.
+        let operation = format!("background-start/v1:{}", context.run_id);
+        let fingerprint = crate::system::content_digest(&(
+            "background-start/v1",
+            &context.run_id,
+            &supervised.ledger_root_run_id,
+            supervised.resource_depth,
+        ))?;
+        let cost = BudgetCost {
+            child_calls: 1,
+            ..Default::default()
+        };
+        if let GroupAdmission::Ready(held) = reserve(
+            context,
+            &operation,
+            &fingerprint,
+            cost,
+            BudgetActivity::None,
+            false,
+            true,
+        )
+        .await?
+        {
+            settle(
+                &held,
+                BudgetReceipt {
+                    used: cost,
+                    value: serde_json::json!({"kind":"background_started"}),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(guard)
 }
 pub(crate) fn cancellation(context: &RunContext) -> Error {
     if context
@@ -198,6 +245,7 @@ pub(crate) struct HeldBudget {
     pub entry: BudgetEntry,
     pub reservation: BudgetReservation,
     stop: Option<Arc<BudgetStopRecorder>>,
+    activity: Option<Arc<super::capacity::Attempt>>,
 }
 pub(crate) enum GroupAdmission {
     Ready(Vec<HeldBudget>),
@@ -240,46 +288,107 @@ pub(crate) async fn reserve(
         activity,
         unbounded_tokens,
     };
-    match first
-        .store
-        .admit_group(&specs, &request, controlled_resume)
-        .await?
-    {
-        BudgetGroupDecision::Ready(reservations) => {
-            if reservations.len() != entries.len()
-                || reservations
-                    .iter()
-                    .zip(&entries)
-                    .any(|(r, e)| r.scope() != &e.spec.scope)
-            {
-                return Err(Error::Checkpoint(
-                    "budget group returned mismatched authority".into(),
+    let mut rechecked_unobserved = false;
+    loop {
+        if context.cancel.is_cancelled() {
+            return Err(cancellation(context));
+        }
+        let activity_guards = entries
+            .iter()
+            .map(|entry| super::capacity::track(&entry.store, &entry.spec, activity))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Subscribe before admission so a concurrent settlement cannot be
+        // lost between an observation and the asynchronous wait.
+        let signals = activity_guards
+            .iter()
+            .map(|guard| guard.as_ref().map(|g| g.signal()))
+            .collect::<Vec<_>>();
+        let mut changes = signals
+            .iter()
+            .map(|signal| signal.as_ref().map(|s| s.subscribe()))
+            .collect::<Vec<_>>();
+        let decision = first
+            .store
+            .admit_group(&specs, &request, controlled_resume)
+            .await?;
+        match decision {
+            BudgetGroupDecision::Ready(reservations) => {
+                if reservations.len() != entries.len()
+                    || reservations
+                        .iter()
+                        .zip(&entries)
+                        .any(|(r, e)| r.scope() != &e.spec.scope)
+                {
+                    return Err(Error::Checkpoint(
+                        "budget group returned mismatched authority".into(),
+                    ));
+                }
+                for guard in activity_guards.iter().flatten() {
+                    guard.activate();
+                }
+                return Ok(GroupAdmission::Ready(
+                    entries
+                        .into_iter()
+                        .zip(reservations)
+                        .zip(activity_guards)
+                        .map(|((entry, reservation), activity)| HeldBudget {
+                            entry,
+                            reservation,
+                            stop: BudgetStopRecorder::current(context),
+                            activity,
+                        })
+                        .collect(),
                 ));
             }
-            Ok(GroupAdmission::Ready(
-                entries
-                    .into_iter()
-                    .zip(reservations)
-                    .map(|(entry, reservation)| HeldBudget {
-                        entry,
-                        reservation,
-                        stop: BudgetStopRecorder::current(context),
-                    })
-                    .collect(),
-            ))
+            BudgetGroupDecision::Replay(receipt) => return Ok(GroupAdmission::Replay(receipt)),
+            BudgetGroupDecision::Denied {
+                scope,
+                phase,
+                denial,
+            } => {
+                if super::capacity::temporary(&denial) {
+                    let position = entries.iter().position(|entry| entry.spec.scope == scope);
+                    // A failed admission does not own any capacity. Release
+                    // our own mark before deciding if other work can settle.
+                    drop(activity_guards);
+                    if let Some((signal, change)) =
+                        position.and_then(|i| signals[i].as_ref().zip(changes[i].as_mut()))
+                    {
+                        // Any committed operation change since admission
+                        // began merits a fresh check before sleeping.
+                        if change.has_changed().unwrap_or(false) {
+                            rechecked_unobserved = false;
+                            continue;
+                        }
+                        if signal.count() > 0 {
+                            rechecked_unobserved = false;
+                            tokio::select! {biased;
+                                _=context.cancel.cancelled()=>return Err(cancellation(context)),
+                                result=change.changed()=>{result.map_err(|_|Error::Checkpoint("capacity signal lost".into()))?;}
+                            }
+                            continue;
+                        }
+                    }
+                    // Close the race where a settlement committed just before
+                    // observation. Never spin on a durable unknown reservation.
+                    if !rechecked_unobserved {
+                        rechecked_unobserved = true;
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    return Err(Error::GovernancePaused(serde_json::json!({
+                        "kind":"budget_reservation_unresolved","operation_id":operation_id,"scope":scope,"dimension":denial.dimension
+                    })));
+                }
+                BudgetStopRecorder::ledger_denied(context, phase, &scope, &denial);
+                return Err(Error::BudgetExceeded);
+            }
+            BudgetGroupDecision::Uncertain { scope } => {
+                return Err(Error::GovernancePaused(
+                    serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":scope}),
+                ));
+            }
         }
-        BudgetGroupDecision::Replay(receipt) => Ok(GroupAdmission::Replay(receipt)),
-        BudgetGroupDecision::Denied {
-            scope,
-            phase,
-            denial,
-        } => {
-            BudgetStopRecorder::ledger_denied(context, phase, &scope, &denial);
-            Err(Error::BudgetExceeded)
-        }
-        BudgetGroupDecision::Uncertain { scope } => Err(Error::GovernancePaused(
-            serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":scope}),
-        )),
     }
 }
 fn same_store(left: &Arc<dyn BudgetStore>, right: &Arc<dyn BudgetStore>) -> bool {
@@ -322,6 +431,9 @@ pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Resul
     }
     let mut blocked = false;
     for (summary, item) in summaries.iter().zip(held) {
+        if let Some(activity) = &item.activity {
+            activity.release();
+        }
         if let Some(denial) = &summary.blocked {
             blocked = true;
             if let Some(stop) = &item.stop {
@@ -333,5 +445,174 @@ pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Resul
         Err(Error::BudgetExceeded)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    fn fixture(max_calls: u64) -> (Arc<InMemoryBudgetStore>, BudgetSpec, RunContext) {
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let spec = BudgetSpec {
+            scope: BudgetScope {
+                root_run_id: "capacity-test".into(),
+                identity: "root".into(),
+            },
+            limits: BudgetLimits {
+                max_model_calls: Some(max_calls),
+                max_concurrent_operations: Some(1),
+                ..Default::default()
+            },
+        };
+        let mut ctx = RunContext::new("thread", "run");
+        ctx.capabilities.insert(BudgetControl {
+            entries: vec![BudgetEntry {
+                store: store.clone(),
+                spec: spec.clone(),
+            }],
+            ..Default::default()
+        });
+        (store, spec, ctx)
+    }
+    fn cost() -> BudgetCost {
+        BudgetCost {
+            model_calls: 1,
+            ..Default::default()
+        }
+    }
+    async fn start(ctx: &RunContext, id: &str) -> Result<GroupAdmission, Error> {
+        reserve(ctx, id, id, cost(), BudgetActivity::Operation, false, false).await
+    }
+    fn ready(result: GroupAdmission) -> Vec<HeldBudget> {
+        match result {
+            GroupAdmission::Ready(held) => held,
+            _ => panic!("fresh group expected"),
+        }
+    }
+    async fn wait_until_denied(store: &InMemoryBudgetStore, spec: &BudgetSpec, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if store
+                    .events(&spec.scope, 0, 64)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.operation_id == id && e.kind == "denied")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn live_capacity_waits_wakes_then_true_exhaustion_stops() {
+        let (store, spec, ctx) = fixture(2);
+        let first = ready(start(&ctx, "first").await.unwrap());
+        let other = ctx.clone();
+        let task = tokio::spawn(async move { start(&other, "second").await });
+        wait_until_denied(&store, &spec, "second").await;
+        assert!(!task.is_finished());
+        settle(
+            &first,
+            BudgetReceipt {
+                used: cost(),
+                value: serde_json::json!("first"),
+            },
+        )
+        .await
+        .unwrap();
+        let second = ready(
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        );
+        settle(
+            &second,
+            BudgetReceipt {
+                used: cost(),
+                value: serde_json::json!("second"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            start(&ctx, "third").await,
+            Err(Error::BudgetExceeded)
+        ));
+        let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.used.model_calls, 2);
+        assert_eq!(summary.reserved, BudgetCost::default());
+        assert_eq!(summary.operation_count, 2);
+    }
+    #[tokio::test]
+    async fn unknown_capacity_pauses_without_fabricating_release_or_spinning() {
+        let (store, spec, ctx) = fixture(4);
+        // A durable claim from a lost worker is not a live signal.
+        let unknown = BudgetRequest {
+            operation_id: "unknown".into(),
+            fingerprint: "unknown".into(),
+            reserve: cost(),
+            depth: 0,
+            activity: BudgetActivity::Operation,
+            unbounded_tokens: false,
+        };
+        assert!(matches!(
+            store
+                .admit_group(&[spec.clone()], &unknown, false)
+                .await
+                .unwrap(),
+            BudgetGroupDecision::Ready(_)
+        ));
+        let child = ctx.clone();
+        let child2 = ctx.clone();
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(start(&child, "one"), start(&child2, "two"))
+        })
+        .await
+        .unwrap();
+        for result in [a, b] {
+            assert!(
+                matches!(result,Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_reservation_unresolved")
+            );
+        }
+        let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.operation_count, 1);
+        assert_eq!(summary.reserved.model_calls, 1);
+        assert_eq!(summary.used.model_calls, 0);
+    }
+    #[tokio::test]
+    async fn cancellation_of_waiter_never_claims_an_operation() {
+        let (store, spec, ctx) = fixture(4);
+        let first = ready(start(&ctx, "first").await.unwrap());
+        let mut other = ctx.clone();
+        other.cancel = ctx.cancel.child_token();
+        let cancel = other.cancel.clone();
+        let task = tokio::spawn(async move { start(&other, "waiter").await });
+        wait_until_denied(&store, &spec, "waiter").await;
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(Error::Cancelled)
+        ));
+        settle(
+            &first,
+            BudgetReceipt {
+                used: cost(),
+                value: serde_json::json!("first"),
+            },
+        )
+        .await
+        .unwrap();
+        let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.operation_count, 1);
+        assert_eq!(summary.used.model_calls, 1);
     }
 }

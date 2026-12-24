@@ -27,6 +27,11 @@ pub struct ProgramSubmission {
     pub input: Option<PendingInterjection<crate::InputPart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_root_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_depth")]
+    resource_depth: u32,
+}
+fn is_zero_depth(value: &u32) -> bool {
+    *value == 0
 }
 
 pub type ExecutionSubmission = ProgramSubmission;
@@ -69,6 +74,7 @@ impl ProgramSubmission {
             composition_digest: digest(compiled.composition_identity().as_bytes()),
             input,
             resource_root_run_id: None,
+            resource_depth: 0,
         };
         submission.validate()?;
         Ok(submission)
@@ -79,26 +85,31 @@ impl ProgramSubmission {
     pub fn resource_root_run_id(&self) -> Option<&str> {
         self.resource_root_run_id.as_deref()
     }
-    pub(crate) fn bind_resource_root(&mut self, root: String) -> Result<(), Error> {
+    pub fn resource_depth(&self) -> u32 {
+        self.resource_depth
+    }
+    pub(crate) fn bind_resource_root(&mut self, root: String, depth: u32) -> Result<(), Error> {
         crate::system::bounded_name(&root)?;
         if self
             .resource_root_run_id
             .as_ref()
-            .is_some_and(|old| old != &root)
+            .is_some_and(|old| old != &root || self.resource_depth != depth)
         {
             return Err(Error::Checkpoint(
                 "task resource binding cannot change".into(),
             ));
         }
         self.resource_root_run_id = Some(root);
+        self.resource_depth = depth;
         Ok(())
     }
     pub(crate) fn without_resource_root(mut self) -> Self {
         self.resource_root_run_id = None;
+        self.resource_depth = 0;
         self
     }
     pub(crate) fn require_unbound_resource_root(&self) -> Result<(), Error> {
-        if self.resource_root_run_id.is_some() {
+        if self.resource_root_run_id.is_some() || self.resource_depth != 0 {
             return Err(Error::Composition(
                 "task resource binding is native admission authority".into(),
             ));
@@ -108,6 +119,10 @@ impl ProgramSubmission {
     pub fn validate(&self) -> Result<(), Error> {
         if let Some(root) = &self.resource_root_run_id {
             crate::system::bounded_name(root)?;
+        } else if self.resource_depth != 0 {
+            return Err(Error::Checkpoint(
+                "resource depth requires a task binding".into(),
+            ));
         }
         validate_identity(
             self.schema_version,

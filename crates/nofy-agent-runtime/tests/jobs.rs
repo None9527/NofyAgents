@@ -1708,7 +1708,8 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         assert!(!oldest_exists, "oldest terminal work owner must be pruned");
     }
 
-    // Active concurrency cap (4 unsettled background runs) must remain strictly enforced.
+    // More than four unsettled background runs are allowed into the queue;
+    // the worker scheduler, not a fixed business quota, limits execution.
     for i in 2..=4u64 {
         supervisor
             .start_work(
@@ -1731,7 +1732,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             .await
             .unwrap();
     }
-    let active_err = supervisor
+    let fifth = supervisor
         .start_work(
             "sess-gc",
             "origin-run",
@@ -1750,16 +1751,19 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             None,
         )
         .await
-        .err()
-        .expect("5th active background run must fail");
-    assert!(
-        active_err
-            .to_string()
-            .contains("four unsettled background runs"),
-        "expected active background cap error, got: {active_err}"
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_job(&fifth.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Queued
     );
 
-    // A session with 64 non-terminal work owners cannot prune any of them and must fail closed at capacity.
+    // The history-retention target must not purge any live owner or reject
+    // a new independently queued descendant merely because 64 are retained.
     supervisor
         .submit_managed(
             ManagedRunRequest {
@@ -1819,7 +1823,7 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
         }
         tx.commit().unwrap();
     }
-    let owner_cap_err = supervisor
+    let sixty_fifth = supervisor
         .start_work(
             "sess-all-active",
             "origin-full",
@@ -1838,13 +1842,21 @@ async fn work_command_and_work_owner_capacities_prune_terminal_history_without_t
             None,
         )
         .await
-        .err()
-        .expect("65th active background owner must fail");
-    assert!(
-        owner_cap_err
-            .to_string()
-            .contains("background work capacity or run identity conflict"),
-        "expected work owner capacity error when all owners are active, got: {owner_cap_err}"
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_job(&sixty_fifth.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Queued
+    );
+    let raw = rusqlite::Connection::open(&physical).unwrap();
+    let count:u64=raw.query_row("SELECT COUNT(*) FROM agent_runtime_children WHERE mode='background' AND session_id='sess-all-active'",[],|r|r.get(0)).unwrap();
+    assert_eq!(
+        count, 65,
+        "no unsettled owner is pruned to meet a history target"
     );
 }
 

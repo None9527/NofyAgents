@@ -389,7 +389,8 @@ impl SqliteStore {
                 ownership.admit(tx, &request, &hash, now)?;
                 if let Some((_, _, old, _)) = load(tx, &request.run_id)? {
                     if let Some(root) = old.submission.resource_root_run_id() {
-                        submission.bind_resource_root(root.to_owned())?;
+                        submission
+                            .bind_resource_root(root.to_owned(), old.submission.resource_depth())?;
                     }
                 } else {
                     let (_, _, origin, _) = load(tx, &ownership.origin)?
@@ -397,10 +398,17 @@ impl SqliteStore {
                     submission
                         .snapshot
                         .verify_background_governance(&origin.submission.snapshot)?;
-                    submission.bind_resource_root(sessions::resource_root_for_run(
-                        tx,
-                        &ownership.origin,
-                    )?)?;
+                    let depth = origin
+                        .submission
+                        .resource_depth()
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            Error::Composition("background resource depth overflow".into())
+                        })?;
+                    submission.bind_resource_root(
+                        sessions::resource_root_for_run(tx, &ownership.origin)?,
+                        depth,
+                    )?;
                 }
             }
             if let Some(previous) = read_request(tx, &request.run_id)? {

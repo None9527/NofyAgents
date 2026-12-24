@@ -283,7 +283,7 @@ impl NetworkRuntimeCore {
         let digest = managed_request_digest(&managed)?;
         let mut submission = submission;
         submission.require_unbound_resource_root()?;
-        submission.bind_resource_root(resource_root)?;
+        submission.bind_resource_root(resource_root, 0)?;
         let job = self
             .enqueue_job_in_tx(&mut tx, submission, Some((&managed, &digest)), true)
             .await?;

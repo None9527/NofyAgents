@@ -271,6 +271,23 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 error: None,
                 model_failure: None,
             };
+            let resource_depth = if let Some(hash) = &record.submission {
+                let job = self
+                    .store
+                    .execution_job(&record.run_id)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Checkpoint("execution resource binding missing".into())
+                    })?;
+                if &job.digest != hash {
+                    return Err(Error::Checkpoint(
+                        "execution resource binding changed".into(),
+                    ));
+                }
+                job.submission.resource_depth()
+            } else {
+                0
+            };
             let ledger_root_run_id = self
                 .store
                 .begin_execution(lease, record.clone(), input.resume)
@@ -312,25 +329,32 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 previous_record,
                 record,
                 ledger_root_run_id,
+                resource_depth,
                 event_sink,
             )))
         }
         .await;
-        let (cancel_request, previous_record, mut record, ledger_root_run_id, event_sink) =
-            match setup {
-                Ok(Ok(parts)) => parts,
-                Ok(Err(closed_outcome)) => {
-                    return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
-                        closed_outcome,
-                    ))));
+        let (
+            cancel_request,
+            previous_record,
+            mut record,
+            ledger_root_run_id,
+            resource_depth,
+            event_sink,
+        ) = match setup {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(closed_outcome)) => {
+                return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
+                    closed_outcome,
+                ))));
+            }
+            Err(error) => {
+                if lease_lost.is_cancelled() {
+                    return Err(Error::Checkpoint("lease fence lost or expired".into()));
                 }
-                Err(error) => {
-                    if lease_lost.is_cancelled() {
-                        return Err(Error::Checkpoint("lease fence lost or expired".into()));
-                    }
-                    return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
-                }
-            };
+                return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
+            }
+        };
         context.cancel = context.cancel.child_token();
         context
             .capabilities
@@ -351,6 +375,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             .insert(crate::governance::SupervisedBudgetBackend {
                 root_run_id: context.run_id.clone(),
                 ledger_root_run_id: ledger_root_run_id.clone(),
+                resource_depth,
                 store: guarded.clone(),
             });
         let controllers = crate::controllers::ControllerBinding::new(
