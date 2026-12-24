@@ -1,5 +1,6 @@
 """Deterministic controls for the operator topology pilot."""
 import copy
+import json
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -92,6 +93,39 @@ class ControlledTopologyTests(unittest.TestCase):
         for agent in graph["agents"][:2]:
             self.assertEqual(agent["definition"]["tool_packs"],refs["planner_tools"])
             self.assertEqual(agent["definition"]["policies"],[refs["planner_floor"]])
+
+    def test_retained_case_disposition_is_not_ledger_finalization(self):
+        for status in ("paused","budget_exceeded"):
+            self.assertEqual(control.disposition({"status":status},0),"retained_waiting")
+            self.assertEqual(control.disposition({"status":status},2),"retained_waiting")
+        self.assertEqual(control.disposition({"status":"completed","passed":False},0),"scored")
+        self.assertEqual(control.disposition({"status":"completed","passed":True},1),"retained_processes")
+        self.assertEqual(control.disposition({"status":"failed"},0),"retained_unclassified")
+        with self.assertRaises(ValueError):control.disposition({"status":"completed"},-1)
+
+    def test_waiting_case_result_is_saved_with_disposition(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from live_eval.security import SecretScrubber
+        runner_spec=importlib.util.spec_from_file_location("topology_runner_test",SCRIPTS/"run-topology-live.py")
+        runner=importlib.util.module_from_spec(runner_spec);runner_spec.loader.exec_module(runner)
+        case=fixtures.cases(rsi,"train")[0]
+        row={"case_id":case["id"],"run_id":"root","case_evidence":{"authority":"isolated","release":"release"},
+             "case_evidence_digest":"root-digest","case_effective_release":"effective","case_verifier_evidence":"verifier",
+             "case_workspace_identity":"workspace","passed":False,"business_passed":False,"status":"budget_exceeded",
+             "metrics":{"total_confirmed_tokens":5,"wall_ms":10,"tool_calls":1}}
+        result=SimpleNamespace(stdout=json.dumps(row),returncode=1,stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp)
+            with patch.object(runner.subprocess,"run",return_value=result) as invoked, \
+                 patch.object(runner,"find_state_dir_processes",return_value=[{"state":"S"},{"state":"S"}]):
+                saved=runner.trial(SimpleNamespace(nofyd_bin="offline"),out,case,"serial","release",out/"profile.json",{},SecretScrubber())
+            self.assertEqual(invoked.call_count,1)
+            self.assertEqual(saved["trial_disposition"],"retained_waiting")
+            self.assertEqual(saved["related_process_count"],2)
+            path=out/(case["id"]+"-serial-result.json")
+            self.assertEqual(json.loads(path.read_text()),saved)
+            self.assertEqual(saved["status"],"budget_exceeded")
 
     def test_selection_verdict_complete_usage_and_no_reused_authority(self):
         cases=fixtures.cases(rsi,"train")

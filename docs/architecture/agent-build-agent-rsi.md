@@ -718,3 +718,40 @@ activation. Twelve training executions and at most two untouched
 holdouts, 12 physical requests and 100,000 admitted tokens per case:
 168 requests/1.4M token theoretical ceiling. No authoring or automatic
 repeat after timeout/uncertain external execution.
+
+
+#### First controlled model observations: stop at a recoverable case
+
+On `b71aca43`, the actual-model trial completed the independent catalog
+case in all three arms. Single/serial/parallel confirmed tokens were
+11,135/24,029/24,611, case wall times 10,613/32,700/28,570 ms, and
+tool calls 10/24/24. Distinct model runs 1/3/3 and committed overlap
+1/1/2, with specialist fan-in evidence in both arms. Parallel was
+12.6% faster than serial by case wall time. Committed fork-to-join time
+was 23,959/11,568 ms, while writer time was 8,697/16,956 ms; whole process
+elapsed 13,740/36,308/32,159 ms. Thus overlap reduced the measured fan-in
+span, but writer variance eroded the total gain. Neither improved
+token cost or wall time versus the single writer on this case.
+This is one matched observation, not a general topology conclusion.
+
+The next coupled case in the serial arm hit its first analyst's
+three-step local limit before any writer ran. Root job was Waiting,
+not terminal: 3 physical model calls, 6,457 confirmed tokens, root caps
+12 calls/100,000 tokens, no blocked global budget, one retained child
+reservation and two reserved tool calls, no active budget operation.
+This is resumable budget semantics, not established accounting leakage.
+The standalone evaluation helpers were retained (300 s idle timeout)
+and the experiment stopped without running any additional case.
+No guard was evaluated and no release activated. The root evidence
+remains intact, not rewritten by an operator cancellation or timeout.
+
+The operator now records the scored row and observed process count
+before stopping on a waiting/unclassified/retained-process boundary.
+This is conservative research orchestration, not a new kernel lifecycle
+decision. A completed result with a failed verifier is distinguishable
+from a suspended task, and no process absence authorizes settlement.
+A later disposable-evaluation finalization contract must separate
+immutable scoring observation from resumable runtime disposition,
+explicit abandonment with effect/cancellation evidence, and idle
+process teardown. Do not force-settle an unresolved reservation or
+resume a paid experiment automatically.

@@ -90,6 +90,24 @@ def validate_case(row, case, release):
         raise ValueError("passing case lacks independent verifier")
 
 
+def disposition(row, related_process_count):
+    """Conservative operator policy, not a claim of terminal ledger closure.
+
+    A budget_exceeded/paused run may be resumable and retain reservations.
+    Process liveness alone cannot prove either active effects or abandonment.
+    Never admit another paid case across an unresolved evaluation boundary.
+    """
+    if type(related_process_count) is not int or related_process_count < 0:
+        raise ValueError("invalid process observation")
+    if row.get("status") in ("paused", "budget_exceeded"):
+        return "retained_waiting"
+    if related_process_count:
+        return "retained_processes"
+    if row.get("status") != "completed":
+        return "retained_unclassified"
+    return "scored"
+
+
 def fan_in_span(row, arm):
     """Validate redacted committed fork/join proof, not just model overlap."""
     overlap = row.get("model_overlap_evidence") or {}

@@ -82,11 +82,12 @@ def trial(args, out, case, arm, release, profile, env, scrubber):
     control.validate_case(row, case, release)
     if (completed.returncode == 0) != row["passed"]:
         raise RuntimeError("independent scoring exit/result disagreement")
-    # Preserve terminal evidence even for a failed business result.
-    private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
+    # A scored failure is not necessarily a terminal runtime job. Record
+    # the observed boundary before deciding whether to admit another trial.
     residual = [p for p in find_state_dir_processes(state) if p["state"] != "Z"]
-    if residual:
-        raise RuntimeError("scoring authority still owns running processes; stop campaign, inspect state")
+    row["related_process_count"] = len(residual)
+    row["trial_disposition"] = control.disposition(row, len(residual))
+    private_json(out / (prefix + "-result.json"), scrubber.scrub_obj(row))
     return row
 
 
@@ -150,7 +151,12 @@ def run(args):
         for index, case in enumerate(train):
             report["arm_order"][case["id"]] = control.order(index)
             for arm in control.order(index):
-                report["rows"][arm][case["id"]] = trial(args,out,case,arm,report["releases"][arm],profile,env,scrubber)
+                row = trial(args,out,case,arm,report["releases"][arm],profile,env,scrubber)
+                report["rows"][arm][case["id"]] = row
+                if row["trial_disposition"] != "scored":
+                    report["status"] = "incomplete_retained_case"
+                    report["retained_case"] = {"case":case["id"],"arm":arm,"disposition":row["trial_disposition"]}
+                    return 1
         report["summary"] = control.summarize(report["rows"],train)
         chosen = control.selection(report["summary"],report["rows"])
         report["qualified_for_holdout"] = chosen
@@ -158,7 +164,12 @@ def run(args):
             report["status"] = "no_qualified_candidate"
             return 0
         for case in holds:
-            report["holds"][case["id"]] = trial(args,out,case,chosen,report["releases"][chosen],profile,env,scrubber)
+            row = trial(args,out,case,chosen,report["releases"][chosen],profile,env,scrubber)
+            report["holds"][case["id"]] = row
+            if row["trial_disposition"] != "scored":
+                report["status"] = "incomplete_retained_case"
+                report["retained_case"] = {"case":case["id"],"arm":chosen,"disposition":row["trial_disposition"]}
+                return 1
         identities = [r["case_evidence"]["authority"] for arm in report["rows"].values() for r in arm.values()]
         identities.extend(r["case_evidence"]["authority"] for r in report["holds"].values())
         if len(identities) != len(set(identities)):
