@@ -64,7 +64,7 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     source["programs"]["chat"]["definition"]["settings"]["model"]["max_output_tokens"] = json!(32);
     source["modules"].as_array_mut().unwrap().extend([
         json!({"reference":{"id":"ledger","version":"1"},"factory":"resource.budget","config":{}}),
-        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":1,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
+        json!({"reference":{"id":"quota","version":"1"},"factory":"governance.budget","config":{"limits":{"max_model_calls":1,"max_active_children":1,"max_duration_ms":60000}},"dependencies":{"budget":{"id":"ledger","version":"1"}}}),
     ]);
     source["required_governance"] = json!([{"id":"quota","version":"1"}]);
     let document: SystemDocument = serde_json::from_value(source).unwrap();
@@ -263,6 +263,97 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     let after = reopened.runtime().inspect(&scope).await.unwrap().unwrap();
     assert_eq!(after.used.model_calls, 1);
     assert_eq!(before.deadline_ms, after.deadline_ms);
+    assert_eq!(
+        (
+            after.active_children,
+            after.reserved.child_calls,
+            after.used.child_calls
+        ),
+        (1, 1, 0)
+    );
+    // An explicit max-active-child floor is shared even across separately
+    // supervised background roots. The original is waiting on its exhausted
+    // model budget, so a second sibling cannot claim a logical child slot.
+    let compiled = reopened.control().prepare(document.clone()).unwrap();
+    let sibling_request = |key: &str| nofy_agent_runtime::runtime_contract::ManagedRunRequest {
+        run_id: String::new(),
+        thread_id: String::new(),
+        system: "portable-assistant".into(),
+        release: release.clone(),
+        program: "chat".into(),
+        input: Some(nofy_agent_runtime::interjection::PendingInterjection {
+            text: key.into(),
+            attachments: vec![],
+        }),
+        parameters: None,
+        approval_mode: None,
+    };
+    let sibling = reopened
+        .supervisor()
+        .start_work(
+            &session,
+            &first,
+            &format!("{prefix}-sibling"),
+            sibling_request("sibling"),
+            &compiled,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&server, &sibling.run_id).await["status"],
+        "budget_exceeded"
+    );
+    let held = reopened.runtime().inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            held.active_children,
+            held.reserved.child_calls,
+            held.used.child_calls
+        ),
+        (1, 1, 0)
+    );
+    // This explicit synthetic administrative terminal evidence releases only
+    // the original logical child, not any unresolved provider effect.
+    let close_id = format!("{prefix}-close-first-bg");
+    post(&server,&format!("/api/v1/runs/{background_run}/control"),json!({"action":"abandon","reason":"synthetic fixture terminal","acknowledge_unresolved":true,"idempotency_key":close_id})).await;
+    let closed = action_result(&server, &background_run, &close_id).await;
+    assert_eq!(closed["abandonment"]["run_id"], background_run);
+    let released = reopened.runtime().inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            released.active_children,
+            released.reserved.child_calls,
+            released.used.child_calls
+        ),
+        (0, 0, 1)
+    );
+    let later = reopened
+        .supervisor()
+        .start_work(
+            &session,
+            &first,
+            &format!("{prefix}-later-sibling"),
+            sibling_request("later"),
+            &compiled,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome(&server, &later.run_id).await["status"],
+        "budget_exceeded"
+    );
+    let now = reopened.runtime().inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            now.active_children,
+            now.reserved.child_calls,
+            now.used.child_calls
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
     let next_scope = BudgetScope {
         root_run_id: second.clone(),
         ..scope.clone()

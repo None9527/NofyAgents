@@ -407,6 +407,10 @@ impl NetworkRuntimeCore {
         job: &ProgramJobRecord,
         status: JobStatus,
     ) -> Result<(), Error> {
+        if status.is_terminal() && !job.status.is_terminal() {
+            crate::governance::network::settle_background_job(self, tx, &job.submission, status)
+                .await?;
+        }
         let stmt = self.query(
             "UPDATE nofy_runtime_jobs_v1 SET status=$1 WHERE run_hash=$2 AND digest=$3",
             "UPDATE nofy_runtime_jobs_v1 SET status=? WHERE run_hash=? AND digest=?",

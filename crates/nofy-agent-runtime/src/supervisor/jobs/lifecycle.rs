@@ -75,7 +75,7 @@ pub(in crate::supervisor) fn finish(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
     record: &ExecutionRecord,
-    _now: u64,
+    now: u64,
 ) -> Result<(), Error> {
     let Some(expected) = &record.submission else {
         return Ok(());
@@ -102,11 +102,13 @@ pub(in crate::supervisor) fn finish(
         JobStatus::from_storage(&job_state)?,
         checkpoint.as_ref(),
         &proof,
-    )
-    .storage_name();
+    );
+    if state.is_terminal() && !JobStatus::from_storage(&job_state)?.is_terminal() {
+        crate::governance::sqlite::settle_background_job(tx, &saved.submission, state, now)?;
+    }
     tx.execute(
         "UPDATE agent_runtime_jobs SET status = ?1 WHERE run_id = ?2",
-        params![state, record.run_id],
+        params![state.storage_name(), record.run_id],
     )
     .map_err(db_error)?;
     Ok(())

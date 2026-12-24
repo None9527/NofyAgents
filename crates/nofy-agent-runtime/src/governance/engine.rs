@@ -663,6 +663,26 @@ pub(super) fn settle(
         }),
     })
 }
+/// Settle only the exact native child lifecycle, never an unknown model/tool
+/// effect. A job terminal transition is the evidence for this logical slot.
+#[cfg(feature = "sqlite")]
+pub(super) fn settle_background_transition(
+    summary: BudgetSummary,
+    op: Operation,
+    request: &BudgetRequest,
+    receipt: &BudgetReceipt,
+    now: u64,
+) -> Result<Transition, Error> {
+    if op.request != *request || !op.dispatched {
+        return Err(invalid("background lifecycle original claim changed"));
+    }
+    let reservation = BudgetReservation {
+        scope: summary.spec.scope.clone(),
+        request: request.clone(),
+    };
+    settle(summary, op, &reservation, receipt.clone(), now)
+}
+
 /// A plan is pure until a store commits it. Every floor is observed under
 /// its native transaction/lock; failed admission has no new reservation or
 /// dispatch claim on another floor. Legacy original requests are retained.

@@ -740,6 +740,53 @@ pub(crate) async fn amend_in_tx(
 /// Locate both original model and group claims, then take floor locks in one
 /// deterministic order. All floors plus the outer child-control state are
 /// committed by the caller's native transaction.
+/// Atomic logical child closure beside the native terminal job receipt.
+pub(crate) async fn settle_background_job(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    submission: &crate::runtime_contract::ProgramSubmission,
+    status: crate::runtime_contract::JobStatus,
+) -> Result<(), Error> {
+    let Some((request, receipt)) = super::background_terminal_request(submission, status)? else {
+        return Ok(());
+    };
+    let root = submission
+        .resource_root_run_id()
+        .ok_or_else(|| invalid("background resource root missing"))?;
+    let stmt=core.query(
+        "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r WHERE (r.original_key::jsonb->>'root_run_id')=$1 AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o WHERE o.root_hash=r.key_hash AND o.operation_hash=$2) LIMIT 257",
+        "SELECT r.original_key FROM nofy_runtime_budget_roots_v1 r WHERE JSON_UNQUOTE(JSON_EXTRACT(r.original_key,'$.root_run_id'))=? AND EXISTS(SELECT 1 FROM nofy_runtime_budget_operations_v1 o WHERE o.root_hash=r.key_hash AND o.operation_hash=?) LIMIT 257"
+    );
+    let rows = sqlx::query_scalar::<_, String>(stmt)
+        .bind(root)
+        .bind(digest_key(&request.operation_id))
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    if rows.len() > 256 {
+        return Err(invalid("background claim authority capacity exceeded"));
+    }
+    let mut scopes = std::collections::BTreeSet::new();
+    for key in rows {
+        let scope: BudgetScope = decode(&key)?;
+        if scope.root_run_id != root || scope.key() != key || !scopes.insert(scope) {
+            return Err(invalid("background claim root identity changed"));
+        }
+    }
+    let now = core.now(tx).await? as u64;
+    for scope in scopes {
+        let root = locked_root(core, tx, &scope)
+            .await?
+            .ok_or_else(|| invalid("background budget root missing"))?;
+        let op = operation(core, tx, &scope, &request.operation_id)
+            .await?
+            .ok_or_else(|| invalid("background claim missing"))?;
+        let t = settle_background_transition(root.summary, op, &request, &receipt, now)?;
+        write_transition(core, tx, &scope, &request.operation_id, root.cursor, &t).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn settle_cancelled_task_in_tx(
     core: &NetworkRuntimeCore,
     tx: &mut NativeTransaction<'_>,

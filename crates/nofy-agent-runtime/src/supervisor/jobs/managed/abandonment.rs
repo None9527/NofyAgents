@@ -232,6 +232,12 @@ fn apply(
             |r| r.get(0),
         )
         .map_err(db_error)?;
+    crate::governance::sqlite::settle_background_job(
+        tx,
+        &saved.submission,
+        JobStatus::Abandoned,
+        now,
+    )?;
     let receipt = Abandonment {
         schema_version: 1,
         command_id: action.command_id.clone(),

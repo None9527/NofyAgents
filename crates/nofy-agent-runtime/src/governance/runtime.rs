@@ -190,40 +190,35 @@ pub(crate) async fn prepare(
         && supervised.resource_depth > 0
         && supervised.root_run_id == context.run_id
     {
-        // Charge the deterministic start of a background descendant once on
-        // the original task, without claiming a parent-held concurrency slot.
-        // No external effect occurs between this claim and its exact receipt,
-        // so a lost acknowledgment can replay/settle the same start.
-        let operation = format!("background-start/v1:{}", context.run_id);
-        let fingerprint = crate::system::content_digest(&(
-            "background-start/v1",
+        // Background execution has a distinct native lifecycle. Hold its
+        // logical child reservation until the authoritative job becomes
+        // terminal (including a trusted abandonment), not until this worker
+        // yields or relinquishes its lease. No ancestor-held operation slot.
+        let request = super::background_lifecycle_request(
             &context.run_id,
             &supervised.ledger_root_run_id,
             supervised.resource_depth,
-        ))?;
-        let cost = BudgetCost {
-            child_calls: 1,
-            ..Default::default()
-        };
-        if let GroupAdmission::Ready(held) = reserve(
+        )?;
+        match reserve(
             context,
-            &operation,
-            &fingerprint,
-            cost,
-            BudgetActivity::None,
+            &request.operation_id,
+            &request.fingerprint,
+            request.reserve,
+            request.activity,
             false,
             true,
         )
         .await?
         {
-            settle(
-                &held,
-                BudgetReceipt {
-                    used: cost,
-                    value: serde_json::json!({"kind":"background_started"}),
-                },
-            )
-            .await?;
+            GroupAdmission::Ready(_held) => {
+                // No business effect here. Native terminal job receipt
+                // settles the same start, including after recovery.
+            }
+            GroupAdmission::Replay(_) => {
+                return Err(Error::Checkpoint(
+                    "background lifecycle already terminal".into(),
+                ));
+            }
         }
     }
     Ok(guard)

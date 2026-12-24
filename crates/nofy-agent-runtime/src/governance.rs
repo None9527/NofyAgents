@@ -31,6 +31,51 @@ pub use profile::{GovernanceProfile, InstalledBudget, ModelRetryPolicy};
 pub(crate) use runtime::{BudgetControl, SupervisedBudgetBackend};
 pub(crate) use runtime::{GroupAdmission, reserve, settle};
 pub(crate) use runtime::{cancellation as cancellation_error, prepare as runtime_prepare};
+pub(crate) fn background_lifecycle_request(
+    run: &str,
+    root: &str,
+    depth: u32,
+) -> Result<BudgetRequest, Error> {
+    if depth == 0 || run == root {
+        return Err(Error::Checkpoint(
+            "invalid background resource lineage".into(),
+        ));
+    }
+    let operation_id = format!("background-lifecycle/v1:{run}");
+    let fingerprint =
+        crate::system::content_digest(&("background-lifecycle/v1", run, root, depth))?;
+    Ok(BudgetRequest {
+        operation_id,
+        fingerprint,
+        reserve: BudgetCost {
+            child_calls: 1,
+            ..Default::default()
+        },
+        depth,
+        activity: BudgetActivity::Child,
+        unbounded_tokens: false,
+    })
+}
+#[cfg(feature = "sqlite")]
+pub(crate) fn background_terminal_request(
+    submission: &crate::runtime_contract::ProgramSubmission,
+    status: crate::runtime_contract::JobStatus,
+) -> Result<Option<(BudgetRequest, BudgetReceipt)>, Error> {
+    if submission.resource_depth() == 0 || !status.is_terminal() {
+        return Ok(None);
+    }
+    let root = submission
+        .resource_root_run_id()
+        .ok_or_else(|| Error::Checkpoint("background resource authority missing".into()))?;
+    let request =
+        background_lifecycle_request(&submission.run_id, root, submission.resource_depth())?;
+    let receipt = BudgetReceipt {
+        used: request.reserve,
+        value: serde_json::json!({"kind":"background_lifecycle_terminal","job_status":status.storage_name()}),
+    };
+    Ok(Some((request, receipt)))
+}
+
 pub(crate) use tool::fingerprint as primitive_fingerprint;
 pub(crate) use tool::reconcile_tool;
 pub use tool::{dispatch_tool, tool_operation};

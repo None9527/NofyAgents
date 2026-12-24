@@ -519,6 +519,52 @@ impl BudgetStore for GuardedCheckpointer {
     }
 }
 
+/// Native job termination proves only the logical background child ended.
+/// Retain any separately unresolved provider or tool operation unchanged.
+pub(crate) fn settle_background_job(
+    tx: &Transaction<'_>,
+    submission: &crate::runtime_contract::ProgramSubmission,
+    status: crate::runtime_contract::JobStatus,
+    now: u64,
+) -> Result<(), Error> {
+    let Some((request, receipt)) = super::background_terminal_request(submission, status)? else {
+        return Ok(());
+    };
+    let root = submission
+        .resource_root_run_id()
+        .ok_or_else(|| invalid("background resource root missing"))?;
+    let mut query=tx.prepare("SELECT r.key FROM agent_runtime_budget_roots r
+        WHERE json_extract(r.key,'$.root_run_id')=?1 AND EXISTS(
+            SELECT 1 FROM agent_runtime_budget_operations o WHERE o.root_key=r.key AND o.operation_key=?2)
+        LIMIT 257").map_err(db_error)?;
+    let rows = query
+        .query_map(params![root, request.operation_id], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    if rows.len() > 256 {
+        return Err(invalid("background claim authority capacity exceeded"));
+    }
+    for key in rows {
+        let scope: BudgetScope = serde_json::from_str(&key).map_err(db_error)?;
+        if scope.root_run_id != root || scope.key() != key {
+            return Err(invalid("background claim root identity changed"));
+        }
+        let summary =
+            summary(tx, &key)?.ok_or_else(|| invalid("background budget root missing"))?;
+        if summary.spec.scope != scope {
+            return Err(invalid("background budget root changed"));
+        }
+        let op = operation(tx, &key, &request.operation_id)?
+            .ok_or_else(|| invalid("background claim missing"))?;
+        let transition = settle_background_transition(summary, op, &request, &receipt, now)?;
+        write(tx, &key, &request.operation_id, &transition)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_cancelled_task(
     tx: &Transaction<'_>,
     root_id: &str,
