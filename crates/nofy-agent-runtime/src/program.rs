@@ -65,6 +65,70 @@ impl ExecutionSnapshot {
     pub fn is_agent(&self) -> bool {
         matches!(self.program, ProgramSnapshot::Agent { .. })
     }
+    /// A new release may alter prompts, models, tools or other implementation
+    /// details without granting a continued task a fresh resource authority.
+    /// Require each original governance definition and its full resolved
+    /// dependency closure to survive unchanged. This is a conservative native
+    /// admission check, not a claim that different declarations are equivalent.
+    /// Extra authority floors are allowed; an independent user task is exempt.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn verify_continuation_governance(&self, origin: &Self) -> Result<(), Error> {
+        use crate::registry::ModuleRef;
+        use std::collections::{BTreeMap, BTreeSet};
+        let (
+            ProgramSnapshot::Agent { snapshot: next },
+            ProgramSnapshot::Agent { snapshot: previous },
+        ) = (&self.program, &origin.program)
+        else {
+            return Err(Error::Composition(
+                "task continuation requires Agent snapshots".into(),
+            ));
+        };
+        let mut required: Vec<ModuleRef> = previous
+            .required_governance
+            .iter()
+            .chain(&previous.agent.governance)
+            .cloned()
+            .collect();
+        let next_governance: BTreeSet<_> = next
+            .required_governance
+            .iter()
+            .chain(&next.agent.governance)
+            .cloned()
+            .collect();
+        let changed = || {
+            Error::Composition(
+            "task_governance_changed: continued task must retain its original resource authorities; use the original release or start a separate user task".into()
+        )
+        };
+        if required.iter().any(|r| !next_governance.contains(r)) {
+            return Err(changed());
+        }
+        let old_modules: BTreeMap<_, _> = previous
+            .modules
+            .iter()
+            .map(|m| (&m.definition.reference, m))
+            .collect();
+        let new_modules: BTreeMap<_, _> = next
+            .modules
+            .iter()
+            .map(|m| (&m.definition.reference, m))
+            .collect();
+        let mut visited = BTreeSet::new();
+        while let Some(reference) = required.pop() {
+            if !visited.insert(reference.clone()) {
+                continue;
+            }
+            let old = old_modules.get(&reference).ok_or_else(changed)?;
+            let new = new_modules.get(&reference).ok_or_else(changed)?;
+            if crate::system::content_digest(old)? != crate::system::content_digest(new)? {
+                return Err(changed());
+            }
+            required.extend(old.definition.dependencies.values().cloned());
+        }
+        Ok(())
+    }
+
     pub(crate) fn background_governance(
         &self,
     ) -> Result<std::collections::BTreeSet<crate::registry::ModuleRef>, Error> {

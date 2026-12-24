@@ -932,6 +932,134 @@ async fn accepted_independent_turn_replay_and_queued_continuation_share_exact_ta
 }
 
 #[tokio::test]
+async fn continued_task_cannot_replace_governance_with_a_new_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, system, calls, _, scope) = setup(dir.path(), 1);
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor
+        .submit_managed(request(&system, "one"), &system)
+        .await
+        .unwrap();
+    supervisor.create_session(session()).await.unwrap();
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "one")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+
+    let mut harmless_doc = system.bundle.document.clone();
+    let prompt = harmless_doc
+        .modules
+        .iter_mut()
+        .find(|m| m.reference.id == "prompt")
+        .unwrap();
+    prompt.config["text"] = json!("new prompt, same authority");
+    let harmless = compile_system(harmless_doc, &registry).unwrap();
+    let mut changed_doc = harmless.bundle.document.clone();
+    let budget = changed_doc
+        .modules
+        .iter_mut()
+        .find(|m| m.reference.id == "budget")
+        .unwrap();
+    budget.config["limits"]["max_model_calls"] = json!(10);
+    let changed = compile_system(changed_doc, &registry).unwrap();
+    let command = |run: &str, source: Option<&str>| SessionTurnRequest {
+        command_id: format!("command-{run}"),
+        source_run_id: source.map(str::to_owned),
+        expected_source_revision: 0,
+        turn: SessionTurnInput::New {
+            run_id: run.into(),
+            input: PendingInterjection {
+                text: "follow up".into(),
+                attachments: vec![],
+            },
+        },
+    };
+    let err = supervisor
+        .submit_session_turn(
+            "conversation",
+            command("denied", Some("one")),
+            None,
+            Some(&changed),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("task_governance_changed"), "{err}");
+    assert!(store.execution_job("denied").await.unwrap().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // A separate new user task can adopt the new release. First accept an
+    // independent job and prove later continuation still uses its exact floor.
+    let new_task = supervisor
+        .submit_session_turn(
+            "conversation",
+            command("independent", None),
+            None,
+            Some(&changed),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_task.run_id.as_deref(), Some("independent"));
+    assert_eq!(
+        store
+            .execution_job("independent")
+            .await
+            .unwrap()
+            .unwrap()
+            .submission
+            .resource_root_run_id(),
+        Some("independent")
+    );
+    // A targeted follow-up to the original task may adopt a release with
+    // unrelated changes only, while retaining the original spent ledger.
+    supervisor
+        .submit_session_turn(
+            "conversation",
+            command("allowed", Some("one")),
+            None,
+            Some(&harmless),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_job("allowed")
+            .await
+            .unwrap()
+            .unwrap()
+            .submission
+            .resource_root_run_id(),
+        Some("one")
+    );
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "independent")
+            .await
+            .unwrap(),
+        Some(RunOutcome::Completed { .. })
+    ));
+    assert!(matches!(
+        supervisor
+            .execute_submitted(&registry, "allowed")
+            .await
+            .unwrap(),
+        Some(RunOutcome::BudgetExceeded { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .inspect(&scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .used
+            .model_calls,
+        1
+    );
+}
+
+#[tokio::test]
 async fn background_child_inherits_original_user_task_and_program_local_governance() {
     let dir = tempfile::tempdir().unwrap();
     let (store, registry, base, calls, clock, first) = setup(dir.path(), 1);

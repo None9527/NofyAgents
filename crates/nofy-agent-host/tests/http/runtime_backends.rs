@@ -176,6 +176,53 @@ async fn contract(url: Option<&str>, wrong_url: Option<&str>) {
     let server = serve(reopened.router()).await;
     let replay = post(&server, "/api/v1/sessions/send", start).await;
     assert_eq!(replay["created"], false);
+    // A continuation cannot gain a new ledger by changing a governance
+    // declaration under the same reference in a different release. Exercise
+    // the actual native admission transaction on each installed backend.
+    {
+        use nofy_agent_runtime::interjection::PendingInterjection;
+        use nofy_agent_runtime::runtime_contract::{SessionTurnInput, SessionTurnRequest};
+        let mut changed = document.clone();
+        let quota = changed
+            .modules
+            .iter_mut()
+            .find(|m| m.reference.id == "quota")
+            .unwrap();
+        quota.config["limits"]["max_model_calls"] = json!(10);
+        let changed = reopened.control().prepare(changed).unwrap();
+        let refused_run = format!("{prefix}-changed-continued");
+        let err = reopened
+            .supervisor()
+            .submit_session_turn(
+                &session,
+                SessionTurnRequest {
+                    command_id: format!("{prefix}-changed-continuation"),
+                    source_run_id: Some(first.clone()),
+                    expected_source_revision: 0,
+                    turn: SessionTurnInput::New {
+                        run_id: refused_run.clone(),
+                        input: PendingInterjection {
+                            text: "continue".into(),
+                            attachments: vec![],
+                        },
+                    },
+                },
+                None,
+                Some(&changed),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("task_governance_changed"), "{err}");
+        assert!(
+            reopened
+                .runtime()
+                .execution_job(&refused_run)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
     // A new turn takes the existing thread admission lease; enqueue the
     // planned FIFO batch before dispatch (live interjections use the mailbox).
     for (id, key) in [(&second, "turn-2"), (&third, "turn-3")] {

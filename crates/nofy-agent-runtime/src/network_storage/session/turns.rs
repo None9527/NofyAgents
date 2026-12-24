@@ -276,7 +276,19 @@ impl NetworkRuntimeCore {
                     .await?
                     .ok_or_else(|| invalid("task continuation source missing"))?;
                 self.session_turn_authorized(&mut tx, &b, &src).await?;
-                self.admitted_resource_root(&b, &src)
+                submission
+                    .snapshot
+                    .verify_continuation_governance(&src.submission.snapshot)?;
+                let root = self.admitted_resource_root(&b, &src);
+                if root != *source
+                    && let Some(origin) = self.read_job(&mut tx, &root, false).await?
+                {
+                    self.session_turn_authorized(&mut tx, &b, &origin).await?;
+                    submission
+                        .snapshot
+                        .verify_continuation_governance(&origin.submission.snapshot)?;
+                }
+                root
             } else {
                 run_id.clone()
             };

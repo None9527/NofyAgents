@@ -1232,7 +1232,22 @@ impl SqliteStore {
                 let (_, hash, saved, _) = load(tx, source)?
                     .ok_or_else(|| Error::Checkpoint("task continuation source missing".into()))?;
                 turn_authorized(tx, &current, source, &hash, &saved)?;
-                admitted_resource_root(&current, &saved)
+                submission
+                    .snapshot
+                    .verify_continuation_governance(&saved.submission.snapshot)?;
+                let root = admitted_resource_root(&current, &saved);
+                // If retained, also verify the original task, not only an
+                // intermediate turn. Historical pruned roots do not mint a
+                // new authority; the admitted continuation retains its floor.
+                if root != *source
+                    && let Some((_, root_hash, origin, _)) = load(tx, &root)?
+                {
+                    turn_authorized(tx, &current, &root, &root_hash, &origin)?;
+                    submission
+                        .snapshot
+                        .verify_continuation_governance(&origin.submission.snapshot)?;
+                }
+                root
             } else {
                 run_id_owned.clone()
             };
