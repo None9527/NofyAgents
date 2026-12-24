@@ -77,10 +77,8 @@ async fn single_file_budget_is_portable_and_shared_workflow_limits_survive_resum
         1
     );
     post(&server, "/api/v1/runs", run("limited", "limited_flow")).await;
-    assert_eq!(
-        outcome(&server, "limited").await["status"],
-        "budget_exceeded"
-    );
+    let limited = outcome(&server, "limited").await;
+    assert_eq!(limited["status"], "budget_exceeded", "{limited}");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let before = host
         .store()

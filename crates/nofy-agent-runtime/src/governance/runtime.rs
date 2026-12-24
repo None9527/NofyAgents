@@ -247,6 +247,97 @@ pub(crate) enum GroupAdmission {
     Ready(Vec<HeldBudget>),
     Replay(BudgetReceipt),
 }
+
+// A resumable controller's own tool charge cannot be released by waiting for
+// its descendant to finish. Track only live synchronous ancestors, not all
+// outstanding charges in the ledger; unrelated or lost claims may settle.
+#[derive(Clone, Default)]
+struct AncestorToolCharges(Vec<std::sync::Weak<ControllerCharge>>);
+struct ControllerCharge {
+    scopes: Vec<BudgetScope>,
+    live: AtomicBool,
+}
+pub(super) struct ControllerChargeGuard(Arc<ControllerCharge>);
+impl Drop for ControllerChargeGuard {
+    fn drop(&mut self) {
+        self.0.live.store(false, Ordering::Release);
+    }
+}
+
+pub(super) fn bind_controller_charge(
+    context: &mut RunContext,
+    held: &[HeldBudget],
+) -> ControllerChargeGuard {
+    let charge = Arc::new(ControllerCharge {
+        scopes: held
+            .iter()
+            .filter(|item| {
+                item.reservation.request().activity == BudgetActivity::None
+                    && item.reservation.request().reserve.tool_calls == 1
+            })
+            .map(|item| item.entry.spec.scope.clone())
+            .collect(),
+        live: AtomicBool::new(true),
+    });
+    let mut ancestors = context
+        .capabilities
+        .get::<AncestorToolCharges>()
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    ancestors.0.retain(|claim| claim.strong_count() > 0);
+    if !charge.scopes.is_empty() {
+        ancestors.0.push(Arc::downgrade(&charge));
+        context.capabilities.insert(ancestors);
+    }
+    ControllerChargeGuard(charge)
+}
+
+async fn ancestor_tool_limit(
+    context: &RunContext,
+    store: &Arc<dyn BudgetStore>,
+    scope: &BudgetScope,
+    request: &BudgetRequest,
+) -> Result<bool, Error> {
+    let Some(ancestors) = context.capabilities.get::<AncestorToolCharges>() else {
+        return Ok(false);
+    };
+    if request.reserve.tool_calls == 0 {
+        return Ok(false);
+    }
+    let charges = ancestors
+        .0
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect::<Vec<_>>();
+    let count = || {
+        charges
+            .iter()
+            .filter(|charge| charge.live.load(Ordering::Acquire) && charge.scopes.contains(scope))
+            .count() as u64
+    };
+    if count() == 0 {
+        return Ok(false);
+    }
+    let Some(summary) = super::await_resource(context, store.inspect(scope)).await? else {
+        return Err(Error::Checkpoint("controller budget scope missing".into()));
+    };
+    // Recheck the live proof after the async read, including when a copy of
+    // the context escaped a controller. This is a denial classification,
+    // never an admission or a release of resources.
+    let count = count();
+    Ok(count != 0
+        && summary.reserved.tool_calls >= count
+        && summary.spec.limits.max_tool_calls.is_some_and(|limit| {
+            summary
+                .used
+                .tool_calls
+                .saturating_add(count)
+                .saturating_add(request.reserve.tool_calls)
+                > limit
+        }))
+}
+
 pub(crate) async fn reserve(
     context: &RunContext,
     operation_id: &str,
@@ -368,6 +459,18 @@ pub(crate) async fn reserve(
                 denial,
             } => {
                 if super::capacity::temporary(&denial) {
+                    if ancestor_tool_limit(context, &first.store, &scope, &request).await? {
+                        BudgetStopRecorder::ledger_denied(
+                            context,
+                            phase,
+                            &scope,
+                            &BudgetDenial {
+                                reason: "limit_exceeded".into(),
+                                dimension: "tool_calls".into(),
+                            },
+                        );
+                        return Err(Error::BudgetExceeded);
+                    }
                     let position = entries.iter().position(|entry| entry.spec.scope == scope);
                     // A failed admission does not own any capacity. Release
                     // our own mark before deciding if other work can settle.
@@ -620,6 +723,108 @@ mod capacity_tests {
         assert_eq!(summary.reserved, BudgetCost::default());
         assert_eq!(summary.operation_count, 2);
     }
+    #[tokio::test]
+    async fn live_controller_charge_is_hard_only_for_its_synchronous_descendant() {
+        let (store, mut spec, mut ctx) = fixture(2);
+        spec.limits.max_tool_calls = Some(2);
+        ctx.capabilities.insert(BudgetControl {
+            entries: vec![BudgetEntry {
+                store: store.clone(),
+                spec: spec.clone(),
+            }],
+            ..Default::default()
+        });
+        let cost = BudgetCost {
+            tool_calls: 1,
+            ..Default::default()
+        };
+        let controller = ready(
+            reserve(
+                &ctx,
+                "controller",
+                "controller",
+                cost,
+                BudgetActivity::None,
+                false,
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut descendant = ctx.clone();
+        let guard = bind_controller_charge(&mut descendant, &controller);
+        let first = ready(
+            reserve(
+                &descendant,
+                "first",
+                "first",
+                cost,
+                BudgetActivity::Operation,
+                false,
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        settle(
+            &first,
+            BudgetReceipt {
+                used: cost,
+                value: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reserve(
+                &descendant,
+                "second",
+                "second",
+                cost,
+                BudgetActivity::Operation,
+                false,
+                false
+            )
+            .await,
+            Err(Error::BudgetExceeded)
+        ));
+        // Other branches cannot assert that this charge is their ancestor.
+        assert!(matches!(reserve(&ctx, "peer", "peer", cost,
+            BudgetActivity::Operation, false, false).await,
+            Err(Error::GovernancePaused(reason)) if reason["kind"] == "budget_reservation_unresolved"));
+        // A captured context cannot turn a lost controller into a live proof.
+        drop(guard);
+        assert!(matches!(reserve(&descendant, "escaped", "escaped", cost,
+            BudgetActivity::Operation, false, false).await,
+            Err(Error::GovernancePaused(reason)) if reason["kind"] == "budget_reservation_unresolved"));
+        let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.used.tool_calls, 1);
+        assert_eq!(summary.reserved.tool_calls, 1);
+        assert_eq!(summary.operation_count, 2);
+        settle(
+            &controller,
+            BudgetReceipt {
+                used: cost,
+                value: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reserve(
+                &ctx,
+                "after",
+                "after",
+                cost,
+                BudgetActivity::Operation,
+                false,
+                false
+            )
+            .await,
+            Err(Error::BudgetExceeded)
+        ));
+    }
+
     #[tokio::test]
     async fn unknown_capacity_pauses_without_fabricating_release_or_spinning() {
         let (store, spec, ctx) = fixture(4);

@@ -106,6 +106,14 @@ management records must preserve accepted identities and unresolved claims. A st
 a business quota. Preserve outcome/effect identity and cumulative consumption;
 unsettled records cannot be pruned as if they were receipts.
 
+A resumable workflow/controller's own admitted tool charge cannot be
+released by waiting for its synchronous descendant. If the confirmed usage
+plus these live ancestor charges already exhausts the explicit tool-call
+limit, report budget exhaustion rather than an unresolved-capacity pause.
+The causal proof exists only for the executing controller stack; a stale
+copied context, unrelated controller, or crash claim cannot prove this.
+The durable reservation/receipt still remains exactly as before.
+
 ## Main Agent resource awareness
 
 Feed meaningful resource changes and typed failures into the existing task

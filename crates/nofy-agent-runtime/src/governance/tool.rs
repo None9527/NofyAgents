@@ -254,6 +254,15 @@ where
         return Err(runtime::cancellation(&run));
     }
     let control = context.get::<crate::composition::ChildControl>();
+    // The weak capability cannot outlive its live controller's dispatch.
+    let controller_charge = if resumable {
+        let mut nested = (*run).clone();
+        let charge = runtime::bind_controller_charge(&mut nested, &held);
+        context.insert(nested);
+        Some(charge)
+    } else {
+        None
+    };
     let execute = async {
         let mut stream = dispatch.call(id, call.arguments.clone(), context).await;
         while let Some(item) = stream.next().await {
@@ -285,6 +294,7 @@ where
             }
         },
     };
+    drop(controller_charge);
     let error_code = result
         .as_ref()
         .err()
