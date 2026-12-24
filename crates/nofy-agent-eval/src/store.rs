@@ -141,6 +141,27 @@ pub struct EvalSubmitReceipt {
     pub baseline_release: Option<String>,
 }
 
+/// A stored independent result is an immutable projection of retained
+/// evidence, not a mutable latest run. Old shared-evaluation rows preserve
+/// their legacy replacement semantics. True means exact idempotent replay.
+pub(crate) fn immutable_case_projection(
+    old: &CaseExecutionResult,
+    old_classification: Option<&str>,
+    new: &CaseExecutionResult,
+    new_classification: Option<&str>,
+) -> Result<bool> {
+    if old.case_evidence.is_none() && new.case_evidence.is_none() {
+        return Ok(false);
+    }
+    if old == new && old_classification == new_classification {
+        Ok(true)
+    } else {
+        Err(EvalError::Conflict(
+            "independent eval case score projection is immutable".into(),
+        ))
+    }
+}
+
 /// A trusted, durable evaluation backend. Operations denote business-level
 /// transactions, not arbitrary SQL or independent CRUD repositories.
 ///

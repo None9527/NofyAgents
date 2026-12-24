@@ -123,6 +123,67 @@ async fn exercise(a: &EvalStore, b: &EvalStore) {
             .unwrap()
             .is_empty()
     );
+    // Independent result rows are immutable projections, even across
+    // separate clients/connections and concurrent commit attempts.
+    let mut independent = result.clone();
+    independent.scoring_version = nofy_agent_eval::diagnosis::SCORING_VERSION;
+    independent.case_evidence = Some(nofy_agent_eval::CaseEvidenceLocation {
+        profile: "b".repeat(64),
+        authority: "c".repeat(64),
+        release: "a".repeat(64),
+    });
+    let class = Some(nofy_agent_eval::CaseClassification::Preserved);
+    a.save_case_result("independent-projection", "candidate", class, &independent)
+        .await
+        .unwrap();
+    b.save_case_result("independent-projection", "candidate", class, &independent)
+        .await
+        .unwrap();
+    let mut changed = independent.clone();
+    changed.output_excerpt.push_str(" changed");
+    assert!(matches!(
+        b.save_case_result("independent-projection", "candidate", class, &changed)
+            .await,
+        Err(EvalError::Conflict(_))
+    ));
+    assert!(matches!(
+        b.save_case_result(
+            "independent-projection",
+            "candidate",
+            Some(nofy_agent_eval::CaseClassification::Improved),
+            &independent
+        )
+        .await,
+        Err(EvalError::Conflict(_))
+    ));
+    let mut shared = independent.clone();
+    shared.case_evidence = None;
+    assert!(matches!(
+        b.save_case_result("independent-projection", "candidate", class, &shared)
+            .await,
+        Err(EvalError::Conflict(_))
+    ));
+    assert_eq!(
+        a.load_case_results("independent-projection", "candidate")
+            .await
+            .unwrap()
+            .get(&independent.case_id),
+        Some(&independent)
+    );
+
+    let (left, right) = tokio::join!(
+        a.save_case_result("independent-race", "guard", None, &independent),
+        b.save_case_result("independent-race", "guard", None, &changed),
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    let winner = if left.is_ok() { &independent } else { &changed };
+    assert_eq!(
+        a.load_case_results("independent-race", "guard")
+            .await
+            .unwrap()
+            .get(&winner.case_id),
+        Some(winner)
+    );
     let inline = request("inline");
     let gate: GatePromoteRequest = serde_json::from_value(json!({
         "gate_id":"gate", "system":"contract-system",

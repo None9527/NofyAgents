@@ -368,8 +368,21 @@ impl EvalPersistence for SqliteEvalBackend {
         let json = serde_json::to_string(result)
             .map_err(|e| EvalError::Storage(format!("serialize case result: {e}")))?;
         let now = now_ms();
+        let incoming = result.clone();
         self.run_db(move |conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage_err)?;
+            let previous:Option<(String,Option<String>)>=tx.query_row(
+                "SELECT result_json, classification FROM eval_case_results WHERE eval_id=?1 AND arm=?2 AND case_id=?3",
+                params![eval_id,arm,case_id], |row| Ok((row.get(0)?,row.get(1)?))
+            ).optional().map_err(storage_err)?;
+            if let Some((payload,old_class))=previous {
+                let old:CaseExecutionResult=serde_json::from_str(&payload).map_err(storage_err)?;
+                if immutable_case_projection(&old,old_class.as_deref(),&incoming,class_str.as_deref())? {
+                    tx.commit().map_err(storage_err)?;
+                    return Ok(());
+                }
+            }
+            tx.execute(
                 UPSERT_CASE_RESULT_SQL,
                 params![
                     eval_id,
@@ -384,6 +397,7 @@ impl EvalPersistence for SqliteEvalBackend {
                 ],
             )
             .map_err(storage_err)?;
+            tx.commit().map_err(storage_err)?;
             Ok(())
         })
         .await

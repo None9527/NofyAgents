@@ -1314,8 +1314,16 @@ impl EvalEngine {
         };
         let guard_eval_key = format!("guard-{}", gate.gate_id);
         let mut results = self
-            .store
-            .load_case_results(&guard_eval_key, "guard")
+            .load_projected_scores(
+                ctx,
+                &guard_eval_key,
+                "guard",
+                &bundle,
+                &program,
+                &gate.request.guard_cases,
+                guard_profile.as_deref(),
+                DEFAULT_CASE_TIMEOUT_MS,
+            )
             .await?;
 
         for case in &gate.request.guard_cases {
@@ -1565,7 +1573,18 @@ impl EvalEngine {
                 } else {
                     None
                 };
-                let mut results = self.store.load_case_results(&eval_id, "baseline").await?;
+                let mut results = self
+                    .load_projected_scores(
+                        ctx,
+                        &eval_id,
+                        "baseline",
+                        base_bundle,
+                        &req.program,
+                        &req.cases,
+                        req.case_host.as_deref(),
+                        default_timeout,
+                    )
+                    .await?;
                 for case in &req.cases {
                     if let Some(gid) = gate_id
                         && self.is_gate_aborted(gid).await?
@@ -1639,7 +1658,18 @@ impl EvalEngine {
         } else {
             None
         };
-        let mut candidate_results = self.store.load_case_results(&eval_id, "candidate").await?;
+        let mut candidate_results = self
+            .load_projected_scores(
+                ctx,
+                &eval_id,
+                "candidate",
+                &candidate_bundle,
+                &req.program,
+                &req.cases,
+                req.case_host.as_deref(),
+                default_timeout,
+            )
+            .await?;
         for case in &req.cases {
             if let Some(gid) = gate_id
                 && self.is_gate_aborted(gid).await?
@@ -1718,6 +1748,58 @@ impl EvalEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn load_projected_scores(
+        &self,
+        parent: &KernelContext,
+        eval_id: &str,
+        arm: &str,
+        bundle: &SystemBundle,
+        program: &str,
+        cases: &[EvalCaseSpec],
+        profile: Option<&str>,
+        default_timeout: u64,
+    ) -> Result<BTreeMap<String, CaseExecutionResult>> {
+        let Some(profile) = profile else {
+            return self.store.load_case_results(eval_id, arm).await;
+        };
+        let rows = self.store.archived_case_results(eval_id, arm).await?;
+        for (id, row) in &rows {
+            let case = cases.iter().find(|case| case.id == *id).ok_or_else(|| {
+                EvalError::Conflict("independent eval archive contains an unbound case".into())
+            })?;
+            let expected = CaseHostRequest::new(
+                profile,
+                eval_id,
+                arm,
+                &case.id,
+                program,
+                &content_digest(case)?,
+                bundle,
+                case.timeout_ms.unwrap_or(default_timeout),
+            )?
+            .with_workspace(case.workspace.as_ref())?;
+            if row.case_id != *id
+                || row.case_evidence.as_ref() != Some(expected.evidence())
+                || row.run_id != expected.evidence().run_id()
+                || row.scoring_version != crate::diagnosis::SCORING_VERSION
+            {
+                return Err(EvalError::Conflict(
+                    "independent eval archive identity or scoring version changed".into(),
+                ));
+            }
+            if let Some(frozen) =
+                lookup_locked_score(parent.state_dir(), expected.evidence(), id).await?
+                && frozen != *row
+            {
+                return Err(EvalError::Conflict(
+                    "independent eval projection differs from frozen score".into(),
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_single_case(
         &self,
         parent: &KernelContext,
@@ -1747,28 +1829,24 @@ impl EvalEngine {
             .with_protected_parent_root(parent.state_dir());
             let expected = request.evidence().clone();
             let parent_root = parent.state_dir().to_path_buf();
-            let standalone = arm == "standalone";
-            let _standalone_guard = if standalone {
-                let lock_root = parent_root.clone();
-                let lock_evidence = expected.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        crate::case_host::admission_intent::lock_standalone_score(
-                            &lock_root,
-                            &lock_evidence,
-                        )
-                    })
-                    .await
-                    .map_err(|e| {
-                        EvalError::Unavailable(format!("standalone scoring lock task: {e}"))
-                    })??,
+            let lock_root = parent_root.clone();
+            let lock_evidence = expected.clone();
+            let _score_guard = tokio::task::spawn_blocking(move || {
+                crate::case_host::admission_intent::lock_independent_score(
+                    &lock_root,
+                    &lock_evidence,
                 )
-            } else {
-                None
-            };
-            if standalone
-                && let Some(result) = lookup_locked_score(&parent_root, &expected, &case.id).await?
-            {
+            })
+            .await
+            .map_err(|e| EvalError::Unavailable(format!("independent scoring lock task: {e}")))??;
+            if let Some(result) = lookup_locked_score(&parent_root, &expected, &case.id).await? {
+                // Standalone replay is historical. A campaign cannot use a
+                // stale scoring protocol as new promotion evidence.
+                if arm != "standalone"
+                    && result.scoring_version != crate::diagnosis::SCORING_VERSION
+                {
+                    return Err(EvalError::Conflict("retained case uses a different scoring version; choose a new evaluation identity".into()));
+                }
                 return Ok(LockedCaseEvaluation {
                     result,
                     replayed: true,
@@ -1900,20 +1978,18 @@ impl EvalEngine {
                     expected.authority, result.run_id
                 ));
             }
-            if standalone {
-                let archived = result.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::case_host::admission_intent::persist_standalone_score(
-                        &parent_root,
-                        &expected,
-                        &archived,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    EvalError::Unavailable(format!("standalone score persist task: {e}"))
-                })??;
-            }
+            let archived = result.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::case_host::admission_intent::persist_independent_score(
+                    &parent_root,
+                    &expected,
+                    &archived,
+                )
+            })
+            .await
+            .map_err(|e| {
+                EvalError::Unavailable(format!("independent score persist task: {e}"))
+            })??;
             Ok(LockedCaseEvaluation {
                 result,
                 replayed: false,
@@ -2720,10 +2796,10 @@ async fn lookup_locked_score(
     let evidence = evidence.clone();
     let case_id = case_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        crate::case_host::admission_intent::lookup_standalone_score(&root, &evidence, &case_id)
+        crate::case_host::admission_intent::lookup_independent_score(&root, &evidence, &case_id)
     })
     .await
-    .map_err(|e| EvalError::Unavailable(format!("standalone score lookup task: {e}")))?
+    .map_err(|e| EvalError::Unavailable(format!("independent score lookup task: {e}")))?
 }
 
 struct CaseRunOptions<'a> {

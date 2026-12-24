@@ -523,6 +523,31 @@ impl EvalPersistence for NetworkEvalBackend {
             }
         };
         let mut tx = self.write().await?;
+        let lookup = self.sql(
+            concat!(
+                "SELECT payload,classification FROM nofy_eval_cases_v1 ",
+                "WHERE eval_id=? AND arm=? AND case_id=?",
+            ),
+            concat!(
+                "SELECT payload,classification FROM nofy_eval_cases_v1 ",
+                "WHERE eval_id=$1 AND arm=$2 AND case_id=$3",
+            ),
+        );
+        if let Some(row) = sqlx::query(lookup)
+            .bind(eval_id)
+            .bind(arm)
+            .bind(&result.case_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
+        {
+            let old: CaseExecutionResult = decode(&row.try_get::<String, _>(0).map_err(db_error)?)?;
+            let old_class: Option<String> = row.try_get(1).map_err(db_error)?;
+            if immutable_case_projection(&old, old_class.as_deref(), result, class.as_deref())? {
+                tx.commit().await.map_err(db_error)?;
+                return Ok(());
+            }
+        }
         let stmt = upsert;
         sqlx::query(stmt)
             .bind(eval_id)

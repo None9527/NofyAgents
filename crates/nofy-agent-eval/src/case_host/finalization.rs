@@ -133,7 +133,7 @@ fn make_intent(parent: &Path, request: &FinalizeStandaloneCase) -> Result<Finali
         ));
     }
     let score =
-        admission_intent::lookup_standalone_score(parent, &request.evidence, &request.case_id)?
+        admission_intent::lookup_independent_score(parent, &request.evidence, &request.case_id)?
             .ok_or_else(conflict)?;
     let score_digest = content_digest(&score)?;
     if score_digest != request.expected_score_digest {
@@ -237,7 +237,7 @@ pub async fn finalize_standalone_case(
         // Do not seed a missing authority for administration.
         let dir = admission_intent::directory(&parent);
         let _dir = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
-        let lock = admission_intent::lock_existing_standalone_score(&parent, &request.evidence)?;
+        let lock = admission_intent::lock_existing_independent_score(&parent, &request.evidence)?;
         let intent = make_intent(&parent, &request)?;
         let base = admission_intent::receipt_path(&dir, &request.evidence)?;
         let intent_path = base.with_extension("finalize-intent");

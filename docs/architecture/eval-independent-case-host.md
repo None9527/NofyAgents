@@ -237,3 +237,37 @@ an unrelated process-session record. A missing placement marker or missing
 retained Host must fail without reinitializing it. Cross-platform HTTP tests
 exercise the native operator rail without requiring Linux execution isolation;
 real leaf and CLI cases use local scripted providers, not paid models.
+
+### One immutable score boundary for each independent Eval arm
+
+Standalone, paired baseline, paired candidate and guard use the same private,
+per-authority scoring lock and no-replace receipt. The authority digest already
+binds the exact evaluation key, arm, case, program, timeout, release, fixture
+and provider profile. The child worker is joined and scored, then the frozen
+receipt is persisted before its authority guard is released. Only afterward
+is the score projected into the parent Eval persistence. If a crash or a
+database error drops that projection, replay loads the exact frozen
+CaseExecutionResult without reopening a child Host or running the verifier.
+A paired campaign refuses stale scoring versions instead of re-running an
+already retained authority. Historical standalone replay remains historical.
+
+The independent case SQL projection is immutable in SQLite, PostgreSQL and
+MySQL: an exact result and classification replay is a no-op; a different
+result, classification, or independent/shared replacement is a conflict.
+The compare and first insert share the same native short write transaction.
+Shared legacy Eval rows retain their previous replacement behavior. Existing
+historical independent rows without a frozen sidecar may be observed if
+their original authority and scoring version match, but no new score is
+fabricated for missing evidence. A present frozen receipt must agree exactly
+with its SQL projection.
+
+Acceptance deliberately refuses the parent SQLite candidate projection
+after the child score has frozen, then retries the missing projection while
+a synthetic invalid session record prevents a normal child reopen. The
+parent must recover exactly the archived result, not re-run the child. Native
+DB coverage also checks conflicting independent score projections in all
+three backends and shared store contract races. Campaign continuation remains
+a separate policy question: an accurately scored intentional approval pause
+or local step-cap outcome can still leave a recoverable native job. A frozen
+score alone is neither a settlement proof nor authorization to continue
+another paid trial.

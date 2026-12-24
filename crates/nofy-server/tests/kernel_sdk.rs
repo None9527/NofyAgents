@@ -2908,6 +2908,34 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
     assert!(!lease.observe_gate(&forged).await.unwrap().passed);
     lease.close().await.unwrap();
 
+    // Synthetic SQLite-only fault: the terminal candidate can freeze its
+    // score, but the first parent Eval row cannot commit. Recovery must
+    // restore the exact projection without reopening its worker, rather
+    // than re-scoring from a mutable child or advancing any child effect.
+    let gap = verify_workspace && urls.is_none() && nofy_sandbox::platform_supported();
+    let parent_eval_path = parent_dir.path().join("eval/eval.sqlite");
+    let score_path = parent_dir
+        .path()
+        .join("eval/case-admission-intents")
+        .join(format!("{}.score", evidence.authority));
+    fn projection_ddl(db: &std::path::Path, sql: &str) {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    if gap {
+        assert!(!score_path.exists());
+        projection_ddl(
+            &parent_eval_path,
+            concat!(
+                "CREATE TRIGGER nofy_test_hold_projection BEFORE INSERT ON eval_case_results ",
+                "WHEN NEW.eval_id='outer-self' AND NEW.arm='candidate' ",
+                "BEGIN SELECT RAISE(ABORT,'synthetic projection unavailable'); END;",
+            ),
+        );
+    }
     let (status, receipt) = req(&server, reqwest::Method::POST, "/api/v1/evals", eval).await;
     assert_eq!(status, 202, "{receipt}");
     let stop = CancellationToken::new();
@@ -2916,6 +2944,30 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
         let token = stop.clone();
         async move { host.run_worker(token, 4).await.unwrap() }
     });
+    let sentinel = cases_root
+        .join(&evidence.authority)
+        .join("host/loader/process-sessions/projection-gap-sentinel.json");
+    if gap {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !score_path.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("independent candidate failed to freeze score before projecting it");
+        let conn = rusqlite::Connection::open_with_flags(
+            &parent_eval_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let rows:i64=conn.query_row("SELECT COUNT(*) FROM eval_case_results WHERE eval_id='outer-self' AND arm='candidate'",[],|row|row.get(0)).unwrap();
+        assert_eq!(rows, 0, "the synthetic projection failure did not occur");
+        drop(conn);
+        // A normal Loader startup would read this invalid synthetic
+        // record. Frozen-score recovery must never reopen that Host.
+        std::fs::write(&sentinel, b"test-only sentinel: never reopen child").unwrap();
+        projection_ddl(&parent_eval_path, "DROP TRIGGER nofy_test_hold_projection;");
+    }
     let mut report = Value::Null;
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -2955,6 +3007,33 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
         return;
     }
     assert_eq!(report["verdict"], "passed", "{report}");
+    let frozen: Value =
+        serde_json::from_slice(&std::fs::read(&score_path).expect("paired scores must be frozen"))
+            .unwrap();
+    assert_eq!(
+        frozen["result"]["case_evidence"]["authority"],
+        evidence.authority
+    );
+    if gap {
+        let result: nofy_agent_eval::CaseExecutionResult =
+            serde_json::from_value(frozen["result"].clone()).unwrap();
+        let store = nofy_agent_eval::EvalStore::open(parent_dir.path()).unwrap();
+        let projected = store
+            .load_case_results("outer-self", "candidate")
+            .await
+            .unwrap();
+        assert_eq!(
+            projected.get(&result.case_id),
+            Some(&result),
+            "projection must replay exact frozen score"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"test-only sentinel: never reopen child"
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+    }
+
     let (_, cases) = req(
         &server,
         reqwest::Method::GET,
@@ -3037,6 +3116,15 @@ async fn run_isolated_optimizer(urls: Option<(&str, &str)>, verify_workspace: bo
     .await
     .unwrap();
     assert_eq!(setup.seeds.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let frozen_scores = std::fs::read_dir(parent_dir.path().join("eval/case-admission-intents"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("score"))
+        .count();
+    assert_eq!(
+        frozen_scores, 3,
+        "baseline, candidate and guard scores must each be frozen"
+    );
     // An optimizer that returns precisely the expected text without the
     // specified durable child receipt must never pass the outer evaluator.
     let (status,queued)=req(&server,reqwest::Method::POST,"/api/v1/evals",json!({

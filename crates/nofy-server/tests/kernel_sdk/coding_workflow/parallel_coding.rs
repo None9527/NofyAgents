@@ -660,6 +660,16 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         .await
         .unwrap();
     assert_eq!(rows.get(&after.case_id), Some(&after));
+    let mut changed_score = after.clone();
+    changed_score.output_excerpt.push_str(" changed");
+    assert!(matches!(
+        engine
+            .store()
+            .save_case_result(&archive_id, "candidate", None, &changed_score)
+            .await,
+        Err(nofy_agent_eval::EvalError::Conflict(_))
+    ));
+
     #[cfg(feature = "network-eval-storage")]
     {
         // The native DB integration script provides disposable URLs. A
@@ -698,6 +708,13 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
                         .await
                         .unwrap();
                     assert_eq!(retained.get(&after.case_id), Some(&after));
+                    assert!(matches!(
+                        reopened
+                            .save_case_result(&archive_id, "candidate", None, &changed_score)
+                            .await,
+                        Err(nofy_agent_eval::EvalError::Conflict(_))
+                    ));
+
                     eprintln!("fan-in evidence archive verified on {name}");
                 }
             }

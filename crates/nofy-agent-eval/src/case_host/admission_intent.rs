@@ -228,7 +228,7 @@ fn score_binding(
 /// Serialize the complete standalone scoring boundary in the parent before
 /// opening a child worker. A concurrent caller cannot miss a score and
 /// recover a native job after another caller has already frozen it.
-pub(crate) fn lock_standalone_score(
+pub(crate) fn lock_independent_score(
     parent_state: &Path,
     evidence: &CaseEvidenceLocation,
 ) -> Result<fs::File> {
@@ -250,7 +250,7 @@ pub(crate) fn lock_standalone_score(
 /// Administrative access is stricter than scoring: a pre-existing score
 /// boundary must have its original lock file. Never create a new authority
 /// or lock to "repair" missing retained state.
-pub(super) fn lock_existing_standalone_score(
+pub(super) fn lock_existing_independent_score(
     parent_state: &Path,
     evidence: &CaseEvidenceLocation,
 ) -> Result<fs::File> {
@@ -270,7 +270,7 @@ pub(super) fn lock_existing_standalone_score(
     Ok(file)
 }
 
-pub(crate) fn lookup_standalone_score(
+pub(crate) fn lookup_independent_score(
     parent_state: &Path,
     evidence: &CaseEvidenceLocation,
     case_id: &str,
@@ -312,7 +312,7 @@ pub(crate) fn lookup_standalone_score(
     Ok(Some(receipt.result))
 }
 
-pub(crate) fn persist_standalone_score(
+pub(crate) fn persist_independent_score(
     parent_state: &Path,
     evidence: &CaseEvidenceLocation,
     result: &CaseExecutionResult,
@@ -320,7 +320,7 @@ pub(crate) fn persist_standalone_score(
     let intent = lookup(parent_state, evidence)?
         .ok_or_else(|| EvalError::Conflict("standalone score missing admission binding".into()))?;
     score_binding(&intent, &result.case_id, result)?;
-    if let Some(existing) = lookup_standalone_score(parent_state, evidence, &result.case_id)? {
+    if let Some(existing) = lookup_independent_score(parent_state, evidence, &result.case_id)? {
         if existing == *result {
             return Ok(());
         }
@@ -359,13 +359,13 @@ mod tests {
             authority: "b".repeat(64),
             release: "c".repeat(64),
         };
-        let guard = lock_standalone_score(dir.path(), &evidence).unwrap();
+        let guard = lock_independent_score(dir.path(), &evidence).unwrap();
         assert!(matches!(
-            lock_standalone_score(dir.path(), &evidence),
+            lock_independent_score(dir.path(), &evidence),
             Err(EvalError::Conflict(_))
         ));
         drop(guard);
-        lock_standalone_score(dir.path(), &evidence).unwrap();
+        lock_independent_score(dir.path(), &evidence).unwrap();
     }
 
     #[test]
