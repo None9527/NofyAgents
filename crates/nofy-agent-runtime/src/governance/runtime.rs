@@ -218,112 +218,110 @@ pub(crate) async fn reserve(
     if context.cancel.is_cancelled() {
         return Err(cancellation(context));
     }
-    let mut held = Vec::new();
-    let mut replay = None::<BudgetReceipt>;
-    let mut denied = None;
-    for entry in &control.entries {
-        let request = BudgetRequest {
-            operation_id: operation_id.into(),
-            fingerprint: fingerprint.into(),
-            reserve: cost,
-            depth: control.depth,
-            activity,
-            unbounded_tokens,
-        };
-        match entry.store.reserve(&entry.spec, &request).await? {
-            BudgetDecision::Granted(reservation) | BudgetDecision::Uncertain(reservation) => held
-                .push(HeldBudget {
-                    entry: entry.clone(),
-                    reservation,
-                    stop: BudgetStopRecorder::current(context),
-                }),
-            BudgetDecision::Replay(receipt) => {
-                if replay.as_ref().is_some_and(|previous| previous != &receipt) {
-                    return Err(Error::Checkpoint(
-                        "budget floors disagree on the operation receipt".into(),
-                    ));
-                }
-                replay = Some(receipt);
-            }
-            BudgetDecision::Denied(denial) => {
-                if denied.is_none() {
-                    denied = Some((entry.spec.scope.clone(), denial));
-                }
-            }
-        }
+    let mut entries = control.entries.clone();
+    entries.sort_by(|a, b| a.spec.scope.cmp(&b.spec.scope));
+    let Some(first) = entries.first() else {
+        return Ok(GroupAdmission::Ready(vec![]));
+    };
+    if entries
+        .iter()
+        .any(|entry| !same_store(&first.store, &entry.store))
+    {
+        return Err(Error::Composition(
+            "all applicable budget floors must share one atomic authority".into(),
+        ));
     }
-    if let Some(receipt) = replay {
-        for held in &held {
-            held.entry
-                .store
-                .settle(&held.reservation, receipt.clone())
-                .await?;
-        }
-        return Ok(GroupAdmission::Replay(receipt));
-    }
-    if let Some((scope, denial)) = denied {
-        BudgetStopRecorder::ledger_denied(context, BudgetDenialPhase::Reserve, &scope, &denial);
-        return Err(Error::BudgetExceeded);
-    }
-    for item in &held {
-        match item.entry.store.claim(&item.reservation).await? {
-            BudgetClaim::Dispatch => {}
-            BudgetClaim::Replay(receipt) => {
-                for item in &held {
-                    item.entry
-                        .store
-                        .settle(&item.reservation, receipt.clone())
-                        .await?;
-                }
-                return Ok(GroupAdmission::Replay(receipt));
-            }
-            BudgetClaim::Uncertain if controlled_resume => {
-                let summary = item.entry.store.enroll(&item.entry.spec).await?;
-                let denial = summary.blocked.or_else(|| {
-                    summary
-                        .deadline_ms
-                        .filter(|deadline| summary.last_seen_ms >= *deadline)
-                        .map(|_| BudgetDenial {
-                            reason: "deadline_exceeded".into(),
-                            dimension: "duration".into(),
-                        })
-                });
-                if let Some(denial) = denial {
-                    BudgetStopRecorder::ledger_denied(
-                        context,
-                        BudgetDenialPhase::Resume,
-                        &item.entry.spec.scope,
-                        &denial,
-                    );
-                    return Err(Error::BudgetExceeded);
-                }
-            }
-            BudgetClaim::Uncertain => {
-                return Err(Error::GovernancePaused(
-                    serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":item.entry.spec.scope}),
+    let specs = entries.iter().map(|e| e.spec.clone()).collect::<Vec<_>>();
+    let request = BudgetRequest {
+        operation_id: operation_id.into(),
+        fingerprint: fingerprint.into(),
+        reserve: cost,
+        depth: control.depth,
+        activity,
+        unbounded_tokens,
+    };
+    match first
+        .store
+        .admit_group(&specs, &request, controlled_resume)
+        .await?
+    {
+        BudgetGroupDecision::Ready(reservations) => {
+            if reservations.len() != entries.len()
+                || reservations
+                    .iter()
+                    .zip(&entries)
+                    .any(|(r, e)| r.scope() != &e.spec.scope)
+            {
+                return Err(Error::Checkpoint(
+                    "budget group returned mismatched authority".into(),
                 ));
             }
-            BudgetClaim::Denied(denial) => {
-                BudgetStopRecorder::ledger_denied(
-                    context,
-                    BudgetDenialPhase::Claim,
-                    &item.entry.spec.scope,
-                    &denial,
-                );
-                return Err(Error::BudgetExceeded);
-            }
+            Ok(GroupAdmission::Ready(
+                entries
+                    .into_iter()
+                    .zip(reservations)
+                    .map(|(entry, reservation)| HeldBudget {
+                        entry,
+                        reservation,
+                        stop: BudgetStopRecorder::current(context),
+                    })
+                    .collect(),
+            ))
         }
+        BudgetGroupDecision::Replay(receipt) => Ok(GroupAdmission::Replay(receipt)),
+        BudgetGroupDecision::Denied {
+            scope,
+            phase,
+            denial,
+        } => {
+            BudgetStopRecorder::ledger_denied(context, phase, &scope, &denial);
+            Err(Error::BudgetExceeded)
+        }
+        BudgetGroupDecision::Uncertain { scope } => Err(Error::GovernancePaused(
+            serde_json::json!({"kind":"budget_uncertain","operation_id":operation_id,"scope":scope}),
+        )),
     }
-    Ok(GroupAdmission::Ready(held))
 }
+fn same_store(left: &Arc<dyn BudgetStore>, right: &Arc<dyn BudgetStore>) -> bool {
+    Arc::ptr_eq(left, right)
+        || left
+            .storage_identity()
+            .is_some_and(|id| right.storage_identity().as_ref() == Some(&id))
+}
+
 pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Result<(), Error> {
+    let Some(first) = held.first() else {
+        return Ok(());
+    };
+    if held
+        .iter()
+        .any(|item| !same_store(&first.entry.store, &item.entry.store))
+    {
+        return Err(Error::Composition(
+            "all applicable budget floors must share one atomic authority".into(),
+        ));
+    }
+    let reservations = held
+        .iter()
+        .map(|item| item.reservation.clone())
+        .collect::<Vec<_>>();
+    let summaries = first
+        .entry
+        .store
+        .settle_group(&reservations, receipt)
+        .await?;
+    if summaries.len() != held.len()
+        || summaries
+            .iter()
+            .zip(held)
+            .any(|(s, item)| s.spec.scope != item.entry.spec.scope)
+    {
+        return Err(Error::Checkpoint(
+            "budget settlement returned mismatched authority".into(),
+        ));
+    }
     let mut blocked = false;
-    for item in held {
-        let summary = item
-            .entry
-            .store
-            .settle(&item.reservation, receipt.clone())
-            .await?;
+    for (summary, item) in summaries.iter().zip(held) {
         if let Some(denial) = &summary.blocked {
             blocked = true;
             if let Some(stop) = &item.stop {
@@ -332,7 +330,8 @@ pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Resul
         }
     }
     if blocked {
-        return Err(Error::BudgetExceeded);
+        Err(Error::BudgetExceeded)
+    } else {
+        Ok(())
     }
-    Ok(())
 }

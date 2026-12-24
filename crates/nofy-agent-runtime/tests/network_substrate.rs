@@ -175,6 +175,7 @@ async fn native_contract(url: &str) {
         .unwrap();
     assert_eq!(page["operations"][0]["settlement_denied"], json!(true));
     assert!(!page.to_string().contains("confirmed"));
+    group_contract::atomic_group_contract(&state_a, &format!("{key}/atomic-group")).await;
     a.release_lease(&proof).await.unwrap();
 
     // Independent reconnect and takeover retain exact committed data and fence.
@@ -397,3 +398,6 @@ mod abandonment;
 
 #[path = "network_substrate/recovery.rs"]
 mod recovery;
+
+#[path = "governance/group_contract.rs"]
+mod group_contract;

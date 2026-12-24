@@ -295,6 +295,20 @@ pub enum BudgetClaim {
     Uncertain,
     Denied(BudgetDenial),
 }
+/// Atomic decision across every applicable floor of one physical operation.
+#[derive(Clone, Debug)]
+pub enum BudgetGroupDecision {
+    Ready(Vec<BudgetReservation>),
+    Replay(BudgetReceipt),
+    Denied {
+        scope: BudgetScope,
+        phase: BudgetDenialPhase,
+        denial: BudgetDenial,
+    },
+    Uncertain {
+        scope: BudgetScope,
+    },
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BudgetEvent {
     pub cursor: u64,
@@ -323,6 +337,79 @@ pub trait BudgetStore: Send + Sync {
         request: &BudgetRequest,
     ) -> Result<BudgetDecision, Error>;
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error>;
+    /// Admit and claim one physical operation atomically across all floors
+    /// in this authority. Custom stores may support a single floor through
+    /// their original contract; multiple floors require native atomicity.
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        let [spec] = specs else {
+            return Err(Error::Composition(
+                "budget store must implement atomic multi-floor admission".into(),
+            ));
+        };
+        let reservation = match self.reserve(spec, request).await? {
+            BudgetDecision::Granted(r) | BudgetDecision::Uncertain(r) => r,
+            BudgetDecision::Replay(r) => return Ok(BudgetGroupDecision::Replay(r)),
+            BudgetDecision::Denied(denial) => {
+                return Ok(BudgetGroupDecision::Denied {
+                    scope: spec.scope.clone(),
+                    phase: BudgetDenialPhase::Reserve,
+                    denial,
+                });
+            }
+        };
+        Ok(match self.claim(&reservation).await? {
+            BudgetClaim::Dispatch => BudgetGroupDecision::Ready(vec![reservation]),
+            BudgetClaim::Replay(r) => BudgetGroupDecision::Replay(r),
+            BudgetClaim::Denied(denial) => BudgetGroupDecision::Denied {
+                scope: spec.scope.clone(),
+                phase: BudgetDenialPhase::Claim,
+                denial,
+            },
+            BudgetClaim::Uncertain if controlled_resume => {
+                let summary = self.enroll(spec).await?;
+                let denial = summary.blocked.or_else(|| {
+                    summary
+                        .deadline_ms
+                        .filter(|deadline| summary.last_seen_ms >= *deadline)
+                        .map(|_| BudgetDenial {
+                            reason: "deadline_exceeded".into(),
+                            dimension: "duration".into(),
+                        })
+                });
+                if let Some(denial) = denial {
+                    BudgetGroupDecision::Denied {
+                        scope: spec.scope.clone(),
+                        phase: BudgetDenialPhase::Resume,
+                        denial,
+                    }
+                } else {
+                    BudgetGroupDecision::Ready(vec![reservation])
+                }
+            }
+            BudgetClaim::Uncertain => BudgetGroupDecision::Uncertain {
+                scope: spec.scope.clone(),
+            },
+        })
+    }
+    /// Actual usage and original effect receipt must settle all native floors
+    /// together. A custom store cannot pretend separate ledgers are atomic.
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        let [reservation] = reservations else {
+            return Err(Error::Composition(
+                "budget store must implement atomic multi-floor settlement".into(),
+            ));
+        };
+        Ok(vec![self.settle(reservation, receipt).await?])
+    }
     /// Records actual usage even when a model violates its declared bound. In
     /// that case the root is blocked; accounting is never silently discarded.
     async fn settle(

@@ -166,6 +166,21 @@ impl BudgetStore for FencedRuntimeState {
     ) -> Result<BudgetDecision, Error> {
         BudgetStore::reserve(self.0.as_ref(), spec, request).await
     }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<crate::governance::BudgetGroupDecision, Error> {
+        BudgetStore::admit_group(self.0.as_ref(), specs, request, controlled_resume).await
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        BudgetStore::settle_group(self.0.as_ref(), reservations, receipt).await
+    }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         BudgetStore::claim(self.0.as_ref(), reservation).await
     }
@@ -294,6 +309,12 @@ impl $($generics)* BudgetStore for $target {
         request: &BudgetRequest,
     ) -> Result<BudgetDecision, Error> {
         BudgetStore::reserve(self.0.as_ref(), spec, request).await
+    }
+    async fn admit_group(&self,specs:&[BudgetSpec],request:&BudgetRequest,controlled_resume:bool)->Result<crate::governance::BudgetGroupDecision,Error>{
+        BudgetStore::admit_group(self.0.as_ref(),specs,request,controlled_resume).await
+    }
+    async fn settle_group(&self,reservations:&[BudgetReservation],receipt:BudgetReceipt)->Result<Vec<BudgetSummary>,Error>{
+        BudgetStore::settle_group(self.0.as_ref(),reservations,receipt).await
     }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         BudgetStore::claim(self.0.as_ref(), reservation).await

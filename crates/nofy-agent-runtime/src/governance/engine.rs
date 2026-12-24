@@ -547,6 +547,181 @@ pub(super) fn settle(
         }),
     })
 }
+/// A plan is pure until a store commits it. Every floor is observed under
+/// its native transaction/lock; failed admission has no new reservation or
+/// dispatch claim on another floor. Legacy original requests are retained.
+pub(super) type GroupTransitions = Vec<(BudgetScope, Vec<Transition>)>;
+pub(super) struct GroupInput {
+    pub spec: BudgetSpec,
+    pub summary: Option<BudgetSummary>,
+    pub operation: Option<Operation>,
+}
+pub(super) fn validate_group_specs(specs: &[BudgetSpec]) -> Result<(), Error> {
+    if specs.is_empty()
+        || specs.len() > 256
+        || specs.windows(2).any(|pair| pair[0].scope >= pair[1].scope)
+    {
+        return Err(invalid(
+            "budget group requires 1..256 unique canonically ordered scopes",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn validate_group_reservations(reservations: &[BudgetReservation]) -> Result<(), Error> {
+    if reservations.is_empty()
+        || reservations.len() > 256
+        || reservations.windows(2).any(|pair| {
+            pair[0].scope >= pair[1].scope
+                || pair[0].request.operation_id != pair[1].request.operation_id
+        })
+    {
+        return Err(invalid(
+            "budget settlement requires unique canonically ordered scopes of one operation",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn plan_group(
+    inputs: Vec<GroupInput>,
+    request: &BudgetRequest,
+    controlled_resume: bool,
+    now: u64,
+) -> Result<(BudgetGroupDecision, GroupTransitions), Error> {
+    let mut candidates = Vec::with_capacity(inputs.len());
+    let mut denied = None;
+    let mut replay: Option<BudgetReceipt> = None;
+    for input in inputs {
+        let transition = reserve(
+            &input.spec,
+            input.summary,
+            input.operation.clone(),
+            request,
+            now,
+        )?;
+        let decision = transition
+            .decision
+            .clone()
+            .ok_or_else(|| invalid("missing budget group reservation decision"))?;
+        match &decision {
+            BudgetDecision::Denied(denial) if denied.is_none() => {
+                denied = Some((input.spec.scope.clone(), denial.clone()))
+            }
+            BudgetDecision::Replay(receipt) => {
+                if replay.as_ref().is_some_and(|old| old != receipt) {
+                    return Err(invalid("budget floors disagree on the operation receipt"));
+                }
+                replay = Some(receipt.clone());
+            }
+            _ => {}
+        }
+        candidates.push((input.spec.scope, input.operation, transition, decision));
+    }
+    if let Some(receipt) = replay {
+        // A previously completed physical operation may have left an older
+        // implementation's sibling floor unsettled. Settle only exact
+        // already-dispatched original reservations from that trusted receipt.
+        let mut transitions = Vec::new();
+        for (scope, operation, transition, decision) in candidates {
+            match decision {
+                BudgetDecision::Replay(_) => {}
+                BudgetDecision::Uncertain(reservation)
+                    if operation.as_ref().is_some_and(|op| op.dispatched) =>
+                {
+                    let op = operation
+                        .ok_or_else(|| invalid("missing original dispatched operation"))?;
+                    transitions.push((
+                        scope,
+                        vec![settle(
+                            transition.summary,
+                            op,
+                            &reservation,
+                            receipt.clone(),
+                            now,
+                        )?],
+                    ));
+                }
+                _ => return Ok((BudgetGroupDecision::Uncertain { scope }, vec![])),
+            }
+        }
+        return Ok((BudgetGroupDecision::Replay(receipt), transitions));
+    }
+    if let Some((scope, denial)) = denied {
+        // Keep the denial evidence, but do not persist successful provisional
+        // reservations on the other floors.
+        let transition = candidates
+            .into_iter()
+            .find(|(s, ..)| s == &scope)
+            .ok_or_else(|| invalid("missing denied budget floor"))?
+            .2;
+        return Ok((
+            BudgetGroupDecision::Denied {
+                scope: scope.clone(),
+                phase: BudgetDenialPhase::Reserve,
+                denial,
+            },
+            vec![(scope, vec![transition])],
+        ));
+    }
+    let has_fresh = candidates
+        .iter()
+        .any(|(_, _, _, d)| matches!(d, BudgetDecision::Granted(_)));
+    let mut reservations = Vec::new();
+    let mut transitions = Vec::new();
+    for (scope, old, transition, decision) in candidates {
+        let reservation = match decision {
+            BudgetDecision::Granted(r) | BudgetDecision::Uncertain(r) => r,
+            _ => return Err(invalid("unexpected budget group decision")),
+        };
+        let operation = transition
+            .operation
+            .clone()
+            .or(old)
+            .ok_or_else(|| invalid("missing budget group operation"))?;
+        let (claimed, decision) = claim(transition.summary.clone(), operation, &reservation, now)?;
+        match decision {
+            BudgetClaim::Dispatch => {}
+            BudgetClaim::Uncertain if controlled_resume && !has_fresh => {
+                let summary = &claimed.summary;
+                let denial = summary.blocked.clone().or_else(|| {
+                    summary
+                        .deadline_ms
+                        .filter(|deadline| summary.last_seen_ms >= *deadline)
+                        .map(|_| denial("deadline_exceeded", "duration"))
+                });
+                if let Some(denial) = denial {
+                    return Ok((
+                        BudgetGroupDecision::Denied {
+                            scope,
+                            phase: BudgetDenialPhase::Resume,
+                            denial,
+                        },
+                        vec![],
+                    ));
+                }
+            }
+            BudgetClaim::Uncertain => {
+                return Ok((BudgetGroupDecision::Uncertain { scope }, vec![]));
+            }
+            BudgetClaim::Denied(denial) => {
+                return Ok((
+                    BudgetGroupDecision::Denied {
+                        scope,
+                        phase: BudgetDenialPhase::Claim,
+                        denial,
+                    },
+                    vec![],
+                ));
+            }
+            BudgetClaim::Replay(_) => {
+                return Err(invalid("budget group claim unexpectedly replayed"));
+            }
+        }
+        reservations.push(reservation);
+        transitions.push((scope, vec![transition, claimed]));
+    }
+    Ok((BudgetGroupDecision::Ready(reservations), transitions))
+}
+
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::Checkpoint(message.into())
 }

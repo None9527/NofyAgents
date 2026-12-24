@@ -186,6 +186,81 @@ async fn reserve(
         })
         .await
 }
+async fn admit_group(
+    store: &SqliteStore,
+    lease: Option<Lease>,
+    specs: &[BudgetSpec],
+    request: &BudgetRequest,
+    controlled_resume: bool,
+) -> Result<BudgetGroupDecision, Error> {
+    validate_group_specs(specs)?;
+    let specs = specs.to_vec();
+    let request = request.clone();
+    let clock = store.clock.clone();
+    store
+        .transaction(move |tx| {
+            let now = clock.now_ms();
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, now)?;
+            }
+            let mut inputs = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let key = spec.scope.key();
+                inputs.push(GroupInput {
+                    summary: summary(tx, &key)?,
+                    operation: operation(tx, &key, &request.operation_id)?,
+                    spec,
+                });
+            }
+            let (decision, transitions) = plan_group(inputs, &request, controlled_resume, now)?;
+            for (scope, steps) in transitions {
+                for transition in steps {
+                    write(tx, &scope.key(), &request.operation_id, &transition)?;
+                }
+            }
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            Ok(decision)
+        })
+        .await
+}
+async fn settle_group(
+    store: &SqliteStore,
+    lease: Option<Lease>,
+    reservations: &[BudgetReservation],
+    receipt: BudgetReceipt,
+) -> Result<Vec<BudgetSummary>, Error> {
+    validate_group_reservations(reservations)?;
+    let reservations = reservations.to_vec();
+    let clock = store.clock.clone();
+    store
+        .transaction(move |tx| {
+            let now = clock.now_ms();
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, now)?;
+            }
+            let mut result = Vec::with_capacity(reservations.len());
+            for r in reservations {
+                let key = r.scope.key();
+                let transition = engine::settle(
+                    summary(tx, &key)?.ok_or_else(|| invalid("budget root missing"))?,
+                    operation(tx, &key, &r.request.operation_id)?
+                        .ok_or_else(|| invalid("budget operation missing"))?,
+                    &r,
+                    receipt.clone(),
+                    now,
+                )?;
+                write(tx, &key, &r.request.operation_id, &transition)?;
+                result.push(transition.summary);
+            }
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            Ok(result)
+        })
+        .await
+}
 async fn settle(
     store: &SqliteStore,
     lease: Option<Lease>,
@@ -271,6 +346,21 @@ impl BudgetStore for SqliteStore {
     async fn enroll(&self, spec: &BudgetSpec) -> Result<BudgetSummary, Error> {
         enroll(self, None, spec).await
     }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        admit_group(self, None, specs, request, controlled_resume).await
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        settle_group(self, None, reservations, receipt).await
+    }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         claim(self, None, reservation).await
     }
@@ -310,6 +400,28 @@ impl BudgetStore for GuardedCheckpointer {
     }
     async fn enroll(&self, spec: &BudgetSpec) -> Result<BudgetSummary, Error> {
         enroll(&self.store, Some(self.lease.clone()), spec).await
+    }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        admit_group(
+            &self.store,
+            Some(self.lease.clone()),
+            specs,
+            request,
+            controlled_resume,
+        )
+        .await
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        settle_group(&self.store, Some(self.lease.clone()), reservations, receipt).await
     }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         claim(&self.store, Some(self.lease.clone()), reservation).await

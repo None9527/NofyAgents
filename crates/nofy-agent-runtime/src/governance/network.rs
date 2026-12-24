@@ -318,6 +318,86 @@ async fn claim(
     finish(core, tx, proof).await?;
     Ok(claim)
 }
+async fn admit_group(
+    core: &NetworkRuntimeCore,
+    proof: Option<&Lease>,
+    specs: &[BudgetSpec],
+    request: &BudgetRequest,
+    controlled_resume: bool,
+) -> Result<BudgetGroupDecision, Error> {
+    validate_group_specs(specs)?;
+    let mut tx = begin(core, proof).await?;
+    let mut cursors = std::collections::BTreeMap::new();
+    let mut inputs = Vec::with_capacity(specs.len());
+    // Lock all floors in the same canonical order used by settlement/recovery.
+    for spec in specs {
+        let root = create_or_lock(core, &mut tx, spec).await?;
+        let op = operation(core, &mut tx, &spec.scope, &request.operation_id).await?;
+        cursors.insert(spec.scope.clone(), root.cursor);
+        inputs.push(GroupInput {
+            spec: spec.clone(),
+            summary: Some(root.summary),
+            operation: op,
+        });
+    }
+    let now = core.now(&mut tx).await? as u64;
+    let (decision, transitions) = plan_group(inputs, request, controlled_resume, now)?;
+    for (scope, steps) in transitions {
+        let mut cursor = *cursors
+            .get(&scope)
+            .ok_or_else(|| invalid("budget group cursor missing"))?;
+        for transition in steps {
+            write_transition(
+                core,
+                &mut tx,
+                &scope,
+                &request.operation_id,
+                cursor,
+                &transition,
+            )
+            .await?;
+            if transition.event.is_some() {
+                cursor = cursor
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("budget cursor exhausted"))?;
+            }
+        }
+    }
+    finish(core, tx, proof).await?;
+    Ok(decision)
+}
+async fn settle_group(
+    core: &NetworkRuntimeCore,
+    proof: Option<&Lease>,
+    reservations: &[BudgetReservation],
+    receipt: BudgetReceipt,
+) -> Result<Vec<BudgetSummary>, Error> {
+    validate_group_reservations(reservations)?;
+    let mut tx = begin(core, proof).await?;
+    let now = core.now(&mut tx).await? as u64;
+    let mut result = Vec::with_capacity(reservations.len());
+    for r in reservations {
+        let root = locked_root(core, &mut tx, r.scope())
+            .await?
+            .ok_or_else(|| invalid("budget root missing"))?;
+        let op = operation(core, &mut tx, r.scope(), &r.request().operation_id)
+            .await?
+            .ok_or_else(|| invalid("budget operation missing"))?;
+        let t = engine::settle(root.summary, op, r, receipt.clone(), now)?;
+        write_transition(
+            core,
+            &mut tx,
+            r.scope(),
+            &r.request().operation_id,
+            root.cursor,
+            &t,
+        )
+        .await?;
+        result.push(t.summary);
+    }
+    finish(core, tx, proof).await?;
+    Ok(result)
+}
 async fn settle(
     core: &NetworkRuntimeCore,
     proof: Option<&Lease>,
@@ -420,6 +500,21 @@ impl BudgetStore for NetworkRuntimeCore {
     ) -> Result<BudgetDecision, Error> {
         reserve(self, None, spec, request).await
     }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        admit_group(self, None, specs, request, controlled_resume).await
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        settle_group(self, None, reservations, receipt).await
+    }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         claim(self, None, reservation).await
     }
@@ -459,6 +554,28 @@ impl BudgetStore for NetworkFencedState {
         request: &BudgetRequest,
     ) -> Result<BudgetDecision, Error> {
         reserve(&self.core, Some(&self.proof), spec, request).await
+    }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        admit_group(
+            &self.core,
+            Some(&self.proof),
+            specs,
+            request,
+            controlled_resume,
+        )
+        .await
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        settle_group(&self.core, Some(&self.proof), reservations, receipt).await
     }
     async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
         claim(&self.core, Some(&self.proof), reservation).await

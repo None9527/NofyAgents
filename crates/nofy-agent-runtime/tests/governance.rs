@@ -532,3 +532,19 @@ mod sqlite {
         );
     }
 }
+
+#[path = "governance/group_contract.rs"]
+mod group_contract;
+#[tokio::test]
+async fn atomic_multi_floor_admission_and_settlement_memory() {
+    group_contract::atomic_group_contract(&InMemoryBudgetStore::default(), "multi-floor-memory")
+        .await;
+}
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn atomic_multi_floor_admission_and_settlement_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        nofy_agent_runtime::durable::SqliteStore::open(&dir.path().join("group.sqlite")).unwrap();
+    group_contract::atomic_group_contract(&store, "multi-floor-sqlite").await;
+}

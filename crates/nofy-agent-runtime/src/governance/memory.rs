@@ -96,6 +96,86 @@ impl BudgetStore for InMemoryBudgetStore {
             .1
             .ok_or_else(|| invalid("missing budget admission"))
     }
+    async fn admit_group(
+        &self,
+        specs: &[BudgetSpec],
+        request: &BudgetRequest,
+        controlled_resume: bool,
+    ) -> Result<BudgetGroupDecision, Error> {
+        validate_group_specs(specs)?;
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| invalid("budget store poisoned"))?;
+        let inputs = specs
+            .iter()
+            .map(|spec| GroupInput {
+                spec: spec.clone(),
+                summary: data.roots.get(&spec.scope).cloned(),
+                operation: data
+                    .operations
+                    .get(&(spec.scope.clone(), request.operation_id.clone()))
+                    .cloned(),
+            })
+            .collect();
+        let (decision, transitions) =
+            plan_group(inputs, request, controlled_resume, (self.clock)())?;
+        let events = transitions
+            .iter()
+            .flat_map(|(_, t)| t)
+            .filter(|t| t.event.is_some())
+            .count();
+        u64::try_from(data.events.len())
+            .map_err(|_| invalid("budget event cursor overflow"))?
+            .checked_add(events as u64)
+            .ok_or_else(|| invalid("budget cursor exhausted"))?;
+        for (scope, steps) in transitions {
+            for transition in steps {
+                commit(&mut data, &scope, &request.operation_id, transition)?;
+            }
+        }
+        Ok(decision)
+    }
+    async fn settle_group(
+        &self,
+        reservations: &[BudgetReservation],
+        receipt: BudgetReceipt,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        validate_group_reservations(reservations)?;
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| invalid("budget store poisoned"))?;
+        let mut steps = Vec::with_capacity(reservations.len());
+        for r in reservations {
+            let root = data
+                .roots
+                .get(&r.scope)
+                .cloned()
+                .ok_or_else(|| invalid("budget root missing"))?;
+            let op = data
+                .operations
+                .get(&(r.scope.clone(), r.request.operation_id.clone()))
+                .cloned()
+                .ok_or_else(|| invalid("budget operation missing"))?;
+            steps.push(engine::settle(
+                root,
+                op,
+                r,
+                receipt.clone(),
+                (self.clock)(),
+            )?);
+        }
+        u64::try_from(data.events.len())
+            .map_err(|_| invalid("budget event cursor overflow"))?
+            .checked_add(steps.iter().filter(|t| t.event.is_some()).count() as u64)
+            .ok_or_else(|| invalid("budget cursor exhausted"))?;
+        let mut summaries = Vec::with_capacity(steps.len());
+        for (r, t) in reservations.iter().zip(steps) {
+            summaries.push(commit(&mut data, &r.scope, &r.request.operation_id, t)?.0);
+        }
+        Ok(summaries)
+    }
     async fn settle(
         &self,
         reservation: &BudgetReservation,
