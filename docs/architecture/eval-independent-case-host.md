@@ -326,3 +326,23 @@ incomplete/retained cases from measured quality rejection, request only a
 graceful parent stop, and preserve state and child evidence. They do not
 invoke generic force-cleanup or erase the workspace based on a missing
 receipt or a builder completion claim.
+
+
+### Retained operator receipts
+
+For any frozen independent score (standalone or paired baseline, candidate,
+guard), the operator can inspect the private parent state without loading a
+profile, registry, model credential, work tree, or child Host:
+
+    nofyd case-host-inspect --state-dir STATE --authority AUTHORITY --case-id CASE
+    nofyd case-host-inspect --state-dir STATE --authority AUTHORITY --case-id CASE --view score
+
+The default status is a point-in-time observation of immutable parent
+receipts. Native_at_score is historical; finalization_observation is
+no_intent_observed, intent_observed (native action may or may not have committed),
+or receipt_observed. An immutable receipt is not an effect-settlement proof.
+The score view emits the exact original score JSON, suitable for the existing
+case-host-finalize --score-file command. Both reads verify admission/score
+bindings and reject missing, malformed or changed evidence without creating
+state. Finalization still requires the exact configured provider, explicit
+reason and acknowledge-unresolved, and does not change historical scores.

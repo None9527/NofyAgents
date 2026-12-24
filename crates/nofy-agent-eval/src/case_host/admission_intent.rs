@@ -53,7 +53,10 @@ pub(super) fn directory(parent_state: &Path) -> PathBuf {
 }
 
 pub(super) fn receipt_path(dir: &Path, evidence: &CaseEvidenceLocation) -> Result<PathBuf> {
-    let a = &evidence.authority;
+    authority_receipt_path(dir, &evidence.authority)
+}
+
+fn authority_receipt_path(dir: &Path, a: &str) -> Result<PathBuf> {
     if a.len() != 64
         || !a
             .bytes()
@@ -310,6 +313,31 @@ pub(crate) fn lookup_independent_score(
     }
     score_binding(&intent, case_id, &receipt.result)?;
     Ok(Some(receipt.result))
+}
+
+/// Operator-only read of one existing opaque authority. The original score
+/// is immutable, so reading the atomically published file requires no writer
+/// lock, provider, Host, schema creation, or process-session recovery.
+/// A concurrent first publication can be observed as NotFound; retrying
+/// this operation never dispatches a case.
+pub fn export_frozen_case_score(
+    parent_state: &Path,
+    authority: &str,
+    case_id: &str,
+) -> Result<CaseExecutionResult> {
+    crate::spec::bounded_identifier(case_id, "case_id")?;
+    let _parent = nofy_fs::private::verify_private_dir(parent_state).map_err(unavailable)?;
+    let dir = directory(parent_state);
+    let _dir = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let intent = read(&authority_receipt_path(&dir, authority)?)?
+        .ok_or_else(|| EvalError::NotFound("independent case admission not found".into()))?;
+    if intent.evidence.authority != authority {
+        return Err(EvalError::Conflict(
+            "independent case admission authority changed".into(),
+        ));
+    }
+    lookup_independent_score(parent_state, &intent.evidence, case_id)?
+        .ok_or_else(|| EvalError::NotFound("independent case score not yet frozen".into()))
 }
 
 pub(crate) fn persist_independent_score(

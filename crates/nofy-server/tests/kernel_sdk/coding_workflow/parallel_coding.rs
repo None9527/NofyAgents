@@ -900,6 +900,26 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         lost.to_string().contains("synthetic lost native response"),
         "{lost}"
     );
+    // Read only parent evidence after the native command response was lost.
+    // No status projection is allowed to guess a native disposition or
+    // reconstruct the missing final receipt.
+    let pending_status = nofy_agent_eval::case_host::finalization::inspect_retained_case(
+        parent.state_dir(),
+        &evidence.authority,
+        &limited_score.case_id,
+    )
+    .unwrap();
+    assert_eq!(
+        pending_status.finalization_observation,
+        nofy_agent_eval::case_host::finalization::CaseFinalizationObservation::IntentObserved
+    );
+    assert!(pending_status.finalization_receipt.is_none());
+    assert_eq!(
+        pending_status.native_at_score,
+        limited_score.case_runtime_observation
+    );
+    assert_eq!(state.registry_calls.load(Ordering::SeqCst), registry_calls);
+    assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
     let admin = nofy_agent_host::retained_admin::RetainedRuntimeAdmin::open_existing(&child_host)
         .await
         .unwrap();
@@ -947,6 +967,24 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
     assert_eq!(
         content_digest(&replayed.receipt).unwrap(),
         content_digest(&result.receipt).unwrap()
+    );
+    let observed_status = nofy_agent_eval::case_host::finalization::inspect_retained_case(
+        parent.state_dir(),
+        &evidence.authority,
+        &limited_score.case_id,
+    )
+    .unwrap();
+    assert_eq!(
+        observed_status.finalization_observation,
+        nofy_agent_eval::case_host::finalization::CaseFinalizationObservation::ReceiptObserved
+    );
+    assert_eq!(
+        content_digest(&observed_status.finalization_receipt.unwrap()).unwrap(),
+        content_digest(&result.receipt).unwrap()
+    );
+    assert_eq!(
+        observed_status.native_at_score,
+        limited_score.case_runtime_observation
     );
     let mut changed_reason = finalize.clone();
     changed_reason.reason.push_str(" changed");

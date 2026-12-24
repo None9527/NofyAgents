@@ -221,6 +221,92 @@ fn receipt_matches(receipt: &CaseFinalizationReceipt, intent: &FinalizationInten
     Ok(())
 }
 
+/// What the immutable parent receipts show, not a live native job read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseFinalizationObservation {
+    NoIntentObserved,
+    IntentObserved,
+    ReceiptObserved,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetainedCaseStatus {
+    pub evidence: CaseEvidenceLocation,
+    pub case_id: String,
+    pub original_score_digest: String,
+    pub quality_passed: bool,
+    pub native_at_score: Option<super::CaseRuntimeObservation>,
+    pub finalization_observation: CaseFinalizationObservation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finalization_receipt: Option<CaseFinalizationReceipt>,
+}
+
+/// Read immutable parent receipts without creating or starting anything.
+/// A receipt observed here proves the original native action was recorded
+/// at finalization, not current settlement or absence of external effects.
+pub fn inspect_retained_case(
+    parent: &Path,
+    authority: &str,
+    case_id: &str,
+) -> Result<RetainedCaseStatus> {
+    let score = admission_intent::export_frozen_case_score(parent, authority, case_id)?;
+    let evidence = score.case_evidence.clone().ok_or_else(conflict)?;
+    let score_digest = content_digest(&score)?;
+    let dir = admission_intent::directory(parent);
+    let _dir = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let base = admission_intent::receipt_path(&dir, &evidence)?;
+    // Read receipt first: an intent may concurrently be published after
+    // this read, but an observed receipt must have a pre-existing intent.
+    let receipt = read::<CaseFinalizationReceipt>(&base.with_extension("finalize-receipt"))?;
+    let intent = read::<FinalizationIntent>(&base.with_extension("finalize-intent"))?;
+    let (observation, command_id) = match (&intent, &receipt) {
+        (None, None) => (CaseFinalizationObservation::NoIntentObserved, None),
+        (None, Some(_)) => return Err(conflict()),
+        (Some(intent), _) => {
+            let RunCommand::Abandon {
+                reason,
+                acknowledge_unresolved: true,
+            } = &intent.action.command
+            else {
+                return Err(conflict());
+            };
+            let rebuilt = make_intent(
+                parent,
+                &FinalizeStandaloneCase {
+                    evidence: evidence.clone(),
+                    case_id: case_id.into(),
+                    expected_score_digest: score_digest.clone(),
+                    reason: reason.clone(),
+                    acknowledge_unresolved: true,
+                },
+            )?;
+            if content_digest(intent)? != content_digest(&rebuilt)? {
+                return Err(conflict());
+            }
+            let observation = if let Some(receipt) = &receipt {
+                receipt_matches(receipt, intent)?;
+                CaseFinalizationObservation::ReceiptObserved
+            } else {
+                CaseFinalizationObservation::IntentObserved
+            };
+            (observation, Some(intent.action.command_id.clone()))
+        }
+    };
+    Ok(RetainedCaseStatus {
+        evidence,
+        case_id: case_id.into(),
+        original_score_digest: score_digest,
+        quality_passed: score.passed,
+        native_at_score: score.case_runtime_observation,
+        finalization_observation: observation,
+        command_id,
+        finalization_receipt: receipt,
+    })
+}
+
 /// Operator API. Parent score and authority guards encompass frozen intent,
 /// native command receipt and finalization receipt. Retrying the same exact
 /// request reuses the command ID, including after an uncertain process exit.

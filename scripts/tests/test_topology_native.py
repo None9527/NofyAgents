@@ -144,8 +144,39 @@ class NativeTopologyTest(unittest.TestCase):
                 self.assertEqual(paused.returncode,1,paused.stderr)
                 self.assertFalse(score["passed"])
                 self.assertEqual(score["case_runtime_observation"]["job_status"],"waiting")
+                authority=score["case_evidence"]["authority"]
+                inspect=[os.environ["NOFY_TOPOLOGY_NATIVE_BIN"],"case-host-inspect",
+                    "--state-dir",str(retained),"--authority",authority,"--case-id",score["case_id"]]
+                # This is retained evidence, not a worker startup. A normal
+                # session manager cannot parse the deliberate invalid record.
+                sentinel=retained/"eval"/"case-hosts"/authority/"host"/"loader"/"process-sessions"/"inspect-sentinel.json"
+                sentinel.parent.mkdir(parents=True,exist_ok=True)
+                sentinel.write_text("synthetic invalid process session")
+                before_finalize=counts.copy()
+                status=subprocess.run(inspect,capture_output=True,text=True,timeout=15)
+                self.assertEqual(status.returncode,0,status.stderr)
+                observed=json.loads(status.stdout)
+                self.assertEqual(observed["finalization_observation"],"no_intent_observed")
+                self.assertEqual(observed["native_at_score"]["job_status"],"waiting")
+                self.assertEqual(observed["quality_passed"],score["passed"])
+                exported=subprocess.run(inspect+["--view","score"],capture_output=True,text=True,timeout=15)
+                self.assertEqual(exported.returncode,0,exported.stderr)
+                self.assertEqual(json.loads(exported.stdout),score)
+                for flag,value in (("--case-id","wrong-case"),("--authority","../invalid")):
+                    wrong=inspect.copy()
+                    wrong[wrong.index(flag)+1]=value
+                    invalid=subprocess.run(wrong,capture_output=True,text=True,timeout=15)
+                    self.assertNotEqual(invalid.returncode,0)
+                missing=Path(tmp)/"missing-operator-state"
+                wrong=inspect.copy()
+                wrong[wrong.index("--state-dir")+1]=str(missing)
+                invalid=subprocess.run(wrong,capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(invalid.returncode,0)
+                self.assertFalse(missing.exists(),"inspection must not seed missing state")
+                self.assertEqual(sentinel.read_text(),"synthetic invalid process session")
+                self.assertEqual(counts,before_finalize,"inspection must not call the model")
                 score_path=Path(tmp)/"frozen-operator-score.json"
-                score_path.write_text(paused.stdout)
+                score_path.write_text(exported.stdout)
                 score_path.chmod(0o600)
                 finalize=[os.environ["NOFY_TOPOLOGY_NATIVE_BIN"],"case-host-finalize",
                     "--profile-file",str(profile),"--score-file",str(score_path),"--state-dir",str(retained),
@@ -160,15 +191,57 @@ class NativeTopologyTest(unittest.TestCase):
                 self.assertFalse(receipt["replayed"])
                 self.assertEqual(receipt["receipt"]["abandonment"]["run_id"],score["run_id"])
                 self.assertGreater(receipt["receipt"]["abandonment"]["child_count"],0)
+                sealed=subprocess.run(inspect,capture_output=True,text=True,timeout=15)
+                self.assertEqual(sealed.returncode,0,sealed.stderr)
+                seal_status=json.loads(sealed.stdout)
+                self.assertEqual(seal_status["finalization_observation"],"receipt_observed")
+                self.assertEqual(seal_status["native_at_score"]["job_status"],"waiting")
+                self.assertEqual(seal_status["finalization_receipt"],receipt["receipt"])
+                self.assertEqual(seal_status["command_id"],receipt["receipt"]["abandonment"]["command_id"])
+                # Only the parent receipt is temporarily hidden in this new
+                # disposable fixture. Native abandonment actually committed;
+                # inspection must not guess whether it occurred.
+                seal_file=retained/"eval"/"case-admission-intents"/(authority+".finalize-receipt")
+                hidden=seal_file.with_suffix(".test-hidden")
+                seal_file.rename(hidden)
+                try:
+                    pending=subprocess.run(inspect,capture_output=True,text=True,timeout=15)
+                    self.assertEqual(pending.returncode,0,pending.stderr)
+                    pending_status=json.loads(pending.stdout)
+                    self.assertEqual(pending_status["finalization_observation"],"intent_observed")
+                    self.assertNotIn("finalization_receipt",pending_status)
+                    self.assertEqual(pending_status["command_id"],seal_status["command_id"])
+                finally:
+                    hidden.rename(seal_file)
                 repeated=subprocess.run(finalize+["--acknowledge-unresolved"],capture_output=True,text=True,timeout=30)
                 self.assertEqual(repeated.returncode,0,repeated.stderr)
                 replay=json.loads(repeated.stdout)
                 self.assertTrue(replay["replayed"])
                 self.assertEqual(replay["receipt"],receipt["receipt"])
+                score_receipt=retained/"eval"/"case-admission-intents"/(authority+".score")
+                original=score_receipt.read_bytes()
+                try:
+                    tampered=json.loads(original)
+                    tampered["result"]["passed"]=not score["passed"]
+                    score_receipt.write_text(json.dumps(tampered))
+                    rejected_score=subprocess.run(inspect+["--view","score"],capture_output=True,text=True,timeout=15)
+                    self.assertNotEqual(rejected_score.returncode,0)
+                finally:
+                    score_receipt.write_bytes(original)
+                original=seal_file.read_bytes()
+                try:
+                    tampered=json.loads(original)
+                    tampered["payload"]["case_id"]="wrong-case"
+                    seal_file.write_text(json.dumps(tampered))
+                    rejected_status=subprocess.run(inspect,capture_output=True,text=True,timeout=15)
+                    self.assertNotEqual(rejected_status.returncode,0)
+                finally:
+                    seal_file.write_bytes(original)
                 historical=subprocess.run(evaluate,capture_output=True,text=True,timeout=30)
                 self.assertEqual(historical.returncode,1)
                 self.assertEqual(json.loads(historical.stdout),score)
-                self.assertEqual(counts,before_finalize,"finalization/replay must not call the model")
+                self.assertEqual(sentinel.read_text(),"synthetic invalid process session")
+                self.assertEqual(counts,before_finalize,"inspection/finalization/replay must not call the model")
                 self.assertEqual(counts["write"],24)
                 self.assertFalse(errors,errors)
             finally:

@@ -93,12 +93,24 @@ enum Command {
         #[arg(long)]
         program: String,
     },
-    /// Explicitly seal a retained standalone case without starting its Host.
+    /// Read an exact frozen independent case score or the parent disposition
+    /// receipts. No Host, provider, registry or credential configuration is opened.
+    CaseHostInspect {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        authority: String,
+        #[arg(long)]
+        case_id: String,
+        #[arg(long, value_enum, default_value = "status")]
+        view: CaseHostInspectView,
+    },
+    /// Explicitly seal a retained independent case without starting its Host.
     /// The original score is immutable; this does not settle uncertain effects.
     CaseHostFinalize {
         #[arg(long)]
         profile_file: PathBuf,
-        /// Exact JSON score emitted by case-host-evaluate.
+        /// Exact JSON score emitted by case-host-evaluate or case-host-inspect --view score.
         #[arg(long)]
         score_file: PathBuf,
         #[arg(long)]
@@ -208,6 +220,12 @@ fn run_image(action: ImageCommand) -> std::result::Result<(), Box<dyn std::error
     }
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CaseHostInspectView {
+    Score,
+    Status,
+}
+
 async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Some(Command::DevProxy {
@@ -242,6 +260,31 @@ async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Erro
                 program,
             )
             .await
+        }
+        Some(Command::CaseHostInspect {
+            state_dir,
+            authority,
+            case_id,
+            view,
+        }) => {
+            let _guard = nofy_fs::private::verify_private_dir(&state_dir)?;
+            let state = state_dir.canonicalize()?;
+            match view {
+                CaseHostInspectView::Score => {
+                    let score =
+                        nofy_agent_eval::case_host::admission_intent::export_frozen_case_score(
+                            &state, &authority, &case_id,
+                        )?;
+                    println!("{}", serde_json::to_string(&score)?);
+                }
+                CaseHostInspectView::Status => {
+                    let status = nofy_agent_eval::case_host::finalization::inspect_retained_case(
+                        &state, &authority, &case_id,
+                    )?;
+                    println!("{}", serde_json::to_string(&status)?);
+                }
+            }
+            Ok(())
         }
         Some(Command::CaseHostFinalize {
             profile_file,
@@ -309,7 +352,7 @@ async fn finalize_locked_case(
     let evidence = score
         .case_evidence
         .clone()
-        .ok_or("standalone score lacks case evidence")?;
+        .ok_or("independent score lacks case evidence")?;
     let request = FinalizeStandaloneCase {
         evidence,
         case_id: score.case_id.clone(),
@@ -317,7 +360,19 @@ async fn finalize_locked_case(
         reason,
         acknowledge_unresolved,
     };
-    let provider = profile.into_provider(state.join("eval").join("case-hosts"))?;
+    // Check the exported score and the existing provider root before
+    // constructing a provider. Administration cannot seed missing authority.
+    let frozen = nofy_agent_eval::case_host::admission_intent::export_frozen_case_score(
+        &state,
+        &request.evidence.authority,
+        &request.case_id,
+    )?;
+    if content_digest(&frozen)? != request.expected_score_digest {
+        return Err("independent score differs from original frozen receipt".into());
+    }
+    let case_root = state.join("eval").join("case-hosts");
+    let _root = nofy_fs::private::verify_private_dir(&case_root)?;
+    let provider = profile.into_provider(case_root)?;
     let result = finalize_standalone_case(&state, &provider, request).await?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())

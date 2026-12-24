@@ -1152,6 +1152,36 @@ async fn run_strict_case_continuation(eval_url: Option<&str>) {
         .join(&evidence.authority)
         .join("host/loader/process-sessions/strict-replay-sentinel.json");
     std::fs::write(&sentinel, b"synthetic invalid session must not be opened").unwrap();
+    // A paired score can be exported from the private parent receipt without
+    // any provider or open worker, even for a network Eval authority.
+    let exported = nofy_agent_eval::case_host::admission_intent::export_frozen_case_score(
+        parent.state_dir(),
+        &evidence.authority,
+        &retained.case_id,
+    )
+    .unwrap();
+    assert_eq!(exported, retained);
+    let status = nofy_agent_eval::case_host::finalization::inspect_retained_case(
+        parent.state_dir(),
+        &evidence.authority,
+        &retained.case_id,
+    )
+    .unwrap();
+    assert_eq!(
+        status.finalization_observation,
+        nofy_agent_eval::case_host::finalization::CaseFinalizationObservation::NoIntentObserved
+    );
+    assert_eq!(status.native_at_score, retained.case_runtime_observation);
+    assert!(status.quality_passed);
+    assert!(
+        nofy_agent_eval::case_host::admission_intent::export_frozen_case_score(
+            parent.state_dir(),
+            &evidence.authority,
+            "wrong-case"
+        )
+        .is_err()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), calls);
     if eval_url.is_none() {
         ddl("DROP TRIGGER hold_strict_disposition;");
     }
