@@ -48,11 +48,11 @@ fn unavailable(e: impl std::fmt::Display) -> EvalError {
     EvalError::Unavailable(format!("case admission intent: {e}"))
 }
 
-fn directory(parent_state: &Path) -> PathBuf {
+pub(super) fn directory(parent_state: &Path) -> PathBuf {
     parent_state.join("eval").join("case-admission-intents")
 }
 
-fn receipt_path(dir: &Path, evidence: &CaseEvidenceLocation) -> Result<PathBuf> {
+pub(super) fn receipt_path(dir: &Path, evidence: &CaseEvidenceLocation) -> Result<PathBuf> {
     let a = &evidence.authority;
     if a.len() != 64
         || !a
@@ -236,6 +236,29 @@ pub(crate) fn lock_standalone_score(
     let _guard = nofy_fs::private::ensure_private_dir(&dir).map_err(unavailable)?;
     let path = receipt_path(&dir, evidence)?.with_extension("score-lock");
     let file = nofy_fs::private::open_private_lock_file(&path).map_err(unavailable)?;
+    nofy_fs::private::verify_private_open_file(&file, &path).map_err(unavailable)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if nofy_fs::durable::lock_contended(&error) {
+            EvalError::Conflict("standalone scoring authority busy".into())
+        } else {
+            unavailable(error)
+        }
+    })?;
+    Ok(file)
+}
+
+/// Administrative access is stricter than scoring: a pre-existing score
+/// boundary must have its original lock file. Never create a new authority
+/// or lock to "repair" missing retained state.
+pub(super) fn lock_existing_standalone_score(
+    parent_state: &Path,
+    evidence: &CaseEvidenceLocation,
+) -> Result<fs::File> {
+    let dir = directory(parent_state);
+    let _guard = nofy_fs::private::verify_private_dir(&dir).map_err(unavailable)?;
+    let path = receipt_path(&dir, evidence)?.with_extension("score-lock");
+    let file = nofy_fs::path::open_no_follow(fs::OpenOptions::new().read(true).write(true), &path)
+        .map_err(unavailable)?;
     nofy_fs::private::verify_private_open_file(&file, &path).map_err(unavailable)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
         if nofy_fs::durable::lock_contended(&error) {

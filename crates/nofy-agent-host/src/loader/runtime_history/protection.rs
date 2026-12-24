@@ -81,6 +81,12 @@ impl Control {
         registry(&self.root)?;
         Ok(())
     }
+    pub(super) fn validate_existing_protection(&self) -> Result<()> {
+        if registry(&self.root)?.is_none() {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
     pub(super) fn bucket(&self, target: &BackendDefinition) -> Result<PathBuf> {
         Ok(self
             .backend_directory(target)?

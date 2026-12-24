@@ -54,7 +54,7 @@ async fn inherited_admission_only_proves_existing_keys_without_dependency_io() {
     use nofy_agent_runtime::admission::CommitAdmission;
     let dir = tempfile::tempdir().unwrap();
     let host = ready(dir.path()).await;
-    let policy = super::super::admission::LoaderAdmission(host.loader.clone());
+    let policy = super::super::admission::LoaderAdmission::from_loader(&host.loader);
     let held = host.loader.commits.exclusive().unwrap();
     let artifact = |digest: char| -> ModuleDefinition {
         serde_json::from_value(json!({"reference":{"id":"asset","version":"1"},

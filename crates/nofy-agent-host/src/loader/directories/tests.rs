@@ -43,7 +43,7 @@ fn unavailable_directory_blocks_new_authority_but_not_owned_receipts_or_pure_inh
     let private = tempfile::tempdir().unwrap();
     let public = tempfile::tempdir().unwrap();
     let loader = Loader::open(private.path()).unwrap();
-    let policy = super::super::admission::LoaderAdmission(loader);
+    let policy = super::super::admission::LoaderAdmission::from_loader(&loader);
     let original = definition(&public.path().join("missing"), "read_only");
     let stronger = definition(&public.path().join("missing"), "read_write");
     let executable = definition(&public.path().join("missing"), "read_write_execute");

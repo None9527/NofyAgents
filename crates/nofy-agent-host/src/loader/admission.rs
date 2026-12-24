@@ -34,6 +34,20 @@ impl CommitFence {
         }
         Ok(Self { path })
     }
+    fn open_existing(root: &Path) -> Result<Self> {
+        let lifecycle = storage::retained_directory(&root.join("lifecycle"))?;
+        if storage::read(&lifecycle.join("commit-protocol.json"), 128)?
+            != b"\"nofy.loader-commit/v1\""
+        {
+            return Err(HostError::Unavailable(
+                "retained commit protocol changed".into(),
+            ));
+        }
+        let path = lifecycle.join("commit.lock");
+        // No creation or upgrade. The same normal fence is acquired by enter().
+        let _ = storage::read(&path, 0)?;
+        Ok(Self { path })
+    }
     pub fn shared(&self) -> Result<CommitLease> {
         let file = acquire(&self.path, false)?;
         super::unload::ensure_no_pending(
@@ -79,10 +93,35 @@ fn acquire(path: &Path, exclusive: bool) -> Result<CommitLease> {
     Ok(CommitLease(file, std::process::id()))
 }
 #[derive(Clone)]
-pub(crate) struct LoaderAdmission(pub Loader);
+pub(crate) struct LoaderAdmission {
+    private_root: PathBuf,
+    commits: CommitFence,
+    artifacts: artifacts::ArtifactStore,
+    images: images::ImageStore,
+}
+impl LoaderAdmission {
+    pub(crate) fn from_loader(loader: &Loader) -> Self {
+        Self {
+            private_root: loader.private_root.clone(),
+            commits: loader.commits.clone(),
+            artifacts: loader.artifacts.clone(),
+            images: loader.images.clone(),
+        }
+    }
+    pub(crate) fn open_existing(private_root: &Path) -> Result<Self> {
+        let root = storage::retained_directory(private_root)?;
+        let loader = storage::retained_directory(&root.join("loader"))?;
+        Ok(Self {
+            private_root: root,
+            commits: CommitFence::open_existing(&loader)?,
+            artifacts: artifacts::ArtifactStore::open_existing(&loader.join("artifacts"))?,
+            images: images::ImageStore::open_existing(&loader.join("images"))?,
+        })
+    }
+}
 struct Permit {
     _lease: CommitLease,
-    loader: Loader,
+    loader: LoaderAdmission,
 }
 fn unavailable(_: impl std::fmt::Display) -> Error {
     Error::Checkpoint(
@@ -95,12 +134,12 @@ impl CommitAdmission for LoaderAdmission {
     }
     fn enter(&self) -> std::result::Result<Box<dyn CommitPermit>, Error> {
         Ok(Box::new(Permit {
-            _lease: self.0.commits.shared().map_err(|_| {
+            _lease: self.commits.shared().map_err(|_| {
                 Error::Checkpoint(
                     "commit fence busy or unavailable; retry after maintenance".into(),
                 )
             })?,
-            loader: self.0.clone(),
+            loader: self.clone(),
         }))
     }
     fn permits_inherited(

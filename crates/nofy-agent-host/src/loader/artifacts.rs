@@ -20,6 +20,12 @@ impl ArtifactStore {
         storage::directory(&root.join("objects"))?;
         Ok(Self { root, trees })
     }
+    pub(super) fn open_existing(root: &Path) -> Result<Self> {
+        let root = storage::retained_directory(root)?;
+        let trees = storage::retained_directory(&root.join("trees"))?;
+        storage::retained_directory(&root.join("objects"))?;
+        Ok(Self { root, trees })
+    }
     fn object(&self, digest: &str) -> PathBuf {
         self.root.join("objects").join(format!("{digest}.json"))
     }

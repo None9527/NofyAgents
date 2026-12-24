@@ -20,6 +20,18 @@ pub(super) fn directory(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).map_err(unavailable)
 }
 
+/// A retained authority must never initialize a missing directory.
+pub(super) fn retained_directory(path: &Path) -> Result<PathBuf> {
+    let _guard = nofy_fs::private::verify_private_dir(path).map_err(unavailable)?;
+    let canonical = std::fs::canonicalize(path).map_err(unavailable)?;
+    if canonical != path {
+        return Err(HostError::Unavailable(
+            "retained loader directory identity changed".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
 pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);

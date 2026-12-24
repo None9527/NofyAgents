@@ -10,6 +10,7 @@ use nofy_agent_runtime::system::{SystemBundle, content_digest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub mod admission_intent;
+pub mod finalization;
 mod runtime_observation;
 pub use runtime_observation::{
     CaseJobObservationState, CaseRuntimeObservation, NativeBudgetObservation,
@@ -154,6 +155,16 @@ pub trait CaseHostProvider: Send + Sync {
     /// configuration must never fall back to the live Host.
     fn validate_profile(&self, profile: &str) -> Result<()>;
     async fn open(&self, request: CaseHostRequest) -> Result<CaseHostLease>;
+    /// Optional trusted-only retained administration. Never substitute open(),
+    /// a full child worker, or a model-driven control action.
+    async fn abandon_retained(
+        &self,
+        _request: finalization::RetainedCaseAbandonment,
+    ) -> Result<nofy_agent_runtime::runtime_contract::Abandonment> {
+        Err(EvalError::Unavailable(
+            "retained administration is not supported by this case provider".into(),
+        ))
+    }
 }
 
 /// Read-only projection of the independent authority, not model-provided prose.

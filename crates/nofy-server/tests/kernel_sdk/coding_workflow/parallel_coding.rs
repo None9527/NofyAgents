@@ -4,6 +4,40 @@
 use super::*;
 use nofy_agent_runtime::events::{RunEvent, read_history_page};
 
+use nofy_agent_eval::case_host::finalization::{
+    FinalizeStandaloneCase, RetainedCaseAbandonment, finalize_standalone_case,
+};
+struct DropFirstFinalizationReceipt<'a> {
+    inner: &'a IndependentCaseHostProvider,
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl CaseHostProvider for DropFirstFinalizationReceipt<'_> {
+    fn validate_profile(&self, profile: &str) -> nofy_agent_eval::Result<()> {
+        self.inner.validate_profile(profile)
+    }
+    async fn open(
+        &self,
+        _: CaseHostRequest,
+    ) -> nofy_agent_eval::Result<nofy_agent_eval::CaseHostLease> {
+        Err(nofy_agent_eval::EvalError::Unavailable(
+            "finalization must not open a worker".into(),
+        ))
+    }
+    async fn abandon_retained(
+        &self,
+        request: RetainedCaseAbandonment,
+    ) -> nofy_agent_eval::Result<nofy_agent_runtime::runtime_contract::Abandonment> {
+        let receipt = self.inner.abandon_retained(request).await?;
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(nofy_agent_eval::EvalError::Unavailable(
+                "synthetic lost native response before parent receipt".into(),
+            ));
+        }
+        Ok(receipt)
+    }
+}
+
 const PRICING: &str = "def line_total(price, quantity):\n    return price + quantity\n";
 const RECEIPT: &str = "from pricing import line_total\ndef total(lines):\n    return sum(line_total(qty, qty) for price, qty in lines)\n";
 const FIX_PRICE: &str = "Use price multiplied by quantity.";
@@ -13,12 +47,14 @@ const TASK: &str = "Repair line totals and receipt aggregation together.";
 struct ParallelState {
     rendezvous: tokio::sync::Barrier,
     calls: AtomicUsize,
+    registry_calls: AtomicUsize,
 }
 impl Default for ParallelState {
     fn default() -> Self {
         Self {
             rendezvous: tokio::sync::Barrier::new(2),
             calls: AtomicUsize::new(0),
+            registry_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -163,6 +199,7 @@ impl CaseHostSetup for ParallelSetup {
         "parallel-coding-fixture/v1"
     }
     fn registry(&self) -> nofy_agent_host::Result<Option<ModuleRegistry>> {
+        self.0.registry_calls.fetch_add(1, Ordering::SeqCst);
         let mut registry = native::registry(Arc::new(NoCredentials))?;
         registry.register_factory(Arc::new(ParallelFactory(self.0.clone())))?;
         Ok(Some(registry))
@@ -787,8 +824,147 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
     assert_eq!(frozen.result, limited_score);
     assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
 
+    // Operator finalization must be independent of the score and of any
+    // ordinary Host reopen. A synthetic invalid process-session record
+    // would make a normal Loader startup fail/recover sessions: the
+    // narrowly opened native administration rail must never read it.
+    let evidence = limited_score.case_evidence.clone().unwrap();
+    let child_host = cases_root.join(&evidence.authority).join("host");
+    let sentinel = child_host.join("loader/process-sessions/retained-admin-sentinel.json");
+    std::fs::write(
+        &sentinel,
+        b"not a process session; retained admin must leave untouched",
+    )
+    .unwrap();
+    let registry_calls = state.registry_calls.load(Ordering::SeqCst);
+    let wrapper = DropFirstFinalizationReceipt {
+        inner: provider.as_ref(),
+        calls: AtomicUsize::new(0),
+    };
+    let finalize = FinalizeStandaloneCase {
+        evidence: evidence.clone(),
+        case_id: limited_score.case_id.clone(),
+        expected_score_digest: content_digest(&limited_score).unwrap(),
+        reason: "synthetic fixture: operator seals unresolved local-cap case".into(),
+        acknowledge_unresolved: true,
+    };
+    let mut unauthorized = finalize.clone();
+    unauthorized.acknowledge_unresolved = false;
+    assert!(
+        finalize_standalone_case(parent.state_dir(), &wrapper, unauthorized)
+            .await
+            .is_err()
+    );
+    let mut wrong = finalize.clone();
+    wrong.expected_score_digest = "0".repeat(64);
+    assert!(
+        finalize_standalone_case(parent.state_dir(), &wrapper, wrong)
+            .await
+            .is_err()
+    );
+    let mut closed = finalize.clone();
+    closed.evidence = after.case_evidence.clone().unwrap();
+    closed.case_id = after.case_id.clone();
+    closed.expected_score_digest = content_digest(&after).unwrap();
+    assert!(
+        finalize_standalone_case(parent.state_dir(), &wrapper, closed)
+            .await
+            .is_err()
+    );
+    assert_eq!(wrapper.calls.load(Ordering::SeqCst), 0);
+
+    // Native command commits, but a synthetic dropped response leaves
+    // only the durable parent intent. Recover the exact existing command,
+    // not a new admin action and not a new model/verifier dispatch.
+    let lost = finalize_standalone_case(parent.state_dir(), &wrapper, finalize.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        lost.to_string().contains("synthetic lost native response"),
+        "{lost}"
+    );
+    let admin = nofy_agent_host::retained_admin::RetainedRuntimeAdmin::open_existing(&child_host)
+        .await
+        .unwrap();
+    let sealed = admin
+        .queries()
+        .abandonment(&limited_score.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        admin
+            .queries()
+            .execution_job(&limited_score.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Abandoned
+    );
+    assert!(sealed.child_count > 0);
+    let budget = admin.queries().budget_page("", 32).await.unwrap();
+    for original in &held.root_ledgers {
+        let current = budget
+            .ledgers
+            .iter()
+            .find(|l| content_digest(&l.spec.scope).unwrap() == original.scope_digest)
+            .unwrap();
+        assert_eq!(current.reserved, original.reserved);
+        assert_eq!(current.active_children, original.active_children);
+        assert_eq!(current.active_operations, original.active_operations);
+    }
+    drop(admin);
+    let result = finalize_standalone_case(parent.state_dir(), &wrapper, finalize.clone())
+        .await
+        .unwrap();
+    assert!(!result.replayed);
+    assert_eq!(
+        content_digest(&result.receipt.abandonment).unwrap(),
+        content_digest(&sealed).unwrap()
+    );
+    let replayed = finalize_standalone_case(parent.state_dir(), &wrapper, finalize.clone())
+        .await
+        .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(
+        content_digest(&replayed.receipt).unwrap(),
+        content_digest(&result.receipt).unwrap()
+    );
+    let mut changed_reason = finalize.clone();
+    changed_reason.reason.push_str(" changed");
+    assert!(
+        finalize_standalone_case(parent.state_dir(), &wrapper, changed_reason)
+            .await
+            .is_err()
+    );
+    assert_eq!(wrapper.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.registry_calls.load(Ordering::SeqCst), registry_calls);
+    assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"not a process session; retained admin must leave untouched"
+    );
+    let after_seal = reopened_engine
+        .evaluate_locked_case_with_receipt(
+            &parent.context(),
+            provider.profile(),
+            "parallel-local-cap",
+            &limited,
+            "main",
+            &case,
+            &run(()),
+        )
+        .await
+        .unwrap();
+    assert!(after_seal.replayed);
+    assert_eq!(
+        after_seal.result, limited_score,
+        "historical score must stay unchanged after native seal"
+    );
+
     // A frozen result is tamper-evident. A missing/corrupt digest cannot
-    // cause the evaluator to rerun the case, even though the job is Waiting.
+    // cause the evaluator to rerun the case, even after native disposition.
     let score_path = parent
         .state_dir()
         .join("eval/case-admission-intents")
@@ -815,5 +991,11 @@ async fn parallel_readonly_specialists_join_before_single_integrator() {
         matches!(error, nofy_agent_eval::EvalError::Conflict(_)),
         "{error}"
     );
+    assert!(
+        finalize_standalone_case(parent.state_dir(), &wrapper, finalize)
+            .await
+            .is_err()
+    );
+    assert_eq!(wrapper.calls.load(Ordering::SeqCst), 2);
     assert_eq!(state.calls.load(Ordering::SeqCst), stopped_calls);
 }

@@ -29,6 +29,7 @@ class NativeTopologyTest(unittest.TestCase):
         errors=[]
         lock=threading.Lock()
         counts={"read":0,"write":0,"requests":0}
+        force_waiting=threading.Event()
         class Provider(BaseHTTPRequestHandler):
             def log_message(self,*args):
                 pass
@@ -43,7 +44,11 @@ class NativeTopologyTest(unittest.TestCase):
                               for call in m.get("tool_calls",[])]
                     calls=[]
                     keys=list(fixture.fixes)
-                    if not previous:
+                    if force_waiting.is_set():
+                        if writer:
+                            raise ValueError("retained fixture must not admit the writer")
+                        calls=[("read_file",{"path":keys[0]})]
+                    elif not previous:
                         targets=keys if writer else [keys[1] if "responsibility group B in the task" in contents else keys[0]]
                         calls=[("read_file",{"path":name}) for name in targets]
                     elif writer and "write_file" not in previous:
@@ -120,6 +125,52 @@ class NativeTopologyTest(unittest.TestCase):
                 self.assertEqual(arms["serial"]["confirmed_tokens"],arms["parallel"]["confirmed_tokens"])
                 self.assertGreater(arms["serial"]["confirmed_tokens"],arms["single"]["confirmed_tokens"])
                 self.assertEqual(counts["write"],24)
+
+                # A new synthetic local-only trial deliberately consumes its
+                # readonly specialist's own step limit. Exercise the public
+                # operator CLI with its exact unmodified score, not the
+                # campaign's enriched report and never an existing paid case.
+                force_waiting.set()
+                cid=next(iter(report["rows"]["serial"]))
+                retained=Path(tmp)/"operator-retained-state"
+                retained.mkdir(mode=0o700)
+                profile=out/"case-host-profile.json"
+                evaluate=[os.environ["NOFY_TOPOLOGY_NATIVE_BIN"],"case-host-evaluate",
+                    "--profile-file",str(profile),"--deployment",str(out/"serial-deployment.json"),
+                    "--case-file",str(out/(cid+"-serial-case.json")),"--state-dir",str(retained),
+                    "--trial","synthetic-explicit-finalization","--program","main"]
+                paused=subprocess.run(evaluate,capture_output=True,text=True,timeout=60)
+                score=json.loads(paused.stdout)
+                self.assertEqual(paused.returncode,1,paused.stderr)
+                self.assertFalse(score["passed"])
+                self.assertEqual(score["case_runtime_observation"]["job_status"],"waiting")
+                score_path=Path(tmp)/"frozen-operator-score.json"
+                score_path.write_text(paused.stdout)
+                score_path.chmod(0o600)
+                finalize=[os.environ["NOFY_TOPOLOGY_NATIVE_BIN"],"case-host-finalize",
+                    "--profile-file",str(profile),"--score-file",str(score_path),"--state-dir",str(retained),
+                    "--reason","synthetic readonly step cap; retain evidence"]
+                before_finalize=counts.copy()
+                rejected=subprocess.run(finalize,capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(rejected.returncode,0)
+                self.assertIn("acknowledge-unresolved",rejected.stderr)
+                committed=subprocess.run(finalize+["--acknowledge-unresolved"],capture_output=True,text=True,timeout=30)
+                self.assertEqual(committed.returncode,0,committed.stderr)
+                receipt=json.loads(committed.stdout)
+                self.assertFalse(receipt["replayed"])
+                self.assertEqual(receipt["receipt"]["abandonment"]["run_id"],score["run_id"])
+                self.assertGreater(receipt["receipt"]["abandonment"]["child_count"],0)
+                repeated=subprocess.run(finalize+["--acknowledge-unresolved"],capture_output=True,text=True,timeout=30)
+                self.assertEqual(repeated.returncode,0,repeated.stderr)
+                replay=json.loads(repeated.stdout)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(replay["receipt"],receipt["receipt"])
+                historical=subprocess.run(evaluate,capture_output=True,text=True,timeout=30)
+                self.assertEqual(historical.returncode,1)
+                self.assertEqual(json.loads(historical.stdout),score)
+                self.assertEqual(counts,before_finalize,"finalization/replay must not call the model")
+                self.assertEqual(counts["write"],24)
+                self.assertFalse(errors,errors)
             finally:
                 server.shutdown();thread.join(timeout=5)
 

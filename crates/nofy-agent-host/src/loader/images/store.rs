@@ -48,6 +48,16 @@ impl ImageStore {
             verified: Default::default(),
         })
     }
+    pub(in crate::loader) fn open_existing(root: &Path) -> Result<Self> {
+        let root = storage::retained_directory(root)?;
+        let trees = storage::retained_directory(&root.join("trees"))?;
+        storage::retained_directory(&root.join("objects"))?;
+        Ok(Self {
+            root,
+            trees,
+            verified: Default::default(),
+        })
+    }
     fn object(&self, digest: &str) -> PathBuf {
         self.root.join("objects").join(format!("{digest}.json"))
     }

@@ -93,6 +93,21 @@ enum Command {
         #[arg(long)]
         program: String,
     },
+    /// Explicitly seal a retained standalone case without starting its Host.
+    /// The original score is immutable; this does not settle uncertain effects.
+    CaseHostFinalize {
+        #[arg(long)]
+        profile_file: PathBuf,
+        /// Exact JSON score emitted by case-host-evaluate.
+        #[arg(long)]
+        score_file: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        acknowledge_unresolved: bool,
+    },
     /// Capture or sign deterministic runtime dependency images.
     Image {
         #[command(subcommand)]
@@ -228,8 +243,84 @@ async fn run_async(cli: Cli) -> std::result::Result<(), Box<dyn std::error::Erro
             )
             .await
         }
+        Some(Command::CaseHostFinalize {
+            profile_file,
+            score_file,
+            state_dir,
+            reason,
+            acknowledge_unresolved,
+        }) => {
+            finalize_locked_case(
+                profile_file,
+                score_file,
+                state_dir,
+                reason,
+                acknowledge_unresolved,
+            )
+            .await
+        }
         None => run_server(cli.serve).await,
     }
+}
+
+async fn finalize_locked_case(
+    profile_file: PathBuf,
+    score_file: PathBuf,
+    state_dir: PathBuf,
+    reason: String,
+    acknowledge_unresolved: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use nofy_agent_eval::{
+        CaseExecutionResult,
+        case_host::finalization::{FinalizeStandaloneCase, finalize_standalone_case},
+    };
+    use nofy_agent_runtime::system::content_digest;
+    use nofy_server::case_host::config::CaseHostFile;
+    use std::{io::Read, path::Path};
+    fn bounded(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+        let file = nofy_fs::path::open_no_follow_nonblocking(
+            std::fs::OpenOptions::new().read(true),
+            path,
+        )?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "finalization input must be a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "finalization input exceeds bound",
+            ));
+        }
+        Ok(bytes)
+    }
+    if !acknowledge_unresolved || reason.trim().is_empty() || reason.len() > 4096 {
+        return Err("case finalization requires --acknowledge-unresolved and reason".into());
+    }
+    let _guard = nofy_fs::private::verify_private_dir(&state_dir)?;
+    let state = state_dir.canonicalize()?;
+    let profile: CaseHostFile = serde_json::from_slice(&bounded(&profile_file, 4 * 1024 * 1024)?)?;
+    let score: CaseExecutionResult =
+        serde_json::from_slice(&bounded(&score_file, 16 * 1024 * 1024)?)?;
+    let evidence = score
+        .case_evidence
+        .clone()
+        .ok_or("standalone score lacks case evidence")?;
+    let request = FinalizeStandaloneCase {
+        evidence,
+        case_id: score.case_id.clone(),
+        expected_score_digest: content_digest(&score)?,
+        reason,
+        acknowledge_unresolved,
+    };
+    let provider = profile.into_provider(state.join("eval").join("case-hosts"))?;
+    let result = finalize_standalone_case(&state, &provider, request).await?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
 }
 
 async fn run_locked_case(

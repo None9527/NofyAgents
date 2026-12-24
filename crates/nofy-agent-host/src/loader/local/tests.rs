@@ -170,7 +170,7 @@ fn missing_environment_blocks_new_authority_not_receipts_and_inheritance_is_exac
     let mut module: ModuleDefinition = serde_json::from_value(json!({
         "reference":{"id":"local","version":"1"},"factory":FACTORY,"config":value}))
     .unwrap();
-    let admission = LoaderAdmission(loader);
+    let admission = LoaderAdmission::from_loader(&loader);
     let permit = admission.enter().unwrap();
     for kind in ["publication", "job"] {
         assert!(permit.validate(kind, &[&module]).is_err());

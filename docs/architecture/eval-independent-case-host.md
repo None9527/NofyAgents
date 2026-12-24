@@ -168,3 +168,72 @@ is delivered before helper housekeeping. Waiting/Failed/unknown or archived
 trials remain retained without implicit resume, cancellation or abandonment.
 Explicit operator finalization, with a separately durable lifecycle receipt,
 is a different operation and is not implemented by this scoring boundary.
+
+## Explicit retained-case disposition (operator-only)
+
+The default remains preserve. A frozen standalone case with an exact bound
+Waiting or Failed native job may be sealed only by an operator who has the
+original profile and exact score artifact and explicitly acknowledges unresolved
+effects. The ordinary runtime's recoverable Waiting/Failed semantics are not
+changed. The model, SDK authoring tools and promotion gate cannot initiate this
+administrative operation.
+
+For a disposable evaluation authority, save the original JSON output from
+`nofyd case-host-evaluate` as the score file. The retained score is not an
+enriched campaign row or a summary. A deliberate operator action is:
+
+```sh
+nofyd case-host-finalize \
+  --profile-file profile.json --score-file frozen-score.json \
+  --state-dir /absolute/retained-scoring-host \
+  --reason "operator closes this disposable trial; retain unresolved evidence" \
+  --acknowledge-unresolved
+```
+
+Finalization verifies the full score digest and its immutable admission, job
+submission and execution record binding. Missing or inconclusive evidence,
+a progressed native record, Closed/Cancelled/non-Waiting/non-Failed state,
+changed reason, or missing original authority metadata is refused, not repaired
+by starting a Host. The parent retains the original score lock and persists a
+no-replace finalization intent before invoking the original provider's native
+administrative authority. The stable command ID binds the score and requested
+reason. A crash or lost response after native command commit reuses that exact
+ID and checks the stored native Abandonment, submission, root/thread and reason.
+A separate immutable finalization receipt follows; repeating the same request
+returns the prior receipt. The score, metrics, verifier result, model usage and
+workspace history remain unchanged. The receipt is proof of explicit native
+thread sealing, **not** proof of payment reconciliation, child reservation
+settlement, external effect rollback, process exit or safe deletion. Nothing
+automatically advances to the next paid trial.
+
+### Retained administrative access
+
+The local independent provider currently binds its original placed SQLite
+runtime. It verifies the original private case-lock, manifest, seed identity,
+effective release receipt, workspace identity and retained Host path before
+opening the narrow Host administrative rail. No normal KernelHost or Loader
+startup, catalog import, credentials, source registry, model factory, tool
+execution, verifier, worker or process-session recovery is permitted. Other
+providers must implement the explicit retained administration port or fail
+closed; a native network-runtime binding is never silently reopened as SQLite.
+
+Existing placement metadata and protected-root registry are required, and the
+original exclusive native execution guard is held during the exact operation.
+The writable SQLite open checks the pre-existing admission and placement markers,
+logical/physical authority, native schema and placement guards, and initializes
+only the connection's temporary retention bookkeeping. It does not create
+a missing durable schema or marker or run normal schema backfill. The reference
+admission policy uses the same commit fence and artifact/image stores as normal
+Host execution without constructing the process-session manager. The original
+supervisor executes only the acknowledged native Abandon command under its
+lease; the administrative route bypasses registry restoration. Native
+abandonment and the finalization receipt are rechecked independently.
+
+The acceptance cases deliberately seal synthetic, disposable retained
+authorities only: a Waiting local-cap model/readonly-child case and a paused
+approval case. Verify the lost-native-response retry and exact immutable score,
+zero new model/tool calls, unchanged reserved native budget and no reading of
+an unrelated process-session record. A missing placement marker or missing
+retained Host must fail without reinitializing it. Cross-platform HTTP tests
+exercise the native operator rail without requiring Linux execution isolation;
+real leaf and CLI cases use local scripted providers, not paid models.

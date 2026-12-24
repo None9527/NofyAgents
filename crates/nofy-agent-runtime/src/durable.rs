@@ -98,20 +98,26 @@ impl SqliteStore {
         Self::open_with_clock(path, Arc::new(SystemClock))
     }
     pub fn open_with_clock(path: &Path, clock: Arc<dyn Clock>) -> Result<Self, Error> {
-        Self::open_inner(path, clock, None, None)
+        Self::open_inner(path, clock, None, None, false)
     }
     pub fn open_with_admission(
         path: &Path,
         admission: Arc<dyn crate::admission::CommitAdmission>,
     ) -> Result<Self, Error> {
-        Self::open_inner(path, Arc::new(SystemClock), Some(admission), None)
+        Self::open_inner(path, Arc::new(SystemClock), Some(admission), None, false)
     }
     pub fn open_placed(
         path: &Path,
         placement: Arc<dyn placement::SqlitePlacement>,
         admission: Option<Arc<dyn crate::admission::CommitAdmission>>,
     ) -> Result<Self, Error> {
-        Self::open_inner(path, Arc::new(SystemClock), admission, Some(placement))
+        Self::open_inner(
+            path,
+            Arc::new(SystemClock),
+            admission,
+            Some(placement),
+            false,
+        )
     }
     pub fn open_placed_with_clock(
         path: &Path,
@@ -119,13 +125,31 @@ impl SqliteStore {
         admission: Option<Arc<dyn crate::admission::CommitAdmission>>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, Error> {
-        Self::open_inner(path, clock, admission, Some(placement))
+        Self::open_inner(path, clock, admission, Some(placement), false)
     }
+    /// Reopen an already initialized writable placed authority without
+    /// creating schema, marker, placement triggers or backfilling history.
+    /// Used by the narrow retained administration rail, not normal startup.
+    pub fn open_existing_placed(
+        path: &Path,
+        placement: Arc<dyn placement::SqlitePlacement>,
+        admission: Arc<dyn crate::admission::CommitAdmission>,
+    ) -> Result<Self, Error> {
+        Self::open_inner(
+            path,
+            Arc::new(SystemClock),
+            Some(admission),
+            Some(placement),
+            true,
+        )
+    }
+
     fn open_inner(
         path: &Path,
         clock: Arc<dyn Clock>,
         admission: Option<Arc<dyn crate::admission::CommitAdmission>>,
         placement: Option<Arc<dyn placement::SqlitePlacement>>,
+        existing_only: bool,
     ) -> Result<Self, Error> {
         let _permit = admission.as_ref().map(|p| p.enter()).transpose()?;
         if !path.is_absolute() {
@@ -141,6 +165,14 @@ impl SqliteStore {
             .map_or_else(|| anchor.clone(), |p| p.path.clone());
         let writable = permit.as_ref().is_none_or(|p| p.writable);
         let create = permit.as_ref().is_none_or(|p| p.create);
+        if existing_only {
+            if create || !writable || !placement::managed(&effective)? {
+                return Err(db_error(
+                    "retained runtime storage is not an initialized writable placement",
+                ));
+            }
+            crate::admission::marker::check_required(&effective, admission.as_deref())?;
+        }
         if placement::managed(&effective)? && !effective.try_exists().map_err(db_error)? {
             return Err(db_error("sealed runtime database is missing"));
         }
@@ -157,7 +189,39 @@ impl SqliteStore {
         }
         crate::admission::marker::check_full(&effective, admission.as_deref())?;
         let mut connection = connect(&effective, writable, create)?;
-        if writable {
+        if existing_only {
+            let owner = placement
+                .as_ref()
+                .ok_or_else(|| db_error("missing retained placement"))?;
+            let versions = connection
+                .prepare("SELECT version FROM agent_runtime_schema")
+                .map_err(db_error)?
+                .query_map([], |r| r.get::<_, u32>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            if versions != [1]
+                || !matches!(placement::fence::state(&connection)?, Some((identity, true, None)) if identity == owner.authority())
+            {
+                return Err(db_error(
+                    "retained runtime placement identity or schema changed",
+                ));
+            }
+            placement::fence::owned_objects(&connection)?;
+            connection
+                .pragma_update(None, "synchronous", "FULL")
+                .map_err(db_error)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(db_error)?;
+            if retention::commit::needs_composition_backfill(&tx)? {
+                return Err(db_error(
+                    "retained runtime storage requires normal schema maintenance",
+                ));
+            }
+            retention::commit::initialize(&tx)?;
+            tx.commit().map_err(db_error)?;
+        } else if writable {
             connection
                 .pragma_update(None, "synchronous", "FULL")
                 .map_err(db_error)?;

@@ -259,6 +259,39 @@ impl Control {
         control.pointer()?;
         Ok(control)
     }
+    /// Open only existing initialized authority metadata; no lock files,
+    /// pointers, placement protections or authority identifiers are created.
+    pub(crate) fn open_retained(host_root: &Path, origin: &Path) -> Result<Self> {
+        let root = storage::retained_directory(&host_root.join("loader/runtime-history"))?;
+        let _lease = Self::file_lease(&root.join("data.lock"), false)?;
+        let authority: Authority =
+            serde_json::from_slice(&storage::read(&root.join("authority.json"), 32768)?)
+                .map_err(|_| unavailable())?;
+        if authority.protocol != PROTOCOL
+            || authority.identity != origin.to_string_lossy()
+            || authority.origin != origin
+            || !authority.authority.starts_with("nofy.kernel.history/")
+            || !digest(
+                authority
+                    .authority
+                    .trim_start_matches("nofy.kernel.history/"),
+            )
+        {
+            return Err(unavailable());
+        }
+        let control = Self {
+            root,
+            host_root: host_root.into(),
+            authority,
+            managed_sqlite_files: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let pointer = control.pointer()?;
+        if !pointer.initialized || pointer.pending.is_some() {
+            return Err(unavailable());
+        }
+        control.validate_existing_protection()?;
+        Ok(control)
+    }
     fn pointer(&self) -> Result<Pointer> {
         let pointer: Pointer =
             serde_json::from_slice(&storage::read(&self.root.join("active.json"), 65536)?)

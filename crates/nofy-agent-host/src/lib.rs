@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod extension;
 pub mod loader;
 pub mod native;
+pub mod retained_admin;
 mod runtime_backend;
 mod worker;
 pub use runtime_backend::RuntimeExecutionGuard;
@@ -176,7 +177,7 @@ impl KernelHostBuilder {
                     RuntimeSelection::Sqlite => {
                         let loader = loader::Loader::open(&directory)?;
                         let admission =
-                            Arc::new(loader::admission::LoaderAdmission(loader.clone()));
+                            Arc::new(loader::admission::LoaderAdmission::from_loader(&loader));
                         let history = Arc::new(loader::runtime_history::Control::open(
                             &loader.private_root,
                             &directory.join("runtime.sqlite"),
@@ -221,7 +222,7 @@ impl KernelHostBuilder {
             PreparedStorage::Ready(backend) => backend,
             #[cfg(feature = "network-runtime-storage")]
             PreparedStorage::Network { local, url } => {
-                let admission = Arc::new(loader::admission::LoaderAdmission(loader.clone()));
+                let admission = Arc::new(loader::admission::LoaderAdmission::from_loader(&loader));
                 RuntimeBackend::Network(
                     loader::network_runtime::NetworkOwner::open(
                         local,
@@ -244,7 +245,7 @@ impl KernelHostBuilder {
                 tokio::task::spawn_blocking(move || {
                     FileCatalogStore::open_with_admission(
                         loader.private_root.join("catalog.json"),
-                        Arc::new(loader::admission::LoaderAdmission(loader.clone())),
+                        Arc::new(loader::admission::LoaderAdmission::from_loader(&loader)),
                     )
                 })
                 .await

@@ -287,3 +287,141 @@ async fn abandoning_crashed_native_model_preserves_usage_and_seals_root_and_desc
 async fn host_after_reopen(path: &std::path::Path) -> KernelHost {
     host(path, Arc::new(AtomicUsize::new(0))).await
 }
+
+/// Cross-platform direct native operator rail: a real approval pause has
+/// not dispatched its HTTP effect. No helper, credential provider, model
+/// registry or worker is needed to reopen and seal that exact root.
+#[tokio::test]
+async fn retained_admin_reopens_existing_runtime_and_seals_only_exact_acknowledged_job() {
+    use nofy_agent_host::retained_admin::{RetainedRunBinding, RetainedRuntimeAdmin};
+    use nofy_agent_runtime::runtime_contract::{JobStatus, ManagedAction, RunCommand};
+    let effects = Arc::new(AtomicUsize::new(0));
+    let count = effects.clone();
+    let service = serve(Router::new().route(
+        "/service/execute",
+        route_post(move || {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"accepted":true}))
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = directory.path().join("state");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let host = unbound_host(&state, reads.clone()).await;
+    let state = host.state_dir().to_owned();
+    let server = serve(host.router()).await;
+    let document=serde_json::from_value(json!({"schema_version":1,"name":"retained-admin-tool","required_policies":[{"id":"approval","version":"1"}],"modules":[
+        {"reference":{"id":"service","version":"1"},"factory":"resource.http","config":{"base_url":format!("{}/service/",service.url),"methods":["POST"]}},
+        {"reference":{"id":"tools","version":"1"},"factory":"tool.http_connected","dependencies":{"connection":{"id":"service","version":"1"}},"config":{"contract":{"name":"effect"},"path":"execute","method":"POST"}},
+        {"reference":{"id":"approval","version":"1"},"factory":"policy.approval","config":{}}
+    ],"programs":{"execute":{"kind":"tool","definition":{"name":"effect-program","tool_packs":[{"id":"tools","version":"1"}]},"call":{"id":"one-effect","name":"effect","arguments":{}}}}})).unwrap();
+    let release = import(&server, &document).await;
+    post(&server,"/api/v1/runs",json!({"run_id":"admin-root","thread_id":"admin-thread","system":"retained-admin-tool","release":release,"program":"execute"})).await;
+    let stop = CancellationToken::new();
+    let child_stop = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(child_stop, 1).await.unwrap() });
+    assert_eq!(outcome(&server, "admin-root").await["status"], "paused");
+    stop.cancel();
+    worker.await.unwrap();
+    let store = host.store().unwrap();
+    let native = store.execution_job("admin-root").await.unwrap().unwrap();
+    let original = store.execution_record("admin-root").await.unwrap().unwrap();
+    assert_eq!(native.status, JobStatus::Waiting);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    let observed = RetainedRunBinding {
+        run_id: "admin-root".into(),
+        thread_id: "admin-thread".into(),
+        effective_release: release,
+        job_sequence: native.sequence,
+        submission_digest: native.digest,
+        execution_record_digest: content_digest(&original).unwrap(),
+        status: JobStatus::Waiting,
+    };
+    let action = ManagedAction {
+        run_id: "admin-root".into(),
+        command_id: "exact-operator-seal".into(),
+        command: RunCommand::Abandon {
+            reason: "synthetic paused approval, preserve evidence".into(),
+            acknowledge_unresolved: true,
+        },
+    };
+    let reads_before = reads.load(Ordering::SeqCst);
+    let sentinel = state.join("loader/process-sessions/admin-sentinel.json");
+    std::fs::write(&sentinel, b"never reopen a process-session manager").unwrap();
+    let admin = RetainedRuntimeAdmin::open_existing(&state).await.unwrap();
+    let mut wrong = observed.clone();
+    wrong.submission_digest = "wrong".into();
+    assert!(admin.abandon_exact(&wrong, action.clone()).await.is_err());
+    wrong = observed.clone();
+    wrong.execution_record_digest = "wrong".into();
+    assert!(admin.abandon_exact(&wrong, action.clone()).await.is_err());
+    let mut wrong_action = action.clone();
+    wrong_action.command = RunCommand::Resume;
+    assert!(admin.abandon_exact(&observed, wrong_action).await.is_err());
+    assert!(
+        admin
+            .queries()
+            .managed_action(&action.command_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let receipt = admin
+        .abandon_exact(&observed, action.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt.command_id, action.command_id);
+    assert_eq!(
+        admin
+            .queries()
+            .execution_job("admin-root")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Abandoned
+    );
+    drop(admin);
+    let admin = RetainedRuntimeAdmin::open_existing(&state).await.unwrap();
+    let replay = admin
+        .abandon_exact(&observed, action.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        content_digest(&receipt).unwrap(),
+        content_digest(&replay).unwrap()
+    );
+    let mut other = action;
+    other.command_id = "other-operator-seal".into();
+    assert!(admin.abandon_exact(&observed, other).await.is_err());
+    drop(admin);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.load(Ordering::SeqCst), reads_before);
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"never reopen a process-session manager"
+    );
+
+    // Missing placement protection must not be re-created by retained open.
+    let db = store.path().unwrap();
+    let mut marker_path = db.as_os_str().to_owned();
+    marker_path.push(".placement");
+    let marker = std::path::PathBuf::from(marker_path);
+    let saved = state.join("placement-marker-fixture");
+    std::fs::rename(&marker, &saved).unwrap();
+    let result = RetainedRuntimeAdmin::open_existing(&state).await;
+    assert!(result.is_err());
+    assert!(
+        !marker.exists(),
+        "admin path must not reseed placement protection"
+    );
+    std::fs::rename(saved, marker).unwrap();
+    let missing = state.join("absent-retained-host");
+    assert!(RetainedRuntimeAdmin::open_existing(&missing).await.is_err());
+    assert!(!missing.exists());
+}

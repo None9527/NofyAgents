@@ -64,7 +64,7 @@ fn resource_validation_and_inherited_authority_are_pure_and_exact() {
         config: valid,
         dependencies: Default::default(),
     };
-    let admission = admission::LoaderAdmission(loader);
+    let admission = admission::LoaderAdmission::from_loader(&loader);
     assert!(
         admission
             .permits_inherited(&[&module], "child", &[&module])

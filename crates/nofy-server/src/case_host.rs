@@ -351,8 +351,9 @@ fn read_receipt<T: serde::de::DeserializeOwned>(path: &Path) -> nofy_agent_eval:
             "case state receipt must be a regular file".into(),
         ));
     }
-    let file = nofy_fs::path::open_no_follow(std::fs::OpenOptions::new().read(true), path)
-        .map_err(io_err)?;
+    let file =
+        nofy_fs::path::open_no_follow_nonblocking(std::fs::OpenOptions::new().read(true), path)
+            .map_err(io_err)?;
     nofy_fs::private::verify_private_open_file(&file, path).map_err(io_err)?;
     let mut bytes = Vec::new();
     file.take(64 * 1024 + 1)
@@ -387,6 +388,91 @@ impl CaseHostProvider for IndependentCaseHostProvider {
             ));
         }
         Ok(())
+    }
+    async fn abandon_retained(
+        &self,
+        request: nofy_agent_eval::case_host::finalization::RetainedCaseAbandonment,
+    ) -> nofy_agent_eval::Result<nofy_agent_runtime::runtime_contract::Abandonment> {
+        let evidence = &request.admission.evidence;
+        self.validate_profile(&evidence.profile)?;
+        if !digest_valid(&evidence.authority)
+            || request.binding.run_id != evidence.run_id()
+            || request.binding.thread_id != evidence.thread_id()
+            || request.binding.effective_release != request.admission.effective_release
+            || request.action.run_id != evidence.run_id()
+        {
+            return Err(EvalError::Conflict(
+                "retained case request binding changed".into(),
+            ));
+        }
+        let root = self.root.clone();
+        let expected = request.admission.clone();
+        let leaf = self.blueprint.leaf_process.is_some();
+        let (host_root, _case_guard) =
+            tokio::task::spawn_blocking(move || -> nofy_agent_eval::Result<_> {
+                let root_guard = nofy_fs::private::verify_private_dir(&root).map_err(io_err)?;
+                let root = std::fs::canonicalize(root).map_err(io_err)?;
+                let path = root.join(&expected.evidence.authority);
+                let case_guard = nofy_fs::private::verify_private_dir(&path).map_err(io_err)?;
+                let lock_path = path.join("case.lock");
+                let lock = nofy_fs::path::open_no_follow(
+                    std::fs::OpenOptions::new().read(true).write(true),
+                    &lock_path,
+                )
+                .map_err(io_err)?;
+                nofy_fs::private::verify_private_open_file(&lock, &lock_path).map_err(io_err)?;
+                fs2::FileExt::try_lock_exclusive(&lock).map_err(io_err)?;
+                let manifest = read_receipt::<Manifest>(&path.join("case.json"))?
+                    .ok_or_else(|| EvalError::Conflict("retained case manifest missing".into()))?;
+                let workspace =
+                    expected
+                        .workspace
+                        .as_ref()
+                        .map(|(path, receipt)| WorkspaceBinding {
+                            path: path.clone(),
+                            receipt: receipt.clone(),
+                        });
+                if manifest.evidence != expected.evidence
+                    || manifest.deadline_unix_ms != expected.deadline_unix_ms
+                    || manifest.workspace != workspace
+                    || read_receipt::<String>(&path.join("seeded.json"))?.as_deref()
+                        != Some(expected.evidence.profile.as_str())
+                {
+                    return Err(EvalError::Conflict(
+                        "retained case manifest/setup identity changed".into(),
+                    ));
+                }
+                let effective = read_receipt::<EffectiveBinding>(&path.join("effective.json"))?;
+                match (leaf, effective) {
+                    (true, Some(effective))
+                        if effective.source == expected.evidence.release
+                            && effective.effective == expected.effective_release
+                            && effective.profile == expected.evidence.profile
+                            && workspace.as_ref() == Some(&effective.workspace) => {}
+                    (false, None) if expected.effective_release == expected.evidence.release => {}
+                    _ => {
+                        return Err(EvalError::Conflict(
+                            "retained effective release binding changed".into(),
+                        ));
+                    }
+                }
+                let host_root = path.join("host");
+                let host_guard =
+                    nofy_fs::private::verify_private_dir(&host_root).map_err(io_err)?;
+                Ok((host_root, (root_guard, case_guard, host_guard, lock)))
+            })
+            .await
+            .map_err(io_err)??;
+        // Never call setup.registry(), seed, ordinary CaseHostProvider::open,
+        // or ServerBuilder here. They may load capabilities or recover and
+        // cancel process sessions. Only the exact native command is admitted.
+        let admin =
+            nofy_agent_host::retained_admin::RetainedRuntimeAdmin::open_existing(&host_root)
+                .await?;
+        let result = admin
+            .abandon_exact(&request.binding, request.action)
+            .await?;
+        Ok(result)
     }
     async fn open(&self, request: CaseHostRequest) -> nofy_agent_eval::Result<CaseHostLease> {
         if self.blueprint.leaf_process.is_some() {
