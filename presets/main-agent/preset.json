@@ -326,7 +326,7 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "30765a0662d0f31a8544768643c4874473388b3dc9fc03e16d1c5bfe90d83a5f",
+        "digest": "811a67f26eec04322a8d527c7dc2950702d0196740e32335d8fa5497ad6b6875",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -334,7 +334,7 @@
         },
         "factories": {
           "artifact": "resource.artifact",
-          "connection": "resource.model_connection",
+          "connection": "resource.model_connection_v2",
           "model": "model.programmed",
           "protocol": "resource.model_protocol"
         },
@@ -351,11 +351,11 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       "provider-messages": {
         "bindings": {},
-        "digest": "ee94ce1772fe65bb9f23c6220b7d8a1cdbdf603f3c3f596b2953f8414bdb5d16",
+        "digest": "cd21a9c149604a8eb50dbc4d0e4ae77bd51a8ba48197150a308fe56a6b60720d",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -363,7 +363,7 @@
         },
         "factories": {
           "artifact": "resource.artifact",
-          "connection": "resource.model_connection",
+          "connection": "resource.model_connection_v2",
           "model": "model.programmed",
           "protocol": "resource.model_protocol"
         },
@@ -380,11 +380,11 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.1"
+        "version": "0.1.2"
       },
       "provider-responses": {
         "bindings": {},
-        "digest": "2d64f1bd8df584a40a6c696bf43df860797de1969d692904add0c2ce4ca37dc0",
+        "digest": "91f39cbe9b0926ef5cf31273561ad8275470dc8912384c72ea00aff4ab40ed26",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -392,7 +392,7 @@
         },
         "factories": {
           "artifact": "resource.artifact",
-          "connection": "resource.model_connection",
+          "connection": "resource.model_connection_v2",
           "model": "model.programmed",
           "protocol": "resource.model_protocol"
         },
@@ -409,7 +409,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.1"
+        "version": "0.1.2"
       },
       "resilience": {
         "bindings": {},
@@ -491,7 +491,7 @@
             }
           }
         },
-        "digest": "1cbe2618caf966d379da31af8866d8e5cfc72c8428fd5068a85d293d8d2672cd",
+        "digest": "c2c708d9f71b40df75989b9ffeda3dddea8cf064dc16555963d7772666bab4bd",
         "exports": {
           "compaction": "compaction",
           "compaction_fallback": "compaction_fallback",
@@ -503,7 +503,7 @@
           "vision_fallback": "vision-fallback"
         },
         "factories": {
-          "backup-connection": "resource.model_connection",
+          "backup-connection": "resource.model_connection_v2",
           "backup-model": "model.programmed",
           "compaction": "model.programmed",
           "compaction_fallback": "model.fallback",
@@ -591,7 +591,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.1.1"
       }
     },
     "modules": [

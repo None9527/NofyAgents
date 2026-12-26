@@ -187,7 +187,7 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(protocol["protocol"], "nofy.kernel");
     let presets = protocol["presets"].as_array().expect("presets array");
     assert!(
-        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.10",
+        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.11",
         "expected exactly one canonical main-agent preset in protocol metadata: {protocol}"
     );
     assert!(protocol["repositories"].is_array());

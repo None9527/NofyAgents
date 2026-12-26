@@ -314,10 +314,14 @@ impl Model for ProgrammedModel {
             let result = tokio::select! {
                 biased;
                 _ = task_cancel.cancelled() => Err(Error::Cancelled),
-                result = tokio::time::timeout(
-                    Duration::from_millis(connection.config.timeout_ms),
-                    timing::scope(attempt_timing, operation),
-                ) => result.unwrap_or_else(|_| Err(timeout_failure("deadline"))),
+                result = timing::scope(attempt_timing, async {
+                    if let Some(ms) = connection.lifecycle.total_ms {
+                        tokio::time::timeout(Duration::from_millis(ms), operation)
+                            .await.unwrap_or_else(|_| Err(timeout_failure("deadline")))
+                    } else {
+                        operation.await
+                    }
+                }) => result,
             };
             // An abandoned receiver or expired outer operation cannot release
             // admission while its blocking protocol step is still executing.
@@ -482,7 +486,13 @@ async fn execute(
                 return Err(failure("request_message_projection_limit"));
             }
             count_encoded(&projected, program.limits.max_input_bytes)?;
-            if program.native_codec == Some(crate::models::native::NativeCodec::MessagesV1) {
+            if matches!(
+                program.native_codec,
+                Some(
+                    crate::models::native::NativeCodec::MessagesV1
+                        | crate::models::native::NativeCodec::MessagesV2
+                )
+            ) {
                 crate::models::native::structured_request::apply_messages(
                     &mut exchange.body,
                     projected,
@@ -510,13 +520,24 @@ async fn execute(
         // not the API key itself. Do not infer provider account equivalence
         // from a credential reference when credentials have been rotated.
         let physical = if let Some(dispatch) = dispatch {
-            let route = nofy_agent_runtime::system::content_digest(&(
-                program,
-                model,
-                &connection.config,
-                connection.credentials.identity(),
-                &exchange.path,
-            ))?;
+            let route = if connection.resilient {
+                nofy_agent_runtime::system::content_digest(&(
+                    program,
+                    model,
+                    &connection.config,
+                    connection.lifecycle,
+                    connection.credentials.identity(),
+                    &exchange.path,
+                ))?
+            } else {
+                nofy_agent_runtime::system::content_digest(&(
+                    program,
+                    model,
+                    &connection.config,
+                    connection.credentials.identity(),
+                    &exchange.path,
+                ))?
+            };
             let request_digest = format!("{:x}", Sha256::digest(&body));
             Some((dispatch, route, request_digest))
         } else {
@@ -554,9 +575,23 @@ async fn execute(
             }
         }
         discarded.dispatched = calls;
-        let response = timing::wait(Phase::Headers, request.send())
-            .await
-            .map_err(|_| transport_failure("transport"))?;
+        let response = timing::wait(Phase::Headers, async {
+            let sent = if let Some(ms) = connection.lifecycle.headers_ms {
+                tokio::time::timeout(Duration::from_millis(ms), request.send())
+                    .await
+                    .map_err(|_| timeout_failure("headers_deadline"))?
+            } else {
+                request.send().await
+            };
+            sent.map_err(|error| {
+                if connection.resilient && error.is_connect() {
+                    transport_failure("connect")
+                } else {
+                    transport_failure("transport")
+                }
+            })
+        })
+        .await?;
         timing::server_timing(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -577,7 +612,8 @@ async fn execute(
                         .max_response_bytes
                         .saturating_sub(total_bytes),
                 ),
-                connection.config.idle_timeout_ms,
+                connection.lifecycle.first_body_ms,
+                connection.lifecycle.idle_ms,
             )
             .await
             {
@@ -611,13 +647,24 @@ async fn execute(
         while let Some(chunk) = timing::wait(
             body_phase,
             tokio::time::timeout(
-                Duration::from_millis(connection.config.idle_timeout_ms),
+                Duration::from_millis(if matches!(body_phase, Phase::FirstBody) {
+                    connection.lifecycle.first_body_ms
+                } else {
+                    connection.lifecycle.idle_ms
+                }),
                 bytes.next(),
             ),
         )
         .await
-        .map_err(|_| timeout_failure("idle_deadline"))?
-        {
+        .map_err(|_| {
+            timeout_failure(
+                if connection.resilient && matches!(body_phase, Phase::FirstBody) {
+                    "first_body_deadline"
+                } else {
+                    "idle_deadline"
+                },
+            )
+        })? {
             let chunk = chunk.map_err(|_| transport_failure("response_transport"))?;
             body_phase = Phase::Stream;
             total_bytes = total_bytes

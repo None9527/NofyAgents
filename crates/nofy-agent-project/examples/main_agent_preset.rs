@@ -543,16 +543,24 @@ fn connection_schema() -> Value {
                 "description": "Explicit opt-in to allow private/link-local (RFC1918/LAN) endpoints and proxies; disabled by default to enforce SSRF protection."
             },
             "timeout_ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 600000,
-                "description": "Total HTTP request timeout in milliseconds."
+                "type": "integer", "minimum": 1, "maximum": 86400000,
+                "description": "Optional total model-operation deadline in milliseconds. Omit for no total deadline."
+            },
+            "connect_timeout_ms": {
+                "type": "integer", "minimum": 1, "maximum": 86400000,
+                "description": "Connection establishment timeout (default 15000 ms)."
+            },
+            "headers_timeout_ms": {
+                "type": "integer", "minimum": 1, "maximum": 86400000,
+                "description": "Request send and response-header deadline (default 300000 ms)."
+            },
+            "first_body_timeout_ms": {
+                "type": "integer", "minimum": 1, "maximum": 86400000,
+                "description": "First response bytes timeout; defaults to the stream idle timeout."
             },
             "idle_timeout_ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 600000,
-                "description": "Stream idle timeout in milliseconds."
+                "type": "integer", "minimum": 1, "maximum": 86400000,
+                "description": "Network read idle timeout (default 300000 ms). Valid keepalive bytes count as transport activity."
             },
             "max_concurrency": {
                 "type": "integer",

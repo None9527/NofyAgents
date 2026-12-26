@@ -1,16 +1,16 @@
 //! One protocol resource, one explicit connection resource, one model binding.
 mod schema;
 mod source;
-use crate::models::{
-    connection::Connection,
-    driver::ProgrammedModel,
-    execution::{Binding, Executor, Trusted},
-    invalid,
-};
 pub use crate::models::{
     connection::{Config as ConnectionConfig, EndpointLimits, HeaderCredential, Tls},
     native::NativeCodec,
     program::{Limits as ProtocolLimits, Protocol},
+};
+use crate::models::{
+    connection::{Connection, Lifecycle},
+    driver::ProgrammedModel,
+    execution::{Binding, Executor, Trusted},
+    invalid,
 };
 use nofy_agent_runtime::{
     Error, credentials::CredentialProvider, registry::*, system::content_digest,
@@ -86,21 +86,35 @@ impl ModuleFactory for ProtocolFactory {
 }
 pub struct ConnectionFactory {
     credentials: Arc<dyn CredentialProvider>,
+    resilient: bool,
 }
 impl ConnectionFactory {
     pub fn new(credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
         if credentials.identity().trim().is_empty() || credentials.identity().len() > 4096 {
             return Err(invalid("invalid model credential authority"));
         }
-        Ok(Self { credentials })
+        Ok(Self {
+            credentials,
+            resilient: false,
+        })
+    }
+    /// New long-lived model connection; frozen V1 declarations still use new().
+    pub fn resilient(credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
+        let mut factory = Self::new(credentials)?;
+        factory.resilient = true;
+        Ok(factory)
     }
 }
 impl ModuleFactory for ConnectionFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         descriptor(
-            "resource.model_connection",
+            if self.resilient {
+                "resource.model_connection_v2"
+            } else {
+                "resource.model_connection"
+            },
             ModuleKind::Resource,
-            schema::connection(),
+            schema::connection(self.resilient),
             BTreeMap::new(),
         )
     }
@@ -113,12 +127,37 @@ impl ModuleFactory for ConnectionFactory {
             &self.descriptor().config_schema,
             config,
         )?;
-        let config: ConnectionConfig = serde_json::from_value(config.clone())
+        let mut legacy = config.clone();
+        if self.resilient {
+            let properties = legacy.as_object_mut().expect("validated connection config");
+            for key in [
+                "connect_timeout_ms",
+                "headers_timeout_ms",
+                "first_body_timeout_ms",
+            ] {
+                properties.remove(key);
+            }
+        }
+        let decoded: ConnectionConfig = serde_json::from_value(legacy)
             .map_err(|_| invalid("invalid model connection declaration"))?;
-        let connection = Connection::new(config, self.credentials.clone())?;
-        let identity = content_digest(&(&connection.config, self.credentials.identity()))?;
+        let connection = if self.resilient {
+            let lifecycle = Lifecycle::resilient(config);
+            Connection::with_lifecycle(decoded, self.credentials.clone(), lifecycle, true)?
+        } else {
+            Connection::new(decoded, self.credentials.clone())?
+        };
+        let identity = if self.resilient {
+            content_digest(&(
+                &connection.config,
+                connection.lifecycle,
+                self.credentials.identity(),
+            ))?
+        } else {
+            content_digest(&(&connection.config, self.credentials.identity()))?
+        };
+        let version = if self.resilient { "v2" } else { "v1" };
         Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
-            format!("model-connection-v1:{identity}"),
+            format!("model-connection-{version}:{identity}"),
             Arc::new(connection),
         )?)))
     }

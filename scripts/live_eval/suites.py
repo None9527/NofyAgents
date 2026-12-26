@@ -4024,7 +4024,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 for mod in allow_doc.get("modules") or []:
                     if (
                         isinstance(mod, dict)
-                        and str(mod.get("factory") or "") == "resource.model_connection"
+                        and str(mod.get("factory") or "") in {"resource.model_connection", "resource.model_connection_v2"}
                     ):
                         cfg = mod.get("config") or {}
                         if isinstance(cfg, dict):

@@ -12,11 +12,17 @@ pub(crate) struct MessagesStream {
     state: Value,
     meter: Meter,
     cap: usize,
+    unnamed_errors: bool,
 }
 impl MessagesStream {
-    pub(crate) fn new(state: Value, cap: usize) -> Result<Self> {
+    pub(crate) fn new(state: Value, cap: usize, unnamed_errors: bool) -> Result<Self> {
         let meter = Meter::new(&state, cap)?;
-        Ok(Self { state, meter, cap })
+        Ok(Self {
+            state,
+            meter,
+            cap,
+            unnamed_errors,
+        })
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -34,6 +40,12 @@ impl MessagesStream {
             .as_str()
             .or_else(|| field(frame, "event").as_str())
             .ok_or_else(|| failure("event_contract"))?;
+        // Some compatible gateways return an unnamed error frame after HTTP 200.
+        let kind = if self.unnamed_errors && kind.is_empty() && !field(&data, "error").is_null() {
+            "error"
+        } else {
+            kind
+        };
         let meter = &mut self.meter;
         let state = object(&mut self.state)?;
         let mut deltas = Vec::new();
@@ -334,7 +346,13 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     #[test]
     fn native_provider_failure_and_cancel_preserve_boundary() {
-        let codec = NativeCodec::MessagesV1;
+        let codec = NativeCodec::MessagesV2;
+        let frozen = protocol(None).source.replace(
+            "    if kind == \"\" && data.error != () { kind = \"error\"; }\n",
+            "",
+        );
+        assert!(NativeCodec::MessagesV1.validates_control(&frozen));
+        assert!(!NativeCodec::MessagesV2.validates_control(&frozen));
         let old = Compiled::new(Arc::new(protocol(None))).unwrap();
         let new = Compiled::new(Arc::new(protocol(Some(codec)))).unwrap();
         let cap = 4 * 1024 * 1024;
@@ -352,6 +370,20 @@ mod tests {
                 panic!("expected structured model failure")
             };
             assert_eq!(failure.code.as_deref(), Some("overloaded_error"));
+            assert_eq!(failure.category, "provider");
+        }
+        let unnamed = json!({"event":"","data":json!({"error":{"message":"provider waiting expired"}}).to_string()});
+        for evaluator in [&old, &new] {
+            let result = evaluator.evaluate(
+                json!({"phase":"event","state":start(),"frame":unnamed}),
+                0,
+                cap,
+                cancel.clone(),
+            );
+            let Err(nofy_agent_runtime::Error::ModelFailure(failure)) = result else {
+                panic!("unnamed error must be a provider failure")
+            };
+            assert_eq!(failure.code.as_deref(), Some("stream_error"));
             assert_eq!(failure.category, "provider");
         }
         let state = new.begin_stream(start(), cap).unwrap();
@@ -389,7 +421,7 @@ mod tests {
     #[test]
     fn messages_native_reduces_exact_native_blocks_and_lexical_repair() {
         let previous = Compiled::new(Arc::new(protocol(None))).unwrap();
-        let native = Compiled::new(Arc::new(protocol(Some(NativeCodec::MessagesV1)))).unwrap();
+        let native = Compiled::new(Arc::new(protocol(Some(NativeCodec::MessagesV2)))).unwrap();
         let cap = 4 * 1024 * 1024;
         let cancel = CancellationToken::new();
         let frames = [
@@ -436,7 +468,7 @@ mod tests {
             frame(json!({"type":"message_stop"})),
         ];
         let mut state = start();
-        let mut stream = MessagesStream::new(state.clone(), cap).unwrap();
+        let mut stream = MessagesStream::new(state.clone(), cap, true).unwrap();
         for f in frames {
             let input = json!({"phase":"event","state":state,"frame":f});
             let old = previous

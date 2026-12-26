@@ -67,6 +67,11 @@ pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegist
         Arc::new(
             nofy_agent_executors::models::declarative::ConnectionFactory::new(credentials.clone())?,
         ),
+        Arc::new(
+            nofy_agent_executors::models::declarative::ConnectionFactory::resilient(
+                credentials.clone(),
+            )?,
+        ),
         Arc::new(nofy_agent_executors::models::declarative::ProgrammedModelFactory::default()),
         Arc::new(nofy_agent_runtime::model::image_fallback::ImageFallbackFactory),
         Arc::new(nofy_agent_runtime::model::image_fallback::ContextFallbackFactory),

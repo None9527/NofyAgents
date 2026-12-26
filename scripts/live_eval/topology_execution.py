@@ -26,7 +26,7 @@ LEAF_FACTORIES = {"policy.approval", "prompt.static", "policy.on_tools", "bindin
                   "tool.process", "resource.process_sandbox", "resource.artifact",
                   "resource.directory", "context.rules", "resource.process_local",
                   "policy.tool_scope", "resource.budget", "governance.budget",
-                  "resource.model_connection", "model.programmed", "resource.model_protocol",
+                  "resource.model_connection", "resource.model_connection_v2", "model.programmed", "resource.model_protocol",
                   "prompt.document"}
 RESULT_LIMIT = 16 * 1024 * 1024
 
@@ -86,7 +86,7 @@ def local_provider(snapshot, plan):
             raise ValueError("synthetic execution requires the frozen leaf coding registry")
         if any(program.get("document", {}).get("modules") for program in doc["programs"].values()):
             raise ValueError("unexpected inline fixture module")
-        connections = [m["config"] for m in modules if m["factory"] == "resource.model_connection"]
+        connections = [m["config"] for m in modules if m["factory"] in {"resource.model_connection", "resource.model_connection_v2"}]
         if len(connections) != 1 or connections[0].get("header_credentials") != {}:
             raise ValueError("synthetic execution requires one credential-free model connection")
         url = connections[0]["base_url"]
@@ -131,7 +131,7 @@ def live_provider(snapshot, plan, *, base_url, model):
             raise ValueError("live execution requires the frozen leaf coding registry")
         if any(program.get("document", {}).get("modules") for program in doc["programs"].values()):
             raise ValueError("unexpected inline fixture module")
-        connections = [m for m in modules if m["factory"] == "resource.model_connection"]
+        connections = [m for m in modules if m["factory"] in {"resource.model_connection", "resource.model_connection_v2"}]
         models = [m for m in modules if m["factory"] == "model.programmed"]
         protocols = [m for m in modules if m["factory"] == "resource.model_protocol"]
         if len(connections) != 1 or len(models) != 1 or len(protocols) != 1:

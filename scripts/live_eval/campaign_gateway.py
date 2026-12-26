@@ -289,7 +289,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                          "Content-Type": "application/json", "Accept-Encoding": "identity",
                          "Accept": "text/event-stream" if streaming else "application/json"})
             try:
-                response = self.server.opener.open(request, timeout=150)
+                response = self.server.opener.open(request, timeout=300)
             except urllib.error.HTTPError as exc:
                 status_code = exc.code
                 # Retain bounded private operator diagnosis, not raw prompts,

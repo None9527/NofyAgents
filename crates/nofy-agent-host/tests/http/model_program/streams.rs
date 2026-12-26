@@ -247,7 +247,7 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
             protocol_cfg["request_message_projection"] = json!(true);
             protocol_cfg["native_codec"] = json!(match profile {
                 "responses" => "responses_v1",
-                "messages" => "messages_v1",
+                "messages" => "messages_v2",
                 _ => "chat_completions_v1",
             });
         }

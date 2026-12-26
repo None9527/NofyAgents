@@ -16,7 +16,7 @@ fn opaque_valid(message: &Value, codec: super::NativeCodec) -> bool {
                 && value.is_object()
                 && field(value, "type").is_string()
         }
-        super::NativeCodec::MessagesV1 => {
+        super::NativeCodec::MessagesV1 | super::NativeCodec::MessagesV2 => {
             field(message, "provider").as_str() == Some("anthropic.messages/v1")
                 && value.as_object().is_some_and(|m| m.len() == 2)
                 && field(value, "role").as_str() == Some("assistant")
@@ -305,7 +305,7 @@ mod tests {
                 include_str!("../../../../../modules/models/responses/common.rhai"),
                 include_str!("../../../../../modules/models/responses/responses.rhai"),
             ),
-            NativeCodec::MessagesV1 => (
+            NativeCodec::MessagesV2 => (
                 include_str!("../../../../../modules/models/messages/common.rhai"),
                 include_str!("../../../../../modules/models/messages/messages.rhai"),
             ),
@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn responses_and_messages_project_all_batches_into_exact_legacy_wire_request() {
         let cap = 4 * 1024 * 1024;
-        for codec in [NativeCodec::ResponsesV1, NativeCodec::MessagesV1] {
+        for codec in [NativeCodec::ResponsesV1, NativeCodec::MessagesV2] {
             let old = program(codec, false);
             let new = program(codec, true);
             let opaque = if codec == NativeCodec::ResponsesV1 {
@@ -382,7 +382,7 @@ mod tests {
                     .value;
                 projected.extend(suffix.as_array().unwrap().iter().cloned());
                 let mut body = field(&initial, "body").clone();
-                if codec == NativeCodec::MessagesV1 {
+                if codec == NativeCodec::MessagesV2 {
                     apply_messages(&mut body, projected, &settings, cap).unwrap();
                 } else {
                     body.as_object_mut()

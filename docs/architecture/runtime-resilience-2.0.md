@@ -237,3 +237,25 @@ M1/M2/M3是同一个阶段的依赖门，不另开平行 feature branch，不堆
 
 这些是既有架构的精化，而非增加独立状态引擎。按 M1 → M2 → M3 的原阶段推进；
 provider 恢复能力全部以可信 route 声明及实际协议验证为准，不按供应商品牌名猜测。
+
+## M1 施工记录（2026-12-27）
+
+首次实施：保留原 resource.model_connection、ConnectionConfig 和 V1 路由摘要的冻结语义；
+同一 ConnectionFactory/driver 实现新增版本化 resource.model_connection_v2，主线新版本
+main-agent@0.3.11、模型协议和 supply 包切到 V2。V2 默认无绝对期限；连接、响应 header（含发送）、
+首 body 和流 idle 分开，显式 timeout_ms 仍作为绝对 operation deadline。连接默认 15s，
+header 与 stream idle 默认 300s，首 body 默认同 stream idle。正常网络心跳可保持传输，
+不产生语义事件；不改变旧 SDK ConnectionConfig 的 Rust struct literal。
+已载入的 V1 发布继续使用原 120s/30s 默认与原账本身份。
+
+Messages 未命名 error 的 Native/Rhai 路径由新精确控制源 MessagesV2 修复；
+V1 仍使用旧的精确源码 hash 和原行为。版本化控制源校验不是可忽略的测试。
+Eval 显式 case timeout 范围扩大到 24h，仍是明确取消策略；API wait/轮询不是 case deadline。
+真实 Eval helper 不再默认写入 120s/60s，总请求期限不与评测 observer 绑死；
+campaign gateway socket idle 提升至 300s，尚需按真实 provider 路径进一步验证。
+
+迄今 executor 37 unit + 37 model profiles + 12 model transport = 86 通过，1 个长墙钟测试
+单独在 WSL user service 中运行（950s 合法 SSE 心跳后完成，无外部 API 请求）。
+项目生成源与 module sync 通过。完整 Host、Eval、SDK/Python 仍在运行，不提前宣布 M1 完成。
+首次 Python 测试 1 个失败来自未导出共享 CARGO_TARGET_DIR 的执行环境，不视作代码失败，
+完整门禁在同一构建目录重新运行。M2 尚未启用未知账务续跑。

@@ -12,6 +12,7 @@ pub enum NativeCodec {
     ChatCompletionsV1,
     ResponsesV1,
     MessagesV1,
+    MessagesV2,
 }
 impl NativeCodec {
     pub(crate) fn history(
@@ -40,6 +41,10 @@ impl NativeCodec {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "9233cfbfd297414c5b7a00a2b3479d2e04c36e96bb90543c3fa5a93296e1bc7b"
             }
+            Self::MessagesV2 => {
+                format!("{:x}", Sha256::digest(source.as_bytes()))
+                    == "116a61a26427df29cccbe7678339e85a755235f8aa88ed668ad6ffdecf775ca4"
+            }
             Self::ResponsesV1 => {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "eef5ce5ac27f6b4ac28064c6ddcc0b9c0ff845cefdf2ad5ffc8ccaca28a2fe70"
@@ -65,7 +70,9 @@ impl NativeStream {
     ) -> Result<Self, nofy_agent_runtime::Error> {
         Ok(match codec {
             NativeCodec::ChatCompletionsV1 => Self::Chat(chat::ChatStream::new(state, cap)?),
-            NativeCodec::MessagesV1 => Self::Messages(messages::MessagesStream::new(state, cap)?),
+            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => Self::Messages(
+                messages::MessagesStream::new(state, cap, codec == NativeCodec::MessagesV2)?,
+            ),
             NativeCodec::ResponsesV1 => {
                 Self::Responses(responses::ResponsesStream::new(state, cap)?)
             }

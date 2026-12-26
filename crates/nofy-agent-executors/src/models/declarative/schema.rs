@@ -10,7 +10,7 @@ pub(super) fn protocol() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","entries"],"properties":{
                 "kind":{"const":"artifact"},"entries":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},"settings_schema":{"type":["string","null"],"minLength":1,"maxLength":256}}}
         ]},
-        "native_codec":{"enum":["chat_completions_v1","responses_v1","messages_v1"]},
+        "native_codec":{"enum":["chat_completions_v1","responses_v1","messages_v1","messages_v2"]},
         "native_epoch":{"type":"boolean"},
         "request_message_projection":{"type":"boolean"},
         "stream_retained_keys":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},
@@ -26,11 +26,11 @@ pub(super) fn protocol() -> Value {
         }}
     }})
 }
-pub(super) fn connection() -> Value {
+pub(super) fn connection(resilient: bool) -> Value {
     let reference = json!({"type":"string","pattern":"^[A-Za-z0-9_]{1,128}$"});
     let headers = json!({"type":"object","maxProperties":64,"propertyNames":{"maxLength":256},
         "additionalProperties":{"type":"string","maxLength":8192}});
-    json!({"type":"object","additionalProperties":false,"required":["base_url","models"],"properties":{
+    let mut schema = json!({"type":"object","additionalProperties":false,"required":["base_url","models"],"properties":{
         "base_url":{"type":"string","minLength":1,"maxLength":4096},
         "models":{"type":"array","minItems":1,"maxItems":1024,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},
         "headers":headers,"query":headers,
@@ -50,5 +50,20 @@ pub(super) fn connection() -> Value {
                 "max_input_tokens":integer(1,u64::MAX/8),"max_output_tokens":integer(1,u64::MAX/8)
             }
         }}
-    }})
+    }});
+    if resilient {
+        let properties = schema["properties"]
+            .as_object_mut()
+            .expect("connection properties");
+        for key in [
+            "timeout_ms",
+            "idle_timeout_ms",
+            "connect_timeout_ms",
+            "headers_timeout_ms",
+            "first_body_timeout_ms",
+        ] {
+            properties.insert(key.into(), integer(1, 86_400_000));
+        }
+    }
+    schema
 }

@@ -352,12 +352,12 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert_eq!(index["presets"].as_array().unwrap().len(), 1);
     assert_eq!(
         index["default"],
-        json!({"id":"main-agent","version":"0.3.10"})
+        json!({"id":"main-agent","version":"0.3.11"})
     );
     assert!(registry.get("omni", Some("0.1.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.2.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.0"), None).is_err());
-    let canonical = registry.get("main-agent", Some("0.3.10"), None).unwrap();
+    let canonical = registry.get("main-agent", Some("0.3.11"), None).unwrap();
     let declaration = canonical.json(&canonical.declaration).unwrap();
     assert_eq!(
         declaration["system"]["programs"].as_object().unwrap().len(),
@@ -368,7 +368,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "main-agent"
     );
     let mut source = registry
-        .get("main-agent", Some("0.3.10"), Some("assistant"))
+        .get("main-agent", Some("0.3.11"), Some("assistant"))
         .unwrap();
     nofy_agent_project::repository::verify_package_sources(&source).unwrap();
     source.settings_json = Some(
@@ -539,7 +539,7 @@ fn fresh_omni_preset() -> Source {
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("main-agent", Some("0.3.10"), Some("assistant"))
+        .get("main-agent", Some("0.3.11"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {

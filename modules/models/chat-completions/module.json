@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-chat-completions",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Frozen Chat Completions protocol and model adapter; connection and secret references supplied explicitly.",
   "parameters_schema": {
     "type": "object",
@@ -139,12 +139,27 @@
               "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 600000
+                "maximum": 86400000
               },
               "idle_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 600000
+                "maximum": 86400000
+              },
+              "connect_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
+              },
+              "headers_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
+              },
+              "first_body_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
               },
               "max_concurrency": {
                 "type": "integer",
@@ -233,7 +248,7 @@
           "reference": {
             "$module": "connection"
           },
-          "factory": "resource.model_connection",
+          "factory": "resource.model_connection_v2",
           "config": {
             "$parameter": "/connection"
           }

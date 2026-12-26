@@ -140,6 +140,7 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
 fn event(state, frame) {
     let data = json_parse(frame.data);
     let kind = data.type ?? frame.event;
+    if kind == "" && data.error != () { kind = "error"; }
     let deltas = [];
     if frame.event == "json" {
         if data.error != () { reject("provider_error", "Messages provider returned an error"); }

@@ -97,8 +97,45 @@ pub struct Config {
     #[serde(default)]
     pub endpoint_limits: BTreeMap<String, EndpointLimits>,
 }
+/// Resolved once at construction. V1 retains its historical identity and deadlines.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct Lifecycle {
+    pub total_ms: Option<u64>,
+    pub connect_ms: u64,
+    pub headers_ms: Option<u64>,
+    pub first_body_ms: u64,
+    pub idle_ms: u64,
+}
+impl Lifecycle {
+    fn legacy(config: &Config) -> Self {
+        Self {
+            total_ms: Some(config.timeout_ms),
+            connect_ms: (CONNECT_TIMEOUT.as_millis() as u64).min(config.timeout_ms),
+            headers_ms: None,
+            first_body_ms: config.idle_timeout_ms,
+            idle_ms: config.idle_timeout_ms,
+        }
+    }
+    pub(crate) fn resilient(raw: &serde_json::Value) -> Self {
+        let duration = |key: &str, default| {
+            raw.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(default)
+        };
+        let idle_ms = duration("idle_timeout_ms", 300_000);
+        Self {
+            total_ms: raw.get("timeout_ms").and_then(serde_json::Value::as_u64),
+            connect_ms: duration("connect_timeout_ms", CONNECT_TIMEOUT.as_millis() as u64),
+            headers_ms: Some(duration("headers_timeout_ms", 300_000)),
+            first_body_ms: duration("first_body_timeout_ms", idle_ms),
+            idle_ms,
+        }
+    }
+}
 pub(crate) struct Connection {
     pub config: Config,
+    pub lifecycle: Lifecycle,
+    pub resilient: bool,
     pub base: Url,
     proxy: Option<Url>,
     pub credentials: Arc<dyn CredentialProvider>,
@@ -135,9 +172,15 @@ fn header(name: &str) -> Result<HeaderName, Error> {
     Ok(name)
 }
 impl Connection {
-    pub fn new(
+    pub fn new(config: Config, credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
+        let lifecycle = Lifecycle::legacy(&config);
+        Self::with_lifecycle(config, credentials, lifecycle, false)
+    }
+    pub(crate) fn with_lifecycle(
         mut config: Config,
         credentials: Arc<dyn CredentialProvider>,
+        lifecycle: Lifecycle,
+        resilient: bool,
     ) -> Result<Self, Error> {
         let base =
             Url::parse(&config.base_url).map_err(|_| invalid("invalid model connection URL"))?;
@@ -174,8 +217,19 @@ impl Connection {
                 .iter()
                 .any(|(k, v)| k.is_empty() || k.len() > 256 || v.len() > 8192)
             || !(1..=32).contains(&config.max_concurrency)
-            || !(1..=600000).contains(&config.timeout_ms)
-            || !(1..=600000).contains(&config.idle_timeout_ms)
+            || (!resilient
+                && (!(1..=600000).contains(&config.timeout_ms)
+                    || !(1..=600000).contains(&config.idle_timeout_ms)))
+            || [
+                Some(lifecycle.connect_ms),
+                lifecycle.headers_ms,
+                Some(lifecycle.first_body_ms),
+                Some(lifecycle.idle_ms),
+                lifecycle.total_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|ms| !(1..=86_400_000).contains(&ms))
         {
             return Err(invalid("invalid model connection limits"));
         }
@@ -268,6 +322,8 @@ impl Connection {
         Ok(Self {
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
             config,
+            lifecycle,
+            resilient,
             base,
             proxy,
             credentials,
@@ -312,16 +368,23 @@ impl Connection {
     }
     fn build_client(
         config: &Config,
+        lifecycle: Lifecycle,
+        resilient: bool,
         base: &Url,
         proxy: Option<&Url>,
         identity_pem: Option<&str>,
     ) -> Result<Client, Error> {
-        let total_timeout = Duration::from_millis(config.timeout_ms);
         let options = ClientOptions {
             base,
             allow_private_networks: config.allow_private_networks,
-            timeout: Some(total_timeout),
-            connect_timeout: CONNECT_TIMEOUT.min(total_timeout),
+            // The legacy contract keeps the old HTTP timeout. V2 uses a single
+            // optional outer deadline and per-phase network waits.
+            timeout: if resilient {
+                None
+            } else {
+                lifecycle.total_ms.map(Duration::from_millis)
+            },
+            connect_timeout: Duration::from_millis(lifecycle.connect_ms),
             pool_idle_timeout: POOL_IDLE_TIMEOUT,
             pool_max_idle_per_host: Some(config.max_concurrency),
             // Runtime owns explicit dispatches; no invisible HTTP-layer retry.
@@ -371,10 +434,19 @@ impl Connection {
                 }
             }
             let config = self.config.clone();
+            let lifecycle = self.lifecycle;
+            let resilient = self.resilient;
             let base = self.base.clone();
             let proxy = self.proxy.clone();
             let client = tokio::task::spawn_blocking(move || {
-                Self::build_client(&config, &base, proxy.as_ref(), Some(&identity))
+                Self::build_client(
+                    &config,
+                    lifecycle,
+                    resilient,
+                    &base,
+                    proxy.as_ref(),
+                    Some(&identity),
+                )
             })
             .await
             .map_err(|_| failure("http_client"))??;
@@ -385,10 +457,12 @@ impl Connection {
         self.client
             .get_or_try_init(|| async {
                 let config = self.config.clone();
+                let lifecycle = self.lifecycle;
+                let resilient = self.resilient;
                 let base = self.base.clone();
                 let proxy = self.proxy.clone();
                 tokio::task::spawn_blocking(move || {
-                    Self::build_client(&config, &base, proxy.as_ref(), None)
+                    Self::build_client(&config, lifecycle, resilient, &base, proxy.as_ref(), None)
                 })
                 .await
                 .map_err(|_| failure("http_client"))?

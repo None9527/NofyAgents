@@ -382,6 +382,7 @@ impl Protocol {
             && [
                 crate::models::native::NativeCodec::ResponsesV1,
                 crate::models::native::NativeCodec::MessagesV1,
+                crate::models::native::NativeCodec::MessagesV2,
             ]
             .iter()
             .any(|codec| codec.validates_control(&self.source))

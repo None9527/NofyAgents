@@ -18,6 +18,8 @@ pub const STDERR_TAIL_MAX_BYTES: usize = 2048;
 pub const MAX_CASES_PER_SUITE: usize = 256;
 pub const MAX_WAIT_MS: u64 = 30_000;
 pub const DEFAULT_CASE_TIMEOUT_MS: u64 = 60_000;
+/// Explicit evaluation case deadline, independent from transport and API polling.
+pub const MAX_CASE_TIMEOUT_MS: u64 = 86_400_000;
 pub const DEFAULT_VERIFIER_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_VERIFIER_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_VERIFIER_ENV_BYTES: usize = 16 * 1024;
@@ -479,10 +481,10 @@ impl EvalCaseSpec {
             verifier.validate()?;
         }
         if let Some(timeout_ms) = self.timeout_ms
-            && !(100..=600_000).contains(&timeout_ms)
+            && !(100..=MAX_CASE_TIMEOUT_MS).contains(&timeout_ms)
         {
             return Err(EvalError::Invalid(
-                "case timeout_ms must be 100..=600000".into(),
+                "case timeout_ms must be 100..=86400000".into(),
             ));
         }
         Ok(())
@@ -735,10 +737,10 @@ impl EvalRunRequest {
         self.thresholds.validate()?;
         validate_case_suite(&self.cases, true)?;
         if let Some(timeout_ms) = self.case_timeout_ms
-            && !(100..=600_000).contains(&timeout_ms)
+            && !(100..=MAX_CASE_TIMEOUT_MS).contains(&timeout_ms)
         {
             return Err(EvalError::Invalid(
-                "case_timeout_ms must be 100..=600000".into(),
+                "case_timeout_ms must be 100..=86400000".into(),
             ));
         }
         Ok(())

@@ -115,8 +115,6 @@ def build_main_agent_settings(
         "base_url": norm_url,
         "models": [model],
         "max_concurrency": max(1, min(32, int(max_concurrency))),
-        "timeout_ms": 120000,
-        "idle_timeout_ms": 60000,
     }
     if endpoint_limits is not None:
         if set(endpoint_limits) != {"max_input_tokens", "max_output_tokens"} or any(

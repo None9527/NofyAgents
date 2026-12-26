@@ -103,6 +103,44 @@ async fn invoke(
         "huge" => Response::builder()
             .body(Body::from(format!("data: {}", "x".repeat(4096))))
             .unwrap(),
+        "slow_headers" => {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Json(final_wire).into_response()
+        }
+        "slow_first_body" => {
+            let body = futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", final_wire)))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body))
+                .unwrap()
+        }
+        "heartbeats" | "long_heartbeats" => {
+            let (count, gap) = if scenario == "long_heartbeats" {
+                (19, Duration::from_secs(50))
+            } else {
+                (8, Duration::from_millis(40))
+            };
+            let heartbeats = futures::stream::unfold(0, move |index| async move {
+                if index >= count {
+                    return None;
+                }
+                tokio::time::sleep(gap).await;
+                Some((
+                    Ok::<_, Infallible>(Bytes::from_static(b": keep-alive\n\n")),
+                    index + 1,
+                ))
+            });
+            let final_frame = futures::stream::once(async move {
+                Ok::<_, Infallible>(Bytes::from(format!("data: {}\n\n", final_wire)))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(heartbeats.chain(final_frame)))
+                .unwrap()
+        }
         "pending" => Response::builder()
             .header("content-type", "text/event-stream")
             .body(Body::from_stream(PendingBody {
@@ -174,13 +212,20 @@ fn build(url: &str, authority: Arc<Authority>, limits: Value) -> Arc<dyn Model> 
     build_config(connection(url), authority, limits)
 }
 fn build_config(config: Value, authority: Arc<Authority>, limits: Value) -> Arc<dyn Model> {
+    build_with_factory(config, ConnectionFactory::new(authority).unwrap(), limits)
+}
+fn build_resilient(config: Value, authority: Arc<Authority>, limits: Value) -> Arc<dyn Model> {
+    build_with_factory(
+        config,
+        ConnectionFactory::resilient(authority).unwrap(),
+        limits,
+    )
+}
+fn build_with_factory(config: Value, factory: ConnectionFactory, limits: Value) -> Arc<dyn Model> {
     let protocol = ProtocolFactory::trusted()
         .build(&program(limits), &BTreeMap::new())
         .unwrap();
-    let connection = ConnectionFactory::new(authority)
-        .unwrap()
-        .build(&config, &BTreeMap::new())
-        .unwrap();
+    let connection = factory.build(&config, &BTreeMap::new()).unwrap();
     match ProgrammedModelFactory::default()
         .build(
             &json!({"model":"wire"}),
@@ -196,6 +241,89 @@ fn build_config(config: Value, authority: Arc<Authority>, limits: Value) -> Arc<
     }
 }
 
+#[tokio::test]
+async fn resilient_lifecycle_separates_phase_limits_from_optional_total_deadline() {
+    let wire = server().await;
+    let creds = authority();
+    let mut config = connection(&wire.url);
+    config["headers_timeout_ms"] = json!(100);
+    config["first_body_timeout_ms"] = json!(100);
+    config["idle_timeout_ms"] = json!(100);
+    let model = build_resilient(config.clone(), creds.clone(), json!({}));
+    let started = std::time::Instant::now();
+    model
+        .complete(
+            request(json!({"scenario":"heartbeats"})),
+            &RunContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() > Duration::from_millis(200));
+    for (scenario, expected) in [
+        ("slow_headers", "headers_deadline"),
+        ("slow_first_body", "first_body_deadline"),
+        ("pending", "idle_deadline"),
+    ] {
+        assert_eq!(
+            code(
+                model
+                    .complete(
+                        request(json!({"scenario":scenario})),
+                        &RunContext::default()
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            expected
+        );
+    }
+    // Explicit deadline on V2 remains an absolute bound across activity.
+    config["timeout_ms"] = json!(180);
+    let model = build_resilient(config, creds.clone(), json!({}));
+    assert_eq!(
+        code(
+            model
+                .complete(
+                    request(json!({"scenario":"heartbeats"})),
+                    &RunContext::default()
+                )
+                .await
+                .unwrap_err()
+        ),
+        "deadline"
+    );
+    // Frozen V1 still honors the historical absolute deadline.
+    let mut legacy = connection(&wire.url);
+    legacy["timeout_ms"] = json!(180);
+    legacy["idle_timeout_ms"] = json!(100);
+    let model = build_config(legacy, creds, json!({}));
+    let result = model
+        .complete(
+            request(json!({"scenario":"heartbeats"})),
+            &RunContext::default(),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "V1 must not acquire the new no-total default"
+    );
+}
+#[tokio::test]
+#[ignore = "real 950-second wall-clock transport acceptance; run explicitly"]
+async fn resilient_real_long_queue_heartbeats_exceed_legacy_deadline() {
+    let wire = server().await;
+    let model = build_resilient(connection(&wire.url), authority(), json!({}));
+    let started = std::time::Instant::now();
+    model
+        .complete(
+            request(json!({"scenario":"long_heartbeats"})),
+            &RunContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(900));
+    assert_eq!(wire.observed.requests.lock().unwrap().len(), 1);
+}
 #[tokio::test]
 async fn idle_deadline_input_caps_and_unavailable_credentials_are_enforced() {
     let server = server().await;

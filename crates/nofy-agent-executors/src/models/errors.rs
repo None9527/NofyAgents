@@ -38,6 +38,7 @@ pub(crate) async fn http_failure(
     session: &Session,
     state: Value,
     cap: usize,
+    first_body_ms: u64,
     idle_ms: u64,
 ) -> HttpFailureOutcome {
     let status = response.status();
@@ -56,7 +57,14 @@ pub(crate) async fn http_failure(
         };
         let chunk = match crate::transport::timing::wait(
             phase,
-            tokio::time::timeout(Duration::from_millis(idle_ms), response.chunk()),
+            tokio::time::timeout(
+                Duration::from_millis(if body.is_empty() {
+                    first_body_ms
+                } else {
+                    idle_ms
+                }),
+                response.chunk(),
+            ),
         )
         .await
         {

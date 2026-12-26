@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-supply",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Declarative multi-model LLM supply layer: ordered failover (same-gateway or cross-provider), purpose/predicate routing (vision, structured output, compaction, subagent), and optional image/context overflow fallbacks.",
   "parameters_schema": {
     "type": "object",
@@ -164,12 +164,27 @@
               "timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 600000
+                "maximum": 86400000
               },
               "idle_timeout_ms": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 600000
+                "maximum": 86400000
+              },
+              "connect_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
+              },
+              "headers_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
+              },
+              "first_body_timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400000
               },
               "max_concurrency": {
                 "type": "integer",
@@ -667,7 +682,7 @@
           "reference": {
             "$module": "backup-connection"
           },
-          "factory": "resource.model_connection",
+          "factory": "resource.model_connection_v2",
           "config": {
             "$parameter": "/backup_connection"
           }
