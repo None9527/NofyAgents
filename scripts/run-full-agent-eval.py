@@ -388,11 +388,14 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--nofyd-bin", required=True, type=Path)
     parser.add_argument("--nofy-bin", required=True, type=Path)
-    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus"], required=True)
+    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus", "real-longitudinal"], required=True)
     parser.add_argument("--request-limit",type=int,default=REQUEST_LIMIT,help="Explicit operator campaign ceiling")
     parser.add_argument("--recovery-author-state",type=Path,help="Private prior author Host state for the exact v3 continuation")
     parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
     parser.add_argument("--reference-root",type=Path)
+    parser.add_argument("--ci-logs",type=Path)
+    parser.add_argument("--native-preflight",type=Path)
+    parser.add_argument("--memory-preflight",type=Path)
     parser.add_argument("--codec-profile",type=Path)
     parser.add_argument("--segmented-profile",type=Path)
     args = parser.parse_args(argv)
@@ -400,6 +403,8 @@ def main(argv=None):
         parser.error("L11 v3 requires exact retained author state")
     if args.phase=="l10-evidence-context" and not args.observe_context:
         parser.error("L10 requires per-admission actual provider context receipts")
+    if args.phase=="real-longitudinal" and not all((args.reference_root,args.ci_logs,args.native_preflight,args.memory_preflight)):
+        parser.error("real-longitudinal requires explicit frozen references, CI evidence and both preflight reports")
     os.umask(0o077)
     args.state_dir = args.state_dir.resolve()
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -409,6 +414,9 @@ def main(argv=None):
         gateway.assert_open()
         if args.phase == "pilot":
             return run_pilot(args, gateway)
+        if args.phase == "real-longitudinal":
+            from live_eval.real_longitudinal_runner import run_real_longitudinal
+            return run_real_longitudinal(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,task_result=task_result)
         if args.phase == "real-corpus":
             if not all((args.reference_root,args.codec_profile,args.segmented_profile)):
                 raise ValueError("real-corpus requires explicit frozen source and measurement paths")
