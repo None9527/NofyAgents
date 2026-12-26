@@ -191,62 +191,167 @@ fn ambiguous_retryable_failure(
     (physical.ambiguous_transport || (resilient && physical.unknown > 0))
         && matches!(result, Err(Error::ModelFailure(failure)) if failure.retryable)
 }
-fn planned_successor(
-    failure: &ModelFailure,
-    retry: &ModelRetryPolicy,
-    attempt: u32,
-) -> Option<crate::model::physical::SuccessorPermit> {
-    let next = attempt.checked_add(1)?;
-    if !failure.retryable
-        || next >= retry.max_attempts
-        || failure
-            .retry_after_ms
-            .is_some_and(|delay| delay > retry.max_delay_ms)
-    {
-        return None;
-    }
-    let backoff = retry
-        .base_delay_ms
-        .saturating_mul(1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX));
-    let delay = failure
-        .retry_after_ms
-        .unwrap_or(backoff)
-        .min(retry.max_delay_ms);
-    Some(crate::model::physical::SuccessorPermit {
-        attempt: next,
-        retry_at_ms: now_ms().saturating_add(delay),
-    })
+struct RetryPlanner<'a> {
+    context: &'a RunContext,
+    recovery: Option<&'a ModelRecovery>,
+    operation: &'a str,
+    fingerprint: &'a str,
+    generation: u32,
+    retry: ModelRetryPolicy,
+    window: Option<ModelRecoveryWindow>,
 }
-async fn await_successor<F, Fut>(
-    context: &RunContext,
-    permit: crate::model::physical::SuccessorPermit,
-    attempt: u32,
-    retry: &ModelRetryPolicy,
-    emit: &mut F,
-) -> Result<(), Error>
-where
-    F: FnMut(ModelDelta) -> Fut,
-    Fut: Future<Output = Result<(), Error>>,
-{
-    if attempt.checked_add(1) != Some(permit.attempt) || permit.attempt >= retry.max_attempts {
-        return Err(Error::Checkpoint(
-            "retired model successor no longer matches retry authority".into(),
-        ));
+impl RetryPlanner<'_> {
+    async fn deadline(&self, open: bool) -> Result<Option<u64>, Error> {
+        let Some(policy) = &self.window else {
+            return Ok(None);
+        };
+        let recovery = self.recovery.ok_or_else(|| {
+            Error::Composition("windowed retry requires durable model recovery".into())
+        })?;
+        recovery
+            .window_deadline(
+                self.context,
+                self.operation,
+                self.fingerprint,
+                self.generation,
+                policy,
+                now_ms(),
+                open,
+            )
+            .await
     }
-    let delay = permit.retry_at_ms.saturating_sub(now_ms());
-    if delay > retry.max_delay_ms {
-        // A wall clock rollback must not silently shorten a persisted wait.
-        return Err(Error::GovernancePaused(
-            json!({"kind":"retry_clock_unresolved","retry_at_ms":permit.retry_at_ms}),
-        ));
+    async fn already_claimed(&self, attempt: u32) -> Result<bool, Error> {
+        let Some(recovery) = self.recovery else {
+            return Ok(false);
+        };
+        let ticket = recovery.evidence_ticket(
+            self.context,
+            self.operation,
+            self.fingerprint,
+            self.generation,
+            attempt,
+        )?;
+        Ok(!recovery
+            .physical_journal(ticket)?
+            .receipts()
+            .await?
+            .is_empty())
     }
-    tokio::select! {biased;
-        _ = context.cancel.cancelled() => return Err(runtime::cancellation(context)),
-        result = emit(ModelDelta::Status {name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":retry.max_attempts,"delay_ms":delay,"accounting_deferred":true})}) => result?,
+    async fn before_attempt(&self, attempt: u32) -> Result<(), Error> {
+        if attempt > 0
+            && self.window.is_some()
+            && !self.already_claimed(attempt).await?
+            && let Some(deadline) = self.deadline(false).await?
+            && now_ms() >= deadline
+        {
+            return Err(Error::GovernancePaused(
+                json!({"kind":"model_recovery_window_elapsed","deadline_ms":deadline}),
+            ));
+        }
+        Ok(())
     }
-    tokio::select! {biased;
-        _ = context.cancel.cancelled() => Err(runtime::cancellation(context)),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => Ok(()),
+    async fn planned(
+        &self,
+        failure: &ModelFailure,
+        attempt: u32,
+    ) -> Result<Option<crate::model::physical::SuccessorPermit>, Error> {
+        let Some(next) = attempt.checked_add(1) else {
+            return Ok(None);
+        };
+        if !failure.retryable || next >= self.retry.max_attempts {
+            return Ok(None);
+        }
+        if self.window.is_none()
+            && failure
+                .retry_after_ms
+                .is_some_and(|delay| delay > self.retry.max_delay_ms)
+        {
+            return Ok(None);
+        }
+        let deadline = self.deadline(true).await?;
+        let backoff = self
+            .retry
+            .base_delay_ms
+            .saturating_mul(1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX))
+            .min(self.retry.max_delay_ms);
+        let computed = if self.window.is_some() {
+            // Deterministic per-operation jitter; never extend the declared
+            // backoff cap or skip the provider's actual Retry-After.
+            let seed = self.fingerprint.bytes().fold(u64::from(attempt), |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(b))
+            });
+            backoff
+                .saturating_add(seed % (1 + backoff / 4))
+                .min(self.retry.max_delay_ms)
+        } else {
+            backoff
+        };
+        let delay = failure.retry_after_ms.unwrap_or(computed);
+        let retry_at_ms = now_ms().saturating_add(delay);
+        if deadline.is_some_and(|deadline| retry_at_ms >= deadline) {
+            return Ok(None);
+        }
+        Ok(Some(crate::model::physical::SuccessorPermit {
+            attempt: next,
+            retry_at_ms,
+            recovery_deadline_ms: deadline,
+        }))
+    }
+    async fn wait<F, Fut>(
+        &self,
+        permit: crate::model::physical::SuccessorPermit,
+        attempt: u32,
+        emit: &mut F,
+        accounting_deferred: bool,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(ModelDelta) -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        if attempt.checked_add(1) != Some(permit.attempt)
+            || permit.attempt >= self.retry.max_attempts
+        {
+            return Err(Error::Checkpoint(
+                "retired model successor no longer matches retry authority".into(),
+            ));
+        }
+        if self.window.is_some() {
+            if self.already_claimed(permit.attempt).await? {
+                return Ok(());
+            }
+            let deadline = self
+                .deadline(false)
+                .await?
+                .ok_or_else(|| Error::Checkpoint("model recovery episode missing".into()))?;
+            if permit.recovery_deadline_ms != Some(deadline) {
+                return Err(Error::Checkpoint("model recovery deadline changed".into()));
+            }
+            if now_ms() >= deadline || permit.retry_at_ms >= deadline {
+                return Err(Error::GovernancePaused(
+                    json!({"kind":"model_recovery_window_elapsed","deadline_ms":deadline}),
+                ));
+            }
+        } else if permit.recovery_deadline_ms.is_some() {
+            return Err(Error::Checkpoint(
+                "windowed successor lost installed recovery authority".into(),
+            ));
+        }
+        let delay = permit.retry_at_ms.saturating_sub(now_ms());
+        if self.window.is_none() && delay > self.retry.max_delay_ms {
+            return Err(Error::GovernancePaused(
+                json!({"kind":"retry_clock_unresolved","retry_at_ms":permit.retry_at_ms}),
+            ));
+        }
+        let maximum = (self.retry.max_attempts != u32::MAX).then_some(self.retry.max_attempts);
+        tokio::select! {biased;
+            _=self.context.cancel.cancelled()=>return Err(runtime::cancellation(self.context)),
+            result=emit(ModelDelta::Status{name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":maximum,"delay_ms":delay,"accounting_deferred":accounting_deferred,"recovery_deadline_ms":permit.recovery_deadline_ms})})=>result?,
+        }
+        tokio::select! {biased;
+            _=self.context.cancel.cancelled()=>Err(runtime::cancellation(self.context)),
+            _= tokio::time::sleep(std::time::Duration::from_millis(delay))=>Ok(()),
+        }?;
+        self.before_attempt(permit.attempt).await
     }
 }
 /// Classify a validated semantic outcome independently of unresolved usage.
@@ -425,9 +530,28 @@ where
         }
         None => 0,
     };
+    let window = if model.supports_deferred_accounting() {
+        control.recovery_window.clone()
+    } else {
+        None
+    };
+    let mut retry = control.retry.clone();
+    if window.is_none() {
+        retry.max_attempts = retry.max_attempts.min(5);
+    }
+    let planner = RetryPlanner {
+        context,
+        recovery: recovery.as_deref(),
+        operation: operation_id,
+        fingerprint: &fingerprint,
+        generation,
+        retry,
+        window,
+    };
     let mut actual_input = 0u64;
     let mut actual_output = 0u64;
-    for attempt in 0..control.retry.max_attempts {
+    for attempt in 0..planner.retry.max_attempts {
+        planner.before_attempt(attempt).await?;
         // Keep generation zero wire-compatible with existing budget receipts.
         let operation = if generation == 0 {
             serde_json::to_string(&(operation_id, attempt))
@@ -506,7 +630,7 @@ where
                     .prepare_orphan_deferral(
                         &original,
                         &receipts,
-                        planned_successor(&failure, &control.retry, attempt),
+                        planner.planned(&failure, attempt).await?,
                     )
                     .await?;
                 let intent = journal
@@ -515,7 +639,7 @@ where
                     .ok_or_else(|| Error::Checkpoint("orphaned retirement missing".into()))?;
                 runtime::defer_orphaned_accounting(context, &intent).await?;
                 if let Some(permit) = intent.successor {
-                    await_successor(context, permit, attempt, &control.retry, &mut emit).await?;
+                    planner.wait(permit, attempt, &mut emit, true).await?;
                     continue;
                 }
                 return Err(Error::GovernancePaused(
@@ -681,9 +805,19 @@ where
                         code: Some("lost_native_response".into()),
                         details: Value::Null,
                     };
+                        let mut failure = failure;
+                        let retry_at_ms = if planner.window.is_some() {
+                            let permit = planner.planned(&failure, attempt).await?;
+                            if permit.is_none() {
+                                failure.retryable = false;
+                            }
+                            permit.map_or_else(now_ms, |permit| permit.retry_at_ms)
+                        } else {
+                            now_ms()
+                        };
                         let outcome = CachedModel::Failed {
                             failure,
-                            retry_at_ms: now_ms(),
+                            retry_at_ms,
                             failure_usage,
                             partial_usage: None,
                             accounting: if calls == 0 {
@@ -741,8 +875,7 @@ where
                         // The old reservation stays charged/reserved; we release
                         // all local occupancy before waiting or fresh admission.
                         drop(held);
-                        await_successor(context, permit, attempt, &control.retry, &mut emit)
-                            .await?;
+                        planner.wait(permit, attempt, &mut emit, true).await?;
                         continue;
                     }
                     let generation_only = match evidence.physical_journal()? {
@@ -850,7 +983,7 @@ where
                                     &reservations,
                                     sent,
                                     &physical_receipts,
-                                    planned_successor(failure, &control.retry, attempt),
+                                    planner.planned(failure, attempt).await?,
                                 )
                                 .await?;
                             runtime::defer_model_accounting(&held, &proof).await?;
@@ -858,14 +991,7 @@ where
                             generation_only = journal.regeneration_authorized().await?;
                             if let Some(permit) = journal.deferred_successor().await? {
                                 drop(held);
-                                await_successor(
-                                    context,
-                                    permit,
-                                    attempt,
-                                    &control.retry,
-                                    &mut emit,
-                                )
-                                .await?;
+                                planner.wait(permit, attempt, &mut emit, true).await?;
                                 continue;
                             }
                         }
@@ -1110,17 +1236,28 @@ where
                                     details: Value::Null,
                                 },
                             };
-                            let backoff = control.retry.base_delay_ms.saturating_mul(
-                                1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX),
-                            );
-                            let delay = failure
-                                .retry_after_ms
-                                .unwrap_or(backoff)
-                                .min(control.retry.max_delay_ms);
+                            let mut failure = failure;
+                            let retry_at_ms = if planner.window.is_some() {
+                                let permit = planner.planned(&failure, attempt).await?;
+                                if permit.is_none() {
+                                    failure.retryable = false;
+                                }
+                                permit.map_or_else(now_ms, |permit| permit.retry_at_ms)
+                            } else {
+                                let backoff = planner.retry.base_delay_ms.saturating_mul(
+                                    1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX),
+                                );
+                                now_ms().saturating_add(
+                                    failure
+                                        .retry_after_ms
+                                        .unwrap_or(backoff)
+                                        .min(planner.retry.max_delay_ms),
+                                )
+                            };
                             (
                                 CachedModel::Failed {
                                     failure,
-                                    retry_at_ms: now_ms().saturating_add(delay),
+                                    retry_at_ms,
                                     accounting: failure_accounting.into(),
                                     failure_usage,
                                     partial_usage,
@@ -1236,10 +1373,11 @@ where
                 )
                 .await?;
                 if !failure.retryable
-                    || attempt + 1 >= control.retry.max_attempts
-                    || failure
-                        .retry_after_ms
-                        .is_some_and(|delay| delay > control.retry.max_delay_ms)
+                    || attempt + 1 >= planner.retry.max_attempts
+                    || (planner.window.is_none()
+                        && failure
+                            .retry_after_ms
+                            .is_some_and(|delay| delay > planner.retry.max_delay_ms))
                 {
                     if let Some(journal) = &recovery {
                         journal
@@ -1248,12 +1386,30 @@ where
                     }
                     return Err(Error::ModelFailure(failure));
                 }
+                if planner.window.is_some() {
+                    let deadline = planner.deadline(false).await?.ok_or_else(|| {
+                        Error::Checkpoint("model recovery episode missing".into())
+                    })?;
+                    planner
+                        .wait(
+                            crate::model::physical::SuccessorPermit {
+                                attempt: attempt + 1,
+                                retry_at_ms,
+                                recovery_deadline_ms: Some(deadline),
+                            },
+                            attempt,
+                            &mut emit,
+                            false,
+                        )
+                        .await?;
+                    continue;
+                }
                 let delay = retry_at_ms
                     .saturating_sub(now_ms())
-                    .min(control.retry.max_delay_ms);
+                    .min(planner.retry.max_delay_ms);
                 let retry_cancelled = tokio::select! { biased;
                     _ = context.cancel.cancelled() => true,
-                    result = emit(ModelDelta::Status { name: "governance_retry".into(), data: json!({"attempt":attempt+2,"maximum":control.retry.max_attempts,"delay_ms":delay}) }) => {
+                    result = emit(ModelDelta::Status { name: "governance_retry".into(), data: json!({"attempt":attempt+2,"maximum":planner.retry.max_attempts,"delay_ms":delay}) }) => {
                         result?;
                         false
                     }

@@ -281,6 +281,17 @@ impl KernelHostBuilder {
         registry.register_factory(Arc::new(
             nofy_agent_runtime::governance::declarative::ConnectedBudgetFactory,
         ))?;
+        registry.register_factory(Arc::new(
+            nofy_agent_runtime::governance::declarative::WindowBudgetResourceFactory::new(
+                Arc::new(runtime.clone()),
+                "nofy.kernel.budget",
+                nofy_agent_runtime::governance::BudgetLimits::default(),
+                nofy_agent_runtime::governance::ModelRecoveryWindow::default(),
+            )?,
+        ))?;
+        registry.register_factory(Arc::new(
+            nofy_agent_runtime::governance::declarative::ConnectedWindowBudgetFactory,
+        ))?;
         loader.register(&mut registry)?;
 
         let bootstrap = BootstrapContext::new(

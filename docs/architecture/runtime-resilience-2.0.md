@@ -476,3 +476,21 @@ Native V2 完整物理 claim 覆盖且仍有 unknown usage 时，成功、停止
 晚到的原始权威回执仅更新原账实际 usage，不能覆盖封存结果或生成新 retry ticket。
 取消不等待账务完成，不重放外部请求。无完整物理覆盖的 V2 情况保守暂停，不假造支出。
 原已提供 retryable failure 的 successor 路径不变，V1 冻结。普通已分类成功不增加写入路径。
+
+
+### M2：V2 recovery episode，不是模型/任务轮次数上限
+
+保留旧 resource.budget / governance.budget 及 ModelRetryPolicy 的冻结 identity 和显式限制。
+新 Host 安装 windowed budget resource/profile，默认 recovery episode 在第一次真实重试失败才启动，
+窗口 300s，500ms 有界指数退避到 30s，稳定 jitter；正常模型思考的耗时、任务步数与子 Agent
+不属于这个窗口。无计量模式的 V2 同样使用窗口或已有显式旧策略，不设用户新参数。
+独立 operation/generation 的 recovery episode 通过 CAS 记录实际开始时间、截止时间及 last_seen，
+重启不续期。Successor permit 绑定该截止与 not-before；provider Retry-After 超出截止则不发新请求；
+已发送并留下凭证的候选可重放或恢复，不能因时间过期丢弃已确认结果。
+所有后继物理调用必须重新进入同 task-tree 账本；旧 profile 或可选显式 retry cap 取交集，
+不能绕过任何预算/权限/效果证据，legacy V1 固定次数仍原样。旧 ticket 物理 attempt 不再使用固定 5
+作为存储格式约束；V1 执行权限仍有上限，V2 由恢复窗口约束，u32 只是身份表示极限。
+
+定向示例：连续七次纯生成失败后第八次成功，原七笔 unknown 独立保留；硬请求上限 6 精确拒绝第七次；
+Retry-After 超过整个窗口只产生首个物理请求；重开窗口保持相同截止且回拨拒绝。
+新 Main Agent 包的默认选择需要在单独 package/version gate 中完成，不能改写原 Release。

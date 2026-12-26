@@ -15,6 +15,7 @@ pub(crate) struct BudgetControl {
     pub entries: Vec<BudgetEntry>,
     pub aliases: std::collections::BTreeMap<String, String>,
     pub retry: ModelRetryPolicy,
+    pub recovery_window: Option<ModelRecoveryWindow>,
     pub expired: Arc<AtomicBool>,
     pub depth: u32,
 }
@@ -50,7 +51,7 @@ pub(crate) async fn prepare(
         .cloned()
         .unwrap_or_else(|| BudgetControl {
             retry: ModelRetryPolicy {
-                max_attempts: 5,
+                max_attempts: u32::MAX,
                 base_delay_ms: 0,
                 max_delay_ms: 60_000,
             },
@@ -129,6 +130,14 @@ pub(crate) async fn prepare(
             continue;
         }
         control.entries.push(BudgetEntry { store, spec });
+        if let Some(window) = &profile.recovery_window {
+            control.recovery_window = Some(
+                control
+                    .recovery_window
+                    .as_ref()
+                    .map_or_else(|| window.clone(), |existing| existing.intersect(window)),
+            );
+        }
         control.retry.max_attempts = control.retry.max_attempts.min(profile.retry.max_attempts);
         control.retry.base_delay_ms = control.retry.base_delay_ms.max(profile.retry.base_delay_ms);
         control.retry.max_delay_ms = control.retry.max_delay_ms.min(profile.retry.max_delay_ms);

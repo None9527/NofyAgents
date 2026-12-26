@@ -149,3 +149,125 @@ impl ModuleFactory for ConnectedBudgetFactory {
         )))
     }
 }
+
+pub struct WindowBudgetResourceFactory {
+    store: Arc<dyn BudgetStore>,
+    authority: String,
+    ceilings: BudgetLimits,
+    window: ModelRecoveryWindow,
+    revision: String,
+}
+impl WindowBudgetResourceFactory {
+    pub fn new(
+        store: Arc<dyn BudgetStore>,
+        authority: &str,
+        ceilings: BudgetLimits,
+        window: ModelRecoveryWindow,
+    ) -> Result<Self, Error> {
+        let installed = InstalledBudget::install_named_window(
+            store.clone(),
+            ceilings.clone(),
+            authority,
+            "budget-resource-window-v2",
+            window.clone(),
+        )?;
+        Ok(Self {
+            store,
+            authority: authority.into(),
+            ceilings,
+            window,
+            revision: format!("2:{}", installed.identity),
+        })
+    }
+}
+impl ModuleFactory for WindowBudgetResourceFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            factory: "resource.budget_window".into(),
+            revision: self.revision.clone(),
+            kind: ModuleKind::Resource,
+            config_schema: json!({"type":"object","additionalProperties":false}),
+            input_schema: None,
+            output_schema: None,
+            dependencies: Default::default(),
+            required_capabilities: Default::default(),
+        }
+    }
+    fn build(
+        &self,
+        _: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, Error> {
+        Err(Error::Composition(
+            "resource.budget_window requires module build context".into(),
+        ))
+    }
+    fn build_with_context(
+        &self,
+        _: &Value,
+        _: &BTreeMap<String, ModuleInstance>,
+        context: &ModuleBuildContext<'_>,
+    ) -> Result<ModuleInstance, Error> {
+        let name =
+            crate::system::content_digest(&(&self.authority, &context.definition().reference))?;
+        let resource = Arc::new(InstalledBudget::install_named_window(
+            self.store.clone(),
+            self.ceilings.clone(),
+            &name,
+            "budget-resource-window-v2",
+            self.window.clone(),
+        )?);
+        Ok(ModuleInstance::Resource(Arc::new(ResourceHandle::new(
+            format!("budget-resource-window-v2:{}", resource.identity),
+            resource,
+        )?)))
+    }
+}
+pub struct ConnectedWindowBudgetFactory;
+impl ModuleFactory for ConnectedWindowBudgetFactory {
+    fn descriptor(&self) -> ModuleDescriptor {
+        let mut descriptor = ConnectedBudgetFactory.descriptor();
+        descriptor.factory = "governance.budget_window".into();
+        descriptor.revision = "2".into();
+        if let Some(properties) = descriptor
+            .config_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(old) = properties.remove("retry") {
+                properties.insert(
+                    "legacy_retry_cap".into(),
+                    json!({"anyOf":[old,{"type":"null"}]}),
+                );
+            }
+        }
+        descriptor
+    }
+    fn build(
+        &self,
+        config: &Value,
+        dependencies: &BTreeMap<String, ModuleInstance>,
+    ) -> Result<ModuleInstance, Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            #[serde(default)]
+            limits: BudgetLimits,
+            #[serde(default)]
+            legacy_retry_cap: Option<ModelRetryPolicy>,
+        }
+        let config: Config = serde_json::from_value(config.clone())
+            .map_err(|e| Error::Composition(format!("governance.budget_window: {e}")))?;
+        let Some(ModuleInstance::Resource(resource)) = dependencies.get("budget") else {
+            return Err(Error::Composition(
+                "connected window budget requires native resource".into(),
+            ));
+        };
+        let installed = resource.get::<InstalledBudget>().ok_or_else(|| {
+            Error::Composition("windowed budget dependency is not an installed budget".into())
+        })?;
+        Ok(ModuleInstance::Governance(Arc::new(
+            GovernanceProfile::new_windowed(installed, config.limits, config.legacy_retry_cap)?,
+        )))
+    }
+}

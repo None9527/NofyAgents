@@ -28,7 +28,7 @@ pub use recovery::{
 };
 mod runtime;
 mod tool;
-pub use profile::{GovernanceProfile, InstalledBudget, ModelRetryPolicy};
+pub use profile::{GovernanceProfile, InstalledBudget, ModelRecoveryWindow, ModelRetryPolicy};
 pub(crate) use runtime::{BudgetControl, SupervisedBudgetBackend};
 pub(crate) use runtime::{GroupAdmission, reserve, settle};
 pub(crate) use runtime::{cancellation as cancellation_error, prepare as runtime_prepare};

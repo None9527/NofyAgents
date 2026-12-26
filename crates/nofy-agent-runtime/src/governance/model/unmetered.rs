@@ -20,27 +20,57 @@ where
         .ok_or_else(|| Error::Composition("model journal requires a checkpointer".into()))?;
     let fingerprint = recovery::fingerprint(&request)?;
     let generation = journal.generation(context, operation, &fingerprint).await?;
-    // Same successor permit as the metered path. Without an installed retry
-    // policy, keep the pre-existing single attempt, not a hidden user quota.
-    let retry = if model.supports_deferred_accounting() {
-        context
-            .capabilities
-            .get::<ModelRetryPolicy>()
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
+    // A deployed window is a recovery-only circuit, not a task quota.
+    // Existing explicit legacy retry caps keep their original semantics.
+    let legacy = context
+        .capabilities
+        .get::<ModelRetryPolicy>()
+        .as_deref()
+        .cloned();
+    let window = if model.supports_deferred_accounting() && legacy.is_none() {
+        Some(
+            context
+                .capabilities
+                .get::<ModelRecoveryWindow>()
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+    let retry = if let Some(window) = &window {
+        window.validate()?;
+        ModelRetryPolicy {
+            max_attempts: u32::MAX,
+            base_delay_ms: window.base_delay_ms,
+            max_delay_ms: window.max_delay_ms,
+        }
+    } else if model.supports_deferred_accounting() {
+        legacy.unwrap_or_default()
     } else {
         ModelRetryPolicy::default()
     };
-    if !(1..=5).contains(&retry.max_attempts)
-        || retry.base_delay_ms > retry.max_delay_ms
-        || retry.max_delay_ms > 60_000
+    if window.is_none()
+        && (!(1..=5).contains(&retry.max_attempts)
+            || retry.base_delay_ms > retry.max_delay_ms
+            || retry.max_delay_ms > 60_000)
     {
         return Err(Error::Composition(
             "invalid installed unmetered retry policy".into(),
         ));
     }
-    for attempt in 0..retry.max_attempts {
+    let planner = RetryPlanner {
+        context,
+        recovery: Some(&journal),
+        operation,
+        fingerprint: &fingerprint,
+        generation,
+        retry,
+        window,
+    };
+    for attempt in 0..planner.retry.max_attempts {
+        planner.before_attempt(attempt).await?;
         let ticket =
             journal.evidence_ticket(context, operation, &fingerprint, generation, attempt)?;
         let durable = journal.physical_journal(ticket.clone())?;
@@ -111,7 +141,7 @@ where
                     let usage = crate::model::physical::summarize(&receipts)?;
                     if receipts.is_empty() || usage.unknown != 0 {
                         if let Some(permit) = successor {
-                            await_successor(context, permit, attempt, &retry, emit).await?;
+                            planner.wait(permit, attempt, emit, true).await?;
                             continue;
                         }
                         return Err(Error::GovernancePaused(
@@ -167,11 +197,11 @@ where
                                     .prepare_orphan_deferral(
                                         &original,
                                         &receipts,
-                                        planned_successor(&failure, &retry, attempt),
+                                        planner.planned(&failure, attempt).await?,
                                     )
                                     .await?;
                                 if let Some(permit) = physical_journal.deferred_successor().await? {
-                                    await_successor(context, permit, attempt, &retry, emit).await?;
+                                    planner.wait(permit, attempt, emit, true).await?;
                                     continue;
                                 }
                                 return Err(Error::GovernancePaused(
@@ -222,7 +252,7 @@ where
                                 let retired = journal.physical_journal(ticket.clone())?;
                                 let requested = match &result {
                                     Err(Error::ModelFailure(failure)) => {
-                                        planned_successor(failure, &retry, attempt)
+                                        planner.planned(failure, attempt).await?
                                     }
                                     _ => None,
                                 };
@@ -230,7 +260,7 @@ where
                                     .prepare_unmetered_deferral(sent, &receipts, requested)
                                     .await?;
                                 if let Some(permit) = retired.deferred_successor().await? {
-                                    await_successor(context, permit, attempt, &retry, emit).await?;
+                                    planner.wait(permit, attempt, emit, true).await?;
                                     continue;
                                 }
                                 return Err(Error::GovernancePaused(
@@ -357,7 +387,7 @@ where
                 )
                 .await?;
                 if let Some(permit) = successor {
-                    await_successor(context, permit, attempt, &retry, emit).await?;
+                    planner.wait(permit, attempt, emit, true).await?;
                     continue;
                 }
                 journal

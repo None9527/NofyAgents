@@ -168,6 +168,8 @@ pub(crate) fn summarize(receipts: &[PhysicalReceipt]) -> Result<UsageSummary, Er
 pub(crate) struct SuccessorPermit {
     pub attempt: u32,
     pub retry_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_deadline_ms: Option<u64>,
 }
 
 /// Native admission is sealed atomically with the first physical claim;
@@ -312,7 +314,9 @@ impl DeferralIntent {
             })
             || self.successor.is_some_and(|next| {
                 ticket.attempt.checked_add(1) != Some(next.attempt)
-                    || next.attempt >= 5
+                    || next
+                        .recovery_deadline_ms
+                        .is_some_and(|deadline| next.retry_at_ms >= deadline)
                     || !self.regeneration_authorized()
             })
             || self.sealed_outcome.as_ref().is_some_and(|value| {
@@ -1276,6 +1280,7 @@ mod tests {
                     Some(SuccessorPermit {
                         attempt: 1,
                         retry_at_ms: 123,
+                        recovery_deadline_ms: None,
                     }),
                 )
                 .await
@@ -1285,7 +1290,8 @@ mod tests {
                 reopened.deferred_successor().await.unwrap(),
                 expected.then_some(SuccessorPermit {
                     attempt: 1,
-                    retry_at_ms: 123
+                    retry_at_ms: 123,
+                    recovery_deadline_ms: None
                 })
             );
             // A late billed result cannot mutate the original authority or permit replay.
@@ -1336,6 +1342,7 @@ mod tests {
                 Some(SuccessorPermit {
                     attempt: 1,
                     retry_at_ms: 123,
+                    recovery_deadline_ms: None,
                 }),
             )
             .await

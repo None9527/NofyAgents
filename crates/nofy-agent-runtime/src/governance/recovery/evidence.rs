@@ -54,7 +54,6 @@ impl ModelReconciliationTicket {
                 .request_fingerprint
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit())
-            || self.attempt >= 5
         {
             return Err(invalid("invalid model evidence ticket"));
         }

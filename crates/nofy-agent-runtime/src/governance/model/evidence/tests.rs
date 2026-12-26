@@ -1808,3 +1808,160 @@ async fn sealed_semantic_outcome_keeps_unknown_billing_until_original_authority_
         assert!(journal.model_targets().await.unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn recovery_window_allows_more_than_five_safe_attempts_without_bypassing_hard_budget() {
+    use crate::model::{
+        ModelDispatch, ModelRequestBound,
+        physical::{
+            GenerationEffectAuthority, GenerationEffectAuthorityBinding, PhysicalObservation,
+        },
+    };
+    struct Authority;
+    impl GenerationEffectAuthority for Authority {
+        fn certify_generation_only(&self, route: &str, body: &[u8]) -> Option<String> {
+            (route == "a".repeat(64) && body == b"pure").then(|| "b".repeat(64))
+        }
+    }
+    struct Gateway(AtomicUsize, u64);
+    #[async_trait::async_trait]
+    impl Model for Gateway {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let dispatch = ctx
+                .capabilities
+                .get::<ModelDispatch>()
+                .unwrap()
+                .before_physical_send_with_body("a".repeat(64), b"pure")
+                .await?;
+            if n < 7 {
+                return Err(Error::ModelFailure(ModelFailure {
+                    category: "transport".into(),
+                    message: "lost".into(),
+                    status: Some(500),
+                    retryable: true,
+                    retry_after_ms: Some(self.1),
+                    code: None,
+                    details: Value::Null,
+                }));
+            }
+            dispatch
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+                .await?;
+            Ok(response("eighth attempt"))
+        }
+    }
+    for (max_calls, delay, expected) in [(8, 1, 8), (6, 1, 6), (8, 20_000, 1)] {
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let window = ModelRecoveryWindow {
+            max_elapsed_ms: 10_000,
+            base_delay_ms: 1,
+            max_delay_ms: 10,
+        };
+        let profile = Arc::new(
+            GovernanceProfile::new_windowed(
+                Arc::new(
+                    InstalledBudget::install_named_window(
+                        store.clone(),
+                        BudgetLimits::default(),
+                        "test",
+                        "window-v2",
+                        window.clone(),
+                    )
+                    .unwrap(),
+                ),
+                BudgetLimits {
+                    max_model_calls: Some(max_calls),
+                    max_concurrent_operations: Some(1),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let mut ctx = RunContext::new("thread", "run");
+        let guard = runtime::prepare(std::slice::from_ref(&profile), &mut ctx, false)
+            .await
+            .unwrap();
+        let checkpoint = Arc::new(InMemoryCheckpointer::default());
+        let journal = ModelRecovery::new(checkpoint.clone(), "composition", &ctx);
+        ctx.capabilities.insert(journal.clone());
+        ctx.capabilities
+            .insert(GenerationEffectAuthorityBinding(Arc::new(Authority)));
+        let model = Gateway(AtomicUsize::new(0), delay);
+        let result = sample_model(&model, request(), &ctx, "episode", true, |_| async {
+            Ok(())
+        })
+        .await;
+        if expected == 8 {
+            assert_eq!(result.unwrap().output, "eighth attempt");
+        } else {
+            assert!(matches!(result, Err(Error::GovernancePaused(_))));
+        }
+        assert_eq!(model.0.load(Ordering::SeqCst), expected);
+        let scope = BudgetScope {
+            root_run_id: "run".into(),
+            identity: profile.identity().into(),
+        };
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(ledger.active_operations, 0);
+        assert_eq!(ledger.used.model_calls, u64::from(expected == 8));
+        assert_eq!(
+            ledger.reserved.model_calls,
+            expected as u64 - u64::from(expected == 8)
+        );
+        let fingerprint = recovery::fingerprint(&request()).unwrap();
+        let deadline = journal
+            .window_deadline(&ctx, "episode", &fingerprint, 0, &window, now_ms(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let reopened = ModelRecovery::new(checkpoint, "composition", &ctx);
+        assert_eq!(
+            reopened
+                .window_deadline(&ctx, "episode", &fingerprint, 0, &window, now_ms(), false)
+                .await
+                .unwrap(),
+            Some(deadline)
+        );
+        assert!(
+            reopened
+                .window_deadline(
+                    &ctx,
+                    "episode",
+                    &fingerprint,
+                    0,
+                    &window,
+                    now_ms().saturating_sub(1000),
+                    false
+                )
+                .await
+                .is_err()
+        );
+        drop(guard);
+    }
+}

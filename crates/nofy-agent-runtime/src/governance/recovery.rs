@@ -59,6 +59,16 @@ struct Operation {
     #[serde(default)]
     cancelled: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowEpisode {
+    ticket: ModelRetryTicket,
+    policy: super::ModelRecoveryWindow,
+    began_ms: u64,
+    deadline_ms: u64,
+    last_seen_ms: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Accepted {
@@ -201,6 +211,89 @@ impl ModelRecovery {
                 "model retry request/scope changed".into(),
             )),
         }
+    }
+    /// Individually addressed recovery episode: no shared aggregate history,
+    /// no write on the ordinary model path, and it cannot renew on restart.
+    pub(crate) async fn window_deadline(
+        &self,
+        context: &RunContext,
+        operation: &str,
+        fingerprint: &str,
+        generation: u32,
+        policy: &super::ModelRecoveryWindow,
+        now: u64,
+        open: bool,
+    ) -> Result<Option<u64>, Error> {
+        self.check_context(context)?;
+        policy.validate()?;
+        let ticket = self
+            .evidence_ticket(context, operation, fingerprint, generation, 0)?
+            .request;
+        let coordinate =
+            serde_json::to_string(&(&ticket.operation_id, &ticket.operation_scope, generation))
+                .map_err(|e| Error::Checkpoint(e.to_string()))?;
+        let key = crate::identity::key_hash("model-recovery-window-v2", &[&self.key, &coordinate]);
+        let (revision, mut episode) = match self.store.load(&key).await? {
+            None if !open => return Ok(None),
+            None => (
+                None,
+                WindowEpisode {
+                    ticket: ticket.clone(),
+                    policy: policy.clone(),
+                    began_ms: now,
+                    deadline_ms: now.checked_add(policy.max_elapsed_ms).ok_or_else(|| {
+                        Error::Checkpoint("recovery window deadline overflow".into())
+                    })?,
+                    last_seen_ms: now,
+                },
+            ),
+            Some(cp) if cp.version == 1 && cp.composition == self.composition => {
+                let episode: WindowEpisode = serde_json::from_value(cp.state.data)
+                    .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                (Some(cp.revision), episode)
+            }
+            _ => {
+                return Err(Error::Checkpoint(
+                    "recovery episode composition changed".into(),
+                ));
+            }
+        };
+        if episode.ticket != ticket
+            || &episode.policy != policy
+            || episode.began_ms.checked_add(policy.max_elapsed_ms) != Some(episode.deadline_ms)
+            || episode.last_seen_ms < episode.began_ms
+        {
+            return Err(Error::Checkpoint(
+                "recovery episode identity/policy changed".into(),
+            ));
+        }
+        if now < episode.last_seen_ms {
+            return Err(Error::GovernancePaused(
+                serde_json::json!({"kind":"retry_clock_unresolved","last_seen_ms":episode.last_seen_ms}),
+            ));
+        }
+        if revision.is_none() || episode.last_seen_ms != now {
+            episode.last_seen_ms = now;
+            self.store
+                .save(
+                    &key,
+                    revision,
+                    Checkpoint {
+                        version: 1,
+                        revision: revision.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                            Error::Checkpoint("recovery episode revision exhausted".into())
+                        })?,
+                        composition: self.composition.clone(),
+                        state: RunState {
+                            data: serde_json::to_value(&episode)
+                                .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await?;
+        }
+        Ok(Some(episode.deadline_ms))
     }
     pub(crate) async fn failed(
         &self,
