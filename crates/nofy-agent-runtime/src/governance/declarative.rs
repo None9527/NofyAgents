@@ -233,13 +233,12 @@ impl ModuleFactory for ConnectedWindowBudgetFactory {
             .config_schema
             .get_mut("properties")
             .and_then(Value::as_object_mut)
+            && let Some(old) = properties.remove("retry")
         {
-            if let Some(old) = properties.remove("retry") {
-                properties.insert(
-                    "legacy_retry_cap".into(),
-                    json!({"anyOf":[old,{"type":"null"}]}),
-                );
-            }
+            properties.insert(
+                "legacy_retry_cap".into(),
+                json!({"anyOf":[old,{"type":"null"}]}),
+            );
         }
         descriptor
     }

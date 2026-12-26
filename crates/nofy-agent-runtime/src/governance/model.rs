@@ -512,9 +512,24 @@ impl RetryPlanner<'_> {
             ));
         }
         let maximum = (self.retry.max_attempts != u32::MAX).then_some(self.retry.max_attempts);
+        let retry_status = ModelDelta::Status {
+            name: "governance_retry".into(),
+            data: json!({
+                "attempt": permit.attempt + 1,
+                "maximum": maximum,
+                "delay_ms": delay,
+                "accounting_deferred": accounting_deferred,
+                "recovery_deadline_ms": permit.recovery_deadline_ms,
+                "operation_id": self.operation,
+                "request_fingerprint": self.fingerprint,
+                "generation": self.generation,
+                "previous_attempt": attempt,
+                "next_attempt": permit.attempt
+            }),
+        };
         tokio::select! {biased;
             _=self.context.cancel.cancelled()=>return Err(runtime::cancellation(self.context)),
-            result=emit(ModelDelta::Status{name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":maximum,"delay_ms":delay,"accounting_deferred":accounting_deferred,"recovery_deadline_ms":permit.recovery_deadline_ms,"operation_id":self.operation,"request_fingerprint":self.fingerprint,"generation":self.generation,"previous_attempt":attempt,"next_attempt":permit.attempt})})=>result?,
+            result=emit(retry_status)=>result?,
         }
         tokio::select! {biased;
             _=self.context.cancel.cancelled()=>Err(runtime::cancellation(self.context)),
@@ -746,80 +761,80 @@ where
             unbounded_tokens,
         )
         .await?;
-        if let Some(journal) = evidence.physical_journal()? {
-            if let Some(sealed) = journal.sealed_outcome().await? {
-                let recovery = recovery
-                    .as_ref()
-                    .ok_or_else(|| Error::Checkpoint("sealed model recovery missing".into()))?;
-                let store = control.entries.first().ok_or_else(|| {
-                    Error::Composition("sealed model accounting authority missing".into())
-                })?;
-                let source = context
-                    .capabilities
-                    .get::<crate::model::physical::ReceiptAuthorityBinding>();
-                let ticket = journal.ticket();
-                retired::settle_retired_for_recovery(
-                    recovery,
-                    ticket,
-                    Some(store.store.as_ref()),
-                    source.as_ref().map(|s| s.0.as_ref()),
+        if let Some(journal) = evidence.physical_journal()?
+            && let Some(sealed) = journal.sealed_outcome().await?
+        {
+            let recovery = recovery
+                .as_ref()
+                .ok_or_else(|| Error::Checkpoint("sealed model recovery missing".into()))?;
+            let store = control.entries.first().ok_or_else(|| {
+                Error::Composition("sealed model accounting authority missing".into())
+            })?;
+            let source = context
+                .capabilities
+                .get::<crate::model::physical::ReceiptAuthorityBinding>();
+            let ticket = journal.ticket();
+            retired::settle_retired_for_recovery(
+                recovery,
+                ticket,
+                Some(store.store.as_ref()),
+                source.as_ref().map(|s| s.0.as_ref()),
+            )
+            .await?;
+            let cached =
+                serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
+            let result = deliver_sealed_outcome(
+                cached,
+                context,
+                Some(recovery),
+                operation_id,
+                &operation,
+                &fingerprint,
+                generation,
+                attempt,
+                true,
+            )
+            .await;
+            return planner
+                .trace(attempt)
+                .selected(model, context, &mut emit, result)
+                .await;
+        }
+        if model.supports_deferred_accounting()
+            && let Some((original, receipts)) = evidence.orphaned.take()
+        {
+            let journal = evidence
+                .physical_journal()?
+                .ok_or_else(|| Error::Checkpoint("orphaned physical journal missing".into()))?;
+            let failure = ModelFailure {
+                category: "transport".into(),
+                message: "native model worker lost after possible send".into(),
+                status: None,
+                retryable: true,
+                retry_after_ms: None,
+                code: Some("worker_lost".into()),
+                details: Value::Null,
+            };
+            journal
+                .prepare_orphan_deferral(
+                    &original,
+                    &receipts,
+                    planner.planned(&failure, attempt).await?,
                 )
                 .await?;
-                let cached =
-                    serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
-                let result = deliver_sealed_outcome(
-                    cached,
-                    context,
-                    Some(recovery),
-                    operation_id,
-                    &operation,
-                    &fingerprint,
-                    generation,
-                    attempt,
-                    true,
-                )
-                .await;
-                return planner
-                    .trace(attempt)
-                    .selected(model, context, &mut emit, result)
-                    .await;
+            let intent = journal
+                .retired_accounting_intent()
+                .await?
+                .ok_or_else(|| Error::Checkpoint("orphaned retirement missing".into()))?;
+            runtime::defer_orphaned_accounting(context, &intent).await?;
+            if let Some(permit) = intent.successor {
+                planner.wait(permit, attempt, &mut emit, true).await?;
+                continue;
             }
-        }
-        if model.supports_deferred_accounting() {
-            if let Some((original, receipts)) = evidence.orphaned.take() {
-                let journal = evidence
-                    .physical_journal()?
-                    .ok_or_else(|| Error::Checkpoint("orphaned physical journal missing".into()))?;
-                let failure = ModelFailure {
-                    category: "transport".into(),
-                    message: "native model worker lost after possible send".into(),
-                    status: None,
-                    retryable: true,
-                    retry_after_ms: None,
-                    code: Some("worker_lost".into()),
-                    details: Value::Null,
-                };
-                journal
-                    .prepare_orphan_deferral(
-                        &original,
-                        &receipts,
-                        planner.planned(&failure, attempt).await?,
-                    )
-                    .await?;
-                let intent = journal
-                    .retired_accounting_intent()
-                    .await?
-                    .ok_or_else(|| Error::Checkpoint("orphaned retirement missing".into()))?;
-                runtime::defer_orphaned_accounting(context, &intent).await?;
-                if let Some(permit) = intent.successor {
-                    planner.wait(permit, attempt, &mut emit, true).await?;
-                    continue;
-                }
-                return Err(Error::GovernancePaused(
-                    json!({"kind":"budget_uncertain","operation_id":operation,"accounting_deferred":true,
-                    "effect_regeneration_proven":journal.regeneration_authorized().await?,"physical_receipts":receipts}),
-                ));
-            }
+            return Err(Error::GovernancePaused(
+                json!({"kind":"budget_uncertain","operation_id":operation,"accounting_deferred":true,
+                "effect_regeneration_proven":journal.regeneration_authorized().await?,"physical_receipts":receipts}),
+            ));
         }
         let admission = runtime::reserve(
             context,
@@ -914,12 +929,12 @@ where
                         json!({"kind":"retired_model_result","operation_id":operation,"message":"Only original accounting evidence may reconcile a retired attempt"}),
                     ));
                 }
-                if evidence.native_settlement.is_some() || evidence.physical_recovery.is_some() {
-                    if let Some(proof) = &evidence.deferred {
-                        // A recovery worker may observe exact late usage before
-                        // the retiring worker's ledger defer committed.
-                        runtime::defer_model_accounting(&held, proof).await?;
-                    }
+                if (evidence.native_settlement.is_some() || evidence.physical_recovery.is_some())
+                    && let Some(proof) = &evidence.deferred
+                {
+                    // A recovery worker may observe exact late usage before
+                    // the retiring worker's ledger defer committed.
+                    runtime::defer_model_accounting(&held, proof).await?;
                 }
                 if let Some(receipt) = evidence.native_settlement.take() {
                     let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
@@ -1060,7 +1075,8 @@ where
                         "effect_regeneration_proven":generation_only,
                         "original_reservation":reserved,"original_unbounded_tokens":original_unbounded,
                         "physical_receipts":match evidence.physical_journal()? {
-                            Some(journal)=>journal.receipts().await?,None=>Vec::new()
+                            Some(journal) => journal.receipts().await?,
+                            None => Vec::new()
                         }
                     })));
                 } else {

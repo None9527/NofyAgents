@@ -174,44 +174,43 @@ where
                     if model.supports_deferred_accounting()
                         && matches!(&admission, UnmeteredAdmission::Uncertain)
                         && evidence.is_none()
+                        && let Some(original) = physical_journal.orphaned_admission().await?
                     {
-                        if let Some(original) = physical_journal.orphaned_admission().await? {
-                            if !original.unmetered {
-                                return Err(Error::Checkpoint(
-                                    "unmetered orphan admission changed".into(),
-                                ));
-                            }
-                            let source = context
-                                .capabilities
-                                .get::<crate::model::physical::ReceiptAuthorityBinding>();
-                            let receipts = physical_journal
-                                .unfinished_receipts(source.as_ref().map(|s| s.0.as_ref()))
+                        if !original.unmetered {
+                            return Err(Error::Checkpoint(
+                                "unmetered orphan admission changed".into(),
+                            ));
+                        }
+                        let source = context
+                            .capabilities
+                            .get::<crate::model::physical::ReceiptAuthorityBinding>();
+                        let receipts = physical_journal
+                            .unfinished_receipts(source.as_ref().map(|s| s.0.as_ref()))
+                            .await?;
+                        if crate::model::physical::summarize(&receipts)?.unknown > 0 {
+                            let failure = ModelFailure {
+                                category: "transport".into(),
+                                message: "native model worker lost after possible send".into(),
+                                status: None,
+                                retryable: true,
+                                retry_after_ms: None,
+                                code: Some("worker_lost".into()),
+                                details: Value::Null,
+                            };
+                            physical_journal
+                                .prepare_orphan_deferral(
+                                    &original,
+                                    &receipts,
+                                    planner.planned(&failure, attempt).await?,
+                                )
                                 .await?;
-                            if crate::model::physical::summarize(&receipts)?.unknown > 0 {
-                                let failure = ModelFailure {
-                                    category: "transport".into(),
-                                    message: "native model worker lost after possible send".into(),
-                                    status: None,
-                                    retryable: true,
-                                    retry_after_ms: None,
-                                    code: Some("worker_lost".into()),
-                                    details: Value::Null,
-                                };
-                                physical_journal
-                                    .prepare_orphan_deferral(
-                                        &original,
-                                        &receipts,
-                                        planner.planned(&failure, attempt).await?,
-                                    )
-                                    .await?;
-                                if let Some(permit) = physical_journal.deferred_successor().await? {
-                                    planner.wait(permit, attempt, emit, true).await?;
-                                    continue;
-                                }
-                                return Err(Error::GovernancePaused(
-                                    json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
-                                ));
+                            if let Some(permit) = physical_journal.deferred_successor().await? {
+                                planner.wait(permit, attempt, emit, true).await?;
+                                continue;
                             }
+                            return Err(Error::GovernancePaused(
+                                json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
+                            ));
                         }
                     }
                     let mut attempt_context = context.clone();

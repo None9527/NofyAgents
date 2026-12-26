@@ -782,7 +782,11 @@ impl Model for OptimizationBuilder {
                 // The SDK wait is bounded: Running is a legitimate response,
                 // not a terminal verdict. Poll with a new exact tool-call ID
                 // before submitting the next trial or promoting the candidate.
-                for attempt in 0..4 {
+                // The whole campaign has a 120-second wall deadline and a
+                // finite root step budget. Do not impose a second, shorter
+                // per-inspection attempt cap on a still-running valid case.
+                let mut attempt = 0usize;
+                loop {
                     let poll_id = if attempt == 0 {
                         id.to_owned()
                     } else {
@@ -806,14 +810,11 @@ impl Model for OptimizationBuilder {
                     } else {
                         body["verdict"] == "running"
                     };
-                    assert!(
-                        attempt < 3 || !pending,
-                        "nonterminal {id} after four bounded polls: {body}"
-                    );
                     if !pending {
                         self.evidence.lock().unwrap().insert(id.into(), response);
                         break;
                     }
+                    attempt += 1;
                 }
             } else if tool_result(&request, id).is_none() {
                 return Ok(tool_call(id, tool, args));

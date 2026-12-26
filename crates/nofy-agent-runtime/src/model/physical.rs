@@ -1387,7 +1387,7 @@ mod tests {
             unbounded_tokens: false,
         };
         let BudgetGroupDecision::Ready(held) = store
-            .admit_group(&[spec.clone()], &req, false)
+            .admit_group(std::slice::from_ref(&spec), &req, false)
             .await
             .unwrap()
         else {
