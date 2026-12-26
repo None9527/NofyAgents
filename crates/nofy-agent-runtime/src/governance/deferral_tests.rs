@@ -211,6 +211,114 @@ async fn reject_mixed_settlement_atomically(store: &dyn BudgetStore, root: &str)
             .all(|e| e.kind != "model_accounting_deferred")
     );
 }
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+async fn operation_view(
+    query: &dyn crate::runtime_contract::GovernanceQueries,
+    scope: &BudgetScope,
+    id: &str,
+) -> Value {
+    let page = query
+        .budget_operation_page(scope.clone(), String::new(), 64)
+        .await
+        .unwrap();
+    assert_eq!(page["protocol"], "nofy.budget-operations/v1");
+    let operations = page["operations"].as_array().unwrap();
+    let op = operations.iter().find(|op| op["id"] == id).unwrap();
+    assert!(!op.to_string().contains("private-worker-owner"));
+    assert!(op.get("liveness").is_none());
+    op.clone()
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+async fn verify_claim_projection(
+    store: &dyn BudgetStore,
+    query: &dyn crate::runtime_contract::GovernanceQueries,
+    root: &str,
+) {
+    let [spec, _] = floors(root);
+    let req = request("claimed");
+    let BudgetDecision::Granted(held) = store.reserve(&spec, &req).await.unwrap() else {
+        panic!("expected unclaimed reservation");
+    };
+    let op = operation_view(query, &spec.scope, "claimed").await;
+    assert_eq!(op["ledger_state"], "reserved_unclaimed");
+    assert_eq!(op["dispatched"], false);
+    assert!(op["used"].is_null());
+    assert!(op["local_heartbeat_until_ms"].is_null());
+    assert!(op["deferred_digest"].is_null());
+    assert!(matches!(
+        store.claim(&held).await.unwrap(),
+        BudgetClaim::Dispatch
+    ));
+    let op = operation_view(query, &spec.scope, "claimed").await;
+    assert_eq!(op["ledger_state"], "claimed_unsettled");
+    assert_eq!(op["dispatched"], true);
+    assert!(op["used"].is_null());
+    // The legacy split reserve/claim API has no tracked worker heartbeat.
+    // Claiming the operation must not invent one.
+    assert!(op["local_heartbeat_until_ms"].is_null());
+    assert!(op["deferred_digest"].is_null());
+    store
+        .settle(
+            &held,
+            BudgetReceipt {
+                used: BudgetCost::default(),
+                value: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    let op = operation_view(query, &spec.scope, "claimed").await;
+    assert_eq!(op["ledger_state"], "settled");
+    assert_eq!(op["used"], json!(BudgetCost::default()));
+    assert!(op["local_heartbeat_until_ms"].is_null());
+
+    // The ordinary fenced atomic admission path tracks its worker lease.
+    let tracked = request("tracked");
+    let reservations = admit(store, std::slice::from_ref(&spec), &tracked).await;
+    let op = operation_view(query, &spec.scope, "tracked").await;
+    assert_eq!(op["ledger_state"], "claimed_unsettled");
+    assert!(op["local_heartbeat_until_ms"].as_u64().is_some());
+    assert!(op["used"].is_null());
+    store
+        .settle_group(
+            &reservations,
+            BudgetReceipt {
+                used: BudgetCost::default(),
+                value: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    let op = operation_view(query, &spec.scope, "tracked").await;
+    assert_eq!(op["ledger_state"], "settled");
+    assert!(op["local_heartbeat_until_ms"].is_null());
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+async fn verify_deferral_projection(
+    query: &dyn crate::runtime_contract::GovernanceQueries,
+    scopes: &[BudgetSpec],
+    settled: bool,
+) {
+    for spec in scopes {
+        let op = operation_view(query, &spec.scope, "original").await;
+        assert_eq!(op["dispatched"], true);
+        assert_eq!(op["deferred_digest"], "b".repeat(64));
+        assert_eq!(op["reserve"], json!(request("original").reserve));
+        assert!(op["local_heartbeat_until_ms"].is_null());
+        if settled {
+            assert_eq!(op["ledger_state"], "settled");
+            assert_eq!(op["used"]["model_calls"], 1);
+            assert_eq!(op["used"]["input_tokens"], 12);
+            assert_eq!(op["used"]["output_tokens"], 4);
+        } else {
+            assert_eq!(op["ledger_state"], "deferred_unsettled");
+            assert!(op["used"].is_null(), "unconfirmed usage is not zero");
+        }
+    }
+}
+
 #[tokio::test]
 async fn memory_deferral_contract() {
     let store = InMemoryBudgetStore::default();
@@ -238,12 +346,15 @@ async fn sqlite_deferral_reopen_and_stale_fence_contract() {
     store.release_lease(&lease).await.unwrap();
     let reopened = SqliteStore::open(&db).unwrap();
     let lease = reopened
-        .acquire_lease(key, "new".into(), Duration::from_secs(60))
+        .acquire_lease(key, "private-worker-owner".into(), Duration::from_secs(60))
         .await
         .unwrap();
     assert!(old.defer_model_group(&held, &proof).await.is_err());
     let new = reopened.guarded(&lease);
+    verify_deferral_projection(&reopened, &scope, false).await;
     verify_after_reopen(&new, &scope, original, held, proof).await;
+    verify_deferral_projection(&reopened, &scope, true).await;
+    verify_claim_projection(&new, &reopened, "project-sqlite").await;
     reject_mixed_settlement_atomically(&new, "defer-sqlite-rollback").await;
     reopened.release_lease(&lease).await.unwrap();
 }
@@ -265,12 +376,15 @@ async fn network_deferral_contract(variable: &str) {
     store.release_lease(&lease).await.unwrap();
     let reopened = NetworkRuntimeCore::connect(&url).await.unwrap();
     let lease = reopened
-        .acquire_lease(key, "new".into(), Duration::from_secs(60))
+        .acquire_lease(key, "private-worker-owner".into(), Duration::from_secs(60))
         .await
         .unwrap();
     assert!(old.defer_model_group(&held, &proof).await.is_err());
     let new = reopened.fenced_state(&lease).unwrap();
+    verify_deferral_projection(&reopened, &scope, false).await;
     verify_after_reopen(&new, &scope, original, held, proof).await;
+    verify_deferral_projection(&reopened, &scope, true).await;
+    verify_claim_projection(&new, &reopened, &format!("{root}/project")).await;
     reject_mixed_settlement_atomically(&new, &format!("{root}/rollback")).await;
     reopened.release_lease(&lease).await.unwrap();
 }

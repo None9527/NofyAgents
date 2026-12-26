@@ -1084,7 +1084,9 @@ impl NetworkRuntimeCore {
                 "'{request,reserve}','activity',payload::jsonb #> ",
                 "'{request,activity}','dispatched',COALESCE(payload::json",
                 "b->'dispatched','false'::jsonb),'fingerprint',payload::j",
-                "sonb #> '{request,fingerprint}','used',payload::jsonb ",
+                "sonb #> '{request,fingerprint}','deferred_digest',payload::jsonb->'deferred_digest',",
+                "'local_heartbeat_until_ms',payload::jsonb #> '{liveness,until_ms}',",
+                "'used',payload::jsonb ",
                 "#> '{receipt,used}','outcome',payload::jsonb #> ",
                 "'{receipt,value,outcome}','accounting',payload::jsonb ",
                 "#> '{receipt,value,accounting}','transport_timing',paylo",
@@ -1103,7 +1105,9 @@ impl NetworkRuntimeCore {
                 "',JSON_EXTRACT(payload,'$.request.activity'),'dispatched",
                 "',COALESCE(JSON_EXTRACT(payload,'$.dispatched'),CAST('fa",
                 "lse' AS JSON)),'fingerprint',JSON_EXTRACT(payload,'$.req",
-                "uest.fingerprint'),'used',JSON_EXTRACT(payload,'$.receip",
+                "uest.fingerprint'),'deferred_digest',JSON_EXTRACT(payload,'$.deferred_digest'),",
+                "'local_heartbeat_until_ms',JSON_EXTRACT(payload,'$.liveness.until_ms'),",
+                "'used',JSON_EXTRACT(payload,'$.receip",
                 "t.used'),'outcome',JSON_EXTRACT(payload,'$.receipt.value",
                 ".outcome'),'accounting',JSON_EXTRACT(payload,'$.receipt.",
                 "value.accounting'),'transport_timing',JSON_EXTRACT(paylo",
@@ -1141,6 +1145,7 @@ impl NetworkRuntimeCore {
             }
             let projection: String = row.try_get("projection").map_err(db_error)?;
             let mut op: serde_json::Map<String, Value> = decode(&projection)?;
+            super::operation_view::annotate_operation_view(&mut op)?;
             let fingerprint = op.remove("fingerprint");
             let denied = if blocked {
                 let stmt = self.query(

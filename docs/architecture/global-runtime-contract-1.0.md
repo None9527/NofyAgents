@@ -77,3 +77,21 @@ The user's interaction-principles draft in the primary checkout sets the north s
 ## First native proof pilot
 
 During normal compilation, record only ephemeral provenance for required resolved governance profiles alongside the actual installed profile association. Derive a read-only proof of finite effective limits, durable case-ledger authority and pinned implementation identity from the assembled program, and validate it in independent CaseAuthorityAdmission against the Host-supplied runtime identity. Do not modify serialized Release/CompilationSnapshot bytes or recreate resources/ledgers; do not treat a factory name, candidate claim or optional profile as proof. Keep exact declaration/pin/factory-family preflight while this proof is verified, and preserve original runtime fence and ledger checks at execution. V1 and V2 can satisfy the same proof, but an unrequired profile, mismatched store, cap relaxation or tampered snapshot is refused. This is admission evidence, not a standalone execution lease, original-effect receipt, or proof that an entire workflow completed.
+
+### Native ledger observation (additive v1)
+
+Keep the existing bounded operation-page query. Its shared native projection
+adds ledger_state: reserved_unclaimed, claimed_unsettled,
+deferred_unsettled or settled. These are durable ledger transitions, not
+provider status predictions. A claim fences dispatch and is not itself a
+physical request receipt; a settled ledger may still reflect previously
+conservative accounting rather than confirmed provider usage. Keep the
+existing transport/usage/accounting fields independently observable.
+
+A deferral digest remains observable after late settlement; pending deferral
+still reserves the original cost and has no used receipt. A local heartbeat
+deadline is optional evidence from the original tracked worker. Its absence,
+expiry, or presence does not prove remote completion, cancellation, or
+provider usage. No lease credential or underlying raw proof is exposed.
+The legacy split reserve/claim API has no tracked heartbeat; atomic fenced
+admission does. This projection does not mutate or reopen the ledger.

@@ -15,6 +15,8 @@ mod memory;
 mod model;
 pub use model::settle_retired_model_accounting;
 pub use model::{RetiredModelAccounting, operation_context, operation_scope, sample_model};
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+mod operation_view;
 #[cfg(feature = "sqlite")]
 mod view;
 pub use crate::runtime_contract::BudgetPage;

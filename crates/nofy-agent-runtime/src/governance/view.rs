@@ -47,6 +47,8 @@ impl SqliteStore {
                    'activity', json_extract(payload,'$.request.activity'),
                    'dispatched', json(iif(json_extract(payload,'$.dispatched'),'true','false')),
                    'fingerprint', json_extract(payload,'$.request.fingerprint'),
+                   'deferred_digest', json_extract(payload,'$.deferred_digest'),
+                   'local_heartbeat_until_ms', json_extract(payload,'$.liveness.until_ms'),
                    'used', json_extract(payload,'$.receipt.used'),
                    'outcome', json_extract(payload,'$.receipt.value.outcome'),
                    'accounting', json_extract(payload,'$.receipt.value.accounting'),
@@ -71,6 +73,7 @@ impl SqliteStore {
             let mut operations = Vec::with_capacity(rows.len());
             for (id, data) in rows {
                 let mut op: serde_json::Map<String, Value> = serde_json::from_str(&data).map_err(db_error)?;
+                super::operation_view::annotate_operation_view(&mut op)?;
                 let fingerprint = op.remove("fingerprint");
                 op.insert("settlement_denied".into(), Value::Bool(denied.contains(&id)));
                 let model_calls = op.get("reserve").and_then(|v| v.get("model_calls")).and_then(Value::as_u64);
