@@ -170,7 +170,33 @@ def tool_friction(events):
         "unavailable_executable_errors":sum(missing.values()),
         "repeated_unavailable_executable":sum(n-1 for n in missing.values())}
 
+def visible_workspace_contract(task):
+    """Project declared, non-secret effect constraints; never expose verifier code."""
+    paths=task.get("workspace",{}).get("readonly_paths",[])
+    if not paths:
+        return task
+    return dict(task,input=task["input"]+"\nWorkspace effect constraints: these fixture paths are read-only and must remain unchanged (including generated files within directories): "+json.dumps(paths,ensure_ascii=False)+". You may read them. Keep requested changes in other paths.")
+
+def definitive_scoring_decision(case, task):
+    if not task.get("verifier"):
+        return True
+    if verifier_executed(case):
+        return True
+    # The independent native integrity gate can definitively reject a
+    # completed candidate without invoking the verifier. That is a failed
+    # business/contract observation, never a passed or unknown evaluation.
+    receipt=case.get("verifier") or {}
+    tampered=receipt.get("tampered_paths")
+    declared=task.get("workspace",{}).get("readonly_paths",[])
+    return (case.get("failure_class")=="verifier_tamper_rejected"
+        and case.get("passed") is False and receipt.get("passed") is False
+        and receipt.get("isolation_unavailable") is False
+        and receipt.get("exit_code") is None and receipt.get("signal") is None
+        and isinstance(tampered,list) and bool(tampered)
+        and all(isinstance(path,str) and path in declared for path in tampered))
+
 def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
+    task=visible_workspace_contract(task)
     before=gateway.assert_open();label=f"{arm}-{task['id']}"
     payload={"protocol":"nofy.eval/v1","eval_id":label,"system":dep["system"],"program":"main",
         "candidate_release":dep["release"],"cases":[task],"change_policy":{"allowed_modules":[],
@@ -192,7 +218,8 @@ def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
                             and stats["confirmed_output_tokens"]==after["confirmed_output_tokens"]-before["confirmed_output_tokens"],
         "closed":not any(after["states"].get(s,0) for s in ("unknown","usage_unknown","admitted")),
         "terminal":not timeout and diagnostic.get("verdict") in ("passed","rejected"),
-        "verifier":verifier_executed(case) if task.get("verifier") else True}
+        "verifier":verifier_executed(case) if task.get("verifier") else True,
+        "scoring_decision":definitive_scoring_decision(case,task)}
     learning=observed_learning(events);friction=tool_friction(events)
     exact_output=True
     if task["assertions"].get("json_pointer_equals"):
@@ -210,7 +237,7 @@ def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
     record={"row":row,"diagnostic":diagnostic,"case_receipt":case,"run_trace":events,"run_stats":stats,
         "learning":learning,"gateway_before":before,"gateway_after":after}
     write_once(out/(label+".result.json"),scrub.scrub_obj(record));print(json.dumps(row,ensure_ascii=False),flush=True)
-    if not all(evidence[k] for k in ("ledger","physical_dispatch","confirmed_gateway","closed","terminal","verifier")) or learning["unsettled"]:
+    if not all(evidence[k] for k in ("ledger","physical_dispatch","confirmed_gateway","closed","terminal","scoring_decision")) or learning["unsettled"]:
         raise RuntimeError("incomplete or uncertain execution; retain admitted records")
     if stage=="holdout" and learning["retained"]:
         raise RuntimeError("a frozen read-only holdout admitted a memory write")
@@ -242,6 +269,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
         "arms":ARMS,"order":order,"tasks":by_id,"continuity":continuity,"continuity_source_hashes":{p:digest(v) for p,v in continuity_files.items()},"preflight_sha256":hashlib.sha256(args.native_preflight.read_bytes()).hexdigest(),
         "memory_preflight_sha256":hashlib.sha256(args.memory_preflight.read_bytes()).hexdigest(),
         "continuation":continuation,
+        "constraint_projection":"declared readonly_paths visible to both arms; verifier source and expected outputs not exposed",
         "semantics":"same official main; both arms have read-only memory for holdouts; retention possible only in experience training; independent failed training cannot transfer"})
     active_families=tuple(family for family in FAMILY_ORDER if any(f==family for f,_,_ in order))
     scrub=SecretScrubber();scrub.register(gateway.token);hosts={};contexts={};rows=[];cleanup={};failure=None;skips=[];continued=[]

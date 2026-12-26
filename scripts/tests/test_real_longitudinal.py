@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from live_eval.real_longitudinal_ops import expectations, parse, compact
-from live_eval.real_longitudinal_runner import tool_friction, verifier_args, remaining_case_plan
+from live_eval.real_longitudinal_runner import tool_friction, verifier_args, remaining_case_plan, visible_workspace_contract, definitive_scoring_decision
 class RealLongitudinalTests(unittest.TestCase):
     def test_mixed_and_missing_after_are_not_conflated(self):
         before={"tests":[{"test":"mixed","status":"FAILED"},{"test":"mixed","status":"ok"},
@@ -88,6 +88,22 @@ class RealLongitudinalTests(unittest.TestCase):
                 remaining_case_plan(tasks,order,"other",7,[prior])
             with self.assertRaisesRegex(RuntimeError,"source/task changed"):
                 remaining_case_plan(tasks|{"a":{"task":{"id":"replaced"}}},order,"m",7,[prior])
+
+    def test_visible_readonly_scope_and_definite_rejection(self):
+        task={"input":"Implement feature","workspace":{"readonly_paths":["README.md","tests"]},
+            "verifier":{"program":"python3","args":["SECRET_ORACLE"]}}
+        projected=visible_workspace_contract(task)
+        self.assertEqual(task["input"],"Implement feature")
+        self.assertIn("README.md",projected["input"])
+        self.assertIn("tests",projected["input"])
+        self.assertNotIn("SECRET_ORACLE",projected["input"])
+        receipt={"passed":False,"failure_class":"verifier_tamper_rejected","verifier":{
+           "passed":False,"exit_code":None,"signal":None,"isolation_unavailable":False,"tampered_paths":["README.md"]}}
+        self.assertTrue(definitive_scoring_decision(receipt,task))
+        self.assertFalse(definitive_scoring_decision(receipt|{"passed":True},task))
+        self.assertFalse(definitive_scoring_decision(receipt|{"failure_class":"timeout"},task))
+        self.assertFalse(definitive_scoring_decision(receipt|{"verifier":receipt["verifier"]|{"tampered_paths":["other"]}},task))
+        self.assertFalse(definitive_scoring_decision(receipt|{"verifier":receipt["verifier"]|{"isolation_unavailable":True}},task))
 
     def test_native_verifier_split_preserves_exact_source(self):
         code="# " + "研究"*4000 + "\nprint('VERIFIED')"
