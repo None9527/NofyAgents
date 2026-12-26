@@ -28,6 +28,7 @@ pub mod interjection;
 pub mod lease;
 pub mod mailbox;
 pub mod managed;
+pub mod media;
 pub mod memory;
 pub mod model;
 pub mod model_journal;
