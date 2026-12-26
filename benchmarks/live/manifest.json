@@ -210,8 +210,9 @@
           "parent_session_unpolluted_by_branch"
         ],
         "compaction_profile": {
-          "context_window": 10240,
-          "compaction_threshold_percent": 65,
+          "context_window": 49152,
+          "max_output_tokens": 16384,
+          "compaction_threshold_percent": 45,
           "compaction_keep_turns": 1
         },
         "steer_prompt": "STEER UPDATE: Also implement Section 7 extensions in workflow/metrics.py and workflow/engine.py: expose `critical_path_nodes` (lexicographically smallest tie-break) and `lane_overflow` (when `lane_cap` is provided), passing tests/test_workflow_steer.py.",

@@ -24,6 +24,8 @@ def is_malformed_tool_error(message: str) -> bool:
 
 def _confirmed_usage(provider: Any, input_tokens: int, output_tokens: int) -> tuple[int, int]:
     """Apply the Rust evaluator's four-layer provider fallback accounting contract."""
+    if isinstance(provider,dict) and (provider.get("_nofy_physical_usage") or {}).get("receipt_coverage_complete") is True:
+        return input_tokens, output_tokens
     reserved_in = reserved_out = 0
     layer = provider
     for _ in range(4):
@@ -117,17 +119,62 @@ def reconcile_operations(ledger, stats, prior=None):
         recovery = op.get("recovery_usage")
         actual = None
         blocked = False
+        physical = op.get("physical_receipts") or []
+        known = [0, 0]
+        seen_physical = set()
+        physical_unknown = physical_unsent = physical_no_effect = 0
+        for index, leaf in enumerate(physical, 1):
+            identity = leaf.get("request") or {}
+            if identity.get("ordinal") != index or not identity.get("id") or identity["id"] in seen_physical:
+                raise ValueError("invalid physical request identity")
+            seen_physical.add(identity["id"])
+            observed = leaf.get("observation") or {}
+            authoritative = leaf.get("authoritative")
+            if authoritative is not None:
+                if authoritative.get("request") != identity or authoritative.get("authority") != identity.get("receipt_authority"):
+                    raise ValueError("foreign physical receipt")
+                observed = authoritative.get("outcome") or {}
+            if observed.get("kind") == "usage":
+                pair = [observed.get("input_tokens"), observed.get("output_tokens")]
+                if any(type(n) is not int or n < 0 for n in pair):
+                    raise ValueError("invalid physical usage")
+                known = [a+b for a,b in zip(known,pair)]
+            elif observed.get("kind") == "unsent":
+                physical_unsent += 1
+            elif observed.get("kind") == "no_effect":
+                physical_no_effect += 1
+            else:
+                physical_unknown += 1
+        if physical:
+            settlement_error += abs(cost["model_calls"] - (len(physical)-physical_unsent))
         if outcome == "completed":
             actual = (op["response_input"], op["response_output"])
             if any(type(n) is not int or n < 0 for n in actual):
                 raise ValueError("missing metered model response")
             expected = actual
+            if op.get("accounting") == "partial_provider_usage":
+                if not physical_unknown:
+                    raise ValueError("partial usage accounting without unknown physical receipts")
+                expected = tuple(max(a,b,k) for a,b,k in zip(actual,bound,known))
+            if physical and not physical_unknown:
+                settlement_error += sum(abs(a-b) for a,b in zip(actual,known))
             if recovery is not None:
                 if (not isinstance(recovery, list) or len(recovery) != 2
                         or any(type(n) is not int or n < 0 for n in recovery)):
                     raise ValueError("invalid model recovery receipt")
                 settlement_error += sum(abs(a - b) for a, b in zip(actual, recovery))
                 expected = tuple(recovery)
+            blocked = op.get("settlement_denied") is True
+        elif (outcome == "failed" and op.get("accounting") == "confirmed_failed_response") or (outcome == "stopped" and op.get("accounting") == "confirmed_stopped_response"):
+            receipt = op.get("failure_usage")
+            if (not isinstance(receipt, dict) or any(type(receipt.get(k)) is not int or receipt[k] < 0
+                    for k in ("input_tokens", "output_tokens", "physical_requests"))
+                    or receipt["physical_requests"] <= 0
+                    or receipt["input_tokens"] + receipt["output_tokens"] <= 0):
+                raise ValueError("missing confirmed failed-response usage receipt")
+            actual = (receipt["input_tokens"], receipt["output_tokens"])
+            expected = actual
+            settlement_error += abs(cost["model_calls"] - receipt["physical_requests"])
             blocked = op.get("settlement_denied") is True
         elif outcome == "stopped" and op.get("accounting") in ("reconciled_after_cancel", "reconciled_provider_usage"):
             if op["accounting"] == "reconciled_provider_usage" and recovery is None:
@@ -137,7 +184,21 @@ def reconcile_operations(ledger, stats, prior=None):
                 raise ValueError("invalid cancelled model recovery usage")
             expected = tuple(recovery) if recovery is not None else bound
         elif outcome in ("failed", "stopped") and op.get("accounting") == "reserved_upper_bound":
-            expected = bound
+            expected = tuple(max(a,b) for a,b in zip(bound,known))
+            if physical_unknown and any(known):
+                actual = tuple(known)
+            # An uncertain token outcome does not turn a reservation into a
+            # physical request count. Native fenced attempts expose starts.
+            dispatched = op.get("transport_dispatches")
+            if dispatched is not None:
+                if type(dispatched) is not int or dispatched < 0:
+                    raise ValueError("invalid transport dispatch evidence")
+                if not physical:
+                    settlement_error += abs(cost["model_calls"] - dispatched)
+        elif outcome in ("failed","stopped") and op.get("accounting") in ("reconciled_no_effect","confirmed_zero_usage"):
+            if not physical or physical_unknown or any(known):
+                raise ValueError("unclassified zero usage")
+            expected = (0,0)
         elif outcome in ("failed", "stopped") and op.get("accounting") == "not_dispatched":
             expected = (0, 0)
             settlement_error += cost["model_calls"]
@@ -159,6 +220,8 @@ def reconcile_operations(ledger, stats, prior=None):
         delivery_error += event_error
         details.append({"id": key, "outcome": outcome, "accounting": op.get("accounting"),
                         "transport_timing": op.get("transport_timing"),
+                        "transport_dispatches": op.get("transport_dispatches"),
+                        "physical_receipts": physical, "physical_unknown": physical_unknown, "physical_known_usage": tuple(known) if physical else None,
                         "reserve": bound, "charged": billed, "provider": tuple(recovery) if recovery is not None else actual, "recovery": recovery,
                         "events": observed, "blocked": blocked, "charge_difference": charge_error,
                         "delivery_difference": event_error})
@@ -398,6 +461,8 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
             confirmed_out += out_confirmed
             if (in_confirmed, out_confirmed) != (in_tok, out_tok):
                 anomalies.append("excluded reserved_upper_bound fallback usage")
+            if isinstance(provider,dict) and (provider.get("_nofy_physical_usage") or {}).get("unknown_requests",0)>0:
+                anomalies.append("physical provider usage partially unknown")
             if is_root and isinstance(info, dict):
                 structured_output = info.get("structured_output")
                 refusal = info.get("refusal")

@@ -2,12 +2,27 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 from pathlib import Path
 from typing import Any
 import urllib.parse
 
 from .client import NofyHttpClient
 from .daemon import DEFAULT_API_KEY_REF
+
+def main_agent_preset_version() -> str:
+    """Pin evaluation to the checked-out canonical preset registry, not a stale literal."""
+    registry_path = Path(__file__).resolve().parents[2] / "presets" / "index.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    default = registry["default"]
+    matching = [
+        entry for entry in registry["presets"]
+        if entry["id"] == "main-agent" and entry["version"] == default["version"]
+    ]
+    if default["id"] != "main-agent" or len(matching) != 1:
+        raise ValueError("canonical Main Agent preset is not uniquely registered")
+    return default["version"]
+
 
 DEFAULT_PROCESS_ENV: dict[str, Any] = {
     "executable": "/usr/bin/python3",
@@ -199,7 +214,7 @@ def deploy_main_agent_project(
     create_resp = client.project_create(
         project_id,
         preset="main-agent",
-        extra={"preset_version": "0.3.0"},
+        extra={"preset_version": main_agent_preset_version()},
     )
     created = client.expect_ok(create_resp, f"project.create({project_id})")
     rev = str(created.get("revision", "1"))

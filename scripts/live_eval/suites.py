@@ -24,7 +24,7 @@ import uuid
 from . import DIAGNOSIS_MAX_BYTES
 from .client import NofyCliClient, NofyHttpClient, NofyMcpClient
 from .daemon import DEFAULT_API_KEY_REF, NofyDaemonManager
-from .main_agent import DEFAULT_PROCESS_ENV, build_main_agent_settings, deploy_main_agent_project, normalize_base_url
+from .main_agent import DEFAULT_PROCESS_ENV, build_main_agent_settings, deploy_main_agent_project, main_agent_preset_version, normalize_base_url
 from .report import build_suite_summary, write_trace_jsonl
 from .security import SecretScrubber
 from .telemetry import (
@@ -1163,8 +1163,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
     suite_id = "S3"
     aspec = spec.get("assertion_spec") or {}
     comp_cfg = aspec.get("compaction_profile") or {
-        "context_window": 10240,
-        "compaction_threshold_percent": 65,
+        "context_window": 49152,
+        "max_output_tokens": 16384,
+        "compaction_threshold_percent": 45,
         "compaction_keep_turns": 1,
     }
     sys_name = f"live-s3-{uuid.uuid4().hex[:6]}"
@@ -1181,9 +1182,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         deploy_mode="publish",
         settings_overrides={
             "max_concurrency": max(2, ctx.concurrency),
-            "context_window": int(comp_cfg.get("context_window", 10240)),
-            "max_output_tokens": 16384,
-            "compaction_threshold_percent": int(comp_cfg.get("compaction_threshold_percent", 65)),
+            "context_window": int(comp_cfg.get("context_window", 49152)),
+            "max_output_tokens": int(comp_cfg.get("max_output_tokens", 16384)),
+            "compaction_threshold_percent": int(comp_cfg.get("compaction_threshold_percent", 45)),
             "compaction_keep_turns": int(comp_cfg.get("compaction_keep_turns", 1)),
         },
     )
@@ -1283,7 +1284,6 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 
         if not aborted_early:
             # Turn 2: Real context compaction via explicit `/compact` on the multi-file long-context session.
-            before_compaction = ctx.client.budget_ledger(run1_id)
             r2 = ctx.client.expect_ok(
                 ctx.client.session_send(
                     {
@@ -1298,7 +1298,7 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 run2_id, timeout_sec=ctx.timeout_for(120.0), auto_approve=True
             )
             ev2 = ctx.client.collect_run_events(run2_id)
-            st2 = measured_run_stats(ctx.client, run2_id, ev2, budget_root=run1_id, prior=before_compaction)
+            st2 = measured_run_stats(ctx.client, run2_id, ev2)
             _merge_trace_stats_into_case(live_case, st2, fallback_wall_ms=0)
             total_compactions = int(st1["compaction_events"]) + int(st2["compaction_events"])
             live_case.add_assertion(
@@ -1336,7 +1336,6 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 f"and `{parent_rel}/tests/test_workflow_steer.py` using `read_file` first, then apply any "
                 f"updated requirements (including any steer instructions) using `edit_file` and reply `S3_STEER_APPLIED`."
             )
-            before_steer = ctx.client.budget_ledger(run1_id)
             r3 = ctx.client.expect_ok(
                 ctx.client.session_send({"session_id": parent_sid, "text": t3_prompt}),
                 "S3 Turn 3 steer session.send",
@@ -1348,20 +1347,21 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
             )
             # Wait briefly for worker to claim run3_id and initialize its mailbox, then deliver mid-turn steer.
             steer_deadline = time.monotonic() + 8.0
-            steer_resp = ctx.client.run_input(run3_id, {"kind": "steer", "text": steer_text})
+            steer_payload = {"kind": "steer", "text": steer_text, "idempotency_key": f"s3-steer-{run3_id}"}
+            steer_resp = ctx.client.run_input(run3_id, steer_payload)
             while (
                 steer_resp.status == 409
                 and "mailbox root run does not exist" in json.dumps(steer_resp.body)
                 and time.monotonic() < steer_deadline
             ):
                 time.sleep(0.1)
-                steer_resp = ctx.client.run_input(run3_id, {"kind": "steer", "text": steer_text})
+                steer_resp = ctx.client.run_input(run3_id, steer_payload)
             steer_accepted = 200 <= steer_resp.status < 300
             res3, to3 = ctx.client.wait_run_settled(
                 run3_id, timeout_sec=ctx.timeout_for(240.0), auto_approve=True
             )
             ev3 = ctx.client.collect_run_events(run3_id)
-            st3 = measured_run_stats(ctx.client, run3_id, ev3, budget_root=run1_id, prior=before_steer)
+            st3 = measured_run_stats(ctx.client, run3_id, ev3)
             _merge_trace_stats_into_case(live_case, st3, fallback_wall_ms=0)
             turn3_status = str(res3.get("status") or st3.get("final_status") or "")
             turn3_err = str(res3.get("error") or st3.get("error_message") or "")
@@ -1374,8 +1374,8 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 t3_detail_parts.append(steer_out[:200])
             live_case.add_assertion(
                 "mid_turn_steer_delivered_and_verified",
-                steer_accepted and (not to3) and turn3_status == "completed" and steer_ok,
-                "steer HTTP 2xx + status=completed + test_workflow_steer pass",
+                steer_accepted and st3["steer_events"] > 0 and (not to3) and turn3_status == "completed" and steer_ok,
+                "steer HTTP 2xx + delivered event + status=completed + test_workflow_steer pass",
                 f"steer_http={steer_resp.status}, status={turn3_status}, steer_events={st3['steer_events']}, timed_out={to3}, unittest_ok={steer_ok}",
                 "; ".join(t3_detail_parts),
             )
@@ -1416,7 +1416,6 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 f"and create `{branch_rel}/workflow/exporter.py` using `write_file`). "
                 f"Do NOT touch `{parent_rel}/`."
             )
-            before_branch = ctx.client.budget_ledger(run1_id)
             br_resp = ctx.client.expect_ok(
                 ctx.client.session_branch(
                     {
@@ -1432,10 +1431,9 @@ def run_s3(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
                 branch_run_id, timeout_sec=ctx.timeout_for(180.0), auto_approve=True
             )
             ev_br = ctx.client.collect_run_events(branch_run_id)
-            branch_root = ctx.client.expect_ok(ctx.client.session_inspect(branch_sid, view="summary"),
-                                               "inspect branch budget root")["budget_root_run_id"]
-            st_br = measured_run_stats(ctx.client, branch_run_id, ev_br, budget_root=branch_root,
-                                       prior=before_branch if branch_root == run1_id else None)
+            # Each independent user submission/branch owns its new task
+            # resource authority, not the session's historical first root.
+            st_br = measured_run_stats(ctx.client, branch_run_id, ev_br)
             _merge_trace_stats_into_case(live_case, st_br, fallback_wall_ms=0)
             turn4_status = str(res_br.get("status") or st_br.get("final_status") or "")
             turn4_err = str(res_br.get("error") or st_br.get("error_message") or "")
@@ -3948,7 +3946,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
         for label, allow_flag in (("omitted", None), ("explicit_false", False)):
             p_id = f"s8-omni-priv-{label[:4]}-{uuid.uuid4().hex[:5]}"
             c_r = ctx.client.expect_ok(
-                ctx.client.project_create(p_id, preset="main-agent", extra={"preset_version": "0.3.0"}),
+                ctx.client.project_create(p_id, preset="main-agent", extra={"preset_version": main_agent_preset_version()}),
                 f"S8 Probe C project.create({label})",
             )
             p_rev = str(c_r.get("revision", "1"))
@@ -3991,7 +3989,7 @@ def run_s8(ctx: LiveEvalContext, spec: dict[str, Any]) -> dict[str, Any]:
 
         p_allow_id = f"s8-omni-priv-true-{uuid.uuid4().hex[:5]}"
         c_allow = ctx.client.expect_ok(
-            ctx.client.project_create(p_allow_id, preset="main-agent", extra={"preset_version": "0.3.0"}),
+            ctx.client.project_create(p_allow_id, preset="main-agent", extra={"preset_version": main_agent_preset_version()}),
             "S8 Probe C project.create(explicit_true)",
         )
         p_allow_rev = str(c_allow.get("revision", "1"))

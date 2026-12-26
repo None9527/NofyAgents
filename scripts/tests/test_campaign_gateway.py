@@ -206,6 +206,23 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("[redacted]", detail)
         self.assertIn("invalid", detail)
 
+    def test_rejection_is_settled_before_terminal_delivery(self):
+        class Reject:
+            def open(self, req, timeout):
+                raise urllib.error.HTTPError(req.full_url, 400, "bad request", {},
+                    io.BytesIO(b'{"error":"invalid"}'))
+        self.gateway.opener = Reject()
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.server = self.gateway
+        seen = []
+        def before_delivery(status, message):
+            seen.append((status, self.ledger.summary()["states"]))
+        handler.send_error_json = before_delivery
+        seq = self.ledger.admit("confirmed-rejection-before-delivery")
+        handler.forward(seq, b'{"model":"model","stream":true}', True)
+        self.assertEqual(seen, [(400, {"rejected": 1})])
+        self.assertEqual(self.ledger.summary()["states"], {"rejected": 1})
+
     def test_usage_requires_valid_total(self):
         self.assertIsNone(parse_usage({"usage": {"prompt_tokens": 1, "completion_tokens": 2,
                                                 "total_tokens": 4}}))

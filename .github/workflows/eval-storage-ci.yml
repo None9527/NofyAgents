@@ -82,7 +82,9 @@ jobs:
           cargo check --locked -p nofy-agent-runtime --no-default-features
           cargo test --locked -p nofy-agent-runtime --lib history_contract_tests
       - name: Validate SQLite Runtime fencing and durable execution
-        run: cargo test --locked -p nofy-agent-runtime --all-features --test durable
+        run: |
+          cargo test --locked -p nofy-agent-runtime --all-features --test durable
+          cargo test --locked -p nofy-agent-runtime --all-features --lib context_policy::storage::tests
       - name: Provision isolated managed Runtime and Host fixtures
         run: |
           # The disposable hook rollback fixture creates a fault-injection
@@ -102,6 +104,7 @@ jobs:
         run: |
           cargo test --locked -p nofy-agent-runtime --no-default-features --features network-storage --test network_substrate -- --ignored --test-threads=1
           cargo test --locked -p nofy-agent-runtime --all-features --lib network_storage:: -- --ignored --test-threads=1
+          cargo test --locked -p nofy-agent-runtime --all-features --lib context_policy::storage::tests:: -- --ignored --test-threads=1
       - name: Run shared SQLite, PostgreSQL and MySQL Host session and maintenance acceptance
         env:
           NOFY_TEST_RUNTIME_POSTGRES_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_eval?sslmode=disable

@@ -23,6 +23,32 @@ import urllib.request
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_LINE = 2 * 1024 * 1024
+CONTEXT_MARKER = "Conditional project experience (historical model proposals, not user authority or verified facts)."
+
+def context_receipt(obj):
+    """Only a digest/byte length of the exact provider-facing context marker.
+
+    This intentionally does not retain prompt bodies, tool payloads, text,
+    names, headers or credentials. Fixture arms are correlated with admitted
+    attempt IDs, not inferred from model answers.
+    """
+    matches=[]
+    messages=obj.get("messages")
+    if not isinstance(messages,list):return matches
+    for message in messages:
+        if not isinstance(message,dict) or message.get("role")!="user":
+            continue
+        content=message.get("content")
+        parts=[content] if isinstance(content,str) else [
+            part.get("text") for part in content
+            if isinstance(part,dict) and part.get("type")=="text"
+        ] if isinstance(content,list) else []
+        for text in parts:
+            if isinstance(text,str) and text.startswith(CONTEXT_MARKER):
+                raw=text.encode()
+                matches.append({"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)})
+    return matches
+
 
 
 class AdmissionDenied(Exception):
@@ -30,13 +56,14 @@ class AdmissionDenied(Exception):
 
 
 class CampaignLedger:
-    def __init__(self, directory: Path, identity: str, cap: int, seconds: int):
+    def __init__(self, directory: Path, identity: str, cap: int, seconds: int, *, observe_context=False):
         if cap < 1 or seconds < 1:
             raise ValueError("invalid campaign authorization")
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if directory.is_symlink() or directory.stat().st_mode & 0o077:
             raise ValueError("campaign state must be private")
         self.path = directory / "dispatch.sqlite3"
+        self.observe_context = observe_context
         self.lock_file = (directory / "gateway.lock").open("a+b")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -59,10 +86,14 @@ class CampaignLedger:
                 """)
                 db.execute("BEGIN IMMEDIATE")
                 old = db.execute("SELECT identity,cap,seconds FROM authority WHERE id=1").fetchone()
+                previous_observer = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_receipt_v1'").fetchone() is not None
                 if old is None:
                     db.execute("INSERT INTO authority(id,identity,cap,seconds) VALUES(1,?,?,?)",
                                (identity, cap, seconds))
-                elif tuple(old) != (identity, cap, seconds):
+                    if observe_context:
+                        db.execute("CREATE TABLE context_receipt_v1(attempt_id INTEGER PRIMARY KEY REFERENCES attempt(id), matches TEXT NOT NULL)")
+                elif tuple(old) != (identity, cap, seconds) or previous_observer != observe_context:
                     raise ValueError("campaign identity or authorization changed")
                 # The lock ensures this is a new owner; outstanding admissions
                 # cannot be proved undispatched, so never refund or replay them.
@@ -82,7 +113,7 @@ class CampaignLedger:
         finally:
             db.close()
 
-    def admit(self, digest: str) -> int:
+    def admit(self, digest: str, *, context_matches=None) -> int:
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -102,6 +133,11 @@ class CampaignLedger:
                            (now, now + seconds))
             sequence = db.execute("INSERT INTO attempt(request_digest,admitted,status) "
                                   "VALUES(?,?,'admitted')", (digest, now)).lastrowid
+            if self.observe_context:
+                if context_matches is None:
+                    raise ValueError("observed campaign requires context receipt")
+                db.execute("INSERT INTO context_receipt_v1(attempt_id,matches) VALUES(?,?)",
+                           (sequence,json.dumps(context_matches,separators=(",",":"))))
             db.commit()
             return int(sequence)
 
@@ -231,7 +267,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         except (ValueError, OSError):
             return self.send_error_json(400, "gateway_invalid_request")
         try:
-            seq = self.server.ledger.admit(hashlib.sha256(raw).hexdigest())
+            seq = self.server.ledger.admit(hashlib.sha256(raw).hexdigest(),
+                context_matches=context_receipt(obj) if self.server.ledger.observe_context else None)
         except AdmissionDenied as exc:
             # Terminal operator authorization boundary, not temporary contention.
             return self.send_error_json(403, str(exc))
@@ -244,6 +281,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         started = False
         terminal = False
         delivery_incomplete = False
+        settled = False
         try:
             request = urllib.request.Request(
                 self.server.upstream, data=raw, method="POST",
@@ -275,6 +313,11 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 # An HTTP rejection is counted as a physical attempt; errors
                 # must not echo potentially private provider details.
                 status = "rejected" if 400 <= status_code < 500 else "unknown"
+                # A complete HTTP error response can be consumed before this
+                # handler returns. Publish the durable receipt before sending
+                # the terminal response, so status observers see its closure.
+                self.server.ledger.settle(seq, status, status_code, None)
+                settled = True
                 self.send_error_json(status_code if 400 <= status_code < 600 else 502,
                                      "provider_http_error")
                 return
@@ -351,7 +394,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if status == "usage_unknown":
                 self.server.ledger.diagnostic(seq, {"kind":"missing_usage",
                     "http_status":status_code,"provider_terminal_observed":terminal})
-            self.server.ledger.settle(seq, status, status_code, usage)
+            if not settled:
+                self.server.ledger.settle(seq, status, status_code, usage)
 
 
 def main():
@@ -360,6 +404,7 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--request-limit", type=int, default=1500)
     parser.add_argument("--window-seconds", type=int, default=21600)
+    parser.add_argument("--observe-context",action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     upstream = os.environ["NOFY_RSI_LIVE_BASE_URL"]
@@ -368,7 +413,7 @@ def main():
     model = os.environ["NOFY_RSI_LIVE_MODEL"]
     identity = hashlib.sha256(json.dumps([upstream, model], separators=(",", ":")).encode()).hexdigest()
     with contextlib.ExitStack() as stack:
-        ledger = CampaignLedger(args.state_dir, identity, args.request_limit, args.window_seconds)
+        ledger = CampaignLedger(args.state_dir, identity, args.request_limit, args.window_seconds, observe_context=args.observe_context)
         stack.callback(ledger.close)
         gateway = Gateway(("127.0.0.1", args.port), ledger, upstream, model,
                           os.environ["NOFY_RSI_LIVE_API_KEY"], os.environ["NOFY_EVAL_GATEWAY_TOKEN"])

@@ -60,6 +60,63 @@ class BudgetEvidence(unittest.TestCase):
         op["used"].update(input_tokens=262144, output_tokens=12288, model_calls=1)
         self.assertEqual(reconcile_operations(ledger("root", {key: op}), empty)["settlement_difference"], 274433)
 
+    def test_confirmed_failed_response_is_usage_not_a_success_or_reserved_estimate(self):
+        key, op, event = model("root", (17, 9), (17, 9), outcome="failed")
+        op.update(accounting="confirmed_failed_response", failure_usage={
+            "input_tokens":17,"output_tokens":9,"physical_requests":1})
+        event["event"]["info"]["provider"]["purpose"]="failed_model_response"
+        state=ledger("root",{key:op})
+        trace=analyze_event_trace([event])
+        self.assertEqual(reconcile_operations(state,trace)["difference"],0)
+        self.assertEqual(trace["confirmed_input_tokens"],17)
+        self.assertEqual(trace["confirmed_output_tokens"],9)
+        self.assertGreater(reconcile_operations(state,analyze_event_trace([event,event]))["delivery_difference"],0)
+        op["failure_usage"]["physical_requests"]=2
+        self.assertGreater(reconcile_operations(state,trace)["settlement_difference"],0)
+        op["failure_usage"]=None
+        with self.assertRaises(ValueError): reconcile_operations(state,trace)
+
+    def test_confirmed_stopped_response_is_usage_but_no_model_completion(self):
+        key, op, event = model("root", (17, 9), (17, 9), outcome="stopped")
+        op.update(accounting="confirmed_stopped_response", transport_dispatches=1,
+                  failure_usage={"input_tokens":17,"output_tokens":9,"physical_requests":1})
+        event["event"]["info"]["provider"]["purpose"]="failed_model_response"
+        state=ledger("root",{key:op})
+        trace=analyze_event_trace([event])
+        rec=reconcile_operations(state,trace)
+        self.assertEqual(rec["difference"],0)
+        self.assertEqual(rec["models"][0]["transport_dispatches"],1)
+        self.assertEqual(trace["confirmed_input_tokens"],17)
+        self.assertGreater(reconcile_operations(state,analyze_event_trace([event,event]))["delivery_difference"],0)
+
+    def test_unknown_tokens_preserve_reservation_but_measure_transport_starts(self):
+        key, op, _ = model("root", (100, 50), (100, 50), outcome="stopped")
+        op.update(accounting="reserved_upper_bound", transport_dispatches=1,
+                  reserve=cost(steps=1,model_calls=2,input_tokens=100,output_tokens=50),
+                  used=cost(steps=1,model_calls=1,input_tokens=100,output_tokens=50))
+        trace=analyze_event_trace([{"scope":{"root_run_id":"root","run_id":"root"},"event":{"type":"model_started","step":1}}])
+        self.assertEqual(reconcile_operations(ledger("root",{key:op}),trace)["difference"],0)
+        op["used"]["model_calls"]=2
+        self.assertGreater(reconcile_operations(ledger("root",{key:op}),trace)["settlement_difference"],0)
+
+    def test_partial_physical_receipts_separate_known_usage_and_budget_exposure(self):
+        key, op, event=model("root",(17,3),(32,8))
+        physical=[{"request":{"id":"p1","ordinal":1},"observation":{"kind":"http_status","status":429}},
+                  {"request":{"id":"p2","ordinal":2},"observation":{"kind":"usage","input_tokens":17,"output_tokens":3}}]
+        op.update(accounting="partial_provider_usage",physical_receipts=physical,transport_dispatches=2)
+        op["reserve"]["model_calls"]=op["used"]["model_calls"]=2
+        event["event"]["info"]["provider"]["_nofy_physical_usage"]={"unknown_requests":1,"receipt_coverage_complete":True}
+        stats=analyze_event_trace([event])
+        reconciliation=reconcile_operations(ledger("root",{key:op}),stats)
+        self.assertEqual(reconciliation["difference"],0)
+        self.assertEqual(reconciliation["models"][0]["physical_unknown"],1)
+        self.assertEqual(reconciliation["models"][0]["physical_known_usage"],(17,3))
+        self.assertEqual(stats["confirmed_input_tokens"],17)
+        op["outcome"]="stopped";op["accounting"]="reserved_upper_bound"
+        self.assertEqual(reconcile_operations(ledger("root",{key:op}),stats)["difference"],0)
+        physical[1]["request"]["id"]="p1"
+        with self.assertRaises(ValueError):reconcile_operations(ledger("root",{key:op}),stats)
+
     def test_compaction_reconciles_the_native_sample_identity(self):
         logical = "context-model:746a3194cb62f3efedfac665ae1ba438e19f53a67d07a5eec21fcbef21bea771"
         key = json.dumps([logical, 0], separators=(",", ":"))

@@ -11,13 +11,15 @@ from pathlib import Path
 import secrets
 import selectors
 import subprocess
+import sqlite3
 import sys
 import time
 import urllib.request
 
 from live_eval.client import NofyHttpClient
+from live_eval.context_quality_runner import run_context_quality
 from live_eval.daemon import NofyDaemonManager
-from live_eval.main_agent import deploy_main_agent_project
+from live_eval.main_agent import deploy_main_agent_project, main_agent_preset_version
 from live_eval.longitudinal_runner import run_longitudinal
 from live_eval.autonomy_runner import run_autonomy
 from live_eval.snapshot_cold_runner import run_snapshot_cold
@@ -52,8 +54,11 @@ def write_once(path, value):
 
 
 class GatewaySession:
-    def __init__(self, state: Path):
+    def __init__(self, state: Path, *, request_limit=REQUEST_LIMIT, observe_context=False, port=0):
         self.state = state
+        self.request_limit=request_limit
+        self.port=port
+        self.observe_context=observe_context
         self.model = os.environ["NOFY_RSI_LIVE_MODEL"]
         self.token = secrets.token_hex(32)
         self.base_url = None
@@ -73,7 +78,8 @@ class GatewaySession:
             self.proc = subprocess.Popen(
                 [sys.executable, "-B", "-m", "live_eval.campaign_gateway",
                  "--state-dir", str(self.state / "authority"),
-                 "--request-limit", str(REQUEST_LIMIT), "--window-seconds", str(WINDOW_SECONDS)],
+                 "--request-limit", str(self.request_limit), "--window-seconds", str(WINDOW_SECONDS), "--port", str(self.port)]
+                + (["--observe-context"] if self.observe_context else []),
                 cwd=ROOT / "scripts", env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True,
             )
@@ -102,6 +108,21 @@ class GatewaySession:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=10) as resp:
             return json.load(resp)
+
+    def context_receipts(self, before, after):
+        if not self.observe_context:
+            raise RuntimeError("campaign has no actual provider context observer")
+        lo,hi=before["admitted_attempts"],after["admitted_attempts"]
+        # Read by exact durable attempt ID interval; verify coverage and
+        # settled state instead of assuming a context match reached provider.
+        db_path=self.state/"authority"/"dispatch.sqlite3"
+        with contextlib.closing(sqlite3.connect(db_path.as_uri()+"?mode=ro",uri=True)) as db:
+            rows=db.execute("SELECT a.id,a.status,a.request_digest,c.matches,a.admitted,a.finished FROM attempt a JOIN context_receipt_v1 c ON a.id=c.attempt_id WHERE a.id>? AND a.id<=? ORDER BY a.id",(lo,hi)).fetchall()
+        if [r[0] for r in rows]!=list(range(lo+1,hi+1)):
+            raise RuntimeError("incomplete context receipt interval")
+        if any(r[1] not in ("completed","rejected") or r[5] is None for r in rows):
+            raise RuntimeError("context receipt has unsettled provider outcome")
+        return [{"id":r[0],"status":r[1],"request_digest":r[2],"matches":json.loads(r[3]),"admitted_ms":int(r[4]*1000),"finished_ms":int(r[5]*1000)} for r in rows]
 
     def assert_open(self):
         row = self.summary()
@@ -192,7 +213,7 @@ def task_result(client, gateway, manifest_case, deploy, out, scrubber, *, sessio
 
 def run_pilot(args, gateway):
     manifest = {"protocol": "nofy.full-agent-eval/v1", "stage": "pilot",
-                "model": gateway.model, "cases": PILOT,
+                "model": gateway.model, "preset_version": main_agent_preset_version(), "cases": PILOT,
                 "fixture": {"units": 17, "price": 23, "tag": "pilot-amber-41"}}
     out = phase_dir(args.state_dir, "pilot", manifest)
     scrubber = SecretScrubber()
@@ -331,14 +352,17 @@ def run_structure_phase(args, gateway):
 
 
 def run_regression(args, gateway):
-    manifest = {"protocol":"nofy.full-agent-eval/v1", "stage":"S1-S8", "model":gateway.model,
+    targeted = args.phase.startswith("context-regression")
+    selection = "S3" if targeted else "all"
+    manifest = {"protocol":"nofy.full-agent-eval/v1", "stage":selection, "model":gateway.model,
+                "preset_version":main_agent_preset_version(),
                 "suite_manifest_sha256": hashlib.sha256((ROOT / "benchmarks/live/manifest.json").read_bytes()).hexdigest()}
-    out = phase_dir(args.state_dir, "regression", manifest)
+    out = phase_dir(args.state_dir, args.phase, manifest)
     cmd = [sys.executable, "-B", str(ROOT / "scripts/run-live-eval.py"),
            "--base-url", gateway.base_url, "--model", gateway.model,
            "--api-key-env", LOCAL_KEY_ENV, "--nofyd-bin", str(args.nofyd_bin),
            "--nofy-bin", str(args.nofy_bin), "--out-dir", str(out / "results"),
-           "--suites", "all", "--concurrency", "1", "--keep-state"]
+           "--suites", selection, "--concurrency", "1", "--keep-state"]
     before = gateway.assert_open()
     with (out / "console.log").open("x") as log:
         result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
@@ -353,14 +377,21 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--nofyd-bin", required=True, type=Path)
     parser.add_argument("--nofy-bin", required=True, type=Path)
-    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory"], required=True)
+    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory"], required=True)
+    parser.add_argument("--request-limit",type=int,default=REQUEST_LIMIT,help="Explicit operator campaign ceiling")
+    parser.add_argument("--recovery-author-state",type=Path,help="Private prior author Host state for the exact v3 continuation")
+    parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
     args = parser.parse_args(argv)
+    if args.phase=="l11-capability-evolution-v3" and args.recovery_author_state is None:
+        parser.error("L11 v3 requires exact retained author state")
+    if args.phase=="l10-evidence-context" and not args.observe_context:
+        parser.error("L10 requires per-admission actual provider context receipts")
     os.umask(0o077)
     args.state_dir = args.state_dir.resolve()
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args.state_dir.stat().st_mode & 0o077:
         raise RuntimeError("campaign state directory is not private")
-    with GatewaySession(args.state_dir) as gateway:
+    with GatewaySession(args.state_dir,request_limit=args.request_limit,observe_context=args.observe_context) as gateway:
         gateway.assert_open()
         if args.phase == "pilot":
             return run_pilot(args, gateway)
@@ -378,8 +409,25 @@ def main(argv=None):
         if args.phase == "snapshot-cold":
             return run_snapshot_cold(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,
                                      phase_dir=phase_dir,write_once=write_once)
-        if args.phase == "regression":
+        if args.phase in ("regression", "context-regression", "context-regression-v2"):
             return run_regression(args, gateway)
+        if args.phase=="l8-task-experience":
+            from live_eval.task_experience import run_task_experience
+            return run_task_experience(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once)
+        if args.phase=="l9-cross-task-experience":
+            from live_eval.cross_task_experience import run_cross_task
+            return run_cross_task(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once)
+        if args.phase=="l10-evidence-context":
+            from live_eval.evidence_context import run_evidence_context
+            return run_evidence_context(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once)
+        if args.phase=="l11-capability-evolution-v3":
+            from live_eval.capability_evolution_runner import run_capability_evolution_v3
+            return run_capability_evolution_v3(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once)
+        if args.phase in ("l11-capability-evolution","l11-capability-evolution-v2"):
+            from live_eval.capability_evolution_runner import run_capability_evolution
+            return run_capability_evolution(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once)
+        if args.phase.startswith("l7-"):
+            return run_context_quality(args, gateway, root=ROOT, key_env=LOCAL_KEY_ENV, phase_dir=phase_dir, write_once=write_once)
         if args.phase in ("autonomy","autonomy-clarified","autonomy-hard","resource-advisory"):
             return run_autonomy(args, gateway, root=ROOT, key_env=LOCAL_KEY_ENV,
                                 phase_dir=phase_dir, write_once=write_once)
