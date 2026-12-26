@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     media::{
-        JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
-        MediaStage,
+        HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
+        MediaReadRecord, MediaReadRequest, MediaStage,
     },
     runtime_contract::{JobStatus, ProgramJobRecord, SavedJobSubmission},
 };
@@ -90,6 +90,42 @@ fn source_stage(tx: &Transaction<'_>, id: &str) -> Result<MediaStage, Error> {
     }
     Ok(stage)
 }
+fn admit(tx: &Transaction<'_>, grant: MediaReadGrant) -> Result<MediaReadAdmission, Error> {
+    let record = grant.record();
+    Ok(if let Some(prior) = load(tx, record.id())? {
+        grant.verify_replay(&prior)?;
+        MediaReadAdmission::AlreadyHeld
+    } else {
+        tx.execute(
+            "INSERT INTO agent_runtime_media_reads
+                    (hold_id,incarnation,released,digest,payload)
+                    VALUES(?1,?2,0,?3,?4)",
+            params![
+                record.id(),
+                record.incarnation(),
+                crate::system::content_digest(record)?,
+                serde_json::to_string(record).map_err(db_error)?
+            ],
+        )
+        .map_err(db_error)?;
+        MediaReadAdmission::Granted(Box::new(grant))
+    })
+}
+fn active_reader(tx: &Transaction<'_>, lease: &Lease, run_id: &str) -> Result<(), Error> {
+    let active: Option<String> = tx
+        .query_row(
+            "SELECT active_run FROM agent_runtime_threads WHERE key=?1 AND active_run != ''",
+            [lease.key()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if active.as_deref() != Some(run_id) {
+        return Err(db_error("media reader no longer owns this active thread"));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl JobMediaReadCatalog for SqliteStore {
     async fn hold_job_media(
@@ -104,34 +140,33 @@ impl JobMediaReadCatalog for SqliteStore {
         self.transaction(move |tx| {
             check_lease(tx, &lease, clock.now_ms())?;
             let job = source_job(tx, &request.origin().run_id)?;
-            let active: Option<String> = tx.query_row(
-                "SELECT active_run FROM agent_runtime_threads WHERE key=?1 AND active_run != ''",
-                [lease.key()], |row|row.get(0),
-            ).optional().map_err(db_error)?;
-            if active.as_deref() != Some(job.submission.run_id.as_str()) {
-                return Err(db_error("media source no longer owns this active thread"));
-            }
+            active_reader(tx, &lease, &job.submission.run_id)?;
             let stage = source_stage(tx, request.reference().id())?;
             let grant = MediaReadGrant::authorize(&lease, &job, &stage, &request)?;
-            let record = grant.record();
-            let admission = if let Some(prior) = load(tx, record.id())? {
-                grant.verify_replay(&prior)?;
-                MediaReadAdmission::AlreadyHeld
-            } else {
-                tx.execute(
-                    "INSERT INTO agent_runtime_media_reads
-                    (hold_id,incarnation,released,digest,payload)
-                    VALUES(?1,?2,0,?3,?4)",
-                    params![
-                        record.id(),
-                        record.incarnation(),
-                        crate::system::content_digest(record)?,
-                        serde_json::to_string(record).map_err(db_error)?
-                    ],
-                )
-                .map_err(db_error)?;
-                MediaReadAdmission::Granted(Box::new(grant))
-            };
+            let admission = admit(tx, grant)?;
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(admission)
+        })
+        .await
+    }
+    async fn hold_historical_job_media(
+        &self,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        request.validate()?;
+        let lease = lease.clone();
+        let request = request.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            active_reader(tx, &lease, request.reader_run_id())?;
+            let reader = source_job(tx, request.reader_run_id())?;
+            let stage = source_stage(tx, request.reference().id())?;
+            let source = source_job(tx, &stage.ticket().origin().run_id)?;
+            let grant =
+                MediaReadGrant::authorize_historical(&lease, &reader, &source, &stage, &request)?;
+            let admission = admit(tx, grant)?;
             check_lease(tx, &lease, clock.now_ms())?;
             Ok(admission)
         })

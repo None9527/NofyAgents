@@ -15,8 +15,9 @@ pub use model_input::{
     has_media_references, read_original_model_media, validate_original_model_media,
 };
 pub use read::{
-    JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
-    MediaStoreResolver, read_original_job_bytes,
+    HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
+    MediaReadRecord, MediaReadRequest, MediaStoreResolver, read_historical_job_bytes,
+    read_original_job_bytes,
 };
 pub use stage::*;
 

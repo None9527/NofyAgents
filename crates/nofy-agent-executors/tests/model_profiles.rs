@@ -3756,6 +3756,21 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
 /// The journal/checkpoint retains only its typed source identity.
 #[tokio::test]
 async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
+    media_job_fixture(None).await;
+}
+
+/// Uses the real local visual model. The explicit ignored gate keeps normal
+/// CI deterministic and never makes a network model call on its own.
+#[tokio::test]
+#[ignore = "requires the explicitly selected local Qwen visual endpoint"]
+async fn real_qwen_visual_original_and_historical_media() {
+    let image =
+        std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("generated two-color fixture"))
+            .unwrap();
+    media_job_fixture(Some(image)).await;
+}
+
+async fn media_job_fixture(live_image: Option<Vec<u8>>) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nofy_agent_runtime::{
         Checkpointer, InputPart, RunOutcome, StaticPrompt,
@@ -3782,16 +3797,33 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
     }
     // A tiny original 1x1 PNG. Its exact encoded bytes are used as the
     // independent wire assertion, not reconstructed by the adapter.
-    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFZkAAAAASUVORK5CYII=").unwrap();
+    let offline_png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFZkAAAAASUVORK5CYII=").unwrap();
+    let live = live_image.is_some();
+    let png = live_image.unwrap_or(offline_png);
     let encoded = STANDARD.encode(&png);
-    for profile in ["chat_completions", "responses", "messages"] {
+    let profiles = if live {
+        vec!["chat_completions"]
+    } else {
+        vec!["chat_completions", "responses", "messages"]
+    };
+    for profile in profiles {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let server = server(vec![if profile == "chat_completions" {
-            Wire::Wait(gate.clone())
+        let server = if live {
+            None
         } else {
-            frames(profile, ordinary(profile, "original seen"))
-        }])
-        .await;
+            let first = if profile == "chat_completions" {
+                Wire::Wait(gate.clone())
+            } else {
+                frames(profile, ordinary(profile, "original seen"))
+            };
+            let second = if profile == "chat_completions" {
+                Wire::Json(chat("historical seen"))
+            } else {
+                frames(profile, ordinary(profile, "historical seen"))
+            };
+            Some(server(vec![first, second]).await)
+        };
+        let model_name = if live { "qwen4-35b-a3b" } else { "model" };
         let (artifact, mut config) = declarations(profile);
         config["native_codec"] = json!(match profile {
             "chat_completions" => "chat_completions_v1",
@@ -3804,17 +3836,21 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
             .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
             .unwrap();
         let mut config = manifest()["profiles"][profile]["connection"].clone();
-        config["base_url"] = json!(server.url);
+        config["base_url"] = json!(
+            server
+                .as_ref()
+                .map_or("http://127.0.0.1:30000/v1/", |server| server.url.as_str())
+        );
         config["allow_insecure_http"] = json!(true);
         config["allow_private_networks"] = json!(true);
-        config["models"] = json!(["model"]);
+        config["models"] = json!([model_name]);
         let connection = ConnectionFactory::resilient(Arc::new(Credentials))
             .unwrap()
             .build(&config, &BTreeMap::new())
             .unwrap();
         let model = ProgrammedModelFactory::default()
             .build(
-                &json!({"model":"model"}),
+                &json!({"model":model_name}),
                 &BTreeMap::from([
                     ("protocol".into(), protocol),
                     ("connection".into(), connection),
@@ -3859,7 +3895,7 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
             "name":"media-fixture", "model":{"id":"model","version":"1"},
             "prompt":{"id":"prompt","version":"1"},
             "bindings":[{"id":"journal","version":"1"}],
-            "settings": {"model":{"stream":profile != "chat_completions"}}
+            "settings": {"model":{"stream":profile != "chat_completions","temperature":0,"max_output_tokens":256}}
         }))
         .unwrap();
         let compiled =
@@ -3903,7 +3939,7 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
             "media-thread",
             "original",
             Some(PendingInterjection {
-                text: "Inspect.".into(),
+                text: if live { "What is the color of the LEFT half of this image? Reply only with the color, no explanation.".into() } else { "Inspect.".into() },
                 attachments: vec![InputPart::Media {
                     reference: reference.clone(),
                 }],
@@ -3918,31 +3954,32 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
         let bytes = LocalMediaBlobStore::open(&media).unwrap();
         let supervisor = RunSupervisor::new(store.clone())
             .with_media_store_resolver(Arc::new(Resolve(Arc::new(bytes))));
-        let result = if profile == "chat_completions" {
-            let worker =
-                tokio::spawn(
-                    async move { supervisor.execute_submitted(&registry, "original").await },
-                );
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while server.capture.requests.lock().unwrap().is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-            // The provider has accepted the request but blocked its reply.
-            // Verify the *actual pending* checkpoint, not just the final state.
-            let live = store.load(&key).await.unwrap().unwrap();
-            assert!(live.state.pending_model.as_ref().is_some_and(|pending| {
-                pending.request.messages.iter().any(|message| matches!(
-                    message, Message::UserParts { content } if content.iter().any(|part| matches!(
-                        part, InputPart::Media { reference: retained } if retained == &reference
+        let result = if !live && profile == "chat_completions" {
+            let capture = &server.as_ref().unwrap().capture;
+            let (result, ()) = tokio::join!(
+                supervisor.execute_submitted(&registry, "original"),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while capture.requests.lock().unwrap().is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    // Check the actual pending checkpoint after the provider received the wire.
+                    let pending = store.load(&key).await.unwrap().unwrap();
+                    assert!(pending.state.pending_model.as_ref().is_some_and(|pending| {
+                    pending.request.messages.iter().any(|message| matches!(
+                        message, Message::UserParts { content } if content.iter().any(|part| matches!(
+                            part, InputPart::Media { reference: retained } if retained == &reference
+                        ))
                     ))
-                ))
-            }));
-            assert!(!serde_json::to_string(&live).unwrap().contains(&encoded));
-            gate.notify_one();
-            worker.await.unwrap().unwrap().unwrap()
+                }));
+                    assert!(!serde_json::to_string(&pending).unwrap().contains(&encoded));
+                    gate.notify_one();
+                }
+            );
+            result.unwrap().unwrap()
         } else {
             supervisor
                 .execute_submitted(&registry, "original")
@@ -3950,11 +3987,14 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
                 .unwrap()
                 .unwrap()
         };
-        assert!(
-            matches!(result, RunOutcome::Completed { .. }),
-            "{profile}: {result:?}"
-        );
-        {
+        let RunOutcome::Completed { output, .. } = result else {
+            panic!("{profile}: {result:?}")
+        };
+        if live {
+            println!("LIVE_VISION_FIRST {}", output.trim());
+            assert_eq!(output.trim().to_ascii_lowercase(), "red");
+        }
+        if let Some(server) = &server {
             let requests = server.capture.requests.lock().unwrap();
             assert_eq!(requests.len(), 1, "{profile}: unexpected model calls");
             let wire = requests.first().unwrap().1.to_string();
@@ -3962,6 +4002,39 @@ async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
                 wire.matches(&encoded).count(),
                 1,
                 "{profile}: exact bytes only once"
+            );
+            assert!(!wire.contains(reference.id()));
+        }
+        // A subsequent text-only job uses the actual retained original
+        // attachment from the now-closed job, never an invented source ID.
+        let second = ProgramSubmission::for_program(
+            &compiled, "media-thread", "later",
+            Some(PendingInterjection {
+                text: if live { "What is the color of the RIGHT half of the image in my previous message? Reply only with the color, no explanation.".into() } else { "Inspect previous attachment.".into() },
+                attachments: vec![],
+            }),
+        ).unwrap();
+        store.enqueue_program_job(second).await.unwrap();
+        let second = supervisor
+            .execute_submitted(&registry, "later")
+            .await
+            .unwrap()
+            .unwrap();
+        let RunOutcome::Completed { output, .. } = second else {
+            panic!("{profile}: {second:?}")
+        };
+        if live {
+            println!("LIVE_VISION_HISTORICAL {}", output.trim());
+            assert_eq!(output.trim().to_ascii_lowercase(), "blue");
+        }
+        if let Some(server) = &server {
+            let requests = server.capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let wire = requests.get(1).unwrap().1.to_string();
+            assert_eq!(
+                wire.matches(&encoded).count(),
+                1,
+                "historical bytes exactly once"
             );
             assert!(!wire.contains(reference.id()));
         }

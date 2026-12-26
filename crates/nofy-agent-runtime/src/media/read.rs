@@ -1,6 +1,6 @@
 //! Original submitted-job media read authority. This is a trusted storage
-//! port, never an Agent tool or a lookup by digest. History/branch grants
-//! deliberately remain unavailable until their lineage is independently proven.
+//! port, never an Agent tool or a lookup by digest. Historical reads separately
+//! prove the exact earlier source and current same-thread reader.
 use super::{
     JobMediaOrigin, MediaBlob, MediaIncarnation, MediaReference, MediaStage, MediaStageState,
 };
@@ -66,6 +66,71 @@ impl MediaReadRequest {
     }
 }
 
+/// Request a previously committed attachment through an active later job.
+/// Its original source is resolved from the authoritative catalog, not from
+/// caller-supplied origin metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalMediaReadRequest {
+    id: MediaIncarnation,
+    reader_run_id: String,
+    thread_id: String,
+    reference: MediaReference,
+    start: u64,
+    end: u64,
+}
+impl HistoricalMediaReadRequest {
+    pub fn fresh(
+        reader_run_id: String,
+        thread_id: String,
+        reference: MediaReference,
+        range: Range<u64>,
+    ) -> Result<Self, Error> {
+        let request = Self {
+            id: MediaIncarnation::new(),
+            reader_run_id,
+            thread_id,
+            reference,
+            start: range.start,
+            end: range.end,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+    pub fn reader_run_id(&self) -> &str {
+        &self.reader_run_id
+    }
+    pub fn reference(&self) -> &MediaReference {
+        &self.reference
+    }
+    pub fn range(&self) -> Range<u64> {
+        self.start..self.end
+    }
+    pub fn validate(&self) -> Result<(), Error> {
+        self.id.validate()?;
+        JobMediaOrigin {
+            run_id: self.reader_run_id.clone(),
+            thread_id: self.thread_id.clone(),
+            attachment_index: 0,
+        }
+        .validate()?;
+        self.reference.validate()?;
+        if self.start >= self.end || self.end > self.reference.byte_len() {
+            return Err(invalid("historical range outside original bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// Separate proof of the later job that actually owns the reader lease.
+/// Omitted on existing v3 records, preserving their exact canonical digest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoricalReader {
+    run_id: String,
+    job_digest: String,
+}
+
 /// Small immutable durable binding; no chunk manifest or raw content is
 /// duplicated into the hold table. Released identities are tombstones,
 /// preventing a lost release ACK from reviving a read.
@@ -74,6 +139,8 @@ impl MediaReadRequest {
 pub struct MediaReadRecord {
     request: MediaReadRequest,
     job_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_reader: Option<HistoricalReader>,
     authority: String,
     lease_key: String,
     lease_owner: String,
@@ -98,6 +165,19 @@ impl MediaReadRecord {
     pub fn validate(&self) -> Result<(), Error> {
         self.request.validate()?;
         self.incarnation.validate()?;
+        if let Some(reader) = &self.historical_reader
+            && (reader.run_id == self.request.origin.run_id
+                || !super::canonical_digest(&reader.job_digest)
+                || (JobMediaOrigin {
+                    run_id: reader.run_id.clone(),
+                    thread_id: self.request.origin.thread_id.clone(),
+                    attachment_index: 0,
+                })
+                .validate()
+                .is_err())
+        {
+            return Err(invalid("invalid historical reader identity"));
+        }
         if !super::canonical_digest(&self.job_digest)
             || self.authority.is_empty()
             || self.authority.len() > 16384
@@ -161,6 +241,64 @@ impl MediaReadGrant {
         stage: &MediaStage,
         request: &MediaReadRequest,
     ) -> Result<Self, Error> {
+        if job.status != JobStatus::Running {
+            return Err(invalid("original job is not running"));
+        }
+        Self::authorize_source(lease, job, stage, request, None)
+    }
+
+    /// The native transaction must independently verify the current reader
+    /// is the active Running job under this live lease, and load the original
+    /// source from the catalog ticket. A closed source is never itself a reader.
+    pub fn authorize_historical(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<Self, Error> {
+        request.validate()?;
+        reader.submission.validate()?;
+        if reader.status != JobStatus::Running
+            || reader.submission.run_id != request.reader_run_id
+            || reader.submission.thread_id != request.thread_id
+            || reader.submission.thread_key() != lease.key()
+            || source.status != JobStatus::Closed
+            || source.sequence >= reader.sequence
+            || source.submission.run_id == reader.submission.run_id
+            || source.submission.thread_id != reader.submission.thread_id
+            || source.submission.thread_key() != reader.submission.thread_key()
+        {
+            return Err(invalid(
+                "historical source is not an earlier closed job in this active thread",
+            ));
+        }
+        let resolved = MediaReadRequest {
+            id: request.id.clone(),
+            origin: stage.ticket().origin().clone(),
+            reference: request.reference.clone(),
+            start: request.start,
+            end: request.end,
+        };
+        Self::authorize_source(
+            lease,
+            source,
+            stage,
+            &resolved,
+            Some(HistoricalReader {
+                run_id: reader.submission.run_id.clone(),
+                job_digest: reader.digest.clone(),
+            }),
+        )
+    }
+
+    fn authorize_source(
+        lease: &Lease,
+        job: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &MediaReadRequest,
+        historical_reader: Option<HistoricalReader>,
+    ) -> Result<Self, Error> {
         request.validate()?;
         stage.validate_for(stage.ticket())?;
         job.submission.validate()?;
@@ -171,8 +309,7 @@ impl MediaReadGrant {
                 .ok()
                 .and_then(|i| input.attachments.get(i))
         });
-        if job.status != JobStatus::Running
-            || submission.run_id != origin.run_id
+        if submission.run_id != origin.run_id
             || submission.thread_id != origin.thread_id
             || submission.thread_key() != lease.key()
             || stage.ticket().authority() != lease.authority()
@@ -190,6 +327,7 @@ impl MediaReadGrant {
         let record = MediaReadRecord {
             request: request.clone(),
             job_digest: job.digest.clone(),
+            historical_reader,
             authority: lease.authority().into(),
             lease_key: lease.key().into(),
             lease_owner: lease.owner().into(),
@@ -231,6 +369,17 @@ pub trait JobMediaReadCatalog: Send + Sync {
         lease: &Lease,
         request: &MediaReadRequest,
     ) -> Result<MediaReadAdmission, Error>;
+    /// Resolve the source from the durable ticket and independently verify
+    /// its earlier closed job and the current active same-thread reader.
+    async fn hold_historical_job_media(
+        &self,
+        _lease: &Lease,
+        _request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        Err(invalid(
+            "historical media reads are not supported by this catalog",
+        ))
+    }
     /// Completed physical read, including an exact replay after release ACK
     /// loss. It cannot extend a lease or acquire a new read.
     async fn finish_media_read(&self, grant: &MediaReadGrant) -> Result<(), Error>;
@@ -260,8 +409,35 @@ pub async fn read_original_job_bytes(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<u8>, Error> {
     request.validate()?;
-    let len = request.reference().byte_len();
-    if request.range() != (0..len) {
+    validate_full_read(request.reference(), request.range(), max_bytes, cancel)?;
+    let admission = catalog.hold_job_media(lease, request).await?;
+    finish_full_read(catalog, resolver, admission, cancel).await
+}
+
+/// Historical materialization uses the identical physical integrity and hold
+/// retirement contract, but requires independent same-thread lineage proof.
+pub async fn read_historical_job_bytes(
+    catalog: &dyn JobMediaReadCatalog,
+    resolver: &dyn MediaStoreResolver,
+    lease: &Lease,
+    request: &HistoricalMediaReadRequest,
+    max_bytes: Option<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    request.validate()?;
+    validate_full_read(request.reference(), request.range(), max_bytes, cancel)?;
+    let admission = catalog.hold_historical_job_media(lease, request).await?;
+    finish_full_read(catalog, resolver, admission, cancel).await
+}
+
+fn validate_full_read(
+    reference: &MediaReference,
+    range: Range<u64>,
+    max_bytes: Option<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), Error> {
+    let len = reference.byte_len();
+    if range != (0..len) {
         return Err(invalid(
             "whole original materialization requires the full range",
         ));
@@ -272,7 +448,16 @@ pub async fn read_original_job_bytes(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let MediaReadAdmission::Granted(grant) = catalog.hold_job_media(lease, request).await? else {
+    Ok(())
+}
+
+async fn finish_full_read(
+    catalog: &dyn JobMediaReadCatalog,
+    resolver: &dyn MediaStoreResolver,
+    admission: MediaReadAdmission,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    let MediaReadAdmission::Granted(grant) = admission else {
         return Err(invalid("original read grant was not newly issued"));
     };
     // The stream exists only in this future, never as an escaped caller-owned

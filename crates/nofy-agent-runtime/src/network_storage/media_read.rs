@@ -1,8 +1,8 @@
 //! The network databases implement the identical native hold contract.
 use super::*;
 use crate::media::{
-    JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
-    MediaStage,
+    HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
+    MediaReadRecord, MediaReadRequest, MediaStage,
 };
 use async_trait::async_trait;
 
@@ -70,6 +70,37 @@ impl NetworkRuntimeCore {
         }
         Ok(stage)
     }
+    async fn admit_media_read(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        grant: MediaReadGrant,
+    ) -> Result<MediaReadAdmission, Error> {
+        let record = grant.record();
+        Ok(
+            if let Some(prior) = self.read_media_hold(tx, record.id()).await? {
+                grant.verify_replay(&prior)?;
+                MediaReadAdmission::AlreadyHeld
+            } else {
+                let stmt = self.query(
+                    "INSERT INTO nofy_runtime_media_reads_v1
+                    (hold_id,incarnation,released,digest,payload)
+                    VALUES($1,$2,0,$3,$4)",
+                    "INSERT INTO nofy_runtime_media_reads_v1
+                    (hold_id,incarnation,released,digest,payload)
+                    VALUES(?,?,0,?,?)",
+                );
+                sqlx::query(stmt)
+                    .bind(record.id())
+                    .bind(record.incarnation())
+                    .bind(crate::system::content_digest(record)?)
+                    .bind(encode(record)?)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_error)?;
+                MediaReadAdmission::Granted(Box::new(grant))
+            },
+        )
+    }
 }
 #[async_trait]
 impl JobMediaReadCatalog for NetworkRuntimeCore {
@@ -96,29 +127,46 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
             .read_media_source(&mut tx, request.reference().id())
             .await?;
         let grant = MediaReadGrant::authorize(lease, &job, &stage, request)?;
-        let record = grant.record();
-        let admission = if let Some(prior) = self.read_media_hold(&mut tx, record.id()).await? {
-            grant.verify_replay(&prior)?;
-            MediaReadAdmission::AlreadyHeld
-        } else {
-            let stmt = self.query(
-                "INSERT INTO nofy_runtime_media_reads_v1
-                    (hold_id,incarnation,released,digest,payload)
-                    VALUES($1,$2,0,$3,$4)",
-                "INSERT INTO nofy_runtime_media_reads_v1
-                    (hold_id,incarnation,released,digest,payload)
-                    VALUES(?,?,0,?,?)",
-            );
-            sqlx::query(stmt)
-                .bind(record.id())
-                .bind(record.incarnation())
-                .bind(crate::system::content_digest(record)?)
-                .bind(encode(record)?)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
-            MediaReadAdmission::Granted(Box::new(grant))
-        };
+        let admission = self.admit_media_read(&mut tx, grant).await?;
+        self.check_lease(&mut tx, lease).await?;
+        tx.commit().await?;
+        Ok(admission)
+    }
+
+    async fn hold_historical_job_media(
+        &self,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        request.validate()?;
+        let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, lease).await?;
+        let thread = self
+            .lock_thread(&mut tx, lease.key(), false)
+            .await?
+            .ok_or_else(|| invalid("media reader thread missing"))?;
+        if thread.active != request.reader_run_id() {
+            return Err(invalid(
+                "historical reader no longer owns this active thread",
+            ));
+        }
+        let reader = self
+            .read_job(&mut tx, request.reader_run_id(), true)
+            .await?
+            .ok_or_else(|| invalid("historical reader job missing"))?;
+        let stage = self
+            .read_media_source(&mut tx, request.reference().id())
+            .await?;
+        // Reject other threads before locking a foreign source job.
+        if stage.ticket().origin().thread_id != reader.submission.thread_id {
+            return Err(invalid("historical source belongs to another thread"));
+        }
+        let source = self
+            .read_job(&mut tx, &stage.ticket().origin().run_id, true)
+            .await?
+            .ok_or_else(|| invalid("historical source job missing"))?;
+        let grant = MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?;
+        let admission = self.admit_media_read(&mut tx, grant).await?;
         self.check_lease(&mut tx, lease).await?;
         tx.commit().await?;
         Ok(admission)

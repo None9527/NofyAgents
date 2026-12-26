@@ -2,8 +2,9 @@
 //! lease. Only the same authority can issue the physical reader grant.
 use super::*;
 use crate::media::{
-    JobMediaOrigin, MediaReadRequest, MediaReference, OriginalMediaBinding, OriginalMediaReader,
-    ResolverHandle, read_original_job_bytes,
+    HistoricalMediaReadRequest, JobMediaOrigin, MediaReadRequest, MediaReference,
+    OriginalMediaBinding, OriginalMediaReader, ResolverHandle, read_historical_job_bytes,
+    read_original_job_bytes,
 };
 use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
@@ -13,18 +14,20 @@ struct OriginalJobReader<A: RuntimeAuthority> {
     resolver: ResolverHandle,
     lease: Lease,
     sources: BTreeMap<String, (JobMediaOrigin, MediaReference)>,
+    historical: BTreeMap<String, MediaReference>,
+    run_id: String,
+    thread_id: String,
 }
 impl<A: RuntimeAuthority> OriginalJobReader<A> {
-    fn origin(&self, reference: &MediaReference) -> Result<&JobMediaOrigin, Error> {
-        let (origin, saved) = self.sources.get(reference.id()).ok_or_else(|| {
-            Error::Composition("media is not an original source of this active job".into())
-        })?;
-        if saved != reference {
-            return Err(Error::Composition(
-                "original media source descriptor differs".into(),
-            ));
+    fn origin(&self, reference: &MediaReference) -> Result<Option<&JobMediaOrigin>, Error> {
+        if let Some((origin, saved)) = self.sources.get(reference.id()) {
+            if saved == reference {
+                return Ok(Some(origin));
+            }
+        } else if self.historical.get(reference.id()) == Some(reference) {
+            return Ok(None);
         }
-        Ok(origin)
+        Err(Error::Composition("media does not match an admitted current or retained original source of this active thread".into()))
     }
 }
 #[async_trait::async_trait]
@@ -39,20 +42,42 @@ impl<A: RuntimeAuthority> OriginalMediaReader for OriginalJobReader<A> {
         max_bytes: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>, Error> {
-        let origin = self.origin(reference)?.clone();
+        let origin = self.origin(reference)?;
         let catalog = self.store.media_catalog().ok_or_else(|| {
             Error::Composition("runtime authority has no media read catalog".into())
         })?;
-        let request = MediaReadRequest::fresh(origin, reference.clone(), 0..reference.byte_len())?;
-        read_original_job_bytes(
-            catalog,
-            self.resolver.as_ref(),
-            &self.lease,
-            &request,
-            max_bytes,
-            cancel,
-        )
-        .await
+        if let Some(origin) = origin {
+            let request = MediaReadRequest::fresh(
+                origin.clone(),
+                reference.clone(),
+                0..reference.byte_len(),
+            )?;
+            read_original_job_bytes(
+                catalog,
+                self.resolver.as_ref(),
+                &self.lease,
+                &request,
+                max_bytes,
+                cancel,
+            )
+            .await
+        } else {
+            let request = HistoricalMediaReadRequest::fresh(
+                self.run_id.clone(),
+                self.thread_id.clone(),
+                reference.clone(),
+                0..reference.byte_len(),
+            )?;
+            read_historical_job_bytes(
+                catalog,
+                self.resolver.as_ref(),
+                &self.lease,
+                &request,
+                max_bytes,
+                cancel,
+            )
+            .await
+        }
     }
 }
 impl<A: RuntimeAuthority> RunSupervisor<A> {
@@ -61,12 +86,15 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         context: &mut RunContext,
         submission: &crate::runtime_contract::ProgramSubmission,
         lease: &Lease,
+        checkpoint: Option<&crate::Checkpoint>,
     ) -> Result<(), Error> {
-        let Some(input) = &submission.input else {
-            return Ok(());
-        };
         let mut sources = BTreeMap::new();
-        for (index, attachment) in input.attachments.iter().enumerate() {
+        for (index, attachment) in submission
+            .input
+            .iter()
+            .flat_map(|input| &input.attachments)
+            .enumerate()
+        {
             if let crate::InputPart::Media { reference } = attachment {
                 let origin = JobMediaOrigin {
                     run_id: submission.run_id.clone(),
@@ -83,7 +111,32 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 }
             }
         }
-        if sources.is_empty() {
+        // The worker sees the exact fenced checkpoint, not a proposed model
+        // request. A model cannot grant itself access by inventing a ref ID.
+        let mut historical = BTreeMap::new();
+        for message in checkpoint.into_iter().flat_map(|cp| &cp.state.messages) {
+            if let crate::Message::UserParts { content } = message {
+                for part in content {
+                    if let crate::InputPart::Media { reference } = part {
+                        if let Some((_, current)) = sources.get(reference.id()) {
+                            if current != reference {
+                                return Err(Error::Checkpoint(
+                                    "retained media conflicts with admitted source".into(),
+                                ));
+                            }
+                        } else if historical
+                            .insert(reference.id().to_owned(), reference.clone())
+                            .is_some_and(|old| old != *reference)
+                        {
+                            return Err(Error::Checkpoint(
+                                "conflicting retained media source".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if sources.is_empty() && historical.is_empty() {
             return Ok(());
         }
         let resolver = self.media_resolver.clone().ok_or_else(|| {
@@ -104,6 +157,9 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 resolver,
                 lease: lease.clone(),
                 sources,
+                historical,
+                run_id: submission.run_id.clone(),
+                thread_id: submission.thread_id.clone(),
             }),
         });
         Ok(())

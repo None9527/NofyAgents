@@ -758,7 +758,7 @@ pub(crate) async fn publication_contract<
         .unwrap();
     assert_eq!(other.sha256(), reference.sha256());
     let wrong_reference =
-        super::MediaReadRequest::fresh(ticket.origin().clone(), other, 4..12).unwrap();
+        super::MediaReadRequest::fresh(ticket.origin().clone(), other.clone(), 4..12).unwrap();
     assert!(
         catalog
             .hold_job_media(&lease, &wrong_reference)
@@ -916,7 +916,8 @@ pub(crate) async fn publication_contract<
             .await
             .is_err()
     );
-    let fresh = super::MediaReadRequest::fresh(ticket.origin().clone(), reference, 0..3).unwrap();
+    let fresh =
+        super::MediaReadRequest::fresh(ticket.origin().clone(), reference.clone(), 0..3).unwrap();
     let Granted(second) = catalog.hold_job_media(&replacement, &fresh).await.unwrap() else {
         panic!("new reader")
     };
@@ -931,6 +932,195 @@ pub(crate) async fn publication_contract<
         catalog.hold_job_media(&replacement, &fresh).await.is_err(),
         "released hold never revives"
     );
+    // Historical reads must independently prove a later, acknowledged
+    // Running reader and an exact earlier Closed source in the same thread.
+    let same_job = super::HistoricalMediaReadRequest::fresh(
+        run.clone(),
+        thread.clone(),
+        reference.clone(),
+        0..3,
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .hold_historical_job_media(&replacement, &same_job)
+            .await
+            .is_err()
+    );
+
+    let fenced = catalog.fenced_state(&replacement).unwrap();
+    let mut closed = fenced.load(replacement.key()).await.unwrap().unwrap();
+    let original_rev = closed.revision;
+    closed.revision += 1;
+    closed.state.complete = true;
+    closed.state.messages.push(crate::Message::UserParts {
+        content: vec![InputPart::Media {
+            reference: reference.clone(),
+        }],
+    });
+    fenced
+        .save(replacement.key(), Some(original_rev), closed.clone())
+        .await
+        .unwrap();
+    let mut original_record = catalog.execution_record(&run).await.unwrap().unwrap();
+    original_record.status = "completed".into();
+    original_record.outcome = Some(crate::RunOutcome::Completed {
+        output: "closed original".into(),
+        state: closed.state.clone(),
+    });
+    catalog
+        .finish_execution(&replacement, original_record)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.execution_job(&run).await.unwrap().unwrap().status,
+        crate::runtime_contract::JobStatus::Closed
+    );
     catalog.release_lease(&replacement).await.unwrap();
+
+    let later = format!("media-later-{}", MediaIncarnation::new().as_str());
+    let next = catalog
+        .enqueue_program_job(submit(&later, vec![]))
+        .await
+        .unwrap();
+    let reader = catalog
+        .acquire_lease(
+            next.submission.thread_key(),
+            "history-reader".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let historic = super::HistoricalMediaReadRequest::fresh(
+        later.clone(),
+        thread.clone(),
+        reference.clone(),
+        0..reference.byte_len(),
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &historic)
+            .await
+            .is_err(),
+        "queued reader"
+    );
+    let claimed = catalog
+        .claim_queued_job(&reader, &later, &next.digest, true)
+        .await
+        .unwrap()
+        .unwrap();
+    catalog
+        .begin_execution(
+            &reader,
+            crate::history::ExecutionRecord {
+                submission: Some(next.digest.clone()),
+                run_id: later.clone(),
+                thread_id: thread.clone(),
+                snapshot: next.submission.snapshot.clone(),
+                composition: compiled.composition_identity().to_string(),
+                status: "running".into(),
+                outcome: None,
+                error: None,
+                model_failure: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    closed.state.complete = false;
+    closed.state.execution_run_id = Some(later.clone());
+    closed.state.input_progress.initial = Some(claimed.saved.proof().unwrap());
+    let previous_rev = closed.revision;
+    closed.revision += 1;
+    catalog
+        .fenced_state(&reader)
+        .unwrap()
+        .save(reader.key(), Some(previous_rev), closed)
+        .await
+        .unwrap();
+    catalog
+        .acknowledge_initial_job_input(&reader, &claimed.saved)
+        .await
+        .unwrap();
+    assert!(
+        catalog.hold_job_media(&reader, &fresh).await.is_err(),
+        "old original-job receipt is not current"
+    );
+    assert!(
+        catalog
+            .hold_historical_job_media(&replacement, &historic)
+            .await
+            .is_err(),
+        "stale lease"
+    );
+    let different_thread = super::HistoricalMediaReadRequest::fresh(
+        later.clone(),
+        "foreign-thread".into(),
+        reference.clone(),
+        0..3,
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &different_thread)
+            .await
+            .is_err()
+    );
+    let wrong_digest_equal =
+        super::HistoricalMediaReadRequest::fresh(later.clone(), thread.clone(), other, 0..3)
+            .unwrap();
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &wrong_digest_equal)
+            .await
+            .is_err(),
+        "same digest, uncommitted source"
+    );
+    let (one, two) = tokio::join!(
+        catalog.hold_historical_job_media(&reader, &historic),
+        catalog.hold_historical_job_media(&reader, &historic)
+    );
+    let held = match (one.unwrap(), two.unwrap()) {
+        (Granted(held), AlreadyHeld) | (AlreadyHeld, Granted(held)) => held,
+        unexpected => panic!("historical one-time hold: {unexpected:?}"),
+    };
+    assert_eq!(held.blob().incarnation(), ticket.incarnation());
+    let mut altered = serde_json::to_value(&historic).unwrap();
+    altered["start"] = serde_json::json!(1);
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &serde_json::from_value(altered).unwrap())
+            .await
+            .is_err()
+    );
+    catalog.finish_media_read(&held).await.unwrap();
+    catalog.finish_media_read(&held).await.unwrap();
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &historic)
+            .await
+            .is_err()
+    );
+    let second = super::HistoricalMediaReadRequest::fresh(
+        later,
+        thread,
+        reference.clone(),
+        0..reference.byte_len(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::read_historical_job_bytes(catalog, &resolve, &reader, &second, None, &cancel)
+            .await
+            .unwrap(),
+        b"raw evidence"
+    );
+    assert!(
+        catalog
+            .hold_historical_job_media(&reader, &second)
+            .await
+            .is_err()
+    );
+    catalog.release_lease(&reader).await.unwrap();
     ticket
 }

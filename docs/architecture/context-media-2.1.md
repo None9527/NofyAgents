@@ -151,3 +151,37 @@ the original source and verified views, but must never include the raw
 media by default. Native evidence retrieval should recover the exact view
 only when requested. GC is deferred until complete live reachability and
 physical reader/writer retirement are established across all these paths.
+
+### Same-thread historical original (native reader proof)
+
+Historical original-byte reads use a separate request carrying the active
+reader job/thread, exact reference, range and fresh read identity. The native
+authority resolves the original job/index from the immutable catalog ticket,
+not from caller-supplied source coordinates. In one lease-fenced transaction,
+the current reader must be the active, acknowledged Running job, and the
+source must be an earlier Closed job in the exact same thread key and thread
+identity. The source descriptor must still match the original accepted
+attachment at the recorded position and reachable incarnation. Content
+equality alone remains insufficient. The read record keeps the source
+submission digest and additionally binds the later reader run/digest; older
+v3 original-read records omit this additive field, preserving serialization
+and digest identity. Acquisition replay and release fences remain identical.
+
+The supervisor permits prior references from its already-loaded authoritative
+fenced checkpoint (not arbitrary IDs in a generated request). A later
+text-only job can retain and use the prior original through the same wire
+adapter; raw bytes are never part of the durable user/tool history. Cross-
+thread/branch inheritance still needs an independent lineage contract.
+
+The local real-model acceptance uses a generated 224×224 red/blue split PNG
+and the existing WSL RTX 5090 Qwen4-35B-A3B NVFP4 NInfer endpoint. Through a
+real Nofy submitted job and native Chat Completions model journal, the first
+turn asked only for the left color and returned Red; a subsequent text-only
+job asked for the previously attached right color and returned Blue. The
+two-turn test completed in 1.14 seconds, with the original reference retained
+and no Base64 in the checkpoint. Three native protocol loopbacks separately
+assert exact original wire bytes once per turn, both current and historical.
+This verifies the implemented capability, not general visual understanding
+or long-context compaction quality. The real-model test is explicit/ignored
+for ordinary deterministic CI. The fixture is generated locally, not private
+user media.
