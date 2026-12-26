@@ -70,15 +70,19 @@ pub fn historical_scope_original(
             cursor = proof.end;
             continue;
         }
-        match &state.messages[cursor] {
+        let message = state
+            .messages
+            .get(cursor)
+            .ok_or_else(|| invalid("missing historical source"))?;
+        match message {
             Message::User { .. } => {
-                result.push(state.messages[cursor].clone());
+                result.push(message.clone());
                 cursor += 1;
             }
             Message::UserParts { content }
                 if content.iter().all(|p| matches!(p, InputPart::Text { .. })) =>
             {
-                result.push(state.messages[cursor].clone());
+                result.push(message.clone());
                 cursor += 1;
             }
             Message::Assistant { .. } => {
@@ -88,7 +92,10 @@ pub fn historical_scope_original(
                 if next > end {
                     return Ok(None);
                 }
-                let Some(group) = state.messages[cursor..next]
+                let Some(group) = state
+                    .messages
+                    .get(cursor..next)
+                    .ok_or_else(|| invalid("invalid historical source group"))?
                     .iter()
                     .map(active::visible_source_message)
                     .collect::<Option<Vec<_>>>()
@@ -108,7 +115,12 @@ impl HistoricalContextScope {
     pub(super) fn validate(&self, state: &RunState) -> Result<(), Error> {
         if self.note.trim().is_empty()
             || historical_scope_original(state, self.start, self.end)?.is_none()
-            || system::content_digest(&&state.messages[self.start..self.end])? != self.source_digest
+            || system::content_digest(
+                &state
+                    .messages
+                    .get(self.start..self.end)
+                    .ok_or_else(|| invalid("invalid historical source range"))?,
+            )? != self.source_digest
         {
             return Err(invalid("changed source or invalid note"));
         }
@@ -153,7 +165,12 @@ impl HistoricalContextScope {
         let scope = Self {
             start,
             end,
-            source_digest: system::content_digest(&&state.messages[start..end])?,
+            source_digest: system::content_digest(
+                &state
+                    .messages
+                    .get(start..end)
+                    .ok_or_else(|| invalid("invalid historical source range"))?,
+            )?,
             note: content.clone(),
         };
         scope.validate(state)?;
@@ -261,7 +278,10 @@ fn render_scope_source(
             cursor = e;
             continue;
         }
-        let message = &state.messages[cursor];
+        let message = state
+            .messages
+            .get(cursor)
+            .ok_or_else(|| invalid("missing scoped source"))?;
         if matches!(message, Message::Opaque { .. }) {
             return Err(invalid("uncertified opaque source"));
         }

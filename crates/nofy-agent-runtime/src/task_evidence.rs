@@ -148,7 +148,10 @@ impl CommittedToolEvidence {
         let Some(message_index) = state.messages.len().checked_sub(1) else {
             return Err(integrity("result missing"));
         };
-        let source = &state.messages[message_index];
+        let source = state
+            .messages
+            .get(message_index)
+            .ok_or_else(|| integrity("result missing"))?;
         let Message::Tool {
             call_id, is_error, ..
         } = source

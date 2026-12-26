@@ -236,7 +236,7 @@ pub fn bind_experience(
     view: &TaskEvidenceView,
     proposal_id: &str,
 ) -> Result<Option<BoundExperience>, ToolError> {
-    let id = ToolId::new(NAME).expect("static tool id");
+    let id = ToolId::new(NAME).map_err(|e| invalid(e.to_string()))?;
     let all = lessons(view, &id)?;
     let Some(proposal) = all.get(proposal_id).cloned() else {
         return Ok(None);
@@ -305,9 +305,11 @@ pub fn bind_experience(
         let value: Value = serde_json::from_str(text)
             .map_err(|_| ToolError::execution(id.clone(), "invalid proposal receipt"))?;
         if value.pointer("/proposal/id").and_then(Value::as_str) == Some(proposal_id) {
-            if value["proposal"]
-                != serde_json::to_value(&proposal)
-                    .map_err(|e| ToolError::execution(id.clone(), e.to_string()))?
+            if value.get("proposal")
+                != Some(
+                    &serde_json::to_value(&proposal)
+                        .map_err(|e| ToolError::execution(id.clone(), e.to_string()))?,
+                )
             {
                 return Err(ToolError::execution(
                     id.clone(),

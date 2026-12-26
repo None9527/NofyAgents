@@ -196,7 +196,12 @@ impl ActiveContextProjection {
             .ok_or_else(|| invalid("projection has no preserved input boundary"))?;
         let source_anchor = Some(ProjectionAnchor {
             index: anchor_index,
-            digest: system::content_digest(&state.messages[anchor_index])?,
+            digest: system::content_digest(
+                state
+                    .messages
+                    .get(anchor_index)
+                    .ok_or_else(|| invalid("projection anchor missing"))?,
+            )?,
         });
         let source = state
             .messages
@@ -345,11 +350,11 @@ impl ActiveContextProjection {
 
     pub(crate) fn install(self, state: &mut RunState) {
         let projections = &mut state.context_progress.active_projections;
-        if let Some(index) = projections
-            .iter()
-            .position(|previous| previous.start == self.start)
+        if let Some(previous) = projections
+            .iter_mut()
+            .find(|previous| previous.start == self.start)
         {
-            projections[index] = self;
+            *previous = self;
         } else {
             projections.push(self);
             projections.sort_by_key(|projection| projection.start);
@@ -491,7 +496,9 @@ pub fn unobserved_result_start(state: &RunState) -> Option<usize> {
         .messages
         .iter()
         .rposition(|m| matches!(m, Message::Assistant { .. } | Message::Opaque { .. }))?;
-    state.messages[start + 1..]
+    state
+        .messages
+        .get(start + 1..)?
         .iter()
         .any(|m| matches!(m, Message::Tool { .. }))
         .then_some(start)
@@ -545,9 +552,12 @@ pub fn projection_source_index(state: &RunState) -> Result<ProjectionSourceIndex
             let ordinary = ordinary_end(&state.messages, i);
             let end = ordinary.unwrap_or(i + 1);
             let tool_result = ordinary.is_none()
-                && matches!(&state.messages[i], Message::Tool { call_id, .. } if !call_id.is_empty());
+                && matches!(state.messages.get(i), Some(Message::Tool { call_id, .. }) if !call_id.is_empty());
             if (ordinary.is_some() || tool_result) && !protected_source(state, i, end) {
-                if let Some(source) = state.messages[i..end]
+                if let Some(source) = state
+                    .messages
+                    .get(i..end)
+                    .ok_or_else(|| invalid("invalid source range"))?
                     .iter()
                     .map(visible_source_message)
                     .collect::<Option<Vec<_>>>()
@@ -607,7 +617,10 @@ pub fn projection_indexed_source(
     {
         return Err(invalid("indexed source is no longer eligible"));
     }
-    let anchor = state.messages[..start]
+    let anchor = state
+        .messages
+        .get(..start)
+        .ok_or_else(|| invalid("invalid source prefix"))?
         .iter()
         .rfind(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }))
         .ok_or_else(|| invalid("indexed source has no preserved input anchor"))?;
@@ -720,8 +733,13 @@ pub fn query_projected_evidence(
                 Some(count),
             ));
         }
-        let message = visible_source_message(&state.messages[projection.start + message_offset])
-            .ok_or_else(|| invalid("source is not eligible for model-visible recall"))?;
+        let message = visible_source_message(
+            state
+                .messages
+                .get(projection.start + message_offset)
+                .ok_or_else(|| invalid("source offset missing"))?,
+        )
+        .ok_or_else(|| invalid("source is not eligible for model-visible recall"))?;
         (count, message)
     } else if let Some(epoch) = state
         .native_epoch_projections
@@ -793,9 +811,12 @@ fn catalog_evidence<'a>(
                 .active_projections
                 .iter()
                 .find(|p| p.start == start && p.end == end && p.source_digest == digest)
-                .expect("catalog entry");
+                .ok_or_else(|| invalid("catalog entry missing"))?;
             p.validate(state)?;
-            let messages = state.messages[start..end]
+            let messages = state
+                .messages
+                .get(start..end)
+                .ok_or_else(|| invalid("invalid catalog source range"))?
                 .iter()
                 .map(visible_source_message)
                 .collect::<Option<Vec<_>>>()
@@ -812,7 +833,7 @@ fn catalog_evidence<'a>(
                 .native_epoch_projections
                 .iter()
                 .find(|p| p.start == start && p.end == end && p.certificate.source_digest == digest)
-                .expect("catalog entry");
+                .ok_or_else(|| invalid("catalog entry missing"))?;
             (p.visible_evidence(state)?, p.working_note.as_str())
         }
         _ => {
@@ -820,7 +841,7 @@ fn catalog_evidence<'a>(
                 .historical_context_scopes
                 .iter()
                 .find(|p| p.start == start && p.end == end && p.source_digest == digest)
-                .expect("catalog entry");
+                .ok_or_else(|| invalid("catalog entry missing"))?;
             (p.evidence(state)?, p.note.as_str())
         }
     };
@@ -891,7 +912,10 @@ pub fn browse_projected_evidence(
                 continue;
             }
         }
-        let anchor = state.messages[..=start]
+        let anchor = state
+            .messages
+            .get(..=start)
+            .ok_or_else(|| invalid("invalid catalog anchor range"))?
             .iter()
             .rfind(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }));
         let goal = match anchor {
@@ -909,7 +933,12 @@ pub fn browse_projected_evidence(
             _ => String::new(),
         };
         result.push(json!({"source_digest":digest,"kind":kind,"start":start,"end":end,"message_count":messages.len(),"source_goal_preview":goal,"working_note_preview":excerpt(note),"matching_message_offset":found}));
-        last = Some(cursors[entry_index].clone());
+        last = Some(
+            cursors
+                .get(entry_index)
+                .ok_or_else(|| invalid("catalog cursor missing"))?
+                .clone(),
+        );
         if result.len() >= page_items {
             break;
         }
@@ -1106,7 +1135,9 @@ pub(super) fn projection_ranges(state: &RunState) -> Result<Vec<(usize, usize, M
                 call_id: call_id.clone(),
                 content: serde_json::Value::String(format!(
                     "{evidence}{}",
-                    content.as_str().expect("validated string")
+                    content
+                        .as_str()
+                        .ok_or_else(|| invalid("saved tool summary not a string"))?
                 )),
                 is_error: *is_error,
             },
@@ -1126,11 +1157,21 @@ pub fn projected_messages(state: &RunState) -> Result<Vec<Message>, Error> {
         if start < cursor {
             return Err(invalid("saved source ranges overlap"));
         }
-        messages.extend_from_slice(&state.messages[cursor..start]);
+        messages.extend_from_slice(
+            state
+                .messages
+                .get(cursor..start)
+                .ok_or_else(|| invalid("invalid saved source range"))?,
+        );
         messages.push(note);
         cursor = end;
     }
-    messages.extend_from_slice(&state.messages[cursor..]);
+    messages.extend_from_slice(
+        state
+            .messages
+            .get(cursor..)
+            .ok_or_else(|| invalid("invalid saved source suffix"))?,
+    );
     Ok(messages)
 }
 

@@ -90,13 +90,21 @@ async fn record_discarded_usage(
             ..Default::default()
         };
         if let Some(partial) = partial {
-            info.provider["_nofy_physical_usage"] = json!({
-                "known_requests":partial.known.physical_requests,
-                "unknown_requests":partial.unknown_requests,
-                "known_input_tokens":partial.known.input_tokens,
-                "known_output_tokens":partial.known.output_tokens,
-                "receipt_coverage_complete":true
-            });
+            info.provider
+                .as_object_mut()
+                .ok_or_else(|| {
+                    Error::Checkpoint("invalid physical usage provider metadata".into())
+                })?
+                .insert(
+                    "_nofy_physical_usage".into(),
+                    json!({
+                        "known_requests":partial.known.physical_requests,
+                        "unknown_requests":partial.unknown_requests,
+                        "known_input_tokens":partial.known.input_tokens,
+                        "known_output_tokens":partial.known.output_tokens,
+                        "receipt_coverage_complete":true
+                    }),
+                );
         }
         sink.0
             .record_once(
@@ -267,8 +275,16 @@ where
                 if let Some(journal) = evidence.physical_journal()? {
                     let receipts = journal.receipts().await?;
                     if !receipts.is_empty() {
-                        reason["physical_receipts"] = serde_json::to_value(receipts)
-                            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                        reason
+                            .as_object_mut()
+                            .ok_or_else(|| {
+                                Error::Checkpoint("invalid governance pause metadata".into())
+                            })?
+                            .insert(
+                                "physical_receipts".into(),
+                                serde_json::to_value(receipts)
+                                    .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                            );
                     }
                 }
                 return Err(Error::GovernancePaused(reason));
@@ -359,9 +375,15 @@ where
                     };
                     let mut value = serde_json::to_value(&outcome)
                         .map_err(|e| Error::Checkpoint(e.to_string()))?;
-                    value["physical_receipts"] = serde_json::to_value(receipts)
-                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
-                    value["transport_dispatches"] = json!(calls);
+                    let fields = value.as_object_mut().ok_or_else(|| {
+                        Error::Checkpoint("invalid model outcome metadata".into())
+                    })?;
+                    fields.insert(
+                        "physical_receipts".into(),
+                        serde_json::to_value(receipts)
+                            .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                    );
+                    fields.insert("transport_dispatches".into(), json!(calls));
                     let receipt = BudgetReceipt {
                         used: BudgetCost {
                             steps: reserved.steps,
@@ -538,14 +560,26 @@ where
                                     response.info.provider =
                                         json!({"native":response.info.provider});
                                 }
-                                response.info.provider["_nofy_physical_usage"] = json!({
-                                    "known_requests": physical.known_requests,
-                                    "unknown_requests": unknown_requests,
-                                    "receipt_coverage_complete":coverage_complete,
-                                    "unsent": physical.unsent,
-                                    "known_input_tokens": physical.known_input,
-                                    "known_output_tokens": physical.known_output,
-                                });
+                                response
+                                    .info
+                                    .provider
+                                    .as_object_mut()
+                                    .ok_or_else(|| {
+                                        Error::Checkpoint(
+                                            "invalid physical usage provider metadata".into(),
+                                        )
+                                    })?
+                                    .insert(
+                                        "_nofy_physical_usage".into(),
+                                        json!({
+                                            "known_requests": physical.known_requests,
+                                            "unknown_requests": unknown_requests,
+                                            "receipt_coverage_complete":coverage_complete,
+                                            "unsent": physical.unsent,
+                                            "known_input_tokens": physical.known_input,
+                                            "known_output_tokens": physical.known_output,
+                                        }),
+                                    );
                             } else if let Some(provider) = response.info.provider.as_object_mut() {
                                 provider.remove("_nofy_physical_usage");
                             }

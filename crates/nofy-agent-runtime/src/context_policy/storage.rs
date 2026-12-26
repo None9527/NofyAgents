@@ -80,7 +80,11 @@ pub(crate) fn pack(
             return Err(invalid("overlapping projections"));
         }
         previous_end = projection.end;
-        let messages = &checkpoint.state.messages[projection.start..projection.end];
+        let messages = checkpoint
+            .state
+            .messages
+            .get(projection.start..projection.end)
+            .ok_or_else(|| invalid("invalid projection storage range"))?;
         let size = serde_json::to_vec(messages)
             .map_err(|e| invalid(&e.to_string()))?
             .len();

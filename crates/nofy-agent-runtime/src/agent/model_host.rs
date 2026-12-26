@@ -60,7 +60,7 @@ impl AgentHost<'_> {
         self.state
             .native_epoch_handoff
             .as_mut()
-            .expect("handoff checked above")
+            .ok_or_else(paused)?
             .consumer_adapter = Some(adapter.to_owned());
         self.commit().await?;
         Ok(())
@@ -234,18 +234,15 @@ impl AgentHost<'_> {
             && response.malformed_tool_calls.is_empty()
             && response.info.refusal.is_none()
             && response.info.structured_output.is_none()
-            && direct_names.contains_key(&response.tool_calls[0].name)
-            && self
-                .tools
-                .get(&response.tool_calls[0].name)
-                .is_some_and(|entry| {
-                    entry.dispatch.direct_result_contract().is_some()
-                        && entry.dispatch.should_advertise(&self.context.capabilities)
-                }) {
-            let call = response.tool_calls[0].clone();
+            && let Some(call) = response.tool_calls.first()
+            && let Some(contract_identity) = direct_names.get(&call.name)
+            && self.tools.get(&call.name).is_some_and(|entry| {
+                entry.dispatch.direct_result_contract().is_some()
+                    && entry.dispatch.should_advertise(&self.context.capabilities)
+            }) {
             Some(crate::state::DirectResultIntent {
-                contract_identity: direct_names[&call.name].clone(),
-                call,
+                contract_identity: contract_identity.clone(),
+                call: call.clone(),
             })
         } else {
             None

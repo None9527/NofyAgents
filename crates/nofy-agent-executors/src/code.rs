@@ -76,10 +76,12 @@ impl ModuleFactory for RhaiToolFactory {
         if self.verified {
             descriptor.factory = "tool.rhai.verified".into();
             descriptor.revision = "verified-json-v1".into();
-            descriptor.config_schema["required"] = json!(["contract", "source", "verify_source"]);
-            descriptor.config_schema["properties"]["verify_source"] =
-                json!({"type":"string","minLength":1,"maxLength":1048576});
-            descriptor.config_schema["properties"]["result_delivery"] = json!({"enum":["direct","observe"],"description":"Direct may close the selected task with a verified JSON result; observe retains the same verifier but returns to normal Agent reasoning."});
+            descriptor.config_schema = json!({"type":"object","additionalProperties":false,"required":["contract","source","verify_source"],"properties":{
+                "contract":config::contract_schema(),"source":{"type":"string","minLength":1,"maxLength":1048576},"input":{"$ref":"#/$defs/binding"},
+                "max_operations":{"type":"integer","minimum":1,"maximum":10000000},
+                "verify_source":{"type":"string","minLength":1,"maxLength":1048576},
+                "result_delivery":{"enum":["direct","observe"],"description":"Direct may close the selected task with a verified JSON result; observe retains the same verifier but returns to normal Agent reasoning."}
+            },"$defs":{"binding":config::binding_schema()}});
         }
         descriptor
     }

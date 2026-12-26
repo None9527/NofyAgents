@@ -171,7 +171,7 @@ Nofy is gated by static architectural ratchets, deterministic sandbox replay ben
 
 | Verification Layer | Command / Source | Verified Guarantee |
 | :--- | :--- | :--- |
-| **Workspace & Binary Topology** | `scripts/verify-framework-boundaries.py` | **18 crates** in a 5-layer unidirectional DAG; **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`); zero `omni` coupling in `crates/*/src/` |
+| **Workspace & Binary Topology** | `scripts/verify-framework-boundaries.py` | **19 crates** in a 5-layer unidirectional DAG; **3 binaries** (`nofyd`, `nofy-proc-daemon`, `nofy`); zero `omni` coupling in `crates/*/src/` |
 | **Zero-Panic Static Ratchets** | `scripts/verify-lint-ratchets.py` | `panic = "abort"` enforced at **`0 / 0 / 0 / 0 / 0`** (`panic`, `unsafe`, `indexing_slicing`, `into_inner`, `allow_bypass`) and `0/0` SQLite journal hygiene |
 | **Contract & Schema Gates** | `scripts/verify-contract.py` | 43 SDK ops / 41 MCP tools / 45 routes / 21 error codes bijection, MCP byte budgets, **53** tool `input_schema`s guarded against `required+nullable` XML-parser deadlocks, and active-docs contract/link consistency (Gate 6) |
 | **Standalone External Agent Proof** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | Standalone third-party agent booting `nofyd` without `--preset-dir`/`--module-dir` and zero kernel Rust changes: proves `PolicyFloor`, `SIGKILL` recovery, budget rollup, `eval.run`/`gate.promote`, and MCP interoperability independent of `presets/main-agent` |

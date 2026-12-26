@@ -270,7 +270,10 @@ impl PreparedNativeEpoch {
             tool_calls: Vec::new(),
         }];
         source.extend(exchange.visible_local_results);
-        let anchor = state.messages[..self.start]
+        let anchor = state
+            .messages
+            .get(..self.start)
+            .ok_or_else(|| invalid("invalid epoch anchor"))?
             .iter()
             .rfind(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }))
             .ok_or_else(|| invalid("source goal absent"))?;
@@ -349,7 +352,10 @@ pub fn native_epoch_candidates(
                 current.push(projection.summary.clone());
                 cursor = projection.end;
             } else {
-                let raw = &state.messages[cursor];
+                let raw = state
+                    .messages
+                    .get(cursor)
+                    .ok_or_else(|| invalid("missing epoch source"))?;
                 current.push(super::visible_epoch_tool(raw).unwrap_or_else(|| raw.clone()));
                 cursor += 1;
             }

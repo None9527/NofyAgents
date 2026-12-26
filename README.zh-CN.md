@@ -171,7 +171,7 @@ Nofy 的每一条原语都有静态棘轮、确定性沙盒回放基准与 8 维
 
 | 验证维度 | 命令 / 来源 | 已验证工程保证 |
 | :--- | :--- | :--- |
-| **工作区与二进制边界** | `scripts/verify-framework-boundaries.py` | **18 个 Rust 包**五层单向 DAG、**3 个二进制**（`nofyd` / `nofy-proc-daemon` / `nofy`）；`crates/*/src/` 零 `omni` 耦合 |
+| **工作区与二进制边界** | `scripts/verify-framework-boundaries.py` | **19 个 Rust 包**五层单向 DAG、**3 个二进制**（`nofyd` / `nofy-proc-daemon` / `nofy`）；`crates/*/src/` 零 `omni` 耦合 |
 | **零 panic 生产棘轮** | `scripts/verify-lint-ratchets.py` | 全仓 `panic = "abort"`，静态锁死 **`0 / 0 / 0 / 0 / 0`**（`panic` / `unsafe` / `indexing_slicing` / `into_inner` / `allow_bypass`）与 SQLite journal `0/0` |
 | **契约与工具 Schema 门禁** | `scripts/verify-contract.py` | 43 SDK / 41 MCP / 45 路由 / 21 错误码双向闭合、MCP 字节预算棘轮、**53 个**工具 `input_schema` 严禁 `required+nullable`（根绝 XML 工具解析死锁），以及活跃文档契约一致性与零断链门禁（Gate 6） |
 | **独立外部 Agent 实证** | [`examples/external-agent/README.md`](examples/external-agent/README.md) | 零修改内核 Rust、启动 `nofyd` 不传 `--preset-dir`/`--module-dir` 接入独立第三方 Agent，端到端实证 `PolicyFloor`、`SIGKILL` 恢复、共享预算、`eval.run`/`gate.promote` 与 MCP 互通 |

@@ -148,7 +148,10 @@ impl NativeExchangeBoundary {
         {
             return Err(invalid("response bytes differ from committed identity"));
         }
-        if !state.messages[..self.start]
+        if !state
+            .messages
+            .get(..self.start)
+            .ok_or_else(|| invalid("invalid response anchor range"))?
             .iter()
             .any(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }))
         {
@@ -200,12 +203,20 @@ impl NativeExchangeBoundary {
             start: self.start,
             end,
             operation_id: self.operation_id.clone(),
-            source_digest: content_digest(&&state.messages[self.start..end])?,
+            source_digest: content_digest(
+                &state
+                    .messages
+                    .get(self.start..end)
+                    .ok_or_else(|| invalid("invalid response source range"))?,
+            )?,
             producer_adapter_identity: self.producer_adapter_identity.clone(),
             native_messages: native.to_vec(),
             local_call_ids: self.local_call_ids.clone(),
             visible_local_results: results,
-            stop_reason: self.stop_reason.clone().expect("checked terminal reason"),
+            stop_reason: self
+                .stop_reason
+                .clone()
+                .ok_or_else(|| invalid("missing terminal reason"))?,
         }))
     }
 }

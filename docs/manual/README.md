@@ -1,6 +1,6 @@
 # Agent 开发手册
 
-版本：**`nofy.kernel`**，契约修订 **`1.0`**（43 项 SDK 操作 / 41 个 MCP 工具 / 2 条 SSE 流 / 45 条挂载路由 / 21 个错误码；位掩码 `--toolset` 在 `run` 模式下仅暴露 `13` 工具 / `9,139 B`，`full` 模式为 `41` 工具 / `23,355 B`）。工作区收敛至 **18 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻守护 `nofyd`（`nofy-server`）、Linux 沙箱守护 `nofy-proc-daemon`（`nofy-sandbox`）、内嵌 MCP 桥的统一 CLI `nofy`（`nofy-cli`），配合纯微内核库 `nofy-agent-host`、评测门控 `nofy-agent-eval` 及冻结 L1–L4 基准体系 `benchmarks/`。离线查看机器契约可运行 `nofy contract export`。
+版本：**`nofy.kernel`**，契约修订 **`1.0`**（43 项 SDK 操作 / 41 个 MCP 工具 / 2 条 SSE 流 / 45 条挂载路由 / 21 个错误码；位掩码 `--toolset` 在 `run` 模式下仅暴露 `13` 工具 / `9,139 B`，`full` 模式为 `41` 工具 / `23,355 B`）。工作区收敛至 **19 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻守护 `nofyd`（`nofy-server`）、Linux 沙箱守护 `nofy-proc-daemon`（`nofy-sandbox`）、内嵌 MCP 桥的统一 CLI `nofy`（`nofy-cli`），配合纯微内核库 `nofy-agent-host`、评测门控 `nofy-agent-eval` 及冻结 L1–L4 基准体系 `benchmarks/`。离线查看机器契约可运行 `nofy contract export`。
 
 | 入口 | 内容 |
 |---|---|

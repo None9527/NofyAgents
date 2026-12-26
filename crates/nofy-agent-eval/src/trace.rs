@@ -105,10 +105,10 @@ impl ExtractedTrace {
                 let parsed: Value = serde_json::from_str(operation).ok()?;
                 let parts = parsed.as_array()?;
                 if parts.len() != 4
-                    || parts[0].as_str() != Some("model")
-                    || parts[1].as_str() != Some(&env.scope.thread_id)
-                    || parts[2].as_str() != Some(&env.scope.run_id)
-                    || parts[3].as_u64().is_none_or(|n| n == 0)
+                    || parts.first()?.as_str() != Some("model")
+                    || parts.get(1)?.as_str() != Some(&env.scope.thread_id)
+                    || parts.get(2)?.as_str() != Some(&env.scope.run_id)
+                    || parts.get(3)?.as_u64().is_none_or(|n| n == 0)
                 {
                     return None;
                 }

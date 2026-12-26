@@ -388,9 +388,18 @@ impl ProgrammedContext {
                 if projection.start >= projection.end || projection.end > state.messages.len() {
                     return Err(Error::Composition("invalid projection delta".into()));
                 }
-                let mut messages = state.messages[..projection.start].to_vec();
+                let mut messages = state
+                    .messages
+                    .get(..projection.start)
+                    .ok_or_else(|| Error::Composition("invalid projection prefix".into()))?
+                    .to_vec();
                 messages.push(projection.summary);
-                messages.extend_from_slice(&state.messages[projection.end..]);
+                messages.extend_from_slice(
+                    state
+                        .messages
+                        .get(projection.end..)
+                        .ok_or_else(|| Error::Composition("invalid projection suffix".into()))?,
+                );
                 Ok(Update {
                     messages,
                     retained_from: projection.end,
@@ -430,7 +439,12 @@ impl ProgrammedContext {
                     }
                     update.messages.splice(
                         update.retained_at..end,
-                        state.messages[update.retained_from..].iter().cloned(),
+                        state
+                            .messages
+                            .get(update.retained_from..)
+                            .ok_or_else(|| Error::Composition("invalid retained range".into()))?
+                            .iter()
+                            .cloned(),
                     );
                 }
                 Ok(update)

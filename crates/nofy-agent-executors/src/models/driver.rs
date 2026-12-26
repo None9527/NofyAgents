@@ -467,7 +467,7 @@ async fn execute(
             }
             let mut projected = cached_wire_prefix
                 .as_ref()
-                .expect("rendered prefix")
+                .ok_or_else(|| failure("request_message_projection_contract"))?
                 .clone();
             // The protocol owns only append-only messages for response-format
             // hints and retries. Reuse the exact already-rendered prefix.
@@ -479,7 +479,7 @@ async fn execute(
             exchange
                 .body
                 .as_object_mut()
-                .expect("validated body")
+                .ok_or_else(|| failure("request_message_projection_contract"))?
                 .insert("messages".into(), Value::Array(projected));
         } else if program.request_message_projection {
             return Err(failure("request_message_projection_contract"));
@@ -704,11 +704,11 @@ async fn execute(
                         map
                     }
                 };
-                let mut owned = json!({"calls":calls});
-                if program.native_epoch {
-                    owned["native_epoch_adapter"] =
-                        json!(native_epoch_adapter_identity(program, connection, model)?);
-                }
+                let owned = if program.native_epoch {
+                    json!({"calls":calls,"native_epoch_adapter":native_epoch_adapter_identity(program, connection, model)?})
+                } else {
+                    json!({"calls":calls})
+                };
                 provider.insert("_model_runtime".into(), owned);
                 response.info.provider = Value::Object(provider);
                 encoded(&response, program.limits.max_state_bytes)?;
