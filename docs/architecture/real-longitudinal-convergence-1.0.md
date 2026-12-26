@@ -99,3 +99,37 @@ memory-authority controls validated offline remain valid. A new independent
 comparison on a healthy provider, if authorized, must retain the original
 unknown result, clearly identify the new model/authority and not merge
 incomparable observations into the same paired estimate.
+
+## Same-provider continuation: transport deadline (2026-12-27 CST)
+
+The operator confirmed the original route should be available again. Model
+listing returned HTTP 200 and included the selected model. The continuation
+verified the original immutable manifest and prior unknown request digest,
+used a separate admission ledger, excluded both aflow-code arms and promoted
+previously unadmitted aflow-math to the learning case, leaving 20 planned goals.
+The combined ceiling remained 600 physical attempts (one prior admission plus
+599 new). The fresh manifest binds the prior manifest and summary SHA256.
+
+Five of six newly admitted requests settled with HTTP 200, 83,878 input and
+2,751 output tokens. The sixth received HTTP 200 but ended at 119.97 seconds
+with downstream BrokenPipeError; no provider terminal marker or usage receipt
+was observed. The native run paused budget-uncertain after 22 tool calls and
+two tool errors, including one unavailable executable. 197.496 seconds elapsed
+for this case. No independent complete quality observation exists; no later
+case was admitted. One residual process was reaped; both hosts had zero
+remaining orphans and zombies. There are now two distinct unknown attempts
+across the two authorities; neither is replayable or zero-billing evidence.
+
+The evaluation helper hardcodes connection.timeout_ms=120000 and
+idle_timeout_ms=60000 (scripts/live_eval/main_agent.py). The native driver
+applies a total deadline; the gateway upstream socket timeout is 150 seconds.
+The sixth request's duration and downstream broken pipe match the configured
+client total deadline, not a second proven upstream HTTP status failure.
+The result does not establish how much longer upstream generation would have
+needed, whether it would have finished successfully, or the billing outcome.
+The next fresh experiment should explicitly configure coherent request and idle
+limits for both arms and gateway, retain the physical admission guard and
+cancellation/reconciliation, and ensure the case deadline permits long inference.
+Do not treat transport timeouts as a quality failure or replay either unknown
+request. A long-running stream regression with scaled timing should precede
+new real admission. No Runtime change is justified by these observations alone.
