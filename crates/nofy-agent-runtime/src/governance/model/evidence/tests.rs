@@ -1415,3 +1415,217 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         assert!(journal.model_targets().await.unwrap().is_empty());
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn orphaned_physical_claim_recovers_only_under_new_same_scope_fence() {
+    use crate::durable::{Lease, SqliteStore};
+    use crate::lease::LeaseAuthority;
+    use crate::model::{
+        ModelDispatch, ModelRequestBound,
+        physical::{
+            GenerationEffectAuthority, GenerationEffectAuthorityBinding, PhysicalObservation,
+        },
+    };
+    struct Authority;
+    impl GenerationEffectAuthority for Authority {
+        fn certify_generation_only(&self, route: &str, body: &[u8]) -> Option<String> {
+            (route == "b".repeat(64) && body == b"pure").then(|| "c".repeat(64))
+        }
+    }
+    struct Gateway {
+        calls: AtomicUsize,
+        started: tokio::sync::Notify,
+        pure: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for Gateway {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+            let physical = if self.pure {
+                dispatch
+                    .before_physical_send_with_body("b".repeat(64), b"pure")
+                    .await?
+            } else {
+                dispatch
+                    .before_physical_send("b".repeat(64), "d".repeat(64))
+                    .await?
+            };
+            if n == 0 {
+                self.started.notify_one();
+                return std::future::pending().await;
+            }
+            physical
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+                .await?;
+            Ok(response("successor"))
+        }
+    }
+    fn ctx(store: &SqliteStore, lease: &Lease, spec: &BudgetSpec) -> (RunContext, ModelRecovery) {
+        let guarded = Arc::new(store.fenced_state(lease).unwrap());
+        let mut ctx = RunContext::new("thread", "run");
+        ctx.capabilities.insert(BudgetControl {
+            entries: vec![runtime::BudgetEntry {
+                store: guarded.clone(),
+                spec: spec.clone(),
+            }],
+            retry: ModelRetryPolicy {
+                max_attempts: 2,
+                base_delay_ms: 0,
+                max_delay_ms: 100,
+            },
+            ..Default::default()
+        });
+        let journal = ModelRecovery::new(guarded, "composition", &ctx);
+        ctx.capabilities.insert(journal.clone());
+        ctx.capabilities
+            .insert(GenerationEffectAuthorityBinding(Arc::new(Authority)));
+        (ctx, journal)
+    }
+    for pure in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runtime.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let lease = store
+            .acquire_lease(
+                "scope".into(),
+                "worker-a".into(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let spec = BudgetSpec {
+            scope: BudgetScope {
+                root_run_id: "run".into(),
+                identity: "floor".into(),
+            },
+            limits: BudgetLimits {
+                max_model_calls: Some(2),
+                max_concurrent_operations: Some(1),
+                ..Default::default()
+            },
+        };
+        let (old, journal) = ctx(&store, &lease, &spec);
+        let model = Gateway {
+            calls: AtomicUsize::new(0),
+            started: tokio::sync::Notify::new(),
+            pure,
+        };
+        {
+            let work = sample_model(&model, request(), &old, "orphan", true, |_| async {
+                Ok(())
+            });
+            tokio::pin!(work);
+            tokio::select! { result=&mut work=>panic!("{result:?}"), _=model.started.notified()=>{} }
+        }
+        let original = journal.model_targets().await.unwrap().remove(0);
+        let physical = journal.physical_journal(original.ticket.clone()).unwrap();
+        assert!(physical.orphaned_admission().await.unwrap().is_none());
+        assert!(matches!(
+            sample_model(&model, request(), &old, "orphan", true, |_| async {
+                Ok(())
+            })
+            .await,
+            Err(Error::GovernancePaused(_))
+        ));
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .inspect(&spec.scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_operations,
+            1
+        );
+        store.release_lease(&lease).await.unwrap();
+        drop(old);
+        let reopened = SqliteStore::open(&db).unwrap();
+        let foreign = reopened
+            .acquire_lease(
+                "foreign".into(),
+                "foreign-worker".into(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let (_, wrong) = ctx(&reopened, &foreign, &spec);
+        assert!(
+            wrong
+                .physical_journal(original.ticket.clone())
+                .unwrap()
+                .orphaned_admission()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        reopened.release_lease(&foreign).await.unwrap();
+        let fresh = reopened
+            .acquire_lease(
+                "scope".into(),
+                "worker-b".into(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let (new, recovery) = ctx(&reopened, &fresh, &spec);
+        assert!(
+            physical
+                .claim(2, "b".repeat(64), "d".repeat(64))
+                .await
+                .is_err()
+        );
+        let orphan = recovery.physical_journal(original.ticket.clone()).unwrap();
+        assert!(orphan.orphaned_admission().await.unwrap().is_some());
+        let outcome = sample_model(&model, request(), &new, "orphan", true, |_| async {
+            Ok(())
+        })
+        .await;
+        if pure {
+            assert_eq!(outcome.unwrap().output, "successor");
+            assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(
+                matches!(outcome,Err(Error::GovernancePaused(reason)) if reason["accounting_deferred"]==json!(true))
+            );
+            assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        }
+        let ledger = reopened.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(ledger.active_operations, 0);
+        assert_eq!(ledger.used.model_calls, u64::from(pure));
+        assert_eq!(ledger.reserved.model_calls, 1);
+        assert!(orphan.deferred_proof().await.unwrap().is_some());
+        assert!(
+            orphan
+                .claim(2, "b".repeat(64), "d".repeat(64))
+                .await
+                .is_err()
+        );
+        reopened.release_lease(&fresh).await.unwrap();
+    }
+}

@@ -315,6 +315,42 @@ where
             unbounded_tokens,
         )
         .await?;
+        if model.supports_deferred_accounting() {
+            if let Some((original, receipts)) = evidence.orphaned.take() {
+                let journal = evidence
+                    .physical_journal()?
+                    .ok_or_else(|| Error::Checkpoint("orphaned physical journal missing".into()))?;
+                let failure = ModelFailure {
+                    category: "transport".into(),
+                    message: "native model worker lost after possible send".into(),
+                    status: None,
+                    retryable: true,
+                    retry_after_ms: None,
+                    code: Some("worker_lost".into()),
+                    details: Value::Null,
+                };
+                journal
+                    .prepare_orphan_deferral(
+                        &original,
+                        &receipts,
+                        planned_successor(&failure, &control.retry, attempt),
+                    )
+                    .await?;
+                let intent = journal
+                    .retired_accounting_intent()
+                    .await?
+                    .ok_or_else(|| Error::Checkpoint("orphaned retirement missing".into()))?;
+                runtime::defer_orphaned_accounting(context, &intent).await?;
+                if let Some(permit) = intent.successor {
+                    await_successor(context, permit, attempt, &control.retry, &mut emit).await?;
+                    continue;
+                }
+                return Err(Error::GovernancePaused(
+                    json!({"kind":"budget_uncertain","operation_id":operation,"accounting_deferred":true,
+                    "effect_regeneration_proven":journal.regeneration_authorized().await?,"physical_receipts":receipts}),
+                ));
+            }
+        }
         let admission = runtime::reserve(
             context,
             &operation,
@@ -455,11 +491,19 @@ where
                                 output_tokens: physical.known_output,
                                 physical_requests: calls,
                             });
+                        let legacy_or_certified = if model.supports_deferred_accounting() {
+                            match evidence.physical_journal()? {
+                                Some(journal) => journal.recovery_regeneration_authorized().await?,
+                                None => false,
+                            }
+                        } else {
+                            !crate::model::has_hosted_tools(&request) || calls == physical.no_effect
+                        };
                         let failure = ModelFailure {
-                        category: "transport".into(),
+                            category: "transport".into(),
                         message: "original physical model requests reconciled; no recoverable native answer".into(),
                         status: None,
-                        retryable: !crate::model::has_hosted_tools(&request) || calls == physical.no_effect,
+                        retryable: legacy_or_certified,
                         retry_after_ms: None,
                         code: Some("lost_native_response".into()),
                         details: Value::Null,
@@ -555,7 +599,14 @@ where
                                     context
                                         .capabilities
                                         .get::<crate::model::physical::ReceiptAuthorityBinding>(),
-                                ).with_effect_authority(context.capabilities.get::<crate::model::physical::GenerationEffectAuthorityBinding>()),
+                                ).with_effect_authority(context.capabilities.get::<crate::model::physical::GenerationEffectAuthorityBinding>()).with_original_admission(
+                                if model.supports_deferred_accounting() && runtime::supports_deferral(&held) {
+                                    Some(crate::model::physical::OriginalAdmission::metered(
+                                        &held.iter().map(|h|h.reservation.clone()).collect::<Vec<_>>(),
+                                        held.first().and_then(|h|h.entry.store.storage_identity()),
+                                    ))
+                                } else {None}
+                            ),
                         );
                         attempt_context.capabilities.insert_arc(dispatch.clone());
                         Some(dispatch)

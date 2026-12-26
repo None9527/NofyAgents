@@ -616,6 +616,65 @@ pub(crate) async fn defer_model_accounting(
     Ok(())
 }
 
+/// Recover an old closed journal without new admission or an active capacity
+/// guard. The exact persisted original floors and native storage identity
+/// are authoritative, not the current model bound or budget deadline.
+pub(crate) async fn defer_orphaned_accounting(
+    context: &RunContext,
+    intent: &crate::model::physical::RetiredAccountingIntent,
+) -> Result<(), Error> {
+    let control = context
+        .capabilities
+        .get::<BudgetControl>()
+        .ok_or_else(|| Error::Composition("orphaned budget authority missing".into()))?;
+    let first = control
+        .entries
+        .first()
+        .ok_or_else(|| Error::Composition("orphaned budget authority missing".into()))?;
+    if !first.store.supports_model_deferral()
+        || intent.unmetered
+        || intent.store_identity.is_none()
+        || first.store.storage_identity() != intent.store_identity
+        || control
+            .entries
+            .iter()
+            .any(|entry| !same_store(&first.store, &entry.store))
+        || intent.floors.iter().any(|(scope, _)| {
+            !control
+                .entries
+                .iter()
+                .any(|entry| entry.spec.scope == *scope)
+        })
+    {
+        return Err(Error::Checkpoint(
+            "orphaned original budget authority changed".into(),
+        ));
+    }
+    let reservations = intent
+        .floors
+        .iter()
+        .map(|(scope, request)| BudgetReservation {
+            scope: scope.clone(),
+            request: request.clone(),
+        })
+        .collect::<Vec<_>>();
+    let summaries = first
+        .store
+        .defer_model_group(&reservations, &intent.proof)
+        .await?;
+    if summaries.len() != reservations.len()
+        || summaries
+            .iter()
+            .zip(&reservations)
+            .any(|(summary, reservation)| &summary.spec.scope != reservation.scope())
+    {
+        return Err(Error::Checkpoint(
+            "orphaned accounting returned mismatched authority".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Result<(), Error> {
     let Some(first) = held.first() else {
         return Ok(());

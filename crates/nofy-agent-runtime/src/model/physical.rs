@@ -170,6 +170,101 @@ pub(crate) struct SuccessorPermit {
     pub retry_at_ms: u64,
 }
 
+/// Native admission is sealed atomically with the first physical claim;
+/// recovery can therefore retire the original debt even after a policy change
+/// or its deadline expired, without admitting any new request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OriginalAdmission {
+    pub floors: Vec<(BudgetScope, BudgetRequest)>,
+    pub store_identity: Option<String>,
+    pub unmetered: bool,
+}
+impl OriginalAdmission {
+    pub(crate) fn metered(
+        reservations: &[BudgetReservation],
+        store_identity: Option<String>,
+    ) -> Self {
+        Self {
+            floors: reservations
+                .iter()
+                .map(|r| (r.scope().clone(), r.request().clone()))
+                .collect(),
+            store_identity,
+            unmetered: false,
+        }
+    }
+    pub(crate) fn unmetered() -> Self {
+        Self {
+            floors: Vec::new(),
+            store_identity: None,
+            unmetered: true,
+        }
+    }
+    fn validate(&self, ticket: &ModelReconciliationTicket) -> Result<(), Error> {
+        validate_original_floors(&self.floors, self.unmetered, ticket)?;
+        if self.unmetered && self.store_identity.is_some()
+            || self
+                .store_identity
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 8192)
+        {
+            return Err(error("invalid original budget authority identity"));
+        }
+        Ok(())
+    }
+}
+
+fn operation_id(ticket: &ModelReconciliationTicket) -> Result<String, Error> {
+    let r = &ticket.request;
+    if r.generation == 0 {
+        serde_json::to_string(&(&r.operation_id, ticket.attempt))
+    } else {
+        serde_json::to_string(&(&r.operation_id, ticket.attempt, r.generation))
+    }
+    .map_err(error)
+}
+
+fn validate_original_floors(
+    floors: &[(BudgetScope, BudgetRequest)],
+    unmetered: bool,
+    ticket: &ModelReconciliationTicket,
+) -> Result<(), Error> {
+    let operation_id = operation_id(ticket)?;
+    if floors.is_empty() != unmetered
+        || floors.len() > 256
+        || floors
+            .windows(2)
+            .any(|pair| matches!(pair,[a,b] if a.0>=b.0))
+        || floors.iter().any(|(_, request)| {
+            request.operation_id != operation_id
+                || request.fingerprint != ticket.request.request_fingerprint
+                || request.activity != crate::governance::BudgetActivity::Operation
+                || request.reserve.model_calls == 0
+                || request.reserve.tool_calls != 0
+                || request.reserve.child_calls != 0
+        })
+    {
+        return Err(error("invalid original model admission"));
+    }
+    Ok(())
+}
+
+fn generation_only_or_unsent(
+    receipts: &[PhysicalReceipt],
+    authorities: &BTreeMap<u64, String>,
+) -> bool {
+    !receipts.is_empty()
+        && receipts.iter().all(|receipt| {
+            matches!(receipt.observation, Some(PhysicalObservation::Unsent))
+                || receipt
+                    .authoritative
+                    .as_ref()
+                    .is_some_and(|proof| proof.outcome == AuthoritativeOutcome::NoEffect)
+                || authorities.contains_key(&receipt.request.ordinal)
+        })
+}
+
 /// Immutable snapshot of the possible-send claims and original budget floors
 /// when the local candidate was retired. Later observations may fill missing
 /// fields, but never rewrite this snapshot or authorize an old result.
@@ -177,6 +272,8 @@ pub(crate) struct SuccessorPermit {
 #[serde(deny_unknown_fields)]
 struct DeferralIntent {
     floors: Vec<(BudgetScope, BudgetRequest)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_identity: Option<String>,
     original_receipts: Vec<PhysicalReceipt>,
     local_dispatch_count: u64,
     // Immutable classification for the exact ordinal/body/route in original_receipts.
@@ -190,29 +287,19 @@ struct DeferralIntent {
 impl DeferralIntent {
     fn proof(&self, ticket: &ModelReconciliationTicket) -> Result<ModelDeferral, Error> {
         let r = &ticket.request;
-        let operation_id = if r.generation == 0 {
-            serde_json::to_string(&(&r.operation_id, ticket.attempt))
-        } else {
-            serde_json::to_string(&(&r.operation_id, ticket.attempt, r.generation))
+        let operation_id = operation_id(ticket)?;
+        OriginalAdmission {
+            floors: self.floors.clone(),
+            store_identity: self.store_identity.clone(),
+            unmetered: self.unmetered,
         }
-        .map_err(error)?;
+        .validate(ticket)?;
         let scopes = self
             .floors
             .iter()
             .map(|(scope, _)| scope.clone())
             .collect::<Vec<_>>();
-        if self.floors.is_empty() != self.unmetered
-            || self.floors.len() > 256
-            || scopes.windows(2).any(|pair| matches!(pair,[a,b] if a>=b))
-            || self.floors.iter().any(|(_, request)| {
-                request.operation_id != operation_id
-                    || request.fingerprint != r.request_fingerprint
-                    || request.activity != crate::governance::BudgetActivity::Operation
-                    || request.reserve.model_calls == 0
-                    || request.reserve.tool_calls != 0
-                    || request.reserve.child_calls != 0
-            })
-            || self.original_receipts.is_empty()
+        if self.original_receipts.is_empty()
             || self.original_receipts.len() as u64 != self.local_dispatch_count
             || self.generation_only.iter().any(|(ordinal, identity)| {
                 *ordinal == 0
@@ -236,14 +323,7 @@ impl DeferralIntent {
         })
     }
     fn regeneration_authorized(&self) -> bool {
-        self.original_receipts.iter().all(|receipt| {
-            matches!(receipt.observation, Some(PhysicalObservation::Unsent))
-                || receipt
-                    .authoritative
-                    .as_ref()
-                    .is_some_and(|proof| proof.outcome == AuthoritativeOutcome::NoEffect)
-                || self.generation_only.contains_key(&receipt.request.ordinal)
-        })
+        generation_only_or_unsent(&self.original_receipts, &self.generation_only)
     }
     fn check_current(&self, current: &[PhysicalReceipt]) -> Result<(), Error> {
         if self.original_receipts.len() != current.len()
@@ -273,6 +353,8 @@ impl DeferralIntent {
 struct JournalState {
     ticket: ModelReconciliationTicket,
     requests: Vec<PhysicalReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<OriginalAdmission>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     generation_only: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +374,7 @@ pub(crate) struct RetiredAccountingIntent {
     pub floors: Vec<(BudgetScope, BudgetRequest)>,
     pub successor: Option<SuccessorPermit>,
     pub unmetered: bool,
+    pub store_identity: Option<String>,
 }
 
 pub(crate) struct Journal {
@@ -340,6 +423,7 @@ impl Journal {
                 JournalState {
                     ticket: self.ticket.clone(),
                     requests: Vec::new(),
+                    admission: None,
                     generation_only: BTreeMap::new(),
                     settlement: None,
                     closed: false,
@@ -386,7 +470,20 @@ impl Journal {
                 }) {
                     return Err(error("invalid physical effect authority evidence"));
                 }
+                if let Some(admission) = &state.admission {
+                    admission.validate(&state.ticket)?;
+                    if state.requests.is_empty() {
+                        return Err(error("admission without a physical claim"));
+                    }
+                }
                 if let Some(intent) = &state.deferral {
+                    if state.admission.as_ref().is_some_and(|a| {
+                        a.floors != intent.floors
+                            || a.unmetered != intent.unmetered
+                            || a.store_identity != intent.store_identity
+                    }) {
+                        return Err(error("retirement changed original admission"));
+                    }
                     if intent.generation_only != state.generation_only {
                         return Err(error("deferred physical effect evidence changed"));
                     }
@@ -450,8 +547,15 @@ impl Journal {
         request_digest: String,
         receipt_authority: Option<String>,
     ) -> Result<PhysicalRequest, Error> {
-        self.claim_with_effect(ordinal, route, request_digest, receipt_authority, None)
-            .await
+        self.claim_with_effect(
+            ordinal,
+            route,
+            request_digest,
+            receipt_authority,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn claim_with_effect(
@@ -461,6 +565,7 @@ impl Journal {
         request_digest: String,
         receipt_authority: Option<String>,
         generation_only: Option<String>,
+        admission: Option<&OriginalAdmission>,
     ) -> Result<PhysicalRequest, Error> {
         if generation_only
             .as_ref()
@@ -498,9 +603,16 @@ impl Journal {
         }
         let epoch = self.store.fencing_epoch();
         if state.requests.is_empty() {
+            if let Some(admission) = admission {
+                admission.validate(&self.ticket)?;
+            }
+            state.admission = admission.cloned();
             state.owner_epoch = epoch;
         } else if state.owner_epoch != epoch {
             return Err(error("physical dispatch belongs to another owner epoch"));
+        }
+        if state.admission.as_ref() != admission {
+            return Err(error("physical dispatch original admission changed"));
         }
         let request = PhysicalRequest {
             id: self.physical_id(ordinal),
@@ -715,11 +827,15 @@ impl Journal {
         successor: Option<SuccessorPermit>,
     ) -> Result<ModelDeferral, Error> {
         self.prepare_deferral_kind(
-            reservations,
+            reservations
+                .iter()
+                .map(|r| (r.scope().clone(), r.request().clone()))
+                .collect(),
             local_dispatch_count,
             original_receipts,
             false,
             successor,
+            false,
         )
         .await
     }
@@ -730,27 +846,42 @@ impl Journal {
         successor: Option<SuccessorPermit>,
     ) -> Result<ModelDeferral, Error> {
         self.prepare_deferral_kind(
-            &[],
+            Vec::new(),
             local_dispatch_count,
             original_receipts,
             true,
             successor,
+            false,
         )
         .await
     }
+    pub(crate) async fn prepare_orphan_deferral(
+        &self,
+        admission: &OriginalAdmission,
+        original_receipts: &[PhysicalReceipt],
+        successor: Option<SuccessorPermit>,
+    ) -> Result<ModelDeferral, Error> {
+        self.prepare_deferral_kind(
+            admission.floors.clone(),
+            original_receipts.len() as u64,
+            original_receipts,
+            admission.unmetered,
+            successor,
+            true,
+        )
+        .await
+    }
+
     async fn prepare_deferral_kind(
         &self,
-        reservations: &[BudgetReservation],
+        floors: Vec<(BudgetScope, BudgetRequest)>,
         local_dispatch_count: u64,
         original_receipts: &[PhysicalReceipt],
         unmetered: bool,
         successor: Option<SuccessorPermit>,
+        orphaned: bool,
     ) -> Result<ModelDeferral, Error> {
         let (revision, mut state) = self.load().await?;
-        let floors = reservations
-            .iter()
-            .map(|r| (r.scope().clone(), r.request().clone()))
-            .collect::<Vec<_>>();
         if let Some(intent) = &state.deferral {
             if intent.floors != floors
                 || intent.local_dispatch_count != local_dispatch_count
@@ -763,8 +894,22 @@ impl Journal {
         if state.closed || state.settlement.is_some() {
             return Err(error("physical attempt already closed for another reason"));
         }
+        if state
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.floors != floors || a.unmetered != unmetered)
+            || orphaned && (state.admission.is_none() || !self.newer_owner(&state))
+        {
+            return Err(error(
+                "retirement lacks the original admission or fenced owner",
+            ));
+        }
         let mut intent = DeferralIntent {
             floors,
+            store_identity: state
+                .admission
+                .as_ref()
+                .and_then(|a| a.store_identity.clone()),
             original_receipts: original_receipts.to_vec(),
             local_dispatch_count,
             generation_only: state.generation_only.clone(),
@@ -817,6 +962,7 @@ impl Journal {
                     floors: intent.floors.clone(),
                     successor: intent.successor,
                     unmetered: intent.unmetered,
+                    store_identity: intent.store_identity.clone(),
                 })
             })
             .transpose()
@@ -866,6 +1012,31 @@ impl Journal {
         self.save(revision, state).await
     }
 
+    fn newer_owner(&self, state: &JournalState) -> bool {
+        match (&state.owner_epoch, self.store.fencing_epoch()) {
+            (Some(previous), Some(current)) => {
+                previous.scope == current.scope && current.generation > previous.generation
+            }
+            _ => false,
+        }
+    }
+    pub(crate) async fn orphaned_admission(&self) -> Result<Option<OriginalAdmission>, Error> {
+        let (_, state) = self.load().await?;
+        if state.closed
+            || state.settlement.is_some()
+            || state.requests.is_empty()
+            || !self.newer_owner(&state)
+        {
+            return Ok(None);
+        }
+        Ok(state.admission)
+    }
+    pub(crate) async fn recovery_regeneration_authorized(&self) -> Result<bool, Error> {
+        let (_, state) = self.load().await?;
+        Ok(self.newer_owner(&state)
+            && generation_only_or_unsent(&state.requests, &state.generation_only))
+    }
+
     pub(crate) async fn unfinished_receipts(
         &self,
         authority: Option<&dyn ReceiptAuthority>,
@@ -875,12 +1046,7 @@ impl Journal {
         // response is still being delivered. Only a strictly newer, same
         // storage/run lease fences that original worker. A standalone SDK
         // must use explicit reconciliation rather than guessing from clocks.
-        let newer_owner = match (&state.owner_epoch, self.store.fencing_epoch()) {
-            (Some(previous), Some(current)) => {
-                previous.scope == current.scope && current.generation > previous.generation
-            }
-            _ => false,
-        };
+        let newer_owner = self.newer_owner(&state);
         if state.deferral.is_none() && (state.closed || !newer_owner) {
             return Ok(Vec::new());
         }

@@ -11,6 +11,10 @@ pub(super) struct AttemptEvidence {
     pub native_settlement: Option<BudgetReceipt>,
     pub deferred: Option<ModelDeferral>,
     pub successor: Option<crate::model::physical::SuccessorPermit>,
+    pub orphaned: Option<(
+        crate::model::physical::OriginalAdmission,
+        Vec<crate::model::physical::PhysicalReceipt>,
+    )>,
     pub physical_recovery: Option<(
         Vec<crate::model::physical::PhysicalReceipt>,
         crate::model::physical::UsageSummary,
@@ -75,6 +79,7 @@ impl AttemptEvidence {
                 "operator evidence conflicts with an already prepared native settlement".into(),
             ));
         }
+        let mut orphaned = None;
         let physical_recovery = if native_settlement.is_none() && result.is_none() {
             match (&journal, &target) {
                 (Some(journal), Some(target)) => {
@@ -87,7 +92,34 @@ impl AttemptEvidence {
                         receipts = physical.unfinished_receipts(source.as_ref().map(|s| s.0.as_ref())) => receipts?,
                     };
                     let summary = crate::model::physical::summarize(&receipts)?;
-                    (!receipts.is_empty() && summary.unknown == 0).then_some((receipts, summary))
+                    if !receipts.is_empty() && summary.unknown > 0 && deferred.is_none() {
+                        if let Some(admission) = physical.orphaned_admission().await? {
+                            let original = journal
+                                .pending_model_target(&target.ticket)
+                                .await?
+                                .ok_or_else(|| {
+                                    Error::Checkpoint("orphaned model target missing".into())
+                                })?;
+                            if original.unmetered != admission.unmetered
+                                || original.evidence_accepted
+                                || admission.floors.iter().any(|(_, req)| {
+                                    req.reserve != original.reserved
+                                        || req.unbounded_tokens != original.unbounded_tokens
+                                })
+                            {
+                                return Err(Error::Checkpoint(
+                                    "orphaned original model admission/evidence changed".into(),
+                                ));
+                            }
+                            orphaned = Some((admission, receipts));
+                            None
+                        } else {
+                            None
+                        }
+                    } else {
+                        (!receipts.is_empty() && summary.unknown == 0)
+                            .then_some((receipts, summary))
+                    }
                 }
                 _ => None,
             }
@@ -101,6 +133,7 @@ impl AttemptEvidence {
             native_settlement,
             deferred,
             successor,
+            orphaned,
             physical_recovery,
         })
     }

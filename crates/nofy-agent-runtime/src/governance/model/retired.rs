@@ -180,7 +180,12 @@ pub(super) async fn settle_retired_for_recovery(
         })
         .collect::<Vec<_>>();
     if !intent.unmetered {
-        if !store.supports_model_deferral() {
+        if !store.supports_model_deferral()
+            || intent
+                .store_identity
+                .as_ref()
+                .is_some_and(|id| store.storage_identity().as_ref() != Some(id))
+        {
             return Err(Error::Composition(
                 "retired accounting requires the original native authority".into(),
             ));

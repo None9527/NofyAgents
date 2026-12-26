@@ -427,3 +427,16 @@ Agent 负责语义何时读取或省略；上下文构建不拥有原件删除�
 分支/版本发布只继承显式授权的引用，不因 hash 相同扩大访问权限。GC 采用原子引用可达性和
 租约/正在使用保护，不以 TTL 或网关 file ID 到期推断原始对象可删除。普通路径不能引入额外
 模型轮次；真实评估从端到端精度、摩擦、耗时、传输和内存综合比较。M2/M3 稳定收口之后单独实现。
+
+
+### M2：硬退出后的原始 admission 与 lease 边界
+
+V2 Native 的第一次 possible-send claim 同一 CAS 保存 OriginalAdmission（全部原预算 floor、
+原 store identity 与原 BudgetRequest），不是新增一轮持久化或模型调用。后续物理请求只能沿用该身份。
+原 worker 在保存 claim 后退出时，只有严格同 scope 新 fence epoch 可以取得 orphan admission，
+将可能发送的原物理请求封存为退役并释放原 ledger concurrency；保留最坏账务 reservation。
+此步骤直接针对原 admission，不借助新预算 admission，后继请求仍须独立满足所有当前硬限额。
+无上述证明的旧版、不同 scope、当前活跃 owner、陌生效果不能自动续接。新 CAS 退役证明绑定
+原 store identity，已完全分类的 V2 usage 仍不能仅凭未声明 hosted tools 推断无外部副作用。
+SQLite 真实租约丢失/重开测试覆盖同 epoch 不重发、异 scope 不接管、严格新 epoch 退役、
+纯生成允许新物理 id、未知效果仅释放占用而保持暂停。

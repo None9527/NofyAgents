@@ -271,6 +271,7 @@ pub struct ModelDispatch {
     journal: Option<std::sync::Arc<physical::Journal>>,
     authority: Option<std::sync::Arc<physical::ReceiptAuthorityBinding>>,
     effect_authority: Option<std::sync::Arc<physical::GenerationEffectAuthorityBinding>>,
+    admission: Option<physical::OriginalAdmission>,
 }
 
 pub struct PhysicalDispatch {
@@ -311,6 +312,14 @@ impl ModelDispatch {
         authority: Option<std::sync::Arc<physical::GenerationEffectAuthorityBinding>>,
     ) -> Self {
         self.effect_authority = authority;
+        self
+    }
+
+    pub(crate) fn with_original_admission(
+        mut self,
+        admission: Option<physical::OriginalAdmission>,
+    ) -> Self {
+        self.admission = admission;
         self
     }
 
@@ -363,7 +372,14 @@ impl ModelDispatch {
         let request = match &self.journal {
             Some(journal) => {
                 journal
-                    .claim_with_effect(ordinal, route, request_digest, authority, generation_only)
+                    .claim_with_effect(
+                        ordinal,
+                        route,
+                        request_digest,
+                        authority,
+                        generation_only,
+                        self.admission.as_ref(),
+                    )
                     .await?
             }
             None => physical::PhysicalRequest {
