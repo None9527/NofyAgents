@@ -15,6 +15,7 @@ mod hook;
 mod inventory;
 mod mailbox;
 mod managed;
+mod media_read;
 mod media_stage;
 mod observe;
 mod queries;
@@ -331,7 +332,7 @@ impl NetworkRuntimeCore {
     fn decode_identity(&self, row: &sqlx::any::AnyRow) -> Result<String, Error> {
         let version: i64 = row.try_get("version").map_err(db_error)?;
         let id: String = row.try_get("identity").map_err(db_error)?;
-        if !matches!(version, 1 | 2) || uuid::Uuid::parse_str(&id).is_err() {
+        if !matches!(version, 1..=3) || uuid::Uuid::parse_str(&id).is_err() {
             return Err(invalid("unsupported or invalid authority identity"));
         }
         Ok(format!(
@@ -356,7 +357,7 @@ impl NetworkRuntimeCore {
         .await
         .map_err(db_error)?;
         if self.decode_identity(&row)? != self.identity
-            || row.try_get::<i64, _>("version").map_err(db_error)? != 2
+            || row.try_get::<i64, _>("version").map_err(db_error)? != 3
         {
             return Err(invalid("authority identity/schema changed"));
         }

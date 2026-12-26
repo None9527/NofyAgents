@@ -78,6 +78,9 @@ impl<A: RuntimeAuthorityPort + ?Sized + 'static> RuntimeNotifications for Author
     }
 }
 impl<A: RuntimeAuthorityPort + ?Sized + 'static> RuntimeAuthorityPort for AuthorityHandle<A> {
+    fn media_catalog(&self) -> Option<&dyn crate::media::MediaCatalog> {
+        self.0.media_catalog()
+    }
     fn event_clock(&self) -> Arc<dyn Clock> {
         self.0.event_clock()
     }
@@ -120,6 +123,9 @@ impl RuntimeNotifications for RuntimeHandle {
     }
 }
 impl RuntimeAuthorityPort for RuntimeHandle {
+    fn media_catalog(&self) -> Option<&dyn crate::media::MediaCatalog> {
+        self.0.media_catalog()
+    }
     fn event_clock(&self) -> Arc<dyn Clock> {
         self.0.event_clock()
     }

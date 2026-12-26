@@ -23,7 +23,7 @@ pub struct JobMediaOrigin {
 }
 
 impl JobMediaOrigin {
-    fn validate(&self) -> Result<(), Error> {
+    pub(super) fn validate(&self) -> Result<(), Error> {
         if [&self.run_id, &self.thread_id]
             .into_iter()
             .any(|id| id.trim().is_empty() || id.len() > 4096)
@@ -478,7 +478,7 @@ pub(crate) async fn catalog_contract(
 /// Exercise the real queue admission rather than a stand-alone state mock.
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
 pub(crate) async fn publication_contract<
-    A: crate::runtime_contract::RuntimeAuthority + MediaStageCatalog,
+    A: crate::runtime_contract::RuntimeAuthority + MediaStageCatalog + super::JobMediaReadCatalog,
 >(
     catalog: &A,
     authority: &str,
@@ -649,5 +649,190 @@ pub(crate) async fn publication_contract<
             .is_err()
     );
     assert!(catalog.execution_job(&misuse).await.unwrap().is_none());
+
+    // Physical read admission uses the *committed* original job and a live
+    // lease, not a digest, prospective writer ticket or requested scope.
+    use futures::TryStreamExt;
+    use std::time::Duration;
+    let lease = catalog
+        .acquire_lease(
+            accepted.submission.thread_key(),
+            "reader-one".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let reference = reachable.reference().unwrap();
+    let request =
+        super::MediaReadRequest::fresh(ticket.origin().clone(), reference.clone(), 4..12).unwrap();
+    assert!(
+        catalog.hold_job_media(&lease, &request).await.is_err(),
+        "queued is not active read authority"
+    );
+    let claimed = catalog
+        .claim_queued_job(&lease, &run, &accepted.digest, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!claimed.initialized);
+    // A queue claim is not an acknowledged running job. Exercise the real
+    // begin + checkpoint proof + input acknowledgment used by the worker.
+    let composition = compiled.composition_identity().to_string();
+    catalog
+        .begin_execution(
+            &lease,
+            crate::history::ExecutionRecord {
+                submission: Some(accepted.digest.clone()),
+                run_id: run.clone(),
+                thread_id: thread.clone(),
+                snapshot: accepted.submission.snapshot.clone(),
+                composition: composition.clone(),
+                status: "running".into(),
+                outcome: None,
+                error: None,
+                model_failure: None,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let proof = claimed.saved.proof().unwrap();
+    use crate::Checkpointer;
+    catalog
+        .fenced_state(&lease)
+        .unwrap()
+        .save(
+            lease.key(),
+            None,
+            crate::Checkpoint {
+                version: 1,
+                revision: 1,
+                composition,
+                state: crate::RunState {
+                    execution_run_id: Some(run.clone()),
+                    input_progress: crate::mailbox::InputProgress {
+                        initial: Some(proof),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    catalog
+        .acknowledge_initial_job_input(&lease, &claimed.saved)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.execution_job(&run).await.unwrap().unwrap().status,
+        crate::runtime_contract::JobStatus::Running
+    );
+    let foreign = catalog
+        .acquire_lease(
+            "unrelated-media-thread".into(),
+            "reader-other".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(catalog.hold_job_media(&foreign, &request).await.is_err());
+    catalog.release_lease(&foreign).await.unwrap();
+
+    let mut wrong_origin = ticket.origin().clone();
+    wrong_origin.attachment_index = 1;
+    let wrong_request =
+        super::MediaReadRequest::fresh(wrong_origin, reference.clone(), 4..12).unwrap();
+    assert!(
+        catalog
+            .hold_job_media(&lease, &wrong_request)
+            .await
+            .is_err()
+    );
+    let other = catalog
+        .media_stage(&wrong_position)
+        .await
+        .unwrap()
+        .unwrap()
+        .reference()
+        .unwrap();
+    assert_eq!(other.sha256(), reference.sha256());
+    let wrong_reference =
+        super::MediaReadRequest::fresh(ticket.origin().clone(), other, 4..12).unwrap();
+    assert!(
+        catalog
+            .hold_job_media(&lease, &wrong_reference)
+            .await
+            .is_err(),
+        "equal bytes are not permission"
+    );
+    use super::MediaReadAdmission::{AlreadyHeld, Granted};
+    let (a, b) = tokio::join!(
+        catalog.hold_job_media(&lease, &request),
+        catalog.hold_job_media(&lease, &request)
+    );
+    let grant = match (a.unwrap(), b.unwrap()) {
+        (Granted(grant), AlreadyHeld) | (AlreadyHeld, Granted(grant)) => grant,
+        other => panic!("one physical reader only: {other:?}"),
+    };
+    assert_eq!(grant.store_identity(), "test-store");
+    assert_eq!(grant.reference(), &reference);
+    assert_eq!(grant.blob().incarnation(), ticket.incarnation());
+    let bytes = store
+        .read_range(grant.blob(), grant.range())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(bytes, b"evidence");
+    assert!(matches!(
+        catalog.hold_job_media(&lease, &request).await.unwrap(),
+        AlreadyHeld
+    ));
+    let mut tamper = serde_json::to_value(&request).unwrap();
+    tamper["start"] = serde_json::json!(0);
+    let changed = serde_json::from_value(tamper).unwrap();
+    assert!(
+        catalog.hold_job_media(&lease, &changed).await.is_err(),
+        "same hold ID cannot change range"
+    );
+
+    // Lease release/staleness cannot retire the original reader. The new
+    // owner cannot reuse its hold, and retiring the old reader cannot affect
+    // a concurrently acquired hold for the new worker.
+    catalog.release_lease(&lease).await.unwrap();
+    assert!(catalog.hold_job_media(&lease, &request).await.is_err());
+    let replacement = catalog
+        .acquire_lease(
+            accepted.submission.thread_key(),
+            "reader-two".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .hold_job_media(&replacement, &request)
+            .await
+            .is_err()
+    );
+    let fresh = super::MediaReadRequest::fresh(ticket.origin().clone(), reference, 0..3).unwrap();
+    let Granted(second) = catalog.hold_job_media(&replacement, &fresh).await.unwrap() else {
+        panic!("new reader")
+    };
+    catalog.finish_media_read(&grant).await.unwrap();
+    catalog.finish_media_read(&grant).await.unwrap();
+    assert!(matches!(
+        catalog.hold_job_media(&replacement, &fresh).await.unwrap(),
+        AlreadyHeld
+    ));
+    catalog.finish_media_read(&second).await.unwrap();
+    assert!(
+        catalog.hold_job_media(&replacement, &fresh).await.is_err(),
+        "released hold never revives"
+    );
+    catalog.release_lease(&replacement).await.unwrap();
     ticket
 }

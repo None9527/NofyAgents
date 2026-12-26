@@ -183,6 +183,15 @@ mod tests {
         let ticket = crate::media::publication_contract(&store, store.logical_identity()).await;
         drop(store);
         let reopened = SqliteStore::open(&path).unwrap();
+        use crate::runtime_contract::{RuntimeAuthorityPort, RuntimeHandle};
+        let handle = RuntimeHandle::erase(reopened.clone());
+        let media = handle
+            .media_catalog()
+            .expect("native same-authority media capability");
+        assert_eq!(
+            media.media_stage(&ticket).await.unwrap(),
+            reopened.media_stage(&ticket).await.unwrap()
+        );
         assert!(matches!(
             reopened
                 .media_stage(&ticket)
@@ -200,7 +209,7 @@ mod tests {
         let path = dir.path().join("runtime.db");
         let store = SqliteStore::open(&path).unwrap();
         store.transaction(|tx| {
-            tx.execute_batch("DROP TABLE agent_runtime_media_objects; UPDATE agent_runtime_schema SET version=1;").map_err(db_error)?;
+            tx.execute_batch("DROP TABLE agent_runtime_media_reads; DROP TABLE agent_runtime_media_objects; UPDATE agent_runtime_schema SET version=1;").map_err(db_error)?;
             Ok(())
         }).await.unwrap();
         drop(store);
@@ -234,5 +243,54 @@ mod tests {
             .unwrap();
         drop(upgraded);
         assert!(SqliteStore::open(&path).is_err());
+    }
+    #[tokio::test]
+    async fn media_reader_schema_v2_upgrade_preserves_original_catalog_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let ticket = catalog_contract(&store, store.logical_identity()).await;
+        let original = store.media_stage(&ticket).await.unwrap().unwrap();
+        store.transaction(|tx| {
+            tx.execute_batch("DROP TABLE agent_runtime_media_reads; UPDATE agent_runtime_schema SET version=2;")
+                .map_err(db_error)?;
+            Ok(())
+        }).await.unwrap();
+        drop(store);
+        let upgraded = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            upgraded.media_stage(&ticket).await.unwrap().unwrap(),
+            original
+        );
+        upgraded
+            .transaction(|tx| {
+                let version: i64 = tx
+                    .query_row("SELECT version FROM agent_runtime_schema", [], |r| r.get(0))
+                    .map_err(db_error)?;
+                assert_eq!(version, 3);
+                super::super::media_read::probe(tx)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(upgraded);
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.media_stage(&ticket).await.unwrap().unwrap(),
+            original
+        );
+        reopened
+            .transaction(|tx| {
+                tx.execute_batch("DROP TABLE agent_runtime_media_reads")
+                    .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(reopened);
+        assert!(
+            SqliteStore::open(&path).is_err(),
+            "marked reader catalog must never be recreated"
+        );
     }
 }

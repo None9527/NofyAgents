@@ -59,11 +59,44 @@ impl NetworkRuntimeCore {
                 return Err(invalid("media schema version changed concurrently"));
             }
         }
-        // Once marked 2 never silently recreate a missing catalog.
+        // Once marked, never silently recreate a missing catalog.
         sqlx::query("SELECT incarnation,reference_id,digest,payload FROM nofy_runtime_media_objects_v1 LIMIT 0")
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
+        if version <= 2 {
+            let ddl = self.query(
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_reads_v1 (hold_id VARCHAR(36) PRIMARY KEY, incarnation VARCHAR(36) NOT NULL, released BIGINT NOT NULL CHECK(released IN(0,1)), digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_reads_v1 (hold_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, incarnation VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, released BIGINT NOT NULL CHECK(released IN(0,1)), digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, INDEX nofy_media_read_incarnation (incarnation,released)) ENGINE=InnoDB",
+            );
+            sqlx::query(ddl)
+                .execute(&self.pool)
+                .await
+                .map_err(db_error)?;
+            if matches!(self.dialect, NetworkDialect::Postgres) {
+                sqlx::query("CREATE INDEX IF NOT EXISTS nofy_media_read_incarnation ON nofy_runtime_media_reads_v1(incarnation,released)").execute(&self.pool).await.map_err(db_error)?;
+            }
+            if sqlx::query("SELECT hold_id FROM nofy_runtime_media_reads_v1 LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .is_some()
+            {
+                return Err(invalid("unmarked media reader catalog is populated"));
+            }
+            let changed = sqlx::query(
+                "UPDATE nofy_runtime_authority_v1 SET version=3 WHERE slot=1 AND version=2",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if changed != 1 {
+                return Err(invalid("media reader schema version changed concurrently"));
+            }
+        }
+        sqlx::query("SELECT hold_id,incarnation,released,digest,payload FROM nofy_runtime_media_reads_v1 LIMIT 0")
+            .fetch_optional(&mut *tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)
     }
 

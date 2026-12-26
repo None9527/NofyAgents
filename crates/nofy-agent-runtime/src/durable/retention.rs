@@ -312,11 +312,14 @@ fn schema(tx: &Transaction<'_>) -> Result<(), Error> {
         .map_err(|_| failure("retention schema unavailable"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| failure("retention schema unavailable"))?;
-    if !matches!(versions.as_slice(), [1] | [2]) {
+    if !matches!(versions.as_slice(), [1] | [2] | [3]) {
         return Err(failure("unsupported retention schema"));
     }
-    if versions == [2] {
+    if matches!(versions.as_slice(), [2] | [3]) {
         super::media_stage::probe(tx)?;
+    }
+    if versions == [3] {
+        super::media_read::probe(tx)?;
     }
     const KNOWN: &[&str] = &[
         "schema",
@@ -341,6 +344,7 @@ fn schema(tx: &Transaction<'_>) -> Result<(), Error> {
         "retained_owners",
         "work_changes",
         "media_objects",
+        "media_reads",
     ];
     let mut statement = tx
         .prepare(

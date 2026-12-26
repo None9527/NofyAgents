@@ -1,0 +1,170 @@
+//! Source-bound read holds under the same SQLite job/lease transaction.
+use super::*;
+use crate::{
+    media::{
+        JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
+        MediaStage,
+    },
+    runtime_contract::{JobStatus, ProgramJobRecord, SavedJobSubmission},
+};
+use async_trait::async_trait;
+
+pub(super) fn install(db: &Connection) -> Result<(), Error> {
+    db.execute_batch(
+        "CREATE TABLE agent_runtime_media_reads(
+            hold_id TEXT PRIMARY KEY NOT NULL,
+            incarnation TEXT NOT NULL,
+            released INTEGER NOT NULL CHECK(released IN (0,1)),
+            digest TEXT NOT NULL,
+            payload TEXT NOT NULL
+        );
+        CREATE INDEX agent_runtime_media_reads_incarnation
+            ON agent_runtime_media_reads(incarnation,released);",
+    )
+    .map_err(db_error)?;
+    probe(db)
+}
+pub(super) fn probe(db: &Connection) -> Result<(), Error> {
+    db.prepare(
+        "SELECT hold_id,incarnation,released,digest,payload FROM agent_runtime_media_reads LIMIT 0",
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<MediaReadRecord>, Error> {
+    let row: Option<(String, i64, String, String)> = tx
+        .query_row(
+            "SELECT incarnation,released,digest,payload
+            FROM agent_runtime_media_reads WHERE hold_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    row.map(|(incarnation, released, digest, payload)| {
+        let record: MediaReadRecord = serde_json::from_str(&payload).map_err(db_error)?;
+        record.validate()?;
+        if record.id() != id
+            || record.incarnation() != incarnation
+            || i64::from(record.released()) != released
+            || crate::system::content_digest(&record)? != digest
+        {
+            return Err(db_error("media read hold identity changed"));
+        }
+        Ok(record)
+    })
+    .transpose()
+}
+fn source_job(tx: &Transaction<'_>, run: &str) -> Result<ProgramJobRecord, Error> {
+    let (sequence,thread_key,digest,payload,status):(u64,String,String,String,String)=tx.query_row(
+        "SELECT sequence,thread_key,digest,payload,status FROM agent_runtime_jobs WHERE run_id=?1",
+        [run], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    ).optional().map_err(db_error)?.ok_or_else(||db_error("media source job missing"))?;
+    let saved: SavedJobSubmission = serde_json::from_str(&payload).map_err(db_error)?;
+    saved.submission.validate()?;
+    if saved.digest()? != digest
+        || saved.submission.thread_key() != thread_key
+        || saved.submission.run_id != run
+        || sequence == 0
+    {
+        return Err(db_error("media source job identity changed"));
+    }
+    Ok(ProgramJobRecord {
+        sequence,
+        digest,
+        submission: saved.submission,
+        status: JobStatus::from_storage(&status)?,
+    })
+}
+fn source_stage(tx: &Transaction<'_>, id: &str) -> Result<MediaStage, Error> {
+    let (incarnation,digest,payload):(String,String,String)=tx.query_row(
+        "SELECT incarnation,digest,payload FROM agent_runtime_media_objects WHERE reference_id=?1",
+        [id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional().map_err(db_error)?.ok_or_else(||db_error("media reference missing"))?;
+    let stage: MediaStage = serde_json::from_str(&payload).map_err(db_error)?;
+    if stage.ticket().incarnation().as_str() != incarnation
+        || stage.ticket().reference_id() != id
+        || crate::system::content_digest(&stage)? != digest
+    {
+        return Err(db_error("media reference identity changed"));
+    }
+    Ok(stage)
+}
+#[async_trait]
+impl JobMediaReadCatalog for SqliteStore {
+    async fn hold_job_media(
+        &self,
+        lease: &Lease,
+        request: &MediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        request.validate()?;
+        let lease = lease.clone();
+        let request = request.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            let job = source_job(tx, &request.origin().run_id)?;
+            let active: Option<String> = tx.query_row(
+                "SELECT active_run FROM agent_runtime_threads WHERE key=?1 AND active_run != ''",
+                [lease.key()], |row|row.get(0),
+            ).optional().map_err(db_error)?;
+            if active.as_deref() != Some(job.submission.run_id.as_str()) {
+                return Err(db_error("media source no longer owns this active thread"));
+            }
+            let stage = source_stage(tx, request.reference().id())?;
+            let grant = MediaReadGrant::authorize(&lease, &job, &stage, &request)?;
+            let record = grant.record();
+            let admission = if let Some(prior) = load(tx, record.id())? {
+                grant.verify_replay(&prior)?;
+                MediaReadAdmission::AlreadyHeld
+            } else {
+                tx.execute(
+                    "INSERT INTO agent_runtime_media_reads
+                    (hold_id,incarnation,released,digest,payload)
+                    VALUES(?1,?2,0,?3,?4)",
+                    params![
+                        record.id(),
+                        record.incarnation(),
+                        crate::system::content_digest(record)?,
+                        serde_json::to_string(record).map_err(db_error)?
+                    ],
+                )
+                .map_err(db_error)?;
+                MediaReadAdmission::Granted(Box::new(grant))
+            };
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(admission)
+        })
+        .await
+    }
+    async fn finish_media_read(&self, grant: &MediaReadGrant) -> Result<(), Error> {
+        let original = grant.record().clone();
+        if original.authority() != self.logical_identity() {
+            return Err(db_error("media hold belongs to another authority"));
+        }
+        self.transaction(move |tx| {
+            let prior =
+                load(tx, original.id())?.ok_or_else(|| db_error("media reader hold missing"))?;
+            let finished = prior.finish(&original)?;
+            if prior != finished {
+                let changed = tx
+                    .execute(
+                        "UPDATE agent_runtime_media_reads SET released=1,
+                        digest=?2,payload=?3 WHERE hold_id=?1 AND digest=?4",
+                        params![
+                            prior.id(),
+                            crate::system::content_digest(&finished)?,
+                            serde_json::to_string(&finished).map_err(db_error)?,
+                            crate::system::content_digest(&prior)?
+                        ],
+                    )
+                    .map_err(db_error)?;
+                if changed != 1 {
+                    return Err(db_error("media read release changed concurrently"));
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+}

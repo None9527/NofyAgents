@@ -100,6 +100,9 @@ impl crate::runtime_contract::RuntimeNotifications for NetworkRuntimeCore {
     }
 }
 impl crate::runtime_contract::RuntimeAuthorityPort for NetworkRuntimeCore {
+    fn media_catalog(&self) -> Option<&dyn crate::media::MediaCatalog> {
+        Some(self)
+    }
     fn event_clock(&self) -> std::sync::Arc<dyn crate::lease::Clock> {
         std::sync::Arc::new(crate::lease::SystemClock)
     }

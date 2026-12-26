@@ -84,7 +84,7 @@ impl NetworkRuntimeCore {
             .map_err(db_error)?
             .is_some();
         if !bound && let Some(m) = &self.managed {
-            if row.try_get::<i64, _>("version").map_err(db_error)? == 2
+            if row.try_get::<i64, _>("version").map_err(db_error)? >= 2
                 && sqlx::query("SELECT incarnation FROM nofy_runtime_media_objects_v1 LIMIT 1")
                     .fetch_optional(&mut *tx)
                     .await
@@ -93,6 +93,17 @@ impl NetworkRuntimeCore {
             {
                 return Err(invalid(
                     "populated unbound media authority cannot become managed",
+                ));
+            }
+            if row.try_get::<i64, _>("version").map_err(db_error)? >= 3
+                && sqlx::query("SELECT hold_id FROM nofy_runtime_media_reads_v1 LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?
+                    .is_some()
+            {
+                return Err(invalid(
+                    "populated unbound media reader authority cannot become managed",
                 ));
             }
             // A standalone authority that has accepted any domain state is

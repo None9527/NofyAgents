@@ -4,9 +4,17 @@
 //! The catalog/owner authority will issue scoped references and fence deletion;
 //! a digest or physical blob record never grants access to an Agent.
 mod local;
+mod read;
 mod stage;
 pub use local::LocalMediaBlobStore;
+pub use read::{
+    JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
+};
 pub use stage::*;
+
+/// Optional media catalog issued by the same Runtime authority, never an independent side database.
+pub trait MediaCatalog: MediaStageCatalog + JobMediaReadCatalog {}
+impl<T: MediaStageCatalog + JobMediaReadCatalog> MediaCatalog for T {}
 
 use crate::Error;
 use async_trait::async_trait;

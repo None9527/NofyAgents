@@ -48,6 +48,10 @@ pub trait RuntimeAuthorityPort:
     + crate::mailbox::MailboxSender
     + RuntimeNotifications
 {
+    /// Optional media catalog bound to this same authority, not a separate routing layer.
+    fn media_catalog(&self) -> Option<&dyn crate::media::MediaCatalog> {
+        None
+    }
     /// Observation timestamps are not authoritative lease expiry time.
     fn event_clock(&self) -> std::sync::Arc<dyn crate::lease::Clock>;
     /// Only definite retryable renew failures (not fence loss) return true.

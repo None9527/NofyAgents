@@ -44,3 +44,59 @@ States: staging -> verified -> reachable -> deletion_pending -> physically delet
 2. Ingest typed media via Host/Tool boundary with exact source/lineage, current observation semantics and driver-capability resolution. SDK extension, migration test, no duplicate inline primary.
 3. Projection and evidence read tool through existing context policy; model chooses selector, no hardcoded intelligence; old media scopes become eligible only with recoverability proof.
 4. Real multimodal end-to-end eval + performance, three-platform/backends. Keep optional provider remote file adapters separate. No UI in scope.
+
+### Original job read admission (native schema 3)
+
+The first read capability deliberately accepts only the original running
+job's exact attachment and a live worker lease for that job's thread key.
+The authority verifies the persisted job submission digest, source position,
+opaque reference, declared MIME, original digest/length and reachable
+incarnation in the same transaction that acquires a raw half-open range
+hold. Identical bytes and references in another job, another attachment
+position, a queued job, a stale lease or another lease key grant no access.
+
+A small separate native read catalog stores immutable reader identity,
+job digest, source, lease key/owner/fence, incarnation and range. Its
+index is by incarnation and release state; it does not clone the chunk
+manifest into each reader. Exact acquisition replay observes the original hold without minting a
+second usable reader; if its grant ACK was lost, allocate a fresh reader ID
+and retain the original hold until proof of quiescence. A changed request or retired/released ID can
+never revive the hold. Release records only the original reader's completion
+and is idempotent, even if that reader's lease has ended. Elapsed lease
+time alone never drops a physical hold or releases a newer reader.
+
+SQLite upgrades schema 1/2 to 3 transactionally; network authority
+migration serializes the same additive change under the original marker.
+A marked missing reader catalog is corruption, not a fresh database.
+No media garbage collection path is installed yet, and a grant is a
+trusted Host/storage handle, not a tool permission. Read access across
+historical turns, branches and provider-specific materialization still
+requires lineage and lifecycle verification. No text-only job touches a
+media reader table.
+
+### Next integration boundary: native materialization
+
+The durable PendingModel request and historical checkpoint keep typed
+references and original source metadata. Raw byte materialization belongs
+to the trusted model dispatch path and its registered store/codec binding,
+not to the compaction script or a new Agent context policy that overwrites
+the transcript. The resolved route must declare supported representation;
+unsupported image/audio/video/PDF is a capability observation, not silent
+text substitution. Before billing, an authorized materializer acquires one
+original source reader and verifies the exact bytes in the requested view.
+It releases the reader only after physical byte work ends; an outstanding
+hold after an uncertain reader exit remains pinned.
+
+The original logical request identity continues to bind immutable reference
+and view semantics. Route-specific encoded bytes, upload IDs and expiry
+are physical request/transport evidence. A replay must either materialize
+the same verified source/view or refuse before provider dispatch; it must
+not substitute a newly mutable path or a generated summary. First-observation
+and historical retrieval permissions remain separate. Same-thread historical
+and explicit branch grants require committed lineage validation before
+they can participate in automatic materialization.
+
+Existing text-only request construction, meter admission and native
+protocol codecs remain unchanged on the ordinary path. This is a
+model-facing projection over the existing evidence authority, not an
+extra reasoning model, blanket media budget or vendor-locked kernel.
