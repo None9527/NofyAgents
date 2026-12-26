@@ -34,7 +34,7 @@ impl SqliteStore {
                 COALESCE(json_extract(c.payload,'$.kind'),'agent'),p.revision,json_extract(p.payload,'$.version'),
                 json_extract(p.payload,'$.composition')=json_extract(c.payload,'$.composition'),
                 json_extract(p.payload,'$.state.execution_run_id'),COALESCE(json_extract(p.payload,'$.state.model_sequence'),0),
-                json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]')
+                json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]'),COALESCE(json_type(p.payload,'$.history_head')='object',0)
                 FROM agent_runtime_children c LEFT JOIN agent_runtime_checkpoints p ON p.key=COALESCE(
                     json_extract(c.payload,'$.checkpoint_key'),printf('%d:%s%s',
                         length(CAST(json_extract(c.payload,'$.agent_name') AS BLOB)),json_extract(c.payload,'$.agent_name'),json_extract(c.payload,'$.thread_id')))
@@ -56,7 +56,10 @@ impl SqliteStore {
                     let version: Option<u32> = row.get(5).map_err(db_error)?;
                     let matches: Option<bool> = row.get(6).map_err(db_error)?;
                     let owner: Option<String> = row.get(7).map_err(db_error)?;
-                    if version != Some(1) || matches != Some(true) || owner.as_ref().is_some_and(|id| id != &run) {
+                    // Advisory metadata accepts either physical storage envelope; the
+                    // reconciliation action still restores and verifies the entire checkpoint.
+                    let history_head: bool = row.get(11).map_err(db_error)?;
+                    if !matches!((version, history_head), (Some(1), false) | (Some(2), true)) || matches != Some(true) || owner.as_ref().is_some_and(|id| id != &run) {
                         return Err(Error::Checkpoint("child recovery checkpoint identity changed".into()));
                     }
                     let call: Option<String> = row.get(9).map_err(db_error)?;

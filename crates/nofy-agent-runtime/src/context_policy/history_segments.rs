@@ -30,12 +30,38 @@ impl Head {
             && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub(crate) struct Root {
     #[serde(flatten)]
     pub(crate) checkpoint: Checkpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) history_head: Option<Head>,
+}
+// Flattening on deserialize routes the nested state through Serde's generic
+// content buffer, which does not preserve JSON numeric map-key decoding (e.g.
+// mailbox delivery/capture sequence IDs). Decode the same wire shape directly.
+impl<'de> Deserialize<'de> for Root {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            version: u32,
+            revision: u64,
+            composition: String,
+            state: RunState,
+            #[serde(default)]
+            history_head: Option<Head>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            checkpoint: Checkpoint {
+                version: wire.version,
+                revision: wire.revision,
+                composition: wire.composition,
+                state: wire.state,
+            },
+            history_head: wire.history_head,
+        })
+    }
 }
 impl Root {
     pub(crate) fn parse(payload: &str) -> Result<Self, Error> {
@@ -351,6 +377,41 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+    #[test]
+    fn root_preserves_numeric_mailbox_delivery_keys() {
+        let mut cp = first();
+        cp.state
+            .input_progress
+            .delivered
+            .insert(42, "receipt".into());
+        cp.state.input_progress.capture.insert(
+            0,
+            Message::User {
+                content: "original user steer".into(),
+            },
+        );
+        let legacy = serde_json::to_string(&cp).unwrap();
+        let restored = Root::parse(&legacy).unwrap().checkpoint;
+        assert_eq!(
+            restored.state.input_progress.delivered,
+            cp.state.input_progress.delivered
+        );
+        assert_eq!(
+            restored.state.input_progress.capture,
+            cp.state.input_progress.capture
+        );
+        let plan = plan("owner", cp.clone(), None).unwrap();
+        let encoded = serde_json::to_string(&plan.root).unwrap();
+        let physical = Root::parse(&encoded).unwrap();
+        assert_eq!(
+            physical.checkpoint.state.input_progress.delivered,
+            cp.state.input_progress.delivered
+        );
+        assert_eq!(
+            physical.checkpoint.state.input_progress.capture,
+            cp.state.input_progress.capture
+        );
     }
     async fn exercise(store: &dyn Checkpointer, key: &str) -> Checkpoint {
         let mut cp = first();

@@ -119,3 +119,63 @@ async fn projected_view_rejects_changed_checkpoint_composition_instead_of_offeri
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn projected_view_accepts_segmented_child_and_pending_operation() {
+    use crate::{Checkpointer, Message};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.sqlite")).unwrap();
+    seed(&store, "child", Some("agent"), false, false).await;
+    let key = crate::state::checkpoint_key("中文 worker", "child");
+    let mut cp = Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: "composition".into(),
+        state: RunState {
+            execution_run_id: Some("child".into()),
+            complete: true,
+            messages: vec![Message::Assistant {
+                content: "large evidence ".repeat(8000),
+                tool_calls: vec![],
+            }],
+            ..Default::default()
+        },
+    };
+    store.save(&key, None, cp.clone()).await.unwrap();
+    assert!(
+        store
+            .child_recovery_targets("root", None, 10)
+            .await
+            .unwrap()
+            .targets
+            .is_empty()
+    );
+    let call = ToolCall {
+        id: "effect".into(),
+        name: "effect".into(),
+        arguments: json!({"a":1}),
+    };
+    cp.revision = 2;
+    cp.state.complete = false;
+    cp.state.in_flight = Some(call.clone());
+    cp.state.pending_tools.push_back(call.clone());
+    store.save(&key, Some(1), cp).await.unwrap();
+    let target = store
+        .child_recovery_targets("root", None, 10)
+        .await
+        .unwrap()
+        .targets
+        .remove(0);
+    assert_eq!(target.call, call);
+    assert_eq!(target.checkpoint_revision, 2);
+    store.transaction(move |tx| {
+        tx.execute("UPDATE agent_runtime_checkpoints SET payload=json_remove(payload,'$.history_head') WHERE key=?", [key]).map_err(db_error)?;
+        Ok(())
+    }).await.unwrap();
+    assert!(
+        store
+            .child_recovery_targets("root", None, 10)
+            .await
+            .is_err()
+    );
+}
