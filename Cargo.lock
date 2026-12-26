@@ -1989,6 +1989,7 @@ dependencies = [
  "globset",
  "minijinja",
  "nofy-agent-runtime",
+ "nofy-task-experience",
  "nofy-test-support",
  "nofy-tool",
  "regex",
@@ -2116,10 +2117,10 @@ dependencies = [
  "futures",
  "git2",
  "libc",
- "nofy-agent-modules",
  "nofy-agent-runtime",
  "nofy-fs",
  "nofy-sqlite-journal",
+ "nofy-task-experience",
  "nofy-test-support",
  "nofy-tool",
  "rusqlite",
@@ -2215,6 +2216,17 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "nofy-task-experience"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nofy-agent-runtime",
+ "nofy-tool",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

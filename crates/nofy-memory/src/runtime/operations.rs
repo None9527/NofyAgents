@@ -118,11 +118,10 @@ impl MemoryModule {
             .ok_or_else(|| {
                 ToolError::permission_denied("no committed current-task experience capability")
             })?;
-        let proof =
-            nofy_agent_modules::task_experience::bind_experience(&evidence, &request.proposal_id)?
-                .ok_or_else(|| {
-                    ToolError::invalid_arguments("no active grounded proposal in current task")
-                })?;
+        let proof = nofy_task_experience::bind_experience(&evidence, &request.proposal_id)?
+            .ok_or_else(|| {
+                ToolError::invalid_arguments("no active grounded proposal in current task")
+            })?;
         let scope = proof.scope();
         if scope.thread_id != run.thread_id
             || scope.run_id != run.run_id

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Product-independent declarative prompt, skill and permission modules"
 
 [dependencies]
+nofy-task-experience = { path = "../nofy-task-experience" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["workflow", "rhai-guard"] }
 nofy-tool = { workspace = true }
 async-trait = { workspace = true }

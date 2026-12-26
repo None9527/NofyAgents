@@ -1,11 +1,11 @@
 //! Optional high-precision experience projection. The model still judges
 //! applicability. A literal witness is an admission signal, not verification.
 use super::*;
-use nofy_agent_modules::task_experience::BoundExperience;
 use nofy_agent_runtime::{
     Message,
     task_evidence::{EvidenceDescriptor, TaskEvidenceView},
 };
+use nofy_task_experience::BoundExperience;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;

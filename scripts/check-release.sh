@@ -28,6 +28,7 @@ cargo test --locked \
   -p nofy-agent-project \
   -p nofy-agent-client \
   -p nofy-agent-modules \
+  -p nofy-task-experience \
   -p nofy-agent-executors \
   -p nofy-isolation \
   -p nofy-sandbox \

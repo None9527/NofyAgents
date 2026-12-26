@@ -1,7 +1,6 @@
 #![cfg(feature = "agent-runtime")]
 //! Native cross-task learning uses actual committed task-receipt proof and the
 //! canonical project memory service, not a scripted memory injection.
-use nofy_agent_modules::task_experience::TaskExperienceFactory;
 use nofy_agent_runtime::{
     durable::SqliteStore,
     model_journal::ModelJournalBinding,
@@ -14,6 +13,7 @@ use nofy_memory::{
     service::{NofyMemoryService, NofyMemoryServiceConfig},
     types::*,
 };
+use nofy_task_experience::TaskExperienceFactory;
 use nofy_tool::{
     protocol::ToolId,
     runtime::{ContentBlock, ListToolsContext, Tool, ToolCallContext, ToolError, ToolOutput},

@@ -4,7 +4,7 @@
 use super::experience_context::{RecallFrame, StoredExperienceReceipt};
 use super::*;
 use crate::state::ExperienceIntent;
-use nofy_agent_modules::task_experience::BoundExperience;
+use nofy_task_experience::BoundExperience;
 
 fn rejected(message: &str) -> MemoryServiceError {
     MemoryServiceError::Rejected(message.into())

@@ -13,6 +13,7 @@ members = [
     "crates/nofy-server",
     "crates/nofy-cli",
     "crates/nofy-agent-modules",
+    "crates/nofy-task-experience",
     "crates/nofy-agent-runtime",
     "crates/nofy-fs",
     "crates/nofy-isolation",
