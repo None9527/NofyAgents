@@ -1,7 +1,10 @@
 //! Durable, per-logical-attempt transport evidence. A physical send claim is
 //! committed before transport IO. It is a fence, not a provider admission or
 //! billing assertion. A later worker never obtains the same physical claim.
-use crate::governance::{BudgetReceipt, ModelReconciliationTicket};
+use crate::governance::{
+    BudgetReceipt, BudgetRequest, BudgetReservation, BudgetScope, ModelDeferral,
+    ModelReconciliationTicket,
+};
 use crate::{Checkpoint, Checkpointer, Error, RunState};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -145,6 +148,79 @@ pub(crate) fn summarize(receipts: &[PhysicalReceipt]) -> Result<UsageSummary, Er
     Ok(summary)
 }
 
+/// Immutable snapshot of the possible-send claims and original budget floors
+/// when the local candidate was retired. Later observations may fill missing
+/// fields, but never rewrite this snapshot or authorize an old result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferralIntent {
+    floors: Vec<(BudgetScope, BudgetRequest)>,
+    original_receipts: Vec<PhysicalReceipt>,
+    local_dispatch_count: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unmetered: bool,
+}
+impl DeferralIntent {
+    fn proof(&self, ticket: &ModelReconciliationTicket) -> Result<ModelDeferral, Error> {
+        let r = &ticket.request;
+        let operation_id = if r.generation == 0 {
+            serde_json::to_string(&(&r.operation_id, ticket.attempt))
+        } else {
+            serde_json::to_string(&(&r.operation_id, ticket.attempt, r.generation))
+        }
+        .map_err(error)?;
+        let scopes = self
+            .floors
+            .iter()
+            .map(|(scope, _)| scope.clone())
+            .collect::<Vec<_>>();
+        if self.floors.is_empty() != self.unmetered
+            || self.floors.len() > 256
+            || scopes.windows(2).any(|pair| matches!(pair,[a,b] if a>=b))
+            || self.floors.iter().any(|(_, request)| {
+                request.operation_id != operation_id
+                    || request.fingerprint != r.request_fingerprint
+                    || request.activity != crate::governance::BudgetActivity::Operation
+                    || request.reserve.model_calls == 0
+                    || request.reserve.tool_calls != 0
+                    || request.reserve.child_calls != 0
+            })
+            || self.original_receipts.is_empty()
+            || self.original_receipts.len() as u64 != self.local_dispatch_count
+            || summarize(&self.original_receipts)?.unknown == 0
+        {
+            return Err(error("invalid original model deferral intent"));
+        }
+        Ok(ModelDeferral {
+            operation_id,
+            fingerprint: r.request_fingerprint.clone(),
+            scopes,
+            evidence_digest: crate::system::content_digest(&(ticket, self))?,
+        })
+    }
+    fn check_current(&self, current: &[PhysicalReceipt]) -> Result<(), Error> {
+        if self.original_receipts.len() != current.len()
+            || self
+                .original_receipts
+                .iter()
+                .zip(current)
+                .any(|(old, new)| {
+                    old.request != new.request
+                        || old
+                            .observation
+                            .is_some_and(|observation| new.observation != Some(observation))
+                        || old
+                            .authoritative
+                            .as_ref()
+                            .is_some_and(|proof| new.authoritative.as_ref() != Some(proof))
+                })
+        {
+            return Err(error("original deferred physical evidence changed"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JournalState {
@@ -156,6 +232,8 @@ struct JournalState {
     closed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<crate::state::CheckpointEpoch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferral: Option<DeferralIntent>,
 }
 
 pub(crate) struct Journal {
@@ -207,6 +285,7 @@ impl Journal {
                     settlement: None,
                     closed: false,
                     owner_epoch: None,
+                    deferral: None,
                 },
             )),
             Some(cp) if cp.version == 1 && cp.composition == self.composition => {
@@ -239,6 +318,13 @@ impl Journal {
                         if let Some(proof) = &receipt.authoritative {
                             check_compatible(observation, proof.outcome)?;
                         }
+                    }
+                }
+                if let Some(intent) = &state.deferral {
+                    intent.proof(&state.ticket)?;
+                    intent.check_current(&state.requests)?;
+                    if !state.closed {
+                        return Err(error("deferred physical attempt reopened"));
                     }
                 }
                 Ok((Some(cp.revision), state))
@@ -527,6 +613,86 @@ impl Journal {
         self.receipts().await
     }
 
+    /// Write ahead of the single native budget deferral transaction. This
+    /// does not settle billing, provide effect proof, or permit another send.
+    /// Call only after the dispatch's in-process fence has closed.
+    pub(crate) async fn prepare_deferral(
+        &self,
+        reservations: &[BudgetReservation],
+        local_dispatch_count: u64,
+        original_receipts: &[PhysicalReceipt],
+    ) -> Result<ModelDeferral, Error> {
+        self.prepare_deferral_kind(reservations, local_dispatch_count, original_receipts, false)
+            .await
+    }
+    pub(crate) async fn prepare_unmetered_deferral(
+        &self,
+        local_dispatch_count: u64,
+        original_receipts: &[PhysicalReceipt],
+    ) -> Result<ModelDeferral, Error> {
+        self.prepare_deferral_kind(&[], local_dispatch_count, original_receipts, true)
+            .await
+    }
+    async fn prepare_deferral_kind(
+        &self,
+        reservations: &[BudgetReservation],
+        local_dispatch_count: u64,
+        original_receipts: &[PhysicalReceipt],
+        unmetered: bool,
+    ) -> Result<ModelDeferral, Error> {
+        let (revision, mut state) = self.load().await?;
+        let floors = reservations
+            .iter()
+            .map(|r| (r.scope().clone(), r.request().clone()))
+            .collect::<Vec<_>>();
+        if let Some(intent) = &state.deferral {
+            if intent.floors != floors
+                || intent.local_dispatch_count != local_dispatch_count
+                || intent.unmetered != unmetered
+            {
+                return Err(error("model deferral replay changed original admission"));
+            }
+            return intent.proof(&self.ticket);
+        }
+        if state.closed || state.settlement.is_some() {
+            return Err(error("physical attempt already closed for another reason"));
+        }
+        let intent = DeferralIntent {
+            floors,
+            original_receipts: original_receipts.to_vec(),
+            local_dispatch_count,
+            unmetered,
+        };
+        intent.check_current(&state.requests)?;
+        let proof = intent.proof(&self.ticket)?;
+        state.closed = true;
+        state.deferral = Some(intent);
+        match self.save(revision, state).await {
+            Ok(()) => Ok(proof),
+            Err(original) => {
+                // Lost ACK can only acknowledge the exact immutable intent.
+                if self
+                    .deferred_proof()
+                    .await?
+                    .is_some_and(|saved| saved.evidence_digest == proof.evidence_digest)
+                {
+                    Ok(proof)
+                } else {
+                    Err(original)
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn deferred_proof(&self) -> Result<Option<ModelDeferral>, Error> {
+        let (_, state) = self.load().await?;
+        state
+            .deferral
+            .as_ref()
+            .map(|intent| intent.proof(&self.ticket))
+            .transpose()
+    }
+
     /// Durable write-ahead of the native logical settlement, after collection
     /// and before BudgetStore commit. BudgetStore remains the single accounting
     /// authority; this is recovery evidence, not a second charge.
@@ -535,6 +701,17 @@ impl Journal {
         if state.requests.is_empty() {
             // Legacy SDK adapters using before_send have no physical proof.
             return Ok(());
+        }
+        if state.deferral.is_some()
+            && settlement
+                .value
+                .get("outcome")
+                .and_then(serde_json::Value::as_str)
+                != Some("failed")
+        {
+            return Err(error(
+                "deferred attempt may settle only as a retired failure",
+            ));
         }
         if let Some(old) = &state.settlement {
             if old == &settlement {
@@ -562,9 +739,11 @@ impl Journal {
             }
             _ => false,
         };
-        if state.closed || !newer_owner {
+        if state.deferral.is_none() && (state.closed || !newer_owner) {
             return Ok(Vec::new());
         }
+        // A durably retired deferred candidate can only recover accounting
+        // observations, never its semantic output or a physical send token.
         if let Some(authority) = authority {
             return self.resolve(authority).await;
         }
@@ -677,6 +856,150 @@ mod tests {
             attempt: 0,
         }
     }
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn deferred_physical_intent_survives_crash_before_ledger_commit() {
+        use crate::durable::SqliteStore;
+        use crate::governance::{
+            BudgetActivity, BudgetCost, BudgetGroupDecision, BudgetLimits, BudgetSpec, BudgetStore,
+        };
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("runtime.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let ticket = ticket("deferred");
+        let spec = BudgetSpec {
+            scope: BudgetScope {
+                root_run_id: "run".into(),
+                identity: "budget".into(),
+            },
+            limits: BudgetLimits {
+                max_concurrent_operations: Some(1),
+                max_model_calls: Some(2),
+                ..Default::default()
+            },
+        };
+        let req = BudgetRequest {
+            operation_id: serde_json::to_string(&("deferred", 0)).unwrap(),
+            fingerprint: ticket.request.request_fingerprint.clone(),
+            reserve: BudgetCost {
+                model_calls: 1,
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            },
+            depth: 0,
+            activity: BudgetActivity::Operation,
+            unbounded_tokens: false,
+        };
+        let BudgetGroupDecision::Ready(held) = store
+            .admit_group(&[spec.clone()], &req, false)
+            .await
+            .unwrap()
+        else {
+            panic!("admission")
+        };
+        let journal = Journal::new(Arc::new(store.clone()), "composition", ticket.clone()).unwrap();
+        let physical = journal
+            .claim(1, "b".repeat(64), "c".repeat(64))
+            .await
+            .unwrap();
+        let original = journal.receipts().await.unwrap();
+        let proof = journal.prepare_deferral(&held, 1, &original).await.unwrap();
+        // Simulate crash after writing intent, before releasing the durable budget occupancy.
+        drop(journal);
+        drop(store);
+        let store = SqliteStore::open(&db).unwrap();
+        let journal = Journal::new(Arc::new(store.clone()), "composition", ticket).unwrap();
+        assert_eq!(
+            store
+                .inspect(&spec.scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_operations,
+            1
+        );
+        assert!(
+            journal
+                .claim(2, "b".repeat(64), "c".repeat(64))
+                .await
+                .is_err()
+        );
+        let persisted = journal.deferred_proof().await.unwrap().unwrap();
+        assert_eq!(proof.evidence_digest, persisted.evidence_digest);
+        store.defer_model_group(&held, &persisted).await.unwrap();
+        store.defer_model_group(&held, &persisted).await.unwrap();
+        assert_eq!(
+            store
+                .inspect(&spec.scope)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_operations,
+            0
+        );
+        journal
+            .observe(
+                &physical,
+                PhysicalObservation::Usage {
+                    input_tokens: 4,
+                    output_tokens: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            journal
+                .deferred_proof()
+                .await
+                .unwrap()
+                .unwrap()
+                .evidence_digest,
+            proof.evidence_digest
+        );
+        assert_eq!(
+            summarize(&journal.unfinished_receipts(None).await.unwrap())
+                .unwrap()
+                .known_input,
+            4
+        );
+        assert!(
+            journal
+                .prepare_settlement(BudgetReceipt {
+                    used: req.reserve,
+                    value: json!({"outcome":"completed","response":"late old answer"})
+                })
+                .await
+                .is_err()
+        );
+        let late = BudgetReceipt {
+            used: BudgetCost {
+                model_calls: 1,
+                input_tokens: 4,
+                output_tokens: 2,
+                ..Default::default()
+            },
+            value: json!({"outcome":"failed","accounting":"original_only"}),
+        };
+        journal.prepare_settlement(late.clone()).await.unwrap();
+        store.settle_group(&held, late.clone()).await.unwrap();
+        journal.clear_settlement().await.unwrap();
+        let summary = store.inspect(&spec.scope).await.unwrap().unwrap();
+        assert_eq!(summary.used, late.used);
+        assert_eq!(summary.reserved, BudgetCost::default());
+        assert_eq!(summary.active_operations, 0);
+        assert_eq!(
+            journal
+                .deferred_proof()
+                .await
+                .unwrap()
+                .unwrap()
+                .evidence_digest,
+            proof.evidence_digest
+        );
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn gateway_failover_fences_original_send_and_accepts_only_bound_late_receipt() {

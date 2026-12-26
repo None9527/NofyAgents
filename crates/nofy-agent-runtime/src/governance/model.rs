@@ -178,6 +178,13 @@ where
         (Err(error), _) => Err(error),
     }
 }
+fn ambiguous_retryable_failure(
+    result: &Result<ModelResponse, Error>,
+    physical: &crate::model::physical::UsageSummary,
+) -> bool {
+    physical.ambiguous_transport
+        && matches!(result, Err(Error::ModelFailure(failure)) if failure.retryable)
+}
 /// The shared model operation boundary, also used by compaction. Without an
 /// installed governance profile it retains the existing streaming protocol.
 pub async fn sample_model<F, Fut>(
@@ -253,7 +260,8 @@ where
             unbounded_tokens,
             evidence.result.is_some()
                 || evidence.native_settlement.is_some()
-                || evidence.physical_recovery.is_some(),
+                || evidence.physical_recovery.is_some()
+                || evidence.deferred.is_some(),
         )
         .await;
         let admission = match admission {
@@ -316,6 +324,7 @@ where
                 }) || (evidence.result.is_none()
                     && evidence.native_settlement.is_none()
                     && evidence.physical_recovery.is_none()
+                    && evidence.deferred.is_none()
                     && (original_reserved != reserved || original_unbounded != unbounded_tokens))
                 {
                     return Err(Error::Checkpoint(
@@ -325,6 +334,16 @@ where
                 let reserved = original_reserved;
                 evidence.original_reservation(reserved, original_unbounded);
                 evidence.note().await?;
+                if evidence.deferred.is_some()
+                    && matches!(
+                        evidence.result,
+                        Some(ModelReconciliationResult::Completed { .. })
+                    )
+                {
+                    return Err(Error::GovernancePaused(
+                        json!({"kind":"retired_model_result","operation_id":operation,"message":"Only original accounting evidence may reconcile a retired attempt"}),
+                    ));
+                }
                 if let Some(receipt) = evidence.native_settlement.take() {
                     let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
                         .map_err(|e| {
@@ -352,7 +371,7 @@ where
                         category: "transport".into(),
                         message: "original physical model requests reconciled; no recoverable native answer".into(),
                         status: None,
-                        retryable: !crate::model::has_hosted_tools(&request) || calls == physical.no_effect,
+                        retryable: evidence.deferred.is_none() && (!crate::model::has_hosted_tools(&request) || calls == physical.no_effect),
                         retry_after_ms: None,
                         code: Some("lost_native_response".into()),
                         details: Value::Null,
@@ -401,6 +420,18 @@ where
                     }
                     settled?;
                     outcome
+                } else if let Some(proof) = &evidence.deferred {
+                    // A crash after journal close but before the ledger transaction
+                    // may finish this exact transition. No old tool/response or
+                    // new sampling call is authorized by the accounting proof.
+                    runtime::defer_model_accounting(&held, proof).await?;
+                    return Err(Error::GovernancePaused(json!({
+                        "kind":"budget_uncertain","operation_id":operation,"accounting_deferred":true,
+                        "original_reservation":reserved,"original_unbounded_tokens":original_unbounded,
+                        "physical_receipts":match evidence.physical_journal()? {
+                            Some(journal)=>journal.receipts().await?,None=>Vec::new()
+                        }
+                    })));
                 } else {
                     let mut attempt_context = context.clone();
                     let timing =
@@ -464,12 +495,28 @@ where
                     // not automatic permission to send this logical request again.
                     // Keep the existing pending reservation and release live worker
                     // resources. The original reconciliation authority can settle it.
-                    if physical.ambiguous_transport
+                    if ambiguous_retryable_failure(&result, &physical)
                         && let Err(Error::ModelFailure(failure)) = &result
-                        && failure.retryable
                     {
+                        let mut accounting_deferred = false;
+                        if coverage_complete
+                            && model.supports_deferred_accounting()
+                            && runtime::supports_deferral(&held)
+                            && let (Some(journal), Some((sent, _))) =
+                                (evidence.physical_journal()?, transport)
+                        {
+                            let reservations = held
+                                .iter()
+                                .map(|item| item.reservation.clone())
+                                .collect::<Vec<_>>();
+                            let proof = journal
+                                .prepare_deferral(&reservations, sent, &physical_receipts)
+                                .await?;
+                            runtime::defer_model_accounting(&held, &proof).await?;
+                            accounting_deferred = true;
+                        }
                         return Err(Error::GovernancePaused(json!({
-                            "kind":"budget_uncertain", "operation_id":operation,
+                            "kind":"budget_uncertain", "operation_id":operation,"accounting_deferred":accounting_deferred,
                             "original_reservation":reserved, "original_unbounded_tokens":original_unbounded,
                             "transport_failure":{"category":failure.category,"code":failure.code,"status":failure.status},
                             "physical_receipts":physical_receipts

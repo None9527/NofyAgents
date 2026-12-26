@@ -1043,12 +1043,16 @@ async fn ambiguous_native_transport_does_not_auto_retry_across_routes() {
     struct Gateway {
         route: char,
         fail: bool,
+        defer: bool,
         accepted: AtomicUsize,
     }
     #[async_trait::async_trait]
     impl Model for Gateway {
         fn tracks_dispatch(&self) -> bool {
             true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            self.defer
         }
         async fn request_bound(
             &self,
@@ -1092,46 +1096,79 @@ async fn ambiguous_native_transport_does_not_auto_retry_across_routes() {
             Ok(response("new logical work"))
         }
     }
-    let (context, journal, store, scope, _, _guard) = setup().await;
-    let a = Gateway {
-        route: 'a',
-        fail: true,
-        accepted: AtomicUsize::new(0),
-    };
-    let b = Gateway {
-        route: 'b',
-        fail: false,
-        accepted: AtomicUsize::new(0),
-    };
-    assert!(
-        matches!(sample_model(&a,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
+    for defer in [false, true] {
+        let (context, journal, store, scope, _, _guard) = setup().await;
+        let a = Gateway {
+            route: 'a',
+            fail: true,
+            defer,
+            accepted: AtomicUsize::new(0),
+        };
+        let b = Gateway {
+            route: 'b',
+            fail: false,
+            defer,
+            accepted: AtomicUsize::new(0),
+        };
+        assert!(
+            matches!(sample_model(&a,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
+        Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_uncertain" && reason["accounting_deferred"]==json!(defer))
+        );
+        let before = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(before.active_operations, u32::from(!defer));
+        assert_eq!(before.used.model_calls, 0);
+        assert_eq!(before.reserved.model_calls, 1);
+        assert!(
+            matches!(sample_model(&b,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
         Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_uncertain")
-    );
-    assert!(
-        matches!(sample_model(&b,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
-        Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_uncertain")
-    );
-    assert_eq!(a.accepted.load(Ordering::SeqCst), 1);
-    assert_eq!(b.accepted.load(Ordering::SeqCst), 0);
-    let target = journal.model_targets().await.unwrap().remove(0);
-    let physical = journal
-        .physical_journal(target.ticket.clone())
-        .unwrap()
-        .receipts()
-        .await
-        .unwrap();
-    assert_eq!(physical.len(), 1);
-    assert!(physical[0].observation.is_none());
-    assert_eq!(physical[0].request.route, "a".repeat(64));
-    assert_eq!(
-        sample_model(&b, request(), &context, "fresh", true, |_| async { Ok(()) })
-            .await
+        );
+        assert_eq!(a.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(b.accepted.load(Ordering::SeqCst), 0);
+        let target = journal.model_targets().await.unwrap().remove(0);
+        let physical = journal
+            .physical_journal(target.ticket.clone())
             .unwrap()
-            .output,
-        "new logical work"
-    );
-    assert_eq!(b.accepted.load(Ordering::SeqCst), 1);
-    let summary = store.inspect(&scope).await.unwrap().unwrap();
-    assert_eq!(summary.used.model_calls, 1);
-    assert_eq!(summary.reserved.model_calls, 1);
+            .receipts()
+            .await
+            .unwrap();
+        assert_eq!(physical.len(), 1);
+        assert!(physical[0].observation.is_none());
+        assert_eq!(physical[0].request.route, "a".repeat(64));
+        assert_eq!(
+            sample_model(&b, request(), &context, "fresh", true, |_| async { Ok(()) })
+                .await
+                .unwrap()
+                .output,
+            "new logical work"
+        );
+        assert_eq!(b.accepted.load(Ordering::SeqCst), 1);
+        let summary = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(summary.used.model_calls, 1);
+        assert_eq!(summary.reserved.model_calls, 1);
+        assert_eq!(summary.active_operations, u32::from(!defer));
+        assert_eq!(
+            journal
+                .physical_journal(target.ticket.clone())
+                .unwrap()
+                .deferred_proof()
+                .await
+                .unwrap()
+                .is_some(),
+            defer
+        );
+        if defer {
+            let rejected = journal
+                .accept_model_evidence(
+                    ModelReconciliation {
+                        ticket: target.ticket.clone(),
+                        result: ModelReconciliationResult::Completed {
+                            response: response("must not become authoritative"),
+                        },
+                    },
+                    true,
+                )
+                .await;
+            assert!(rejected.is_err());
+        }
+    }
 }

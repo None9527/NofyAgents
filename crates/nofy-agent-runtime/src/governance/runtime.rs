@@ -568,6 +568,54 @@ fn same_store(left: &Arc<dyn BudgetStore>, right: &Arc<dyn BudgetStore>) -> bool
             .is_some_and(|id| right.storage_identity().as_ref() == Some(&id))
 }
 
+pub(crate) fn supports_deferral(held: &[HeldBudget]) -> bool {
+    held.first().is_some_and(|first| {
+        first.entry.store.supports_model_deferral()
+            && held
+                .iter()
+                .all(|item| same_store(&first.entry.store, &item.entry.store))
+    })
+}
+pub(crate) async fn defer_model_accounting(
+    held: &[HeldBudget],
+    proof: &ModelDeferral,
+) -> Result<(), Error> {
+    let first = held
+        .first()
+        .filter(|_| supports_deferral(held))
+        .ok_or_else(|| {
+            Error::Composition("model deferral requires a native atomic authority".into())
+        })?;
+    let reservations = held
+        .iter()
+        .map(|item| item.reservation.clone())
+        .collect::<Vec<_>>();
+    let summaries = first
+        .entry
+        .store
+        .defer_model_group(&reservations, proof)
+        .await?;
+    if summaries.len() != held.len()
+        || summaries
+            .iter()
+            .zip(held)
+            .any(|(s, item)| s.spec.scope != item.entry.spec.scope)
+    {
+        return Err(Error::Checkpoint(
+            "model deferral returned mismatched authority".into(),
+        ));
+    }
+    for item in held {
+        if let Some(activity) = &item.activity {
+            activity.release();
+        }
+        if let Some(heartbeat) = &item.remote_heartbeat {
+            heartbeat.stop();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn settle(held: &[HeldBudget], receipt: BudgetReceipt) -> Result<(), Error> {
     let Some(first) = held.first() else {
         return Ok(());

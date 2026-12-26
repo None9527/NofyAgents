@@ -62,6 +62,92 @@ fn response(output: &str) -> ModelResponse {
     }
 }
 #[tokio::test]
+async fn native_unmetered_deferral_preserves_unknown_until_original_receipt_arrives() {
+    use crate::model::{ModelDispatch, physical::PhysicalObservation};
+    struct Lost(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for Lost {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+            dispatch
+                .before_physical_send("a".repeat(64), "b".repeat(64))
+                .await?;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::ModelFailure(ModelFailure {
+                category: "transport".into(),
+                message: "lost".into(),
+                status: None,
+                retryable: true,
+                retry_after_ms: None,
+                code: Some("transport".into()),
+                details: Value::Null,
+            }))
+        }
+    }
+    let (ctx, journal, _) = setup();
+    let model = Lost(AtomicUsize::new(0));
+    let req = ModelRequest {
+        messages: vec![],
+        tools: vec![],
+        settings: Value::Null,
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(sample_model(&model,req.clone(),&ctx,"lost",true, |_|async{Ok(())}).await,
+            Err(Error::GovernancePaused(reason)) if reason["accounting_deferred"]==json!(true))
+        );
+    }
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    let target = journal.model_targets().await.unwrap().remove(0);
+    let physical = journal.physical_journal(target.ticket.clone()).unwrap();
+    let receipts = physical.receipts().await.unwrap();
+    assert!(receipts[0].observation.is_none());
+    let initial = physical
+        .deferred_proof()
+        .await
+        .unwrap()
+        .unwrap()
+        .evidence_digest()
+        .to_owned();
+    physical
+        .observe(
+            &receipts[0].request,
+            PhysicalObservation::Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            matches!(sample_model(&model,req.clone(),&ctx,"lost",true, |_|async{Ok(())}).await,
+            Err(Error::ModelFailure(failure)) if failure.code.as_deref()==Some("lost_native_response") && !failure.retryable)
+        );
+    }
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    assert!(journal.model_targets().await.unwrap().is_empty());
+    assert_eq!(
+        physical
+            .deferred_proof()
+            .await
+            .unwrap()
+            .unwrap()
+            .evidence_digest(),
+        initial
+    );
+}
+#[tokio::test]
 async fn unknown_unmetered_intent_waits_for_exact_evidence_and_never_reissues_the_request() {
     let (ctx, journal, model) = setup();
     {

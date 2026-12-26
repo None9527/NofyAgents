@@ -514,6 +514,10 @@ pub trait BudgetStore: Send + Sync {
     /// floors, without releasing any usage reservation or authorizing replay.
     /// An unsupported/custom store fails closed, not via a sequence of writes.
     #[doc(hidden)]
+    fn supports_model_deferral(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
     async fn defer_model_group(
         &self,
         _reservations: &[BudgetReservation],

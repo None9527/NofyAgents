@@ -152,6 +152,9 @@ impl Model for ProgrammedModel {
         true
     }
 
+    fn supports_deferred_accounting(&self) -> bool {
+        self.connection.resilient
+    }
     async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.program.history(messages).await
     }

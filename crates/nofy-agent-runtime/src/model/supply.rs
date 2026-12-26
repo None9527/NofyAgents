@@ -238,6 +238,11 @@ struct FallbackStreamState {
 
 #[async_trait::async_trait]
 impl Model for FallbackModel {
+    fn supports_deferred_accounting(&self) -> bool {
+        self.targets
+            .iter()
+            .all(|(_, target)| target.supports_deferred_accounting())
+    }
     fn tracks_dispatch(&self) -> bool {
         self.targets
             .iter()
@@ -872,6 +877,13 @@ impl RouterModel {
 
 #[async_trait::async_trait]
 impl Model for RouterModel {
+    fn supports_deferred_accounting(&self) -> bool {
+        self.default.supports_deferred_accounting()
+            && self
+                .targets
+                .values()
+                .all(|target| target.supports_deferred_accounting())
+    }
     fn tracks_dispatch(&self) -> bool {
         self.default.tracks_dispatch()
             && self.targets.values().all(|target| target.tracks_dispatch())

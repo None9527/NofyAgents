@@ -136,6 +136,9 @@ impl BudgetStore for InMemoryBudgetStore {
         }
         Ok(decision)
     }
+    fn supports_model_deferral(&self) -> bool {
+        true
+    }
     async fn defer_model_group(
         &self,
         reservations: &[BudgetReservation],

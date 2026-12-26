@@ -629,6 +629,9 @@ impl BudgetStore for NetworkRuntimeCore {
     ) -> Result<BudgetGroupDecision, Error> {
         admit_group(self, None, specs, request, controlled_resume).await
     }
+    fn supports_model_deferral(&self) -> bool {
+        true
+    }
     async fn defer_model_group(
         &self,
         reservations: &[BudgetReservation],
@@ -709,6 +712,9 @@ impl BudgetStore for NetworkFencedState {
             controlled_resume,
         )
         .await
+    }
+    fn supports_model_deferral(&self) -> bool {
+        true
     }
     async fn defer_model_group(
         &self,

@@ -302,6 +302,16 @@ impl ModelRecovery {
                 return Ok(());
             }
         } else {
+            if self
+                .physical_journal(receipt.ticket.clone())?
+                .deferred_proof()
+                .await?
+                .is_some()
+            {
+                return Err(invalid(
+                    "retired model attempt requires original physical accounting evidence, not a replacement answer or failure",
+                ));
+            }
             // A native receipt already prepared for the original budget
             // transaction is more authoritative than a new operator answer.
             // Do not allow a competing claim to poison exact native replay.

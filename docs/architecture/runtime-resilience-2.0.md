@@ -332,3 +332,53 @@ effect classification。原始未知的 snapshot 不能被迟到观察冲掉。�
 可重试的 generation/attempt 调度、崩溃与迟到账务验收才启用。Main Agent 无任何新增专属状态，
 SDK 自定义 Agent 与 workflow/child/compaction 同样可使用。未消除旧有 unknown-transport 暂停，
 也没有恢复 paid C5。
+
+### M2 物理写前意图的保守闭环（2026-12-27 02:01 CST）
+
+基于 db67e67a，新增 native physical journal 的不可变 DeferralIntent。它保存原请求的
+完整 floor scope/BudgetRequest、原始物理观察快照、local dispatch count，以及是否无预算账本。
+只有原 transport fence 关闭且 physical claims 与本地计数完整匹配，才可以 CAS 关闭原候选。
+迟到的观察只填补原记录未知字段，不改变初始快照与 proof digest。
+预算层使用该 proof 完成原组事务；重启在 intent 持久化但账本未提交的窗口，可按原 proof
+幂等完成事务，不重新执行原采样。已有 deferred journal 仍可从原 ReceiptAuthority 核对用量，
+但拒绝以操作员的新回答替换已退出候选。未计量与计量执行（仅新版受控适配器）共享对
+ambiguous retryable transport failure 的分类，并保留原 pending evidence。
+V1 和未明确支持新物理语义的自定义适配器/预算 store 仍保持原保守路径。
+各路径共享同一个 Runtime/model journal，而不是 Main Agent 的特殊逻辑。
+
+重要：**仍未授权自动发出新模型采样**。旧候选在账务未知时仍暂停；新候选需可信 route effect
+contract、实际发出的 wire request 查验、独立 generation/admission、可恢复的调度与原账务独立核对。
+当前退役后的已知账务仅作为 retired failure 提交，不允许旧内容触发工具或覆盖获胜上下文。
+后续需将 effect proof 和 billing outcome 明确分离，扩展 generation/attempt 政策时保留 V1
+预算 identity，处理明确拒绝及成功缺用量，不依赖上层 Main Agent 兜底，拒绝无事实的自动重放。
+全量真实数据库、真实付费 C5 待 M2/M3 门禁。
+
+### 后续独立阶段：多模态 Context 2.1（用户提出）
+
+静态审查候选 db67e67a：indexed compaction 的 code/context.rs 对当前/源 goal 过滤
+UserParts 非文本块，active.rs 拒绝非文本 tool evidence 并只投影模型可见输出；scope.rs 对含
+图片用户输入的历史整段判不可压缩（已有断言测试），estimate_model_request_text 明确只估文本；
+普通字符串/JSON 里的大文件、媒体和 Base64 缺少通用预处理。当前 InputPart 仅 Text/Image，
+不存在原生视频输入的完整类型与区间读取。不是简单将原来的媒体删除。
+独立于本次 M2，先做 architecture + offline/real Eval，不能混入恢复账本事务。
+
+参考源码：[Codex image preparation](https://github.com/openai/codex/blob/ba057e4/codex-rs/core/src/image_preparation.rs)
+在进入历史前按模型 detail 缩放、可用附件 store 转 file ID；[Codex retained media](https://github.com/openai/codex/blob/ba057e4/codex-rs/core/src/compact_remote_v2_media.rs)
+对图像/音频分别计价，原子保留或移除媒体块及边界标签。[DeepSeek image offload](https://github.com/deepseek-ai/deepseek-harness/blob/fcc0ad46/packages/compaction/compaction-image-offload/README.zh.md)
+通过持久化 image/offload 事件把旧图片投影为引用及路径，跨重启/路由保持决定，但由路由拒绝驱动。
+[Pi](https://github.com/earendil-works/pi/blob/0c5b7ee/packages/coding-agent/src/core/compaction/utils.ts)
+纯文本摘要，工具正文固定长度，读文件分页；[Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/context/chatCompressionService.ts)
+在摘要之前按工具正文和 inlineData 预算预截断，超大文本保存到文件，若原始历史估算仍适配则仍送原始数据；
+[OpenCode V2](https://opencode.ai/docs/compaction/) 近期附件描述化；
+[Gemini agentic video](https://ai.google.dev/gemini-api/docs/video-understanding#agentic-video-understanding)
+提供动态按目标读取时间轴的帧/音频能力。文件 ID 只是传输引用，并不意味着零模型输入成本。
+
+设计目标：原始内容对象身份与权限隔离、内容寻址与元数据、模型按需读取页/行/时间/区域/分辨率；
+区分输运字节、进程内存、实际媒体 token、语义上下文。摘要输入先构造可回溯的紧凑投影，
+不是将整个原始媒体序列化到文本；同时允许主动视觉推理、原始内容再次按需取回。
+旧媒体不可一直成为不可压缩障碍；当前尚未观察的用户输入或工具结果必须保留，不能提前遗漏。
+不用固定帧率/缩图尺寸/字符数卡死智能，也不默认把所有原始大型对象送到第二个模型。
+验收包括真实混合图片/视频/大 PDF/日志，任意文本或 JSON 嵌入 Base64/附件，不同路由 file ID 命名空间、
+已观察与未观察媒体、权限边界、故障重启与原件恢复；对照无预处理、只做纯文本摘要、智能可逆投影，
+量化正确率、重复读取次数、总 token、序列化/内存、任务耗时和人工介入。先解决真实任务约束，
+不把压缩比作为单一目标。

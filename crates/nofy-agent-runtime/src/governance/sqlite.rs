@@ -470,6 +470,9 @@ impl BudgetStore for SqliteStore {
     ) -> Result<BudgetGroupDecision, Error> {
         admit_group(self, None, specs, request, controlled_resume).await
     }
+    fn supports_model_deferral(&self) -> bool {
+        true
+    }
     async fn defer_model_group(
         &self,
         reservations: &[BudgetReservation],
@@ -550,6 +553,9 @@ impl BudgetStore for GuardedCheckpointer {
             controlled_resume,
         )
         .await
+    }
+    fn supports_model_deferral(&self) -> bool {
+        true
     }
     async fn defer_model_group(
         &self,

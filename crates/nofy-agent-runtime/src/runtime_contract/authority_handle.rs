@@ -189,6 +189,9 @@ impl BudgetStore for FencedRuntimeState {
     ) -> Result<crate::governance::BudgetGroupDecision, Error> {
         BudgetStore::admit_group(self.0.as_ref(), specs, request, controlled_resume).await
     }
+    fn supports_model_deferral(&self) -> bool {
+        BudgetStore::supports_model_deferral(self.0.as_ref())
+    }
     async fn defer_model_group(
         &self,
         reservations: &[BudgetReservation],
@@ -335,6 +338,7 @@ impl $($generics)* BudgetStore for $target {
     async fn admit_group(&self,specs:&[BudgetSpec],request:&BudgetRequest,controlled_resume:bool)->Result<crate::governance::BudgetGroupDecision,Error>{
         BudgetStore::admit_group(self.0.as_ref(),specs,request,controlled_resume).await
     }
+    fn supports_model_deferral(&self) -> bool { BudgetStore::supports_model_deferral(self.0.as_ref()) }
     async fn defer_model_group(&self,reservations:&[BudgetReservation],proof:&crate::governance::ModelDeferral)->Result<Vec<BudgetSummary>,Error>{
         BudgetStore::defer_model_group(self.0.as_ref(),reservations,proof).await
     }

@@ -190,6 +190,9 @@ struct StreamState {
 }
 #[async_trait::async_trait]
 impl Model for ImageFallback {
+    fn supports_deferred_accounting(&self) -> bool {
+        self.model.supports_deferred_accounting()
+    }
     fn tracks_dispatch(&self) -> bool {
         self.model.tracks_dispatch()
     }

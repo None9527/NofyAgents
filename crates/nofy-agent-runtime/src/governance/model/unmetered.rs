@@ -47,6 +47,37 @@ where
                     Error::Checkpoint(format!("invalid prepared native model receipt: {e}"))
                 })?;
                 journal.settle_unmetered(&target, outcome).await?
+            } else if physical_journal.deferred_proof().await?.is_some() {
+                // Same retired candidate as metered: only original physical accounting
+                // can complete it; no provider call or replacement assistant message.
+                let source = context
+                    .capabilities
+                    .get::<crate::model::physical::ReceiptAuthorityBinding>();
+                let receipts = physical_journal
+                    .unfinished_receipts(source.as_ref().map(|s| s.0.as_ref()))
+                    .await?;
+                let usage = crate::model::physical::summarize(&receipts)?;
+                if receipts.is_empty() || usage.unknown != 0 {
+                    return Err(Error::GovernancePaused(
+                        json!({"kind":"model_uncertain","ticket":ticket,
+                        "unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
+                    ));
+                }
+                let outcome=CachedModel::Failed{
+                    failure:ModelFailure{category:"transport".into(),message:"original physical model requests reconciled; no recoverable native answer".into(),
+                        status:None,retryable:false,retry_after_ms:None,code:Some("lost_native_response".into()),details:Value::Null},
+                    retry_at_ms:0,accounting:"unmetered_reconciled".into(),
+                    failure_usage:(usage.known_requests>0).then_some(ConfirmedFailureUsage{input_tokens:usage.known_input,output_tokens:usage.known_output,physical_requests:usage.known_requests}),
+                    partial_usage:None,
+                };
+                physical_journal
+                    .prepare_settlement(BudgetReceipt {
+                        used: BudgetCost::default(),
+                        value: serde_json::to_value(&outcome)
+                            .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                    })
+                    .await?;
+                journal.settle_unmetered(&target, outcome).await?
             } else {
                 let mut attempt_context = context.clone();
                 let dispatch = if model.tracks_dispatch() && evidence.is_none() {
@@ -77,7 +108,24 @@ where
                     None => collect(model, request, &attempt_context, emit).await,
                 };
                 if let Some(dispatch) = &dispatch {
-                    dispatch.close_attempt()?;
+                    let (sent, _) = dispatch.close_attempt()?;
+                    if model.supports_deferred_accounting() {
+                        let receipts = dispatch.physical_receipts().await?;
+                        let physical = crate::model::physical::summarize(&receipts)?;
+                        if !receipts.is_empty()
+                            && receipts.len() as u64 == sent
+                            && ambiguous_retryable_failure(&result, &physical)
+                        {
+                            journal
+                                .physical_journal(ticket.clone())?
+                                .prepare_unmetered_deferral(sent, &receipts)
+                                .await?;
+                            return Err(Error::GovernancePaused(
+                                json!({"kind":"model_uncertain","ticket":ticket,
+                                "unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
+                            ));
+                        }
+                    }
                 }
                 let outcome = match result {
                     Ok(response) => CachedModel::Completed { response },
@@ -144,7 +192,24 @@ where
                 .await?;
             Ok(response)
         }
-        CachedModel::Failed { failure, .. } => {
+        CachedModel::Failed {
+            failure,
+            failure_usage,
+            partial_usage,
+            ..
+        } => {
+            let attempt_key = serde_json::to_string(&(operation, 0, generation))
+                .map_err(|e| Error::Checkpoint(e.to_string()))?;
+            record_discarded_usage(
+                context,
+                (failure_usage, partial_usage),
+                operation,
+                &attempt_key,
+                0,
+                generation,
+                "failed_model_response",
+            )
+            .await?;
             journal
                 .failed(context, operation, &fingerprint, generation)
                 .await?;

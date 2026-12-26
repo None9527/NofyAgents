@@ -455,6 +455,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// The adapter uses the versioned native physical journal contract. This
+    /// permits retiring local accounting occupancy, NOT retrying effects.
+    fn supports_deferred_accounting(&self) -> bool {
+        false
+    }
+
     /// Validate retained history without provider IO or discarding native data.
     /// Async execution permits an isolated evaluator; callers must not hold a
     /// storage transaction while awaiting it. Opaque data is rejected by default.
