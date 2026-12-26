@@ -58,6 +58,15 @@ fn valid_mime(value: &str) -> bool {
         })
 }
 impl MediaReference {
+    /// Export exact metadata without granting original-byte access.
+    pub fn descriptor(&self) -> nofy_tool::runtime::MediaReferenceDescriptor {
+        nofy_tool::runtime::MediaReferenceDescriptor {
+            id: self.id.clone(),
+            declared_mime: self.declared_mime.clone(),
+            sha256: self.sha256.clone(),
+            byte_len: self.byte_len,
+        }
+    }
     pub fn id(&self) -> &str {
         &self.id
     }

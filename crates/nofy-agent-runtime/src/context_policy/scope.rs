@@ -80,7 +80,11 @@ pub fn historical_scope_original(
                 cursor += 1;
             }
             Message::UserParts { content }
-                if content.iter().all(|p| matches!(p, InputPart::Text { .. })) =>
+                if content.iter().all(|p| match p {
+                    InputPart::Text { .. } => true,
+                    InputPart::Media { reference } => reference.validate().is_ok(),
+                    InputPart::Image { .. } => false,
+                }) =>
             {
                 result.push(message.clone());
                 cursor += 1;
@@ -293,6 +297,21 @@ fn render_scope_source(
 
 // Index whole historical user turns or existing outer scopes. The caller
 // is free to combine adjacent spans; no semantic ranking is imposed here.
+/// Metadata-only check for a source that needs the new explicit original-
+/// media recall contract before an existing policy may choose to compact it.
+pub fn historical_scope_contains_media(state: &RunState, start: usize, end: usize) -> bool {
+    state.messages.get(start..end).is_some_and(|messages| {
+        messages.iter().any(|message| match message {
+            Message::UserParts { content } => content
+                .iter()
+                .any(|part| matches!(part, InputPart::Media { .. })),
+            Message::Tool { content, .. } => crate::media::tool_model_blocks(content)
+                .is_some_and(|blocks| blocks.iter().any(crate::media::is_media_block)),
+            _ => false,
+        })
+    })
+}
+
 pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpan>, Error> {
     let Some(turn) = state.hook_progress.input_start_index else {
         return Ok(Vec::new());
@@ -516,5 +535,79 @@ mod tests {
             }],
         };
         assert!(consolidate(&mut state, 1, 5, "image omitted").is_err());
+    }
+    #[test]
+    fn typed_media_is_recallable_while_large_legacy_inline_payload_never_enters_policy_view() {
+        use crate::context_policy::{
+            compact_metadata_message, projection_policy_messages, select_projected_media,
+        };
+        let mut state = fixture();
+        let reference: crate::media::MediaReference = serde_json::from_value(json!({
+            "id":crate::media::MediaIncarnation::new().as_str(),
+            "declared_mime":"image/png", "sha256":"a".repeat(64), "byte_len":1_000_000u64
+        }))
+        .unwrap();
+        state.messages[1] = Message::UserParts {
+            content: vec![
+                InputPart::Text {
+                    text: "original photo".into(),
+                },
+                InputPart::Media {
+                    reference: reference.clone(),
+                },
+            ],
+        };
+        let original = state.messages.clone();
+        let scope = consolidate(&mut state, 1, 5, "retained photo").unwrap();
+        assert_eq!(state.messages, original);
+        assert_eq!(
+            select_projected_media(&state, &scope, 0, None).unwrap(),
+            reference
+        );
+        assert_eq!(
+            select_projected_media(&state, &scope, 0, Some(1)).unwrap(),
+            reference
+        );
+        assert!(select_projected_media(&state, &scope, 0, Some(0)).is_err());
+        assert!(select_projected_media(&state, &"0".repeat(64), 0, None).is_err());
+        assert!(compact_metadata_message(&original[1]) != original[1]);
+        let compact = serde_json::to_string(&compact_metadata_message(&original[1])).unwrap();
+        assert!(compact.contains(reference.sha256()) && !compact.contains("data:image"));
+        assert!(
+            !projected_messages(&state)
+                .unwrap()
+                .iter()
+                .any(|m| matches!(m, Message::UserParts { .. }))
+        );
+
+        let mut legacy = fixture();
+        let payload = format!("data:image/png;base64,{}", "ABCD".repeat(262_144));
+        legacy.messages[1] = Message::UserParts {
+            content: vec![InputPart::Image {
+                url: payload.clone(),
+            }],
+        };
+        assert!(consolidate(&mut legacy, 1, 5, "unsafe legacy source").is_err());
+        let policy = serde_json::to_string(&projection_policy_messages(&legacy).unwrap()).unwrap();
+        assert!(policy.len() < 8192 && !policy.contains("ABCDABCD"));
+        let sample = serde_json::to_string(&compact_metadata_message(&legacy.messages[1])).unwrap();
+        assert!(sample.len() < 1024 && !sample.contains("ABCDABCD"));
+        let resource = Message::Tool {
+            call_id: "video".into(),
+            is_error: false,
+            content: json!({"tool_id":"video","value":{"hidden":payload},"model_output":[{"type":"resource","uri":"opaque:private","mime_type":"video/mp4","text":payload}]}),
+        };
+        let sample = serde_json::to_string(&compact_metadata_message(&resource)).unwrap();
+        assert!(
+            sample.len() < 1024
+                && !sample.contains("ABCDABCD")
+                && !sample.contains("opaque:private")
+        );
+
+        assert!(
+            serde_json::to_string(&legacy.messages[1])
+                .unwrap()
+                .contains(&payload)
+        );
     }
 }

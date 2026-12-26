@@ -12,8 +12,8 @@ pub use epoch::{
     native_epoch_candidates,
 };
 pub use scope::{
-    HistoricalContextScope, HistoricalScopeSpan, historical_scope_original,
-    historical_scope_source, historical_scope_spans,
+    HistoricalContextScope, HistoricalScopeSpan, historical_scope_contains_media,
+    historical_scope_original, historical_scope_source, historical_scope_spans,
 };
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) mod history_segments;
@@ -31,10 +31,11 @@ pub struct StoredContextSource {
 pub(crate) use active::visible_epoch_tool;
 pub use active::{
     ActiveContextProjection, EvidenceQueryError, ProjectionAnchor, ProjectionSourceIndex,
-    ProjectionSourceSpan, browse_projected_evidence, closed_groups, estimate_model_request_text,
-    projected_messages, projection_indexed_source, projection_policy_messages,
-    projection_source_index, query_projected_evidence, read_projected_evidence,
-    search_projected_evidence, unobserved_result_start,
+    ProjectionSourceSpan, browse_projected_evidence, closed_groups, compact_metadata_message,
+    compact_policy_input, estimate_model_request_text, is_compact_binary_block, projected_messages,
+    projection_indexed_source, projection_policy_messages, projection_source_index,
+    query_projected_evidence, read_projected_evidence, search_projected_evidence,
+    select_projected_media, unobserved_result_start,
 };
 
 /// Read-only information supplied to the model-facing catalog, not a

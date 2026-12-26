@@ -70,9 +70,10 @@ fn tool_projection_blocks(
 }
 
 fn blocks_are_projectable(blocks: &[serde_json::Value]) -> bool {
-    blocks
-        .iter()
-        .all(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+    blocks.iter().all(|block| {
+        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+            || crate::media::media_block_reference(block).is_ok()
+    })
 }
 fn visible_tool_content(content: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::json;
@@ -389,6 +390,100 @@ impl ActiveContextProjection {
     }
 }
 
+/// A legacy URL/data URI is not a durable authorized original reference.
+/// Hide its location/payload from the pure compact-policy evaluator while
+/// retaining its modality tag so it does not become an eligible text source.
+pub fn compact_policy_input(message: &Message) -> Message {
+    if let Message::UserParts { content } = message {
+        return Message::UserParts {
+            content: content
+                .iter()
+                .map(|part| match part {
+                    crate::InputPart::Image { .. } => crate::InputPart::Image {
+                        url: "[legacy image bytes retained outside compact policy]".into(),
+                    },
+                    _ => part.clone(),
+                })
+                .collect(),
+        };
+    }
+    message.clone()
+}
+
+fn media_description(reference: &crate::media::MediaReference) -> String {
+    format!(
+        "[original media retained; media reference {}, MIME {}, {} bytes, SHA-256 {}; this is metadata, not a visual observation]",
+        reference.id(),
+        reference.declared_mime(),
+        reference.byte_len(),
+        reference.sha256()
+    )
+}
+
+/// Compact uses explicit modality declarations, never regular-expression
+/// guesses about arbitrary structured business fields.
+pub fn is_compact_binary_block(block: &serde_json::Value) -> bool {
+    match block.get("type").and_then(serde_json::Value::as_str) {
+        Some("media" | "image") => true,
+        Some("resource") => block
+            .get("mime_type")
+            .or_else(|| block.get("mimeType"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|mime| {
+                let mime = mime.to_ascii_lowercase();
+                mime.starts_with("image/")
+                    || mime.starts_with("audio/")
+                    || mime.starts_with("video/")
+                    || matches!(
+                        mime.as_str(),
+                        "application/pdf" | "application/octet-stream"
+                    )
+            }),
+        _ => false,
+    }
+}
+
+/// Compact is a semantic working-note operation, not an automatic visual
+/// inference over every attachment in the transcript. Expose only metadata
+/// in its sample while preserving the actual typed content in the source.
+pub fn compact_metadata_message(message: &Message) -> Message {
+    use crate::InputPart;
+    use serde_json::{Value, json};
+    match message {
+        Message::UserParts { content } => Message::UserParts {
+            content: content.iter().map(|part| match part {
+                InputPart::Text { .. } => part.clone(),
+                InputPart::Media { reference } => InputPart::Text { text: media_description(reference) },
+                InputPart::Image { .. } => InputPart::Text { text: "[legacy image retained outside compact sample; original image not summarized]".into() },
+            }).collect(),
+        },
+        Message::Tool { call_id, content, is_error } => {
+            let Some(map) = content.as_object() else { return message.clone() };
+            let (typed, blocks) = tool_projection_blocks(map);
+            let Some(blocks) = blocks.filter(|blocks| blocks.iter().any(is_compact_binary_block)) else { return message.clone() };
+            let visible = blocks.iter().map(|block| {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("media") => json!({"type":"text", "text":crate::media::media_block_reference(block)
+                        .map(|reference| media_description(&reference))
+                        .unwrap_or_else(|_| "[invalid media descriptor omitted from compact sample]".into())}),
+                    Some("image") => json!({"type":"text","text":"[legacy tool image retained outside compact sample]"}),
+                    Some("resource") if is_compact_binary_block(block) => json!({"type":"text","text":"[legacy binary resource retained outside compact sample]"}),
+                    _ => block.clone(),
+                }
+            }).collect::<Vec<_>>();
+            Message::Tool {
+                call_id: call_id.clone(), is_error: *is_error,
+                content: if typed {
+                    json!({"tool_id":map.get("tool_id"),"value":null,"model_output":visible})
+                } else {
+                    json!({"content":visible})
+                },
+            }
+        }
+        _ => message.clone(),
+    }
+}
+
 /// The code policy receives only model-visible source data and lightweight
 /// placeholders for previously projected ranges. Original indexes survive;
 /// no raw compacted transcript is copied back through the pure evaluator.
@@ -415,7 +510,7 @@ pub fn projection_policy_messages(state: &RunState) -> Result<Vec<Message>, Erro
             Message::Tool { call_id, is_error, .. } => visible_source_message(message)
                 .unwrap_or_else(|| Message::Tool { call_id:call_id.clone(),is_error:*is_error,
                     content:json!({"tool_id":"non_text_retained","value":null,"model_output":[{"type":"image"}]})}),
-            _ => message.clone(),
+            _ => compact_policy_input(message),
         };
         messages.push(visible);
     }
@@ -746,7 +841,47 @@ pub fn query_projected_evidence(
     {
         return Err(selection("invalid evidence reference or page bound", None));
     }
-    let (count, message) = if let Some(projection) = state
+    let (count, message) = projected_evidence_message(state, digest, message_offset)?;
+    let value = serde_json::to_value(message).map_err(|error| invalid(&error.to_string()))?;
+    let selected = if pointer.is_empty() {
+        &value
+    } else {
+        value
+            .pointer(pointer)
+            .ok_or_else(|| selection("JSON pointer does not exist", Some(count)))?
+    };
+    let encoded = serde_json::to_string(selected).map_err(|error| invalid(&error.to_string()))?;
+    if byte_offset > encoded.len() || !encoded.is_char_boundary(byte_offset) {
+        return Err(selection(
+            "byte offset is outside UTF-8 evidence",
+            Some(count),
+        ));
+    }
+    let mut end = byte_offset.saturating_add(page_bytes).min(encoded.len());
+    while !encoded.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(json!({
+        "source_digest":digest,"message_offset":message_offset,"message_count":count,
+        "pointer":pointer,"byte_offset":byte_offset,"total_bytes":encoded.len(),
+        "json_fragment":&encoded[byte_offset..end],
+        "next_offset":(end < encoded.len()).then_some(end)
+    }))
+}
+
+fn projected_evidence_message(
+    state: &RunState,
+    digest: &str,
+    message_offset: usize,
+) -> Result<(usize, Message), EvidenceQueryError> {
+    let selection = |reason, message_count| EvidenceQueryError::Selection {
+        reason,
+        message_count,
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(selection("invalid evidence reference", None));
+    }
+    let result = if let Some(projection) = state
         .context_progress
         .active_projections
         .iter()
@@ -797,31 +932,65 @@ pub fn query_projected_evidence(
             None,
         ));
     };
-    let value = serde_json::to_value(message).map_err(|error| invalid(&error.to_string()))?;
-    let selected = if pointer.is_empty() {
-        &value
-    } else {
-        value
-            .pointer(pointer)
-            .ok_or_else(|| selection("JSON pointer does not exist", Some(count)))?
+    Ok(result)
+}
+
+/// Recover one exact typed media part of a certified retained source. This
+/// yields only its descriptor. The active native reader still checks the
+/// actual earlier source and current worker before physical bytes are read.
+pub fn select_projected_media(
+    state: &RunState,
+    digest: &str,
+    message_offset: usize,
+    part_index: Option<usize>,
+) -> Result<crate::media::MediaReference, EvidenceQueryError> {
+    let (count, message) = projected_evidence_message(state, digest, message_offset)?;
+    let selection = |reason| EvidenceQueryError::Selection {
+        reason,
+        message_count: Some(count),
     };
-    let encoded = serde_json::to_string(selected).map_err(|error| invalid(&error.to_string()))?;
-    if byte_offset > encoded.len() || !encoded.is_char_boundary(byte_offset) {
+    let mut candidates = Vec::new();
+    match message {
+        Message::UserParts { content } => {
+            for (index, part) in content.into_iter().enumerate() {
+                if let crate::InputPart::Media { reference } = part {
+                    reference.validate()?;
+                    candidates.push((index, reference));
+                }
+            }
+        }
+        Message::Tool { content, .. } => {
+            if let Some(blocks) = content
+                .get("model_output")
+                .or_else(|| content.get("content"))
+                .and_then(serde_json::Value::as_array)
+            {
+                for (index, block) in blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| crate::media::is_media_block(block))
+                {
+                    candidates.push((index, crate::media::media_block_reference(block)?));
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(index) = part_index {
+        return candidates
+            .into_iter()
+            .find_map(|(part, reference)| (part == index).then_some(reference))
+            .ok_or_else(|| selection("selected part is not retained original media"));
+    }
+    if candidates.len() != 1 {
         return Err(selection(
-            "byte offset is outside UTF-8 evidence",
-            Some(count),
+            "select a media part index (exactly one part may omit index)",
         ));
     }
-    let mut end = byte_offset.saturating_add(page_bytes).min(encoded.len());
-    while !encoded.is_char_boundary(end) {
-        end -= 1;
-    }
-    Ok(json!({
-        "source_digest":digest,"message_offset":message_offset,"message_count":count,
-        "pointer":pointer,"byte_offset":byte_offset,"total_bytes":encoded.len(),
-        "json_fragment":&encoded[byte_offset..end],
-        "next_offset":(end < encoded.len()).then_some(end)
-    }))
+    candidates
+        .pop()
+        .map(|(_, reference)| reference)
+        .ok_or_else(|| selection("media part unavailable"))
 }
 
 fn catalog_evidence<'a>(

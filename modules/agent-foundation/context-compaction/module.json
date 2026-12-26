@@ -1,8 +1,8 @@
 {
   "format": "nofy.module-package/v1",
   "name": "context-compaction",
-  "version": "0.3.5",
-  "description": "Recoverable historical working scopes, adapter-certified native epochs, and model-directed original evidence discovery.",
+  "version": "0.3.6",
+  "description": "Recoverable historical working scopes, native epochs, original-media recall and metadata-only compaction.",
   "parameters_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -76,7 +76,8 @@
         "indexed_projection": true,
         "native_epoch_recording": true,
         "native_epoch_selection": true,
-        "historical_scopes": true
+        "historical_scopes": true,
+        "media_projection": true
       },
       "dependencies": {
         "model": {
@@ -98,7 +99,8 @@
       "factory": "tool.context_evidence",
       "config": {
         "discover_scopes": true,
-        "search_evidence": true
+        "search_evidence": true,
+        "media_evidence": true
       }
     }
   ],

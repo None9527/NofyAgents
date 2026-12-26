@@ -12,7 +12,9 @@ pub(crate) use model_input::OriginalMediaBinding;
 #[cfg(feature = "sqlite")]
 pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
 pub use model_input::{
-    has_media_references, read_original_model_media, validate_original_model_media,
+    has_media_references, is_media_block, media_block_reference, model_media_references,
+    read_original_model_media, tool_model_blocks, tool_model_blocks_mut,
+    validate_original_model_media,
 };
 pub use read::{
     HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,

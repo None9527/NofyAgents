@@ -175,6 +175,22 @@ impl ProgrammedModel {
                         };
                     }
                 }
+            } else if let Message::Tool { content, .. } = message {
+                for block in nofy_agent_runtime::media::tool_model_blocks_mut(content)
+                    .into_iter()
+                    .flatten()
+                {
+                    if nofy_agent_runtime::media::is_media_block(block) {
+                        let reference = nofy_agent_runtime::media::media_block_reference(block)?;
+                        let bytes = nofy_agent_runtime::media::read_original_model_media(
+                            context,
+                            &reference,
+                            Some(self.program.limits.max_input_bytes as u64),
+                        )
+                        .await?;
+                        *block = serde_json::json!({"type":"image","mime_type":reference.declared_mime().to_ascii_lowercase(),"data":STANDARD.encode(bytes)});
+                    }
+                }
             }
         }
         Ok(request)
@@ -251,30 +267,21 @@ impl Model for ProgrammedModel {
             ));
         }
         let mut encoded = 0u64;
-        for message in &request.messages {
-            if let Message::UserParts { content } = message {
-                for part in content {
-                    if let InputPart::Media { reference } = part {
-                        if !reference
-                            .declared_mime()
-                            .to_ascii_lowercase()
-                            .starts_with("image/")
-                        {
-                            return Err(Error::Composition(
-                                "selected route supports original images, not this media type"
-                                    .into(),
-                            ));
-                        }
-                        nofy_agent_runtime::media::validate_original_model_media(
-                            context, reference,
-                        )?;
-                        encoded = encoded
-                            .saturating_add(reference.byte_len().div_ceil(3).saturating_mul(4))
-                            .saturating_add(reference.declared_mime().len() as u64)
-                            .saturating_add(13);
-                    }
-                }
+        for reference in nofy_agent_runtime::media::model_media_references(request)? {
+            if !reference
+                .declared_mime()
+                .to_ascii_lowercase()
+                .starts_with("image/")
+            {
+                return Err(Error::Composition(
+                    "selected route supports original images, not this media type".into(),
+                ));
             }
+            nofy_agent_runtime::media::validate_original_model_media(context, &reference)?;
+            encoded = encoded
+                .saturating_add(reference.byte_len().div_ceil(3).saturating_mul(4))
+                .saturating_add(reference.declared_mime().len() as u64)
+                .saturating_add(13);
         }
         if encoded > self.program.limits.max_input_bytes as u64 {
             return Err(Error::Composition(

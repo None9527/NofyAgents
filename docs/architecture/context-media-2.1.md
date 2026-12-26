@@ -185,3 +185,55 @@ This verifies the implemented capability, not general visual understanding
 or long-context compaction quality. The real-model test is explicit/ignored
 for ordinary deterministic CI. The fixture is generated locally, not private
 user media.
+
+### Compact metadata projection and exact original recall
+
+The tool/model-facing content contract now includes a typed media descriptor,
+not an inline image payload. It carries original identity and size but no
+permission. Native adapters validate the descriptor against the existing
+active run's admitted current/retained source map and catalog read hold.
+For a tool result only the explicit typed model-output block list is
+interpreted; arbitrary nested business JSON is not searched for media IDs.
+
+A source-preserving indexed context policy can opt into media-bearing
+historical scopes. It retains the exact original message, source digest and
+artifact descriptor; the compact evaluator receives metadata and navigation
+text. Legacy inline image URLs/data URIs and explicitly typed binary resource
+blocks are withheld from compact inputs, not erased from durable history.
+Legacy destructive policies decline media-bearing compaction rather than
+silently drop attachments. The ordinary main model view still receives
+authorized current media, without fixed resizing or forced selection.
+The read-only context_evidence operation=media selects a certified source
+digest, relative message and optional exact content-part index. The tool's
+durable receipt carries a typed descriptor. The native adapter materializes
+only that selected original for the actual model wire; it never places the
+encoded payload in the receipt or checkpoint. Cross-thread source lookup
+remains forbidden without explicit lineage proof.
+
+The local NInfer Qwen4-35B-A3B visual integration tested the real context
+program (compact.rhai), real context_evidence tool, actual submitted jobs,
+native Chat Completions, and an instrumented localhost HTTP relay that
+captured the actual inference requests in memory. The first turn asked
+only for the left color (Red). The next explicit /compact turn summarized
+the earlier session using text plus metadata, not the original PNG; then
+the model invoked the retained-media tool and correctly recovered Blue
+from the right half of the original. Four physical requests, of which
+exactly one re-materialized the image after compaction; 3.95 seconds
+end-to-end. The final durable checkpoint preserved the original typed
+source and typed retrieval receipt and contained no base64. A prior
+experiment used an artificially small 512-token summarization output
+limit and failed with a confirmed provider completion_length (813 input,
+512 output, 1 physical request). That result is retained as a failure;
+the successful run used the existing ordinary 4096-token compaction
+model-settings default. Optional compaction recovery on a known settled
+length discard remains a separate regression target; an ambiguous
+provider or tool effect must never be erased or treated as a success.
+
+The sole active source preset candidate is main-agent@0.3.14, importing
+context-compaction@0.3.6 with historical media projection and original
+media evidence explicitly enabled. Frozen older compositions retain
+their original configuration; the new media selection option is not an
+implicit second main agent. This is a positive real-model smoke test, not
+a broad visual intelligence benchmark. Further work includes mixed media
+and long-running tasks, exact selected views/ranges and explicit branch
+lineage, provider-compatible caching, and fully proven reachability/GC.

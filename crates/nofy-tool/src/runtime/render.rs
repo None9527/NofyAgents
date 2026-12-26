@@ -97,7 +97,7 @@ fn has_block_tag(value: &Value) -> bool {
             .as_object()
             .and_then(|obj| obj.get("type"))
             .and_then(Value::as_str),
-        Some("text" | "image" | "resource")
+        Some("text" | "image" | "resource" | "media")
     )
 }
 

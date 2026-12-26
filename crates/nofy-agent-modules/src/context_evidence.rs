@@ -5,15 +5,15 @@ use nofy_agent_runtime::{
     context::ToolInvocationState,
     context_policy::{
         ContextEvidenceAvailability, EvidenceQueryError, browse_projected_evidence,
-        query_projected_evidence, search_projected_evidence,
+        query_projected_evidence, search_projected_evidence, select_projected_media,
     },
     registry::*,
 };
 use nofy_tool::{
     protocol::ToolId,
     runtime::{
-        ApprovalEffect, ToolCallContext, ToolDispatch, ToolError, ToolErrorKind, ToolStream,
-        TypedToolOutput, terminal_only,
+        ApprovalEffect, ContentBlock, ToolCallContext, ToolDispatch, ToolError, ToolErrorKind,
+        ToolStream, TypedToolOutput, terminal_only,
     },
     types::ToolDefinition,
 };
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub struct ContextEvidenceFactory;
-struct EvidenceDispatch(bool, bool);
+struct EvidenceDispatch(bool, bool, bool);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
@@ -72,13 +72,24 @@ struct ReadArgs {
     page_bytes: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaArgs {
+    operation: String,
+    source_digest: String,
+    #[serde(default)]
+    message_offset: usize,
+    #[serde(default)]
+    part_index: Option<usize>,
+}
+
 impl ModuleFactory for ContextEvidenceFactory {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
             factory: "tool.context_evidence".into(),
             revision: "1".into(),
             kind: ModuleKind::ToolPack,
-            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"discover_scopes":{"type":"boolean"},"search_evidence":{"type":"boolean"}}}),
+            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"discover_scopes":{"type":"boolean"},"search_evidence":{"type":"boolean"},"media_evidence":{"type":"boolean"}}}),
             input_schema: None,
             output_schema: None,
             dependencies: Default::default(),
@@ -102,6 +113,15 @@ impl ModuleFactory for ContextEvidenceFactory {
             .get("search_evidence")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let media = config
+            .get("media_evidence")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if media && !discover {
+            return Err(Error::Composition(
+                "media evidence requires discovery".into(),
+            ));
+        }
         if search && !discover {
             return Err(Error::Composition(
                 "evidence search requires discovery".into(),
@@ -147,9 +167,27 @@ impl ModuleFactory for ContextEvidenceFactory {
                 }}),
             );
         }
+        if media {
+            definition = ToolDefinition::function(
+                "context_evidence",
+                Some(
+                    "Recover original session evidence. operation=browse lists source digests, operation=read reads exact JSON, operation=search finds original text when enabled. For a retained original attachment choose operation=media with source_digest and relative message_offset, plus zero-based part_index if multiple content parts contain media. The actual original image is delivered to your model through the authorized native route. Media metadata is not visual evidence; recall the original when the task requires seeing it. Notes are navigation, not verified facts.",
+                ),
+                json!({"type":"object","additionalProperties":false,"properties":{
+                    "operation":{"type":"string","enum":if search { vec!["browse","read","search","media"] } else { vec!["browse","read","media"] }},
+                    "query":{"type":"string","minLength":1,"maxLength":512},
+                    "source_digest":{"type":"string","minLength":64,"maxLength":64},
+                    "message_offset":{"type":"integer","minimum":0},
+                    "part_index":{"type":"integer","minimum":0,"description":"Original zero-based content part index; omit only when there is exactly one retained media part."},
+                    "pointer":{"type":"string","maxLength":512},
+                    "byte_offset":{"type":"integer","minimum":0},"page_bytes":{"type":"integer","minimum":256,"maximum":16384},
+                    "after":{"type":"string","minLength":64,"maxLength":64},"page_items":{"type":"integer","minimum":1,"maximum":16}
+                }}),
+            );
+        }
         tools.insert(ToolEntry {
             definition,
-            dispatch: Arc::new(EvidenceDispatch(discover, search)),
+            dispatch: Arc::new(EvidenceDispatch(discover, search, media)),
         })?;
         Ok(ModuleInstance::ToolPack(tools))
     }
@@ -175,7 +213,9 @@ impl ToolDispatch for EvidenceDispatch {
     }
     fn recovery_identity(&self) -> Option<String> {
         Some(
-            if self.1 {
+            if self.2 {
+                "active-context-evidence/v4-media"
+            } else if self.1 {
                 "active-context-evidence/v3"
             } else if self.0 {
                 "active-context-evidence/v2"
@@ -196,6 +236,37 @@ impl ToolDispatch for EvidenceDispatch {
                 .get::<ToolInvocationState>()
                 .ok_or_else(|| ToolError::permission_denied("no active run evidence view"))?;
             let operation = args.get("operation").and_then(Value::as_str);
+            if operation == Some("media") {
+                if !self.2 {
+                    return Err(ToolError::invalid_arguments(
+                        "media evidence is not enabled",
+                    ));
+                }
+                let request: MediaArgs = serde_json::from_value(args)
+                    .map_err(|e| ToolError::invalid_arguments(e.to_string()))?;
+                debug_assert_eq!(request.operation, "media");
+                let reference = select_projected_media(
+                    view.state(),
+                    &request.source_digest,
+                    request.message_offset,
+                    request.part_index,
+                )
+                .map_err(|e| match e {
+                    EvidenceQueryError::Selection { reason, .. } => {
+                        ToolError::invalid_arguments(reason)
+                    }
+                    EvidenceQueryError::Integrity(error) => {
+                        ToolError::execution(id.clone(), error.to_string())
+                    }
+                })?;
+                let descriptor = reference.descriptor();
+                return Ok(TypedToolOutput {
+                    tool_id: id,
+                    value: json!({"source_digest":request.source_digest,"message_offset":request.message_offset,"part_index":request.part_index,"reference":descriptor}),
+                    model_output: vec![ContentBlock::Text { text: "Exact retained original media follows; infer from the image, not from metadata.".into() }, ContentBlock::Media { reference: descriptor }],
+                    direct_result_proof: None,
+                });
+            }
             if self.1
                 && (operation == Some("search")
                     || (operation.is_none() || operation == Some("browse"))

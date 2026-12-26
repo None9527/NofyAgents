@@ -1929,6 +1929,7 @@ dependencies = [
  "axum",
  "futures",
  "httpdate",
+ "nofy-agent-modules",
  "nofy-agent-runtime",
  "nofy-test-support",
  "nofy-tool",

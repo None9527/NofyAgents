@@ -795,6 +795,21 @@ fn request_has_images(request: &ModelRequest) -> bool {
                 .starts_with("image/"),
             _ => false,
         }),
+        Message::Tool { content, .. } => {
+            crate::media::tool_model_blocks(content).is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| crate::media::is_media_block(block))
+                    .any(|block| {
+                        crate::media::media_block_reference(block).is_ok_and(|reference| {
+                            reference
+                                .declared_mime()
+                                .to_ascii_lowercase()
+                                .starts_with("image/")
+                        })
+                    })
+            })
+        }
         _ => false,
     })
 }

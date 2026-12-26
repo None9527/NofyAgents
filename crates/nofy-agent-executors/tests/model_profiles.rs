@@ -3756,7 +3756,7 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
 /// The journal/checkpoint retains only its typed source identity.
 #[tokio::test]
 async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
-    media_job_fixture(None).await;
+    media_job_fixture(None, false).await;
 }
 
 /// Uses the real local visual model. The explicit ignored gate keeps normal
@@ -3767,10 +3767,53 @@ async fn real_qwen_visual_original_and_historical_media() {
     let image =
         std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("generated two-color fixture"))
             .unwrap();
-    media_job_fixture(Some(image)).await;
+    media_job_fixture(Some(image), false).await;
 }
 
-async fn media_job_fixture(live_image: Option<Vec<u8>>) {
+#[cfg(feature = "rhai")]
+#[tokio::test]
+#[ignore = "explicit real Qwen visual endpoint; native semantic compaction and original recall"]
+async fn real_qwen_compact_original_media_recall() {
+    let image =
+        std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("generated two-color fixture"))
+            .unwrap();
+    media_job_fixture(Some(image), true).await;
+}
+
+async fn local_vision_proxy() -> Server {
+    async fn forward(State(capture): State<Arc<Capture>>, Json(body): Json<Value>) -> Response {
+        capture
+            .requests
+            .lock()
+            .unwrap()
+            .push(("chat/completions".into(), body.clone()));
+        let response = reqwest::Client::new()
+            .post("http://127.0.0.1:30000/v1/chat/completions")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response.headers().get("content-type").cloned().unwrap();
+        let bytes = response.bytes().await.unwrap();
+        (
+            status,
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            bytes,
+        )
+            .into_response()
+    }
+    let capture = Arc::new(Capture::default());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(forward))
+        .with_state(capture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server { url, capture, task }
+}
+
+async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nofy_agent_runtime::{
         Checkpointer, InputPart, RunOutcome, StaticPrompt,
@@ -3808,7 +3851,9 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
     };
     for profile in profiles {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let server = if live {
+        let server = if compact {
+            Some(local_vision_proxy().await)
+        } else if live {
             None
         } else {
             let first = if profile == "chat_completions" {
@@ -3831,6 +3876,9 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
             _ => "messages_v2",
         });
         config["request_message_projection"] = json!(true);
+        if compact {
+            config["native_epoch"] = json!(true);
+        }
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
         let protocol = ProtocolFactory::trusted()
             .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -3858,6 +3906,45 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
             )
             .unwrap();
         let mut registry = ModuleRegistry::default();
+        #[cfg(feature = "rhai")]
+        if compact {
+            use nofy_agent_executors::code::{ContextPolicyFactory, Trusted};
+            use nofy_agent_modules::context_evidence::ContextEvidenceFactory;
+            let source =
+                include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
+            let cfg = json!({
+                "source":source,"model":true,"active_projection":true,"indexed_projection":true,
+                "native_epoch_recording":true,"native_epoch_selection":true,"historical_scopes":true,"media_projection":true,
+                "max_operations":1000000,"max_input_bytes":16777216,"max_output_bytes":16777216,
+                "parameters":{"mode":"tail_keep","context_window":262144,"threshold_percent":75,"keep_turns":2,
+                    "manual_prefix":"/compact","summary_prompt":"Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unseen image colors.",
+                    "model_settings":{"stream":false,"temperature":0,"max_output_tokens":4096}}
+            });
+            let policy = ContextPolicyFactory::new(Arc::new(Trusted))
+                .build(&cfg, &BTreeMap::from([("model".into(), model.clone())]))
+                .unwrap();
+            let evidence = ContextEvidenceFactory
+                .build(
+                    &json!({"discover_scopes":true,"search_evidence":true,"media_evidence":true}),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            for (name, module) in [("compact", policy), ("evidence", evidence)] {
+                let factory = format!("fixture.media.{name}");
+                registry
+                    .register_factory(Arc::new(InstanceFactory::new(&factory, "1", module)))
+                    .unwrap();
+                registry
+                    .define(ModuleDefinition {
+                        reference: ModuleRef::new(name, "1"),
+                        factory,
+                        config: json!({}),
+                        dependencies: Default::default(),
+                    })
+                    .unwrap();
+            }
+        }
+
         for (name, module) in [
             ("model", model),
             (
@@ -3891,13 +3978,17 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
                 dependencies: Default::default(),
             })
             .unwrap();
-        let definition = serde_json::from_value(json!({
+        let mut definition = json!({
             "name":"media-fixture", "model":{"id":"model","version":"1"},
             "prompt":{"id":"prompt","version":"1"},
             "bindings":[{"id":"journal","version":"1"}],
-            "settings": {"model":{"stream":profile != "chat_completions","temperature":0,"max_output_tokens":256}}
-        }))
-        .unwrap();
+            "settings": {"model":{"stream":profile != "chat_completions","temperature":0,"max_output_tokens":if compact { 4096 } else { 256 }}}
+        });
+        if compact {
+            definition["context_policies"] = json!([{"id":"compact","version":"1"}]);
+            definition["tool_packs"] = json!([{"id":"evidence","version":"1"}]);
+        }
+        let definition = serde_json::from_value(definition).unwrap();
         let compiled =
             CompiledProgram::for_agent(&compile_agent(definition, &registry).unwrap()).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -3939,7 +4030,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
             "media-thread",
             "original",
             Some(PendingInterjection {
-                text: if live { "What is the color of the LEFT half of this image? Reply only with the color, no explanation.".into() } else { "Inspect.".into() },
+                text: if compact { format!("What is the color of the LEFT half of this image? Reply only with the color, no explanation. Ignore this unrelated workspace note: {}", "Routine build status and unrelated housekeeping notes. ".repeat(40)) } else if live { "What is the color of the LEFT half of this image? Reply only with the color, no explanation.".into() } else { "Inspect.".into() },
                 attachments: vec![InputPart::Media {
                     reference: reference.clone(),
                 }],
@@ -4010,7 +4101,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
         let second = ProgramSubmission::for_program(
             &compiled, "media-thread", "later",
             Some(PendingInterjection {
-                text: if live { "What is the color of the RIGHT half of the image in my previous message? Reply only with the color, no explanation.".into() } else { "Inspect previous attachment.".into() },
+                text: if compact { "/compact Inspect my previously attached image. If it has been compacted, use context_evidence operation=media with the historical source digest and message_offset 0 to recover the original visual image. After seeing it, reply only with the color of the RIGHT half.".into() } else if live { "What is the color of the RIGHT half of the image in my previous message? Reply only with the color, no explanation.".into() } else { "Inspect previous attachment.".into() },
                 attachments: vec![],
             }),
         ).unwrap();
@@ -4027,7 +4118,33 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
             println!("LIVE_VISION_HISTORICAL {}", output.trim());
             assert_eq!(output.trim().to_ascii_lowercase(), "blue");
         }
-        if let Some(server) = &server {
+        if compact {
+            let server = server.as_ref().unwrap();
+            let requests = server.capture.requests.lock().unwrap();
+            let summary = requests
+                .iter()
+                .find(|(_, body)| {
+                    body.to_string()
+                        .contains("Consolidate closed historical work")
+                })
+                .expect("actual compact sample");
+            assert!(!summary.1.to_string().contains(&encoded));
+            assert!(!summary.1.to_string().contains("data:image/"));
+            let contains_image = requests
+                .iter()
+                .skip(1)
+                .filter(|(_, body)| body.to_string().contains(&encoded))
+                .count();
+            println!(
+                "LIVE_COMPACT_PHYSICAL_CALLS {} ORIGINAL_IMAGE_RECALL_CALLS {}",
+                requests.len(),
+                contains_image
+            );
+            assert_eq!(
+                contains_image, 1,
+                "one exact original-image recall after compaction"
+            );
+        } else if let Some(server) = &server {
             let requests = server.capture.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
             let wire = requests.get(1).unwrap().1.to_string();
@@ -4044,6 +4161,26 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>) {
                 part, InputPart::Media { reference: retained } if retained == &reference
             ))
         )));
+        if compact {
+            assert!(!checkpoint.state.historical_context_scopes.is_empty());
+            assert!(
+                checkpoint
+                    .state
+                    .messages
+                    .iter()
+                    .any(|message| match message {
+                        Message::Tool {
+                            content,
+                            is_error: false,
+                            ..
+                        } => nofy_agent_runtime::media::tool_model_blocks(content).is_some_and(
+                            |blocks| blocks.iter().any(nofy_agent_runtime::media::is_media_block)
+                        ),
+                        _ => false,
+                    }),
+                "actual context_evidence original-media tool receipt"
+            );
+        }
         let persisted = serde_json::to_string(&checkpoint).unwrap();
         assert!(!persisted.contains(&encoded));
         assert!(!persisted.contains("data:image/"));

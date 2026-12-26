@@ -86,6 +86,18 @@ pub enum ToolProgress {
     Custom { subkind: String, payload: Value },
 }
 
+/// An immutable reference descriptor in a model-facing block. It conveys
+/// metadata only, never authority or encoded bytes. The receiving Runtime
+/// validates this descriptor against its own admitted source and read lease.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReferenceDescriptor {
+    pub id: String,
+    pub declared_mime: String,
+    pub sha256: String,
+    pub byte_len: u64,
+}
+
 /// Model-facing content block carried in progress items and tool outputs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -105,6 +117,9 @@ pub enum ContentBlock {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         metadata: HashMap<String, String>,
+    },
+    Media {
+        reference: MediaReferenceDescriptor,
     },
     Resource {
         uri: String,

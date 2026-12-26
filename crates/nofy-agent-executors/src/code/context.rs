@@ -35,6 +35,8 @@ struct Config {
     native_epoch_selection: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     historical_scopes: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    media_projection: bool,
     #[serde(default = "operations")]
     max_operations: u64,
     #[serde(default = "timeout")]
@@ -59,7 +61,7 @@ impl ModuleFactory for ContextPolicyFactory {
             revision: "pure-json-v1".into(),
             kind: ModuleKind::ContextPolicy,
             config_schema: json!({"type":"object","required":["source"],"additionalProperties":false,"properties":{
-                "source":{"type":"string","minLength":1,"maxLength":1048576},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},
+                "source":{"type":"string","minLength":1,"maxLength":1048576},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},"media_projection":{"type":"boolean"},
                 "max_operations":{"type":"integer","minimum":1,"maximum":10000000},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":600000},
                 "max_input_bytes":{"type":"integer","minimum":1,"maximum":16777216},
@@ -88,6 +90,11 @@ impl ModuleFactory for ContextPolicyFactory {
         settings::validate_json_value(&self.descriptor().config_schema, value)?;
         let config: Config =
             serde_json::from_value(value.clone()).map_err(|e| Error::Composition(e.to_string()))?;
+        if config.media_projection && !config.historical_scopes {
+            return Err(Error::Composition(
+                "media projection requires historical scopes".into(),
+            ));
+        }
         if config.historical_scopes && !config.indexed_projection {
             return Err(Error::Composition(
                 "historical scopes require indexed projection".into(),
@@ -194,6 +201,24 @@ enum Preparation {
         data: Value,
     },
 }
+fn message_has_media(message: &Message) -> bool {
+    match message {
+        Message::UserParts { content } => content
+            .iter()
+            .any(|part| !matches!(part, InputPart::Text { .. })),
+        Message::Tool { content, .. } => nofy_agent_runtime::media::tool_model_blocks(content)
+            .or_else(|| content.get("content").and_then(Value::as_array))
+            .is_some_and(|blocks| blocks.iter().any(is_compact_binary_block)),
+        _ => false,
+    }
+}
+fn legacy_has_media(state: &RunState) -> bool {
+    state
+        .messages
+        .iter()
+        .chain(state.input_progress.capture.values())
+        .any(message_has_media)
+}
 impl ProgrammedContext {
     fn state_input(
         &self,
@@ -202,18 +227,7 @@ impl ProgrammedContext {
         plan: Option<&Value>,
     ) -> Result<Value, Error> {
         if self.config.indexed_projection {
-            let text_input = |message: &Message| -> Message {
-                match message {
-                    Message::UserParts { content } => Message::UserParts {
-                        content: content
-                            .iter()
-                            .filter(|part| matches!(part, InputPart::Text { .. }))
-                            .cloned()
-                            .collect(),
-                    },
-                    _ => message.clone(),
-                }
-            };
+            let text_input = compact_metadata_message;
             let turn = state.hook_progress.input_start_index.unwrap_or(1);
             if phase == "plan" {
                 let current = state
@@ -230,6 +244,12 @@ impl ProgrammedContext {
                 }
                 let scopes = if self.config.historical_scopes {
                     historical_scope_spans(state)?
+                        .into_iter()
+                        .filter(|scope| {
+                            self.config.media_projection
+                                || !historical_scope_contains_media(state, scope.start, scope.end)
+                        })
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -270,6 +290,13 @@ impl ProgrammedContext {
                 // reversible navigation view, not an implicit relevance filter.
                 let start = index("start")?;
                 let end = index("keep")?;
+                if !self.config.media_projection
+                    && historical_scope_contains_media(state, start, end)
+                {
+                    return Err(Error::Composition(
+                        "historical media projection is not enabled for this policy".into(),
+                    ));
+                }
                 let mut source = historical_scope_source(state, start, end)?;
                 if phase == "prepare"
                     && let Some(original) = historical_scope_original(state, start, end)?
@@ -290,6 +317,10 @@ impl ProgrammedContext {
                         source = original;
                     }
                 }
+                let source = source
+                    .iter()
+                    .map(compact_metadata_message)
+                    .collect::<Vec<_>>();
                 let goal = state
                     .input_progress
                     .capture
@@ -341,7 +372,7 @@ impl ProgrammedContext {
             "in_flight": state.in_flight.is_some(),
             "hook_progress": {"input_start_index":state.hook_progress.input_start_index,
                 "synthetic_inputs":state.hook_progress.synthetic_inputs},
-            "input_progress": {"capture":state.input_progress.capture},
+            "input_progress": {"capture":state.input_progress.capture.iter().map(|(index,message)| (*index, compact_policy_input(message))).collect::<std::collections::BTreeMap<_,_>>()},
             "context_progress": {"active_projections":state.context_progress.active_projections},
         }))
     }
@@ -575,6 +606,9 @@ impl ContextPolicy for ProgrammedContext {
         Ok(())
     }
     async fn plan(&self, state: &RunState, context: &RunContext) -> Result<Option<Value>, Error> {
+        if !self.config.active_projection && legacy_has_media(state) {
+            return Ok(None);
+        }
         let plan = self.evaluate(json!({"phase":"plan","state":self.state_input(state, "plan", None)?,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         Ok((!plan.is_null()).then_some(plan))
     }
@@ -614,13 +648,23 @@ impl ProgrammedContext {
         context: &RunContext,
         epoch: Option<&PreparedNativeEpoch>,
     ) -> Result<(ContextUpdate, Option<Value>, ContextUpdateKind), Error> {
+        if !self.config.active_projection && legacy_has_media(state) {
+            return Err(Error::Composition(
+                "legacy destructive compaction has no retained-media contract".into(),
+            ));
+        }
         let prepared = self.evaluate(json!({"phase":"prepare","state":self.sampling_state(state, "prepare", plan, epoch)?,"plan":plan,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         let prepared: Preparation = serde_json::from_value(prepared)
             .map_err(|e| Error::Composition(format!("invalid context preparation: {e}")))?;
         let deterministic = matches!(&prepared, Preparation::Update { .. });
         let (update, input_tokens, output_tokens, governance) = match prepared {
             Preparation::Update { update } => (update, 0, 0, None),
-            Preparation::Sample { request, data } => {
+            Preparation::Sample { mut request, data } => {
+                request.messages = request
+                    .messages
+                    .iter()
+                    .map(compact_metadata_message)
+                    .collect();
                 let model = self.model.as_ref().ok_or_else(|| {
                     Error::Composition("context program has no declared sampling model".into())
                 })?;

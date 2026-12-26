@@ -67,10 +67,85 @@ pub async fn read_original_model_media(
         .await
 }
 
+// Only the explicit model-facing TypedToolOutput block list is understood as
+// a media input. Arbitrary nested business JSON is not inspected for IDs.
+fn typed_tool_output(content: &serde_json::Value) -> bool {
+    content.as_object().is_some_and(|map| {
+        map.len() == 3
+            && map.get("tool_id").is_some_and(serde_json::Value::is_string)
+            && map.contains_key("value")
+            && map
+                .get("model_output")
+                .is_some_and(serde_json::Value::is_array)
+    })
+}
+
+pub fn tool_model_blocks(content: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    if !typed_tool_output(content) {
+        return None;
+    }
+    content.get("model_output")?.as_array()
+}
+pub fn tool_model_blocks_mut(
+    content: &mut serde_json::Value,
+) -> Option<&mut Vec<serde_json::Value>> {
+    if !typed_tool_output(content) {
+        return None;
+    }
+    content.get_mut("model_output")?.as_array_mut()
+}
+pub fn is_media_block(block: &serde_json::Value) -> bool {
+    block.get("type").and_then(serde_json::Value::as_str) == Some("media")
+}
+pub fn media_block_reference(block: &serde_json::Value) -> Result<MediaReference, Error> {
+    if !is_media_block(block) {
+        return Err(Error::Composition(
+            "not an original media model block".into(),
+        ));
+    }
+    let reference: MediaReference =
+        serde_json::from_value(block.get("reference").cloned().unwrap_or_default())
+            .map_err(|_| Error::Composition("invalid original media model block".into()))?;
+    reference.validate()?;
+    Ok(reference)
+}
 pub fn has_media_references(request: &ModelRequest) -> bool {
-    request.messages.iter().any(|message| matches!(
-        message, Message::UserParts { content } if content.iter().any(|part| matches!(part, InputPart::Media { .. }))
-    ))
+    request.messages.iter().any(|message| match message {
+        Message::UserParts { content } => content
+            .iter()
+            .any(|part| matches!(part, InputPart::Media { .. })),
+        Message::Tool { content, .. } => {
+            tool_model_blocks(content).is_some_and(|blocks| blocks.iter().any(is_media_block))
+        }
+        _ => false,
+    })
+}
+
+pub fn model_media_references(request: &ModelRequest) -> Result<Vec<MediaReference>, Error> {
+    let mut refs = Vec::new();
+    for message in &request.messages {
+        match message {
+            Message::UserParts { content } => {
+                for part in content {
+                    if let InputPart::Media { reference } = part {
+                        reference.validate()?;
+                        refs.push(reference.clone());
+                    }
+                }
+            }
+            Message::Tool { content, .. } => {
+                for block in tool_model_blocks(content)
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| is_media_block(block))
+                {
+                    refs.push(media_block_reference(block)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(refs)
 }
 
 #[cfg(feature = "sqlite")]
