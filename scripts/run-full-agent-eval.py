@@ -182,7 +182,7 @@ def finish_task_result(client, gateway, manifest_case, deploy, out, scrubber, *,
     """Read a newly submitted or already-admitted isolated run exactly once."""
     cid = manifest_case["id"]
     result, timed_out = client.wait_run_settled(
-        rid, timeout_sec=300,
+        rid, timeout_sec=manifest_case.get("timeout_sec",300),
         auto_approve=manifest_case.get("approval_policy") == "auto_approve_effects",
     )
     events = client.collect_run_events(rid)

@@ -36,14 +36,14 @@ def task_set(ref,logs):
               "workspace":{"files":files,"readonly_paths":sorted(set(files)-set(c["mutable"]))},
               "assertions":{"expected_status":"completed"},
               "verifier":{"program":"python3","args":verifier_args(c["oracle"]),"timeout_ms":25000,"processes":"single"},
-              "timeout_ms":900000}
+              "timeout_ms":600000}
         by_id[c["id"]]={"task":task,"family":c["family"],"source":{
             "repo":c["repo"],"before":c["before"],"after_reference":c["after"],
             "hashes":{p:digest(t) for p,t in files.items()},"mutable":c["mutable"]}}
     for c in assemble(logs):
         files=c["files"]
         task=json_case(c["id"],"operations-real",c["goal"],c["expected"],files,tuple(files))
-        task["timeout_ms"]=900000
+        task["timeout_ms"]=600000
         by_id[c["id"]]={"task":task,"family":c["family"],"source":c["provenance"]|{"hashes":{p:digest(t) for p,t in files.items()}}}
     order=[]
     for family,learn,held in zip(FAMILY_ORDER,COLD_ORDER,HOLDOUT_ORDER,strict=True):
@@ -233,7 +233,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                     start=time.monotonic()
                     ctx["client"]=NofyHttpClient(m.restart(hard_kill=True),m.token,scrubber=scrub)
                     restart_ms=int(1000*(time.monotonic()-start))
-                record=task_result(ctx["client"],gateway,dict(q,id=f"{arm}-{q['id']}"),ctx["dep"],out,scrub,session_id=session)
+                record=task_result(ctx["client"],gateway,dict(q,id=f"{arm}-{q['id']}",timeout_sec=900),ctx["dep"],out,scrub,session_id=session)
                 session=record["session_id"]
                 stats=record["stats"]
                 row={"arm":arm,"family":family,"case":q["id"],"stage":"continuity","passed":record["passed"],"checks":record["checks"],
