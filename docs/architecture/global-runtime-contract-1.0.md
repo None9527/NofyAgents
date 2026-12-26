@@ -95,3 +95,23 @@ expiry, or presence does not prove remote completion, cancellation, or
 provider usage. No lease credential or underlying raw proof is exposed.
 The legacy split reserve/claim API has no tracked heartbeat; atomic fenced
 admission does. This projection does not mutate or reopen the ledger.
+
+### Confirmed discard and Agent-level semantic recovery
+
+A physically completed response that cannot supply an admissible answer
+is not a transient transport failure. Native, fully observed local-only
+length discards can become an Agent observation after the original ledger
+is settled. The original receipt stays failed and immutable; no generated
+partial tool call is executed or represented as a tool result. The next
+model operation is a new authorized decision, with synthetic feedback
+and an atomic checkpoint transition retiring the previous model identity.
+
+The original route/output-limit signature records lack of progress without
+a general turn budget. If the same observed limit recurs without a valid
+intervening response or changed control, the Agent pauses; an explicit
+continuation or changed route can proceed. A healthy response clears this
+task-local evidence. Unknown usage, hosted/provider effects, non-durable
+authority and unproven custom adapters never qualify. Native capability
+is distinct from accounting deferral and independent of provider errors'
+arbitrary metadata. Old declarations opt out by default; the official
+Main Agent enables this policy without additional user settings.

@@ -781,6 +781,7 @@
             "model": {
               "$parameter": "/model_settings"
             },
+            "recover_confirmed_length": true,
             "scope_identity": "hashed_v2",
             "tool_argument_coercion": {
               "$parameter": "/tool_argument_coercion"

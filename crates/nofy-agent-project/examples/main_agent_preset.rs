@@ -968,7 +968,8 @@ fn main() -> Result<()> {
                             "scope_identity": "hashed_v2",
                             "max_steps": {"$parameter": "/max_steps"},
                             "model": {"$parameter": "/model_settings"},
-                            "tool_argument_coercion": {"$parameter": "/tool_argument_coercion"}
+                            "tool_argument_coercion": {"$parameter": "/tool_argument_coercion"},
+                            "recover_confirmed_length": true
                         }
                     }
                 }
