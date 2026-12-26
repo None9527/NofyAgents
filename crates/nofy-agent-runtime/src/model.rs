@@ -331,13 +331,31 @@ impl ModelDispatch {
         route: String,
         body: &[u8],
     ) -> Result<PhysicalDispatch, Error> {
+        self.before_physical_send_with_installed_authority(route, body, None)
+            .await
+    }
+
+    /// Trusted native transport may supply its deployment-installed route
+    /// classifier at the actual wire boundary. A model result, Rhai program,
+    /// or release declaration cannot construct this Rust capability.
+    pub async fn before_physical_send_with_installed_authority(
+        &self,
+        route: String,
+        body: &[u8],
+        installed: Option<&dyn physical::GenerationEffectAuthority>,
+    ) -> Result<PhysicalDispatch, Error> {
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(body));
-        let generation_only = self
-            .effect_authority
-            .as_ref()
-            .filter(|_| self.journal.is_some())
-            .and_then(|authority| authority.0.certify_generation_only(&route, body));
+        let generation_only = if self.journal.is_some() {
+            self.effect_authority
+                .as_ref()
+                .and_then(|authority| authority.0.certify_generation_only(&route, body))
+                .or_else(|| {
+                    installed.and_then(|authority| authority.certify_generation_only(&route, body))
+                })
+        } else {
+            None
+        };
         self.before_physical_send_classified(route, digest, generation_only)
             .await
     }

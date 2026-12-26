@@ -6,6 +6,7 @@ pub mod declarative;
 mod driver;
 mod errors;
 pub mod execution;
+mod generation_effect;
 mod json;
 mod json_resilience;
 mod native;

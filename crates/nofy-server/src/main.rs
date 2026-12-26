@@ -59,6 +59,10 @@ struct ServeArgs {
     /// Import/apply a `nofy.deployment/v1` system before listening.
     #[arg(long)]
     system_file: Option<PathBuf>,
+    /// Trusted operator-owned JSON array of exact non-official pure generation
+    /// route grants; not part of a system/Release or Agent configuration.
+    #[arg(long)]
+    generation_route_policy_file: Option<PathBuf>,
     /// Independent trusted source grants; never obtained from a deployment.
     #[arg(long)]
     source_policy_file: Option<PathBuf>,
@@ -641,7 +645,12 @@ async fn run_server(args: ServeArgs) -> std::result::Result<(), Box<dyn std::err
         &args.credential_authority,
         Some(initial),
     )?);
-    let registry = native::registry(credentials.clone())?;
+    let registry = if let Some(path) = args.generation_route_policy_file {
+        let grants = serde_json::from_slice(&tokio::fs::read(path).await?)?;
+        native::registry_with_generation_routes(credentials.clone(), grants)?
+    } else {
+        native::registry(credentials.clone())?
+    };
 
     let mut builder = ServerBuilder::new(&state_dir, auth)
         .with_registry(registry)

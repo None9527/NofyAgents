@@ -560,9 +560,18 @@ async fn execute(
         let physical = match physical {
             Some((dispatch, route)) => {
                 let claim = if connection.resilient {
-                    dispatch
-                        .before_physical_send_with_body(route, &body)
-                        .await?
+                    let installed = crate::models::generation_effect::classify(
+                        connection,
+                        program,
+                        model,
+                        &exchange.path,
+                        &exchange.body,
+                        &body,
+                        &route,
+                    )?;
+                    dispatch.before_physical_send_with_installed_authority(
+                        route.clone(),&body,installed.as_ref().map(|proof|proof as &dyn nofy_agent_runtime::model::physical::GenerationEffectAuthority)
+                    ).await?
                 } else {
                     dispatch
                         .before_physical_send(route, format!("{:x}", Sha256::digest(&body)))

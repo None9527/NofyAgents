@@ -440,3 +440,28 @@ V2 Native 的第一次 possible-send claim 同一 CAS 保存 OriginalAdmission�
 原 store identity，已完全分类的 V2 usage 仍不能仅凭未声明 hosted tools 推断无外部副作用。
 SQLite 真实租约丢失/重开测试覆盖同 epoch 不重发、异 scope 不接管、严格新 epoch 退役、
 纯生成允许新物理 id、未知效果仅释放占用而保持暂停。
+
+
+### M2：真实 Native Executor / Host 可信效果安装
+
+Kernel 不认厂商专用名，也不相信 HTTP status 或模型自报。经过 source digest 验证的 NativeCodec
+在真实 dispatch 前检查所选 route、实际渲染的 body、声明为本地执行的 tools 以及 store/background
+等外部效果语义；默认只接受已知官方 canonical API route 及受控连接。Responses 要求 store:false，
+只接受普通 function tools 与允许的历史块；Messages 的 server hosted tool 或未知类型拒绝；
+Chat Completions store:true / 非 function tool 拒绝。陌生字段、代理、特殊 TLS、非受控 headers
+不能自行获得纯生成证明。检查已编码前的真实 Value，绑定原 wire slice 及 route；Runtime 单次
+计算实际 body digest，不需要重解析大上下文，也不增加模型轮次。
+
+默认 Host native::registry 使用该策略；自定义可信网关必须由部署管理者经
+native::registry_with_generation_routes 或 nofyd --generation-route-policy-file 安装精确
+base_url/model/codec/credential_reference grant。它不是 Release 参数、提示词或普通用户选项，
+不能由 Main Agent 派生模块自行声明；默认未知 route 继续保守。连接身份及冻结模块版本不变，
+原物理 journal 的分类记录绑定具体 credential authority、route、body 和 policy identity。
+该能力仅允许原效果安全的后继候选，仍须完整 ledger admission，且不等于原账无消费。
+
+
+Context 2.1 的 GC 必须补充一个端到端竞态：物理 generation 1 删除成功但 ACK 丢失，
+同内容 digest 重新被写入 generation 2，且新 checkpoint/branch/export 已持有 generation 2。
+generation 1 的迟到重试删除不能误删除 generation 2。先核对 C3 已有 fence 是否可用；
+外部对象存储必须用不复用物理 locator 或带 incarnation / generation 的条件删除，不能仅靠
+事务外 metadata recheck 或内容 hash。防止 GC 的 lease/hold 与授权访问的能力严格独立。

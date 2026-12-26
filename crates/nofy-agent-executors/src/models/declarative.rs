@@ -3,6 +3,7 @@ mod schema;
 mod source;
 pub use crate::models::{
     connection::{Config as ConnectionConfig, EndpointLimits, HeaderCredential, Tls},
+    generation_effect::{GenerationRoutePolicy, TrustedGenerationRoute},
     native::NativeCodec,
     program::{Limits as ProtocolLimits, Protocol},
 };
@@ -87,6 +88,7 @@ impl ModuleFactory for ProtocolFactory {
 pub struct ConnectionFactory {
     credentials: Arc<dyn CredentialProvider>,
     resilient: bool,
+    generation_policy: GenerationRoutePolicy,
 }
 impl ConnectionFactory {
     pub fn new(credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
@@ -96,7 +98,13 @@ impl ConnectionFactory {
         Ok(Self {
             credentials,
             resilient: false,
+            generation_policy: Default::default(),
         })
+    }
+    /// Deployment-owned trust, never loaded from the connection declaration.
+    pub fn with_generation_policy(mut self, policy: GenerationRoutePolicy) -> Self {
+        self.generation_policy = policy;
+        self
     }
     /// New long-lived model connection; frozen V1 declarations still use new().
     pub fn resilient(credentials: Arc<dyn CredentialProvider>) -> Result<Self, Error> {
@@ -142,12 +150,15 @@ impl ModuleFactory for ConnectionFactory {
         }
         let decoded: ConnectionConfig = serde_json::from_value(legacy)
             .map_err(|_| invalid("invalid model connection declaration"))?;
-        let connection = if self.resilient {
+        let mut connection = if self.resilient {
             let lifecycle = Lifecycle::resilient(config);
             Connection::with_lifecycle(decoded, self.credentials.clone(), lifecycle, true)?
         } else {
             Connection::new(decoded, self.credentials.clone())?
         };
+        if self.resilient {
+            connection.generation_policy = self.generation_policy.clone();
+        }
         let identity = if self.resilient {
             content_digest(&(
                 &connection.config,

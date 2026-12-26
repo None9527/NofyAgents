@@ -3150,3 +3150,129 @@ async fn native_epoch_certificate_is_explicit_pure_and_preserves_only_visible_ou
         "pure certificate must never add a provider request"
     );
 }
+
+#[tokio::test]
+async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture_authority() {
+    use nofy_agent_executors::models::declarative::{
+        GenerationRoutePolicy, NativeCodec, TrustedGenerationRoute,
+    };
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, InMemoryCheckpointer, RunInput, RunOutcome, Settings,
+        StaticPrompt, governance::*,
+    };
+    for trusted in [false, true] {
+        let server = server(vec![
+            Wire::Error(
+                500,
+                json!({"error":{"message":"lost upstream answer","type":"server_error"}}),
+            ),
+            Wire::Json(chat("recovered")),
+        ])
+        .await;
+        let (artifact, mut config) = declarations("chat_completions");
+        config["native_codec"] = json!("chat_completions_v1");
+        let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
+        let protocol = ProtocolFactory::trusted()
+            .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
+            .unwrap();
+        let mut config = manifest()["profiles"]["chat_completions"]["connection"].clone();
+        config["base_url"] = json!(server.url);
+        config["allow_insecure_http"] = json!(true);
+        config["allow_private_networks"] = json!(true);
+        config["models"] = json!(["model"]);
+        let grant = TrustedGenerationRoute {
+            base_url: server.url.clone(),
+            model: "model".into(),
+            codec: NativeCodec::ChatCompletionsV1,
+            credential_reference: Some("MODEL_KEY".into()),
+        };
+        let policy = GenerationRoutePolicy::with_trusted_routes(if trusted {
+            vec![grant]
+        } else {
+            Vec::new()
+        })
+        .unwrap();
+        let connection = ConnectionFactory::resilient(Arc::new(Credentials))
+            .unwrap()
+            .with_generation_policy(policy)
+            .build(&config, &BTreeMap::new())
+            .unwrap();
+        let ModuleInstance::Model(model) = ProgrammedModelFactory::default()
+            .build(
+                &json!({"model":"model"}),
+                &BTreeMap::from([
+                    ("protocol".into(), protocol),
+                    ("connection".into(), connection),
+                ]),
+            )
+            .unwrap()
+        else {
+            panic!("model")
+        };
+        let mut components = Components::default();
+        components.models.insert("m".into(), model);
+        components
+            .prompts
+            .insert("p".into(), Arc::new(StaticPrompt("answer".into())));
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let profile = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(
+                    InstalledBudget::install(
+                        store.clone(),
+                        BudgetLimits::default(),
+                        "native-effect",
+                        2,
+                    )
+                    .unwrap(),
+                ),
+                BudgetLimits {
+                    max_concurrent_operations: Some(1),
+                    ..Default::default()
+                },
+                ModelRetryPolicy {
+                    max_attempts: 2,
+                    base_delay_ms: 0,
+                    max_delay_ms: 100,
+                },
+            )
+            .unwrap(),
+        );
+        let agent = AgentBuilder::new("native-effect")
+            .model("m")
+            .prompt("p")
+            .settings(Settings {
+                model: json!({"stream":false}),
+                ..Default::default()
+            })
+            .compile(&components)
+            .unwrap()
+            .with_checkpointer(Arc::new(InMemoryCheckpointer::default()))
+            .with_governance(profile.clone());
+        let result = agent
+            .invoke(RunInput::new("question"), RunContext::new("thread", "run"))
+            .await
+            .unwrap();
+        let ledger = store
+            .inspect(&BudgetScope {
+                root_run_id: "run".into(),
+                identity: profile.identity().into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.active_operations, 0);
+        assert!(ledger.reserved.model_calls > 0);
+        if trusted {
+            assert!(matches!(result,RunOutcome::Completed{output,..} if output=="recovered"));
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+            assert_eq!(ledger.used.model_calls, 1);
+        } else {
+            assert!(
+                matches!(result,RunOutcome::Paused{reason,..} if reason["kind"]=="budget_uncertain" && reason["effect_regeneration_proven"]==false)
+            );
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            assert_eq!(ledger.used.model_calls, 0);
+        }
+    }
+}

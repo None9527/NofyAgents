@@ -42,6 +42,19 @@ impl ModuleFactory for ApprovalFactory {
 /// The installed engine set is stable. New protocol resources and module
 /// definitions are loaded from the same document handled by the API.
 pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegistry> {
+    registry_with_generation_routes(credentials, Vec::new())
+}
+
+/// Only the trusted deployment may grant a non-official native route pure
+/// generation semantics. System/Release manifests cannot install this grant.
+pub fn registry_with_generation_routes(
+    credentials: Arc<dyn CredentialProvider>,
+    grants: Vec<nofy_agent_executors::models::declarative::TrustedGenerationRoute>,
+) -> Result<ModuleRegistry> {
+    let generation_policy =
+        nofy_agent_executors::models::declarative::GenerationRoutePolicy::with_trusted_routes(
+            grants,
+        )?;
     let mut registry = ModuleRegistry::default();
     let http = nofy_agent_executors::declarative::HttpResourceFactory::new(
         credentials.identity(),
@@ -70,7 +83,8 @@ pub fn registry(credentials: Arc<dyn CredentialProvider>) -> Result<ModuleRegist
         Arc::new(
             nofy_agent_executors::models::declarative::ConnectionFactory::resilient(
                 credentials.clone(),
-            )?,
+            )?
+            .with_generation_policy(generation_policy),
         ),
         Arc::new(nofy_agent_executors::models::declarative::ProgrammedModelFactory::default()),
         Arc::new(nofy_agent_runtime::model::image_fallback::ImageFallbackFactory),
