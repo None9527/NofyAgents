@@ -184,6 +184,7 @@ impl AgentBuilder {
             tool_sources,
             bindings: Vec::new(),
             governance: Vec::new(),
+            resolved_governance: Vec::new(),
             recipe: None,
         })
     }
@@ -210,6 +211,7 @@ pub struct Agent {
     context_sources: Vec<Arc<dyn crate::memory::ContextSource>>,
     context_policies: Vec<(String, Arc<dyn crate::context_policy::ContextPolicy>)>,
     governance: Vec<Arc<crate::governance::GovernanceProfile>>,
+    resolved_governance: Vec<governance_host::ResolvedGovernanceBinding>,
     recipe: Option<Arc<crate::recipe::RuntimeRecipe>>,
 }
 

@@ -161,6 +161,19 @@ impl ExecutionSnapshot {
         Ok(())
     }
 }
+/// Native budget evidence derived from the actually assembled program,
+/// not from a self-declared capability or the candidate's raw JSON. This
+/// projection does not alter immutable Release or compilation snapshot bytes.
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeBudgetFloorEvidence {
+    pub(crate) contract_version: u32,
+    pub(crate) reference: crate::registry::ModuleRef,
+    pub(crate) implementation_digest: String,
+    pub(crate) profile_identity: String,
+    pub(crate) authority_digest: String,
+    pub(crate) effective_limits: crate::governance::BudgetLimits,
+}
+
 #[derive(Clone)]
 pub struct CompiledProgram {
     pub snapshot: ExecutionSnapshot,
@@ -222,6 +235,38 @@ impl CompiledProgram {
                 snapshot: compiled.snapshot.clone(),
                 input,
             },
+        )
+    }
+    /// Verify the effective required native floor on the independently
+    /// installed authority. A compatible contract is no grant to change the
+    /// original task's installed ledger or admit a new physical operation.
+    pub fn prove_required_native_budget(
+        &self,
+        authority: &dyn crate::governance::BudgetStore,
+        max_model_calls: u64,
+        max_total_tokens: u64,
+    ) -> Result<NativeBudgetFloorEvidence, Error> {
+        let (modules, required) = match &self.snapshot.program {
+            ProgramSnapshot::Agent { snapshot } => {
+                (&snapshot.modules, &snapshot.required_governance)
+            }
+            ProgramSnapshot::Tool { snapshot, .. } => {
+                (&snapshot.modules, &snapshot.required_governance)
+            }
+            ProgramSnapshot::Event { snapshot } => {
+                (&snapshot.host.modules, &snapshot.host.required_governance)
+            }
+            #[cfg(feature = "workflow")]
+            ProgramSnapshot::Workflow { snapshot, .. } => {
+                (&snapshot.modules, &snapshot.required_governance)
+            }
+        };
+        self.agent.prove_required_budget_floor(
+            modules,
+            required,
+            authority,
+            max_model_calls,
+            max_total_tokens,
         )
     }
     pub fn composition_identity(&self) -> &str {
@@ -289,5 +334,205 @@ pub(crate) struct ProgramRoot {
 impl ProgramRoot {
     pub fn matches(&self, context: &crate::RunContext) -> bool {
         self.thread_id == context.thread_id && self.run_id == context.run_id
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod native_budget_contract_tests {
+    use super::*;
+    use crate::{
+        Model, ModelRequest, ModelResponse, RunContext, StaticPrompt,
+        compile::{AgentDefinition, compile_agent},
+        durable::SqliteStore,
+        governance::{BudgetLimits, ModelRecoveryWindow, declarative::*},
+        registry::{InstanceFactory, ModuleDefinition, ModuleInstance, ModuleRef, ModuleRegistry},
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Never;
+    #[async_trait::async_trait]
+    impl Model for Never {
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            Err(Error::Composition("proof must not dispatch model".into()))
+        }
+    }
+
+    fn fixture(
+        store: &SqliteStore,
+        window: bool,
+        required: bool,
+    ) -> (ModuleRegistry, AgentDefinition) {
+        let mut registry = ModuleRegistry::default();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "fixture.model",
+                "1",
+                ModuleInstance::Model(Arc::new(Never)),
+            )))
+            .unwrap();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "fixture.prompt",
+                "1",
+                ModuleInstance::Prompt(Arc::new(StaticPrompt("test".into()))),
+            )))
+            .unwrap();
+        let (resource, governor) = if window {
+            registry
+                .register_factory(Arc::new(
+                    WindowBudgetResourceFactory::new(
+                        Arc::new(store.clone()),
+                        "native-contract-test",
+                        BudgetLimits::default(),
+                        ModelRecoveryWindow::default(),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            registry
+                .register_factory(Arc::new(ConnectedWindowBudgetFactory))
+                .unwrap();
+            ("resource.budget_window", "governance.budget_window")
+        } else {
+            registry
+                .register_factory(Arc::new(
+                    BudgetResourceFactory::new(
+                        Arc::new(store.clone()),
+                        "native-contract-test",
+                        BudgetLimits::default(),
+                        5,
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            registry
+                .register_factory(Arc::new(ConnectedBudgetFactory))
+                .unwrap();
+            ("resource.budget", "governance.budget")
+        };
+        let r = |id| ModuleRef::new(id, "1");
+        for (id, factory) in [
+            ("model", "fixture.model"),
+            ("prompt", "fixture.prompt"),
+            ("ledger", resource),
+        ] {
+            registry
+                .define(ModuleDefinition {
+                    reference: r(id),
+                    factory: factory.into(),
+                    config: json!({}),
+                    dependencies: Default::default(),
+                })
+                .unwrap();
+        }
+        registry
+            .define(ModuleDefinition {
+                reference: r("quota"),
+                factory: governor.into(),
+                config: json!({"limits":{"max_model_calls":4,"max_total_tokens":20000}}),
+                dependencies: std::collections::BTreeMap::from([("budget".into(), r("ledger"))]),
+            })
+            .unwrap();
+        if required {
+            registry.require_governance(r("quota"));
+        }
+        let definition = serde_json::from_value(json!({
+            "name":"native-floor-proof",
+            "model":r("model"), "prompt":r("prompt"), "governance":[r("quota")]
+        }))
+        .unwrap();
+        (registry, definition)
+    }
+
+    #[test]
+    fn both_native_families_prove_effective_required_floor_without_changing_frozen_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&temp.path().join("runtime.sqlite")).unwrap();
+        let foreign = SqliteStore::open(&temp.path().join("foreign.sqlite")).unwrap();
+        for window in [false, true] {
+            let (registry, definition) = fixture(&store, window, true);
+            let compiled = compile_agent(definition, &registry).unwrap();
+            let program = CompiledProgram::for_agent(&compiled).unwrap();
+            let snapshot = serde_json::to_vec(&program.snapshot).unwrap();
+            let proof = program
+                .prove_required_native_budget(&store, 4, 20000)
+                .unwrap();
+            assert_eq!(proof.contract_version, 1);
+            assert_eq!(proof.reference, ModuleRef::new("quota", "1"));
+            assert_eq!(proof.effective_limits.max_model_calls, Some(4));
+            assert_eq!(proof.effective_limits.max_total_tokens, Some(20000));
+            assert!(
+                program
+                    .prove_required_native_budget(&store, 3, 20000)
+                    .is_err()
+            );
+            assert!(
+                program
+                    .prove_required_native_budget(&store, 4, 19999)
+                    .is_err()
+            );
+            assert!(
+                program
+                    .prove_required_native_budget(&foreign, 4, 20000)
+                    .is_err()
+            );
+            // No new serialized fields or identity mutation caused by proof.
+            assert_eq!(serde_json::to_vec(&program.snapshot).unwrap(), snapshot);
+            let restored = compiled.snapshot.restore(&registry).unwrap();
+            let restored = CompiledProgram::for_agent(&restored).unwrap();
+            assert_eq!(serde_json::to_vec(&restored.snapshot).unwrap(), snapshot);
+            assert_eq!(
+                serde_json::to_value(
+                    restored
+                        .prove_required_native_budget(&store, 4, 20000)
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(proof).unwrap()
+            );
+
+            // A changed public snapshot cannot forge a compiled binding.
+            let mut changed = program.clone();
+            if let ProgramSnapshot::Agent { snapshot } = &mut changed.snapshot.program {
+                snapshot
+                    .modules
+                    .iter_mut()
+                    .find(|module| module.definition.reference == ModuleRef::new("quota", "1"))
+                    .unwrap()
+                    .factory
+                    .revision
+                    .push_str("-forged");
+            }
+            assert!(
+                changed
+                    .prove_required_native_budget(&store, 4, 20000)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn optional_or_falsely_declared_governor_cannot_prove_required_native_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&temp.path().join("runtime.sqlite")).unwrap();
+        let (registry, definition) = fixture(&store, true, false);
+        let compiled = compile_agent(definition, &registry).unwrap();
+        let mut program = CompiledProgram::for_agent(&compiled).unwrap();
+        assert!(
+            program
+                .prove_required_native_budget(&store, 4, 20000)
+                .is_err()
+        );
+        if let ProgramSnapshot::Agent { snapshot } = &mut program.snapshot.program {
+            snapshot
+                .required_governance
+                .push(ModuleRef::new("quota", "1"));
+        }
+        assert!(
+            program
+                .prove_required_native_budget(&store, 4, 20000)
+                .is_err()
+        );
     }
 }

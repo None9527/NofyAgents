@@ -221,7 +221,16 @@ pub fn compile_tools(
     }
     for reference in &definition.governance {
         if let Some(ModuleInstance::Governance(profile)) = resolved.instances.get(reference) {
-            agent = agent.with_governance(profile.clone());
+            let module = resolved
+                .snapshot
+                .iter()
+                .find(|m| &m.definition.reference == reference)
+                .ok_or_else(|| Error::Composition("missing resolved governance module".into()))?;
+            agent = agent.with_resolved_governance(
+                module,
+                profile.clone(),
+                registry.required_governance().contains(reference),
+            )?;
         }
     }
     for reference in &definition.bindings {

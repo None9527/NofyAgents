@@ -372,11 +372,24 @@ impl IndependentCaseBlueprint {
 
 /// Revalidate every program admitted inside a case Host, including programs
 /// built by the optimizer and later evaluated by its fixture-local EvalEngine.
-pub(crate) struct CaseAuthorityAdmission(pub IndependentCaseBlueprint, pub Option<LeafBoundary>);
+pub(crate) struct CaseAuthorityAdmission(
+    pub IndependentCaseBlueprint,
+    pub Option<LeafBoundary>,
+    std::sync::OnceLock<nofy_agent_runtime::runtime_contract::RuntimeHandle>,
+);
 #[async_trait::async_trait]
 impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
     fn name(&self) -> &'static str {
         "independent_case_authority"
+    }
+    fn register_factories(
+        &self,
+        ctx: &nofy_agent_host::extension::BootstrapContext,
+        _registry: &mut nofy_agent_runtime::registry::ModuleRegistry,
+    ) -> nofy_agent_host::Result<()> {
+        self.2.set(ctx.runtime().clone()).map_err(|_| {
+            nofy_agent_host::HostError::Invalid("case runtime authority was attached twice".into())
+        })
     }
     async fn admit(
         &self,
@@ -415,6 +428,20 @@ impl nofy_agent_host::extension::HostExtension for CaseAuthorityAdmission {
             self.0
                 .validate_modules_at(definitions, self.1.as_ref())
                 .map_err(EvalError::into_host_error)?;
+            if let Some(ceiling) = self.0.native_budget_ceiling {
+                let authority = self.2.get().ok_or_else(|| {
+                    nofy_agent_host::HostError::Invalid(
+                        "independent case runtime authority missing".into(),
+                    )
+                })?;
+                program
+                    .prove_required_native_budget(
+                        authority,
+                        ceiling.max_model_calls,
+                        ceiling.max_total_tokens,
+                    )
+                    .map_err(|error| nofy_agent_host::HostError::Invalid(error.to_string()))?;
+            }
         }
         Ok(None)
     }
@@ -694,6 +721,7 @@ impl CaseHostProvider for IndependentCaseHostProvider {
             .with_case_authority_admission(CaseAuthorityAdmission(
                 executable_policy.clone(),
                 boundary.clone(),
+                std::sync::OnceLock::new(),
             ));
         if let Some(grant) = &self.blueprint.leaf_process {
             builder = builder.with_loader_helper(grant.helper_path.clone());

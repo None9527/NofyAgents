@@ -36,6 +36,7 @@ impl Agent {
             context_sources: vec![],
             context_policies: vec![],
             governance: vec![],
+            resolved_governance: vec![],
             recipe: None,
         }
     }

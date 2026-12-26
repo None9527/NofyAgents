@@ -266,7 +266,6 @@ impl GovernanceProfile {
     pub fn identity(&self) -> &str {
         &self.identity
     }
-    #[cfg(feature = "sqlite")]
     pub(crate) fn storage_identity(&self) -> Option<String> {
         self.resource.store.storage_identity()
     }
