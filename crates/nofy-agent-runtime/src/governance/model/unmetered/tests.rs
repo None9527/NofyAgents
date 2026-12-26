@@ -268,3 +268,129 @@ async fn parallel_unmetered_scopes_preserve_each_armed_intent_and_result() {
     assert!(journal.model_targets().await.unwrap().is_empty());
     assert_eq!(model.calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn generation_only_unmetered_successor_preserves_original_and_replays_winner() {
+    use crate::model::{
+        ModelDispatch, PhysicalDispatch,
+        physical::{
+            GenerationEffectAuthority, GenerationEffectAuthorityBinding, PhysicalObservation,
+        },
+    };
+    struct Authority;
+    impl GenerationEffectAuthority for Authority {
+        fn certify_generation_only(&self, route: &str, body: &[u8]) -> Option<String> {
+            (route == "a".repeat(64) && body == b"pure").then(|| "b".repeat(64))
+        }
+    }
+    struct ModelFixture(AtomicUsize, std::sync::Mutex<Option<PhysicalDispatch>>);
+    #[async_trait::async_trait]
+    impl Model for ModelFixture {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let claim = context
+                .capabilities
+                .get::<ModelDispatch>()
+                .unwrap()
+                .before_physical_send_with_body("a".repeat(64), b"pure")
+                .await?;
+            if n == 0 {
+                *self.1.lock().unwrap() = Some(claim);
+                return Err(Error::ModelFailure(ModelFailure {
+                    category: "transport".into(),
+                    message: "lost".into(),
+                    status: None,
+                    retryable: true,
+                    retry_after_ms: Some(0),
+                    code: None,
+                    details: Value::Null,
+                }));
+            }
+            claim
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+                .await?;
+            Ok(response("winner"))
+        }
+    }
+    let (mut ctx, journal, _) = setup();
+    ctx.capabilities
+        .insert(GenerationEffectAuthorityBinding(Arc::new(Authority)));
+    ctx.capabilities.insert(ModelRetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 0,
+        max_delay_ms: 100,
+    });
+    let model = ModelFixture(AtomicUsize::new(0), Default::default());
+    let req = ModelRequest {
+        messages: vec![],
+        tools: vec![],
+        settings: Value::Null,
+    };
+    assert!(matches!(
+        sample_model(&model, req.clone(), &ctx, "operation", true, |_| async {
+            Err(Error::Checkpoint("lost retry ack".into()))
+        })
+        .await,
+        Err(Error::Checkpoint(_))
+    ));
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    let pending = journal.model_targets().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let first = pending[0].physical_receipts[0].request.id.clone();
+    assert_eq!(
+        sample_model(&model, req.clone(), &ctx, "operation", true, |_| async {
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .output,
+        "winner"
+    );
+    assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    assert_eq!(journal.model_targets().await.unwrap().len(), 1);
+    let ticket = journal
+        .evidence_ticket(
+            &ctx,
+            "operation",
+            &recovery::fingerprint(&req).unwrap(),
+            0,
+            1,
+        )
+        .unwrap();
+    let new = journal
+        .physical_journal(ticket)
+        .unwrap()
+        .receipts()
+        .await
+        .unwrap();
+    assert_ne!(new[0].request.id, first);
+    let old = model.1.lock().unwrap().take().unwrap();
+    old.observe(PhysicalObservation::Usage {
+        input_tokens: 4,
+        output_tokens: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sample_model(&model, req, &ctx, "operation", true, |_| async { Ok(()) })
+            .await
+            .unwrap()
+            .output,
+        "winner"
+    );
+    assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    assert!(journal.model_targets().await.unwrap().is_empty());
+}

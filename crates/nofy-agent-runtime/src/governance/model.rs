@@ -188,6 +188,64 @@ fn ambiguous_retryable_failure(
     (physical.ambiguous_transport || (resilient && physical.unknown > 0))
         && matches!(result, Err(Error::ModelFailure(failure)) if failure.retryable)
 }
+fn planned_successor(
+    failure: &ModelFailure,
+    retry: &ModelRetryPolicy,
+    attempt: u32,
+) -> Option<crate::model::physical::SuccessorPermit> {
+    let next = attempt.checked_add(1)?;
+    if !failure.retryable
+        || next >= retry.max_attempts
+        || failure
+            .retry_after_ms
+            .is_some_and(|delay| delay > retry.max_delay_ms)
+    {
+        return None;
+    }
+    let backoff = retry
+        .base_delay_ms
+        .saturating_mul(1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX));
+    let delay = failure
+        .retry_after_ms
+        .unwrap_or(backoff)
+        .min(retry.max_delay_ms);
+    Some(crate::model::physical::SuccessorPermit {
+        attempt: next,
+        retry_at_ms: now_ms().saturating_add(delay),
+    })
+}
+async fn await_successor<F, Fut>(
+    context: &RunContext,
+    permit: crate::model::physical::SuccessorPermit,
+    attempt: u32,
+    retry: &ModelRetryPolicy,
+    emit: &mut F,
+) -> Result<(), Error>
+where
+    F: FnMut(ModelDelta) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    if attempt.checked_add(1) != Some(permit.attempt) || permit.attempt >= retry.max_attempts {
+        return Err(Error::Checkpoint(
+            "retired model successor no longer matches retry authority".into(),
+        ));
+    }
+    let delay = permit.retry_at_ms.saturating_sub(now_ms());
+    if delay > retry.max_delay_ms {
+        // A wall clock rollback must not silently shorten a persisted wait.
+        return Err(Error::GovernancePaused(
+            json!({"kind":"retry_clock_unresolved","retry_at_ms":permit.retry_at_ms}),
+        ));
+    }
+    tokio::select! {biased;
+        _ = context.cancel.cancelled() => return Err(runtime::cancellation(context)),
+        result = emit(ModelDelta::Status {name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":retry.max_attempts,"delay_ms":delay,"accounting_deferred":true})}) => result?,
+    }
+    tokio::select! {biased;
+        _ = context.cancel.cancelled() => Err(runtime::cancellation(context)),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => Ok(()),
+    }
+}
 /// The shared model operation boundary, also used by compaction. Without an
 /// installed governance profile it retains the existing streaming protocol.
 pub async fn sample_model<F, Fut>(
@@ -356,7 +414,11 @@ where
                     if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
                         evidence.finish().await?;
                     }
-                    settled?;
+                    if !matches!(&settled, Err(Error::BudgetExceeded))
+                        || evidence.successor.is_none()
+                    {
+                        settled?;
+                    }
                     outcome
                 } else if let Some((receipts, physical)) = evidence.physical_recovery.take() {
                     // We know what was sent and billed, but never manufacture
@@ -374,14 +436,16 @@ where
                         category: "transport".into(),
                         message: "original physical model requests reconciled; no recoverable native answer".into(),
                         status: None,
-                        retryable: evidence.deferred.is_none() && (!crate::model::has_hosted_tools(&request) || calls == physical.no_effect),
+                        retryable: evidence.successor.is_some() || (evidence.deferred.is_none() && (!crate::model::has_hosted_tools(&request) || calls == physical.no_effect)),
                         retry_after_ms: None,
                         code: Some("lost_native_response".into()),
                         details: Value::Null,
                     };
                     let outcome = CachedModel::Failed {
                         failure,
-                        retry_at_ms: now_ms(),
+                        retry_at_ms: evidence
+                            .successor
+                            .map_or_else(now_ms, |permit| permit.retry_at_ms),
                         failure_usage,
                         partial_usage: None,
                         accounting: if calls == 0 {
@@ -421,13 +485,25 @@ where
                     if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
                         evidence.finish().await?;
                     }
-                    settled?;
+                    if !matches!(&settled, Err(Error::BudgetExceeded))
+                        || evidence.successor.is_none()
+                    {
+                        settled?;
+                    }
                     outcome
                 } else if let Some(proof) = &evidence.deferred {
                     // A crash after journal close but before the ledger transaction
                     // may finish this exact transition. No old tool/response or
                     // new sampling call is authorized by the accounting proof.
                     runtime::defer_model_accounting(&held, proof).await?;
+                    if let Some(permit) = evidence.successor {
+                        // The old reservation stays charged/reserved; we release
+                        // all local occupancy before waiting or fresh admission.
+                        drop(held);
+                        await_successor(context, permit, attempt, &control.retry, &mut emit)
+                            .await?;
+                        continue;
+                    }
                     let generation_only = match evidence.physical_journal()? {
                         Some(journal) => journal.regeneration_authorized().await?,
                         None => false,
@@ -522,11 +598,28 @@ where
                                 .map(|item| item.reservation.clone())
                                 .collect::<Vec<_>>();
                             let proof = journal
-                                .prepare_deferral(&reservations, sent, &physical_receipts)
+                                .prepare_deferral(
+                                    &reservations,
+                                    sent,
+                                    &physical_receipts,
+                                    planned_successor(failure, &control.retry, attempt),
+                                )
                                 .await?;
                             runtime::defer_model_accounting(&held, &proof).await?;
                             accounting_deferred = true;
                             generation_only = journal.regeneration_authorized().await?;
+                            if let Some(permit) = journal.deferred_successor().await? {
+                                drop(held);
+                                await_successor(
+                                    context,
+                                    permit,
+                                    attempt,
+                                    &control.retry,
+                                    &mut emit,
+                                )
+                                .await?;
+                                continue;
+                            }
                         }
                         return Err(Error::GovernancePaused(json!({
                             "kind":"budget_uncertain", "operation_id":operation,"accounting_deferred":accounting_deferred,

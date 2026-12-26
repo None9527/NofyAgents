@@ -394,3 +394,15 @@ Deferral 原始快照包含该证据，原账未决不会被视作零。迟到�
 V2 的 retryable HTTP 状态（包括 429）不自动证明没有效果及账单；V1 保持冻结语义。
 现阶段仅持久化证据及报告 effect_regeneration_proven，还没有授权下一次物理调用。
 后续需把明确的 successor permit、重试延时、原账独立对账与新候选语义提交整合到同一执行状态机，不能用此布尔结果直接绕过 admission。
+
+
+### M2：持久化 successor 与自动续接
+
+在原物理退役 journal 同一次 CAS 中记录 successor ordinal 及 retry_not_before，只有原发送的全部
+效果都由可信分类/明确未发送证据覆盖，且现行 retry policy 允许才产生 permit。
+Metered 路径先完成原账原子 defer，释放本地占用，再经过退避进入独立预算 admission。
+Unmetered 路径沿用逐 attempt durable invocation receipt，同样只有持久化 permit 才进入后继。
+原始未决账款不清除、不复制；后继结果不替换原始回执；若迟到 usage 随后到账只结算原物理请求，
+重放后继已提交结果不产生新请求。SDK 旧路径不改变，现阶段遵守既有 profile 的尝试次数
+ceiling（无 meter 时可由可信部署插入 ModelRetryPolicy），之后做 V2 恢复窗口语义及 Host 安装能力，
+不是要求用户设置子 Agent 或上下文的限额。

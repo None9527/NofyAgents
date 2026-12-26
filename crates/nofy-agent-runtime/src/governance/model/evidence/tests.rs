@@ -1172,3 +1172,220 @@ async fn ambiguous_native_transport_does_not_auto_retry_across_routes() {
         }
     }
 }
+
+#[tokio::test]
+async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounting() {
+    use crate::model::{
+        ModelDispatch, ModelRequestBound, PhysicalDispatch,
+        physical::{
+            GenerationEffectAuthority, GenerationEffectAuthorityBinding, PhysicalObservation,
+        },
+    };
+    struct Authority;
+    impl GenerationEffectAuthority for Authority {
+        fn certify_generation_only(&self, route: &str, body: &[u8]) -> Option<String> {
+            (route == "a".repeat(64) && body == b"generation").then(|| "d".repeat(64))
+        }
+    }
+    struct Gateway {
+        calls: AtomicUsize,
+        original: std::sync::Mutex<Option<PhysicalDispatch>>,
+    }
+    #[async_trait::async_trait]
+    impl Model for Gateway {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let ordinal = self.calls.fetch_add(1, Ordering::SeqCst);
+            let dispatch = context.capabilities.get::<ModelDispatch>().unwrap();
+            let physical = dispatch
+                .before_physical_send_with_body("a".repeat(64), b"generation")
+                .await?;
+            if ordinal == 0 {
+                *self.original.lock().unwrap() = Some(physical);
+                return Err(Error::ModelFailure(ModelFailure {
+                    category: "transport".into(),
+                    message: "lost response".into(),
+                    status: Some(500),
+                    retryable: true,
+                    retry_after_ms: Some(0),
+                    code: Some("transport".into()),
+                    details: Value::Null,
+                }));
+            }
+            physical
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+                .await?;
+            let mut result = response("winner");
+            result.input_tokens = 3;
+            result.output_tokens = 2;
+            Ok(result)
+        }
+    }
+    for max_calls in [1, 2] {
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let profile = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(
+                    InstalledBudget::install(
+                        store.clone(),
+                        BudgetLimits::default(),
+                        "successor",
+                        2,
+                    )
+                    .unwrap(),
+                ),
+                BudgetLimits {
+                    max_model_calls: Some(max_calls),
+                    max_concurrent_operations: Some(1),
+                    ..Default::default()
+                },
+                ModelRetryPolicy {
+                    max_attempts: 2,
+                    base_delay_ms: 0,
+                    max_delay_ms: 100,
+                },
+            )
+            .unwrap(),
+        );
+        let mut context = RunContext::new("thread", "run");
+        let _guard = runtime::prepare(std::slice::from_ref(&profile), &mut context, false)
+            .await
+            .unwrap();
+        let scope = BudgetScope {
+            root_run_id: "run".into(),
+            identity: profile.identity().into(),
+        };
+        let checkpoints = Arc::new(InMemoryCheckpointer::default());
+        let journal = ModelRecovery::new(checkpoints.clone(), "composition", &context);
+        context.capabilities.insert(journal.clone());
+        context
+            .capabilities
+            .insert(GenerationEffectAuthorityBinding(Arc::new(Authority)));
+        let model = Gateway {
+            calls: AtomicUsize::new(0),
+            original: Default::default(),
+        };
+        // Fault injection exactly after durable retirement and native ledger deferral,
+        // before the successor is allowed to acquire a new physical request.
+        assert!(matches!(
+            sample_model(&model, request(), &context, "operation", true, |_| async {
+                Err(Error::Checkpoint("lost retry notification".into()))
+            })
+            .await,
+            Err(Error::Checkpoint(_))
+        ));
+        let pending = journal.model_targets().await.unwrap().remove(0);
+        let original = pending.physical_receipts[0].request.clone();
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ledger.active_operations,
+                ledger.used.model_calls,
+                ledger.reserved.model_calls
+            ),
+            (0, 0, 1)
+        );
+        // Reconstruct the recovery authority from the persisted journal.
+        context
+            .capabilities
+            .insert(ModelRecovery::new(checkpoints, "composition", &context));
+        let next = sample_model(&model, request(), &context, "operation", true, |_| async {
+            Ok(())
+        })
+        .await;
+        if max_calls == 1 {
+            assert!(
+                matches!(next,Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_reservation_unresolved")
+            );
+            assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+            let ledger = store.inspect(&scope).await.unwrap().unwrap();
+            assert_eq!(
+                (
+                    ledger.active_operations,
+                    ledger.used.model_calls,
+                    ledger.reserved.model_calls
+                ),
+                (0, 0, 1)
+            );
+            continue;
+        }
+        assert_eq!(next.unwrap().output, "winner");
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ledger.active_operations,
+                ledger.used.model_calls,
+                ledger.reserved.model_calls
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(journal.model_targets().await.unwrap().len(), 1);
+        let fingerprint = recovery::fingerprint(&request()).unwrap();
+        let successor = journal
+            .evidence_ticket(&context, "operation", &fingerprint, 0, 1)
+            .unwrap();
+        let new = journal
+            .physical_journal(successor)
+            .unwrap()
+            .receipts()
+            .await
+            .unwrap();
+        assert_ne!(new[0].request.id, original.id);
+        let retired = model.original.lock().unwrap().take().unwrap();
+        retired
+            .observe(PhysicalObservation::Usage {
+                input_tokens: 4,
+                output_tokens: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            sample_model(&model, request(), &context, "operation", true, |_| async {
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .output,
+            "winner"
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ledger.active_operations,
+                ledger.used.model_calls,
+                ledger.reserved.model_calls
+            ),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            (ledger.used.input_tokens, ledger.used.output_tokens),
+            (7, 3)
+        );
+        assert!(journal.model_targets().await.unwrap().is_empty());
+    }
+}

@@ -10,6 +10,7 @@ pub(super) struct AttemptEvidence {
     pub result: Option<ModelReconciliationResult>,
     pub native_settlement: Option<BudgetReceipt>,
     pub deferred: Option<ModelDeferral>,
+    pub successor: Option<crate::model::physical::SuccessorPermit>,
     pub physical_recovery: Option<(
         Vec<crate::model::physical::PhysicalReceipt>,
         crate::model::physical::UsageSummary,
@@ -60,6 +61,15 @@ impl AttemptEvidence {
             }
             _ => None,
         };
+        let successor = match (&journal, &target) {
+            (Some(journal), Some(target)) => {
+                journal
+                    .physical_journal(target.ticket.clone())?
+                    .deferred_successor()
+                    .await?
+            }
+            _ => None,
+        };
         if native_settlement.is_some() && result.is_some() {
             return Err(Error::Checkpoint(
                 "operator evidence conflicts with an already prepared native settlement".into(),
@@ -90,6 +100,7 @@ impl AttemptEvidence {
             result,
             native_settlement,
             deferred,
+            successor,
             physical_recovery,
         })
     }

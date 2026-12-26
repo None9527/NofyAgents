@@ -161,6 +161,15 @@ pub(crate) fn summarize(receipts: &[PhysicalReceipt]) -> Result<UsageSummary, Er
     Ok(summary)
 }
 
+/// The successor is a different logical attempt, under the same request and
+/// generation. It is a decision, not a new dispatch token or budget receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SuccessorPermit {
+    pub attempt: u32,
+    pub retry_at_ms: u64,
+}
+
 /// Immutable snapshot of the possible-send claims and original budget floors
 /// when the local candidate was retired. Later observations may fill missing
 /// fields, but never rewrite this snapshot or authorize an old result.
@@ -173,6 +182,8 @@ struct DeferralIntent {
     // Immutable classification for the exact ordinal/body/route in original_receipts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     generation_only: BTreeMap<u64, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    successor: Option<SuccessorPermit>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unmetered: bool,
 }
@@ -207,6 +218,11 @@ impl DeferralIntent {
                 *ordinal == 0
                     || *ordinal > self.local_dispatch_count
                     || !validate_identity(identity)
+            })
+            || self.successor.is_some_and(|next| {
+                ticket.attempt.checked_add(1) != Some(next.attempt)
+                    || next.attempt >= 5
+                    || !self.regeneration_authorized()
             })
             || summarize(&self.original_receipts)?.unknown == 0
         {
@@ -687,17 +703,31 @@ impl Journal {
         reservations: &[BudgetReservation],
         local_dispatch_count: u64,
         original_receipts: &[PhysicalReceipt],
+        successor: Option<SuccessorPermit>,
     ) -> Result<ModelDeferral, Error> {
-        self.prepare_deferral_kind(reservations, local_dispatch_count, original_receipts, false)
-            .await
+        self.prepare_deferral_kind(
+            reservations,
+            local_dispatch_count,
+            original_receipts,
+            false,
+            successor,
+        )
+        .await
     }
     pub(crate) async fn prepare_unmetered_deferral(
         &self,
         local_dispatch_count: u64,
         original_receipts: &[PhysicalReceipt],
+        successor: Option<SuccessorPermit>,
     ) -> Result<ModelDeferral, Error> {
-        self.prepare_deferral_kind(&[], local_dispatch_count, original_receipts, true)
-            .await
+        self.prepare_deferral_kind(
+            &[],
+            local_dispatch_count,
+            original_receipts,
+            true,
+            successor,
+        )
+        .await
     }
     async fn prepare_deferral_kind(
         &self,
@@ -705,6 +735,7 @@ impl Journal {
         local_dispatch_count: u64,
         original_receipts: &[PhysicalReceipt],
         unmetered: bool,
+        successor: Option<SuccessorPermit>,
     ) -> Result<ModelDeferral, Error> {
         let (revision, mut state) = self.load().await?;
         let floors = reservations
@@ -723,14 +754,18 @@ impl Journal {
         if state.closed || state.settlement.is_some() {
             return Err(error("physical attempt already closed for another reason"));
         }
-        let intent = DeferralIntent {
+        let mut intent = DeferralIntent {
             floors,
             original_receipts: original_receipts.to_vec(),
             local_dispatch_count,
             generation_only: state.generation_only.clone(),
+            successor: None,
             unmetered,
         };
         intent.check_current(&state.requests)?;
+        if intent.regeneration_authorized() {
+            intent.successor = successor;
+        }
         let proof = intent.proof(&self.ticket)?;
         state.closed = true;
         state.deferral = Some(intent);
@@ -758,6 +793,11 @@ impl Journal {
             .as_ref()
             .map(|intent| intent.proof(&self.ticket))
             .transpose()
+    }
+
+    pub(crate) async fn deferred_successor(&self) -> Result<Option<SuccessorPermit>, Error> {
+        let (_, state) = self.load().await?;
+        Ok(state.deferral.and_then(|intent| intent.successor))
     }
 
     pub(crate) async fn regeneration_authorized(&self) -> Result<bool, Error> {
@@ -975,10 +1015,24 @@ mod tests {
             let reopened = Journal::new(store.clone(), "composition", t.clone()).unwrap();
             assert!(!reopened.regeneration_authorized().await.unwrap());
             let proof = reopened
-                .prepare_unmetered_deferral(count, &receipts)
+                .prepare_unmetered_deferral(
+                    count,
+                    &receipts,
+                    Some(SuccessorPermit {
+                        attempt: 1,
+                        retry_at_ms: 123,
+                    }),
+                )
                 .await
                 .unwrap();
             assert_eq!(reopened.regeneration_authorized().await.unwrap(), expected);
+            assert_eq!(
+                reopened.deferred_successor().await.unwrap(),
+                expected.then_some(SuccessorPermit {
+                    attempt: 1,
+                    retry_at_ms: 123
+                })
+            );
             // A late billed result cannot mutate the original authority or permit replay.
             physical
                 .observe(PhysicalObservation::Usage {
@@ -1021,7 +1075,14 @@ mod tests {
         let (count, _) = dispatch.close_attempt().unwrap();
         let journal = Journal::new(store, "composition", t).unwrap();
         journal
-            .prepare_unmetered_deferral(count, &dispatch.physical_receipts().await.unwrap())
+            .prepare_unmetered_deferral(
+                count,
+                &dispatch.physical_receipts().await.unwrap(),
+                Some(SuccessorPermit {
+                    attempt: 1,
+                    retry_at_ms: 123,
+                }),
+            )
             .await
             .unwrap();
         assert!(!journal.regeneration_authorized().await.unwrap());
@@ -1076,7 +1137,10 @@ mod tests {
             .await
             .unwrap();
         let original = journal.receipts().await.unwrap();
-        let proof = journal.prepare_deferral(&held, 1, &original).await.unwrap();
+        let proof = journal
+            .prepare_deferral(&held, 1, &original, None)
+            .await
+            .unwrap();
         // Simulate crash after writing intent, before releasing the durable budget occupancy.
         drop(journal);
         drop(store);
