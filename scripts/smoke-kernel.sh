@@ -10,8 +10,9 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 exe=""
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=".exe" ;; esac
-host="$root/target/debug/nofyd$exe"
-cli="$root/target/debug/nofy$exe"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+host="$target_dir/debug/nofyd$exe"
+cli="$target_dir/debug/nofy$exe"
 for binary in "$host" "$cli"; do
   [ -f "$binary" ] || { echo "missing $binary; build nofy-server and nofy-cli first" >&2; exit 2; }
 done

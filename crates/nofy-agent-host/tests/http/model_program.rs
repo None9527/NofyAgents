@@ -27,7 +27,8 @@ fn protocol_manifest() -> Value {
                 "protocol": {
                     "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-                    "limits": {"max_requests": 8}
+                    "limits": {"max_requests": 8, "max_eval_memory_bytes": 134217728},
+                    "request_message_projection": true
                 },
                 "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
             },
