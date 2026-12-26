@@ -676,6 +676,97 @@ async fn deliver_sealed_outcome(
     }
 }
 
+/// A fully observed length failure in the original local-tool model attempt.
+/// It is not permission to repeat that attempt, and contains no model output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedModelDiscard {
+    pub operation_id: String,
+    pub attempt: u32,
+    pub generation: u32,
+    pub usage: ConfirmedFailureUsage,
+    pub progress_signature: String,
+}
+
+fn confirmed_length_discard(
+    receipt: &BudgetReceipt,
+    operation_id: &str,
+    attempt: u32,
+    generation: u32,
+) -> Result<Option<ConfirmedModelDiscard>, Error> {
+    let value = &receipt.value;
+    if value.get("outcome").and_then(Value::as_str) != Some("failed")
+        || value.get("accounting").and_then(Value::as_str) != Some("confirmed_failed_response")
+        || value.pointer("/failure/category").and_then(Value::as_str) != Some("protocol")
+        || value.pointer("/failure/code").and_then(Value::as_str) != Some("completion_length")
+        || value.pointer("/failure/retryable").and_then(Value::as_bool) != Some(false)
+        || value.get("partial_usage").is_some_and(|v| !v.is_null())
+    {
+        return Ok(None);
+    }
+    // Require original native transport observations, not provider-supplied
+    // failure.details or a conservative reservation.
+    let (Some(transport), Some(physical), Some(usage)) = (
+        value.get("transport_dispatches").and_then(Value::as_u64),
+        value.get("physical_receipts"),
+        value.get("failure_usage"),
+    ) else {
+        return Ok(None);
+    };
+    let physical: Vec<crate::model::physical::PhysicalReceipt> =
+        serde_json::from_value(physical.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    let usage: ConfirmedFailureUsage =
+        serde_json::from_value(usage.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    if physical.is_empty()
+        || physical.len() as u64 != transport
+        || physical.iter().any(|r| {
+            r.authoritative.is_some()
+                || !matches!(
+                    r.observation,
+                    Some(
+                        crate::model::physical::PhysicalObservation::Usage { .. }
+                            | crate::model::physical::PhysicalObservation::Unsent
+                    )
+                )
+        })
+    {
+        return Ok(None);
+    }
+    let observed = crate::model::physical::summarize(&physical)?;
+    if observed.unknown != 0
+        || observed.known_requests == 0
+        || observed.known_requests != usage.physical_requests
+        || observed.known_input != usage.input_tokens
+        || observed.known_output != usage.output_tokens
+        || receipt.used.model_calls != usage.physical_requests
+        || receipt.used.input_tokens != usage.input_tokens
+        || receipt.used.output_tokens != usage.output_tokens
+        || usage.input_tokens.saturating_add(usage.output_tokens) == 0
+    {
+        return Ok(None);
+    }
+    // Same route and observed output ceiling without a valid intervening
+    // response is evidence of stalled repair, not a generic retry count.
+    let routes = physical
+        .iter()
+        .filter_map(|r| match r.observation {
+            Some(crate::model::physical::PhysicalObservation::Usage { output_tokens, .. }) => {
+                Some((&r.request.route, output_tokens))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    Ok(Some(ConfirmedModelDiscard {
+        operation_id: operation_id.into(),
+        attempt,
+        generation,
+        usage,
+        progress_signature: crate::system::content_digest(&(
+            "confirmed_length_discard/v1",
+            routes,
+        ))?,
+    }))
+}
+
 /// The shared model operation boundary, also used by compaction. Without an
 /// installed governance profile it retains the existing streaming protocol.
 pub async fn sample_model<F, Fut>(
@@ -684,12 +775,51 @@ pub async fn sample_model<F, Fut>(
     context: &RunContext,
     operation_id: &str,
     charge_step: bool,
-    mut emit: F,
+    emit: F,
 ) -> Result<ModelResponse, Error>
 where
     F: FnMut(ModelDelta) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
+    sample_model_with_discard(
+        model,
+        request,
+        context,
+        operation_id,
+        charge_step,
+        emit,
+        None,
+    )
+    .await
+}
+
+/// Agent-only observation. Set only after the original native receipt has
+/// been durably settled and the logical operation has been closed.
+pub(crate) async fn sample_model_with_discard<F, Fut>(
+    model: &dyn Model,
+    request: ModelRequest,
+    context: &RunContext,
+    operation_id: &str,
+    charge_step: bool,
+    mut emit: F,
+    mut discard: Option<&mut Option<ConfirmedModelDiscard>>,
+) -> Result<ModelResponse, Error>
+where
+    F: FnMut(ModelDelta) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    if let Some(slot) = discard.as_deref_mut() {
+        *slot = None;
+    }
+    let observe_discard = discard.is_some()
+        && model.supports_confirmed_length_discard()
+        && model.supports_deferred_accounting()
+        && !crate::model::has_hosted_tools(&request)
+        && request
+            .settings
+            .get("store")
+            .is_none_or(|v| v.is_null() || v == false)
+        && crate::model_journal::enabled(context);
     // A stored reference is not an image or a provider file handle. Until
     // authorized media materialization supplies the route-specific form, a
     // model must not silently see a text-only substitute or trigger billing.
@@ -719,6 +849,12 @@ where
     let unbounded_tokens = bound.max_input_tokens.is_none() || bound.max_output_tokens.is_none();
     let fingerprint = recovery::fingerprint(&request)?;
     let recovery = context.capabilities.get::<ModelRecovery>();
+    let observe_discard = observe_discard
+        && recovery
+            .as_ref()
+            .is_some_and(|journal| journal.is_durable())
+        && !control.entries.is_empty()
+        && control.entries.iter().all(|entry| entry.store.is_durable());
     let generation = match &recovery {
         Some(journal) => {
             journal
@@ -897,8 +1033,13 @@ where
             }
             other => other?,
         };
+        let mut confirmed_discard = None;
         let cached = match admission {
             runtime::GroupAdmission::Replay(receipt) => {
+                if observe_discard && evidence.deferred.is_none() {
+                    confirmed_discard =
+                        confirmed_length_discard(&receipt, operation_id, attempt, generation)?;
+                }
                 evidence.finish().await?;
                 serde_json::from_value(receipt.value)
                     .map_err(|e| Error::Checkpoint(format!("invalid model budget receipt: {e}")))?
@@ -954,6 +1095,10 @@ where
                         .map_err(|e| {
                             Error::Checkpoint(format!("invalid prepared native model receipt: {e}"))
                         })?;
+                    if observe_discard && evidence.deferred.is_none() {
+                        confirmed_discard =
+                            confirmed_length_discard(&receipt, operation_id, attempt, generation)?;
+                    }
                     let settled = runtime::settle(&held, receipt).await;
                     if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
                         evidence.finish().await?;
@@ -1509,6 +1654,10 @@ where
                             .insert("transport_timing".into(), json!(metrics));
                     }
                     let receipt = BudgetReceipt { used, value };
+                    if observe_discard {
+                        confirmed_discard =
+                            confirmed_length_discard(&receipt, operation_id, attempt, generation)?;
+                    }
                     if dispatch.is_some() {
                         evidence.prepare_settlement(receipt.clone()).await?;
                     }
@@ -1597,9 +1746,22 @@ where
                             .is_some_and(|delay| delay > planner.retry.max_delay_ms))
                 {
                     if let Some(journal) = &recovery {
-                        journal
-                            .failed(context, operation_id, &fingerprint, generation)
-                            .await?;
+                        if confirmed_discard.is_some() {
+                            // Closing retry eligibility is not a successful
+                            // model result. The immutable failed receipt remains.
+                            // Exact replay can recover the same discard if the
+                            // Agent checkpoint commit was lost.
+                            journal
+                                .completed(context, operation_id, &fingerprint, generation)
+                                .await?;
+                        } else {
+                            journal
+                                .failed(context, operation_id, &fingerprint, generation)
+                                .await?;
+                        }
+                    }
+                    if let Some(slot) = discard.as_deref_mut() {
+                        *slot = confirmed_discard;
                     }
                     return Err(Error::ModelFailure(failure));
                 }

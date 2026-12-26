@@ -150,13 +150,18 @@ impl AgentHost<'_> {
                 })
                 .collect()
         };
-        let result = crate::governance::sample_model(
+        let mut discard = None;
+        let result = crate::governance::sample_model_with_discard(
             self.agent.sampled_model()?,
             pending.request,
             &self.context,
             &pending.operation_id,
             true,
             |delta| self.emit(RunEvent::ModelDelta { delta }),
+            self.agent
+                .settings
+                .recover_confirmed_length
+                .then_some(&mut discard),
         )
         .await;
         // A known cancellation is settled by the shared boundary. Explicitly
@@ -167,7 +172,65 @@ impl AgentHost<'_> {
             self.state.hook_progress.prepared_model = None;
             self.commit().await?;
         }
+        if let Some(discard) = discard {
+            if !matches!(&result, Err(Error::ModelFailure(_)))
+                || !persistent_model
+                || self
+                    .state
+                    .pending_model
+                    .as_ref()
+                    .is_none_or(|p| p.operation_id != discard.operation_id)
+                || !self.state.pending_tools.is_empty()
+                || self.state.in_flight.is_some()
+            {
+                return Err(Error::Checkpoint(
+                    "confirmed model discard changed original pending operation".into(),
+                ));
+            }
+            let repeated = self.state.last_model_discard.as_ref().is_some_and(|old| {
+                old.signature == discard.progress_signature
+                    && old.control_sequence == self.state.control_sequence
+            });
+            self.state.pending_model = None;
+            self.state.hook_progress.prepared_model = None;
+            self.state.input_tokens = self
+                .state
+                .input_tokens
+                .saturating_add(discard.usage.input_tokens);
+            self.state.output_tokens = self
+                .state
+                .output_tokens
+                .saturating_add(discard.usage.output_tokens);
+            self.state.last_model_discard = Some(crate::state::ModelDiscardProgress {
+                signature: discard.progress_signature,
+                control_sequence: self.state.control_sequence,
+            });
+            if !repeated {
+                // Use the same synthetic-input provenance as recipe feedback,
+                // but do not create recipe state when no recipe is installed.
+                self.state
+                    .hook_progress
+                    .synthetic_inputs
+                    .push(self.state.messages.len());
+                self.state.messages.push(Message::User { content: format!(
+                    "The preceding model response reached its output limit and was discarded before any local tool call executed (confirmed {} output tokens). Continue the original goal from the last committed evidence. Change your approach: produce a smaller complete action, split large writes or reasoning into independently verifiable steps, and do not assume the truncated response performed any work.",
+                    discard.usage.output_tokens
+                ) });
+            }
+            self.commit().await?;
+            if repeated {
+                return Err(Error::GovernancePaused(json!({
+                    "kind":"model_semantic_stalled",
+                    "operation_id":discard.operation_id,
+                    "attempt":discard.attempt,
+                    "generation":discard.generation,
+                    "message":"The same observed model output limit recurred without an admissible response after semantic repair; the original attempts are settled. Change the strategy/model or explicitly resume."
+                })));
+            }
+            return Ok(Step::Continue);
+        }
         let response = result?;
+        self.state.last_model_discard = None;
 
         let mut ids = std::collections::HashSet::new();
         if response

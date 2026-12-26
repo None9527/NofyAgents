@@ -540,6 +540,13 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// The installed adapter can attest a discarded, fully observed local-only
+    /// generation. This is separate from accounting deferral and never allows
+    /// regeneration after unknown effects. The default makes no such claim.
+    fn supports_confirmed_length_discard(&self) -> bool {
+        false
+    }
+
     /// Validate retained history without provider IO or discarding native data.
     /// Async execution permits an isolated evaluator; callers must not hold a
     /// storage transaction while awaiting it. Opaque data is rejected by default.

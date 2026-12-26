@@ -13,6 +13,7 @@ mod fingerprint;
 pub(crate) use fingerprint::child_fingerprint;
 mod memory;
 mod model;
+pub(crate) use model::sample_model_with_discard;
 pub use model::settle_retired_model_accounting;
 pub use model::{RetiredModelAccounting, operation_context, operation_scope, sample_model};
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]

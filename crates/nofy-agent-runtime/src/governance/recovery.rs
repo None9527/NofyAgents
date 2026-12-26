@@ -114,6 +114,10 @@ impl ModelRecovery {
             run_id: context.run_id.clone(),
         }
     }
+    pub(crate) fn is_durable(&self) -> bool {
+        self.store.is_durable()
+    }
+
     pub(crate) fn physical_journal(
         &self,
         ticket: ModelReconciliationTicket,

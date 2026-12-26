@@ -77,6 +77,7 @@ impl AgentHost<'_> {
         self.state.output.clear();
         self.state.completion_info = Default::default();
         self.state.deterministic_tool_failures.clear();
+        self.state.last_model_discard = None;
         self.state.direct_result_intent = None;
         self.state.direct_result = None;
         self.state.hook_progress.stop_done = false;

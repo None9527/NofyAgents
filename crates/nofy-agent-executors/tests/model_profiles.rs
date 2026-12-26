@@ -2049,6 +2049,395 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
     }
 }
 
+/// Exercise actual native protocol IO, durable SQLite receipts and the
+/// ordinary Agent loop, not a mock model that claims its own usage.
+#[tokio::test]
+async fn confirmed_length_discard_recovers_as_new_semantic_operation() {
+    use nofy_agent_runtime::{
+        Admission, AgentBuilder, Checkpoint, Checkpointer, Components, Policy, RunInput,
+        RunOutcome, RunState, Settings, StaticPrompt, ToolCall, ToolCatalog, ToolEntry,
+        durable::SqliteStore, governance::*, model_journal::ModelJournalBinding,
+    };
+    use nofy_tool::runtime::{Tool, ToolCallContext, ToolError};
+    use nofy_tool::types::ToolDescription;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct WriteOnce {
+        path: std::path::PathBuf,
+        writes: Arc<AtomicUsize>,
+    }
+    impl Tool for WriteOnce {
+        type Args = Value;
+        type Output = Value;
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("edit").unwrap()
+        }
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+            let mut d = ToolDescription::new("edit", "Write the fixture exactly once");
+            d.arguments_schema = Some(json!({"type":"object","required":["path"],
+                "properties":{"path":{"type":"string"}}}));
+            d
+        }
+        async fn run(&self, _: ToolCallContext, args: Value) -> Result<Value, ToolError> {
+            assert_eq!(args, json!({"path":"safe"}));
+            assert_eq!(self.writes.fetch_add(1, Ordering::SeqCst), 0);
+            std::fs::write(&self.path, "verified").unwrap();
+            Ok(json!({"written":true}))
+        }
+    }
+    struct Approve(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Policy for Approve {
+        async fn admit(
+            &self,
+            call: &ToolCall,
+            _: &RunState,
+            _: &RunContext,
+        ) -> Result<Admission, Error> {
+            assert_eq!(call.arguments, json!({"path":"safe"}));
+            Ok(if self.0.load(Ordering::SeqCst) {
+                Admission::Allow
+            } else {
+                Admission::Pause(json!({"kind":"fixture_approval"}))
+            })
+        }
+    }
+    struct LostDiscardCheckpoint {
+        store: Arc<SqliteStore>,
+        armed: Arc<AtomicBool>,
+        after_commit: bool,
+    }
+    #[async_trait::async_trait]
+    impl Checkpointer for LostDiscardCheckpoint {
+        fn is_durable(&self) -> bool {
+            true
+        }
+        async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
+            self.store.load(key).await
+        }
+        async fn save(
+            &self,
+            key: &str,
+            expected: Option<u64>,
+            checkpoint: Checkpoint,
+        ) -> Result<(), Error> {
+            if checkpoint.state.last_model_discard.is_some()
+                && checkpoint.state.pending_model.is_none()
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                if self.after_commit {
+                    self.store.save(key, expected, checkpoint).await?;
+                }
+                return Err(Error::Checkpoint(
+                    "fixture lost semantic repair commit".into(),
+                ));
+            }
+            self.store.save(key, expected, checkpoint).await
+        }
+    }
+    for (protocol, scenario) in [
+        ("chat_completions", "recover"),
+        ("responses", "recover"),
+        ("messages", "recover"),
+        ("chat_completions", "lost_before"),
+        ("chat_completions", "lost_after"),
+        ("responses", "hosted"),
+        ("chat_completions", "custom"),
+        ("chat_completions", "stall"),
+        ("chat_completions", "budget"),
+        ("chat_completions", "legacy"),
+        ("chat_completions", "unknown"),
+        ("chat_completions", "healthy"),
+    ] {
+        let partial = || {
+            wire_tool_call(
+                protocol,
+                "partial_never_executed",
+                "edit",
+                r#"{"path":"#,
+                true,
+            )
+        };
+        let final_answer = || {
+            if protocol == "messages" {
+                frames(protocol, ordinary(protocol, "done"))
+            } else {
+                Wire::Json(ordinary(protocol, "done"))
+            }
+        };
+        let plans = match scenario {
+            "recover" | "lost_before" | "lost_after" => vec![
+                partial(),
+                wire_tool_call(
+                    protocol,
+                    "fresh_complete",
+                    "edit",
+                    r#"{"path":"safe"}"#,
+                    false,
+                ),
+                final_answer(),
+            ],
+            "stall" => vec![partial(), partial()],
+            "legacy" | "hosted" | "custom" | "budget" => vec![partial()],
+            "unknown" => vec![Wire::Broken],
+            _ => vec![final_answer()],
+        };
+        let server = server(plans).await;
+        let (artifact, mut config) = declarations(protocol);
+        if scenario != "custom" {
+            config["native_codec"] = json!(match protocol {
+                "chat_completions" => "chat_completions_v1",
+                "responses" => "responses_v1",
+                _ => "messages_v2",
+            });
+        }
+        let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
+        let protocol_module = ProtocolFactory::trusted()
+            .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
+            .unwrap();
+        let mut config = manifest()["profiles"][protocol]["connection"].clone();
+        config["base_url"] = json!(server.url);
+        config["allow_insecure_http"] = json!(true);
+        config["allow_private_networks"] = json!(true);
+        config["models"] = json!(["model"]);
+        config["endpoint_limits"] =
+            json!({"model":{"max_input_tokens":32768,"max_output_tokens":64}});
+        let connection = ConnectionFactory::resilient(Arc::new(Credentials))
+            .unwrap()
+            .build(&config, &BTreeMap::new())
+            .unwrap();
+        let ModuleInstance::Model(model) = ProgrammedModelFactory::default()
+            .build(
+                &json!({"model":"model"}),
+                &BTreeMap::from([
+                    ("protocol".into(), protocol_module),
+                    ("connection".into(), connection),
+                ]),
+            )
+            .unwrap()
+        else {
+            panic!("native model");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runtime.sqlite");
+        let path = dir.path().join("safe.txt");
+        let writes = Arc::new(AtomicUsize::new(0));
+        let approved = Arc::new(AtomicBool::new(false));
+        let lost = matches!(scenario, "lost_before" | "lost_after");
+        let armed = Arc::new(AtomicBool::new(lost));
+        let build = |store: Arc<SqliteStore>| {
+            let profile = Arc::new(
+                GovernanceProfile::new(
+                    Arc::new(
+                        InstalledBudget::install(
+                            store.clone(),
+                            BudgetLimits {
+                                max_model_calls: Some(if scenario == "budget" { 1 } else { 4 }),
+                                ..Default::default()
+                            },
+                            "discard@1",
+                            1,
+                        )
+                        .unwrap(),
+                    ),
+                    Default::default(),
+                    Default::default(),
+                )
+                .unwrap(),
+            );
+            let mut parts = Components::default();
+            parts.models.insert("model".into(), model.clone());
+            parts
+                .prompts
+                .insert("prompt".into(), Arc::new(StaticPrompt("test".into())));
+            parts
+                .policies
+                .insert("approval".into(), Arc::new(Approve(approved.clone())));
+            let mut tools = ToolCatalog::new();
+            tools
+                .insert(ToolEntry::typed(WriteOnce {
+                    path: path.clone(),
+                    writes: writes.clone(),
+                }))
+                .unwrap();
+            parts.tool_packs.insert("tools".into(), tools);
+            let scope = BudgetScope {
+                root_run_id: "root".into(),
+                identity: profile.identity().into(),
+            };
+            let mut model_settings = json!({"stream":protocol=="messages" || scenario=="unknown","max_output_tokens":64});
+            if scenario == "hosted" {
+                model_settings["hosted_tools"] = json!([{"type":"web_search"}]);
+            }
+            let agent = AgentBuilder::new("semantic-discard")
+                .model("model")
+                .prompt("prompt")
+                .tools("tools")
+                .policy("approval")
+                .settings(Settings {
+                    model: model_settings,
+                    recover_confirmed_length: scenario != "legacy",
+                    ..Default::default()
+                })
+                .compile(&parts)
+                .unwrap()
+                .with_governance(profile)
+                .with_binding("journal", Arc::new(ModelJournalBinding))
+                .with_checkpointer(Arc::new(LostDiscardCheckpoint {
+                    store,
+                    armed: armed.clone(),
+                    after_commit: scenario == "lost_after",
+                }));
+            (agent, scope)
+        };
+        let mut store = Arc::new(SqliteStore::open(&db).unwrap());
+        let (mut agent, scope) = build(store.clone());
+        let mut outcome = agent
+            .invoke(
+                RunInput::new("write safely"),
+                RunContext::new("thread", "root"),
+            )
+            .await;
+        if lost {
+            assert!(
+                matches!(&outcome, Err(Error::Checkpoint(message)) if message.contains("fixture lost semantic repair commit")),
+                "{outcome:?}"
+            );
+            assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .inspect(&scope)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .used
+                    .model_calls,
+                1
+            );
+            drop(agent);
+            drop(store);
+            store = Arc::new(SqliteStore::open(&db).unwrap());
+            let (next, reopened_scope) = build(store.clone());
+            assert_eq!(scope, reopened_scope);
+            agent = next;
+            outcome = agent
+                .invoke(RunInput::resume(), RunContext::new("thread", "root"))
+                .await;
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "{protocol} {scenario}");
+        assert!(!path.exists());
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        match scenario {
+            "recover" | "lost_before" | "lost_after" => {
+                let Ok(RunOutcome::Paused { reason, state }) = outcome else {
+                    panic!("{protocol} {outcome:?}");
+                };
+                assert_eq!(reason["kind"], "fixture_approval");
+                assert_eq!(state.model_sequence, 2);
+                assert!(state.last_model_discard.is_none());
+                assert_eq!(ledger.used.model_calls, 2);
+                assert_eq!(
+                    (ledger.used.input_tokens, ledger.used.output_tokens),
+                    (20, 10)
+                );
+                assert_eq!((state.input_tokens, state.output_tokens), (20, 10));
+                assert!(
+                    !serde_json::to_string(&state.messages)
+                        .unwrap()
+                        .contains("partial_never_executed")
+                );
+                let page = store
+                    .budget_operation_page(scope.clone(), String::new(), 64)
+                    .await
+                    .unwrap();
+                let failed = page["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|op| op["accounting"] == "confirmed_failed_response")
+                    .unwrap();
+                assert_eq!(failed["used"]["model_calls"], 1);
+                assert_eq!(failed["used"]["output_tokens"], 5);
+                assert_eq!(failed["ledger_state"], "settled");
+                drop(agent);
+                drop(store);
+                approved.store(true, Ordering::SeqCst);
+                let reopened = Arc::new(SqliteStore::open(&db).unwrap());
+                let (agent, scope) = build(reopened.clone());
+                let RunOutcome::Completed { output, state } = agent
+                    .invoke(RunInput::resume(), RunContext::new("thread", "root"))
+                    .await
+                    .unwrap()
+                else {
+                    panic!("resume {protocol}");
+                };
+                assert_eq!(output, "done");
+                assert_eq!(state.model_sequence, 3);
+                assert_eq!(writes.load(Ordering::SeqCst), 1);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "verified");
+                let ledger = reopened.inspect(&scope).await.unwrap().unwrap();
+                assert_eq!(ledger.used.model_calls, 3);
+                assert_eq!(ledger.reserved, BudgetCost::default());
+                let sent = server.capture.requests.lock().unwrap();
+                assert_eq!(sent.len(), 3);
+                let next = sent[1].1.to_string();
+                assert_eq!(next.matches("reached its output limit").count(), 1);
+                assert!(!next.contains("partial_never_executed"));
+            }
+            "stall" => {
+                let Ok(RunOutcome::Paused { reason, state }) = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert_eq!(reason["kind"], "model_semantic_stalled");
+                assert!(state.pending_model.is_none());
+                assert!(
+                    agent
+                        .model_retry_ticket("thread", "root")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(ledger.used.model_calls, 2);
+                assert_eq!(ledger.reserved, BudgetCost::default());
+                assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
+            }
+            "budget" => {
+                assert!(
+                    matches!(outcome, Ok(RunOutcome::BudgetExceeded { .. })),
+                    "{outcome:?}"
+                );
+                assert_eq!(ledger.used.model_calls, 1);
+                assert_eq!(ledger.reserved, BudgetCost::default());
+                assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            }
+            "legacy" | "hosted" | "custom" => {
+                assert!(
+                    matches!(outcome, Err(Error::ModelFailure(_))),
+                    "{outcome:?}"
+                );
+                assert_eq!(ledger.used.model_calls, 1);
+                assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            }
+            "unknown" => {
+                let Ok(RunOutcome::Paused { reason, state }) = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert_eq!(reason["kind"], "budget_uncertain");
+                assert!(state.pending_model.is_some());
+                assert!(state.last_model_discard.is_none());
+                assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            }
+            _ => {
+                assert!(
+                    matches!(outcome, Ok(RunOutcome::Completed { .. })),
+                    "{outcome:?}"
+                );
+                assert_eq!(ledger.used.model_calls, 1);
+                assert_eq!(server.capture.requests.lock().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_arguments_lexical_repair_empty_norm_and_malformed_feedback_across_protocols() {
     for profile in ["chat_completions", "responses", "messages"] {

@@ -28,6 +28,8 @@ pub struct DefinitionSettings {
         skip_serializing_if = "crate::settings::ToolArgumentCoercion::is_default"
     )]
     pub tool_argument_coercion: crate::settings::ToolArgumentCoercion,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recover_confirmed_length: bool,
 }
 
 /// Versioned declarative configuration entry point for compiling an `Agent`;
@@ -253,6 +255,7 @@ pub fn compile_agent(
             model: Value::Object(definition.settings.model.clone()),
             scope_identity: definition.settings.scope_identity,
             tool_argument_coercion: definition.settings.tool_argument_coercion,
+            recover_confirmed_length: definition.settings.recover_confirmed_length,
         });
     for reference in &definition.tool_packs {
         if let ModuleInstance::ToolPack(tools) = get(reference, ModuleKind::ToolPack)? {

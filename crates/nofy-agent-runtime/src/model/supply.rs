@@ -243,6 +243,11 @@ impl Model for FallbackModel {
             .iter()
             .all(|(_, target)| target.supports_deferred_accounting())
     }
+    fn supports_confirmed_length_discard(&self) -> bool {
+        self.targets
+            .iter()
+            .all(|(_, target)| target.supports_confirmed_length_discard())
+    }
     fn tracks_dispatch(&self) -> bool {
         self.targets
             .iter()
@@ -883,6 +888,13 @@ impl Model for RouterModel {
                 .targets
                 .values()
                 .all(|target| target.supports_deferred_accounting())
+    }
+    fn supports_confirmed_length_discard(&self) -> bool {
+        self.default.supports_confirmed_length_discard()
+            && self
+                .targets
+                .values()
+                .all(|target| target.supports_confirmed_length_discard())
     }
     fn tracks_dispatch(&self) -> bool {
         self.default.tracks_dispatch()

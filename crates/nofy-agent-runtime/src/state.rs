@@ -30,6 +30,10 @@ pub struct RunState {
     pub execution_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_model: Option<crate::model::PendingModel>,
+    /// No-progress evidence for a consecutive confirmed length discard.
+    /// Cleared by an admissible model response or a new user task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_discard: Option<ModelDiscardProgress>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub model_sequence: u64,
     /// Explicit control commands distinguish new hook producers from replayed facts.
@@ -93,6 +97,12 @@ pub struct RunState {
         skip_serializing_if = "crate::context_policy::ContextProgress::is_empty"
     )]
     pub context_progress: crate::context_policy::ContextProgress,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDiscardProgress {
+    pub signature: String,
+    pub control_sequence: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

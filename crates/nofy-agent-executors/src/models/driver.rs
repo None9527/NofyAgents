@@ -155,6 +155,11 @@ impl Model for ProgrammedModel {
     fn supports_deferred_accounting(&self) -> bool {
         self.connection.resilient
     }
+    fn supports_confirmed_length_discard(&self) -> bool {
+        // Native program construction validates the exact versioned control
+        // source. Custom artifact programs do not inherit this contract.
+        self.connection.resilient && self.program.native_codec.is_some()
+    }
     async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.program.history(messages).await
     }

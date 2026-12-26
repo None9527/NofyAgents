@@ -306,6 +306,7 @@ impl Agent {
             // Raw transcript remains, but prior task-local proof is not reused.
             state.committed_tool_evidence.clear();
             state.deterministic_tool_failures.clear();
+            state.last_model_discard = None;
             state.agent_message_cursor = 0;
             state.control_sequence = 0;
             state.input_progress = Default::default();

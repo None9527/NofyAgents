@@ -49,6 +49,10 @@ pub struct Settings {
     pub scope_identity: Option<crate::IdentityScheme>,
     #[serde(default, skip_serializing_if = "ToolArgumentCoercion::is_default")]
     pub tool_argument_coercion: ToolArgumentCoercion,
+    /// An Agent may turn a fully settled, local-only length discard into a
+    /// fresh semantic decision. Legacy definitions retain terminal behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recover_confirmed_length: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +63,7 @@ impl Default for Settings {
             input_delivery: InputDelivery::default(),
             scope_identity: None,
             tool_argument_coercion: ToolArgumentCoercion::default(),
+            recover_confirmed_length: false,
         }
     }
 }
