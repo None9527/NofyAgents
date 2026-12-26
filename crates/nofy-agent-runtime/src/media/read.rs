@@ -235,3 +235,98 @@ pub trait JobMediaReadCatalog: Send + Sync {
     /// loss. It cannot extend a lease or acquire a new read.
     async fn finish_media_read(&self, grant: &MediaReadGrant) -> Result<(), Error>;
 }
+
+/// Resolve only a trusted, catalog-issued store identity. Implementations are
+/// installed by the Host/SDK; the Agent never supplies a file path or URL.
+/// Returning a backend is not a read permission.
+pub trait MediaStoreResolver: Send + Sync {
+    fn resolve(&self, identity: &str) -> Result<std::sync::Arc<dyn super::MediaBlobStore>, Error>;
+}
+
+/// Transient original-byte materialization for native wire encoders. Only a
+/// live original-job grant authorizes the read. No bytes enter a checkpoint or
+/// the catalog. This path is for representations requiring the complete input;
+/// large range/derived-view streaming has its own adapter contract.
+///
+/// The optional capacity is a real route/materialization constraint, not an
+/// Agent context preference. An explicit cancellation is observed between
+/// completed backend reads; an aborted worker leaves the hold pinned.
+pub async fn read_original_job_bytes(
+    catalog: &dyn JobMediaReadCatalog,
+    resolver: &dyn MediaStoreResolver,
+    lease: &Lease,
+    request: &MediaReadRequest,
+    max_bytes: Option<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    request.validate()?;
+    let len = request.reference().byte_len();
+    if request.range() != (0..len) {
+        return Err(invalid(
+            "whole original materialization requires the full range",
+        ));
+    }
+    if max_bytes.is_some_and(|max| len > max) || usize::try_from(len).is_err() {
+        return Err(invalid("original exceeds materialization capacity"));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let MediaReadAdmission::Granted(grant) = catalog.hold_job_media(lease, request).await? else {
+        return Err(invalid("original read grant was not newly issued"));
+    };
+    // The stream exists only in this future, never as an escaped caller-owned
+    // value. Finish after EOF/error or at an observed quiescent chunk boundary.
+    let result = collect_original(resolver, &grant, cancel).await;
+    catalog.finish_media_read(&grant).await?;
+    result
+}
+
+async fn collect_original(
+    resolver: &dyn MediaStoreResolver,
+    grant: &MediaReadGrant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<u8>, Error> {
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+    let store = resolver.resolve(grant.store_identity())?;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut stream = store.read_range(grant.blob(), grant.range()).await?;
+    let expected = grant.reference().byte_len();
+    let mut bytes = Vec::new();
+    let mut hash = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // Do not race cancellation against a pending backend chunk read.
+        // If the supervisor aborts the future, the durable hold is retained.
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk?;
+        total = total
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| invalid("original byte length overflow"))?;
+        if chunk.is_empty() || total > expected {
+            return Err(invalid("backend returned an invalid original byte stream"));
+        }
+        bytes
+            .try_reserve(chunk.len())
+            .map_err(|_| invalid("original materialization allocation failed"))?;
+        hash.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if total != expected || format!("{:x}", hash.finalize()) != grant.reference().sha256() {
+        return Err(invalid(
+            "materialized original bytes differ from immutable identity",
+        ));
+    }
+    Ok(bytes)
+}

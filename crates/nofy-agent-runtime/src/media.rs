@@ -9,6 +9,7 @@ mod stage;
 pub use local::LocalMediaBlobStore;
 pub use read::{
     JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
+    MediaStoreResolver, read_original_job_bytes,
 };
 pub use stage::*;
 
@@ -161,6 +162,9 @@ impl MediaBlob {
 /// read_range. delete_incarnation is only for a validated catalog GC ticket,
 /// never for ordinary tool/model callers. A backend must not reuse locators,
 /// even if identical bytes are reingested after an uncertain delete ACK.
+/// A backend read must not leave detached physical readers after returning an
+/// error, EOF, or yielding a completed chunk and then being dropped. An
+/// abandoned in-flight read is not proof of quiescence.
 /// The caller commits the incarnation as staging *before* ingest. A crash
 /// between durable byte publication and receipt acceptance can thus be
 /// reconciled/deleted by that exact identity without guessing paths or hashes.

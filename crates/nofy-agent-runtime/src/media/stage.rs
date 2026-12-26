@@ -799,6 +799,104 @@ pub(crate) async fn publication_contract<
         "same hold ID cannot change range"
     );
 
+    // Native encoder handoff verifies the complete original independently,
+    // resolves only the catalog-issued store, and closes the exact hold
+    // on each known outcome. Neither capacity nor cancellation admits a read.
+    struct Resolver(Arc<dyn MediaBlobStore>);
+    impl super::MediaStoreResolver for Resolver {
+        fn resolve(&self, identity: &str) -> Result<Arc<dyn MediaBlobStore>, Error> {
+            if identity != "test-store" {
+                return Err(conflict("unregistered storage identity"));
+            }
+            Ok(self.0.clone())
+        }
+    }
+    let resolve = Resolver(Arc::new(store.clone()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let full = || {
+        super::MediaReadRequest::fresh(
+            ticket.origin().clone(),
+            reference.clone(),
+            0..reference.byte_len(),
+        )
+        .unwrap()
+    };
+    let materialization = full();
+    assert!(
+        super::read_original_job_bytes(
+            catalog,
+            &resolve,
+            &lease,
+            &materialization,
+            Some(1),
+            &cancel
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        super::read_original_job_bytes(catalog, &resolve, &lease, &materialization, None, &cancel)
+            .await
+            .unwrap(),
+        b"raw evidence"
+    );
+    assert!(
+        catalog
+            .hold_job_media(&lease, &materialization)
+            .await
+            .is_err()
+    );
+    let cancelled = full();
+    let stopped = tokio_util::sync::CancellationToken::new();
+    stopped.cancel();
+    assert!(matches!(
+        super::read_original_job_bytes(catalog, &resolve, &lease, &cancelled, None, &stopped).await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        super::read_original_job_bytes(catalog, &resolve, &lease, &cancelled, None, &cancel)
+            .await
+            .unwrap(),
+        b"raw evidence"
+    );
+
+    struct IncorrectBytes;
+    #[async_trait]
+    impl MediaBlobStore for IncorrectBytes {
+        async fn ingest(
+            &self,
+            _: &MediaIncarnation,
+            _: super::MediaByteStream,
+            _: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            Err(conflict("unsupported test ingest"))
+        }
+        async fn read_range(
+            &self,
+            _: &MediaBlob,
+            _: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            Ok(Box::pin(stream::iter([Ok(b"bad evidence".to_vec())])))
+        }
+        async fn delete_incarnation(&self, _: &MediaIncarnation) -> Result<(), Error> {
+            Err(conflict("unsupported test delete"))
+        }
+    }
+    let corrupt = full();
+    assert!(
+        super::read_original_job_bytes(
+            catalog,
+            &Resolver(Arc::new(IncorrectBytes)),
+            &lease,
+            &corrupt,
+            None,
+            &cancel
+        )
+        .await
+        .is_err()
+    );
+    assert!(catalog.hold_job_media(&lease, &corrupt).await.is_err());
+
     // Lease release/staleness cannot retire the original reader. The new
     // owner cannot reuse its hold, and retiring the old reader cannot affect
     // a concurrently acquired hold for the new worker.
