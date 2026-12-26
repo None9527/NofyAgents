@@ -80,7 +80,7 @@ impl UnifiedState {
             let previous = previous.as_uuid().to_string();
             // The predecessor must be a committed experience receipt, not
             // an explicit user fact or ordinary observation.
-            let count=tx.execute("UPDATE observation_states SET status='superseded',resolved_by=?2,updated_at=?3
+            let count = tx.execute("UPDATE observation_states SET status='superseded',resolved_by=?2,updated_at=?3
                 WHERE observation_id=?1 AND status='active' AND EXISTS(SELECT 1 FROM task_experience_receipts_v1 WHERE observation_id=?1 AND phase='completed')",
                 params![previous,id,now])?;
             if count != 1 {
@@ -89,7 +89,7 @@ impl UnifiedState {
                 ));
             }
         }
-        let updated=tx.execute("UPDATE task_experience_receipts_v1 SET phase='completed',receipt=?2 WHERE proposal_id=?1 AND phase='pending'",
+        let updated = tx.execute("UPDATE task_experience_receipts_v1 SET phase='completed',receipt=?2 WHERE proposal_id=?1 AND phase='pending'",
             params![intent.proposal_id,receipt])?;
         if updated != 1 {
             return Err(invalid("experience receipt was not committed"));

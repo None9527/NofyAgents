@@ -563,10 +563,10 @@ where
                                 output_tokens: response.output_tokens,
                                 ..Default::default()
                             };
-                            if let Some((sent, _)) = transport {
-                                if sent > 0 {
-                                    used.model_calls = sent;
-                                }
+                            if let Some((sent, _)) = transport
+                                && sent > 0
+                            {
+                                used.model_calls = sent;
                             }
                             if !physical_receipts.is_empty() {
                                 used.model_calls = used.model_calls.saturating_sub(physical.unsent);

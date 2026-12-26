@@ -674,10 +674,11 @@ impl ProgrammedContext {
             ContextUpdateKind::History
         };
         let mut update = self.resolve_update(state, update)?;
-        if deterministic && self.config.historical_scopes {
-            if let Some(metadata) = update.metadata.as_object_mut() {
-                metadata.insert("deterministic_projection".into(), json!(true));
-            }
+        if deterministic
+            && self.config.historical_scopes
+            && let Some(metadata) = update.metadata.as_object_mut()
+        {
+            metadata.insert("deterministic_projection".into(), json!(true));
         }
         if !self.config.active_projection
             && update.retained_from > state.hook_progress.input_start_index.unwrap_or(1)

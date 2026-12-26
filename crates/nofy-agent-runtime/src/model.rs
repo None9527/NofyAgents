@@ -405,17 +405,16 @@ impl ModelDispatch {
     /// physical requests in this attempt are classified. Any intervening or
     /// unmatched dispatch invalidates the evidence. No provider JSON can set it.
     pub fn confirm_failed_response_usage(&self, usage: ConfirmedFailureUsage) {
-        if let Ok(mut state) = self.state.lock() {
-            if !state.closed
-                && state.sent == usage.physical_requests
-                && usage.physical_requests > 0
-                && usage
-                    .input_tokens
-                    .checked_add(usage.output_tokens)
-                    .is_some_and(|n| n > 0)
-            {
-                state.failure_usage = Some(usage);
-            }
+        if let Ok(mut state) = self.state.lock()
+            && !state.closed
+            && state.sent == usage.physical_requests
+            && usage.physical_requests > 0
+            && usage
+                .input_tokens
+                .checked_add(usage.output_tokens)
+                .is_some_and(|n| n > 0)
+        {
+            state.failure_usage = Some(usage);
         }
     }
 

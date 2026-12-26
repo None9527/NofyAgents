@@ -73,10 +73,10 @@ fn encode_checkpoint_payload(
             storage::verify_immutable(&existing, &archive)?;
         } else {
             let payload = serde_json::to_string(&archive).map_err(db_error)?;
-            let changed=tx.execute(
-                "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2) ON CONFLICT(key) DO NOTHING",
-                params![archive_key,payload],
-            ).map_err(db_error)?;
+            const INSERT_ARCHIVE: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2) ON CONFLICT(key) DO NOTHING";
+            let changed = tx
+                .execute(INSERT_ARCHIVE, params![archive_key, payload])
+                .map_err(db_error)?;
             if changed != 1 {
                 return Err(Error::Checkpoint(
                     "context source archive changed concurrently".into(),
@@ -912,15 +912,24 @@ impl SqliteStore {
         let key = key.to_string();
         let clock = self.clock.clone();
         self.transaction_scoped(lease.clone(), move |tx| {
-            let now=clock.now_ms();
-            if let Some(lease)=lease {check_lease(tx,&lease,now)?;}
-            let payload=encode_checkpoint_payload(tx,&key,checkpoint)?;
-            let changed=if let Some(expected)=expected {
-                tx.execute("UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4",params![revision,payload,key,expected]).map_err(db_error)?
+            let now = clock.now_ms();
+            if let Some(lease) = lease {
+                check_lease(tx, &lease, now)?;
+            }
+            let payload = encode_checkpoint_payload(tx, &key, checkpoint)?;
+            const UPDATE_CHECKPOINT: &str = "UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4";
+            const INSERT_CHECKPOINT: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING";
+            let changed = if let Some(expected) = expected {
+                tx.execute(UPDATE_CHECKPOINT, params![revision, payload, key, expected])
+                    .map_err(db_error)?
             } else {
-                tx.execute("INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",params![key,revision,payload]).map_err(db_error)?
+                tx.execute(INSERT_CHECKPOINT, params![key, revision, payload])
+                    .map_err(db_error)?
             };
-            if changed!=1 {return Err(Error::Checkpoint("concurrent thread update".into()));}Ok(())
+            if changed != 1 {
+                return Err(Error::Checkpoint("concurrent thread update".into()));
+            }
+            Ok(())
         }).await
     }
 }

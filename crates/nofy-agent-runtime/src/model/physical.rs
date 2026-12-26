@@ -449,10 +449,9 @@ impl Journal {
             input_tokens,
             output_tokens,
         } = receipt.outcome
+            && input_tokens.checked_add(output_tokens).is_none()
         {
-            if input_tokens.checked_add(output_tokens).is_none() {
-                return Err(error("authoritative usage overflow"));
-            }
+            return Err(error("authoritative usage overflow"));
         }
         let (revision, mut state) = self.load().await?;
         let entry = receipt

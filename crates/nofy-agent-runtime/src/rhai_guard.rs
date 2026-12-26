@@ -157,7 +157,7 @@ impl MemoryGuard {
             if self.limit == MAX_EVAL_MEMORY_BYTES {
                 MEMORY_LIMIT_LABEL.into()
             } else {
-                format!("Evaluation memory limit ({} bytes)", self.limit).into()
+                format!("Evaluation memory limit ({} bytes)", self.limit)
             },
             Position::NONE,
         ))
