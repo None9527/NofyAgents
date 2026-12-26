@@ -115,3 +115,37 @@ authority and unproven custom adapters never qualify. Native capability
 is distinct from accounting deferral and independent of provider errors'
 arbitrary metadata. Old declarations opt out by default; the official
 Main Agent enables this policy without additional user settings.
+
+### Real-model semantic recovery regression, 2026-12-27
+
+The 0.3.13 native release enabled semantic recovery. A distinct paid
+regression reused two frozen historical coding tasks and one operations
+control; the baseline native release differed only by the disabled Agent
+setting. Both arms used DeepSeek-V4.1-Flash-1214, the same original source,
+independent verifier and tool/policy configuration, a 262144-token context
+setting and 12288 output setting. Read-only memory prevented training
+contamination. The exact native documents were compared before admission.
+
+| Arm | Independent business pass | Physical requests | Confirmed tokens | Summed task latency |
+| --- | ---: | ---: | ---: | ---: |
+| Disabled | 1/3 | 31 | 821967 | 199198 ms |
+| Enabled | 1/3 | 28 | 765438 | 186295 ms |
+
+All 59 physical requests settled: 1521429 input and 65976 output tokens.
+Every case had exact native/gateway accounting and a conclusive independent
+scoring decision. No unresolved usage or remaining process orphans.
+Both coding arms failed the same two business contracts (meta startup
+role mapping and missing _is_gemini_model); both operations controls passed.
+There were zero naturally triggered confirmed output-length discards in
+these six runs. The lower request/token counts cannot be causally attributed
+to recovery.
+
+This is a historical-task regression, not a new holdout or a demonstrated
+general intelligence gain. Deterministic native loopback separately verified
+the actual length-discard/recovery mechanism on all three wire protocols,
+including lost checkpoint acknowledgments and exact effect accounting.
+
+Private campaign manifest SHA256:
+a8a5a454867123220f7db7b69ca50c78226b68e1b76105b4a5e8ada1f3628cce.
+Summary SHA256:
+f510453b5e5be1b41fefaea8346275550d5a6af70fb94e6e0f249a50bd5dd7c2.
