@@ -32,16 +32,24 @@ impl LocalMediaBlobStore {
     }
     fn path(&self, blob: &MediaBlob) -> Result<PathBuf, Error> {
         blob.validate()?;
-        Ok(self.directory.join(format!("{}.blob", blob.incarnation)))
+        self.incarnation_path(blob.incarnation())
+    }
+    fn incarnation_path(&self, incarnation: &MediaIncarnation) -> Result<PathBuf, Error> {
+        incarnation.validate()?;
+        Ok(self
+            .directory
+            .join(format!("{}.blob", incarnation.as_str())))
     }
 }
 #[async_trait]
 impl MediaBlobStore for LocalMediaBlobStore {
     async fn ingest(
         &self,
+        incarnation: &MediaIncarnation,
         mut source: MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaBlob, Error> {
+        let path = self.incarnation_path(incarnation)?;
         let dir = self.directory.clone();
         let guard = self._guard.clone();
         let temp = tokio::task::spawn_blocking(move || {
@@ -88,12 +96,11 @@ impl MediaBlobStore for LocalMediaBlobStore {
             hashes.push(format!("{:x}", chunk.finalize()));
         }
         let blob = MediaBlob::from_verified_parts(
-            nofy_tool::protocol::ToolCallId::new_v7().to_string(),
+            incarnation.clone(),
             format!("{:x}", whole.finalize()),
             total,
             hashes,
         )?;
-        let path = self.path(&blob)?;
         file.flush().await.map_err(storage)?;
         file.sync_all().await.map_err(storage)?;
         drop(file);
@@ -172,8 +179,8 @@ impl MediaBlobStore for LocalMediaBlobStore {
         )))
     }
 
-    async fn delete_incarnation(&self, blob: &MediaBlob) -> Result<(), Error> {
-        let path = self.path(blob)?;
+    async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error> {
+        let path = self.incarnation_path(incarnation)?;
         let directory = self.directory.clone();
         let guard = self._guard.clone();
         tokio::task::spawn_blocking(move || {
@@ -218,6 +225,7 @@ mod tests {
         let split = MEDIA_INTEGRITY_CHUNK - 19;
         let blob = store
             .ingest(
+                &MediaIncarnation::new(),
                 source(vec![data[..split].to_vec(), data[split..].to_vec()]),
                 None,
             )
@@ -261,22 +269,59 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = LocalMediaBlobStore::open(&temp.path().join("media")).unwrap();
         let old = store
-            .ingest(source(vec![b"same bytes".to_vec()]), None)
+            .ingest(
+                &MediaIncarnation::new(),
+                source(vec![b"same bytes".to_vec()]),
+                None,
+            )
             .await
             .unwrap();
-        store.delete_incarnation(&old).await.unwrap();
+        store.delete_incarnation(old.incarnation()).await.unwrap();
         let new = store
-            .ingest(source(vec![b"same bytes".to_vec()]), None)
+            .ingest(
+                &MediaIncarnation::new(),
+                source(vec![b"same bytes".to_vec()]),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(old.sha256(), new.sha256());
         assert_ne!(old.incarnation(), new.incarnation());
-        store.delete_incarnation(&old).await.unwrap();
+        store.delete_incarnation(old.incarnation()).await.unwrap();
         assert!(store.read_range(&old, 0..old.byte_len()).await.is_err());
         assert_eq!(
             collect(&store, &new, 0..new.byte_len()).await.unwrap(),
             b"same bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn reserved_incarnation_survives_lost_publish_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("media");
+        let store = LocalMediaBlobStore::open(&path).unwrap();
+        let staging = MediaIncarnation::new();
+        let blob = store
+            .ingest(&staging, source(vec![b"original".to_vec()]), None)
+            .await
+            .unwrap();
+        assert_eq!(blob.incarnation(), &staging);
+        assert!(
+            store
+                .ingest(&staging, source(vec![b"replaced".to_vec()]), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            collect(&store, &blob, 0..blob.byte_len()).await.unwrap(),
+            b"original"
+        );
+        drop(store);
+        let reopened = LocalMediaBlobStore::open(&path).unwrap();
+        // A catalog knows the reserved locator without needing the lost blob
+        // receipt. Only after its authority fences the orphan can it delete.
+        reopened.delete_incarnation(&staging).await.unwrap();
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -286,7 +331,11 @@ mod tests {
         let store = LocalMediaBlobStore::open(&path).unwrap();
         assert!(
             store
-                .ingest(source(vec![vec![0; 17]]), Some(16))
+                .ingest(
+                    &MediaIncarnation::new(),
+                    source(vec![vec![0; 17]]),
+                    Some(16)
+                )
                 .await
                 .is_err()
         );
@@ -294,16 +343,30 @@ mod tests {
             Ok(vec![1; 32]),
             Err(invalid("injected source failure")),
         ]));
-        assert!(store.ingest(interrupted, None).await.is_err());
-        assert!(store.ingest(source(vec![]), None).await.is_err());
+        assert!(
+            store
+                .ingest(&MediaIncarnation::new(), interrupted, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .ingest(&MediaIncarnation::new(), source(vec![]), None)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
         let mut valid = store
-            .ingest(source(vec![b"content".to_vec()]), None)
+            .ingest(
+                &MediaIncarnation::new(),
+                source(vec![b"content".to_vec()]),
+                None,
+            )
             .await
             .unwrap();
-        valid.incarnation = "../wrong".into();
+        valid.incarnation = MediaIncarnation("../wrong".into());
         assert!(store.read_range(&valid, 0..1).await.is_err());
-        assert!(store.delete_incarnation(&valid).await.is_err());
+        assert!(store.delete_incarnation(valid.incarnation()).await.is_err());
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
     }
 }

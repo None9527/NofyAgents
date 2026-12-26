@@ -30,13 +30,57 @@ fn canonical_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A catalog reserves this identity durably before starting an ingest. The
+/// same physical locator is never reused for a new object, even after deletion.
+/// This is a storage identity, not an access capability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MediaIncarnation(String);
+
+impl MediaIncarnation {
+    pub fn new() -> Self {
+        Self(nofy_tool::protocol::ToolCallId::new_v7().to_string())
+    }
+
+    pub fn parse(value: String) -> Result<Self, Error> {
+        let id = Self(value);
+        id.validate()?;
+        Ok(id)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.0.len() != 36
+            || !self.0.bytes().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            })
+        {
+            return Err(invalid("physical incarnation"));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MediaIncarnation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Exact content identity plus a non-reused physical incarnation. The chunk
 /// manifest is storage metadata, never part of a prompt. MIME, ownership and
 /// evidence source are intentionally not inferred from these fields.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaBlob {
-    incarnation: String,
+    incarnation: MediaIncarnation,
     sha256: String,
     byte_len: u64,
     chunk_sha256: Vec<String>,
@@ -46,7 +90,7 @@ impl MediaBlob {
     /// A trusted backend supplies metadata after verifying the actual bytes.
     /// This constructor checks shape, not ownership or source provenance.
     pub fn from_verified_parts(
-        incarnation: String,
+        incarnation: MediaIncarnation,
         sha256: String,
         byte_len: u64,
         chunk_sha256: Vec<String>,
@@ -67,7 +111,7 @@ impl MediaBlob {
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
-    pub fn incarnation(&self) -> &str {
+    pub fn incarnation(&self) -> &MediaIncarnation {
         &self.incarnation
     }
     pub fn byte_len(&self) -> u64 {
@@ -78,15 +122,8 @@ impl MediaBlob {
     /// Content identity is verified against the actual bytes on ingest; this
     /// method only validates the immutable manifest's shape.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.incarnation.len() != 36
-            || !self.incarnation.bytes().enumerate().all(|(i, b)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-                }
-            })
-            || !canonical_digest(&self.sha256)
+        self.incarnation.validate()?;
+        if !canonical_digest(&self.sha256)
             || self.byte_len == 0
             || self.chunk_sha256.len() as u64
                 != self.byte_len.div_ceil(MEDIA_INTEGRITY_CHUNK as u64)
@@ -114,10 +151,14 @@ impl MediaBlob {
 /// read_range. delete_incarnation is only for a validated catalog GC ticket,
 /// never for ordinary tool/model callers. A backend must not reuse locators,
 /// even if identical bytes are reingested after an uncertain delete ACK.
+/// The caller commits the incarnation as staging *before* ingest. A crash
+/// between durable byte publication and receipt acceptance can thus be
+/// reconciled/deleted by that exact identity without guessing paths or hashes.
 #[async_trait]
 pub trait MediaBlobStore: Send + Sync {
     async fn ingest(
         &self,
+        incarnation: &MediaIncarnation,
         source: MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaBlob, Error>;
@@ -126,5 +167,5 @@ pub trait MediaBlobStore: Send + Sync {
         blob: &MediaBlob,
         range: Range<u64>,
     ) -> Result<MediaByteStream, Error>;
-    async fn delete_incarnation(&self, blob: &MediaBlob) -> Result<(), Error>;
+    async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error>;
 }
