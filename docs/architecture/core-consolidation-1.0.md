@@ -21,3 +21,18 @@ Log and original evidence authoritative. Working context, historical evidence an
 ## C4. Real-task intelligence and productive RSI
 
 Freeze further automatic executable generation investment absent repeated-use benefit and independent truth/effect oracle. Keep registration, verified publication and rollback. Strategy text/Skill, workflow and executable module are alternative representations; choose adequate form based on goals and evidence, not a hard-coded benchmark router. Frozen real codebase revisions (disjoint training/holdouts), complex multisource research/data, operations and vertical workflows; isolated credentials and workspaces. Include multi-file edits, compile/test failure, changed requirements, real Host kill/restart and cross-model continuation. Same model/tools/conditions for paired baseline/candidate; independent oracle plus original trace. Measure correctness, latency, repeated work, calls, interventions, recovery and amortized experience separately. Synthetic seal remains a regression, not broad intelligence proof. Exit: simpler core, no hard invariant regression and meaningful total task friction improvement. No automatic main promotion.
+
+### C2 measured native codec candidate (2026-12-26)
+
+Candidate `main-agent@0.3.10` explicitly selects versioned native Chat Completions, Responses, and Messages adapters. The old frozen resources without a native codec still use their original script. The public execution/dispatch, credential authority and receipt/settlement path are shared. Native request history projection preserves the exact body: independent batches for Chat and Responses; role grouping, system collection and cache markers only after the full Messages projection. The control script retains admission, finish, retries and hosted continuation with a small append-only request shell. Exact source binding prevents mismatched codec/source activation.
+
+Offline loopback comparison (same 24 filler inputs, 7,000 reasoning events at the first and final turn, same provider bodies and exact usage; no paid inference):
+
+| Input | C1 script baseline wall | C2 native wall |
+|---|---:|---:|
+| 569 B, first (14k fixture) | 7.231 s | 2.128 s |
+| 387,178 B, final | 7.261 s | 2.223 s |
+| 569 B, first (28k fixture) | 7.244 s | 2.126 s |
+| 723,202 B, final | 7.510 s | 2.352 s |
+
+52/52 turns completed, each stress turn had one physical request, exact usage, 7,000 ordered reasoning events plus exact text, no residual processes. Maximum RSS of the **whole profiled command** was 506,732 / 526,600 KiB, versus 513,272 / 528,172 KiB baseline; this is not an isolated codec memory claim. An in-process 7,003-frame fixture measured ~5.46 s to 101 ms for reducer + finish only, not end-to-end. All 10 native contract tests (including provider failure/cancellation), 13 Host model program tests, executor/project regression suites and 185/191 runnable Python tests passed locally (6 skipped); fmt, boundaries/lint ratchets, generated preset and public SDK contract passed. Three-platform candidate CI remains a separate gate. This is a deterministic transport and runtime test, not a claim of model intelligence or generalized paid model speedup.
