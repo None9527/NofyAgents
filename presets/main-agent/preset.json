@@ -284,15 +284,15 @@
       },
       "guardrails": {
         "bindings": {},
-        "digest": "050eb2523b55cc258db2eedff62cd44e54ae1538c31e158d1bb77fc6deb814d6",
+        "digest": "d6a26334be2d7c9c0cc00ab4ac322144268d84289492208b0842312ab685b4fa",
         "exports": {
           "floor": "floor",
           "quota": "quota"
         },
         "factories": {
           "floor": "policy.tool_scope",
-          "ledger": "resource.budget",
-          "quota": "governance.budget"
+          "ledger": "resource.budget_window",
+          "quota": "governance.budget_window"
         },
         "name": "main-agent-guardrails",
         "parameters": {
@@ -307,7 +307,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.2.0"
+        "version": "0.2.1"
       },
       "human": {
         "bindings": {},

@@ -181,11 +181,11 @@ class ModuleSyncGateTests(unittest.TestCase):
             json.dumps(
                 {
                     "format": "nofy.preset-registry/v1",
-                    "default": {"id": "main-agent", "version": "0.3.11"},
+                    "default": {"id": "main-agent", "version": "0.3.12"},
                     "presets": [
                         {
                             "id": "main-agent",
-                            "version": "0.3.11",
+                            "version": "0.3.12",
                             "path": "main-agent",
                             "status": "source-template",
                         }

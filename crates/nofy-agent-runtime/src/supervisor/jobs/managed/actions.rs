@@ -459,6 +459,23 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                         lease,
                     )
                     .await?;
+                    // Acceptance of model evidence is not permission to move
+                    // through a distinct root approval. Resuming the whole tree
+                    // here would fence/retire unrelated attached requests before
+                    // their original receipts can be reconciled. Keep the existing
+                    // pause intact; the approval command owns the next execution.
+                    let root = self.store.execution_record(&current.action.run_id).await?
+                        .ok_or_else(|| Error::Checkpoint("model reconciliation root missing".into()))?;
+                    // Approval may be recorded eagerly while its ordered resume
+                    // command is queued behind these reconciliations. Use the
+                    // durable root stop reason, not the mutable undecided row.
+                    if matches!(&root.outcome, Some(RunOutcome::Paused { reason, .. })
+                        if reason.get("kind").and_then(serde_json::Value::as_str) == Some("approval"))
+                    {
+                        return Ok(Err(super::super::replay::cached_outcome(
+                            root, &job.submission, &job.digest,
+                        )?));
+                    }
                     RunInput::resume()
                 }
                 RunCommand::ReconcileRootTool { receipt } => {

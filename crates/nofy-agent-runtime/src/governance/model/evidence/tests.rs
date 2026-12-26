@@ -1875,10 +1875,15 @@ async fn recovery_window_allows_more_than_five_safe_attempts_without_bypassing_h
             Ok(response("eighth attempt"))
         }
     }
-    for (max_calls, delay, expected) in [(8, 1, 8), (6, 1, 6), (8, 20_000, 1)] {
+    for (max_calls, delay, expected, wait_for_capacity) in [
+        (8, 1, 8, false),
+        (6, 1, 6, false),
+        (8, 20_000, 1, false),
+        (8, 1, 1, true),
+    ] {
         let store = Arc::new(InMemoryBudgetStore::default());
         let window = ModelRecoveryWindow {
-            max_elapsed_ms: 10_000,
+            max_elapsed_ms: if wait_for_capacity { 1_000 } else { 10_000 },
             base_delay_ms: 1,
             max_delay_ms: 10,
         };
@@ -1913,12 +1918,33 @@ async fn recovery_window_allows_more_than_five_safe_attempts_without_bypassing_h
         ctx.capabilities
             .insert(GenerationEffectAuthorityBinding(Arc::new(Authority)));
         let model = Gateway(AtomicUsize::new(0), delay);
-        let result = sample_model(&model, request(), &ctx, "episode", true, |_| async {
-            Ok(())
-        })
-        .await;
+        let result = sample_model(&model, request(), &ctx, "episode", true, |event| {
+            let sibling = ctx.clone();
+            async move {
+                if wait_for_capacity && matches!(event, ModelDelta::Status { ref name, .. } if name == "governance_retry") {
+                    let runtime::GroupAdmission::Ready(held) = runtime::reserve(
+                        &sibling, "sibling", "sibling", BudgetCost { tool_calls: 1, ..Default::default() },
+                        BudgetActivity::Operation, false, false,
+                    ).await? else {
+                        panic!("sibling should occupy the released capacity");
+                    };
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+                        runtime::settle(&held, BudgetReceipt {
+                            used: BudgetCost { tool_calls: 1, ..Default::default() }, value: Value::Null,
+                        }).await.unwrap();
+                    });
+                }
+                Ok(())
+            }
+        }).await;
         if expected == 8 {
             assert_eq!(result.unwrap().output, "eighth attempt");
+        } else if wait_for_capacity {
+            assert!(
+                matches!(result, Err(Error::ModelFailure(ref failure)) if failure.code.as_deref() == Some("recovery_window_elapsed")),
+                "{result:?}"
+            );
         } else {
             assert!(matches!(result, Err(Error::GovernancePaused(_))));
         }

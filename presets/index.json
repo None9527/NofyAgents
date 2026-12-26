@@ -2,12 +2,12 @@
   "format": "nofy.preset-registry/v1",
   "default": {
     "id": "main-agent",
-    "version": "0.3.11"
+    "version": "0.3.12"
   },
   "presets": [
     {
       "id": "main-agent",
-      "version": "0.3.11",
+      "version": "0.3.12",
       "path": "main-agent",
       "status": "source-template",
       "description": "Nofy Agent, the single official userland Agent with collaboration, scoped SDK discovery and optional workspace tools."

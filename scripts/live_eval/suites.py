@@ -367,7 +367,7 @@ def _verify_omni_default_model_retry(
     client: NofyHttpClient,
     release: str,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Verify deployed `presets/main-agent` compiled `guardrails.quota` carries default bounded retry policy."""
+    """Verify deployed `presets/main-agent` compiled `guardrails.quota` uses the installed adaptive recovery window without a legacy cap."""
     doc = _inspect_release_bundle_document(client, release)
     retry_cfg: dict[str, Any] | None = None
     for mod in doc.get("modules") or []:
@@ -377,13 +377,13 @@ def _verify_omni_default_model_retry(
         if (
             isinstance(ref, dict)
             and str(ref.get("id") or "") == "guardrails.quota"
-            and str(mod.get("factory") or "") == "governance.budget"
+            and str(mod.get("factory") or "") == "governance.budget_window"
         ):
             cfg = mod.get("config") or {}
-            if isinstance(cfg, dict) and isinstance(cfg.get("retry"), dict):
-                retry_cfg = dict(cfg["retry"])
+            if isinstance(cfg, dict) and "legacy_retry_cap" in cfg:
+                retry_cfg = {"legacy_retry_cap": cfg["legacy_retry_cap"]}
             break
-    expected = {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000}
+    expected = {"legacy_retry_cap": None}
     return retry_cfg == expected, retry_cfg
 
 

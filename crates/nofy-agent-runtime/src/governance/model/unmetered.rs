@@ -238,7 +238,10 @@ where
                                 json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true}),
                             ));
                         }
-                        None => collect(model, request.clone(), &attempt_context, emit).await,
+                        None => match planner.before_fresh_dispatch(attempt).await {
+                            Ok(()) => collect(model, request.clone(), &attempt_context, emit).await,
+                            Err(error) => Err(error),
+                        },
                     };
                     if let Some(dispatch) = &dispatch {
                         let (sent, _) = dispatch.close_attempt()?;

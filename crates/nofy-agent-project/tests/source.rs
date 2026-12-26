@@ -352,12 +352,12 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert_eq!(index["presets"].as_array().unwrap().len(), 1);
     assert_eq!(
         index["default"],
-        json!({"id":"main-agent","version":"0.3.11"})
+        json!({"id":"main-agent","version":"0.3.12"})
     );
     assert!(registry.get("omni", Some("0.1.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.2.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.0"), None).is_err());
-    let canonical = registry.get("main-agent", Some("0.3.11"), None).unwrap();
+    let canonical = registry.get("main-agent", Some("0.3.12"), None).unwrap();
     let declaration = canonical.json(&canonical.declaration).unwrap();
     assert_eq!(
         declaration["system"]["programs"].as_object().unwrap().len(),
@@ -368,7 +368,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "main-agent"
     );
     let mut source = registry
-        .get("main-agent", Some("0.3.11"), Some("assistant"))
+        .get("main-agent", Some("0.3.12"), Some("assistant"))
         .unwrap();
     nofy_agent_project::repository::verify_package_sources(&source).unwrap();
     source.settings_json = Some(
@@ -539,7 +539,7 @@ fn fresh_omni_preset() -> Source {
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("main-agent", Some("0.3.11"), Some("assistant"))
+        .get("main-agent", Some("0.3.12"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {
@@ -938,14 +938,8 @@ fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits()
 
     // 1. Technical transport retries stay bounded, but the default product only meters usage.
     let default_quota = render_quota_config(json!({}));
-    assert_eq!(
-        default_quota["retry"],
-        json!({
-            "max_attempts": 3,
-            "base_delay_ms": 500,
-            "max_delay_ms": 10000
-        })
-    );
+    assert_eq!(default_quota["legacy_retry_cap"], Value::Null);
+    assert!(default_quota.get("legacy_retry_cap").is_some());
     assert_eq!(default_quota["limits"], json!({}));
     let explicit = render_quota_config(json!({
         "budget": {"max_model_calls": 64, "max_tool_calls": 128}
@@ -966,17 +960,13 @@ fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits()
         assert!(!validator.is_valid(&json_source_with_step_limit(key, json!(0))));
     }
 
-    // 2. Partial override (e.g. disabling retry with max_attempts: 1) merges onto defaults.
+    // 2. A partial explicit cap remains explicit; the installed factory resolves defaults.
     let disabled_retry = render_quota_config(json!({
         "model_retry": {"max_attempts": 1}
     }));
     assert_eq!(
-        disabled_retry["retry"],
-        json!({
-            "max_attempts": 1,
-            "base_delay_ms": 500,
-            "max_delay_ms": 10000
-        })
+        disabled_retry["legacy_retry_cap"],
+        json!({"max_attempts": 1})
     );
 
     // 3. Full custom override across allowed governance.budget bounds (0..=60000, 1..=5).
@@ -988,7 +978,7 @@ fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits()
         }
     }));
     assert_eq!(
-        custom_retry["retry"],
+        custom_retry["legacy_retry_cap"],
         json!({
             "max_attempts": 5,
             "base_delay_ms": 0,
@@ -1033,10 +1023,6 @@ fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits()
     let manifest = repository::PackageManifest::from_source(&pkg).unwrap();
     assert_eq!(
         manifest.parameters_schema["properties"]["retry"]["default"],
-        json!({
-            "max_attempts": 3,
-            "base_delay_ms": 500,
-            "max_delay_ms": 10000
-        })
+        Value::Null
     );
 }

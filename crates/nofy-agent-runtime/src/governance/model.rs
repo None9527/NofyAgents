@@ -250,6 +250,27 @@ impl RetryPlanner<'_> {
         }
         Ok(())
     }
+    /// Admission may have waited on recyclable capacity after the earlier
+    /// check. Recheck immediately before fresh IO. A proven unsent candidate
+    /// must settle its own reservation instead of leaving a pending hold.
+    async fn before_fresh_dispatch(&self, attempt: u32) -> Result<(), Error> {
+        if attempt > 0
+            && self.window.is_some()
+            && let Some(deadline) = self.deadline(false).await?
+            && now_ms() >= deadline
+        {
+            return Err(Error::ModelFailure(ModelFailure {
+                category: "transport".into(),
+                message: "model recovery window elapsed before fresh dispatch".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("recovery_window_elapsed".into()),
+                details: json!({"deadline_ms": deadline}),
+            }));
+        }
+        Ok(())
+    }
     async fn planned(
         &self,
         failure: &ModelFailure,
@@ -928,7 +949,12 @@ where
                             failure.strip_runtime_usage_claims();
                             Err(Error::ModelFailure(failure))
                         }
-                        None => collect(model, request.clone(), &attempt_context, &mut emit).await,
+                        None => match planner.before_fresh_dispatch(attempt).await {
+                            Ok(()) => {
+                                collect(model, request.clone(), &attempt_context, &mut emit).await
+                            }
+                            Err(error) => Err(error),
+                        },
                     };
                     // Closing also fences late sends and late usage callbacks on
                     // a canceled attempt. Conservative token reservation and

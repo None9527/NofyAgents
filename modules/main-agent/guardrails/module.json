@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "main-agent-guardrails",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Inherited root tool scope and one shared durable budget ledger.",
   "parameters_schema": {
     "type": "object",
@@ -122,31 +122,34 @@
         "description": "Optional explicit ceilings; keeping the object empty enables metering without fixed business quotas."
       },
       "retry": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "max_attempts": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 5
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "max_attempts": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+              },
+              "base_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 60000
+              },
+              "max_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 60000
+              }
+            }
           },
-          "base_delay_ms": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 60000
-          },
-          "max_delay_ms": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 60000
+          {
+            "type": "null"
           }
-        },
-        "default": {
-          "max_attempts": 3,
-          "base_delay_ms": 500,
-          "max_delay_ms": 10000
-        },
-        "description": "Bounded exponential backoff retry policy for retryable model transport and service errors. Never retries non-retryable errors or exceeds budget ceilings."
+        ],
+        "default": null,
+        "description": "Optional explicit legacy attempt cap; null uses the installed recovery window without a fixed attempt count."
       }
     }
   },
@@ -167,19 +170,19 @@
       "reference": {
         "$module": "ledger"
       },
-      "factory": "resource.budget",
+      "factory": "resource.budget_window",
       "config": {}
     },
     {
       "reference": {
         "$module": "quota"
       },
-      "factory": "governance.budget",
+      "factory": "governance.budget_window",
       "config": {
         "limits": {
           "$parameter": "/budget"
         },
-        "retry": {
+        "legacy_retry_cap": {
           "$parameter": "/retry"
         }
       },

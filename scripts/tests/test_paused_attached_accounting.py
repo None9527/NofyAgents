@@ -85,7 +85,10 @@ class PausedAccounting(unittest.TestCase):
                     chunk = {"id": "controlled-parent", "object": "chat.completion.chunk", "created": 1,
                              "model": "controlled-parent", "choices": [{"index": 0, "delta": item, "finish_reason": reason}]}
                     if reason:
-                        chunk["usage"] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                        # A real completed parent request has an independent positive
+                        # usage receipt. Zero is deliberately not a native accounting
+                        # proof; this fixture isolates two *child* unknown liabilities.
+                        chunk["usage"] = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
                     events.append("data: " + json.dumps(chunk) + "\n\n")
                 response = ("".join(events) + "data: [DONE]\n\n").encode()
                 self.send_response(200)

@@ -865,7 +865,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
         self.assertTrue(conn["allow_insecure_http"])
         # Omitted by default so presets/main-agent preserves strict SSRF default (false).
         self.assertNotIn("allow_private_networks", conn)
-        # Omitted by default so presets/main-agent applies default model_retry (max_attempts=3).
+        # Omitted by default so presets/main-agent applies the installed recovery window by default.
         self.assertNotIn("model_retry", settings)
         self.assertEqual(settings["command_isolation"], "namespace")
         self.assertEqual(settings["workspace_environment"]["executable"], "/usr/bin/python3")
@@ -1043,10 +1043,8 @@ class TestOmniConfigBuilder(unittest.TestCase):
                     },
                     {
                         "reference": {"id": "guardrails.quota", "version": "1"},
-                        "factory": "governance.budget",
-                        "config": {
-                            "retry": {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000}
-                        },
+                        "factory": "governance.budget_window",
+                        "config": {"legacy_retry_cap": None},
                     },
                 ],
             }
@@ -1074,7 +1072,7 @@ class TestOmniConfigBuilder(unittest.TestCase):
             self.assertTrue(floor_ok, floor_detail)
             retry_ok, retry_cfg = _verify_omni_default_model_retry(client, "rel1234567890")
             self.assertTrue(retry_ok, str(retry_cfg))
-            self.assertEqual(retry_cfg, {"max_attempts": 3, "base_delay_ms": 500, "max_delay_ms": 10000})
+            self.assertEqual(retry_cfg, {"legacy_retry_cap": None})
         finally:
             srv.shutdown()
             srv.server_close()

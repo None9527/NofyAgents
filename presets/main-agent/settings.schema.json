@@ -559,31 +559,34 @@
       ]
     },
     "model_retry": {
-      "additionalProperties": false,
-      "default": {
-        "base_delay_ms": 500,
-        "max_attempts": 3,
-        "max_delay_ms": 10000
-      },
-      "description": "Bounded exponential backoff retry policy for retryable model transport/service failures (e.g. response_transport, HTTP 429/5xx). Never retries non-retryable errors or exceeds budget ceilings.",
-      "properties": {
-        "base_delay_ms": {
-          "maximum": 60000,
-          "minimum": 0,
-          "type": "integer"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "base_delay_ms": {
+              "maximum": 60000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_attempts": {
+              "maximum": 5,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_delay_ms": {
+              "maximum": 60000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
         },
-        "max_attempts": {
-          "maximum": 5,
-          "minimum": 1,
-          "type": "integer"
-        },
-        "max_delay_ms": {
-          "maximum": 60000,
-          "minimum": 0,
-          "type": "integer"
+        {
+          "type": "null"
         }
-      },
-      "type": "object"
+      ],
+      "default": null,
+      "description": "Optional explicit legacy attempt cap; null uses the installed recovery window without a fixed attempt count."
     },
     "model_settings": {
       "default": {},

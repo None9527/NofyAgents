@@ -248,13 +248,32 @@ impl ModuleFactory for ConnectedWindowBudgetFactory {
         config: &Value,
         dependencies: &BTreeMap<String, ModuleInstance>,
     ) -> Result<ModuleInstance, Error> {
+        // An omitted/null cap invokes the installed window. A partial explicit
+        // cap retains the old product's defaults without reintroducing them
+        // on the ordinary path.
+        #[derive(Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct LegacyCap {
+            max_attempts: u32,
+            base_delay_ms: u64,
+            max_delay_ms: u64,
+        }
+        impl Default for LegacyCap {
+            fn default() -> Self {
+                Self {
+                    max_attempts: 3,
+                    base_delay_ms: 500,
+                    max_delay_ms: 10_000,
+                }
+            }
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Config {
             #[serde(default)]
             limits: BudgetLimits,
             #[serde(default)]
-            legacy_retry_cap: Option<ModelRetryPolicy>,
+            legacy_retry_cap: Option<LegacyCap>,
         }
         let config: Config = serde_json::from_value(config.clone())
             .map_err(|e| Error::Composition(format!("governance.budget_window: {e}")))?;
@@ -267,7 +286,15 @@ impl ModuleFactory for ConnectedWindowBudgetFactory {
             Error::Composition("windowed budget dependency is not an installed budget".into())
         })?;
         Ok(ModuleInstance::Governance(Arc::new(
-            GovernanceProfile::new_windowed(installed, config.limits, config.legacy_retry_cap)?,
+            GovernanceProfile::new_windowed(
+                installed,
+                config.limits,
+                config.legacy_retry_cap.map(|cap| ModelRetryPolicy {
+                    max_attempts: cap.max_attempts,
+                    base_delay_ms: cap.base_delay_ms,
+                    max_delay_ms: cap.max_delay_ms,
+                }),
+            )?,
         )))
     }
 }
