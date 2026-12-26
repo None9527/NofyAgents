@@ -3,6 +3,7 @@ from collections import Counter
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -30,7 +31,7 @@ class PausedAccounting(unittest.TestCase):
         self.fail(f"Expected {observe.__name__} within {timeout} seconds, got {last!r}")
 
     def test_two_attached_receipts_recover_or_cancel_without_redispatch(self):
-        daemon = ROOT / "target/debug/nofyd"
+        daemon = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/nofyd"
         if not daemon.is_file():
             self.skipTest("build nofyd before running the HTTP integration test")
         replies = json.loads((Path(__file__).parent / "fixtures/attached-model-responses.json").read_text())
@@ -102,7 +103,11 @@ class PausedAccounting(unittest.TestCase):
                 name = "pause-" + uuid4().hex[:8]
                 dep = deploy_main_agent_project(client, project_id=name, system_name=name, model="controlled-parent",
                     workspace_dir=workspace, base_url=f"http://127.0.0.1:{relay.server_port}/v1",
-                    settings_overrides={"max_concurrency": 4})
+                    # This deterministic fixture explicitly declares its simulated
+                    # physical endpoint maxima; a context-window preference is
+                    # not an admission guarantee.
+                    settings_overrides={"max_concurrency": 4, "endpoint_limits": {
+                        "max_input_tokens": 262144, "max_output_tokens": 12288}})
                 run = client.expect_ok(client.session_send({"system": name, "release": dep["release"],
                     "program": "main", "text": "pause accounting"}), "send")["run_id"]
                 def recovery():
