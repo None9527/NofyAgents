@@ -249,6 +249,144 @@ where
         _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => Ok(()),
     }
 }
+/// Classify a validated semantic outcome independently of unresolved usage.
+/// Called only for a closed, completely covered native dispatch. Never
+/// convert absent provider usage to the worst-case reservation or a fake zero.
+fn sealed_unknown_outcome(
+    result: &Result<ModelResponse, Error>,
+    physical: crate::model::physical::UsageSummary,
+) -> Result<Option<CachedModel>, Error> {
+    let partial_usage = (physical.known_requests > 0).then_some(PartialFailureUsage {
+        known: ConfirmedFailureUsage {
+            input_tokens: physical.known_input,
+            output_tokens: physical.known_output,
+            physical_requests: physical.known_requests,
+        },
+        unknown_requests: physical.unknown,
+    });
+    Ok(Some(match result {
+        Ok(response) => {
+            let mut response = response.clone();
+            if !response.info.provider.is_object() {
+                response.info.provider = json!({"native":response.info.provider});
+            }
+            response.info.provider.as_object_mut().ok_or_else(||Error::Checkpoint("invalid physical usage provider metadata".into()))?
+                .insert("_nofy_physical_usage".into(),json!({"known_requests":physical.known_requests,"unknown_requests":physical.unknown,
+                   "receipt_coverage_complete":true,"unsent":physical.unsent,"known_input_tokens":physical.known_input,"known_output_tokens":physical.known_output}));
+            response.input_tokens = physical.known_input;
+            response.output_tokens = physical.known_output;
+            CachedModel::Completed { response }
+        }
+        Err(Error::Cancelled | Error::BudgetExceeded) => CachedModel::Stopped {
+            reason: if matches!(result, Err(Error::BudgetExceeded)) {
+                "budget_exceeded"
+            } else {
+                "cancelled"
+            }
+            .into(),
+            accounting: "deferred_unknown".into(),
+            failure_usage: None,
+            partial_usage,
+        },
+        Err(Error::Checkpoint(_) | Error::GovernancePaused(_)) => return Ok(None),
+        Err(error) => {
+            let mut failure = match error {
+                Error::ModelFailure(failure) => failure.clone(),
+                other => ModelFailure {
+                    category: "adapter".into(),
+                    message: other.to_string(),
+                    status: None,
+                    retryable: false,
+                    retry_after_ms: None,
+                    code: None,
+                    details: Value::Null,
+                },
+            };
+            failure.retryable = false;
+            CachedModel::Failed {
+                failure,
+                retry_at_ms: 0,
+                accounting: "deferred_unknown".into(),
+                failure_usage: None,
+                partial_usage,
+            }
+        }
+    }))
+}
+
+/// Sealed semantic replay cannot yield a fresh retry ticket for the unresolved
+/// original effect. Accounting later updates only the original ledger.
+async fn deliver_sealed_outcome(
+    cached: CachedModel,
+    context: &RunContext,
+    recovery: Option<&ModelRecovery>,
+    operation_id: &str,
+    operation: &str,
+    fingerprint: &str,
+    generation: u32,
+    attempt: u32,
+    metered: bool,
+) -> Result<ModelResponse, Error> {
+    match cached {
+        CachedModel::Completed { mut response } => {
+            if let Some(journal) = recovery {
+                journal
+                    .completed(context, operation_id, fingerprint, generation)
+                    .await?;
+            }
+            if metered {
+                if response.info.provider.is_null() {
+                    response.info.provider = json!({});
+                }
+                if let Some(provider) = response.info.provider.as_object_mut() {
+                    provider.insert("governance".into(),json!({"attempts":attempt+1,"operation_id":operation_id,"user_retry_generation":generation}));
+                }
+            }
+            Ok(response)
+        }
+        CachedModel::Stopped {
+            reason,
+            failure_usage,
+            partial_usage,
+            ..
+        } => {
+            record_discarded_usage(
+                context,
+                (failure_usage, partial_usage),
+                operation_id,
+                operation,
+                attempt,
+                generation,
+                &reason,
+            )
+            .await?;
+            if reason == "budget_exceeded" {
+                Err(Error::BudgetExceeded)
+            } else {
+                Err(Error::Cancelled)
+            }
+        }
+        CachedModel::Failed {
+            failure,
+            failure_usage,
+            partial_usage,
+            ..
+        } => {
+            record_discarded_usage(
+                context,
+                (failure_usage, partial_usage),
+                operation_id,
+                operation,
+                attempt,
+                generation,
+                "failed",
+            )
+            .await?;
+            Err(Error::ModelFailure(failure))
+        }
+    }
+}
+
 /// The shared model operation boundary, also used by compaction. Without an
 /// installed governance profile it retains the existing streaming protocol.
 pub async fn sample_model<F, Fut>(
@@ -315,6 +453,41 @@ where
             unbounded_tokens,
         )
         .await?;
+        if let Some(journal) = evidence.physical_journal()? {
+            if let Some(sealed) = journal.sealed_outcome().await? {
+                let recovery = recovery
+                    .as_ref()
+                    .ok_or_else(|| Error::Checkpoint("sealed model recovery missing".into()))?;
+                let store = control.entries.first().ok_or_else(|| {
+                    Error::Composition("sealed model accounting authority missing".into())
+                })?;
+                let source = context
+                    .capabilities
+                    .get::<crate::model::physical::ReceiptAuthorityBinding>();
+                let ticket = journal.ticket();
+                retired::settle_retired_for_recovery(
+                    recovery,
+                    ticket,
+                    Some(store.store.as_ref()),
+                    source.as_ref().map(|s| s.0.as_ref()),
+                )
+                .await?;
+                let cached =
+                    serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
+                return deliver_sealed_outcome(
+                    cached,
+                    context,
+                    Some(recovery),
+                    operation_id,
+                    &operation,
+                    &fingerprint,
+                    generation,
+                    attempt,
+                    true,
+                )
+                .await;
+            }
+        }
         if model.supports_deferred_accounting() {
             if let Some((original, receipts)) = evidence.orphaned.take() {
                 let journal = evidence
@@ -703,6 +876,57 @@ where
                             "transport_failure":{"category":failure.category,"code":failure.code,"status":failure.status},
                             "physical_receipts":physical_receipts
                         })));
+                    }
+                    if model.supports_deferred_accounting()
+                        && transport.is_some_and(|(sent, _)| {
+                            sent > 0 && (!coverage_complete || physical.unknown > 0)
+                        })
+                    {
+                        if !coverage_complete || !runtime::supports_deferral(&held) {
+                            return Err(Error::GovernancePaused(
+                                json!({"kind":"budget_uncertain","operation_id":operation,
+                                "accounting_deferred":false,"physical_receipts":physical_receipts}),
+                            ));
+                        }
+                        let journal = evidence.physical_journal()?.ok_or_else(|| {
+                            Error::Checkpoint("native physical journal missing".into())
+                        })?;
+                        let sent = transport.map(|(sent, _)| sent).unwrap_or(0);
+                        let semantic = sealed_unknown_outcome(&result, physical)?;
+                        let sealed = semantic
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()
+                            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                        let reservations = held
+                            .iter()
+                            .map(|item| item.reservation.clone())
+                            .collect::<Vec<_>>();
+                        let proof = journal
+                            .prepare_semantic_deferral(
+                                &reservations,
+                                sent,
+                                &physical_receipts,
+                                false,
+                                sealed,
+                            )
+                            .await?;
+                        runtime::defer_model_accounting(&held, &proof).await?;
+                        if let Some(cached) = semantic {
+                            return deliver_sealed_outcome(
+                                cached,
+                                context,
+                                recovery.as_deref(),
+                                operation_id,
+                                &operation,
+                                &fingerprint,
+                                generation,
+                                attempt,
+                                true,
+                            )
+                            .await;
+                        }
+                        return result;
                     }
                     let unsent = result.is_err()
                         && transport.is_some_and(|(sent, _)| {

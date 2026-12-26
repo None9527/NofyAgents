@@ -465,3 +465,14 @@ Context 2.1 的 GC 必须补充一个端到端竞态：物理 generation 1 删�
 generation 1 的迟到重试删除不能误删除 generation 2。先核对 C3 已有 fence 是否可用；
 外部对象存储必须用不复用物理 locator 或带 incarnation / generation 的条件删除，不能仅靠
 事务外 metadata recheck 或内容 hash。防止 GC 的 lease/hold 与授权访问的能力严格独立。
+
+
+### M2：已确认语义结果与未确认原始账务分离
+
+Native V2 完整物理 claim 覆盖且仍有 unknown usage 时，成功、停止、非 retryable failure
+的真实语义结果封存在同一物理退役 intent（不创建第二个私有 Main Agent 账本），禁止 successor。
+结果回放直接使用已封存 outcome；原账保持真实 unknown、worst-case reserve，释放本地并发；
+模型返回的 token 数仅列已确认部分，明确 coverage 和 unknown_requests，不把预留金额伪造为实耗。
+晚到的原始权威回执仅更新原账实际 usage，不能覆盖封存结果或生成新 retry ticket。
+取消不等待账务完成，不重放外部请求。无完整物理覆盖的 V2 情况保守暂停，不假造支出。
+原已提供 retryable failure 的 successor 路径不变，V1 冻结。普通已分类成功不增加写入路径。

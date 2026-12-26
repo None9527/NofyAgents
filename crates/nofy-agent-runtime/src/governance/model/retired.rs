@@ -64,7 +64,10 @@ pub(super) fn accounting_receipt(
         failure_usage: usage,
         partial_usage: None,
     };
-    let mut value = serde_json::to_value(outcome).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    let mut value = match &intent.sealed_outcome {
+        Some(sealed) => sealed.clone(),
+        None => serde_json::to_value(outcome).map_err(|e| Error::Checkpoint(e.to_string()))?,
+    };
     if !intent.unmetered {
         let fields = value
             .as_object_mut()
@@ -116,7 +119,7 @@ where
     settle_retired_for_recovery(
         &recovery,
         ticket,
-        authority_store.as_ref(),
+        Some(authority_store.as_ref()),
         receipt_authority,
     )
     .await
@@ -124,7 +127,7 @@ where
 pub(super) async fn settle_retired_for_recovery(
     recovery: &ModelRecovery,
     ticket: &ModelReconciliationTicket,
-    store: &dyn BudgetStore,
+    store: Option<&dyn BudgetStore>,
     authority: Option<&dyn ReceiptAuthority>,
 ) -> Result<RetiredModelAccounting, Error> {
     let journal = recovery.physical_journal(ticket.clone())?;
@@ -180,6 +183,8 @@ pub(super) async fn settle_retired_for_recovery(
         })
         .collect::<Vec<_>>();
     if !intent.unmetered {
+        let store = store
+            .ok_or_else(|| Error::Composition("original native budget authority missing".into()))?;
         if !store.supports_model_deferral()
             || intent
                 .store_identity
@@ -227,6 +232,8 @@ pub(super) async fn settle_retired_for_recovery(
             ));
         }
     } else {
+        let store = store
+            .ok_or_else(|| Error::Composition("original native budget authority missing".into()))?;
         let summaries = store.settle_group(&reservations, receipt).await?;
         if summaries.len() != reservations.len()
             || summaries

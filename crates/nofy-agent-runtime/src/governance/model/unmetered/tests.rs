@@ -388,7 +388,7 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
     let settlement = super::super::retired::settle_retired_for_recovery(
         &journal,
         &pending[0].ticket,
-        &untouched,
+        Some(&untouched),
         None,
     )
     .await
@@ -409,5 +409,120 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
         "winner"
     );
     assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    assert!(journal.model_targets().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unmetered_completed_semantic_is_replayable_before_actual_usage() {
+    use crate::model::{
+        ModelDispatch,
+        physical::{
+            AuthoritativeOutcome, AuthoritativeReceipt, PhysicalObservation, PhysicalRequest,
+            ReceiptAuthority, ReceiptAuthorityBinding,
+        },
+    };
+    use std::sync::atomic::AtomicBool;
+    struct Authority(AtomicBool);
+    #[async_trait::async_trait]
+    impl ReceiptAuthority for Authority {
+        fn identity_for_route(&self, route: &str) -> Option<String> {
+            (route == "a".repeat(64)).then(|| "b".repeat(64))
+        }
+        async fn lookup(
+            &self,
+            request: &PhysicalRequest,
+        ) -> Result<Option<AuthoritativeReceipt>, Error> {
+            Ok(self.0.load(Ordering::SeqCst).then(|| AuthoritativeReceipt {
+                request: request.clone(),
+                authority: "b".repeat(64),
+                receipt_id: "c".repeat(64),
+                outcome: AuthoritativeOutcome::Usage {
+                    input_tokens: 4,
+                    output_tokens: 2,
+                },
+            }))
+        }
+    }
+    struct Unknown(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for Unknown {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let call = ctx
+                .capabilities
+                .get::<ModelDispatch>()
+                .unwrap()
+                .before_physical_send("a".repeat(64), "d".repeat(64))
+                .await?;
+            call.observe(PhysicalObservation::CompletedWithoutUsage)
+                .await?;
+            Ok(response("sealed semantic"))
+        }
+    }
+    let (mut ctx, journal, _) = setup();
+    let source = Arc::new(Authority(AtomicBool::new(false)));
+    ctx.capabilities
+        .insert(ReceiptAuthorityBinding(source.clone()));
+    let model = Unknown(AtomicUsize::new(0));
+    let req = ModelRequest {
+        messages: vec![],
+        tools: vec![],
+        settings: Value::Null,
+    };
+    for _ in 0..2 {
+        let answer = sample_model(
+            &model,
+            req.clone(),
+            &ctx,
+            "unmetered-seal",
+            true,
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.output, "sealed semantic");
+        assert_eq!(
+            answer.info.provider["_nofy_physical_usage"]["unknown_requests"],
+            json!(1)
+        );
+        assert_eq!((answer.input_tokens, answer.output_tokens), (0, 0));
+    }
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    let pending = journal.model_targets().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    source.0.store(true, Ordering::SeqCst);
+    let settled = super::super::retired::settle_retired_for_recovery(
+        &journal,
+        &pending[0].ticket,
+        None,
+        Some(source.as_ref()),
+    )
+    .await
+    .unwrap();
+    assert!(settled.settled);
+    assert_eq!(
+        (settled.known_input_tokens, settled.known_output_tokens),
+        (4, 2)
+    );
+    assert_eq!(
+        sample_model(&model, req, &ctx, "unmetered-seal", true, |_| async {
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .output,
+        "sealed semantic"
+    );
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
     assert!(journal.model_targets().await.unwrap().is_empty());
 }

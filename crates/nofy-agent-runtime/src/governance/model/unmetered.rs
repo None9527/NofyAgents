@@ -45,6 +45,34 @@ where
             journal.evidence_ticket(context, operation, &fingerprint, generation, attempt)?;
         let durable = journal.physical_journal(ticket.clone())?;
         let successor = durable.deferred_successor().await?;
+        let operation_key = serde_json::to_string(&(operation, attempt, generation))
+            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+        if let Some(sealed) = durable.sealed_outcome().await? {
+            let source = context
+                .capabilities
+                .get::<crate::model::physical::ReceiptAuthorityBinding>();
+            retired::settle_retired_for_recovery(
+                &journal,
+                &ticket,
+                None,
+                source.as_ref().map(|s| s.0.as_ref()),
+            )
+            .await?;
+            let cached =
+                serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
+            return deliver_sealed_outcome(
+                cached,
+                context,
+                Some(&journal),
+                operation,
+                &operation_key,
+                &fingerprint,
+                generation,
+                attempt,
+                false,
+            )
+            .await;
+        }
         let target = ModelReconciliationTarget {
             ticket: ticket.clone(),
             reserved: BudgetCost::default(),
@@ -210,6 +238,38 @@ where
                                 "unmetered":true,"accounting_deferred":true,
                                 "effect_regeneration_proven":retired.regeneration_authorized().await?,"physical_receipts":receipts}),
                                 ));
+                            }
+                            if sent > 0 && (receipts.len() as u64 != sent || physical.unknown > 0) {
+                                if receipts.len() as u64 != sent {
+                                    return Err(Error::GovernancePaused(
+                                        json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true,"accounting_deferred":false,"physical_receipts":receipts}),
+                                    ));
+                                }
+                                let retired = journal.physical_journal(ticket.clone())?;
+                                let semantic = sealed_unknown_outcome(&result, physical)?;
+                                let sealed = semantic
+                                    .as_ref()
+                                    .map(serde_json::to_value)
+                                    .transpose()
+                                    .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                                retired
+                                    .prepare_semantic_deferral(&[], sent, &receipts, true, sealed)
+                                    .await?;
+                                if let Some(cached) = semantic {
+                                    return deliver_sealed_outcome(
+                                        cached,
+                                        context,
+                                        Some(&journal),
+                                        operation,
+                                        &operation_key,
+                                        &fingerprint,
+                                        generation,
+                                        attempt,
+                                        false,
+                                    )
+                                    .await;
+                                }
+                                return result;
                             }
                         }
                     }

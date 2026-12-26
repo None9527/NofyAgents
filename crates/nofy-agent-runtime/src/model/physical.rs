@@ -281,6 +281,10 @@ struct DeferralIntent {
     generation_only: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     successor: Option<SuccessorPermit>,
+    /// Validated semantic completion/failure/cancellation, independent of
+    /// unresolved original billing. Never replaced by late accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed_outcome: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unmetered: bool,
 }
@@ -310,6 +314,13 @@ impl DeferralIntent {
                 ticket.attempt.checked_add(1) != Some(next.attempt)
                     || next.attempt >= 5
                     || !self.regeneration_authorized()
+            })
+            || self.sealed_outcome.as_ref().is_some_and(|value| {
+                self.successor.is_some()
+                    || !matches!(
+                        value.get("outcome").and_then(serde_json::Value::as_str),
+                        Some("completed" | "failed" | "stopped")
+                    )
             })
             || summarize(&self.original_receipts)?.unknown == 0
         {
@@ -373,6 +384,7 @@ pub(crate) struct RetiredAccountingIntent {
     pub proof: ModelDeferral,
     pub floors: Vec<(BudgetScope, BudgetRequest)>,
     pub successor: Option<SuccessorPermit>,
+    pub sealed_outcome: Option<serde_json::Value>,
     pub unmetered: bool,
     pub store_identity: Option<String>,
 }
@@ -414,6 +426,10 @@ impl Journal {
             key,
             ticket,
         })
+    }
+
+    pub(crate) fn ticket(&self) -> &ModelReconciliationTicket {
+        &self.ticket
     }
 
     async fn load(&self) -> Result<(Option<u64>, JournalState), Error> {
@@ -836,6 +852,7 @@ impl Journal {
             false,
             successor,
             false,
+            None,
         )
         .await
     }
@@ -852,6 +869,7 @@ impl Journal {
             true,
             successor,
             false,
+            None,
         )
         .await
     }
@@ -868,6 +886,30 @@ impl Journal {
             admission.unmetered,
             successor,
             true,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_semantic_deferral(
+        &self,
+        reservations: &[BudgetReservation],
+        local_dispatch_count: u64,
+        receipts: &[PhysicalReceipt],
+        unmetered: bool,
+        sealed_outcome: Option<serde_json::Value>,
+    ) -> Result<ModelDeferral, Error> {
+        self.prepare_deferral_kind(
+            reservations
+                .iter()
+                .map(|r| (r.scope().clone(), r.request().clone()))
+                .collect(),
+            local_dispatch_count,
+            receipts,
+            unmetered,
+            None,
+            false,
+            sealed_outcome,
         )
         .await
     }
@@ -880,12 +922,14 @@ impl Journal {
         unmetered: bool,
         successor: Option<SuccessorPermit>,
         orphaned: bool,
+        sealed_outcome: Option<serde_json::Value>,
     ) -> Result<ModelDeferral, Error> {
         let (revision, mut state) = self.load().await?;
         if let Some(intent) = &state.deferral {
             if intent.floors != floors
                 || intent.local_dispatch_count != local_dispatch_count
                 || intent.unmetered != unmetered
+                || intent.sealed_outcome != sealed_outcome
             {
                 return Err(error("model deferral replay changed original admission"));
             }
@@ -914,10 +958,11 @@ impl Journal {
             local_dispatch_count,
             generation_only: state.generation_only.clone(),
             successor: None,
+            sealed_outcome,
             unmetered,
         };
         intent.check_current(&state.requests)?;
-        if intent.regeneration_authorized() {
+        if intent.sealed_outcome.is_none() && intent.regeneration_authorized() {
             intent.successor = successor;
         }
         let proof = intent.proof(&self.ticket)?;
@@ -961,11 +1006,17 @@ impl Journal {
                     proof: intent.proof(&self.ticket)?,
                     floors: intent.floors.clone(),
                     successor: intent.successor,
+                    sealed_outcome: intent.sealed_outcome.clone(),
                     unmetered: intent.unmetered,
                     store_identity: intent.store_identity.clone(),
                 })
             })
             .transpose()
+    }
+
+    pub(crate) async fn sealed_outcome(&self) -> Result<Option<serde_json::Value>, Error> {
+        let (_, state) = self.load().await?;
+        Ok(state.deferral.and_then(|intent| intent.sealed_outcome))
     }
 
     pub(crate) async fn deferred_successor(&self) -> Result<Option<SuccessorPermit>, Error> {
@@ -990,16 +1041,27 @@ impl Journal {
             // Legacy SDK adapters using before_send have no physical proof.
             return Ok(());
         }
-        if state.deferral.is_some()
-            && settlement
+        if let Some(intent) = &state.deferral {
+            if let Some(sealed) = &intent.sealed_outcome {
+                let mut semantic = settlement.value.clone();
+                let fields = semantic
+                    .as_object_mut()
+                    .ok_or_else(|| error("sealed settlement is not an outcome"))?;
+                fields.remove("physical_receipts");
+                fields.remove("transport_dispatches");
+                if &semantic != sealed {
+                    return Err(error("late accounting changed sealed model outcome"));
+                }
+            } else if settlement
                 .value
                 .get("outcome")
                 .and_then(serde_json::Value::as_str)
                 != Some("failed")
-        {
-            return Err(error(
-                "deferred attempt may settle only as a retired failure",
-            ));
+            {
+                return Err(error(
+                    "deferred attempt may settle only as its sealed outcome or retired failure",
+                ));
+            }
         }
         if let Some(old) = &state.settlement {
             if old == &settlement {

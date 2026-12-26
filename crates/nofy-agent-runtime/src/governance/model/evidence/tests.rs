@@ -1366,7 +1366,7 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         let settled = super::super::retired::settle_retired_for_recovery(
             &journal,
             &pending.ticket,
-            store.as_ref(),
+            Some(store.as_ref()),
             None,
         )
         .await
@@ -1383,7 +1383,7 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         let again = super::super::retired::settle_retired_for_recovery(
             &journal,
             &pending.ticket,
-            store.as_ref(),
+            Some(store.as_ref()),
             None,
         )
         .await
@@ -1627,5 +1627,184 @@ async fn orphaned_physical_claim_recovers_only_under_new_same_scope_fence() {
                 .is_err()
         );
         reopened.release_lease(&fresh).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sealed_semantic_outcome_keeps_unknown_billing_until_original_authority_settles() {
+    use crate::model::{
+        ModelDispatch, ModelRequestBound,
+        physical::{
+            AuthoritativeOutcome, AuthoritativeReceipt, PhysicalObservation, PhysicalRequest,
+            ReceiptAuthority, ReceiptAuthorityBinding,
+        },
+    };
+    use std::sync::atomic::AtomicBool;
+    struct Authority(AtomicBool);
+    #[async_trait::async_trait]
+    impl ReceiptAuthority for Authority {
+        fn identity_for_route(&self, route: &str) -> Option<String> {
+            (route == "a".repeat(64)).then(|| "b".repeat(64))
+        }
+        async fn lookup(
+            &self,
+            request: &PhysicalRequest,
+        ) -> Result<Option<AuthoritativeReceipt>, Error> {
+            Ok(self.0.load(Ordering::SeqCst).then(|| AuthoritativeReceipt {
+                request: request.clone(),
+                authority: "b".repeat(64),
+                receipt_id: "c".repeat(64),
+                outcome: AuthoritativeOutcome::Usage {
+                    input_tokens: 4,
+                    output_tokens: 2,
+                },
+            }))
+        }
+    }
+    struct Unknown {
+        mode: u8,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Model for Unknown {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let call = ctx
+                .capabilities
+                .get::<ModelDispatch>()
+                .unwrap()
+                .before_physical_send("a".repeat(64), "d".repeat(64))
+                .await?;
+            match self.mode {
+                0 => {
+                    call.observe(PhysicalObservation::CompletedWithoutUsage)
+                        .await?;
+                    Ok(response("confirmed semantic answer"))
+                }
+                1 => {
+                    call.observe(PhysicalObservation::HttpStatus { status: 401 })
+                        .await?;
+                    Err(Error::ModelFailure(ModelFailure {
+                        category: "auth".into(),
+                        message: "provider rejected request".into(),
+                        status: Some(401),
+                        retryable: false,
+                        retry_after_ms: None,
+                        code: None,
+                        details: Value::Null,
+                    }))
+                }
+                _ => {
+                    ctx.cancel.cancel();
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+    fn check(mode: u8, result: Result<ModelResponse, Error>) {
+        match mode {
+            0 => {
+                let result = result.unwrap();
+                assert_eq!(result.output, "confirmed semantic answer");
+                assert_eq!((result.input_tokens, result.output_tokens), (0, 0));
+                assert_eq!(
+                    result.info.provider["_nofy_physical_usage"]["unknown_requests"],
+                    json!(1)
+                );
+            }
+            1 => assert!(
+                matches!(result,Err(Error::ModelFailure(failure)) if failure.status==Some(401))
+            ),
+            _ => assert!(matches!(result, Err(Error::Cancelled))),
+        }
+    }
+    for mode in [0, 1, 2] {
+        let (mut ctx, journal, store, scope, _, _guard) = setup().await;
+        let authority = Arc::new(Authority(AtomicBool::new(false)));
+        ctx.capabilities
+            .insert(ReceiptAuthorityBinding(authority.clone()));
+        let model = Unknown {
+            mode,
+            calls: AtomicUsize::new(0),
+        };
+        check(
+            mode,
+            sample_model(&model, request(), &ctx, "sealed", true, |_| async {
+                Ok(())
+            })
+            .await,
+        );
+        ctx.cancel = tokio_util::sync::CancellationToken::new();
+        let original = journal.model_targets().await.unwrap().remove(0);
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(ledger.used.model_calls, 0);
+        assert_eq!(
+            (ledger.active_operations, ledger.reserved.model_calls),
+            (0, 1)
+        );
+        assert_eq!(ledger.used.input_tokens, 0);
+        check(
+            mode,
+            sample_model(&model, request(), &ctx, "sealed", true, |_| async {
+                Ok(())
+            })
+            .await,
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert!(journal.failure_ticket().await.unwrap().is_none());
+        authority.0.store(true, Ordering::SeqCst);
+        let settled = super::super::retired::settle_retired_for_recovery(
+            &journal,
+            &original.ticket,
+            Some(store.as_ref()),
+            Some(authority.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert!(settled.settled);
+        assert_eq!(
+            (settled.known_input_tokens, settled.known_output_tokens),
+            (4, 2)
+        );
+        check(
+            mode,
+            sample_model(&model, request(), &ctx, "sealed", true, |_| async {
+                Ok(())
+            })
+            .await,
+        );
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ledger.used.model_calls,
+                ledger.used.input_tokens,
+                ledger.used.output_tokens
+            ),
+            (1, 4, 2)
+        );
+        assert_eq!(ledger.reserved, BudgetCost::default());
+        assert!(journal.model_targets().await.unwrap().is_empty());
     }
 }
