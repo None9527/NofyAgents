@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
+import sqlite3
 import time
 from live_eval.capability_evolution import BASE_PROMPT, exact_response, load_rsi, publish_doc
 from live_eval.client import NofyHttpClient
@@ -25,6 +26,8 @@ def main():
     p.add_argument("--history-turns",type=int,default=12)
     p.add_argument("--history-bytes",type=int,default=14000)
     p.add_argument("--timeout-ms",type=int,default=120000)
+    p.add_argument("--checkpoint-profile",action="store_true",help="Report aggregate physical checkpoint rows and sizes, not content.")
+    p.add_argument("--restart-after",type=int,default=None,help="Hard restart the isolated fixture after this completed turn.")
     a=p.parse_args()
     observations=[]
     errors=[]
@@ -90,6 +93,11 @@ def main():
             row={"turn":i,"stress":prompt.startswith("PROFILE_STRESS"),"status":result["status"],"timeout":timed_out,
                  "wall_s":round(elapsed,3),"physical":len(calls),"events":dict(counts),"usage":[[u["input_tokens"],u["output_tokens"]] for u in usage],
                  "provider":calls,"error":str(result.get("error"))[:300],"ledger_used": (ledger or {}).get("used")}
+            if a.checkpoint_profile:
+                db=host.state_dir/"runtime.sqlite"
+                with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as conn:
+                    groups=conn.execute("""SELECT CASE WHEN key LIKE 'history-segment-v1:%' THEN 'segment' WHEN key LIKE 'context-source-v1:%' THEN 'archive' WHEN json_extract(payload,'$.version')=2 THEN 'segmented_root' ELSE 'legacy_root' END AS shape,count(*),sum(length(CAST(payload AS BLOB))),max(length(CAST(payload AS BLOB))) FROM agent_runtime_checkpoints GROUP BY shape""").fetchall()
+                row["checkpoint_io"]={kind:{"rows":n,"bytes":total,"max_row_bytes":maximum} for kind,n,total,maximum in groups}
             print(json.dumps(row),flush=True)
             assert not errors,errors
             if not row["stress"]:assert not timed_out and result["status"]=="completed"
@@ -104,6 +112,9 @@ def main():
                 assert max(i for i,k in enumerate(types) if k=="model_delta")<types.index("model_usage")<types.index("model_completed")<types.index("terminated")
                 assert row["usage"]==[[calls[0]["bytes"]//4,a.frames+1]],row
             if result["status"]!="completed":break
+            if a.restart_after==i:
+                c=NofyHttpClient(host.restart(hard_kill=True),host.token,scrubber=scrub)
+                print("hard_restart_after_turn",i,flush=True)
     finally:
         print("cleanup",host.cleanup(),flush=True)
         provider.shutdown();provider.server_close()

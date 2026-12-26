@@ -53,25 +53,35 @@ pub fn closed_groups(messages: &[Message]) -> bool {
 
 /// Project only previously model-visible material. The full TypedToolOutput
 /// value can contain business fields deliberately omitted from model_output.
-fn visible_tool_content(content: &serde_json::Value) -> Option<serde_json::Value> {
-    use serde_json::{Value, json};
-    let Some(map) = content.as_object() else {
-        return Some(content.clone());
-    };
+fn tool_projection_blocks(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> (bool, Option<&Vec<serde_json::Value>>) {
+    use serde_json::Value;
     let typed = map.len() == 3
         && map.get("tool_id").is_some_and(Value::is_string)
         && map.contains_key("value")
         && map.get("model_output").is_some_and(Value::is_array);
     let blocks = if typed {
-        map["model_output"].as_array()
+        map.get("model_output").and_then(Value::as_array)
     } else {
         map.get("content").and_then(Value::as_array)
     };
+    (typed, blocks)
+}
+
+fn blocks_are_projectable(blocks: &[serde_json::Value]) -> bool {
+    blocks
+        .iter()
+        .all(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+}
+fn visible_tool_content(content: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let Some(map) = content.as_object() else {
+        return Some(content.clone());
+    };
+    let (typed, blocks) = tool_projection_blocks(map);
     if let Some(blocks) = blocks.filter(|blocks| !blocks.is_empty()) {
-        if blocks
-            .iter()
-            .any(|block| block.get("type").and_then(Value::as_str) != Some("text"))
-        {
+        if !blocks_are_projectable(blocks) {
             return None;
         }
         return Some(if typed {
@@ -117,10 +127,14 @@ pub(crate) fn visible_epoch_tool(message: &Message) -> Option<Message> {
 }
 
 fn valid_replacement(source: &[Message], summary: &Message) -> bool {
-    if !source
-        .iter()
-        .all(|message| visible_source_message(message).is_some())
-    {
+    if !source.iter().all(|message| match message {
+        Message::Assistant { .. } => true,
+        Message::Tool { content, .. } => content
+            .as_object()
+            .and_then(|map| tool_projection_blocks(map).1)
+            .is_none_or(|blocks| blocks_are_projectable(blocks)),
+        _ => false,
+    }) {
         return false;
     }
     match (source, summary) {
@@ -284,6 +298,20 @@ impl ActiveContextProjection {
     }
 
     pub(super) fn validate(&self, state: &RunState) -> Result<(), Error> {
+        self.validate_shape(state)?;
+        let source = state
+            .messages
+            .get(self.start..self.end)
+            .ok_or_else(|| invalid("saved source range out of bounds"))?;
+        if system::content_digest(&source)? != self.source_digest {
+            return Err(invalid("saved projection source or summary changed"));
+        }
+        Ok(())
+    }
+
+    // Only storage restoration may use the shape check after verifying the
+    // exact source digest on the restored immutable companion.
+    pub(super) fn validate_shape(&self, state: &RunState) -> Result<(), Error> {
         let source = state
             .messages
             .get(self.start..self.end)
@@ -311,7 +339,6 @@ impl ActiveContextProjection {
                 .input_start_index
                 .is_some_and(|current| (self.start..self.end).contains(&current))
             || !valid_replacement(source, &self.summary)
-            || system::content_digest(&source)? != self.source_digest
         {
             return Err(invalid("saved projection source or summary changed"));
         }

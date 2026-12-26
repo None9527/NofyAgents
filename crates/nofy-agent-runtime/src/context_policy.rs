@@ -15,6 +15,8 @@ pub use scope::{
     HistoricalContextScope, HistoricalScopeSpan, historical_scope_original,
     historical_scope_source, historical_scope_spans,
 };
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) mod history_segments;
 #[cfg(any(feature = "sqlite", feature = "network-storage", test))]
 pub(crate) mod storage;
 

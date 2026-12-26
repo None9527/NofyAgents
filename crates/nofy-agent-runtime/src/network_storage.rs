@@ -567,18 +567,63 @@ impl NetworkRuntimeCore {
         key: &str,
         locked: bool,
     ) -> Result<Option<Checkpoint>, Error> {
-        use crate::context_policy::storage;
-        let Some(mut checkpoint) = self.load_checkpoint_raw(tx, key, locked).await? else {
+        use crate::context_policy::{history_segments, storage};
+        let Some((revision, payload)) = self.load_checkpoint_payload(tx, key, locked).await? else {
             return Ok(None);
         };
+        let root = history_segments::Root::parse(&payload)?;
+        if i64::try_from(root.checkpoint.revision).ok() != Some(revision)
+            || (revision == 0
+                && (root.checkpoint.version != 1
+                    || root.checkpoint.state.has_pending_work()
+                    || root.checkpoint.state.execution_run_id.is_some()
+                    || root.checkpoint.state.input_progress.initial.is_some()))
+        {
+            return Err(invalid("checkpoint key or revision metadata mismatch"));
+        }
+        if let Some(head) = root.history_head.clone() {
+            let prefix = self
+                .load_history_prefix(tx, key, &root.checkpoint.composition, head, locked)
+                .await?;
+            return Ok(Some(root.restore(prefix)?));
+        }
+        let mut checkpoint = root.checkpoint;
+        let mut proofs = Vec::new();
         for (source, archive_key) in storage::sources(key, &checkpoint)? {
             let archive = self
                 .load_checkpoint_raw(tx, &archive_key, locked)
                 .await?
                 .ok_or_else(|| invalid("context source archive missing"))?;
-            storage::restore_source(key, &mut checkpoint, &source, archive)?;
+            proofs.push(storage::restore_source(
+                key,
+                &mut checkpoint,
+                &source,
+                archive,
+            )?);
         }
-        Ok(Some(storage::finish_restore(checkpoint)?))
+        Ok(Some(storage::finish_restore(checkpoint, proofs)?))
+    }
+
+    async fn load_history_prefix(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        composition: &str,
+        head: crate::context_policy::history_segments::Head,
+        locked: bool,
+    ) -> Result<crate::context_policy::history_segments::VerifiedPrefix, Error> {
+        use crate::context_policy::history_segments::Chain;
+        let mut chain = Chain::new(head);
+        while let Some(next) = chain.next() {
+            let (revision, payload) = self
+                .load_checkpoint_payload(tx, &next.key(key, composition), locked)
+                .await?
+                .ok_or_else(|| invalid("history segment missing"))?;
+            let revision =
+                u64::try_from(revision).map_err(|_| invalid("history segment revision changed"))?;
+            chain.accept(key, composition, revision, &payload)?;
+        }
+        chain.finish()
     }
 
     async fn load_checkpoint_raw(
@@ -587,6 +632,30 @@ impl NetworkRuntimeCore {
         key: &str,
         locked: bool,
     ) -> Result<Option<Checkpoint>, Error> {
+        self.load_checkpoint_payload(tx, key, locked)
+            .await?
+            .map(|(revision, payload)| {
+                let cp: Checkpoint = decode(&payload)?;
+                if i64::try_from(cp.revision).ok() != Some(revision)
+                    || (revision == 0
+                        && (cp.version != 1
+                            || cp.state.has_pending_work()
+                            || cp.state.execution_run_id.is_some()
+                            || cp.state.input_progress.initial.is_some()))
+                {
+                    return Err(invalid("checkpoint key or revision metadata mismatch"));
+                }
+                Ok(cp)
+            })
+            .transpose()
+    }
+
+    async fn load_checkpoint_payload(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        locked: bool,
+    ) -> Result<Option<(i64, String)>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
                 "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE"
@@ -610,19 +679,10 @@ impl NetworkRuntimeCore {
             let original: String = row.try_get("original_key").map_err(db_error)?;
             let revision: i64 = row.try_get("revision").map_err(db_error)?;
             let payload: String = row.try_get("payload").map_err(db_error)?;
-            let cp: Checkpoint = decode(&payload)?;
-            if original != key
-                || revision < 0
-                || i64::try_from(cp.revision).ok() != Some(revision)
-                || (revision == 0
-                    && (cp.version != 1
-                        || cp.state.has_pending_work()
-                        || cp.state.execution_run_id.is_some()
-                        || cp.state.input_progress.initial.is_some()))
-            {
+            if original != key || revision < 0 {
                 return Err(invalid("checkpoint key or revision metadata mismatch"));
             }
-            Ok(cp)
+            Ok((revision, payload))
         })
         .transpose()
     }
@@ -634,17 +694,84 @@ impl NetworkRuntimeCore {
         expected: Option<u64>,
         cp: Checkpoint,
     ) -> Result<(), Error> {
-        use crate::context_policy::storage;
-        let (encoded, archives) = storage::pack(key, cp)?;
-        for (archive_key, archive) in archives {
-            if let Some(existing) = self.load_checkpoint_raw(tx, &archive_key, true).await? {
-                storage::verify_immutable(&existing, &archive)?;
+        use crate::context_policy::{history_segments, storage};
+        let prior = if expected.is_some() {
+            if let Some((revision, payload)) = self.load_checkpoint_payload(tx, key, true).await? {
+                if Some(
+                    u64::try_from(revision)
+                        .map_err(|_| invalid("checkpoint revision metadata mismatch"))?,
+                ) != expected
+                {
+                    return Err(invalid("concurrent thread update"));
+                }
+                let root = history_segments::Root::parse(&payload)?;
+                if root.checkpoint.composition == cp.composition {
+                    if let Some(head) = root.history_head {
+                        let prefix = self
+                            .load_history_prefix(tx, key, &cp.composition, head.clone(), true)
+                            .await?;
+                        Some((head, prefix))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                self.save_checkpoint_raw(tx, &archive_key, None, archive)
+                return Err(invalid("concurrent thread update"));
+            }
+        } else {
+            None
+        };
+        let plan = history_segments::plan(key, cp, prior)?;
+        if plan.root.history_head.is_some() {
+            if let Some((key, segment, payload)) = plan.segment {
+                self.insert_immutable_checkpoint(tx, &key, segment, Some(payload))
                     .await?;
             }
+            let payload = encode(&plan.root)?;
+            return self
+                .save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
+                .await;
+        }
+        let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
+        for (archive_key, archive) in archives {
+            self.insert_immutable_checkpoint(tx, &archive_key, archive, None)
+                .await?;
         }
         self.save_checkpoint_raw(tx, key, expected, encoded).await
+    }
+
+    async fn insert_immutable_checkpoint(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        archive: Checkpoint,
+        exact_payload: Option<String>,
+    ) -> Result<(), Error> {
+        use crate::context_policy::storage;
+        if let Some((revision, payload)) = self.load_checkpoint_payload(tx, key, true).await? {
+            let revision = u64::try_from(revision)
+                .map_err(|_| invalid("checkpoint revision metadata mismatch"))?;
+            let exact = exact_payload.is_some();
+            let expected = match exact_payload {
+                Some(payload) => payload,
+                None => encode(&archive)?,
+            };
+            if exact {
+                if revision != archive.revision || payload != expected {
+                    return Err(invalid("immutable history segment changed"));
+                }
+            } else {
+                storage::verify_immutable_payload(revision, &payload, &archive, &expected)?;
+            }
+        } else if let Some(payload) = exact_payload {
+            self.save_checkpoint_encoded(tx, key, None, archive, payload)
+                .await?;
+        } else {
+            self.save_checkpoint_raw(tx, key, None, archive).await?;
+        }
+        Ok(())
     }
 
     async fn save_checkpoint_raw(
@@ -653,6 +780,19 @@ impl NetworkRuntimeCore {
         key: &str,
         expected: Option<u64>,
         cp: Checkpoint,
+    ) -> Result<(), Error> {
+        let payload = encode(&cp)?;
+        self.save_checkpoint_encoded(tx, key, expected, cp, payload)
+            .await
+    }
+
+    async fn save_checkpoint_encoded(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+        payload: String,
     ) -> Result<(), Error> {
         let revision = expected
             .unwrap_or(0)
@@ -664,7 +804,6 @@ impl NetworkRuntimeCore {
         let next = i64::try_from(revision)
             .map_err(|_| invalid("checkpoint revision exceeds durable range"))?;
         let hash = digest_key(key);
-        let payload = encode(&cp)?;
         if let Some(expected) = expected {
             let existing = self.load_checkpoint_raw(tx, key, true).await?;
             if existing.as_ref().map(|p| p.revision) != Some(expected) {

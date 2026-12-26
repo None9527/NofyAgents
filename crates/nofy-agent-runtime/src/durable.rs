@@ -23,8 +23,14 @@ pub(crate) fn decode_checkpoint_payload(
     key: &str,
     payload: &str,
 ) -> Result<Checkpoint, Error> {
-    use crate::context_policy::storage;
-    let mut checkpoint: Checkpoint = serde_json::from_str(payload).map_err(db_error)?;
+    use crate::context_policy::{history_segments, storage};
+    let root = history_segments::Root::parse(payload)?;
+    if let Some(head) = root.history_head.clone() {
+        let prefix = load_history_prefix(tx, key, &root.checkpoint.composition, head)?;
+        return root.restore(prefix);
+    }
+    let mut checkpoint = root.checkpoint;
+    let mut proofs = Vec::new();
     for (source, archive_key) in storage::sources(key, &checkpoint)? {
         let record: Option<(u64, String)> = tx
             .query_row(
@@ -42,9 +48,39 @@ pub(crate) fn decode_checkpoint_payload(
                 "context source archive revision changed".into(),
             ));
         }
-        storage::restore_source(key, &mut checkpoint, &source, archive)?;
+        proofs.push(storage::restore_source(
+            key,
+            &mut checkpoint,
+            &source,
+            archive,
+        )?);
     }
-    storage::finish_restore(checkpoint)
+    storage::finish_restore(checkpoint, proofs)
+}
+
+fn load_history_prefix(
+    tx: &Transaction<'_>,
+    key: &str,
+    composition: &str,
+    head: crate::context_policy::history_segments::Head,
+) -> Result<crate::context_policy::history_segments::VerifiedPrefix, Error> {
+    use crate::context_policy::history_segments::Chain;
+    let mut chain = Chain::new(head);
+    while let Some(next) = chain.next() {
+        let segment_key = next.key(key, composition);
+        let row: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&segment_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let (revision, payload) =
+            row.ok_or_else(|| Error::Checkpoint("history segment missing".into()))?;
+        chain.accept(key, composition, revision, &payload)?;
+    }
+    chain.finish()
 }
 
 fn encode_checkpoint_payload(
@@ -52,39 +88,83 @@ fn encode_checkpoint_payload(
     key: &str,
     checkpoint: Checkpoint,
 ) -> Result<String, Error> {
-    use crate::context_policy::storage;
-    let (encoded, archives) = storage::pack(key, checkpoint)?;
-    for (archive_key, archive) in archives {
-        let saved: Option<(u64, String)> = tx
-            .query_row(
-                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
-                [&archive_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some((revision, payload)) = saved {
-            let existing: Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
-            if revision != existing.revision {
-                return Err(Error::Checkpoint(
-                    "context source archive revision changed".into(),
-                ));
-            }
-            storage::verify_immutable(&existing, &archive)?;
+    use crate::context_policy::{history_segments, storage};
+    // Only a prior segmented root needs old prefix materialization. This
+    // query never returns a full legacy payload just to discover its version.
+    let previous:Option<String>=tx.query_row(
+        "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1 AND json_extract(payload,'$.version')=2",
+        [key],|row|row.get(0)).optional().map_err(db_error)?;
+    let prior = if let Some(payload) = previous {
+        let root = history_segments::Root::parse(&payload)?;
+        if root.checkpoint.composition == checkpoint.composition {
+            let head = root
+                .history_head
+                .ok_or_else(|| Error::Checkpoint("history head missing".into()))?;
+            let messages = load_history_prefix(tx, key, &checkpoint.composition, head.clone())?;
+            Some((head, messages))
         } else {
-            let payload = serde_json::to_string(&archive).map_err(db_error)?;
-            const INSERT_ARCHIVE: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2) ON CONFLICT(key) DO NOTHING";
-            let changed = tx
-                .execute(INSERT_ARCHIVE, params![archive_key, payload])
-                .map_err(db_error)?;
-            if changed != 1 {
-                return Err(Error::Checkpoint(
-                    "context source archive changed concurrently".into(),
-                ));
-            }
+            None
         }
+    } else {
+        None
+    };
+    let plan = history_segments::plan(key, checkpoint, prior)?;
+    if plan.root.history_head.is_some() {
+        if let Some((segment_key, segment, payload)) = plan.segment {
+            insert_immutable_checkpoint(tx, &segment_key, &segment, Some(payload))?;
+        }
+        return serde_json::to_string(&plan.root).map_err(db_error);
+    }
+    let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
+    for (archive_key, archive) in archives {
+        insert_immutable_checkpoint(tx, &archive_key, &archive, None)?;
     }
     serde_json::to_string(&encoded).map_err(db_error)
+}
+
+fn insert_immutable_checkpoint(
+    tx: &Transaction<'_>,
+    key: &str,
+    archive: &Checkpoint,
+    exact_payload: Option<String>,
+) -> Result<(), Error> {
+    use crate::context_policy::storage;
+    let saved: Option<(u64, String)> = tx
+        .query_row(
+            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let exact = exact_payload.is_some();
+    let expected_payload = match exact_payload {
+        Some(payload) => payload,
+        None => serde_json::to_string(archive).map_err(db_error)?,
+    };
+    if let Some((revision, payload)) = saved {
+        if exact {
+            if revision != archive.revision || payload != expected_payload {
+                return Err(Error::Checkpoint(
+                    "immutable history segment changed".into(),
+                ));
+            }
+        } else {
+            storage::verify_immutable_payload(revision, &payload, archive, &expected_payload)?;
+        }
+    } else {
+        let payload = expected_payload;
+        const INSERT_ARCHIVE: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2) ON CONFLICT(key) DO NOTHING";
+        let changed = tx
+            .execute(INSERT_ARCHIVE, params![key, payload])
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err(Error::Checkpoint(
+                "context source archive changed concurrently".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
