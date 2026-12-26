@@ -197,3 +197,43 @@ M1/M2/M3是同一个阶段的依赖门，不另开平行 feature branch，不堆
   已发现两个重要冗余：metered/unmetered 分支、各层重试/fallback 嵌套，先收敛共享语义，
   不为了删除代码而破坏可替换工厂。没有已证明的权威链就保持原有保守暂停。
 - 本文不授权新 paid admission；恢复 C5 之前需完成相关门禁并保留全部历史 ledger。
+
+## 9. 真实协议语义补充（设计门禁，尚未实现）
+
+本次复核不增加 provider 接入范围；仅明确 M1/M2 的既有承诺如何验收。
+
+- **排队不等于失活。** DeepSeek 官方说明请求在开始推理前可以持续发 SSE 注释或 JSON 空行，
+  等待开始的服务端上限为十分钟：[Request Keep-Alive](https://api-docs.deepseek.com/quick_start/rate_limit/)。
+  所以 5min 不能作为跨路由的首次语义 token 强制上限；需要独立观察 header、有效网络字节、
+  provider queue 状态（若有）、语义进展、终态。心跳仅刷新传输活动，不能推进语义 cursor，
+  不能宣布请求完成。全局总期限仍仅来自显式授权。M1 加入超过 5min 只有合法心跳后正常完成的
+  流、真实连接静默、一直只有心跳的诊断/可取消等待三组对照，不通过固定首 token 限制伪造通过。
+- **HTTP 200 并非推理成功。** [DeepSeek Messages](https://api-docs.deepseek.com/guides/anthropic_api/)
+  文档明确描述等待开始超时后，可能推送不带事件名或 type 字段的 error JSON 帧并关闭。
+  当前 transport/sse.rs 未命名事件的 event 是空字符串；
+  models/native/messages.rs 和 modules/models/messages/messages.rhai 都先从 type 或 event 判定 kind，
+  因此该帧可能落入普通 status 分支，随后被 driver.rs 归类为 truncated_stream，丢失明确 provider 失败语义。
+  这是源码路径风险，未做动态复现。加入相同原始 wire fixture，对 Native 和 Rhai 降级均检查
+  错误类型、终态未提交、原始失败证据（受脱敏约束）、用量缺失仍未知、无自动重放副作用。
+  对 completed/incomplete/failed/取消、截断以及 usage 缺失分别验收，不把合法协议终态、完整工具参数和
+  已达成业务目标混同；已返回的合法部分用量也不能丢弃或推断全量。
+- **连接恢复和重新推理的请求性质不同。** [OpenAI Background Responses](https://developers.openai.com/api/docs/guides/background)
+  提供可选的同 response_id 恢复能力，但 keepalive 的序号不属于已存响应事件；
+  按已持久化、已应用的语义事件 cursor 恢复。单纯持久化一个收到的序号而未原子保存相应候选输出
+  会在崩溃时跳过内容。必须以同事务推进 staged output 与 cursor，或从更早位置幂等重播并证明一致。
+  原 response 的状态查询/重接属于带原 response 身份的传输操作（仍有真实 HTTP 调用与限流），
+  不另计为新模型 generation；新采样独立 admission。并非所有 OpenAI-compatible 网关都支持该特性。
+  [Claude Streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) 的普通文本续写是重新请求，
+  而 [Resumable Messages](https://platform.claude.com/docs/en/build-with-claude/resumption) 是另一个受能力契约约束、
+  有 replay block 标记的机制，不能混用。M2 注入高序号 keepalive、收到而未持久化即崩溃、重复或乱序事件，
+  同 response/不同 response 的迟到结果；精确复原内容且不重复发送、无旧代 tool 执行。
+- **模型层也可能执行外部操作。** [Remote MCP](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
+  和 [Claude Server Tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools)
+  展示 provider 自行执行工具的路径。不能仅凭无本地 tool receipt 判断纯生成。
+  对支持的 effectful hosted capability，模拟 provider 写入成功后丢流（可能连 hosted tool delta 都没收到），
+  恢复必须阻止重新生成造成重复写；若未支持该能力，则显式安装及 admission 门禁应拒绝它。
+  迟到的原物理账务证据只允许给原 attempt 对账，即便已换路成功也不改胜者。
+  没有可信费用上界时，不宣称能保证硬金额限制；已明确的硬额度必须维持未知预留。
+
+这些是既有架构的精化，而非增加独立状态引擎。按 M1 → M2 → M3 的原阶段推进；
+provider 恢复能力全部以可信 route 声明及实际协议验证为准，不按供应商品牌名猜测。
