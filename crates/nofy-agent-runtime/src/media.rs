@@ -4,7 +4,9 @@
 //! The catalog/owner authority will issue scoped references and fence deletion;
 //! a digest or physical blob record never grants access to an Agent.
 mod local;
+mod stage;
 pub use local::LocalMediaBlobStore;
+pub use stage::*;
 
 use crate::Error;
 use async_trait::async_trait;

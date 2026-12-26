@@ -182,6 +182,7 @@ pub struct SqliteStore {
     #[cfg(test)]
     committed_writes: Arc<std::sync::atomic::AtomicU64>,
 }
+mod media_stage;
 mod observe;
 mod query_ports;
 pub use crate::events::WorkspaceChanges;
@@ -351,7 +352,7 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if versions != [1]
+            if !matches!(versions.as_slice(), [1] | [2])
                 || !matches!(placement::fence::state(&connection)?, Some((identity, true, None)) if identity == owner.authority())
             {
                 return Err(db_error(
@@ -359,6 +360,9 @@ impl SqliteStore {
                 ));
             }
             placement::fence::owned_objects(&connection)?;
+            if versions == [2] {
+                media_stage::probe(&connection)?;
+            }
             connection
                 .pragma_update(None, "synchronous", "FULL")
                 .map_err(db_error)?;
@@ -576,13 +580,29 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if versions.is_empty() {
-                tx.execute("INSERT INTO agent_runtime_schema(version) VALUES(1)", [])
-                    .map_err(db_error)?;
-            } else if versions != [1] {
-                return Err(Error::Checkpoint(
-                    "unsupported runtime database schema".into(),
-                ));
+            match versions.as_slice() {
+                [] | [1] => {
+                    // Additive authority migration in the same transaction.
+                    // The version is written last so a failed migration cannot
+                    // make an empty replacement media catalog authoritative.
+                    media_stage::install(&tx)?;
+                    if versions.is_empty() {
+                        tx.execute("INSERT INTO agent_runtime_schema(version) VALUES(2)", [])
+                            .map_err(db_error)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE agent_runtime_schema SET version=2 WHERE version=1",
+                            [],
+                        )
+                        .map_err(db_error)?;
+                    }
+                }
+                [2] => media_stage::probe(&tx)?,
+                _ => {
+                    return Err(Error::Checkpoint(
+                        "unsupported runtime database schema".into(),
+                    ));
+                }
             }
             crate::admission::marker::check_full(&effective, admission.as_deref())?;
             if admission.is_some()
@@ -607,8 +627,11 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if versions != [1] {
+            if !matches!(versions.as_slice(), [1] | [2]) {
                 return Err(db_error("unsupported placed runtime database schema"));
+            }
+            if versions == [2] {
+                media_stage::probe(&connection)?;
             }
             placement::fence::owned_objects(&connection)?;
             if admission.is_some() {
