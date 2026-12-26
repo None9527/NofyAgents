@@ -213,9 +213,14 @@ impl AgentHost<'_> {
                 }
                 _ => {}
             }
-            let (update, governance, kind) = {
-                let operation_context =
+            let ((update, governance, kind), discard) = {
+                let mut operation_context =
                     crate::governance::operation_context(&self.context, &prepared.operation);
+                let observation =
+                    std::sync::Arc::new(crate::governance::ContextDiscardObservation::default());
+                operation_context
+                    .capabilities
+                    .insert_arc(observation.clone());
                 let apply = async {
                     if let Some(epoch) = &prepared.native_epoch {
                         let proof = PreparedNativeEpoch::prepare(
@@ -249,7 +254,7 @@ impl AgentHost<'_> {
                     }
                 };
                 tokio::pin!(apply);
-                tokio::select! {
+                let result = tokio::select! {
                     biased;
                     _ = self.context.cancel.cancelled() => {
                         // Give admitted adapters a bounded opportunity to settle
@@ -258,8 +263,66 @@ impl AgentHost<'_> {
                         return Err(crate::governance::cancellation_error(&self.context));
                     },
                     result = &mut apply => result?,
-                }
+                };
+                (result, observation.take()?)
             };
+            if let Some(proof) = discard {
+                // Only a private per-operation native observation can waive
+                // another compaction attempt and avoid duplicate usage events.
+                // An incomplete optional sample never changes the transcript.
+                if update.messages != self.state.messages
+                    || update.input_tokens != 0
+                    || update.output_tokens != 0
+                    || governance.is_some()
+                    || kind != ContextUpdateKind::History
+                {
+                    return Err(Error::Checkpoint(
+                        "discarded context sample changed retained state".into(),
+                    ));
+                }
+                let mut update = update;
+                update.input_tokens = proof.usage.input_tokens;
+                update.output_tokens = proof.usage.output_tokens;
+                update.metadata =
+                    json!({"retained_original":true,"reason":"confirmed_context_length_discard"});
+                if let Some(epoch) = prepared.native_epoch.as_ref() {
+                    self.state
+                        .context_progress
+                        .rejected_native_epochs
+                        .entry(identity.into())
+                        .or_default()
+                        .insert(epoch.operation_id.clone());
+                } else if prepared
+                    .plan
+                    .get("historical_scope")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && let (Some(start), Some(end)) = (
+                        prepared.plan.get("start").and_then(Value::as_u64),
+                        prepared.plan.get("keep").and_then(Value::as_u64),
+                    )
+                {
+                    self.state
+                        .context_progress
+                        .rejected_native_epochs
+                        .entry(identity.into())
+                        .or_default()
+                        .insert(format!("scope:{start}:{end}"));
+                }
+                let count = projected_messages(&self.state)?.len();
+                self.finish_context_inner(
+                    identity,
+                    prepared.operation,
+                    count,
+                    count,
+                    update,
+                    None,
+                    false,
+                    true,
+                )
+                .await?;
+                return Ok(Some(Step::Continue));
+            }
             // The new indexed policy cannot compact away a tool receipt
             // before a main model sample has actually consumed it.
             if policy.selects_native_epochs()
@@ -708,6 +771,22 @@ impl AgentHost<'_> {
         governance: Option<Value>,
         replan: bool,
     ) -> Result<(), Error> {
+        self.finish_context_inner(
+            identity, operation, before, after, update, governance, replan, false,
+        )
+        .await
+    }
+    async fn finish_context_inner(
+        &mut self,
+        identity: &str,
+        operation: String,
+        before: usize,
+        after: usize,
+        update: ContextUpdate,
+        governance: Option<Value>,
+        replan: bool,
+        usage_already_recorded: bool,
+    ) -> Result<(), Error> {
         self.state.input_tokens = self.state.input_tokens.saturating_add(update.input_tokens);
         self.state.output_tokens = self
             .state
@@ -748,10 +827,11 @@ impl AgentHost<'_> {
         .collect::<serde_json::Map<String, Value>>();
         self.queue_hook("after_compact", operation, json!({"policy":identity,"before_messages":before,"after_messages":after,"metadata":update.metadata}));
         self.commit().await?;
-        if update.input_tokens == 0
-            && update.output_tokens == 0
-            && governance.is_none()
-            && update.metadata.get("deterministic_projection") == Some(&json!(true))
+        if usage_already_recorded
+            || (update.input_tokens == 0
+                && update.output_tokens == 0
+                && governance.is_none()
+                && update.metadata.get("deterministic_projection") == Some(&json!(true)))
         {
             return self
                 .emit(RunEvent::ContextProjection {

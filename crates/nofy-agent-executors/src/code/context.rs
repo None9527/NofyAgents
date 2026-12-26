@@ -660,11 +660,11 @@ impl ProgrammedContext {
         let (update, input_tokens, output_tokens, governance) = match prepared {
             Preparation::Update { update } => (update, 0, 0, None),
             Preparation::Sample { mut request, data } => {
-                request.messages = request
-                    .messages
-                    .iter()
-                    .map(compact_metadata_message)
-                    .collect();
+                for message in &mut request.messages {
+                    if message_has_media(message) {
+                        *message = compact_metadata_message(message);
+                    }
+                }
                 let model = self.model.as_ref().ok_or_else(|| {
                     Error::Composition("context program has no declared sampling model".into())
                 })?;
@@ -687,15 +687,33 @@ impl ProgrammedContext {
                     "context-model:{}",
                     system::content_digest(&(&self.identity, scope))?
                 );
-                let response = governance::sample_model(
+                let response = match governance::sample_context_model(
                     model.as_ref(),
                     request,
                     context,
                     &operation,
-                    false,
                     |_| async { Ok(()) },
                 )
-                .await?;
+                .await?
+                {
+                    governance::ContextSampleOutcome::Completed(response) => response,
+                    governance::ContextSampleOutcome::RetainOriginal => {
+                        // Native Runtime owns the discard proof and usage. No
+                        // summary is generated from the incomplete response.
+                        return Ok((
+                            ContextUpdate {
+                                messages: state.messages.clone(),
+                                retained_from: state.messages.len(),
+                                retained_at: state.messages.len(),
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                metadata: json!({"retained_original":true,"reason":"confirmed_context_length_discard"}),
+                            },
+                            None,
+                            ContextUpdateKind::History,
+                        ));
+                    }
+                };
                 if !response.tool_calls.is_empty() {
                     return Err(Error::Composition(
                         "context sampling returned tool calls".into(),

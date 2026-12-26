@@ -577,3 +577,126 @@ async fn unmetered_completed_semantic_is_replayable_before_actual_usage() {
     assert_eq!(model.0.load(Ordering::SeqCst), 1);
     assert!(journal.model_targets().await.unwrap().is_empty());
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn optional_context_length_needs_durable_local_usage_and_replays_without_dispatch() {
+    use crate::model::{ModelDispatch, physical::PhysicalObservation};
+    struct Length {
+        calls: AtomicUsize,
+        observe: bool,
+        claim: bool,
+        native: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for Length {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            self.native
+        }
+        fn supports_confirmed_length_discard(&self) -> bool {
+            self.native
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.claim {
+                let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+                let call = dispatch
+                    .before_physical_send("a".repeat(64), "b".repeat(64))
+                    .await?;
+                if self.observe {
+                    call.observe(PhysicalObservation::Usage {
+                        input_tokens: 9,
+                        output_tokens: 7,
+                    })
+                    .await?;
+                }
+            }
+            Err(Error::ModelFailure(ModelFailure {
+                category: "protocol".into(),
+                message: "length".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("completion_length".into()),
+                details: json!({"_model_runtime_failure_usage":{"input_tokens":999,"output_tokens":999,"physical_requests":999}}),
+            }))
+        }
+    }
+    for (mode, claim, observe, native, settings, expected) in [
+        ("verified", true, true, true, json!({}), true),
+        ("missing-use", true, false, true, json!({}), false),
+        ("provider-claim-only", false, false, true, json!({}), false),
+        ("non-native", true, true, false, json!({}), false),
+        (
+            "hosted",
+            true,
+            true,
+            true,
+            json!({"hosted_tools":true}),
+            false,
+        ),
+        ("stored", true, true, true, json!({"store":true}), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let model = Length {
+            calls: AtomicUsize::new(0),
+            observe,
+            claim,
+            native,
+        };
+        let request = ModelRequest {
+            messages: vec![],
+            tools: vec![],
+            settings,
+        };
+        let mut previous = None;
+        // Reopen durable storage between exact replay attempts, with a fresh
+        // private observer as an interrupted context transaction would do.
+        for _ in 0..if expected { 2 } else { 1 } {
+            let mut ctx = RunContext::new("thread", mode);
+            ModelJournalBinding.bind(&mut ctx).unwrap();
+            let store = Arc::new(crate::durable::SqliteStore::open(&path).unwrap());
+            ctx.capabilities
+                .insert(ModelRecovery::new(store, "composition", &ctx));
+            let observer = Arc::new(ContextDiscardObservation::default());
+            ctx.capabilities.insert_arc(observer.clone());
+            let result =
+                sample_context_model(&model, request.clone(), &ctx, "compact", |_| async {
+                    Ok(())
+                })
+                .await;
+            let proof = observer.take().unwrap();
+            if expected {
+                assert!(matches!(result, Ok(ContextSampleOutcome::RetainOriginal)));
+                let proof = proof.unwrap();
+                assert_eq!(
+                    proof.usage,
+                    ConfirmedFailureUsage {
+                        input_tokens: 9,
+                        output_tokens: 7,
+                        physical_requests: 1
+                    }
+                );
+                if let Some(prior) = previous.replace(proof.clone()) {
+                    assert_eq!(prior, proof);
+                }
+            } else {
+                assert!(result.is_err(), "{mode} was not a verified local discard");
+                assert!(proof.is_none(), "{mode} must not close a context discard");
+            }
+        }
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            1,
+            "{mode}: never reissue a closed/native attempt"
+        );
+    }
+}

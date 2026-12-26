@@ -225,9 +225,21 @@ experiment used an artificially small 512-token summarization output
 limit and failed with a confirmed provider completion_length (813 input,
 512 output, 1 physical request). That result is retained as a failure;
 the successful run used the existing ordinary 4096-token compaction
-model-settings default. Optional compaction recovery on a known settled
-length discard remains a separate regression target; an ambiguous
-provider or tool effect must never be erased or treated as a success.
+model-settings default. The known settled length-discard case now has an independent recovery
+test. The context sampler accepts only a native local physical failure
+with confirmed observed usage and no uncertain or hosted side effects.
+If the optional summary is unusable, the runtime retains the original
+context, completes that projection attempt without creating a historical
+scope, and continues the task without silently repeating the failed
+summary. The accounting event and checkpoint carry the actual settled
+usage; replay must corroborate the same physical receipt and cannot
+dispatch again. An ambiguous provider or tool effect remains unresolved.
+The real 512-token test now returns Red then Blue using the retained
+original, with three physical requests in 2.47 seconds, rather than
+retrying the summary. The deterministic native regression checks actual
+wire request count, retained typed original, and absence of base64 in
+the checkpoint. Metered and unmetered SQLite reopen tests separately
+verify receipt identity, one-time usage and refusal of ambiguous effects.
 
 The sole active source preset candidate is main-agent@0.3.14, importing
 context-compaction@0.3.6 with historical media projection and original

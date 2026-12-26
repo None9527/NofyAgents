@@ -1139,6 +1139,19 @@ impl Journal {
         Ok(())
     }
 
+    /// The unmetered semantic journal has committed its original native
+    /// attempt. A closed local receipt set may corroborate an explicitly
+    /// stored length-discard outcome; deferred/legacy admissions cannot.
+    pub(crate) async fn settled_unmetered_receipts(
+        &self,
+    ) -> Result<Option<Vec<PhysicalReceipt>>, Error> {
+        let (_, state) = self.load().await?;
+        Ok((state.closed
+            && state.deferral.is_none()
+            && state.admission.as_ref().is_some_and(|a| a.unmetered))
+        .then_some(state.requests))
+    }
+
     pub(crate) async fn receipts(&self) -> Result<Vec<PhysicalReceipt>, Error> {
         Ok(self.load().await?.1.requests)
     }

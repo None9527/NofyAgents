@@ -3756,7 +3756,7 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
 /// The journal/checkpoint retains only its typed source identity.
 #[tokio::test]
 async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
-    media_job_fixture(None, false).await;
+    media_job_fixture(None, false, false).await;
 }
 
 /// Uses the real local visual model. The explicit ignored gate keeps normal
@@ -3767,7 +3767,7 @@ async fn real_qwen_visual_original_and_historical_media() {
     let image =
         std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("generated two-color fixture"))
             .unwrap();
-    media_job_fixture(Some(image), false).await;
+    media_job_fixture(Some(image), false, false).await;
 }
 
 #[cfg(feature = "rhai")]
@@ -3777,7 +3777,22 @@ async fn real_qwen_compact_original_media_recall() {
     let image =
         std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("generated two-color fixture"))
             .unwrap();
-    media_job_fixture(Some(image), true).await;
+    media_job_fixture(Some(image), true, false).await;
+}
+
+#[cfg(feature = "rhai")]
+#[tokio::test]
+async fn confirmed_optional_compaction_length_retains_original_without_extra_dispatch() {
+    media_job_fixture(None, true, true).await;
+}
+
+#[cfg(feature = "rhai")]
+#[tokio::test]
+#[ignore = "explicit local Qwen visual endpoint; original 512-token compact failure regression"]
+async fn real_qwen_compact_length_retains_original() {
+    let image =
+        std::fs::read(std::env::var("NOFY_LIVE_VISION_PNG").expect("two-color fixture")).unwrap();
+    media_job_fixture(Some(image), true, true).await;
 }
 
 async fn local_vision_proxy() -> Server {
@@ -3813,7 +3828,7 @@ async fn local_vision_proxy() -> Server {
     Server { url, capture, task }
 }
 
-async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
+async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_discard: bool) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nofy_agent_runtime::{
         Checkpointer, InputPart, RunOutcome, StaticPrompt,
@@ -3844,15 +3859,26 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
     let live = live_image.is_some();
     let png = live_image.unwrap_or(offline_png);
     let encoded = STANDARD.encode(&png);
-    let profiles = if live {
+    let profiles = if live || compact {
         vec!["chat_completions"]
     } else {
         vec!["chat_completions", "responses", "messages"]
     };
     for profile in profiles {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let server = if compact {
+        let server = if compact && live {
             Some(local_vision_proxy().await)
+        } else if compact {
+            let mut failed = chat("incomplete synopsis");
+            failed["choices"][0]["finish_reason"] = json!("length");
+            Some(
+                server(vec![
+                    Wire::Json(chat("red")),
+                    Wire::Json(failed),
+                    Wire::Json(chat("blue")),
+                ])
+                .await,
+            )
         } else if live {
             None
         } else {
@@ -3918,7 +3944,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
                 "max_operations":1000000,"max_input_bytes":16777216,"max_output_bytes":16777216,
                 "parameters":{"mode":"tail_keep","context_window":262144,"threshold_percent":75,"keep_turns":2,
                     "manual_prefix":"/compact","summary_prompt":"Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unseen image colors.",
-                    "model_settings":{"stream":false,"temperature":0,"max_output_tokens":4096}}
+                    "model_settings":{"stream":false,"temperature":0,"max_output_tokens":if expect_discard {512} else {4096}}}
             });
             let policy = ContextPolicyFactory::new(Arc::new(Trusted))
                 .build(&cfg, &BTreeMap::from([("model".into(), model.clone())]))
@@ -4045,7 +4071,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
         let bytes = LocalMediaBlobStore::open(&media).unwrap();
         let supervisor = RunSupervisor::new(store.clone())
             .with_media_store_resolver(Arc::new(Resolve(Arc::new(bytes))));
-        let result = if !live && profile == "chat_completions" {
+        let result = if !live && !compact && profile == "chat_completions" {
             let capture = &server.as_ref().unwrap().capture;
             let (result, ()) = tokio::join!(
                 supervisor.execute_submitted(&registry, "original"),
@@ -4142,8 +4168,15 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
             );
             assert_eq!(
                 contains_image, 1,
-                "one exact original-image recall after compaction"
+                "one exact original-image after compact decision"
             );
+            if expect_discard {
+                assert_eq!(
+                    requests.len(),
+                    3,
+                    "one original answer, one discarded compact, one continuation"
+                );
+            }
         } else if let Some(server) = &server {
             let requests = server.capture.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
@@ -4161,7 +4194,43 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool) {
                 part, InputPart::Media { reference: retained } if retained == &reference
             ))
         )));
-        if compact {
+        if compact && expect_discard {
+            assert!(checkpoint.state.historical_context_scopes.is_empty());
+            assert!(checkpoint.state.context_progress.pending.is_none());
+            assert!(
+                checkpoint
+                    .state
+                    .context_progress
+                    .rejected_native_epochs
+                    .values()
+                    .any(|entries| entries.iter().any(|entry| entry.starts_with("scope:")))
+            );
+            assert!(
+                !checkpoint
+                    .state
+                    .messages
+                    .iter()
+                    .any(|message| match message {
+                        Message::Tool { content, .. } =>
+                            nofy_agent_runtime::media::tool_model_blocks(content).is_some_and(
+                                |blocks| blocks
+                                    .iter()
+                                    .any(nofy_agent_runtime::media::is_media_block)
+                            ),
+                        _ => false,
+                    })
+            );
+            if !live {
+                assert_eq!(
+                    (
+                        checkpoint.state.input_tokens,
+                        checkpoint.state.output_tokens
+                    ),
+                    (9, 6),
+                    "three real transport usage receipts including the failed compact counted once"
+                );
+            }
+        } else if compact {
             assert!(!checkpoint.state.historical_context_scopes.is_empty());
             assert!(
                 checkpoint

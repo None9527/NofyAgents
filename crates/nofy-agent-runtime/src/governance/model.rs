@@ -687,36 +687,22 @@ pub(crate) struct ConfirmedModelDiscard {
     pub progress_signature: String,
 }
 
-fn confirmed_length_discard(
-    receipt: &BudgetReceipt,
-    operation_id: &str,
-    attempt: u32,
-    generation: u32,
-) -> Result<Option<ConfirmedModelDiscard>, Error> {
-    let value = &receipt.value;
-    if value.get("outcome").and_then(Value::as_str) != Some("failed")
-        || value.get("accounting").and_then(Value::as_str) != Some("confirmed_failed_response")
-        || value.pointer("/failure/category").and_then(Value::as_str) != Some("protocol")
-        || value.pointer("/failure/code").and_then(Value::as_str) != Some("completion_length")
-        || value.pointer("/failure/retryable").and_then(Value::as_bool) != Some(false)
-        || value.get("partial_usage").is_some_and(|v| !v.is_null())
-    {
-        return Ok(None);
-    }
-    // Require original native transport observations, not provider-supplied
-    // failure.details or a conservative reservation.
-    let (Some(transport), Some(physical), Some(usage)) = (
-        value.get("transport_dispatches").and_then(Value::as_u64),
-        value.get("physical_receipts"),
-        value.get("failure_usage"),
-    ) else {
-        return Ok(None);
-    };
-    let physical: Vec<crate::model::physical::PhysicalReceipt> =
-        serde_json::from_value(physical.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
-    let usage: ConfirmedFailureUsage =
-        serde_json::from_value(usage.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
-    if physical.is_empty()
+fn length_failure(failure: &ModelFailure) -> bool {
+    failure.category == "protocol"
+        && failure.code.as_deref() == Some("completion_length")
+        && !failure.retryable
+}
+
+/// Exact local transport observations, not a provider failure claim or a
+/// reservation. Both governed and explicitly unmetered journals use this
+/// proof; the governed path additionally checks its settled ledger receipt.
+fn confirmed_local_length_usage(
+    failure: &ModelFailure,
+    transport: u64,
+    physical: &[crate::model::physical::PhysicalReceipt],
+) -> Result<Option<(ConfirmedFailureUsage, String)>, Error> {
+    if !length_failure(failure)
+        || physical.is_empty()
         || physical.len() as u64 != transport
         || physical.iter().any(|r| {
             r.authoritative.is_some()
@@ -731,21 +717,18 @@ fn confirmed_length_discard(
     {
         return Ok(None);
     }
-    let observed = crate::model::physical::summarize(&physical)?;
+    let observed = crate::model::physical::summarize(physical)?;
     if observed.unknown != 0
         || observed.known_requests == 0
-        || observed.known_requests != usage.physical_requests
-        || observed.known_input != usage.input_tokens
-        || observed.known_output != usage.output_tokens
-        || receipt.used.model_calls != usage.physical_requests
-        || receipt.used.input_tokens != usage.input_tokens
-        || receipt.used.output_tokens != usage.output_tokens
-        || usage.input_tokens.saturating_add(usage.output_tokens) == 0
+        || observed.known_input.saturating_add(observed.known_output) == 0
     {
         return Ok(None);
     }
-    // Same route and observed output ceiling without a valid intervening
-    // response is evidence of stalled repair, not a generic retry count.
+    let usage = ConfirmedFailureUsage {
+        input_tokens: observed.known_input,
+        output_tokens: observed.known_output,
+        physical_requests: observed.known_requests,
+    };
     let routes = physical
         .iter()
         .filter_map(|r| match r.observation {
@@ -755,16 +738,132 @@ fn confirmed_length_discard(
             _ => None,
         })
         .collect::<Vec<_>>();
+    let progress = crate::system::content_digest(&("confirmed_length_discard/v1", routes))?;
+    Ok(Some((usage, progress)))
+}
+
+fn confirmed_length_discard(
+    receipt: &BudgetReceipt,
+    operation_id: &str,
+    attempt: u32,
+    generation: u32,
+) -> Result<Option<ConfirmedModelDiscard>, Error> {
+    let value = &receipt.value;
+    if value.get("outcome").and_then(Value::as_str) != Some("failed")
+        || value.get("accounting").and_then(Value::as_str) != Some("confirmed_failed_response")
+        || value.get("partial_usage").is_some_and(|v| !v.is_null())
+    {
+        return Ok(None);
+    }
+    let (Some(failure), Some(transport), Some(physical), Some(usage)) = (
+        value.get("failure"),
+        value.get("transport_dispatches").and_then(Value::as_u64),
+        value.get("physical_receipts"),
+        value.get("failure_usage"),
+    ) else {
+        return Ok(None);
+    };
+    let failure: ModelFailure =
+        serde_json::from_value(failure.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    let physical: Vec<crate::model::physical::PhysicalReceipt> =
+        serde_json::from_value(physical.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    let usage: ConfirmedFailureUsage =
+        serde_json::from_value(usage.clone()).map_err(|e| Error::Checkpoint(e.to_string()))?;
+    let Some((observed, progress_signature)) =
+        confirmed_local_length_usage(&failure, transport, &physical)?
+    else {
+        return Ok(None);
+    };
+    if observed != usage
+        || receipt.used.model_calls != usage.physical_requests
+        || receipt.used.input_tokens != usage.input_tokens
+        || receipt.used.output_tokens != usage.output_tokens
+    {
+        return Ok(None);
+    }
     Ok(Some(ConfirmedModelDiscard {
         operation_id: operation_id.into(),
         attempt,
         generation,
         usage,
-        progress_signature: crate::system::content_digest(&(
-            "confirmed_length_discard/v1",
-            routes,
-        ))?,
+        progress_signature,
     }))
+}
+
+/// Private observation installed only for one prepared context transaction.
+/// A policy cannot manufacture it from a failure message or its own metadata.
+#[derive(Default)]
+pub(crate) struct ContextDiscardObservation(std::sync::Mutex<Option<ConfirmedModelDiscard>>);
+impl ContextDiscardObservation {
+    fn record(&self, proof: ConfirmedModelDiscard) -> Result<(), Error> {
+        let mut current = self
+            .0
+            .lock()
+            .map_err(|_| Error::Checkpoint("context discard observation poisoned".into()))?;
+        if current.is_some() {
+            return Err(Error::Checkpoint(
+                "multiple context sample discard observations".into(),
+            ));
+        }
+        *current = Some(proof);
+        Ok(())
+    }
+    pub(crate) fn take(&self) -> Result<Option<ConfirmedModelDiscard>, Error> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| Error::Checkpoint("context discard observation poisoned".into()))?
+            .take())
+    }
+}
+
+pub enum ContextSampleOutcome {
+    Completed(Box<ModelResponse>),
+    /// The original native attempt was settled and closed, but no usable
+    /// sample exists. Optional context work should retain its source.
+    RetainOriginal,
+}
+
+/// Optional context sampling observes only a confirmed, durably settled
+/// native discard. Unknown receipts, other failures and cancellation stay
+/// on their original paths. Outside a prepared runtime context operation this
+/// behaves like ordinary sampling, not an authority to suppress errors.
+pub async fn sample_context_model<F, Fut>(
+    model: &dyn Model,
+    request: ModelRequest,
+    context: &RunContext,
+    operation_id: &str,
+    emit: F,
+) -> Result<ContextSampleOutcome, Error>
+where
+    F: FnMut(ModelDelta) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let observer = context.capabilities.get::<ContextDiscardObservation>();
+    let mut discard = None;
+    let result = sample_model_with_discard(
+        model,
+        request,
+        context,
+        operation_id,
+        false,
+        emit,
+        observer.as_ref().map(|_| &mut discard),
+    )
+    .await;
+    match (result, discard, observer) {
+        (Ok(response), None, _) => Ok(ContextSampleOutcome::Completed(Box::new(response))),
+        (Err(Error::ModelFailure(failure)), Some(proof), Some(observer))
+            if length_failure(&failure) =>
+        {
+            observer.record(proof)?;
+            Ok(ContextSampleOutcome::RetainOriginal)
+        }
+        (Err(error), _, _) => Err(error),
+        _ => Err(Error::Checkpoint(
+            "context model returned inconsistent discard observation".into(),
+        )),
+    }
 }
 
 /// The shared model operation boundary, also used by compaction. Without an
@@ -827,7 +926,16 @@ where
     }
     let Some(control) = context.capabilities.get::<BudgetControl>() else {
         if crate::model_journal::enabled(context) {
-            return unmetered::sample(model, request, context, operation_id, &mut emit).await;
+            return unmetered::sample(
+                model,
+                request,
+                context,
+                operation_id,
+                &mut emit,
+                observe_discard,
+                discard,
+            )
+            .await;
         }
         return collect(model, request, context, &mut emit).await;
     };

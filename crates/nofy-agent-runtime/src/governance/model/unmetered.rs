@@ -1,5 +1,6 @@
 use super::*;
 use crate::governance::{ModelReconciliationTarget, recovery::UnmeteredAdmission};
+const CONFIRMED_UNMETERED_LENGTH: &str = "confirmed_unmetered_length_discard";
 #[cfg(test)]
 mod tests;
 
@@ -9,6 +10,8 @@ pub(super) async fn sample<F, Fut>(
     context: &RunContext,
     operation: &str,
     emit: &mut F,
+    observe_discard: bool,
+    mut discard: Option<&mut Option<ConfirmedModelDiscard>>,
 ) -> Result<ModelResponse, Error>
 where
     F: FnMut(ModelDelta) -> Fut,
@@ -18,6 +21,7 @@ where
         .capabilities
         .get::<ModelRecovery>()
         .ok_or_else(|| Error::Composition("model journal requires a checkpointer".into()))?;
+    let observe_discard = observe_discard && journal.is_durable();
     let fingerprint = recovery::fingerprint(&request)?;
     let generation = journal.generation(context, operation, &fingerprint).await?;
     // A deployed window is a recovery-only circuit, not a task quota.
@@ -251,6 +255,7 @@ where
                             Err(error) => Err(error),
                         },
                     };
+                    let mut confirmed_usage = None;
                     if let Some(dispatch) = &dispatch {
                         let (sent, _) = dispatch.close_attempt()?;
                         if model.supports_deferred_accounting() {
@@ -316,6 +321,11 @@ where
                                 }
                                 return result;
                             }
+                            if observe_discard && let Err(Error::ModelFailure(failure)) = &result {
+                                confirmed_usage =
+                                    confirmed_local_length_usage(failure, sent, &receipts)?
+                                        .map(|(usage, _)| usage);
+                            }
                         }
                     }
                     let outcome = match result {
@@ -351,8 +361,13 @@ where
                             CachedModel::Failed {
                                 failure,
                                 retry_at_ms: 0,
-                                accounting: "unmetered".into(),
-                                failure_usage: None,
+                                accounting: if confirmed_usage.is_some() {
+                                    CONFIRMED_UNMETERED_LENGTH
+                                } else {
+                                    "unmetered"
+                                }
+                                .into(),
+                                failure_usage: confirmed_usage,
                                 partial_usage: None,
                             }
                         }
@@ -390,8 +405,36 @@ where
                 failure,
                 failure_usage,
                 partial_usage,
+                accounting,
                 ..
             } => {
+                // The invocation receipt is authoritative. Its marker can only
+                // be written at a fresh, exact local transport settlement.
+                // Replays corroborate the same retained physical observations.
+                let confirmed = if accounting == CONFIRMED_UNMETERED_LENGTH {
+                    let receipts = journal.physical_journal(ticket.clone())?
+                        .settled_unmetered_receipts().await?
+                        .ok_or_else(|| Error::Checkpoint("confirmed unmetered length receipt lost its closed physical evidence".into()))?;
+                    let (usage, progress_signature) =
+                        confirmed_local_length_usage(&failure, receipts.len() as u64, &receipts)?
+                            .filter(|(usage, _)| {
+                                Some(*usage) == failure_usage && partial_usage.is_none()
+                            })
+                            .ok_or_else(|| {
+                                Error::Checkpoint(
+                                    "confirmed unmetered length receipt changed".into(),
+                                )
+                            })?;
+                    Some(ConfirmedModelDiscard {
+                        operation_id: operation.into(),
+                        attempt,
+                        generation,
+                        usage,
+                        progress_signature,
+                    })
+                } else {
+                    None
+                };
                 let attempt_key = serde_json::to_string(&(operation, attempt, generation))
                     .map_err(|e| Error::Checkpoint(e.to_string()))?;
                 record_discarded_usage(
@@ -408,9 +451,18 @@ where
                     planner.wait(permit, attempt, emit, true).await?;
                     continue;
                 }
-                journal
-                    .failed(context, operation, &fingerprint, generation)
-                    .await?;
+                if confirmed.is_some() {
+                    journal
+                        .completed(context, operation, &fingerprint, generation)
+                        .await?;
+                } else {
+                    journal
+                        .failed(context, operation, &fingerprint, generation)
+                        .await?;
+                }
+                if observe_discard && let Some(slot) = discard.as_deref_mut() {
+                    *slot = confirmed;
+                }
                 Err(Error::ModelFailure(failure))
             }
             CachedModel::Stopped { reason, .. } if reason == "budget_exceeded" => {

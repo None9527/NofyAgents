@@ -2040,3 +2040,161 @@ async fn recovery_window_allows_more_than_five_safe_attempts_without_bypassing_h
         drop(guard);
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn metered_optional_context_length_preserves_exact_budget_and_event_once_on_replay() {
+    use crate::{
+        context::ContextBinding, durable::SqliteStore, model::ModelDispatch,
+        model::physical::PhysicalObservation, model_journal::ModelJournalBinding,
+    };
+    struct Length(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for Length {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        fn supports_confirmed_length_discard(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<crate::model::ModelRequestBound, Error> {
+            Ok(crate::model::ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(100),
+                max_output_tokens: Some(50),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let dispatch = context.capabilities.get::<ModelDispatch>().unwrap();
+            let call = dispatch
+                .before_physical_send("a".repeat(64), "b".repeat(64))
+                .await?;
+            call.observe(PhysicalObservation::Usage {
+                input_tokens: 17,
+                output_tokens: 9,
+            })
+            .await?;
+            Err(Error::ModelFailure(ModelFailure {
+                category: "protocol".into(),
+                message: "length".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("completion_length".into()),
+                details: Value::Null,
+            }))
+        }
+    }
+    #[derive(Default)]
+    struct Sink(std::sync::Mutex<std::collections::BTreeMap<String, crate::events::RunEvent>>);
+    #[async_trait::async_trait]
+    impl crate::events::EventSink for Sink {
+        async fn record(
+            &self,
+            _: crate::events::EventScope,
+            _: crate::events::RunEvent,
+        ) -> Result<(), Error> {
+            panic!("discarded usage must use exact receipt identity")
+        }
+        async fn record_once(
+            &self,
+            _: crate::events::EventScope,
+            event: crate::events::RunEvent,
+            key: &str,
+        ) -> Result<(), Error> {
+            self.0.lock().unwrap().entry(key.into()).or_insert(event);
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("metered.sqlite")).unwrap());
+    let profile = Arc::new(
+        GovernanceProfile::new(
+            Arc::new(
+                InstalledBudget::install(
+                    store.clone(),
+                    BudgetLimits::default(),
+                    "context-length",
+                    1,
+                )
+                .unwrap(),
+            ),
+            BudgetLimits {
+                max_model_calls: Some(10),
+                ..Default::default()
+            },
+            ModelRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let scope = BudgetScope {
+        root_run_id: "run".into(),
+        identity: profile.identity().into(),
+    };
+    let mut ctx = RunContext::new("thread", "run");
+    let _guard = runtime::prepare(std::slice::from_ref(&profile), &mut ctx, false)
+        .await
+        .unwrap();
+    ModelJournalBinding.bind(&mut ctx).unwrap();
+    ctx.capabilities
+        .insert(ModelRecovery::new(store.clone(), "composition", &ctx));
+    let sink = Arc::new(Sink::default());
+    ctx.capabilities
+        .insert(crate::events::EventSinkBinding(sink.clone()));
+    let model = Length(AtomicUsize::new(0));
+    let mut previous = None;
+    for _ in 0..2 {
+        let observer = Arc::new(ContextDiscardObservation::default());
+        ctx.capabilities.insert_arc(observer.clone());
+        let result =
+            sample_context_model(&model, request(), &ctx, "ctx-compact", |_| async { Ok(()) })
+                .await;
+        assert!(matches!(result, Ok(ContextSampleOutcome::RetainOriginal)));
+        let proof = observer.take().unwrap().unwrap();
+        assert_eq!(
+            proof.usage,
+            ConfirmedFailureUsage {
+                input_tokens: 17,
+                output_tokens: 9,
+                physical_requests: 1
+            }
+        );
+        if let Some(prior) = previous.replace(proof.clone()) {
+            assert_eq!(prior, proof);
+        }
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ledger.used.model_calls,
+                ledger.used.input_tokens,
+                ledger.used.output_tokens
+            ),
+            (1, 17, 9)
+        );
+        assert_eq!(ledger.reserved, BudgetCost::default());
+        assert_eq!(ledger.active_operations, 0);
+    }
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    let events = sink.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events.values().next().unwrap(),
+        crate::events::RunEvent::ModelUsage {
+            input_tokens: 17,
+            output_tokens: 9,
+            ..
+        }
+    ));
+}
