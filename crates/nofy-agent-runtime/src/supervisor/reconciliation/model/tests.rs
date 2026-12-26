@@ -615,3 +615,229 @@ async fn cancelled_child_model_requires_original_fenced_evidence_and_settles_bot
     );
     assert_eq!(native.inspect(&scope).await.unwrap().unwrap(), settled);
 }
+
+#[tokio::test]
+async fn retired_accounting_settles_closed_root_while_next_turn_owns_thread() {
+    use crate::lease::LeaseAuthority;
+    use crate::model::physical::PhysicalObservation;
+    use crate::runtime_contract::{RunLifecycle, RuntimeHandle};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let native = SqliteStore::open(&db).unwrap();
+    let (_registry, system, _) = setup(
+        &native,
+        &dir.path().join("unused"),
+        Arc::new(tokio::sync::Notify::new()),
+        false,
+    );
+    let store = RuntimeHandle::erase(native.clone());
+    let compiled = system.program("chat").unwrap();
+    let ctx = RunContext::new("thread", "root");
+    let key = compiled.agent.checkpoint_key(&ctx.thread_id);
+    let lease = store
+        .acquire_lease(key.clone(), "worker".into(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mut root = ExecutionRecord {
+        submission: None,
+        run_id: ctx.run_id.clone(),
+        thread_id: ctx.thread_id.clone(),
+        snapshot: compiled.snapshot.clone(),
+        composition: compiled.agent.composition_identity().into(),
+        status: "running".into(),
+        outcome: None,
+        error: None,
+        model_failure: None,
+    };
+    store
+        .begin_execution(&lease, root.clone(), false)
+        .await
+        .unwrap();
+    let guarded = store.fenced_state(&lease).unwrap();
+    let journal = ModelRecovery::new(Arc::new(guarded.clone()), &root.composition, &ctx);
+    let fingerprint = "a".repeat(64);
+    let ticket = journal
+        .evidence_ticket(&ctx, "retired", &fingerprint, 0, 0)
+        .unwrap();
+    let scope = BudgetScope {
+        root_run_id: "root".into(),
+        identity: "original-floor".into(),
+    };
+    let spec = BudgetSpec {
+        scope: scope.clone(),
+        limits: BudgetLimits::default(),
+    };
+    let reserved = BudgetCost {
+        model_calls: 1,
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    let req = BudgetRequest {
+        operation_id: serde_json::to_string(&("retired", 0)).unwrap(),
+        fingerprint,
+        reserve: reserved,
+        depth: 0,
+        activity: BudgetActivity::Operation,
+        unbounded_tokens: false,
+    };
+    let BudgetGroupDecision::Ready(held) = guarded.admit_group(&[spec], &req, false).await.unwrap()
+    else {
+        panic!("expected original claim")
+    };
+    journal
+        .note_model_attempt(ModelReconciliationTarget {
+            ticket: ticket.clone(),
+            reserved,
+            unbounded_tokens: false,
+            evidence_accepted: false,
+            unmetered: false,
+            physical_receipts: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let physical = journal.physical_journal(ticket.clone()).unwrap();
+    let original = physical
+        .claim(1, "b".repeat(64), "c".repeat(64))
+        .await
+        .unwrap();
+    let receipts = physical.receipts().await.unwrap();
+    let proof = physical
+        .prepare_deferral(&held, 1, &receipts, None)
+        .await
+        .unwrap();
+    guarded.defer_model_group(&held, &proof).await.unwrap();
+    let cp = crate::Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: root.composition.clone(),
+        state: RunState {
+            complete: true,
+            execution_run_id: Some("root".into()),
+            ..Default::default()
+        },
+    };
+    guarded.save(&key, None, cp.clone()).await.unwrap();
+    root.status = "completed".into();
+    root.outcome = Some(RunOutcome::Completed {
+        output: "semantic winner".into(),
+        state: cp.state,
+    });
+    store.finish_execution(&lease, root.clone()).await.unwrap();
+    store.release_lease(&lease).await.unwrap();
+    // Old run is terminal; a different run now owns the same mutable thread key.
+    let next_lease = store
+        .acquire_lease(key.clone(), "next-worker".into(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mut next = root.clone();
+    next.run_id = "next".into();
+    next.status = "running".into();
+    next.outcome = None;
+    store
+        .begin_execution(&next_lease, next.clone(), false)
+        .await
+        .unwrap();
+    let next_cp = crate::Checkpoint {
+        version: 1,
+        revision: 2,
+        composition: root.composition.clone(),
+        state: RunState {
+            execution_run_id: Some("next".into()),
+            ..Default::default()
+        },
+    };
+    store
+        .fenced_state(&next_lease)
+        .unwrap()
+        .save(&key, Some(1), next_cp.clone())
+        .await
+        .unwrap();
+    // Original late callback is represented by immutable accounting evidence,
+    // not access to the new live execution or its checkpoint.
+    let reopened = SqliteStore::open(&db).unwrap();
+    let supervisor = RunSupervisor::new(RuntimeHandle::erase(reopened.clone()));
+    let debt = supervisor
+        .retired_model_accounting_targets("root", "root")
+        .await
+        .unwrap();
+    assert_eq!(debt.len(), 1);
+    assert_eq!(debt[0].ticket, ticket);
+    let unresolved = supervisor
+        .settle_retired_model_accounting("root", &ticket, None)
+        .await
+        .unwrap();
+    assert!(!unresolved.settled);
+    assert_eq!(unresolved.unknown_requests, 1);
+    let original_journal = ModelRecovery::new(Arc::new(reopened.clone()), &root.composition, &ctx);
+    original_journal
+        .physical_journal(ticket.clone())
+        .unwrap()
+        .observe(
+            &original,
+            PhysicalObservation::Usage {
+                input_tokens: 4,
+                output_tokens: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        supervisor
+            .settle_retired_model_accounting("next", &ticket, None)
+            .await
+            .is_err()
+    );
+    let result = supervisor
+        .settle_retired_model_accounting("root", &ticket, None)
+        .await
+        .unwrap();
+    assert!(result.settled && !result.already_settled);
+    assert_eq!(
+        (result.known_input_tokens, result.known_output_tokens),
+        (4, 2)
+    );
+    assert!(
+        supervisor
+            .settle_retired_model_accounting("root", &ticket, None)
+            .await
+            .unwrap()
+            .already_settled
+    );
+    assert!(
+        supervisor
+            .retired_model_accounting_targets("root", "root")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let ledger = reopened.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            ledger.used.model_calls,
+            ledger.used.input_tokens,
+            ledger.used.output_tokens,
+            ledger.active_operations
+        ),
+        (1, 4, 2, 0)
+    );
+    assert_eq!(ledger.reserved, BudgetCost::default());
+    assert_eq!(
+        content_digest(&reopened.load(&key).await.unwrap().unwrap()).unwrap(),
+        content_digest(&next_cp).unwrap()
+    );
+    assert_eq!(
+        content_digest(&reopened.execution_record("root").await.unwrap().unwrap()).unwrap(),
+        content_digest(&root).unwrap()
+    );
+    assert_eq!(
+        reopened
+            .execution_record("next")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "running"
+    );
+    store.release_lease(&next_lease).await.unwrap();
+}

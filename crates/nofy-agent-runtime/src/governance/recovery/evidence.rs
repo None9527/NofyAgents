@@ -207,6 +207,18 @@ impl ModelRecovery {
         saved.pending.insert(key, target);
         self.save_evidence(revision, saved).await
     }
+    pub(crate) async fn pending_model_target(
+        &self,
+        ticket: &ModelReconciliationTicket,
+    ) -> Result<Option<ModelReconciliationTarget>, Error> {
+        Ok(self
+            .load_evidence()
+            .await?
+            .1
+            .pending
+            .get(&key(ticket)?)
+            .cloned())
+    }
     pub(crate) async fn model_evidence(
         &self,
         ticket: &ModelReconciliationTicket,

@@ -285,6 +285,15 @@ struct JournalState {
     deferral: Option<DeferralIntent>,
 }
 
+/// Read-only, verified snapshot for the trusted accounting path. It deliberately
+/// contains no Model, dispatch token, or authority to change the agent outcome.
+pub(crate) struct RetiredAccountingIntent {
+    pub proof: ModelDeferral,
+    pub floors: Vec<(BudgetScope, BudgetRequest)>,
+    pub successor: Option<SuccessorPermit>,
+    pub unmetered: bool,
+}
+
 pub(crate) struct Journal {
     store: Arc<dyn Checkpointer>,
     composition: String,
@@ -792,6 +801,24 @@ impl Journal {
             .deferral
             .as_ref()
             .map(|intent| intent.proof(&self.ticket))
+            .transpose()
+    }
+
+    pub(crate) async fn retired_accounting_intent(
+        &self,
+    ) -> Result<Option<RetiredAccountingIntent>, Error> {
+        let (_, state) = self.load().await?;
+        state
+            .deferral
+            .as_ref()
+            .map(|intent| {
+                Ok(RetiredAccountingIntent {
+                    proof: intent.proof(&self.ticket)?,
+                    floors: intent.floors.clone(),
+                    successor: intent.successor,
+                    unmetered: intent.unmetered,
+                })
+            })
             .transpose()
     }
 

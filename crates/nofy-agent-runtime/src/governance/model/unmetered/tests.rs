@@ -384,6 +384,23 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
     })
     .await
     .unwrap();
+    let untouched = InMemoryBudgetStore::default();
+    let settlement = super::super::retired::settle_retired_for_recovery(
+        &journal,
+        &pending[0].ticket,
+        &untouched,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(settlement.settled && !settlement.already_settled);
+    assert_eq!(
+        (
+            settlement.known_input_tokens,
+            settlement.known_output_tokens
+        ),
+        (4, 1)
+    );
     assert_eq!(
         sample_model(&model, req, &ctx, "operation", true, |_| async { Ok(()) })
             .await

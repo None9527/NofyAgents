@@ -1363,6 +1363,32 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
             })
             .await
             .unwrap();
+        let settled = super::super::retired::settle_retired_for_recovery(
+            &journal,
+            &pending.ticket,
+            store.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(settled.settled && !settled.already_settled);
+        assert_eq!(
+            (
+                settled.known_input_tokens,
+                settled.known_output_tokens,
+                settled.unknown_requests
+            ),
+            (4, 1, 0)
+        );
+        let again = super::super::retired::settle_retired_for_recovery(
+            &journal,
+            &pending.ticket,
+            store.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(again.settled && again.already_settled);
         assert_eq!(
             sample_model(&model, request(), &context, "operation", true, |_| async {
                 Ok(())

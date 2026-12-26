@@ -406,3 +406,24 @@ Unmetered 路径沿用逐 attempt durable invocation receipt，同样只有持�
 重放后继已提交结果不产生新请求。SDK 旧路径不改变，现阶段遵守既有 profile 的尝试次数
 ceiling（无 meter 时可由可信部署插入 ModelRetryPolicy），之后做 V2 恢复窗口语义及 Host 安装能力，
 不是要求用户设置子 Agent 或上下文的限额。
+
+
+### M2：原账终态独立对账
+
+Host 的可信 Supervisor 通过历史 ExecutionRecord + 已记录 child lineage 定位精确原 ticket，
+读取 closed physical journal 的原始 floors 和退役 proof；不依赖当前对话 checkpoint 仍属于这次 run，
+不会获取发送/重试权限，也不需要重新执行 Agent。native BudgetStore 原有 defer 和 settle_group
+事务负责原始账务，独立对账与采样恢复复用一份确定性失败回执构造；Unknown 保持待结算。
+原账债务查询与旧的语义 reconciliation 查询分离，任务完成/新 turn/故障重开仍可查询。
+账务完成不能改写已完成 run、job、下一轮 checkpoint 或物理请求 identity。未决原账证据
+必须仍受 retention 保护；已完成原账保留真实 receipt 和审计记录。此能力是底层可信 SDK/Host
+接口，不是 Agent tool 或用户每轮操作。
+
+### Context 2.1 生命周期边界（用户 2026-12-27 确认）
+
+原始 Artifact 身份独立于会话和临时网关句柄；Runtime 控制持久引用、权限、可达性和回收。
+Agent 负责语义何时读取或省略；上下文构建不拥有原件删除权。派生预览/模型适配缓存可按策略淘汰，
+但来源版本、任务证据和原始内容仍须可恢复；未观察的活跃输入不能预先丢弃。跨会话/派生任务/
+分支/版本发布只继承显式授权的引用，不因 hash 相同扩大访问权限。GC 采用原子引用可达性和
+租约/正在使用保护，不以 TTL 或网关 file ID 到期推断原始对象可删除。普通路径不能引入额外
+模型轮次；真实评估从端到端精度、摩擦、耗时、传输和内存综合比较。M2/M3 稳定收口之后单独实现。

@@ -13,7 +13,8 @@ mod fingerprint;
 pub(crate) use fingerprint::child_fingerprint;
 mod memory;
 mod model;
-pub use model::{operation_context, operation_scope, sample_model};
+pub use model::settle_retired_model_accounting;
+pub use model::{RetiredModelAccounting, operation_context, operation_scope, sample_model};
 #[cfg(feature = "sqlite")]
 mod view;
 pub use crate::runtime_contract::BudgetPage;

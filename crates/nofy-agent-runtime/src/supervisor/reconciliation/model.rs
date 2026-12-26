@@ -99,6 +99,75 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         .model_targets()
         .await
     }
+    /// Enumerate accounting debt of a recorded run or child even after its
+    /// conversational checkpoint has advanced. Only closed retired physical
+    /// attempts belong here; live/unknown semantic attempts keep their
+    /// original reconciliation interface.
+    pub async fn retired_model_accounting_targets(
+        &self,
+        root: &str,
+        run: &str,
+    ) -> Result<Vec<ModelReconciliationTarget>, Error> {
+        crate::system::bounded_name(root)?;
+        let record = self
+            .store
+            .execution_record(root)
+            .await?
+            .ok_or_else(|| Error::Checkpoint("retired accounting root not found".into()))?;
+        let target = self.model_target(&record, run).await?;
+        let recovery = ModelRecovery::new(
+            Arc::new(self.store.clone()),
+            &target.composition,
+            &target.context,
+        );
+        let mut retired = Vec::new();
+        for pending in recovery.model_targets().await? {
+            if recovery
+                .physical_journal(pending.ticket.clone())?
+                .deferred_proof()
+                .await?
+                .is_some()
+            {
+                retired.push(pending);
+            }
+        }
+        Ok(retired)
+    }
+
+    /// Settle only the original retired physical usage, including after the
+    /// root/child has finished and its thread has moved on. Unlike model
+    /// reconciliation this neither acquires a dispatch lease nor modifies
+    /// the current checkpoint, operation result, or job lifecycle.
+    pub async fn settle_retired_model_accounting(
+        &self,
+        root: &str,
+        ticket: &crate::governance::ModelReconciliationTicket,
+        authority: Option<&dyn crate::model::physical::ReceiptAuthority>,
+    ) -> Result<crate::governance::RetiredModelAccounting, Error> {
+        crate::system::bounded_name(root)?;
+        ticket.validate()?;
+        let record = self
+            .store
+            .execution_record(root)
+            .await?
+            .ok_or_else(|| Error::Checkpoint("retired accounting root not found".into()))?;
+        let target = self.model_target(&record, &ticket.request.run_id).await?;
+        if target.context.thread_id != ticket.request.thread_id {
+            return Err(Error::Checkpoint(
+                "retired accounting target identity changed".into(),
+            ));
+        }
+        // The immutable history record plus exact closed physical journal and
+        // original native ledger are the authority. A newer active thread may
+        // use the same checkpoint key; it is not consulted or modified here.
+        crate::governance::settle_retired_model_accounting(
+            Arc::new(self.store.clone()),
+            &target.composition,
+            ticket,
+            authority,
+        )
+        .await
+    }
     pub(in crate::supervisor) async fn accept_model_reconciliation_leased(
         &self,
         compiled: &ExecutionPlan,

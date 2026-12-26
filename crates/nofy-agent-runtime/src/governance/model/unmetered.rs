@@ -92,20 +92,21 @@ where
                         "effect_regeneration_proven":physical_journal.regeneration_authorized().await?,"physical_receipts":receipts}),
                         ));
                     }
-                    let outcome=CachedModel::Failed{
-                    failure:ModelFailure{category:"transport".into(),message:"original physical model requests reconciled; no recoverable native answer".into(),
-                        status:None,retryable:successor.is_some(),retry_after_ms:None,code:Some("lost_native_response".into()),details:Value::Null},
-                    retry_at_ms:successor.map_or(0, |permit|permit.retry_at_ms),accounting:"unmetered_reconciled".into(),
-                    failure_usage:(usage.known_requests>0).then_some(ConfirmedFailureUsage{input_tokens:usage.known_input,output_tokens:usage.known_output,physical_requests:usage.known_requests}),
-                    partial_usage:None,
-                };
-                    physical_journal
-                        .prepare_settlement(BudgetReceipt {
-                            used: BudgetCost::default(),
-                            value: serde_json::to_value(&outcome)
-                                .map_err(|e| Error::Checkpoint(e.to_string()))?,
-                        })
-                        .await?;
+                    let intent = physical_journal
+                        .retired_accounting_intent()
+                        .await?
+                        .ok_or_else(|| {
+                            Error::Checkpoint("retired accounting intent missing".into())
+                        })?;
+                    let receipt = retired::accounting_receipt(
+                        &receipts,
+                        usage,
+                        &intent,
+                        BudgetCost::default(),
+                    )?;
+                    let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
+                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    physical_journal.prepare_settlement(receipt).await?;
                     journal.settle_unmetered(&target, outcome).await?
                 } else {
                     let mut attempt_context = context.clone();

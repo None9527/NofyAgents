@@ -11,6 +11,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 mod evidence;
+mod retired;
+pub use retired::RetiredModelAccounting;
+pub use retired::settle_retired_model_accounting;
 mod unmetered;
 
 #[derive(Clone)]
@@ -405,6 +408,13 @@ where
                         json!({"kind":"retired_model_result","operation_id":operation,"message":"Only original accounting evidence may reconcile a retired attempt"}),
                     ));
                 }
+                if evidence.native_settlement.is_some() || evidence.physical_recovery.is_some() {
+                    if let Some(proof) = &evidence.deferred {
+                        // A recovery worker may observe exact late usage before
+                        // the retiring worker's ledger defer committed.
+                        runtime::defer_model_accounting(&held, proof).await?;
+                    }
+                }
                 if let Some(receipt) = evidence.native_settlement.take() {
                     let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
                         .map_err(|e| {
@@ -424,62 +434,76 @@ where
                     // We know what was sent and billed, but never manufacture
                     // a lost model answer. Retry is a *new* admitted physical
                     // attempt; hosted provider effects require separate proof.
-                    let calls = receipts.len() as u64 - physical.unsent;
-                    let failure_usage = (calls > 0
-                        && (physical.known_input > 0 || physical.known_output > 0))
-                        .then_some(ConfirmedFailureUsage {
-                            input_tokens: physical.known_input,
-                            output_tokens: physical.known_output,
-                            physical_requests: calls,
-                        });
-                    let failure = ModelFailure {
+                    let receipt = if evidence.deferred.is_some() {
+                        let intent = evidence
+                            .physical_journal()?
+                            .ok_or_else(|| {
+                                Error::Checkpoint("retired physical journal missing".into())
+                            })?
+                            .retired_accounting_intent()
+                            .await?
+                            .ok_or_else(|| {
+                                Error::Checkpoint("retired accounting intent missing".into())
+                            })?;
+                        retired::accounting_receipt(&receipts, physical, &intent, reserved)?
+                    } else {
+                        let calls = receipts.len() as u64 - physical.unsent;
+                        let failure_usage = (calls > 0
+                            && (physical.known_input > 0 || physical.known_output > 0))
+                            .then_some(ConfirmedFailureUsage {
+                                input_tokens: physical.known_input,
+                                output_tokens: physical.known_output,
+                                physical_requests: calls,
+                            });
+                        let failure = ModelFailure {
                         category: "transport".into(),
                         message: "original physical model requests reconciled; no recoverable native answer".into(),
                         status: None,
-                        retryable: evidence.successor.is_some() || (evidence.deferred.is_none() && (!crate::model::has_hosted_tools(&request) || calls == physical.no_effect)),
+                        retryable: !crate::model::has_hosted_tools(&request) || calls == physical.no_effect,
                         retry_after_ms: None,
                         code: Some("lost_native_response".into()),
                         details: Value::Null,
                     };
-                    let outcome = CachedModel::Failed {
-                        failure,
-                        retry_at_ms: evidence
-                            .successor
-                            .map_or_else(now_ms, |permit| permit.retry_at_ms),
-                        failure_usage,
-                        partial_usage: None,
-                        accounting: if calls == 0 {
-                            "not_dispatched"
-                        } else if failure_usage.is_some() {
-                            "confirmed_failed_response"
-                        } else if calls == physical.no_effect {
-                            "reconciled_no_effect"
-                        } else {
-                            "confirmed_zero_usage"
+                        let outcome = CachedModel::Failed {
+                            failure,
+                            retry_at_ms: now_ms(),
+                            failure_usage,
+                            partial_usage: None,
+                            accounting: if calls == 0 {
+                                "not_dispatched"
+                            } else if failure_usage.is_some() {
+                                "confirmed_failed_response"
+                            } else if calls == physical.no_effect {
+                                "reconciled_no_effect"
+                            } else {
+                                "confirmed_zero_usage"
+                            }
+                            .into(),
+                        };
+                        let mut value = serde_json::to_value(&outcome)
+                            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                        let fields = value.as_object_mut().ok_or_else(|| {
+                            Error::Checkpoint("invalid model outcome metadata".into())
+                        })?;
+                        fields.insert(
+                            "physical_receipts".into(),
+                            serde_json::to_value(receipts)
+                                .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                        );
+                        fields.insert("transport_dispatches".into(), json!(calls));
+                        BudgetReceipt {
+                            used: BudgetCost {
+                                steps: reserved.steps,
+                                model_calls: calls,
+                                input_tokens: physical.known_input,
+                                output_tokens: physical.known_output,
+                                ..Default::default()
+                            },
+                            value,
                         }
-                        .into(),
                     };
-                    let mut value = serde_json::to_value(&outcome)
+                    let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
                         .map_err(|e| Error::Checkpoint(e.to_string()))?;
-                    let fields = value.as_object_mut().ok_or_else(|| {
-                        Error::Checkpoint("invalid model outcome metadata".into())
-                    })?;
-                    fields.insert(
-                        "physical_receipts".into(),
-                        serde_json::to_value(receipts)
-                            .map_err(|e| Error::Checkpoint(e.to_string()))?,
-                    );
-                    fields.insert("transport_dispatches".into(), json!(calls));
-                    let receipt = BudgetReceipt {
-                        used: BudgetCost {
-                            steps: reserved.steps,
-                            model_calls: calls,
-                            input_tokens: physical.known_input,
-                            output_tokens: physical.known_output,
-                            ..Default::default()
-                        },
-                        value,
-                    };
                     evidence.prepare_settlement(receipt.clone()).await?;
                     let settled = runtime::settle(&held, receipt).await;
                     if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
