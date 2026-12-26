@@ -541,8 +541,7 @@ async fn execute(
                     &exchange.path,
                 ))?
             };
-            let request_digest = format!("{:x}", Sha256::digest(&body));
-            Some((dispatch, route, request_digest))
+            Some((dispatch, route))
         } else {
             None
         };
@@ -557,14 +556,23 @@ async fn execute(
                     Mode::Sse => "text/event-stream",
                     Mode::Json => "application/json",
                 },
-            )
-            .body(body);
+            );
         let physical = match physical {
-            Some((dispatch, route, request_digest)) => {
-                Some(dispatch.before_physical_send(route, request_digest).await?)
+            Some((dispatch, route)) => {
+                let claim = if connection.resilient {
+                    dispatch
+                        .before_physical_send_with_body(route, &body)
+                        .await?
+                } else {
+                    dispatch
+                        .before_physical_send(route, format!("{:x}", Sha256::digest(&body)))
+                        .await?
+                };
+                Some(claim)
             }
             None => None,
         };
+        request = request.body(body);
         if let Some(physical) = &physical {
             let identity = physical.request();
             if let Some(authority) = &identity.receipt_authority {

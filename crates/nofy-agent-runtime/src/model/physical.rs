@@ -7,7 +7,7 @@ use crate::governance::{
 };
 use crate::{Checkpoint, Checkpointer, Error, RunState};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +61,19 @@ pub trait ReceiptAuthority: Send + Sync {
 
 #[derive(Clone)]
 pub struct ReceiptAuthorityBinding(pub Arc<dyn ReceiptAuthority>);
+
+/// Trusted deployment-installed effect classifier, independent of billing.
+/// The classifier must know the exact route (including credential scope and
+/// protocol revision) and inspect the actual outbound wire body. Return None
+/// for unknown routes, hosted actions, stored responses or uncertain semantics.
+/// A positive classification permits only a fresh generation; it never proves
+/// the original request was unbilled or was not executed.
+pub trait GenerationEffectAuthority: Send + Sync {
+    fn certify_generation_only(&self, route: &str, wire_body: &[u8]) -> Option<String>;
+}
+
+#[derive(Clone)]
+pub struct GenerationEffectAuthorityBinding(pub Arc<dyn GenerationEffectAuthority>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,6 +170,9 @@ struct DeferralIntent {
     floors: Vec<(BudgetScope, BudgetRequest)>,
     original_receipts: Vec<PhysicalReceipt>,
     local_dispatch_count: u64,
+    // Immutable classification for the exact ordinal/body/route in original_receipts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generation_only: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unmetered: bool,
 }
@@ -187,6 +203,11 @@ impl DeferralIntent {
             })
             || self.original_receipts.is_empty()
             || self.original_receipts.len() as u64 != self.local_dispatch_count
+            || self.generation_only.iter().any(|(ordinal, identity)| {
+                *ordinal == 0
+                    || *ordinal > self.local_dispatch_count
+                    || !validate_identity(identity)
+            })
             || summarize(&self.original_receipts)?.unknown == 0
         {
             return Err(error("invalid original model deferral intent"));
@@ -196,6 +217,16 @@ impl DeferralIntent {
             fingerprint: r.request_fingerprint.clone(),
             scopes,
             evidence_digest: crate::system::content_digest(&(ticket, self))?,
+        })
+    }
+    fn regeneration_authorized(&self) -> bool {
+        self.original_receipts.iter().all(|receipt| {
+            matches!(receipt.observation, Some(PhysicalObservation::Unsent))
+                || receipt
+                    .authoritative
+                    .as_ref()
+                    .is_some_and(|proof| proof.outcome == AuthoritativeOutcome::NoEffect)
+                || self.generation_only.contains_key(&receipt.request.ordinal)
         })
     }
     fn check_current(&self, current: &[PhysicalReceipt]) -> Result<(), Error> {
@@ -226,6 +257,8 @@ impl DeferralIntent {
 struct JournalState {
     ticket: ModelReconciliationTicket,
     requests: Vec<PhysicalReceipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generation_only: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settlement: Option<BudgetReceipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -282,6 +315,7 @@ impl Journal {
                 JournalState {
                     ticket: self.ticket.clone(),
                     requests: Vec::new(),
+                    generation_only: BTreeMap::new(),
                     settlement: None,
                     closed: false,
                     owner_epoch: None,
@@ -320,7 +354,17 @@ impl Journal {
                         }
                     }
                 }
+                if state.generation_only.iter().any(|(ordinal, identity)| {
+                    *ordinal == 0
+                        || *ordinal > state.requests.len() as u64
+                        || !validate_identity(identity)
+                }) {
+                    return Err(error("invalid physical effect authority evidence"));
+                }
                 if let Some(intent) = &state.deferral {
+                    if intent.generation_only != state.generation_only {
+                        return Err(error("deferred physical effect evidence changed"));
+                    }
                     intent.proof(&state.ticket)?;
                     intent.check_current(&state.requests)?;
                     if !state.closed {
@@ -373,6 +417,7 @@ impl Journal {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn claim_scoped(
         &self,
         ordinal: u64,
@@ -380,6 +425,24 @@ impl Journal {
         request_digest: String,
         receipt_authority: Option<String>,
     ) -> Result<PhysicalRequest, Error> {
+        self.claim_with_effect(ordinal, route, request_digest, receipt_authority, None)
+            .await
+    }
+
+    pub(crate) async fn claim_with_effect(
+        &self,
+        ordinal: u64,
+        route: String,
+        request_digest: String,
+        receipt_authority: Option<String>,
+        generation_only: Option<String>,
+    ) -> Result<PhysicalRequest, Error> {
+        if generation_only
+            .as_ref()
+            .is_some_and(|id| !validate_identity(id))
+        {
+            return Err(error("invalid generation-only authority identity"));
+        }
         if !validate_identity(&route) || !validate_identity(&request_digest) {
             return Err(error("invalid physical model route/request digest"));
         }
@@ -421,6 +484,9 @@ impl Journal {
             request_digest,
             receipt_authority,
         };
+        if let Some(authority) = generation_only {
+            state.generation_only.insert(ordinal, authority);
+        }
         state.requests.push(PhysicalReceipt {
             request: request.clone(),
             observation: None,
@@ -661,6 +727,7 @@ impl Journal {
             floors,
             original_receipts: original_receipts.to_vec(),
             local_dispatch_count,
+            generation_only: state.generation_only.clone(),
             unmetered,
         };
         intent.check_current(&state.requests)?;
@@ -691,6 +758,14 @@ impl Journal {
             .as_ref()
             .map(|intent| intent.proof(&self.ticket))
             .transpose()
+    }
+
+    pub(crate) async fn regeneration_authorized(&self) -> Result<bool, Error> {
+        let (_, state) = self.load().await?;
+        Ok(state
+            .deferral
+            .as_ref()
+            .is_some_and(DeferralIntent::regeneration_authorized))
     }
 
     /// Durable write-ahead of the native logical settlement, after collection
@@ -856,6 +931,102 @@ mod tests {
             attempt: 0,
         }
     }
+    #[tokio::test]
+    async fn generation_effect_authority_is_bound_to_actual_wire_and_durable_retirement() {
+        struct Authority;
+        impl GenerationEffectAuthority for Authority {
+            fn certify_generation_only(&self, route: &str, wire: &[u8]) -> Option<String> {
+                (route == "b".repeat(64) && wire == b"pure generation").then(|| "c".repeat(64))
+            }
+        }
+        use sha2::{Digest, Sha256};
+        let store = Arc::new(crate::InMemoryCheckpointer::default());
+        for (operation, route, body, expected) in [
+            ("pure", "b".repeat(64), b"pure generation".as_slice(), true),
+            (
+                "hosted",
+                "b".repeat(64),
+                b"hosted side effect".as_slice(),
+                false,
+            ),
+            (
+                "foreign",
+                "f".repeat(64),
+                b"pure generation".as_slice(),
+                false,
+            ),
+        ] {
+            let t = ticket(operation);
+            let journal = Journal::new(store.clone(), "composition", t.clone()).unwrap();
+            let dispatch = crate::model::ModelDispatch::journaled(Some(journal))
+                .with_effect_authority(Some(Arc::new(GenerationEffectAuthorityBinding(Arc::new(
+                    Authority,
+                )))));
+            let physical = dispatch
+                .before_physical_send_with_body(route, body)
+                .await
+                .unwrap();
+            assert_eq!(
+                physical.request().request_digest,
+                format!("{:x}", Sha256::digest(body))
+            );
+            let (count, _) = dispatch.close_attempt().unwrap();
+            let receipts = dispatch.physical_receipts().await.unwrap();
+            let reopened = Journal::new(store.clone(), "composition", t.clone()).unwrap();
+            assert!(!reopened.regeneration_authorized().await.unwrap());
+            let proof = reopened
+                .prepare_unmetered_deferral(count, &receipts)
+                .await
+                .unwrap();
+            assert_eq!(reopened.regeneration_authorized().await.unwrap(), expected);
+            // A late billed result cannot mutate the original authority or permit replay.
+            physical
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .deferred_proof()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .evidence_digest,
+                proof.evidence_digest
+            );
+            assert_eq!(reopened.regeneration_authorized().await.unwrap(), expected);
+            assert!(
+                reopened
+                    .claim(2, "b".repeat(64), "d".repeat(64))
+                    .await
+                    .is_err()
+            );
+        }
+        // A digest-only legacy adapter cannot reuse an authority's decision.
+        let t = ticket("legacy");
+        let journal = Journal::new(store.clone(), "composition", t.clone()).unwrap();
+        let dispatch =
+            crate::model::ModelDispatch::journaled(Some(journal)).with_effect_authority(Some(
+                Arc::new(GenerationEffectAuthorityBinding(Arc::new(Authority))),
+            ));
+        dispatch
+            .before_physical_send(
+                "b".repeat(64),
+                format!("{:x}", Sha256::digest(b"pure generation")),
+            )
+            .await
+            .unwrap();
+        let (count, _) = dispatch.close_attempt().unwrap();
+        let journal = Journal::new(store, "composition", t).unwrap();
+        journal
+            .prepare_unmetered_deferral(count, &dispatch.physical_receipts().await.unwrap())
+            .await
+            .unwrap();
+        assert!(!journal.regeneration_authorized().await.unwrap());
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn deferred_physical_intent_survives_crash_before_ledger_commit() {

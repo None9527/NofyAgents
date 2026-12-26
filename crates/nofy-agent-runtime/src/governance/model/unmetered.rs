@@ -60,7 +60,8 @@ where
                 if receipts.is_empty() || usage.unknown != 0 {
                     return Err(Error::GovernancePaused(
                         json!({"kind":"model_uncertain","ticket":ticket,
-                        "unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
+                        "unmetered":true,"accounting_deferred":true,
+                        "effect_regeneration_proven":physical_journal.regeneration_authorized().await?,"physical_receipts":receipts}),
                     ));
                 }
                 let outcome=CachedModel::Failed{
@@ -87,7 +88,7 @@ where
                                 context
                                     .capabilities
                                     .get::<crate::model::physical::ReceiptAuthorityBinding>(),
-                            ),
+                            ).with_effect_authority(context.capabilities.get::<crate::model::physical::GenerationEffectAuthorityBinding>()),
                     );
                     attempt_context.capabilities.insert_arc(dispatch.clone());
                     Some(dispatch)
@@ -114,15 +115,14 @@ where
                         let physical = crate::model::physical::summarize(&receipts)?;
                         if !receipts.is_empty()
                             && receipts.len() as u64 == sent
-                            && ambiguous_retryable_failure(&result, &physical)
+                            && ambiguous_retryable_failure(&result, &physical, true)
                         {
-                            journal
-                                .physical_journal(ticket.clone())?
-                                .prepare_unmetered_deferral(sent, &receipts)
-                                .await?;
+                            let retired = journal.physical_journal(ticket.clone())?;
+                            retired.prepare_unmetered_deferral(sent, &receipts).await?;
                             return Err(Error::GovernancePaused(
                                 json!({"kind":"model_uncertain","ticket":ticket,
-                                "unmetered":true,"accounting_deferred":true,"physical_receipts":receipts}),
+                                "unmetered":true,"accounting_deferred":true,
+                                "effect_regeneration_proven":retired.regeneration_authorized().await?,"physical_receipts":receipts}),
                             ));
                         }
                     }

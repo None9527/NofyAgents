@@ -270,6 +270,7 @@ pub struct ModelDispatch {
     state: std::sync::Mutex<DispatchState>,
     journal: Option<std::sync::Arc<physical::Journal>>,
     authority: Option<std::sync::Arc<physical::ReceiptAuthorityBinding>>,
+    effect_authority: Option<std::sync::Arc<physical::GenerationEffectAuthorityBinding>>,
 }
 
 pub struct PhysicalDispatch {
@@ -305,12 +306,49 @@ impl ModelDispatch {
         self
     }
 
+    pub(crate) fn with_effect_authority(
+        mut self,
+        authority: Option<std::sync::Arc<physical::GenerationEffectAuthorityBinding>>,
+    ) -> Self {
+        self.effect_authority = authority;
+        self
+    }
+
+    /// Exact wire-body path for an installed effect classifier. The Runtime
+    /// computes the digest itself so the classification cannot be moved to
+    /// another payload by an adapter reporting a different digest.
+    pub async fn before_physical_send_with_body(
+        &self,
+        route: String,
+        body: &[u8],
+    ) -> Result<PhysicalDispatch, Error> {
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(body));
+        let generation_only = self
+            .effect_authority
+            .as_ref()
+            .filter(|_| self.journal.is_some())
+            .and_then(|authority| authority.0.certify_generation_only(&route, body));
+        self.before_physical_send_classified(route, digest, generation_only)
+            .await
+    }
+
     /// A journaled native adapter must persist a possible-send claim before IO.
     /// This token is correlation evidence, never a blanket retry permission.
     pub async fn before_physical_send(
         &self,
         route: String,
         request_digest: String,
+    ) -> Result<PhysicalDispatch, Error> {
+        self.before_physical_send_classified(route, request_digest, None)
+            .await
+    }
+
+    async fn before_physical_send_classified(
+        &self,
+        route: String,
+        request_digest: String,
+        generation_only: Option<String>,
     ) -> Result<PhysicalDispatch, Error> {
         if !physical::validate_identity(&route) || !physical::validate_identity(&request_digest) {
             return Err(Error::Checkpoint(
@@ -325,7 +363,7 @@ impl ModelDispatch {
         let request = match &self.journal {
             Some(journal) => {
                 journal
-                    .claim_scoped(ordinal, route, request_digest, authority)
+                    .claim_with_effect(ordinal, route, request_digest, authority, generation_only)
                     .await?
             }
             None => physical::PhysicalRequest {

@@ -181,8 +181,11 @@ where
 fn ambiguous_retryable_failure(
     result: &Result<ModelResponse, Error>,
     physical: &crate::model::physical::UsageSummary,
+    resilient: bool,
 ) -> bool {
-    physical.ambiguous_transport
+    // V2 does not infer a trustworthy no-effect or no-billing receipt from
+    // a retryable HTTP status (including 429). Keep frozen V1 behavior.
+    (physical.ambiguous_transport || (resilient && physical.unknown > 0))
         && matches!(result, Err(Error::ModelFailure(failure)) if failure.retryable)
 }
 /// The shared model operation boundary, also used by compaction. Without an
@@ -425,8 +428,13 @@ where
                     // may finish this exact transition. No old tool/response or
                     // new sampling call is authorized by the accounting proof.
                     runtime::defer_model_accounting(&held, proof).await?;
+                    let generation_only = match evidence.physical_journal()? {
+                        Some(journal) => journal.regeneration_authorized().await?,
+                        None => false,
+                    };
                     return Err(Error::GovernancePaused(json!({
                         "kind":"budget_uncertain","operation_id":operation,"accounting_deferred":true,
+                        "effect_regeneration_proven":generation_only,
                         "original_reservation":reserved,"original_unbounded_tokens":original_unbounded,
                         "physical_receipts":match evidence.physical_journal()? {
                             Some(journal)=>journal.receipts().await?,None=>Vec::new()
@@ -447,7 +455,7 @@ where
                                     context
                                         .capabilities
                                         .get::<crate::model::physical::ReceiptAuthorityBinding>(),
-                                ),
+                                ).with_effect_authority(context.capabilities.get::<crate::model::physical::GenerationEffectAuthorityBinding>()),
                         );
                         attempt_context.capabilities.insert_arc(dispatch.clone());
                         Some(dispatch)
@@ -495,10 +503,14 @@ where
                     // not automatic permission to send this logical request again.
                     // Keep the existing pending reservation and release live worker
                     // resources. The original reconciliation authority can settle it.
-                    if ambiguous_retryable_failure(&result, &physical)
-                        && let Err(Error::ModelFailure(failure)) = &result
+                    if ambiguous_retryable_failure(
+                        &result,
+                        &physical,
+                        model.supports_deferred_accounting(),
+                    ) && let Err(Error::ModelFailure(failure)) = &result
                     {
                         let mut accounting_deferred = false;
+                        let mut generation_only = false;
                         if coverage_complete
                             && model.supports_deferred_accounting()
                             && runtime::supports_deferral(&held)
@@ -514,9 +526,11 @@ where
                                 .await?;
                             runtime::defer_model_accounting(&held, &proof).await?;
                             accounting_deferred = true;
+                            generation_only = journal.regeneration_authorized().await?;
                         }
                         return Err(Error::GovernancePaused(json!({
                             "kind":"budget_uncertain", "operation_id":operation,"accounting_deferred":accounting_deferred,
+                            "effect_regeneration_proven":generation_only,
                             "original_reservation":reserved, "original_unbounded_tokens":original_unbounded,
                             "transport_failure":{"category":failure.category,"code":failure.code,"status":failure.status},
                             "physical_receipts":physical_receipts

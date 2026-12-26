@@ -382,3 +382,15 @@ UserParts 非文本块，active.rs 拒绝非文本 tool evidence 并只投影模
 已观察与未观察媒体、权限边界、故障重启与原件恢复；对照无预处理、只做纯文本摘要、智能可逆投影，
 量化正确率、重复读取次数、总 token、序列化/内存、任务耗时和人工介入。先解决真实任务约束，
 不把压缩比作为单一目标。
+
+
+### M2：执行效果与账务分离的原始证据
+
+GenerationEffectAuthorityBinding 是部署时可信能力，不是模型提示、网关错误码或账务回执。
+V2 Executor 提供真正编码的 wire body，Runtime 自行计算该 body 的 SHA-256；只有精确 route 与
+body 经安装的可信分类器确认纯生成，才把该 authority identity 和物理序号原子写入原始 journal。
+未知路由、含 provider-hosted 操作和存储行为的 body、只提供 digest 的 SDK 旧适配器均无自动许可信号。
+Deferral 原始快照包含该证据，原账未决不会被视作零。迟到回执不能改变分类或重新打开原物理 ID。
+V2 的 retryable HTTP 状态（包括 429）不自动证明没有效果及账单；V1 保持冻结语义。
+现阶段仅持久化证据及报告 effect_regeneration_proven，还没有授权下一次物理调用。
+后续需把明确的 successor permit、重试延时、原账独立对账与新候选语义提交整合到同一执行状态机，不能用此布尔结果直接绕过 admission。
