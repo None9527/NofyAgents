@@ -40,6 +40,7 @@ pub(crate) async fn http_failure(
     cap: usize,
     first_body_ms: u64,
     idle_ms: u64,
+    diagnostic_deadline_ms: Option<u64>,
 ) -> HttpFailureOutcome {
     let status = response.status();
     let retry_after_ms = response
@@ -48,6 +49,8 @@ pub(crate) async fn http_failure(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| retry_after(v, SystemTime::now()));
     let mut body = Vec::new();
+    let diagnostic_deadline =
+        diagnostic_deadline_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
     while body.len() < cap {
         use nofy_agent_runtime::model::timing::Phase;
         let phase = if body.is_empty() {
@@ -55,16 +58,17 @@ pub(crate) async fn http_failure(
         } else {
             Phase::Stream
         };
+        let network_wait = Duration::from_millis(if body.is_empty() {
+            first_body_ms
+        } else {
+            idle_ms
+        });
+        let wait = diagnostic_deadline.map_or(network_wait, |deadline| {
+            network_wait.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        });
         let chunk = match crate::transport::timing::wait(
             phase,
-            tokio::time::timeout(
-                Duration::from_millis(if body.is_empty() {
-                    first_body_ms
-                } else {
-                    idle_ms
-                }),
-                response.chunk(),
-            ),
+            tokio::time::timeout(wait, response.chunk()),
         )
         .await
         {

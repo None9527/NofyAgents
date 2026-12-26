@@ -51,10 +51,9 @@ pub(super) fn connection(resilient: bool) -> Value {
             }
         }}
     }});
-    if resilient {
-        let properties = schema["properties"]
-            .as_object_mut()
-            .expect("connection properties");
+    if resilient
+        && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+    {
         for key in [
             "timeout_ms",
             "idle_timeout_ms",

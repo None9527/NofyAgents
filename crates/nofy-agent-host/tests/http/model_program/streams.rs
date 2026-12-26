@@ -255,7 +255,7 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         let source = json!({"schema_version":1,"name":"isolated-profile","modules":[
             {"reference":r("code"),"factory":"resource.artifact","config":{"bundle":artifact}},
             {"reference":r("protocol"),"factory":"resource.model_protocol","config":protocol_cfg,"dependencies":{"artifact":r("code")}},
-            {"reference":r("connection"),"factory":"resource.model_connection","config":{"base_url":format!("{}/v1/",provider.url),"allow_insecure_http":true,"models":["test-model"],"headers":{"anthropic-version":"2023-06-01"}}},
+            {"reference":r("connection"),"factory":"resource.model_connection_v2","config":{"base_url":format!("{}/v1/",provider.url),"allow_insecure_http":true,"models":["test-model"],"headers":{"anthropic-version":"2023-06-01"}}},
             {"reference":r("model"),"factory":"model.programmed","config":{"model":"test-model"},"dependencies":{"protocol":r("protocol"),"connection":r("connection")}},
             {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"test"}}
         ],"programs":{"chat":{"kind":"agent","definition":{"name":"chat","model":r("model"),"prompt":r("prompt")}}}});

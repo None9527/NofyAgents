@@ -93,7 +93,11 @@ fn packaged_model_examples_use_exact_external_artifacts_and_no_legacy_factories(
     for old in ["resource.sampler", "model.connected"] {
         assert!(!factories.iter().any(|f| f == old));
     }
-    for new in ["resource.model_connection", "model.programmed"] {
+    for new in [
+        "resource.model_connection",
+        "resource.model_connection_v2",
+        "model.programmed",
+    ] {
         assert!(factories.iter().any(|f| f == new));
     }
     // Protocol execution requires the Loader's injected physical owner, just

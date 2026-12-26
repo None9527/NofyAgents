@@ -614,6 +614,11 @@ async fn execute(
                 ),
                 connection.lifecycle.first_body_ms,
                 connection.lifecycle.idle_ms,
+                // A known HTTP rejection is not a live inference. Bound the optional
+                // diagnostic body independently, retaining status and Retry-After.
+                connection
+                    .resilient
+                    .then_some(connection.lifecycle.idle_ms.min(30_000)),
             )
             .await
             {

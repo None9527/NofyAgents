@@ -259,3 +259,19 @@ campaign gateway socket idle 提升至 300s，尚需按真实 provider 路径进
 项目生成源与 module sync 通过。完整 Host、Eval、SDK/Python 仍在运行，不提前宣布 M1 完成。
 首次 Python 测试 1 个失败来自未导出共享 CARGO_TARGET_DIR 的执行环境，不视作代码失败，
 完整门禁在同一构建目录重新运行。M2 尚未启用未知账务续跑。
+
+### M1 本地验收结果（2026-12-27 01:36 CST）
+
+独立 loopback transport 长队列真实墙钟 950.22s，通过 1/1；一直心跳到合法完成，
+仅一个物理请求，不等同于远端模型能力基准。86 个 executor 测试和 13 个独立 Host model_program
+测试通过，包含直接在 Host 装配 V2 连接而非 Main Agent：三协议 Native/Rhai、状态/取消、历史和大流。
+Project/Eval 123 项通过、Python 193/199 通过（6 个既有条件跳过）、SDK/路由/Schema contract、
+模块生成同步、依赖边界与 lint ratchets 通过。首次 source.rs 失败来自新工厂名与仍期待 V1 的断言；
+修正为精确 V2，并新增主备配置默认不注入总期限与显式各时间参数的真实装配验证。
+另补已收到 HTTP 429 却持续滴流的诊断路径：保留 HTTP 状态和 Retry-After，诊断正文独立设
+短上限，不把终止拒绝当成无限活跃推理。Lint 拒绝新 expect/indexing，经正常结构化校验修复。
+尚未运行候选三端 CI，待整个阶段最终验证；main 不动。
+
+层次确认：时间生命周期是 executor / Runtime 的版本化公共能力，Host 注册并承载，
+Main Agent 只通过声明选择工厂，完全不处理底层重试和 deadline。第三方 Agent 用同一工厂。
+M2 不在 Main Agent 中构造任何专属恢复状态。

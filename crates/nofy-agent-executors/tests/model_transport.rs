@@ -103,6 +103,17 @@ async fn invoke(
         "huge" => Response::builder()
             .body(Body::from(format!("data: {}", "x".repeat(4096))))
             .unwrap(),
+        "429_diagnostic_drip" => {
+            let body = futures::stream::unfold((), |_| async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Some((Ok::<_, Infallible>(Bytes::from_static(b" ")), ()))
+            });
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", "2")
+                .body(Body::from_stream(body))
+                .unwrap()
+        }
         "slow_headers" => {
             tokio::time::sleep(Duration::from_millis(250)).await;
             Json(final_wire).into_response()
@@ -277,6 +288,20 @@ async fn resilient_lifecycle_separates_phase_limits_from_optional_total_deadline
             expected
         );
     }
+    let started = std::time::Instant::now();
+    let result = model
+        .complete(
+            request(json!({"scenario":"429_diagnostic_drip"})),
+            &RunContext::default(),
+        )
+        .await;
+    let Err(Error::ModelFailure(failure)) = result else {
+        panic!("expected a terminal HTTP failure");
+    };
+    assert_eq!(failure.status, Some(429));
+    assert_eq!(failure.retry_after_ms, Some(2000));
+    assert!(failure.retryable);
+    assert!(started.elapsed() < Duration::from_secs(2));
     // Explicit deadline on V2 remains an absolute bound across activity.
     config["timeout_ms"] = json!(180);
     let model = build_resilient(config, creds.clone(), json!({}));

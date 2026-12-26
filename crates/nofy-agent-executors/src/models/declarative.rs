@@ -129,7 +129,9 @@ impl ModuleFactory for ConnectionFactory {
         )?;
         let mut legacy = config.clone();
         if self.resilient {
-            let properties = legacy.as_object_mut().expect("validated connection config");
+            let properties = legacy
+                .as_object_mut()
+                .ok_or_else(|| invalid("invalid model connection declaration"))?;
             for key in [
                 "connect_timeout_ms",
                 "headers_timeout_ms",

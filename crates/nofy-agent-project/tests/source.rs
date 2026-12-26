@@ -787,7 +787,19 @@ fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explic
         }
     }));
     let default_conn = find_module(&default_doc, "provider.connection");
-    assert_eq!(default_conn["factory"], "resource.model_connection");
+    assert_eq!(default_conn["factory"], "resource.model_connection_v2");
+    for field in [
+        "timeout_ms",
+        "headers_timeout_ms",
+        "first_body_timeout_ms",
+        "idle_timeout_ms",
+        "connect_timeout_ms",
+    ] {
+        assert!(
+            default_conn["config"].get(field).is_none(),
+            "kernel owns the omitted defaults: {field}"
+        );
+    }
     assert!(
         default_conn["config"]
             .get("allow_private_networks")
@@ -825,11 +837,21 @@ fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explic
                 "models": ["lan-model"],
                 "header_credentials": {},
                 "allow_insecure_http": true,
-                "allow_private_networks": true
+                "allow_private_networks": true,
+                "timeout_ms": 900000,
+                "connect_timeout_ms": 25000,
+                "headers_timeout_ms": 420000,
+                "first_body_timeout_ms": 420000,
+                "idle_timeout_ms": 300000
             }
         }));
         let conn = find_module(&doc, module_id);
-        assert_eq!(conn["factory"], "resource.model_connection");
+        assert_eq!(conn["config"]["timeout_ms"], json!(900000));
+        assert_eq!(conn["config"]["connect_timeout_ms"], json!(25000));
+        assert_eq!(conn["config"]["headers_timeout_ms"], json!(420000));
+        assert_eq!(conn["config"]["first_body_timeout_ms"], json!(420000));
+        assert_eq!(conn["config"]["idle_timeout_ms"], json!(300000));
+        assert_eq!(conn["factory"], "resource.model_connection_v2");
         assert_eq!(conn["config"]["allow_private_networks"], json!(true));
         assert_eq!(conn["config"]["base_url"], "http://192.168.1.50:8000/v1/");
     }
@@ -857,7 +879,7 @@ fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explic
         }
     }));
     let backup_conn = find_module(&supply_doc, "supply.backup-connection");
-    assert_eq!(backup_conn["factory"], "resource.model_connection");
+    assert_eq!(backup_conn["factory"], "resource.model_connection_v2");
     assert_eq!(backup_conn["config"]["allow_private_networks"], json!(true));
 
     // 5. Invalid non-boolean type is rejected by both settings.schema.json and package validation.
