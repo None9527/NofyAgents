@@ -181,11 +181,11 @@ class ModuleSyncGateTests(unittest.TestCase):
             json.dumps(
                 {
                     "format": "nofy.preset-registry/v1",
-                    "default": {"id": "main-agent", "version": "0.3.0"},
+                    "default": {"id": "main-agent", "version": "0.3.9"},
                     "presets": [
                         {
                             "id": "main-agent",
-                            "version": "0.3.0",
+                            "version": "0.3.9",
                             "path": "main-agent",
                             "status": "source-template",
                         }
@@ -200,8 +200,8 @@ class ModuleSyncGateTests(unittest.TestCase):
     def test_shipped_repository_passes_module_sync_gate(self):
         problems, summary = sync_mod.verify_all(self.repo)
         self.assertEqual(problems, [], problems)
-        self.assertEqual(summary["repository_packages"], 16)
-        self.assertEqual(summary["main_agent_module_imports"], 13)
+        self.assertEqual(summary["repository_packages"], 17)
+        self.assertEqual(summary["main_agent_module_imports"], 14)
         self.assertGreaterEqual(summary["main_agent_source_files"], 9)
 
     def test_embedded_model_example_drift_is_rejected(self):
@@ -223,8 +223,8 @@ class ModuleSyncGateTests(unittest.TestCase):
             self._copy_minimal_repo(root)
             problems, summary = sync_mod.verify_all(root)
             self.assertEqual(problems, [], problems)
-            self.assertEqual(summary["repository_packages"], 16)
-            self.assertEqual(summary["main_agent_module_imports"], 13)
+            self.assertEqual(summary["repository_packages"], 17)
+            self.assertEqual(summary["main_agent_module_imports"], 14)
 
             # 1. Retired presets/coding directory re-entering git.
             (root / "presets/coding").mkdir(parents=True)

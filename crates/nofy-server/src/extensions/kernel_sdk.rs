@@ -655,6 +655,7 @@ fn sdk_tool_output(
         let model_output = extract_content_blocks(&Value::Object(view));
         return TypedToolOutput {
             tool_id: id,
+            direct_result_proof: None,
             value,
             model_output,
         };

@@ -184,6 +184,10 @@ pub enum RunEvent {
     ModelDelta {
         delta: crate::ModelDelta,
     },
+    ContextProjection {
+        policy: String,
+        diagnostic: Value,
+    },
     ModelUsage {
         input_tokens: u64,
         output_tokens: u64,

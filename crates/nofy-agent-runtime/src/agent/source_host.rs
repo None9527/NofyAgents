@@ -43,12 +43,32 @@ impl AgentHost<'_> {
             .unwrap_or_default();
         let mut next = progress.as_ref().map_or(0, |p| p.next);
         while let Some(source) = self.agent.context_sources.get(next).cloned() {
+            let mut source_context = self.context.clone();
+            if source.uses_task_evidence()
+                && crate::task_evidence::enabled(&self.context)
+                && self
+                    .agent
+                    .checkpoint_store()
+                    .is_some_and(|store| store.is_durable())
+                && let Some(revision) = self.revision
+            {
+                source_context
+                    .capabilities
+                    .insert(crate::task_evidence::ContextTaskEvidence::new(
+                        crate::task_evidence::TaskEvidenceView::new(
+                            std::sync::Arc::new(self.state.clone()),
+                            crate::events::EventScope::new(&self.agent.name, &self.context),
+                            self.agent.composition.clone(),
+                            revision,
+                        ),
+                    ));
+            }
             let pending = if let Some(pending) = progress.as_ref().and_then(|p| p.pending.clone()) {
                 Some(pending)
             } else {
                 let plan = crate::governance::await_resource(
-                    &self.context,
-                    source.prepare(&self.state, &self.context),
+                    &source_context,
+                    source.prepare(&self.state, &source_context),
                 )
                 .await?;
                 if let Some(plan) = plan {
@@ -112,7 +132,7 @@ impl AgentHost<'_> {
                 }
             };
             let result = if let Some(pending) = pending {
-                let scoped = crate::governance::operation_context(&self.context, pending.scope);
+                let scoped = crate::governance::operation_context(&source_context, pending.scope);
                 crate::governance::await_resource(
                     &scoped,
                     source.contribute_prepared(&self.state, &pending.plan, &scoped),
@@ -120,8 +140,8 @@ impl AgentHost<'_> {
                 .await
             } else {
                 crate::governance::await_resource(
-                    &self.context,
-                    source.contribute(&self.state, &self.context),
+                    &source_context,
+                    source.contribute(&self.state, &source_context),
                 )
                 .await
             };

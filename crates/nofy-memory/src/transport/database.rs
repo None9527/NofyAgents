@@ -85,6 +85,7 @@ pub(super) fn inspect(path: &Path, root: &Path, meta: bool) -> TransportResult<S
             "metadata",
             "files",
             "observation_states",
+            "task_experience_receipts_v1",
             "operations",
             "operation_claims",
             "topic_changes",
@@ -107,14 +108,25 @@ pub(super) fn inspect(path: &Path, root: &Path, meta: bool) -> TransportResult<S
         if table_exists(&db,"nofy_service_undo_v1")? && db.query_row("SELECT EXISTS(SELECT 1 FROM nofy_service_undo_v1 WHERE phase IN ('prepared','executing'))",[],|row|row.get::<_,bool>(0))? {
             return Err(invalid("pending undo requires original completion"));
         }
-    } else if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE phase NOT IN ('completed','failed'))",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(invalid(
-            "pending canonical operation requires original completion",
-        ));
+    } else {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE phase NOT IN ('completed','failed'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(invalid(
+                "pending canonical operation requires original completion",
+            ));
+        }
+        if table_exists(&db, "task_experience_receipts_v1")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_experience_receipts_v1 WHERE phase='pending')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(invalid("pending experience requires original completion"));
+        }
     }
     let mut hash = blake3::Hasher::new();
     let mut schema = db.prepare(

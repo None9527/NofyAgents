@@ -80,7 +80,7 @@ const PRUNABLE_MANAGED_RUNS_SQL: &str = "SELECT j.sequence, j.run_id, j.status,
         FROM agent_runtime_threads t
         JOIN agent_runtime_checkpoints p ON p.key = t.key
         WHERE t.key = j.thread_key AND t.active_run = j.run_id
-    )
+    ), j.thread_key
 FROM agent_runtime_jobs j
 WHERE j.managed_payload IS NOT NULL
   AND j.sequence > ?1
@@ -174,6 +174,7 @@ pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
@@ -181,12 +182,12 @@ pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_error)?;
         let exhausted = (batch.len() as i64) < MANAGED_RUN_PRUNE_SCAN_PAGE;
-        for (sequence, run_id, status, active_checkpoint) in batch {
+        for (sequence, run_id, status, active_checkpoint, thread_key) in batch {
             last_sequence = sequence;
             if status == "failed"
                 && let Some(payload) = active_checkpoint
             {
-                let settled = serde_json::from_str::<crate::Checkpoint>(&payload)
+                let settled = crate::durable::decode_checkpoint_payload(tx, &thread_key, &payload)
                     .is_ok_and(|cp| !cp.state.has_pending_work());
                 if !settled {
                     continue;

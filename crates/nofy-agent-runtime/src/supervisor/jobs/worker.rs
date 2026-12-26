@@ -268,7 +268,7 @@ impl SqliteStore {
                     .map_err(db_error)?;
                 let checkpoint = checkpoint
                     .map(|payload| {
-                        serde_json::from_str::<crate::Checkpoint>(&payload).map_err(db_error)
+                        crate::durable::decode_checkpoint_payload(tx,&lease_check.key,&payload)
                     })
                     .transpose()?;
                 if let Some(active_run) = active.as_ref().filter(|active| **active != root) {

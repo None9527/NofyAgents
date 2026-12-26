@@ -109,8 +109,7 @@ fn insert(
             .optional()
             .map_err(db_error)?;
         if let Some(checkpoint) = checkpoint {
-            let checkpoint: crate::Checkpoint =
-                serde_json::from_str(&checkpoint).map_err(db_error)?;
+            let checkpoint = crate::durable::decode_checkpoint_payload(tx, &thread, &checkpoint)?;
             if digest(checkpoint.composition.as_bytes()) != submission.composition_digest {
                 return Err(Error::Composition(
                     "runtime thread composition changed; start a new thread".into(),

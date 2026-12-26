@@ -356,7 +356,8 @@ impl ModuleFactory for ConnectedMemoryFactory {
             json!({
                 "read": {"$ref": "#/$defs/areas"},
                 "child_read": {"$ref": "#/$defs/areas"},
-                "max_items": {"type": "integer", "minimum": 1, "maximum": 100}
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 100},
+                "context_mode": {"enum": ["user_goal","evidence_experience_v1"]}
             })
         };
         ModuleDescriptor {
@@ -477,6 +478,9 @@ impl ToolDispatch for Connected {
 }
 #[async_trait::async_trait]
 impl ContextSource for Connected {
+    fn uses_task_evidence(&self) -> bool {
+        self.config.context_mode == MemoryContextMode::EvidenceExperienceV1
+    }
     async fn revision(&self, context: &RunContext) -> Result<Option<String>, Error> {
         if areas(&self.config, context, false).is_empty() {
             return Ok(None);

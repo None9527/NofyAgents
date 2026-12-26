@@ -65,6 +65,10 @@ impl AgentHost<'_> {
                 || !self.agent.context_policies.is_empty()
                 || self.agent.recipe.is_some()
             {
+                self.state.context_progress.active_projections =
+                    crate::context_policy::ActiveContextProjection::anchored_for_next_turn(
+                        &self.state,
+                    )?;
                 self.state.hook_progress.input_start_index = Some(self.state.messages.len());
                 self.state.hook_progress.synthetic_inputs.clear();
             }
@@ -72,6 +76,9 @@ impl AgentHost<'_> {
         self.state.complete = false;
         self.state.output.clear();
         self.state.completion_info = Default::default();
+        self.state.deterministic_tool_failures.clear();
+        self.state.direct_result_intent = None;
+        self.state.direct_result = None;
         self.state.hook_progress.stop_done = false;
         self.closing = false;
         Ok(())

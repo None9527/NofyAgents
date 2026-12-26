@@ -17,7 +17,7 @@ fn packed(_work: &Path, project: &Path, dependency: &Path, venv: &Path, config: 
         .unwrap();
     let mut source = nofy_agent_project::TemplateRegistry::open(&presets)
         .unwrap()
-        .get("main-agent", Some("0.3.0"), None)
+        .get("main-agent", None, None)
         .unwrap();
     let mut allowed_tools =
         source.json("settings.schema.json").unwrap()["properties"]["allowed_tools"]["default"]

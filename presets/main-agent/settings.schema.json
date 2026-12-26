@@ -59,6 +59,8 @@
       "default": [
         "task",
         "agent_messages",
+        "context_evidence",
+        "task_experience",
         "ask_user",
         "workflow_execute",
         "workflow_agent",

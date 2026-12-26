@@ -24,6 +24,10 @@ use crate::observation_store::ObservationStore;
 use crate::state::UnifiedState;
 
 mod durable;
+#[cfg(feature = "agent-runtime")]
+mod experience;
+#[cfg(feature = "agent-runtime")]
+pub(crate) mod experience_context;
 pub mod semantic;
 pub use durable::DurableUndoOptions;
 
@@ -1659,6 +1663,9 @@ fn explain_source_label(
             format!("自动学习并记录到{}", area.user_label())
         }
         Some(ObservationKind::Explicit) => format!("你明确要求记住到{}", area.user_label()),
+        Some(ObservationKind::ExperienceProposal) => {
+            "模型生成的条件经验提案；非用户事实，需核验证据及适用条件".to_owned()
+        }
         None if origin == Some("curator") => format!("自动学习并整理到{}", area.user_label()),
         None => format!("你明确要求记住到{}", area.user_label()),
     }
@@ -1674,6 +1681,7 @@ fn snapshot_source_for_kind(kind: Option<&ObservationKind>, origin: Option<&str>
             | ObservationKind::Reference,
         ) => "自动学习记录".to_owned(),
         Some(ObservationKind::Explicit) => "你明确要求记住".to_owned(),
+        Some(ObservationKind::ExperienceProposal) => "模型条件经验提案（非独立验证）".to_owned(),
         None if origin == Some("curator") => "自动学习整理".to_owned(),
         None => "你明确要求记住".to_owned(),
     }

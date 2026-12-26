@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["process", "io-util", "time", "fs", "syn
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+# Durable checkpoint/retry integration fixtures, not a product feature.
+nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite"] }
 tempfile = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

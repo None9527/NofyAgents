@@ -10,6 +10,7 @@ pub mod budget_stop_evidence;
 pub mod case_host;
 pub mod continuation;
 pub mod diagnosis;
+pub mod direct_result;
 pub mod engine;
 pub mod error;
 pub mod extension;
@@ -53,6 +54,7 @@ pub use store::{
 #[cfg(feature = "network-storage")]
 pub use store::{NetworkDialect, NetworkEvalBackend};
 
+pub use direct_result::{DirectResultEvidence, DirectResultRequirement};
 pub use workflow_handoff::{
     WorkflowAgentEvidence, WorkflowHandoffEvidence, WorkflowHandoffRequirement,
 };

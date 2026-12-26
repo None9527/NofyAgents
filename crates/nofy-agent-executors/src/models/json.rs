@@ -210,6 +210,17 @@ pub(crate) fn value(dynamic: &Dynamic, max_bytes: usize) -> Result<Value> {
 /// Rejects unserializable values, excessive nesting, node explosions and
 /// estimated byte growth above `max_bytes` without serializing the state.
 pub(crate) fn check_dynamic_budget(dynamic: &Dynamic, max_bytes: usize) -> Result<()> {
+    check_dynamic_budget_reserving(dynamic, max_bytes, 0).map(|_| ())
+}
+
+/// The retained immutable subtree is counted against the same node budget
+/// before a mutable state is accepted. Return the measured node count to
+/// allow the retained subtree to be measured just once.
+pub(crate) fn check_dynamic_budget_reserving(
+    dynamic: &Dynamic,
+    max_bytes: usize,
+    reserved_nodes: usize,
+) -> Result<usize> {
     fn visit(value: &Dynamic, depth: usize, budget: &mut Budget) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err("JSON nesting limit".into());
@@ -265,7 +276,11 @@ pub(crate) fn check_dynamic_budget(dynamic: &Dynamic, max_bytes: usize) -> Resul
         Err("unserializable JSON value".into())
     }
     let mut budget = Budget::new(max_bytes);
-    visit(dynamic, 0, &mut budget)
+    budget.max_nodes = MAX_NODES
+        .checked_sub(reserved_nodes)
+        .ok_or("JSON node limit")?;
+    visit(dynamic, 0, &mut budget)?;
+    Ok(budget.nodes)
 }
 
 #[cfg(test)]

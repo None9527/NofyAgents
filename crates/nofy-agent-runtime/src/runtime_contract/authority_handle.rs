@@ -130,6 +130,9 @@ impl RuntimeAuthorityPort for RuntimeHandle {
 
 #[async_trait::async_trait]
 impl Checkpointer for FencedRuntimeState {
+    fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
+        Checkpointer::fencing_epoch(self.0.as_ref())
+    }
     fn is_durable(&self) -> bool {
         Checkpointer::is_durable(self.0.as_ref())
     }

@@ -400,6 +400,26 @@ impl Model for FallbackModel {
                             && state.failover_allowed
                             && state.wrapper.accepts(&error) =>
                     {
+                        if let Some(dispatch) = state
+                            .context
+                            .capabilities
+                            .get::<crate::model::ModelDispatch>()
+                        {
+                            match dispatch.complete_physical_snapshot().await {
+                                Ok(Some((_, physical))) if physical.ambiguous_transport => {
+                                    // Preserve the original transport failure.
+                                    // A backup cannot repeat an ambiguously accepted
+                                    // request simply because no model delta arrived.
+                                    state.done = true;
+                                    return Some((Err(error), state));
+                                }
+                                Err(error) => {
+                                    state.done = true;
+                                    return Some((Err(error), state));
+                                }
+                                _ => {}
+                            }
+                        }
                         let from_slot = state
                             .wrapper
                             .targets
@@ -482,8 +502,30 @@ impl Model for FallbackModel {
                             } else {
                                 ("unknown", 1)
                             };
-                        let total_calls = state.failed_calls.saturating_add(selected_calls);
-                        if state.failed_calls > 0 {
+                        let mut total_calls = state.failed_calls.saturating_add(selected_calls);
+                        let mut exact_physical_accounting = false;
+                        if let Some(dispatch) = state
+                            .context
+                            .capabilities
+                            .get::<crate::model::ModelDispatch>()
+                        {
+                            match dispatch.complete_physical_snapshot().await {
+                                Ok(Some((receipts, physical))) => {
+                                    // Provider usage and conservative budget
+                                    // exposure must remain distinct.
+                                    total_calls = receipts.len() as u64 - physical.unsent;
+                                    response.input_tokens = physical.known_input;
+                                    response.output_tokens = physical.known_output;
+                                    exact_physical_accounting = true;
+                                }
+                                Err(error) => {
+                                    state.done = true;
+                                    return Some((Err(error), state));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if state.failed_calls > 0 && !exact_physical_accounting {
                             response.input_tokens = response
                                 .input_tokens
                                 .saturating_add(state.failed_input_tokens);
@@ -502,7 +544,7 @@ impl Model for FallbackModel {
                                     "attempts": state.failures.iter().filter(|f| f.get("skipped").is_none()).count() + 1,
                                     "calls": total_calls,
                                     "failures": state.failures,
-                                    "failed_attempt_accounting": "reserved_upper_bound",
+                                    "failed_attempt_accounting": if exact_physical_accounting { "physical_receipts" } else { "reserved_upper_bound" },
                                 }),
                             );
                         }

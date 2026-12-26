@@ -92,6 +92,7 @@ impl RunHost for AgentHost<'_> {
             if let Some(control) = self.coordinate_children().await? {
                 return Ok(control);
             }
+            self.certify_completed_scope_evidence().await?;
             return Ok(Step::Complete(RunOutcome::Completed {
                 output: self.state.output.clone(),
                 state: self.state.clone(),

@@ -962,6 +962,7 @@ mod model_tests {
                 unbounded_tokens: false,
                 evidence_accepted: false,
                 unmetered: false,
+                physical_receipts: Vec::new(),
             })
             .await
             .unwrap();

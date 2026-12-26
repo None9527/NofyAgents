@@ -274,3 +274,92 @@ async fn raw_whitelist_forbids_sleep_blocks_container_bombs_and_times_out_prompt
     assert_eq!(error.details.as_ref().unwrap()["code"], "timeout");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+fn verified_config(verifier: &str) -> Value {
+    json!({"contract":{"name":"method","effect":"read_only","output_schema":{"type":"object","required":["result"],"properties":{"result":{"type":"integer"}},"additionalProperties":false}},
+        "source":"#{result: args.value * 2}","verify_source":verifier})
+}
+fn build_verified(value: Value) -> Result<ToolEntry, nofy_agent_runtime::Error> {
+    let ModuleInstance::ToolPack(catalog) =
+        RhaiToolFactory::verified(std::sync::Arc::new(nofy_agent_executors::code::Trusted))
+            .build(&value, &Default::default())?
+    else {
+        panic!("not pack")
+    };
+    Ok(catalog.get("method").unwrap().clone())
+}
+#[tokio::test]
+async fn verified_final_methods_require_independent_boolean_proof_and_keep_old_schema() {
+    let source = verified_config("args.result.result == args.arguments.value * 2");
+    assert!(
+        build(source.clone()).is_err(),
+        "old immutable factory must reject new fields"
+    );
+    let entry = build_verified(source.clone()).unwrap();
+    let contract = entry.dispatch.direct_result_contract().unwrap();
+    assert_eq!(
+        entry.dispatch.recovery_identity().as_deref(),
+        Some(contract.identity.as_str())
+    );
+    assert_eq!(
+        call(&entry, json!({"value":7}), Default::default())
+            .await
+            .unwrap(),
+        json!({"result":14})
+    );
+    for script in [
+        "false",
+        "#{ok:true}",
+        "args.result.result == args.arguments.value * 3",
+    ] {
+        let e = call(
+            &build_verified(verified_config(script)).unwrap(),
+            json!({"value":7}),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.details.as_ref().unwrap()["code"], "verification_failed");
+    }
+    let other = build_verified(verified_config("true")).unwrap();
+    assert_ne!(
+        other.dispatch.recovery_identity(),
+        entry.dispatch.recovery_identity()
+    );
+    let mut invalid = source.clone();
+    invalid["contract"]["effect"] = json!("unknown");
+    assert!(build_verified(invalid).is_err());
+    let mut invalid = source.clone();
+    invalid["contract"]["output_schema"] = json!({});
+    assert!(build_verified(invalid).is_err());
+    let mut invalid = source.clone();
+    invalid.as_object_mut().unwrap().remove("verify_source");
+    assert!(build_verified(invalid).is_err());
+}
+
+#[tokio::test]
+async fn observe_mode_uses_same_verifier_but_cannot_claim_direct_delivery() {
+    let mut cfg = verified_config("args.result.result == args.arguments.value * 2");
+    cfg["result_delivery"] = json!("observe");
+    let e = build_verified(cfg.clone()).unwrap();
+    assert!(e.dispatch.direct_result_contract().is_none());
+    assert_eq!(
+        call(&e, json!({"value":7}), Default::default())
+            .await
+            .unwrap(),
+        json!({"result":14})
+    );
+    cfg["verify_source"] = json!("false");
+    assert_eq!(
+        call(
+            &build_verified(cfg).unwrap(),
+            json!({"value":7}),
+            Default::default()
+        )
+        .await
+        .unwrap_err()
+        .details
+        .unwrap()["code"],
+        "verification_failed"
+    );
+}

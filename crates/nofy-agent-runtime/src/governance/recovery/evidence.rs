@@ -19,6 +19,10 @@ pub struct ModelReconciliationTarget {
     /// No budget was reserved; usage belongs to the normal model response.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unmetered: bool,
+    /// Read-only projection of original per-physical observations. Not an
+    /// operator-submitted assertion or part of the pending intent identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physical_receipts: Vec<crate::model::physical::PhysicalReceipt>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +37,7 @@ pub enum ModelReconciliationResult {
     Failed { failure: ModelFailure },
 }
 impl ModelReconciliationTicket {
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let request = &self.request;
         if request.thread_id.is_empty()
             || request.thread_id.len() > 4096
@@ -182,8 +186,9 @@ impl ModelRecovery {
     }
     pub(crate) async fn note_model_attempt(
         &self,
-        target: ModelReconciliationTarget,
+        mut target: ModelReconciliationTarget,
     ) -> Result<(), Error> {
+        target.physical_receipts.clear();
         let _guard = self.evidence_lock.lock().await;
         let (revision, mut saved) = self.load_evidence().await?;
         let key = key(&target.ticket)?;
@@ -222,13 +227,20 @@ impl ModelRecovery {
     }
     #[cfg(any(feature = "sqlite", test))]
     pub(crate) async fn model_targets(&self) -> Result<Vec<ModelReconciliationTarget>, Error> {
-        Ok(self
+        let mut targets: Vec<_> = self
             .load_evidence()
             .await?
             .1
             .pending
             .into_values()
-            .collect())
+            .collect();
+        for target in &mut targets {
+            target.physical_receipts = self
+                .physical_journal(target.ticket.clone())?
+                .receipts()
+                .await?;
+        }
+        Ok(targets)
     }
     #[cfg(test)]
     pub(crate) async fn accept_model_evidence(
@@ -290,6 +302,19 @@ impl ModelRecovery {
                 return Ok(());
             }
         } else {
+            // A native receipt already prepared for the original budget
+            // transaction is more authoritative than a new operator answer.
+            // Do not allow a competing claim to poison exact native replay.
+            if self
+                .physical_journal(receipt.ticket.clone())?
+                .settlement()
+                .await?
+                .is_some()
+            {
+                return Err(invalid(
+                    "native model settlement already prepared; resume its original receipt",
+                ));
+            }
             if !allow_new || saved.receipts.len() >= 8192 {
                 return Err(invalid(
                     "model evidence run is closed or receipt capacity exceeded",

@@ -53,6 +53,7 @@ pub use identity::IdentityScheme;
 pub mod state;
 #[cfg(feature = "sqlite")]
 pub mod supervisor;
+pub mod task_evidence;
 pub mod tool_program;
 pub mod tools;
 #[cfg(feature = "workflow")]

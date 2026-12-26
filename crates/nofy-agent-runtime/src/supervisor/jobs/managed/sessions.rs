@@ -411,7 +411,7 @@ pub(in crate::supervisor) fn can_adopt_turn_composition(
         .optional()
         .map_err(db_error)?;
     if let Some(payload) = existing {
-        let cp: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+        let cp = crate::durable::decode_checkpoint_payload(tx, thread_key, &payload)?;
         if cp.state.has_pending_work()
             || cp.state.execution_run_id.as_deref() == Some(&record.run_id)
         {
@@ -1108,9 +1108,8 @@ impl SqliteStore {
                 .optional()
                 .map_err(db_error)?
                 .map(|payload| {
-                    serde_json::from_str::<crate::Checkpoint>(&payload)
+                    crate::durable::decode_checkpoint_payload(tx, &binding.thread_key, &payload)
                         .map(|cp| cp.state.messages)
-                        .map_err(db_error)
                 })
                 .transpose()?
                 .unwrap_or_default();

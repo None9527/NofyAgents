@@ -1,8 +1,8 @@
 {
   "format": "nofy.module-package/v1",
   "name": "context-compaction",
-  "version": "0.2.2",
-  "description": "Automatic checkpointed compaction through the shared programmed context protocol; uses UTF-8/CJK-aware token estimation, supports /compact on user and user_parts turns, preserves the current turn and uses durable model receipts.",
+  "version": "0.3.5",
+  "description": "Recoverable historical working scopes, adapter-certified native epochs, and model-directed original evidence discovery.",
   "parameters_schema": {
     "type": "object",
     "additionalProperties": false,
@@ -71,7 +71,12 @@
         },
         "max_operations": 1000000,
         "max_input_bytes": 16777216,
-        "max_output_bytes": 16777216
+        "max_output_bytes": 16777216,
+        "active_projection": true,
+        "indexed_projection": true,
+        "native_epoch_recording": true,
+        "native_epoch_selection": true,
+        "historical_scopes": true
       },
       "dependencies": {
         "model": {
@@ -85,10 +90,21 @@
       },
       "factory": "binding.model_journal",
       "config": {}
+    },
+    {
+      "reference": {
+        "$module": "evidence"
+      },
+      "factory": "tool.context_evidence",
+      "config": {
+        "discover_scopes": true,
+        "search_evidence": true
+      }
     }
   ],
   "exports": {
     "policy": "policy",
-    "journal": "journal"
+    "journal": "journal",
+    "evidence": "evidence"
   }
 }

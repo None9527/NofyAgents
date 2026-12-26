@@ -6,11 +6,16 @@ fn history(messages) {
     true
 }
 fn chat_messages(messages) {
-    if !history(messages) { reject("opaque_history", "Chat Completions requires an explicit conversion of foreign native history"); }
+    // Validate each original opaque message in the single rendering traversal.
     let result = [];
     for message in messages {
         switch message.role {
-            "opaque" => result.push(message.value),
+            "opaque" => {
+                if message.provider != "openai.chat_completions/v1" || type_of(message.value) != "map" || message.value.role != "assistant" {
+                    reject("opaque_history", "Chat Completions requires an explicit conversion of foreign native history");
+                }
+                result.push(message.value);
+            },
             "system" | "user" => result.push(#{role: message.role, content: message.content}),
             "user_parts" => {
                 let content = [];
@@ -47,11 +52,13 @@ fn chat_messages(messages) {
 }
 fn make_exchange(model, request, trail, attempt, admission, opts) {
     let strict_disabled = opts?.strict_disabled ?? false;
-    let s = settings(request);
+    // Small settings/tool checks must not clone the entire long request.
+    let s = request.settings ?? #{};
     let format_disabled = (opts?.format_disabled ?? false)
-        || ((s.structured_output_fallback ?? "auto") == "prompt" && has_any_tools(request, s));
+        || ((s.structured_output_fallback ?? "auto") == "prompt" && (request.tools.len() > 0 || (s.hosted_tools ?? []).len() > 0));
     let streaming = s.stream ?? true;
-    let body = #{model: model, messages: chat_messages(request.messages), stream: streaming};
+    let deferred = opts?.deferred_messages ?? false;
+    let body = #{model: model, messages: if deferred { request.messages } else { chat_messages(request.messages) }, stream: streaming};
     if streaming { body.stream_options = #{include_usage: true}; }
     if request.tools.len() > 0 {
         if (s.strict_tools ?? "off") == "off" || strict_disabled {
@@ -96,10 +103,16 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
                 };
         }
     }
-    #{path: "chat/completions", body: body, mode: if streaming { "sse" } else { "json" },
+    let exchange = #{path: "chat/completions", body: body, mode: if streaming { "sse" } else { "json" },
         state: #{model: model, request: request, trail: trail, attempt: attempt, admission: admission,
             strict_tools_disabled: strict_disabled, structured_format_disabled: format_disabled,
-            message: #{role: "assistant", content: ""}, calls: [], usage: #{}, metadata: #{}, stop: (), seen: false}}
+            message: #{role: "assistant", content: ""}, calls: [], usage: #{}, metadata: #{}, stop: (), seen: false}};
+    if deferred {
+        exchange.project_messages = exchange.body.messages;
+        exchange.body.remove("messages");
+        exchange.state.deferred_messages = true;
+    }
+    exchange
 }
 fn event(state, frame) {
     if frame.data == "[DONE]" {
@@ -205,11 +218,46 @@ fn final_response(state) {
     finish(state, answer(state, output, calls, malformed, [opaque("openai.chat_completions/v1", state.message)],
         stop, refusal, state.metadata, token_count(state.usage, "prompt_tokens", true), token_count(state.usage, "completion_tokens", true)))
 }
+fn certify_native_epoch(args) {
+    if args.native_messages.len() != 1 { return (); }
+    let message = args.native_messages[0];
+    if message.role != "opaque" || message.provider != "openai.chat_completions/v1" || type_of(message.value) != "map" { return (); }
+    let body = message.value;
+    if body.role != "assistant" || body.refusal != () { return (); }
+    // Unknown provider-native items, server continuations, audio and metadata
+    // remain preserved. Only these known stateless response fields qualify.
+    for key in body.keys() {
+        if !["role","content","reasoning_content","reasoning","tool_calls","refusal"].contains(key) { return (); }
+    }
+    let output = body.content ?? "";
+    if type_of(output) != "string" { return (); }
+    if body.reasoning_content != () && type_of(body.reasoning_content) != "string" { return (); }
+    if body.reasoning != () && type_of(body.reasoning) != "string" { return (); }
+    let calls = body.tool_calls ?? [];
+    if type_of(calls) != "array" || calls.len() != args.local_call_ids.len() { return (); }
+    if calls.len() == 0 && args.stop_reason != "stop" { return (); }
+    if calls.len() > 0 && args.stop_reason != "tool_calls" { return (); }
+    let ids = #{};
+    for invocation in calls {
+        if type_of(invocation) != "map" || invocation.type != "function" || type_of(invocation.id) != "string" || invocation.id == "" || ids.contains(invocation.id) { return (); }
+        for key in invocation.keys() { if !["id","type","function"].contains(key) { return (); } }
+        if type_of(invocation.function) != "map" || type_of(invocation.function.name) != "string" || type_of(invocation.function.arguments) != "string" { return (); }
+        for key in invocation.function.keys() { if !["name","arguments"].contains(key) { return (); } }
+        ids[invocation.id] = true;
+    }
+    for id in args.local_call_ids { if !ids.contains(id) { return (); } }
+    // The certificate exposes only the assistant's ordinary visible output,
+    // never any original opaque reasoning or a generated factual statement.
+    #{assistant_text:output}
+}
+
 switch args.phase {
     "admit" => admit(args.request, "chat_completions", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
+    "native_epoch" => certify_native_epoch(args),
     "http_error" => http_error(args, "chat_completions"),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{deferred_messages:args.request_message_projection ?? false}),
+    "request_messages" => chat_messages(args.messages),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

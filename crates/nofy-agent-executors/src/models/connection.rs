@@ -125,6 +125,10 @@ fn header(name: &str) -> Result<HeaderName, Error> {
             | "content-type"
             | "accept"
             | "proxy-authorization"
+            | "x-nofy-physical-request-id"
+            | "x-nofy-physical-route"
+            | "x-nofy-request-digest"
+            | "x-nofy-receipt-authority"
     ) {
         return Err(invalid("model transport owns framing headers"));
     }
@@ -320,7 +324,8 @@ impl Connection {
             connect_timeout: CONNECT_TIMEOUT.min(total_timeout),
             pool_idle_timeout: POOL_IDLE_TIMEOUT,
             pool_max_idle_per_host: Some(config.max_concurrency),
-            no_retry: false,
+            // Runtime owns explicit dispatches; no invisible HTTP-layer retry.
+            no_retry: true,
             tls_built_in_root_certs: Some(config.tls.system_roots),
             proxy_url: proxy,
             roots_pem: &config.tls.roots_pem,

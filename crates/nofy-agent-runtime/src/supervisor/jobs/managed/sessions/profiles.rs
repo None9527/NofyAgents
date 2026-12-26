@@ -168,7 +168,7 @@ pub(super) fn idle(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<
         .optional()
         .map_err(db_error)?;
     if let Some(cp) = cp {
-        let cp: crate::Checkpoint = serde_json::from_str(&cp).map_err(db_error)?;
+        let cp = crate::durable::decode_checkpoint_payload(tx, &binding.thread_key, &cp)?;
         if cp.state.has_pending_work() {
             return Err(Error::Checkpoint("session busy: pending effects".into()));
         }

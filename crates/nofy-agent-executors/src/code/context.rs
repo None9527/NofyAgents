@@ -11,6 +11,9 @@ fn operations() -> u64 {
 fn timeout() -> u64 {
     1_000
 }
+fn disabled(value: &bool) -> bool {
+    !*value
+}
 fn bytes() -> usize {
     4 * 1024 * 1024
 }
@@ -22,6 +25,16 @@ struct Config {
     parameters: Value,
     #[serde(default)]
     model: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    active_projection: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    indexed_projection: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    native_epoch_recording: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    native_epoch_selection: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    historical_scopes: bool,
     #[serde(default = "operations")]
     max_operations: u64,
     #[serde(default = "timeout")]
@@ -46,7 +59,7 @@ impl ModuleFactory for ContextPolicyFactory {
             revision: "pure-json-v1".into(),
             kind: ModuleKind::ContextPolicy,
             config_schema: json!({"type":"object","required":["source"],"additionalProperties":false,"properties":{
-                "source":{"type":"string","minLength":1,"maxLength":1048576},"parameters":{},"model":{"type":"boolean"},
+                "source":{"type":"string","minLength":1,"maxLength":1048576},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},
                 "max_operations":{"type":"integer","minimum":1,"maximum":10000000},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":600000},
                 "max_input_bytes":{"type":"integer","minimum":1,"maximum":16777216},
@@ -75,6 +88,26 @@ impl ModuleFactory for ContextPolicyFactory {
         settings::validate_json_value(&self.descriptor().config_schema, value)?;
         let config: Config =
             serde_json::from_value(value.clone()).map_err(|e| Error::Composition(e.to_string()))?;
+        if config.historical_scopes && !config.indexed_projection {
+            return Err(Error::Composition(
+                "historical scopes require indexed projection".into(),
+            ));
+        }
+        if config.native_epoch_selection && !config.native_epoch_recording {
+            return Err(Error::Composition(
+                "native epoch selection requires recording".into(),
+            ));
+        }
+        if config.native_epoch_recording && !config.indexed_projection {
+            return Err(Error::Composition(
+                "native exchange recording requires indexed context".into(),
+            ));
+        }
+        if config.indexed_projection && !config.active_projection {
+            return Err(Error::Composition(
+                "indexed context requires active projection".into(),
+            ));
+        }
         config
             .request(Value::Null)
             .validate()
@@ -127,10 +160,33 @@ struct Update {
     metadata: Value,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectionUpdate {
+    start: usize,
+    end: usize,
+    summary: Message,
+    #[serde(default)]
+    metadata: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainUpdate {
+    retained_original: bool,
+    #[serde(default)]
+    metadata: Value,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScriptUpdate {
+    History(Update),
+    Projection(ProjectionUpdate),
+    Retain(RetainUpdate),
+}
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Preparation {
     Update {
-        update: Update,
+        update: ScriptUpdate,
     },
     Sample {
         request: ModelRequest,
@@ -139,6 +195,251 @@ enum Preparation {
     },
 }
 impl ProgrammedContext {
+    fn state_input(
+        &self,
+        state: &RunState,
+        phase: &str,
+        plan: Option<&Value>,
+    ) -> Result<Value, Error> {
+        if self.config.indexed_projection {
+            let text_input = |message: &Message| -> Message {
+                match message {
+                    Message::UserParts { content } => Message::UserParts {
+                        content: content
+                            .iter()
+                            .filter(|part| matches!(part, InputPart::Text { .. }))
+                            .cloned()
+                            .collect(),
+                    },
+                    _ => message.clone(),
+                }
+            };
+            let turn = state.hook_progress.input_start_index.unwrap_or(1);
+            if phase == "plan" {
+                let current = state
+                    .input_progress
+                    .capture
+                    .get(&turn)
+                    .or_else(|| state.messages.get(turn))
+                    .map(text_input);
+                let mut index = projection_source_index(state)?;
+                if self.config.native_epoch_selection
+                    && let Some(start) = unobserved_result_start(state)
+                {
+                    index.spans.retain(|span| span.end <= start);
+                }
+                let scopes = if self.config.historical_scopes {
+                    historical_scope_spans(state)?
+                } else {
+                    Vec::new()
+                };
+                let rejected: Vec<_> = state
+                    .context_progress
+                    .rejected_native_epochs
+                    .values()
+                    .flatten()
+                    .filter(|s| s.starts_with("scope:"))
+                    .collect();
+                return Ok(
+                    json!({"index":index, "current_input":current,"historical_spans":scopes,"rejected_scopes":rejected,"manual_available":!self.config.historical_scopes || state.context_progress.manual_context_input!=Some(turn),
+                    "pending":state.pending_model.is_some() || !state.pending_tools.is_empty() || state.in_flight.is_some()}),
+                );
+            }
+            let plan =
+                plan.ok_or_else(|| Error::Composition("missing indexed projection plan".into()))?;
+            let index = |key: &str| -> Result<usize, Error> {
+                plan.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| Error::Composition(format!("invalid indexed projection {key}")))
+            };
+            if index("length")? != state.messages.len() || index("turn")? != turn {
+                return Err(Error::Composition(
+                    "indexed context input boundary changed".into(),
+                ));
+            }
+            if plan.get("historical_scope").and_then(Value::as_bool) == Some(true) {
+                if !self.config.historical_scopes {
+                    return Err(Error::Composition("historical scope not enabled".into()));
+                }
+                if phase != "prepare" {
+                    return Ok(json!({"tool_identity":null}));
+                }
+                // Prefer complete original model-visible evidence whenever the
+                // source can fit the declared sample window. Otherwise use the
+                // reversible navigation view, not an implicit relevance filter.
+                let start = index("start")?;
+                let end = index("keep")?;
+                let mut source = historical_scope_source(state, start, end)?;
+                if phase == "prepare"
+                    && let Some(original) = historical_scope_original(state, start, end)?
+                {
+                    let cap = self
+                        .config
+                        .parameters
+                        .get("context_window")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        / 3;
+                    if estimate_model_request_text(&ModelRequest {
+                        messages: original.clone(),
+                        tools: Vec::new(),
+                        settings: Value::Null,
+                    })? <= cap
+                    {
+                        source = original;
+                    }
+                }
+                let goal = state
+                    .input_progress
+                    .capture
+                    .get(&turn)
+                    .or_else(|| state.messages.get(turn))
+                    .map(text_input);
+                return Ok(
+                    json!({"source":source,"source_goal":null,"current_goal":goal,"tool_identity":null}),
+                );
+            }
+            let tool_result = plan
+                .get("tool_result")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if self.config.native_epoch_selection
+                && unobserved_result_start(state)
+                    .is_some_and(|start| index("keep").is_ok_and(|end| end > start))
+            {
+                return Err(Error::Composition(
+                    "context plan would retire an unobserved tool result".into(),
+                ));
+            }
+            let (source, anchor, goal) =
+                projection_indexed_source(state, index("start")?, index("keep")?, tool_result)?;
+            if phase == "prepare" {
+                return Ok(
+                    json!({"source":source,"source_goal":text_input(&anchor),"current_goal":text_input(&goal)}),
+                );
+            }
+            let identity = match source.first() {
+                Some(Message::Tool {
+                    call_id, is_error, ..
+                }) if tool_result => json!({"call_id":call_id,"is_error":is_error}),
+                _ => Value::Null,
+            };
+            return Ok(json!({"tool_identity":identity}));
+        }
+
+        if !self.config.active_projection {
+            return serde_json::to_value(state).map_err(|e| Error::Composition(e.to_string()));
+        }
+        // Active v2 is a model-visible, index-preserving policy view, not a
+        // serialized copy of the entire authoritative checkpoint.
+        Ok(json!({
+            "messages": projection_policy_messages(state)?,
+            "steps": state.steps,
+            "pending_tools": state.pending_tools,
+            "pending_model": state.pending_model.is_some(),
+            "in_flight": state.in_flight.is_some(),
+            "hook_progress": {"input_start_index":state.hook_progress.input_start_index,
+                "synthetic_inputs":state.hook_progress.synthetic_inputs},
+            "input_progress": {"capture":state.input_progress.capture},
+            "context_progress": {"active_projections":state.context_progress.active_projections},
+        }))
+    }
+    fn sampling_state(
+        &self,
+        state: &RunState,
+        phase: &str,
+        plan: &Value,
+        epoch: Option<&PreparedNativeEpoch>,
+    ) -> Result<Value, Error> {
+        let Some(epoch) = epoch else {
+            return self.state_input(state, phase, Some(plan));
+        };
+        if !self.config.native_epoch_selection
+            || plan.get("native_epoch").and_then(Value::as_str) != Some(epoch.operation_id.as_str())
+            || plan.get("start").and_then(Value::as_u64) != Some(epoch.start as u64)
+            || plan.get("keep").and_then(Value::as_u64) != Some(epoch.end as u64)
+            || plan.get("length").and_then(Value::as_u64) != Some(state.messages.len() as u64)
+            || plan.get("turn").and_then(Value::as_u64)
+                != state.hook_progress.input_start_index.map(|v| v as u64)
+        {
+            return Err(Error::Composition(
+                "native epoch plan does not identify certified source".into(),
+            ));
+        }
+        if phase != "prepare" {
+            return Ok(json!({"tool_identity":null}));
+        }
+        let (source, anchor, goal) = epoch.visible_source(state)?;
+        let text = |message: Message| match message {
+            Message::UserParts { content } => Message::UserParts {
+                content: content
+                    .into_iter()
+                    .filter(|part| matches!(part, InputPart::Text { .. }))
+                    .collect(),
+            },
+            _ => message,
+        };
+        Ok(json!({"source":source,"source_goal":text(anchor),"current_goal":text(goal)}))
+    }
+    fn resolve_update(&self, state: &RunState, update: ScriptUpdate) -> Result<Update, Error> {
+        match update {
+            ScriptUpdate::Projection(projection) if self.config.active_projection => {
+                if projection.start >= projection.end || projection.end > state.messages.len() {
+                    return Err(Error::Composition("invalid projection delta".into()));
+                }
+                let mut messages = state.messages[..projection.start].to_vec();
+                messages.push(projection.summary);
+                messages.extend_from_slice(&state.messages[projection.end..]);
+                Ok(Update {
+                    messages,
+                    retained_from: projection.end,
+                    retained_at: projection.start + 1,
+                    metadata: projection.metadata,
+                })
+            }
+            ScriptUpdate::Retain(retain)
+                if self.config.active_projection && retain.retained_original =>
+            {
+                Ok(Update {
+                    messages: state.messages.clone(),
+                    retained_from: 0,
+                    retained_at: 0,
+                    metadata: retain.metadata,
+                })
+            }
+            ScriptUpdate::History(mut update) => {
+                if self.config.active_projection {
+                    // Versioned history policy works against model-visible
+                    // messages. Rehydrate exactly the retained raw suffix
+                    // after verifying the script did not modify that view.
+                    let view = projection_policy_messages(state)?;
+                    let retained = view.get(update.retained_from..).ok_or_else(|| {
+                        Error::Composition("invalid retained policy range".into())
+                    })?;
+                    let end = update
+                        .retained_at
+                        .checked_add(retained.len())
+                        .ok_or_else(|| {
+                            Error::Composition("invalid retained policy range".into())
+                        })?;
+                    if update.messages.get(update.retained_at..end) != Some(retained) {
+                        return Err(Error::Composition(
+                            "context policy changed retained source view".into(),
+                        ));
+                    }
+                    update.messages.splice(
+                        update.retained_at..end,
+                        state.messages[update.retained_from..].iter().cloned(),
+                    );
+                }
+                Ok(update)
+            }
+            _ => Err(Error::Composition(
+                "active projection update requires explicit opt-in".into(),
+            )),
+        }
+    }
     async fn evaluate(&self, mut input: Value, context: &RunContext) -> Result<Value, Error> {
         let Some(obj) = input.as_object_mut() else {
             return Err(Error::Composition(
@@ -146,6 +447,12 @@ impl ProgrammedContext {
             ));
         };
         obj.insert("parameters".into(), self.config.parameters.clone());
+        if self.config.active_projection {
+            obj.insert("active_projection".into(), Value::Bool(true));
+        }
+        if self.config.indexed_projection {
+            obj.insert("indexed_projection".into(), Value::Bool(true));
+        }
         let cancel = context.cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
         governance::await_resource(context, async {
@@ -165,8 +472,96 @@ impl ProgrammedContext {
 }
 #[async_trait::async_trait]
 impl ContextPolicy for ProgrammedContext {
+    fn allows_active_projection(&self) -> bool {
+        self.config.active_projection
+    }
+    fn allows_historical_scopes(&self) -> bool {
+        self.config.historical_scopes
+    }
+    fn records_native_exchanges(&self) -> bool {
+        self.config.native_epoch_recording
+    }
+    fn selects_native_epochs(&self) -> bool {
+        self.config.native_epoch_selection
+    }
+    fn native_epoch_selection(&self, plan: &Value) -> Result<Option<String>, Error> {
+        if let Some(operation) = plan.get("native_epoch").filter(|v| !v.is_null()) {
+            if !self.config.native_epoch_selection {
+                return Err(Error::Composition(
+                    "native epoch selection not enabled".into(),
+                ));
+            }
+            return operation
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| Some(s.to_owned()))
+                .ok_or_else(|| Error::Composition("invalid native epoch selection".into()));
+        }
+        Ok(None)
+    }
+    async fn plan_with_native_candidates(
+        &self,
+        state: &RunState,
+        context: &RunContext,
+        candidates: &[NativeEpochCandidate],
+    ) -> Result<Option<Value>, Error> {
+        if !self.config.native_epoch_selection {
+            return self.plan(state, context).await;
+        }
+        let mut input = self.state_input(state, "plan", None)?;
+        input
+            .as_object_mut()
+            .ok_or_else(|| Error::Composition("invalid native planning state".into()))?
+            .insert(
+                "native_candidates".into(),
+                serde_json::to_value(candidates).map_err(|e| Error::Composition(e.to_string()))?,
+            );
+        let plan = self.evaluate(json!({"phase":"plan","state":input,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
+        Ok((!plan.is_null()).then_some(plan))
+    }
+    async fn apply_certified_native_epoch(
+        &self,
+        state: &RunState,
+        plan: &Value,
+        epoch: &PreparedNativeEpoch,
+        context: &RunContext,
+    ) -> Result<(ContextUpdate, Option<Value>, ContextUpdateKind), Error> {
+        self.apply_internal(state, plan, context, Some(epoch)).await
+    }
+    fn validate_prepared_request(&self, request: &ModelRequest) -> Result<(), Error> {
+        if !self.config.active_projection {
+            return Ok(());
+        }
+        let Some(window) = self
+            .config
+            .parameters
+            .get("context_window")
+            .and_then(Value::as_u64)
+        else {
+            return Ok(());
+        };
+        let input = estimate_model_request_text(request)?;
+        let reserve = request
+            .settings
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| (window / 8).min(4096));
+        if input.saturating_add(reserve) > window {
+            // This is an opt-in local context-sizing estimate, not a provider
+            // rejection, physical token accounting, or paid retry.
+            return Err(Error::GovernancePaused(json!({
+                "kind":"context_estimate_exceeded",
+                "estimated_input_tokens":input,
+                "output_reserve":reserve,
+                "configured_context_window":window,
+                "estimated":true,
+                "message":"The prepared model request exceeds the configured context estimate; no model request was admitted."
+            })));
+        }
+        Ok(())
+    }
     async fn plan(&self, state: &RunState, context: &RunContext) -> Result<Option<Value>, Error> {
-        let plan = self.evaluate(json!({"phase":"plan","state":state,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
+        let plan = self.evaluate(json!({"phase":"plan","state":self.state_input(state, "plan", None)?,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         Ok((!plan.is_null()).then_some(plan))
     }
     async fn apply(
@@ -184,9 +579,31 @@ impl ContextPolicy for ProgrammedContext {
         plan: &Value,
         context: &RunContext,
     ) -> Result<(ContextUpdate, Option<Value>), Error> {
-        let prepared = self.evaluate(json!({"phase":"prepare","state":state,"plan":plan,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
+        let (update, governance, _) = self.apply_context_with_usage(state, plan, context).await?;
+        Ok((update, governance))
+    }
+
+    async fn apply_context_with_usage(
+        &self,
+        state: &RunState,
+        plan: &Value,
+        context: &RunContext,
+    ) -> Result<(ContextUpdate, Option<Value>, ContextUpdateKind), Error> {
+        self.apply_internal(state, plan, context, None).await
+    }
+}
+impl ProgrammedContext {
+    async fn apply_internal(
+        &self,
+        state: &RunState,
+        plan: &Value,
+        context: &RunContext,
+        epoch: Option<&PreparedNativeEpoch>,
+    ) -> Result<(ContextUpdate, Option<Value>, ContextUpdateKind), Error> {
+        let prepared = self.evaluate(json!({"phase":"prepare","state":self.sampling_state(state, "prepare", plan, epoch)?,"plan":plan,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         let prepared: Preparation = serde_json::from_value(prepared)
             .map_err(|e| Error::Composition(format!("invalid context preparation: {e}")))?;
+        let deterministic = matches!(&prepared, Preparation::Update { .. });
         let (update, input_tokens, output_tokens, governance) = match prepared {
             Preparation::Update { update } => (update, 0, 0, None),
             Preparation::Sample { request, data } => {
@@ -207,6 +624,7 @@ impl ContextPolicy for ProgrammedContext {
                     ));
                 }
                 model.validate_settings(&request.settings)?;
+                self.validate_prepared_request(&request)?;
                 let operation = format!(
                     "context-model:{}",
                     system::content_digest(&(&self.identity, scope))?
@@ -225,7 +643,16 @@ impl ContextPolicy for ProgrammedContext {
                         "context sampling returned tool calls".into(),
                     ));
                 }
-                let output = self.evaluate(json!({"phase":"finish","state":state,"plan":plan,"data":data,"response":response,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
+                // An indexed summary needs only the model-visible output and
+                // termination classification, not signed/native reasoning data.
+                let response_view = if self.config.indexed_projection {
+                    json!({"output":response.output,"tool_calls":response.tool_calls,
+                        "info":{"refusal":response.info.refusal,"stop_reason":response.info.stop_reason}})
+                } else {
+                    serde_json::to_value(&response)
+                        .map_err(|e| Error::Composition(e.to_string()))?
+                };
+                let output = self.evaluate(json!({"phase":"finish","state":self.sampling_state(state, "finish", plan, epoch)?,"plan":plan,"data":data,"response":response_view,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
                 let update = serde_json::from_value(output)
                     .map_err(|e| Error::Composition(format!("invalid context update: {e}")))?;
                 (
@@ -236,7 +663,25 @@ impl ContextPolicy for ProgrammedContext {
                 )
             }
         };
-        if update.retained_from > state.hook_progress.input_start_index.unwrap_or(1) {
+        let kind = if self.config.historical_scopes
+            && epoch.is_none()
+            && plan.get("historical_scope").and_then(Value::as_bool) == Some(true)
+        {
+            ContextUpdateKind::HistoricalScope
+        } else if matches!(&update, ScriptUpdate::Projection(_)) {
+            ContextUpdateKind::Projection
+        } else {
+            ContextUpdateKind::History
+        };
+        let mut update = self.resolve_update(state, update)?;
+        if deterministic && self.config.historical_scopes {
+            if let Some(metadata) = update.metadata.as_object_mut() {
+                metadata.insert("deterministic_projection".into(), json!(true));
+            }
+        }
+        if !self.config.active_projection
+            && update.retained_from > state.hook_progress.input_start_index.unwrap_or(1)
+        {
             return Err(Error::Composition(
                 "context update discards the retained current turn".into(),
             ));
@@ -251,6 +696,7 @@ impl ContextPolicy for ProgrammedContext {
                 metadata: update.metadata,
             },
             governance,
+            kind,
         ))
     }
 }

@@ -302,7 +302,6 @@ pub trait Middleware: Send + Sync {
 }
 
 impl Agent {
-    #[cfg(feature = "sqlite")]
     pub(crate) async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.model
             .as_ref()

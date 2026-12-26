@@ -130,8 +130,10 @@ fn manifest() -> Value {
             "chat_completions": {
                 "protocol": {
                     "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
+                    "stream_retained_keys": ["request","trail"],
+                    "request_message_projection":true,
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-                    "limits": {"max_requests": 8}
+                    "limits": {"max_requests": 8,"max_eval_memory_bytes":134217728}
                 },
                 "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
             },
@@ -213,6 +215,57 @@ fn request(settings: Value) -> ModelRequest {
 fn chat(text: &str) -> Value {
     json!({"id":"chat_1","model":"model","choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}})
 }
+
+#[tokio::test]
+async fn chat_projected_large_prefix_is_exact_in_every_physical_retry() {
+    let mut incomplete = chat("");
+    incomplete["choices"][0]["finish_reason"] = json!("length");
+    let server = server(vec![Wire::Json(incomplete), Wire::Json(chat("complete"))]).await;
+    let model = model(&server.url, "chat_completions");
+    let mut req =
+        request(json!({"stream":false,"max_output_tokens":12288,"completion_length_retries":1}));
+    req.messages.clear();
+    for i in 0..100 {
+        req.messages.push(Message::User {
+            content: format!("input {i}: {}", "source evidence ".repeat(150)),
+        });
+        req.messages.push(Message::Opaque{provider:"openai.chat_completions/v1".into(),value:json!({"role":"assistant","content":format!("answer {i}"),"reasoning_content":"native continuity ".repeat(150)})});
+    }
+    let response = model
+        .complete(req.clone(), &RunContext::default())
+        .await
+        .unwrap();
+    assert_eq!(response.output, "complete");
+    assert_eq!((response.input_tokens, response.output_tokens), (6, 4));
+    let captured = server.capture.requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let first = captured[0].1["messages"].as_array().unwrap();
+    let second = captured[1].1["messages"].as_array().unwrap();
+    assert_eq!(first.len(), 200);
+    assert_eq!(second.len(), 201);
+    assert!(
+        first.as_slice() == &second[..200],
+        "physical retry must retain byte-equivalent original history"
+    );
+    for (canon, wire) in req.messages.iter().zip(first) {
+        let expected = match canon {
+            Message::User { content } => json!({"role":"user","content":content}),
+            Message::Opaque { value, .. } => value.clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            *wire == expected,
+            "ordered message projection changed an original"
+        );
+    }
+    assert!(
+        second.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("previous response exceeded")
+    );
+}
+
 #[tokio::test]
 async fn native_hosted_tools_preserve_wire_items_and_messages_continue_pause_turn() {
     let mut native = response("answer");
@@ -1901,19 +1954,20 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
             .await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
         if broken {
-            let Err(Error::ModelFailure(failure)) = result else {
-                panic!("expected transport failure: {result:?}");
+            let Ok(RunOutcome::Paused { reason, .. }) = result else {
+                panic!("expected uncertain transport pause: {result:?}");
             };
-            assert_eq!(failure.category, "transport");
-            assert_eq!(failure.code.as_deref(), Some("response_transport"));
+            assert_eq!(reason["kind"], "budget_uncertain");
+            assert_eq!(reason["transport_failure"]["category"], "transport");
+            assert_eq!(reason["transport_failure"]["code"], "response_transport");
+            let physical = reason["physical_receipts"].as_array().unwrap();
+            assert_eq!(physical.len(), 2);
             assert_eq!(
-                failure.details["_model_runtime_partial_usage"]["discarded_responses"],
-                json!([{"request":1,"input_tokens":10,"output_tokens":5}])
+                physical[0]["observation"],
+                json!({"kind":"usage","input_tokens":10,"output_tokens":5})
             );
-            assert_eq!(
-                failure.details["_model_runtime_partial_usage"]["unclassified_requests"],
-                1
-            );
+            assert!(physical[1]["observation"].is_null());
+            assert_ne!(physical[0]["request"]["id"], physical[1]["request"]["id"]);
             assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
             let budget = store
                 .inspect(&BudgetScope {
@@ -1923,17 +1977,21 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(budget.used.model_calls, 2);
-            assert_eq!(budget.used.output_tokens, 128);
-            assert_eq!(budget.reserved, BudgetCost::default());
+            assert_eq!(budget.used, BudgetCost::default());
+            assert_eq!(budget.reserved.model_calls, 2);
+            assert_eq!(budget.reserved.output_tokens, 128);
             let replay = build()
                 .invoke(RunInput::resume(), RunContext::new("thread", "root"))
-                .await;
-            let Err(Error::ModelFailure(replayed)) = replay else {
-                panic!("failed model receipt must replay: {replay:?}");
+                .await
+                .unwrap();
+            let RunOutcome::Paused {
+                reason: replayed, ..
+            } = replay
+            else {
+                panic!("unresolved provider request must remain paused: {replay:?}");
             };
-            assert_eq!(replayed.code, failure.code);
-            assert_eq!(replayed.details, failure.details);
+            assert_eq!(replayed["kind"], "budget_uncertain");
+            assert_eq!(replayed["physical_receipts"], reason["physical_receipts"]);
             assert_eq!(count.load(Ordering::SeqCst), 0);
             assert_eq!(server.capture.requests.lock().unwrap().len(), 2);
             let after = store
@@ -1945,7 +2003,7 @@ async fn governed_length_recovery_cannot_dispatch_before_approval_or_exceed_admi
                 .unwrap()
                 .unwrap();
             assert_eq!(after.used, budget.used);
-            assert_eq!(after.reserved, BudgetCost::default());
+            assert_eq!(after.reserved, budget.reserved);
             continue;
         }
         let result = result.unwrap();
@@ -2788,4 +2846,307 @@ async fn reasoning_only_length_truncation_reports_completion_length_not_empty_re
             "{profile} non-length empty response must still report empty_response"
         );
     }
+}
+
+#[cfg(feature = "rhai")]
+#[tokio::test]
+async fn active_tool_projection_preserves_native_reasoning_and_call_identity_on_every_wire() {
+    use nofy_agent_executors::code::{ContextPolicyFactory, Trusted};
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, InMemoryCheckpointer, RunInput, RunOutcome, Settings,
+        StaticPrompt, ToolCatalog, ToolEntry, model_journal::ModelJournalBinding,
+    };
+    use nofy_tool::runtime::{ContentBlock, Tool, ToolCallContext, ToolError, ToolOutput};
+    use nofy_tool::types::ToolDescription;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(serde::Serialize)]
+    struct ResultValue {
+        private: &'static str,
+    }
+    impl ToolOutput for ResultValue {
+        fn model_output(&self) -> Vec<ContentBlock> {
+            vec![ContentBlock::Text {
+                text: "VISIBLE-VERIFIED-ROW ".repeat(240),
+            }]
+        }
+    }
+    struct Inspect(Arc<AtomicUsize>);
+    impl Tool for Inspect {
+        type Args = Value;
+        type Output = ResultValue;
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("inspect").unwrap()
+        }
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+            let mut d = ToolDescription::new("inspect", "Read verified fixture rows");
+            d.arguments_schema =
+                Some(json!({"type":"object","properties":{"path":{"type":"string"}}}));
+            d
+        }
+        async fn run(&self, _: ToolCallContext, _: Value) -> Result<ResultValue, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ResultValue {
+                private: "PRIVATE-INTERNAL-NOT-TO-MODEL",
+            })
+        }
+    }
+    struct Summarize(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Model for Summarize {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _: &RunContext,
+        ) -> Result<nofy_agent_runtime::ModelResponse, Error> {
+            let data = serde_json::to_string(&request).unwrap();
+            assert!(data.contains("VISIBLE-VERIFIED-ROW"));
+            assert!(!data.contains("PRIVATE-INTERNAL-NOT-TO-MODEL"));
+            assert!(request.tools.is_empty());
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(nofy_agent_runtime::ModelResponse {
+                output: "Verified rows observed; call identity retained.".into(),
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            })
+        }
+    }
+    for profile in ["chat_completions", "responses", "messages"] {
+        let first = tool_answer(profile);
+        let server = server(vec![
+            frames(profile, first),
+            frames(profile, ordinary(profile, "done")),
+        ])
+        .await;
+        let provider = model(&server.url, profile);
+        let summary = Arc::new(Summarize(AtomicUsize::new(0)));
+        let source =
+            include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
+        let ModuleInstance::ContextPolicy(policy)=ContextPolicyFactory::new(Arc::new(Trusted)).build(&json!({"source":source,"model":true,"active_projection":true,
+            "parameters":{"mode":"tail_keep","context_window":8192,"threshold_percent":10,"keep_turns":2,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}}),&BTreeMap::from([("model".into(),ModuleInstance::Model(summary.clone()))])).unwrap() else {panic!("policy")};
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolCatalog::new();
+        tools
+            .insert(ToolEntry::typed(Inspect(counter.clone())))
+            .unwrap();
+        let mut components = Components::default();
+        components.models.insert("provider".into(), provider);
+        components
+            .prompts
+            .insert("prompt".into(), Arc::new(StaticPrompt("system".into())));
+        components.tool_packs.insert("inspect".into(), tools);
+        let agent = AgentBuilder::new("native-projection")
+            .model("provider")
+            .prompt("prompt")
+            .tools("inspect")
+            .settings(Settings {
+                model: json!({"reasoning_effort":"high","stream":true}),
+                ..Default::default()
+            })
+            .compile(&components)
+            .unwrap()
+            .with_context_policy("active-compact", policy)
+            .unwrap()
+            .with_binding("journal", Arc::new(ModelJournalBinding))
+            .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+        let RunOutcome::Completed { state, .. } = agent
+            .invoke(
+                RunInput::new("inspect rows and report"),
+                RunContext::new("wire-thread", "wire-run"),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("completed {profile}")
+        };
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "{profile}");
+        assert_eq!(summary.0.load(Ordering::SeqCst), 1, "{profile}");
+        assert_eq!(state.context_progress.active_projections.len(), 1);
+        assert!(
+            serde_json::to_string(&state.messages)
+                .unwrap()
+                .contains("PRIVATE-INTERNAL-NOT-TO-MODEL")
+        );
+        assert!(
+            matches!(&state.context_progress.active_projections[0].summary, Message::Tool{call_id,is_error:false,..} if call_id=="call_1")
+        );
+        let captured = server.capture.requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let body = &captured[1].1;
+        let wire = body.to_string();
+        assert!(
+            wire.contains("Nofy compacted model view"),
+            "{profile}: {wire}"
+        );
+        assert!(!wire.contains("VISIBLE-VERIFIED-ROW"), "{profile}");
+        assert!(!wire.contains("PRIVATE-INTERNAL-NOT-TO-MODEL"), "{profile}");
+        match profile {
+            "chat_completions" => {
+                let items = body["messages"].as_array().unwrap();
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item["reasoning_content"] == "consider"
+                            && item["tool_calls"][0]["id"] == "call_1")
+                );
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item["role"] == "tool" && item["tool_call_id"] == "call_1")
+                );
+            }
+            "responses" => {
+                let items = body["input"].as_array().unwrap();
+                assert!(items.iter().any(
+                    |item| item["type"] == "reasoning" && item["encrypted_content"] == "sealed"
+                ));
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item["type"] == "function_call" && item["call_id"] == "call_1")
+                );
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item["type"] == "function_call_output"
+                            && item["call_id"] == "call_1")
+                );
+            }
+            _ => {
+                let blocks = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().unwrap())
+                    .collect::<Vec<_>>();
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "thinking" && b["signature"] == "sealed")
+                );
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "tool_use" && b["id"] == "call_1")
+                );
+                assert!(
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "call_1")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_epoch_certificate_is_explicit_pure_and_preserves_only_visible_output() {
+    use nofy_agent_runtime::model::native_epoch::ClosedNativeExchange;
+    let server = server(vec![Wire::Json(chat("visible answer"))]).await;
+    let (artifact, mut config) = declarations("chat_completions");
+    config["native_epoch"] = json!(true);
+    let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
+    let protocol = ProtocolFactory::trusted()
+        .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
+        .unwrap();
+    let mut config = manifest()["profiles"]["chat_completions"]["connection"].clone();
+    config["base_url"] = json!(server.url);
+    config["allow_insecure_http"] = json!(true);
+    config["models"] = json!(["model"]);
+    let connection = ConnectionFactory::new(Arc::new(Credentials))
+        .unwrap()
+        .build(&config, &BTreeMap::new())
+        .unwrap();
+    let ModuleInstance::Model(epoch_model) = ProgrammedModelFactory::default()
+        .build(
+            &json!({"model":"model"}),
+            &BTreeMap::from([
+                ("protocol".into(), protocol),
+                ("connection".into(), connection),
+            ]),
+        )
+        .unwrap()
+    else {
+        panic!("model")
+    };
+    let stamped = epoch_model
+        .complete(request(json!({"stream":false})), &RunContext::default())
+        .await
+        .unwrap();
+    assert!(epoch_model.native_epoch_identity().unwrap().is_some());
+    let producer = stamped.info.provider["_model_runtime"]["native_epoch_adapter"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let value = json!({"role":"assistant","content":"visible answer","reasoning_content":"never-summary","tool_calls":[{"id":"local-1","type":"function","function":{"name":"read","arguments":"{}"}}]});
+    let mut exchange = ClosedNativeExchange {
+        start: 2,
+        end: 4,
+        operation_id: "fixture-exchange".into(),
+        source_digest: "fixture-digest".into(),
+        producer_adapter_identity: Some(producer),
+        native_messages: vec![Message::Opaque {
+            provider: "openai.chat_completions/v1".into(),
+            value,
+        }],
+        local_call_ids: vec!["local-1".into()],
+        visible_local_results: vec![],
+        stop_reason: "tool_calls".into(),
+    };
+    let context = RunContext::new("thread", "run");
+    let cert = epoch_model
+        .certify_native_epoch(&exchange, &context)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cert.source_digest, exchange.source_digest);
+    assert_eq!(cert.assistant_text, "visible answer");
+    assert!(
+        !serde_json::to_string(&cert)
+            .unwrap()
+            .contains("never-summary")
+    );
+    assert!(
+        model(&server.url, "chat_completions")
+            .certify_native_epoch(&exchange, &context)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    exchange.local_call_ids = vec!["wrong".into()];
+    assert!(
+        epoch_model
+            .certify_native_epoch(&exchange, &context)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    exchange.local_call_ids = vec!["local-1".into()];
+    if let Message::Opaque { value, .. } = &mut exchange.native_messages[0] {
+        value["audio"] = json!({"unknown":"retained"});
+    }
+    assert!(
+        epoch_model
+            .certify_native_epoch(&exchange, &context)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    if let Message::Opaque { value, .. } = &mut exchange.native_messages[0] {
+        value.as_object_mut().unwrap().remove("audio");
+    }
+    exchange.producer_adapter_identity = Some("another-adapter".into());
+    assert!(
+        epoch_model
+            .certify_native_epoch(&exchange, &context)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        server.capture.requests.lock().unwrap().len(),
+        1,
+        "pure certificate must never add a provider request"
+    );
 }

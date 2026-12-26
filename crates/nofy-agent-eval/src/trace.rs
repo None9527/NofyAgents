@@ -38,10 +38,17 @@ pub struct ExtractedTrace {
     pub confirmed_usage_receipts: u64,
     #[doc(hidden)]
     pub usage_incomplete: bool,
+    #[doc(hidden)]
+    pub model_start_steps: BTreeSet<(String, usize)>,
+    #[doc(hidden)]
+    pub confirmed_model_attempts: BTreeMap<(String, String, u64), BTreeSet<u64>>,
+    #[doc(hidden)]
+    pub legacy_usage_by_run: BTreeMap<String, u64>,
     pub model_completed_runs: BTreeSet<String>,
     #[doc(hidden)]
     pub workflow_node_facts: Vec<EventEnvelope>,
     pub workflow_handoff_evidence: Option<crate::WorkflowHandoffEvidence>,
+    pub direct_result_evidence: Option<crate::DirectResultEvidence>,
     pub model_overlap_evidence: Option<crate::model_overlap::ModelOverlapEvidence>,
     pub model_failure_evidence: Option<crate::model_failure_evidence::ModelFailureEvidence>,
     pub budget_stop_evidence: Option<crate::budget_stop_evidence::BudgetStopEvidence>,
@@ -53,6 +60,83 @@ pub struct ExtractedTrace {
     pub read_fallback_passed: Option<bool>,
     pub anomalies: Vec<String>,
     pub error_message: Option<String>,
+}
+
+impl ExtractedTrace {
+    fn has_complete_model_usage(&self) -> bool {
+        if self.usage_incomplete || self.model_start_steps.is_empty() {
+            return false;
+        }
+        let mut starts = BTreeMap::<String, u64>::new();
+        for (run, _) in &self.model_start_steps {
+            *starts.entry(run.clone()).or_default() += 1;
+        }
+        let mut operations = BTreeMap::<(String, String), BTreeSet<u64>>::new();
+        for ((run, operation, generation), attempts) in &self.confirmed_model_attempts {
+            // A later confirmed retry does not cover a missing earlier
+            // attempt. Repeated ModelStarted events after recovery are not
+            // separate physical charges.
+            if attempts.first() != Some(&1)
+                || attempts.last().copied() != Some(attempts.len() as u64)
+            {
+                return false;
+            }
+            operations
+                .entry((run.clone(), operation.clone()))
+                .or_default()
+                .insert(*generation);
+        }
+        let mut delivered = self.legacy_usage_by_run.clone();
+        for ((run, _), generations) in operations {
+            if generations.first() != Some(&0)
+                || generations.last().copied() != Some(generations.len() as u64 - 1)
+            {
+                return false;
+            }
+            *delivered.entry(run).or_default() += 1;
+        }
+        delivered == starts
+    }
+
+    fn confirm_model_usage(&mut self, env: &EventEnvelope, provider: &Value) {
+        if let Some(gov) = provider.get("governance") {
+            let valid = (|| {
+                let operation = gov.get("operation_id")?.as_str()?;
+                let parsed: Value = serde_json::from_str(operation).ok()?;
+                let parts = parsed.as_array()?;
+                if parts.len() != 4
+                    || parts[0].as_str() != Some("model")
+                    || parts[1].as_str() != Some(&env.scope.thread_id)
+                    || parts[2].as_str() != Some(&env.scope.run_id)
+                    || parts[3].as_u64().is_none_or(|n| n == 0)
+                {
+                    return None;
+                }
+                let attempt = gov.get("attempts")?.as_u64()?;
+                let generation = gov
+                    .get("user_retry_generation")
+                    .map_or(Some(0), Value::as_u64)?;
+                (attempt > 0).then_some((operation.to_owned(), generation, attempt))
+            })();
+            let Some((operation, generation, attempt)) = valid else {
+                self.usage_incomplete = true;
+                return;
+            };
+            if !self
+                .confirmed_model_attempts
+                .entry((env.scope.run_id.clone(), operation, generation))
+                .or_default()
+                .insert(attempt)
+            {
+                self.usage_incomplete = true;
+            }
+        } else {
+            *self
+                .legacy_usage_by_run
+                .entry(env.scope.run_id.clone())
+                .or_default() += 1;
+        }
+    }
 }
 
 /// Paginate committed root history to complete exhaustion and
@@ -84,6 +168,7 @@ pub async fn extract_run_trace_with_evidence(
         ..Default::default()
     };
     let mut overlap = preserve_evidence.then(crate::model_overlap::ModelOverlapTracker::default);
+    let mut direct_result = preserve_evidence.then(crate::direct_result::Tracker::default);
     let mut failures = preserve_evidence.then(crate::model_failure_evidence::Tracker::default);
     let mut budget_stops = preserve_evidence.then(crate::budget_stop_evidence::Tracker::default);
     let observe_handoff = preserve_evidence
@@ -134,6 +219,9 @@ pub async fn extract_run_trace_with_evidence(
                 trace.workflow_node_facts.push(env.clone());
             }
             if let Some(tracker) = &mut overlap {
+                tracker.observe(env);
+            }
+            if let Some(tracker) = &mut direct_result {
                 tracker.observe(env);
             }
             if let Some(tracker) = &mut failures {
@@ -191,9 +279,7 @@ pub async fn extract_run_trace_with_evidence(
     }
 
     trace.model_start_count = Some(model_started_count);
-    trace.usage_evidence_complete = model_started_count > 0
-        && trace.confirmed_usage_receipts == model_started_count
-        && !trace.usage_incomplete;
+    trace.usage_evidence_complete = trace.has_complete_model_usage();
     trace.metrics.steps = model_started_count.max(max_step_seen);
     trace.metrics.malformed_tool_calls = malformed_from_events.max(malformed_from_state);
     trace.metrics.total_confirmed_tokens = trace
@@ -205,6 +291,13 @@ pub async fn extract_run_trace_with_evidence(
     if let Some(mut hash) = evidence {
         hash.update(nofy_agent_runtime::system::content_digest(&execution)?.as_bytes());
         trace.root_evidence_digest = Some(format!("{:x}", hash.finalize()));
+    }
+    if let (Some(tracker), Some(root_digest), Some(outcome)) = (
+        direct_result,
+        trace.root_evidence_digest.as_deref(),
+        execution.and_then(|e| e.outcome.as_ref()),
+    ) {
+        trace.direct_result_evidence = tracker.finish(run_id, root_digest, outcome);
     }
     if let (Some(tracker), Some(root_digest)) = (overlap, trace.root_evidence_digest.as_deref()) {
         trace.model_overlap_evidence = tracker.finish(root_digest);
@@ -258,6 +351,9 @@ fn observe_event(
     match &env.event {
         RunEvent::ModelStarted { step } => {
             *model_started_count = model_started_count.saturating_add(1);
+            trace
+                .model_start_steps
+                .insert((env.scope.run_id.clone(), *step));
             *max_step_seen = (*max_step_seen).max(*step as u64);
         }
         RunEvent::ModelCompleted { output } => {
@@ -274,6 +370,18 @@ fn observe_event(
             if let Some(count) = &mut trace.model_usage_event_count {
                 *count = count.saturating_add(1);
             }
+            if info
+                .provider
+                .get("_nofy_physical_usage")
+                .and_then(|v| v.get("unknown_requests"))
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+            {
+                trace.usage_incomplete = true;
+                trace
+                    .anomalies
+                    .push("physical provider usage partially unknown".into());
+            }
             // Strictly exclude unconfirmed `reserved_upper_bound` reservations.
             match classify_fallback_usage(&info.provider) {
                 FallbackUsageHandling::Confirmed => {
@@ -285,6 +393,7 @@ fn observe_event(
                     {
                         trace.confirmed_usage_receipts =
                             trace.confirmed_usage_receipts.saturating_add(1);
+                        trace.confirm_model_usage(env, &info.provider);
                     }
                     trace.metrics.confirmed_input_tokens = trace
                         .metrics
@@ -333,6 +442,7 @@ fn observe_event(
             );
         }
         RunEvent::ToolResumed { call } => {
+            trace.tool_names.insert(call.name.clone());
             pending_tools.insert(
                 (env.scope.run_id.clone(), call.id.clone()),
                 call.name.clone(),
@@ -392,6 +502,13 @@ enum FallbackUsageHandling {
 }
 
 fn classify_fallback_usage(provider: &Value) -> FallbackUsageHandling {
+    if provider
+        .pointer("/_nofy_physical_usage/receipt_coverage_complete")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return FallbackUsageHandling::Confirmed;
+    }
     let mut reserved_in = 0u64;
     let mut reserved_out = 0u64;
     let mut has_explicit = false;
@@ -677,6 +794,7 @@ pub fn score_case_execution(
         model_usage_event_count: trace.model_usage_event_count,
         distinct_model_runs: Some(trace.model_completed_runs.len() as u64),
         workflow_handoff_evidence: trace.workflow_handoff_evidence,
+        direct_result_evidence: trace.direct_result_evidence,
         model_overlap_evidence: trace.model_overlap_evidence,
         model_failure_evidence: trace.model_failure_evidence,
         budget_stop_evidence: trace.budget_stop_evidence,
@@ -920,6 +1038,27 @@ pub fn evaluate_ab_gate(
             .count();
         if missing > 0 {
             breaches.push(format!("candidate_workflow_handoff: {missing} of {total_cases} cases lack linked execution evidence"));
+            primary_failure = pick_primary(primary_failure, FailureClass::HardRedlineViolated);
+        }
+    }
+
+    if let Some(requirement) = &thresholds.candidate_direct_result {
+        let eligible = cases
+            .iter()
+            .any(|c| c.tags.contains(&requirement.eligible_tag));
+        let missing = cases
+            .iter()
+            .filter(|case| {
+                candidate_results
+                    .get(&case.id)
+                    .is_none_or(|row| !requirement.matches(case, row, &subject.candidate_release))
+            })
+            .count();
+        let bypass = cases
+            .iter()
+            .any(|c| c.tags.contains(&requirement.bypass_tag));
+        if !eligible || (stage != EvalStage::GuardCheck && !bypass) || missing != 0 {
+            breaches.push(format!("candidate_direct_result: {missing} of {total_cases} cases lack independent business or direct/bypass proof; eligible={eligible}, bypass={bypass}"));
             primary_failure = pick_primary(primary_failure, FailureClass::HardRedlineViolated);
         }
     }
@@ -1333,6 +1472,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn usage_qualification_groups_exact_attempts_instead_of_counting_logical_starts() {
+        let mut trace = ExtractedTrace::default();
+        trace.model_start_steps.insert(("run".into(), 1));
+        let key = ("run".to_owned(), "logical".to_owned(), 0);
+        trace
+            .confirmed_model_attempts
+            .insert(key.clone(), [1, 2].into_iter().collect());
+        assert!(
+            trace.has_complete_model_usage(),
+            "two proven attempts for one logical start"
+        );
+        trace
+            .confirmed_model_attempts
+            .get_mut(&key)
+            .unwrap()
+            .remove(&1);
+        assert!(
+            !trace.has_complete_model_usage(),
+            "missing earlier provider usage"
+        );
+        trace
+            .confirmed_model_attempts
+            .get_mut(&key)
+            .unwrap()
+            .insert(1);
+        trace.usage_incomplete = true;
+        assert!(
+            !trace.has_complete_model_usage(),
+            "unknown physical observation cannot qualify"
+        );
+        trace.usage_incomplete = false;
+        trace.model_start_steps.insert(("another-run".into(), 1));
+        assert!(
+            !trace.has_complete_model_usage(),
+            "sibling receipt cannot substitute"
+        );
+    }
+
+    #[test]
     fn structured_command_failure_is_an_error_even_when_dispatch_completed() {
         let mut trace = ExtractedTrace::default();
         let mut pending = BTreeMap::new();
@@ -1459,6 +1637,7 @@ mod tests {
                 model_usage_event_count: None,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
+                direct_result_evidence: None,
                 model_overlap_evidence: None,
                 model_failure_evidence: None,
                 budget_stop_evidence: None,
@@ -1504,6 +1683,7 @@ mod tests {
                 model_usage_event_count: None,
                 distinct_model_runs: None,
                 workflow_handoff_evidence: None,
+                direct_result_evidence: None,
                 model_overlap_evidence: None,
                 model_failure_evidence: None,
                 budget_stop_evidence: None,
@@ -1542,6 +1722,7 @@ mod tests {
             min_pass_rate_delta: Some(0.0),
             min_token_savings_if_equal_pass: None,
             candidate_workflow_handoff: None,
+            candidate_direct_result: None,
             zero_regression_tags: vec!["core".into()],
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds {

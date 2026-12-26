@@ -567,6 +567,26 @@ impl NetworkRuntimeCore {
         key: &str,
         locked: bool,
     ) -> Result<Option<Checkpoint>, Error> {
+        use crate::context_policy::storage;
+        let Some(mut checkpoint) = self.load_checkpoint_raw(tx, key, locked).await? else {
+            return Ok(None);
+        };
+        for (source, archive_key) in storage::sources(key, &checkpoint)? {
+            let archive = self
+                .load_checkpoint_raw(tx, &archive_key, locked)
+                .await?
+                .ok_or_else(|| invalid("context source archive missing"))?;
+            storage::restore_source(key, &mut checkpoint, &source, archive)?;
+        }
+        Ok(Some(storage::finish_restore(checkpoint)?))
+    }
+
+    async fn load_checkpoint_raw(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        locked: bool,
+    ) -> Result<Option<Checkpoint>, Error> {
         let stmt = match (self.dialect, locked) {
             (NetworkDialect::Postgres, true) => {
                 "SELECT original_key,revision,payload FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE"
@@ -614,6 +634,26 @@ impl NetworkRuntimeCore {
         expected: Option<u64>,
         cp: Checkpoint,
     ) -> Result<(), Error> {
+        use crate::context_policy::storage;
+        let (encoded, archives) = storage::pack(key, cp)?;
+        for (archive_key, archive) in archives {
+            if let Some(existing) = self.load_checkpoint_raw(tx, &archive_key, true).await? {
+                storage::verify_immutable(&existing, &archive)?;
+            } else {
+                self.save_checkpoint_raw(tx, &archive_key, None, archive)
+                    .await?;
+            }
+        }
+        self.save_checkpoint_raw(tx, key, expected, encoded).await
+    }
+
+    async fn save_checkpoint_raw(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+    ) -> Result<(), Error> {
         let revision = expected
             .unwrap_or(0)
             .checked_add(1)
@@ -626,7 +666,7 @@ impl NetworkRuntimeCore {
         let hash = digest_key(key);
         let payload = encode(&cp)?;
         if let Some(expected) = expected {
-            let existing = self.load_checkpoint(tx, key, true).await?;
+            let existing = self.load_checkpoint_raw(tx, key, true).await?;
             if existing.as_ref().map(|p| p.revision) != Some(expected) {
                 return Err(invalid("concurrent thread update"));
             }
@@ -729,6 +769,9 @@ impl Checkpointer for NetworkRuntimeCore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for NetworkFencedState {
+    fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
+        Some(self.proof.checkpoint_epoch())
+    }
     fn is_durable(&self) -> bool {
         true
     }

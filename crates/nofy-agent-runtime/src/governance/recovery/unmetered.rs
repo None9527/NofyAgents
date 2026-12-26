@@ -180,6 +180,7 @@ mod tests {
             unbounded_tokens: true,
             evidence_accepted: false,
             unmetered: true,
+            physical_receipts: Vec::new(),
         }
     }
     fn result(output: String) -> CachedModel {

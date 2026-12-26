@@ -53,8 +53,8 @@ pub(in crate::supervisor) fn validate_begin(
             .optional()
             .map_err(db_error)?;
         if let Some(checkpoint) = checkpoint {
-            let checkpoint: crate::Checkpoint =
-                serde_json::from_str(&checkpoint).map_err(db_error)?;
+            let checkpoint =
+                crate::durable::decode_checkpoint_payload(tx, &lease.key, &checkpoint)?;
             if checkpoint.state.input_progress.initial.as_ref() == Some(&saved.proof()?) {
                 return Err(Error::Checkpoint(
                     "job input already committed; use resume".into(),
@@ -94,7 +94,7 @@ pub(in crate::supervisor) fn finish(
         .optional()
         .map_err(db_error)?;
     let checkpoint = checkpoint
-        .map(|payload| serde_json::from_str::<crate::Checkpoint>(&payload).map_err(db_error))
+        .map(|payload| crate::durable::decode_checkpoint_payload(tx, &lease.key, &payload))
         .transpose()?;
     let proof = saved.proof()?;
     let state = crate::runtime_contract::finished_job_status(

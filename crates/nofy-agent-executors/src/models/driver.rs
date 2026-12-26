@@ -12,12 +12,14 @@ use crate::{
 };
 use futures::{Stream, StreamExt};
 use nofy_agent_runtime::model::timing::{AttemptTiming, Phase};
+use nofy_agent_runtime::model::{PhysicalDispatch, physical::PhysicalObservation};
 use nofy_agent_runtime::{
     Error, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest, ModelResponse,
     ModelStream, RunContext, model::ModelRequestBound,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -34,6 +36,8 @@ struct Exchange {
     body: Value,
     mode: Mode,
     state: Value,
+    #[serde(default)]
+    project_messages: Option<Vec<Value>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +123,13 @@ pub(crate) struct ProgrammedModel {
     pub model: String,
     pub workers: Arc<Semaphore>,
 }
+fn native_epoch_adapter_identity(
+    program: &Protocol,
+    connection: &Connection,
+    model: &str,
+) -> Result<String, Error> {
+    nofy_agent_runtime::system::content_digest(&(program, model, &connection.config))
+}
 struct OutputStream {
     rx: mpsc::Receiver<Result<ModelChunk, Error>>,
     cancel: CancellationToken,
@@ -143,6 +154,42 @@ impl Model for ProgrammedModel {
 
     async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
         self.program.history(messages).await
+    }
+    fn native_epoch_identity(&self) -> Result<Option<String>, Error> {
+        if !self.program.native_epoch {
+            return Ok(None);
+        }
+        Ok(Some(native_epoch_adapter_identity(
+            &self.program,
+            &self.connection,
+            &self.model,
+        )?))
+    }
+    async fn certify_native_epoch(
+        &self,
+        exchange: &nofy_agent_runtime::model::native_epoch::ClosedNativeExchange,
+        context: &RunContext,
+    ) -> Result<Option<nofy_agent_runtime::model::native_epoch::NativeEpochCertificate>, Error>
+    {
+        let adapter_identity =
+            native_epoch_adapter_identity(&self.program, &self.connection, &self.model)?;
+        if exchange.producer_adapter_identity.as_deref() != Some(adapter_identity.as_str()) {
+            return Ok(None);
+        }
+        let Some(assistant_text) = self
+            .program
+            .native_epoch_view(exchange, context.cancel.child_token())
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            nofy_agent_runtime::model::native_epoch::NativeEpochCertificate {
+                source_digest: exchange.source_digest.clone(),
+                adapter_identity,
+                assistant_text,
+            },
+        ))
     }
     fn capabilities(&self) -> ModelCapabilities {
         self.program.capabilities.clone()
@@ -328,6 +375,56 @@ fn tokens(total: &mut u64, value: u64) -> Result<(), Error> {
         .ok_or_else(|| failure("token_overflow"))?;
     Ok(())
 }
+async fn observe_usage(
+    dispatch: Option<&PhysicalDispatch>,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Result<(), Error> {
+    if let Some(dispatch) = dispatch {
+        let observation = if input_tokens
+            .checked_add(output_tokens)
+            .is_some_and(|n| n > 0)
+        {
+            PhysicalObservation::Usage {
+                input_tokens,
+                output_tokens,
+            }
+        } else {
+            PhysicalObservation::CompletedWithoutUsage
+        };
+        dispatch.observe(observation).await?;
+    }
+    Ok(())
+}
+/// Independent, contiguous batches preserve order and every message.
+/// All evaluator operations are charged to the original logical Session.
+async fn project_message_batches<T: serde::Serialize>(
+    session: &Session,
+    program: &Protocol,
+    messages: &[T],
+) -> Result<Vec<Value>, Error> {
+    let mut projected = Vec::new();
+    let mut bytes = 2usize;
+    for chunk in messages.chunks(32) {
+        let output = session
+            .step(json!({"phase":"request_messages","messages":chunk}))
+            .await?;
+        let Value::Array(mut batch) = output else {
+            return Err(failure("request_message_projection_contract"));
+        };
+        let size = crate::models::count_encoded_size(&batch, program.limits.max_input_bytes)?;
+        bytes = bytes
+            .saturating_add(size.saturating_sub(2))
+            .saturating_add(usize::from(!projected.is_empty() && !batch.is_empty()));
+        if bytes > program.limits.max_input_bytes
+            || projected.len().saturating_add(batch.len()) > 16384
+        {
+            return Err(failure("request_message_projection_limit"));
+        }
+        projected.append(&mut batch);
+    }
+    Ok(projected)
+}
 async fn execute(
     session: &Session,
     program: &Protocol,
@@ -339,19 +436,75 @@ async fn execute(
     tx: &mpsc::Sender<Result<ModelChunk, Error>>,
     discarded: &mut DiscardedUsage,
 ) -> Result<(), Error> {
+    // Declarative opt-in: retain immutable canonical history in the native
+    // request owner, not in the repeated Rhai exchange-state tree. The protocol
+    // receives only a settings/tools/append-only message shell.
+    let mut request = request;
+    let original_messages = if program.request_message_projection {
+        std::mem::take(&mut request.messages)
+    } else {
+        Vec::new()
+    };
+    let mut cached_wire_prefix: Option<Vec<Value>> = None;
     let mut exchange: Exchange = serde_json::from_value(
         session
-            .step(json!({"phase":"request","model":model,"request":request,"admission":admission}))
+            .step(if program.request_message_projection {json!({"phase":"request","model":model,"request":request,"admission":admission,"request_message_projection":true})} else {json!({"phase":"request","model":model,"request":request,"admission":admission})})
             .await?,
     )
     .map_err(|_| failure("request_contract"))?;
     let (mut input_tokens, mut output_tokens, mut frames, mut total_bytes) = (0, 0, 0u64, 0usize);
     for calls in 1..=admission.max_requests {
+        if let Some(messages) = exchange.project_messages.take() {
+            if !program.request_message_projection
+                || !exchange.body.is_object()
+                || exchange.body.get("messages").is_some()
+            {
+                return Err(failure("request_message_projection_contract"));
+            }
+            if cached_wire_prefix.is_none() {
+                cached_wire_prefix =
+                    Some(project_message_batches(session, program, &original_messages).await?);
+            }
+            let mut projected = cached_wire_prefix
+                .as_ref()
+                .expect("rendered prefix")
+                .clone();
+            // The protocol owns only append-only messages for response-format
+            // hints and retries. Reuse the exact already-rendered prefix.
+            projected.extend(project_message_batches(session, program, &messages).await?);
+            if projected.len() > 16384 {
+                return Err(failure("request_message_projection_limit"));
+            }
+            count_encoded(&projected, program.limits.max_input_bytes)?;
+            exchange
+                .body
+                .as_object_mut()
+                .expect("validated body")
+                .insert("messages".into(), Value::Array(projected));
+        } else if program.request_message_projection {
+            return Err(failure("request_message_projection_contract"));
+        }
         count_encoded(&exchange.state, program.limits.max_state_bytes)?;
         let endpoint = connection.endpoint(&exchange.path)?;
         let body = encoded(&exchange.body, program.limits.max_input_bytes)?;
+        // Scope is the original logical credential authority and exact route,
+        // not the API key itself. Do not infer provider account equivalence
+        // from a credential reference when credentials have been rotated.
+        let physical = if let Some(dispatch) = dispatch {
+            let route = nofy_agent_runtime::system::content_digest(&(
+                program,
+                model,
+                &connection.config,
+                connection.credentials.identity(),
+                &exchange.path,
+            ))?;
+            let request_digest = format!("{:x}", Sha256::digest(&body));
+            Some((dispatch, route, request_digest))
+        } else {
+            None
+        };
         let (client, headers) = connection.client().await?;
-        let request = client
+        let mut request = client
             .post(endpoint)
             .headers(headers)
             .header("content-type", "application/json")
@@ -363,8 +516,23 @@ async fn execute(
                 },
             )
             .body(body);
-        if let Some(dispatch) = dispatch {
-            dispatch.before_send()?;
+        let physical = match physical {
+            Some((dispatch, route, request_digest)) => {
+                Some(dispatch.before_physical_send(route, request_digest).await?)
+            }
+            None => None,
+        };
+        if let Some(physical) = &physical {
+            let identity = physical.request();
+            if let Some(authority) = &identity.receipt_authority {
+                // Optional, installed and exactly route-bound trusted gateway
+                // lookup; never assume arbitrary upstreams honor idempotency.
+                request = request
+                    .header("x-nofy-physical-request-id", &identity.id)
+                    .header("x-nofy-physical-route", &identity.route)
+                    .header("x-nofy-request-digest", &identity.request_digest)
+                    .header("x-nofy-receipt-authority", authority);
+            }
         }
         discarded.dispatched = calls;
         let response = timing::wait(Phase::Headers, request.send())
@@ -373,6 +541,13 @@ async fn execute(
         timing::server_timing(response.headers());
         let status = response.status();
         if !status.is_success() {
+            if let Some(physical) = &physical {
+                physical
+                    .observe(PhysicalObservation::HttpStatus {
+                        status: status.as_u16(),
+                    })
+                    .await?;
+            }
             match crate::models::errors::http_failure(
                 response,
                 session,
@@ -515,6 +690,8 @@ async fn execute(
                 if result.input_tokens != 0 || result.output_tokens != 0 {
                     return Err(failure("ambiguous_usage"));
                 }
+                let (physical_input, physical_output) =
+                    (response.input_tokens, response.output_tokens);
                 tokens(&mut input_tokens, response.input_tokens)?;
                 tokens(&mut output_tokens, response.output_tokens)?;
                 response.input_tokens = input_tokens;
@@ -527,15 +704,38 @@ async fn execute(
                         map
                     }
                 };
-                provider.insert("_model_runtime".into(), json!({"calls":calls}));
+                let mut owned = json!({"calls":calls});
+                if program.native_epoch {
+                    owned["native_epoch_adapter"] =
+                        json!(native_epoch_adapter_identity(program, connection, model)?);
+                }
+                provider.insert("_model_runtime".into(), owned);
                 response.info.provider = Value::Object(provider);
                 encoded(&response, program.limits.max_state_bytes)?;
+                observe_usage(physical.as_ref(), physical_input, physical_output).await?;
+                // Record only after complete protocol validation and before
+                // any terminal channel delivery can be abandoned. Prior
+                // retries must all be positively classified, not presumed free.
+                if discarded.confirmed.len() as u64 + 1 == calls
+                    && let Some(dispatch) = dispatch
+                {
+                    dispatch.confirm_completed_response_usage(
+                        nofy_agent_runtime::model::ConfirmedFailureUsage {
+                            input_tokens,
+                            output_tokens,
+                            physical_requests: calls,
+                        },
+                    );
+                }
                 tx.send(Ok(ModelChunk::Completed(response)))
                     .await
                     .map_err(|_| Error::Cancelled)?;
                 return Ok(());
             }
             (None, Some(next), None, retry_reason) => {
+                // A classified response is durable before any internal repair
+                // or hosted-tool continuation can begin.
+                observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens).await?;
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
                 if matches!(retry_reason, Some(RetryReason::CompletionLength)) {
@@ -575,9 +775,23 @@ async fn execute(
                 }
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
+                observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens).await?;
                 terminal.details = json!({"_model_runtime_failure_usage":{
                     "input_tokens":input_tokens,"output_tokens":output_tokens,
                     "physical_requests":calls}});
+                // Only every classified response together certifies the
+                // aggregate. HTTP fallback or missing usage is not zero.
+                if discarded.confirmed.len() as u64 + 1 == calls
+                    && let Some(dispatch) = dispatch
+                {
+                    dispatch.confirm_failed_response_usage(
+                        nofy_agent_runtime::model::ConfirmedFailureUsage {
+                            input_tokens,
+                            output_tokens,
+                            physical_requests: calls,
+                        },
+                    );
+                }
                 return Err(terminal.into());
             }
             _ => return Err(failure("finish_contract")),

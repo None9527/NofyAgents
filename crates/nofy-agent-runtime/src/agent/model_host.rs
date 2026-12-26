@@ -1,6 +1,70 @@
 use super::*;
 
 impl AgentHost<'_> {
+    pub(super) async fn ensure_native_epoch_adapter(&mut self) -> Result<(), Error> {
+        if self.state.native_epoch_projections.is_empty()
+            && self.state.native_scope_proofs.is_empty()
+        {
+            return Ok(());
+        }
+        let model = self.agent.sampled_model()?;
+        let adapter = model.native_epoch_identity()?;
+        let paused = || Error::GovernancePaused(json!({"kind":"native_epoch_adapter_changed"}));
+        let Some(adapter) = adapter
+            .as_deref()
+            .filter(|value| !value.is_empty() && value.len() <= 4096)
+        else {
+            return Err(paused());
+        };
+        let foreign = self
+            .state
+            .native_epoch_projections
+            .iter()
+            .any(|p| p.certificate.adapter_identity != adapter)
+            || self
+                .state
+                .native_scope_proofs
+                .iter()
+                .any(|p| p.certificate.adapter_identity != adapter);
+        let Some(handoff) = self
+            .state
+            .native_epoch_handoff
+            .as_ref()
+            .filter(|handoff| handoff.composition == self.agent.composition)
+        else {
+            // Unapproved adapter drift, including ordinary SDK runs and
+            // same-release restores, continues to fail closed.
+            return if foreign { Err(paused()) } else { Ok(()) };
+        };
+        if !handoff.permits(&self.state, adapter)? {
+            return Err(paused());
+        }
+        if let Some(consumer) = &handoff.consumer_adapter {
+            return if consumer == adapter {
+                Ok(())
+            } else {
+                Err(paused())
+            };
+        }
+        if handoff.run_id != self.context.run_id
+            || self.state.execution_run_id.as_deref() != Some(self.context.run_id.as_str())
+            || self.state.has_pending_work()
+        {
+            return Err(paused());
+        }
+        // The original producer certificate is kept verbatim. Before the
+        // first new sample, the newly authorized consumer must accept the
+        // exact ordinary working view, not a reinterpreted opaque block.
+        let projected = crate::context_policy::projected_messages(&self.state)?;
+        model.validate_live_history(&projected).await?;
+        self.state
+            .native_epoch_handoff
+            .as_mut()
+            .expect("handoff checked above")
+            .consumer_adapter = Some(adapter.to_owned());
+        self.commit().await?;
+        Ok(())
+    }
     pub(super) async fn model_step(&mut self) -> Result<Step<RunOutcome>, Error> {
         if self.state.pending_model.is_none() {
             if let Some(control) = self
@@ -53,10 +117,39 @@ impl AgentHost<'_> {
             self.commit().await?;
             pending
         };
+        self.ensure_native_epoch_adapter().await?;
         self.emit(RunEvent::ModelStarted {
             step: self.state.steps,
         })
         .await?;
+        let hosted_dependencies = crate::model::has_hosted_tools(&pending.request);
+        let direct_names: std::collections::BTreeMap<String, String> = if pending
+            .request
+            .settings
+            .get("json_schema")
+            .is_some_and(|schema| !schema.is_null())
+            || pending
+                .request
+                .settings
+                .get("response_format")
+                .is_some_and(|schema| !schema.is_null())
+        {
+            Default::default()
+        } else {
+            pending
+                .request
+                .tools
+                .iter()
+                .filter_map(|tool| {
+                    self.tools.get(&tool.function.name).and_then(|entry| {
+                        entry
+                            .dispatch
+                            .direct_result_contract()
+                            .map(|contract| (tool.function.name.clone(), contract.identity))
+                    })
+                })
+                .collect()
+        };
         let result = crate::governance::sample_model(
             self.agent.sampled_model()?,
             pending.request,
@@ -109,6 +202,21 @@ impl AgentHost<'_> {
             .state
             .output_tokens
             .saturating_add(response.output_tokens);
+        if persistent_model
+            && self
+                .agent
+                .context_policies
+                .iter()
+                .any(|(_, policy)| policy.records_native_exchanges())
+            && let Some(boundary) = crate::model::native_epoch::NativeExchangeBoundary::record(
+                self.state.messages.len(),
+                &pending.operation_id,
+                &response,
+                hosted_dependencies,
+            )?
+        {
+            self.state.native_exchanges.push(boundary);
+        }
         if response.messages.is_empty() {
             self.state.messages.push(Message::Assistant {
                 content: response.output.clone(),
@@ -117,6 +225,31 @@ impl AgentHost<'_> {
         } else {
             self.state.messages.extend(response.messages);
         }
+        // Only an explicitly advertised, single final-result call is eligible;
+        // a parallel batch, a normal tool, malformed input or a refusal never
+        // turns into a terminal answer. Persist the original call, including
+        // arguments, so later hooks/middleware cannot silently change intent.
+        self.state.direct_result = None;
+        self.state.direct_result_intent = if response.tool_calls.len() == 1
+            && response.malformed_tool_calls.is_empty()
+            && response.info.refusal.is_none()
+            && response.info.structured_output.is_none()
+            && direct_names.contains_key(&response.tool_calls[0].name)
+            && self
+                .tools
+                .get(&response.tool_calls[0].name)
+                .is_some_and(|entry| {
+                    entry.dispatch.direct_result_contract().is_some()
+                        && entry.dispatch.should_advertise(&self.context.capabilities)
+                }) {
+            let call = response.tool_calls[0].clone();
+            Some(crate::state::DirectResultIntent {
+                contract_identity: direct_names[&call.name].clone(),
+                call,
+            })
+        } else {
+            None
+        };
         self.state.pending_tools = response.tool_calls.into();
         self.state.malformed_tool_calls = response.malformed_tool_calls;
         self.state.complete = self.state.pending_tools.is_empty();

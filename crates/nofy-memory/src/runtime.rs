@@ -106,6 +106,14 @@ impl InstalledMemory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryContextMode {
+    #[default]
+    UserGoal,
+    EvidenceExperienceV1,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryModuleConfig {
@@ -119,6 +127,7 @@ pub struct MemoryModuleConfig {
     pub tool_name: String,
     pub operations: Vec<String>,
     pub max_items: usize,
+    pub context_mode: MemoryContextMode,
 }
 impl Default for MemoryModuleConfig {
     fn default() -> Self {
@@ -135,6 +144,7 @@ impl Default for MemoryModuleConfig {
                 .map(str::to_owned)
                 .to_vec(),
             max_items: 20,
+            context_mode: MemoryContextMode::UserGoal,
         }
     }
 }
@@ -178,6 +188,16 @@ fn validate_module(grants: &MemoryGrants, config: &MemoryModuleConfig) -> Result
     {
         return Err(composition("invalid or unadmitted memory module options"));
     }
+    if config
+        .operations
+        .iter()
+        .any(|name| name == "retain_experience")
+        && !config.write.contains(&MemoryArea::Project)
+    {
+        return Err(composition(
+            "retaining model experience requires explicit project write grant",
+        ));
+    }
     if config.operations.iter().any(|name| {
         matches!(name.as_str(), "remember" | "revise" | "forget" | "undo")
             && config.write.is_empty()
@@ -209,6 +229,9 @@ fn areas<'a>(
 }
 #[async_trait::async_trait]
 impl nofy_agent_runtime::memory::ContextSource for MemoryModule {
+    fn uses_task_evidence(&self) -> bool {
+        self.config.context_mode == MemoryContextMode::EvidenceExperienceV1
+    }
     async fn revision(&self, context: &RunContext) -> Result<Option<String>, Error> {
         if self.areas(context, false).is_empty() {
             return Ok(None);
@@ -227,6 +250,30 @@ impl nofy_agent_runtime::memory::ContextSource for MemoryModule {
         let areas = self.areas(context, false).to_vec();
         if areas.is_empty() {
             return Ok(vec![]);
+        }
+        if self.config.context_mode == MemoryContextMode::EvidenceExperienceV1 {
+            if !areas.contains(&MemoryArea::Project) {
+                return Ok(vec![]);
+            }
+            let Some(view) = context
+                .capabilities
+                .get::<nofy_agent_runtime::task_evidence::ContextTaskEvidence>()
+            else {
+                return Ok(vec![]);
+            };
+            let entries = view.latest()?;
+            if entries.is_empty() {
+                return Ok(vec![]);
+            }
+            let service = self.resource.service.clone();
+            let max_items = self.config.max_items;
+            let selected = blocking(move || {
+                futures::executor::block_on(service.experience_context(entries, max_items))
+            })
+            .await?;
+            return Ok(selected
+                .map(|content| vec![Message::User { content }])
+                .unwrap_or_default());
         }
         // Retrieval is ephemeral. It is never appended to checkpoint messages.
         let query = state

@@ -300,6 +300,7 @@ pub enum ObservationKind {
     Project,
     Reference,
     Explicit,
+    ExperienceProposal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -370,7 +371,8 @@ impl Observation {
             (ObservationKind::UserCorrection, true) => {
                 Err(ModelError::CorrectionWithoutSupersededObservation)
             }
-            (ObservationKind::UserCorrection, false) | (_, true) => Ok(()),
+            (ObservationKind::UserCorrection | ObservationKind::ExperienceProposal, false)
+            | (_, true) => Ok(()),
             (_, false) => Err(ModelError::SupersedesOnNonCorrection),
         }
     }

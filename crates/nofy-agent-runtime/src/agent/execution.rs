@@ -288,11 +288,16 @@ impl Agent {
                 is_error,
             });
             state.in_flight = None;
+            state.direct_result_intent = None;
             state.hook_progress.prepared_tool = None;
             state.pending_tools.pop_front();
             crate::mailbox::finish_user_command(&mut state, &id, is_error)?;
         }
         if let Some(message) = message {
+            // A newly accepted user submission is a new task authority.
+            // Raw transcript remains, but prior task-local proof is not reused.
+            state.committed_tool_evidence.clear();
+            state.deterministic_tool_failures.clear();
             state.agent_message_cursor = 0;
             state.control_sequence = 0;
             state.input_progress = Default::default();
@@ -344,7 +349,10 @@ impl Agent {
                     *first = Message::System { content };
                 }
             }
+            let projections =
+                crate::context_policy::ActiveContextProjection::anchored_for_next_turn(&state)?;
             state.context_progress = Default::default();
+            state.context_progress.active_projections = projections;
             state.recipe_progress = Default::default();
             if !self.context_policies.is_empty() || self.recipe.is_some() {
                 state.hook_progress.input_start_index = Some(state.messages.len());
@@ -379,6 +387,8 @@ impl Agent {
             state.steps = 0;
             state.complete = false;
             state.completion_info = crate::CompletionInfo::default();
+            state.direct_result_intent = None;
+            state.direct_result = None;
         }
         if let Some(call) = &self.direct_tool {
             if input.resume {

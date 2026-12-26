@@ -284,6 +284,9 @@ impl EvalEngine {
         validate_cases_eager(&request.cases, ctx.state_dir()).await?;
         let candidate_bundle =
             load_release_for_system(ctx, &request.system, &request.candidate_release).await?;
+        if let Some(requirement) = &request.thresholds.candidate_direct_result {
+            requirement.validate_bundle(&candidate_bundle, &request.program, false)?;
+        }
         if !candidate_bundle
             .document
             .programs
@@ -492,6 +495,9 @@ impl EvalEngine {
                 ));
             }
             self.validate_case_host(eval_rec.request.case_host.as_deref(), &request.guard_cases)?;
+            if let Some(requirement) = &eval_rec.request.thresholds.candidate_direct_result {
+                requirement.validate_gate(&candidate_bundle, &eval_rec.request, &request)?;
+            }
             resolved_baseline = eval_rec.baseline_release.clone();
             (existing_eval_id.clone(), eval_rec.program, None)
         } else if let Some(mut eval_req) = request.eval.clone() {
@@ -510,6 +516,9 @@ impl EvalEngine {
             }
             self.validate_case_host(eval_req.case_host.as_deref(), &request.guard_cases)?;
             validate_cases_eager(&eval_req.cases, ctx.state_dir()).await?;
+            if let Some(requirement) = &eval_req.thresholds.candidate_direct_result {
+                requirement.validate_gate(&candidate_bundle, &eval_req, &request)?;
+            }
             if !candidate_bundle
                 .document
                 .programs
@@ -1046,6 +1055,24 @@ impl EvalEngine {
                     self.store.update_gate_state(&gate.gate_id, PromotionGateState::Rejected,
                         Some("promotion requires matching current evaluation evidence (including retained paired arms) and the absolute candidate pass-rate floor".into())).await?;
                     return Ok(true);
+                }
+                if let Some(requirement) = &evidence.request.thresholds.candidate_direct_result {
+                    let bundle =
+                        load_release_for_system(ctx, &gate.system, &gate.candidate_release).await?;
+                    if let Err(err) =
+                        requirement.validate_gate(&bundle, &evidence.request, &gate.request)
+                    {
+                        self.store
+                            .update_gate_state(
+                                &gate.gate_id,
+                                PromotionGateState::Rejected,
+                                Some(format!(
+                                    "independent direct verifier qualification failed: {err}"
+                                )),
+                            )
+                            .await?;
+                        return Ok(true);
+                    }
                 }
                 let active = current_active_release(ctx, &gate.system).await?;
                 if active.as_ref().map(|a| a.generation) != gate.expected_generation

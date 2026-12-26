@@ -36,12 +36,43 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub control_sequence: u64,
     pub messages: Vec<Message>,
+    /// Optional committed per-task tool provenance, not a second effect log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_tool_evidence: Vec<crate::task_evidence::CommittedToolEvidence>,
+    /// Optional digest-bound native exchange receipts. Legacy policies do not
+    /// populate them; raw history remains authoritative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_exchanges: Vec<crate::model::native_epoch::NativeExchangeBoundary>,
+    /// Adapter-certified model-only epochs; raw native history remains intact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_epoch_projections: Vec<crate::context_policy::NativeEpochProjection>,
+    /// Pure closed-exchange certifications acquired from their producer before release handoff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_scope_proofs: Vec<crate::context_policy::PreparedNativeEpoch>,
+    /// Recoverable historical working notes; immutable raw history remains authoritative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub historical_context_scopes: Vec<crate::context_policy::HistoricalContextScope>,
+    /// Explicitly approved current composition's consumption of inherited epoch projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_epoch_handoff: Option<crate::context_policy::NativeEpochHandoff>,
     #[serde(default)]
     pub tool_revision: String,
     pub steps: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub pending_tools: VecDeque<ToolCall>,
+    /// Task-local negative evidence from explicitly deterministic, read-only
+    /// dispatchers, scoped to the exact implementation and argument digest.
+    /// Bounded retention is not a limit on model rounds or valid tool calls.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub deterministic_tool_failures: VecDeque<DeterministicToolFailure>,
+    /// The sole model-selected terminal call, never supplied by a tool or
+    /// mailbox command. It survives checkpoints until that call is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_result_intent: Option<DirectResultIntent>,
+    /// Provenance for the latest direct result; not a synthetic model receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_result: Option<DirectResultReceipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub malformed_tool_calls: BTreeMap<String, crate::model::ToolCallParseError>,
     /// A durable intent without a committed result must be reconciled by the
@@ -63,6 +94,30 @@ pub struct RunState {
     )]
     pub context_progress: crate::context_policy::ContextProgress,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeterministicToolFailure {
+    pub key: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectResultIntent {
+    pub call: ToolCall,
+    pub contract_identity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectResultReceipt {
+    pub call_id: String,
+    pub tool: String,
+    pub operation_id: String,
+    pub contract_identity: String,
+    pub result_sha256: String,
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -94,8 +149,21 @@ pub struct Checkpoint {
     pub state: RunState,
 }
 
+/// An opaque observation of the lease under which writes are authorized.
+/// A different or missing scope never certifies that an earlier owner stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointEpoch {
+    pub scope: String,
+    pub generation: i64,
+}
+
 #[async_trait]
 pub trait Checkpointer: Send + Sync {
+    /// Only actual lease-fenced authorities should expose an epoch.
+    fn fencing_epoch(&self) -> Option<CheckpointEpoch> {
+        None
+    }
     /// Only durable backends may certify a completed turn for automatic capture.
     fn is_durable(&self) -> bool {
         false

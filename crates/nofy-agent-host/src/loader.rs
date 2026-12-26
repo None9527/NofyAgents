@@ -216,6 +216,9 @@ impl Loader {
             Arc::new(self.clone()),
         )))?;
         registry.register_factory(Arc::new(
+            nofy_agent_executors::code::RhaiToolFactory::verified(Arc::new(self.clone())),
+        ))?;
+        registry.register_factory(Arc::new(
             nofy_agent_executors::code::ContextPolicyFactory::new(Arc::new(self.clone())),
         ))?;
         registry.register_factory(Arc::new(

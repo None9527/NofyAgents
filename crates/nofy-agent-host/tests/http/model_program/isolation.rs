@@ -13,6 +13,9 @@ fn program(source: impl Into<String>) -> Arc<Protocol> {
     Arc::new(Protocol {
         source: source.into(),
         capabilities: Default::default(),
+        native_epoch: false,
+        request_message_projection: false,
+        stream_retained_keys: vec![],
         limits: ProtocolLimits {
             max_operations: 100_000_000,
             max_step_operations: 10_000_000,

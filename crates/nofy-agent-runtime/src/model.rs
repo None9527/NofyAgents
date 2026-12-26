@@ -1,5 +1,7 @@
 use async_trait::async_trait;
 pub mod image_fallback;
+pub mod native_epoch;
+pub mod physical;
 pub mod supply;
 pub mod timing;
 use futures::stream::BoxStream;
@@ -244,22 +246,206 @@ impl std::fmt::Display for ModelFailure {
 }
 impl std::error::Error for ModelFailure {}
 
+/// Usage on a fully accounted provider response sequence that cannot be
+/// delivered to the Agent (e.g. length failure or cancellation after parse).
+/// Constructed by the native transport after validated usage, not from
+/// provider failure details or operator reconciliation payloads.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfirmedFailureUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub physical_requests: u64,
+}
+
+#[derive(Default)]
+struct DispatchState {
+    sent: u64,
+    closed: bool,
+    failure_usage: Option<ConfirmedFailureUsage>,
+}
+
 /// One live transport attempt. Closing an unsent attempt also prevents a late send.
 #[derive(Default)]
-pub struct ModelDispatch(std::sync::atomic::AtomicU8);
+pub struct ModelDispatch {
+    state: std::sync::Mutex<DispatchState>,
+    journal: Option<std::sync::Arc<physical::Journal>>,
+    authority: Option<std::sync::Arc<physical::ReceiptAuthorityBinding>>,
+}
+
+pub struct PhysicalDispatch {
+    request: physical::PhysicalRequest,
+    journal: Option<std::sync::Arc<physical::Journal>>,
+}
+impl PhysicalDispatch {
+    pub fn request(&self) -> &physical::PhysicalRequest {
+        &self.request
+    }
+    pub async fn observe(&self, observation: physical::PhysicalObservation) -> Result<(), Error> {
+        physical::validate_observation(observation)?;
+        if let Some(journal) = &self.journal {
+            journal.observe(&self.request, observation).await?;
+        }
+        Ok(())
+    }
+}
 
 impl ModelDispatch {
-    pub fn before_send(&self) -> Result<(), Error> {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.0
-            .fetch_update(SeqCst, SeqCst, |state| (state != 2).then_some(1))
-            .map(|_| ())
-            .map_err(|_| Error::Cancelled)
+    pub(crate) fn journaled(journal: Option<physical::Journal>) -> Self {
+        Self {
+            journal: journal.map(std::sync::Arc::new),
+            ..Default::default()
+        }
     }
 
+    pub(crate) fn with_authority(
+        mut self,
+        authority: Option<std::sync::Arc<physical::ReceiptAuthorityBinding>>,
+    ) -> Self {
+        self.authority = authority;
+        self
+    }
+
+    /// A journaled native adapter must persist a possible-send claim before IO.
+    /// This token is correlation evidence, never a blanket retry permission.
+    pub async fn before_physical_send(
+        &self,
+        route: String,
+        request_digest: String,
+    ) -> Result<PhysicalDispatch, Error> {
+        if !physical::validate_identity(&route) || !physical::validate_identity(&request_digest) {
+            return Err(Error::Checkpoint(
+                "invalid physical model route/request digest".into(),
+            ));
+        }
+        let ordinal = self.start_send()?;
+        let authority = self
+            .authority
+            .as_ref()
+            .and_then(|source| source.0.identity_for_route(&route));
+        let request = match &self.journal {
+            Some(journal) => {
+                journal
+                    .claim_scoped(ordinal, route, request_digest, authority)
+                    .await?
+            }
+            None => physical::PhysicalRequest {
+                // No persisted identity is asserted for a standalone model.
+                id: String::new(),
+                ordinal,
+                route,
+                request_digest,
+                receipt_authority: None,
+            },
+        };
+        let dispatch = PhysicalDispatch {
+            request,
+            journal: self.journal.clone(),
+        };
+        let closed = self
+            .state
+            .lock()
+            .map_err(|_| Error::Checkpoint("model dispatch fence poisoned".into()))?
+            .closed;
+        if closed {
+            dispatch
+                .observe(physical::PhysicalObservation::Unsent)
+                .await?;
+            return Err(Error::Cancelled);
+        }
+        Ok(dispatch)
+    }
+
+    pub(crate) async fn physical_receipts(&self) -> Result<Vec<physical::PhysicalReceipt>, Error> {
+        match &self.journal {
+            Some(journal) => journal.receipts().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) async fn complete_physical_snapshot(
+        &self,
+    ) -> Result<Option<(Vec<physical::PhysicalReceipt>, physical::UsageSummary)>, Error> {
+        if self.journal.is_none() {
+            return Ok(None);
+        }
+        let receipts = self.physical_receipts().await?;
+        let sent = self
+            .state
+            .lock()
+            .map_err(|_| Error::Checkpoint("model dispatch fence poisoned".into()))?
+            .sent;
+        if receipts.is_empty() || receipts.len() as u64 != sent {
+            return Ok(None);
+        }
+        let summary = physical::summarize(&receipts)?;
+        Ok(Some((receipts, summary)))
+    }
+    /// Compatibility path for SDK adapters without physical receipt support.
+    pub fn before_send(&self) -> Result<(), Error> {
+        self.start_send().map(|_| ())
+    }
+    fn start_send(&self) -> Result<u64, Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Checkpoint("model dispatch fence poisoned".into()))?;
+        if state.closed {
+            return Err(Error::Cancelled);
+        }
+        state.sent = state
+            .sent
+            .checked_add(1)
+            .ok_or_else(|| Error::Checkpoint("model dispatch count overflow".into()))?;
+        // A later physical send invalidates a previously terminal receipt.
+        state.failure_usage = None;
+        Ok(state.sent)
+    }
+
+    /// Native adapters may record a terminal usage receipt only after all
+    /// physical requests in this attempt are classified. Any intervening or
+    /// unmatched dispatch invalidates the evidence. No provider JSON can set it.
+    pub fn confirm_failed_response_usage(&self, usage: ConfirmedFailureUsage) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.closed
+                && state.sent == usage.physical_requests
+                && usage.physical_requests > 0
+                && usage
+                    .input_tokens
+                    .checked_add(usage.output_tokens)
+                    .is_some_and(|n| n > 0)
+            {
+                state.failure_usage = Some(usage);
+            }
+        }
+    }
+
+    /// Mark a fully parsed completion before the observational delta/terminal
+    /// delivery boundary. A cancellation can discard the answer without
+    /// discarding the already-known provider usage.
+    pub fn confirm_completed_response_usage(&self, usage: ConfirmedFailureUsage) {
+        self.confirm_failed_response_usage(usage);
+    }
+
+    /// Atomically close transport admission and snapshot the evidence. A late
+    /// provider callback cannot attach usage to a closed/retried operation.
+    /// The count describes local dispatch starts, not external billing.
+    pub(crate) fn close_attempt(&self) -> Result<(u64, Option<ConfirmedFailureUsage>), Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Checkpoint("model dispatch fence poisoned".into()))?;
+        state.closed = true;
+        Ok((
+            state.sent,
+            state
+                .failure_usage
+                .filter(|u| u.physical_requests == state.sent),
+        ))
+    }
+
+    #[cfg(test)]
     pub(crate) fn close_unsent(&self) -> bool {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.0.compare_exchange(0, 2, SeqCst, SeqCst).is_ok()
+        self.close_attempt().is_ok_and(|(sent, _)| sent == 0)
     }
 }
 
@@ -283,6 +469,21 @@ pub trait Model: Send + Sync {
             ));
         }
         Ok(())
+    }
+    /// Identity of the currently bound stateless epoch adapter. A router
+    /// may advertise this only when every possible route shares the proof.
+    fn native_epoch_identity(&self) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+    /// Certify a complete recorded native exchange for a fresh stateless model
+    /// continuation. Default adapters and uncertain routes decline. This is
+    /// a pure protocol check, not a provider call or business-evidence claim.
+    async fn certify_native_epoch(
+        &self,
+        _exchange: &native_epoch::ClosedNativeExchange,
+        _context: &RunContext,
+    ) -> Result<Option<native_epoch::NativeEpochCertificate>, Error> {
+        Ok(None)
     }
     /// Pure binding for an explicit scoped model selection. Provider adapters
     /// may remove an inherited connection override; this never mutates the

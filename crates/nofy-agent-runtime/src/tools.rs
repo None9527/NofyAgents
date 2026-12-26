@@ -53,7 +53,7 @@ impl ToolCatalog {
         Self::default()
     }
 
-    pub fn insert(&mut self, entry: ToolEntry) -> Result<(), Error> {
+    pub fn insert(&mut self, mut entry: ToolEntry) -> Result<(), Error> {
         if entry.dispatch.is_resumable()
             && entry
                 .dispatch
@@ -63,6 +63,31 @@ impl ToolCatalog {
             return Err(Error::Composition(
                 "resumable dispatch requires an immutable recovery identity".into(),
             ));
+        }
+        if let Some(contract) = entry.dispatch.direct_result_contract() {
+            if entry.dispatch.approval_effect()
+                != nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
+                || contract.identity.is_empty()
+                || contract.identity.len() > 4096
+                || entry.dispatch.recovery_identity().as_deref() != Some(&contract.identity)
+                || !contract.output_schema.is_object()
+                || contract
+                    .output_schema
+                    .as_object()
+                    .is_some_and(|s| s.is_empty())
+            {
+                return Err(Error::Composition(
+                    "direct result requires a pinned read-only verifier and explicit output schema"
+                        .into(),
+                ));
+            }
+            validate_schema(&contract.output_schema)?;
+            let description = entry
+                .definition
+                .function
+                .description
+                .get_or_insert_default();
+            description.push_str("\nCalling this tool alone in a model turn requests a final JSON answer. Use it only when that answer fully satisfies the current user task, not for intermediate exploration. Verification failure returns an ordinary tool error.");
         }
         nofy_tool::protocol::ToolId::new(entry.definition.function.name.clone())
             .map_err(|e| Error::Composition(format!("invalid tool name: {e}")))?;
@@ -85,6 +110,7 @@ impl ToolCatalog {
     pub(crate) fn scoped_definitions(&self, context: &RunContext) -> Vec<ToolDefinition> {
         self.entries
             .values()
+            .filter(|entry| entry.dispatch.should_advertise(&context.capabilities))
             .map(|entry| {
                 let mut definition = entry.definition.clone();
                 if let Some(parameters) = entry

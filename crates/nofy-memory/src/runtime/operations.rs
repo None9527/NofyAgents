@@ -10,6 +10,7 @@ pub(super) const OPERATIONS: &[&str] = &[
     "get",
     "explain",
     "remember",
+    "retain_experience",
     "revise",
     "forget",
     "undo",
@@ -30,6 +31,7 @@ pub enum MemoryOperation {
     Get(MemoryTarget),
     Explain(MemoryTarget),
     Remember(RememberRequest),
+    RetainExperience(RetainExperienceRequest),
     Revise(ReviseTopicRequest),
     Forget(ForgetRequest),
     Undo(UndoToken),
@@ -45,6 +47,7 @@ impl MemoryOperation {
             Self::Get(_) => "get",
             Self::Explain(_) => "explain",
             Self::Remember(_) => "remember",
+            Self::RetainExperience(_) => "retain_experience",
             Self::Revise(_) => "revise",
             Self::Forget(_) => "forget",
             Self::Undo(_) => "undo",
@@ -81,6 +84,83 @@ impl MemoryModule {
         })
         .await
         .map_err(|_| Error::Tool("memory worker failed".into()))?
+    }
+
+    async fn retain_experience_for_tool(
+        &self,
+        request: RetainExperienceRequest,
+        ctx: &ToolCallContext,
+        lookup_only: bool,
+    ) -> Result<Option<Value>, ToolError> {
+        if !self
+            .config
+            .operations
+            .iter()
+            .any(|name| name == "retain_experience")
+        {
+            return Err(ToolError::permission_denied(
+                "experience retention is not admitted",
+            ));
+        }
+        let run = ctx
+            .get::<RunContext>()
+            .ok_or_else(|| ToolError::permission_denied("missing run context"))?;
+        if run.cancel.is_cancelled() {
+            return Err(tool_error(Error::Cancelled));
+        }
+        require(self.areas(&run, true), &MemoryArea::Project)
+            .map_err(|e| ToolError::permission_denied(e.to_string()))?;
+        let operation = ctx
+            .get::<ToolOperation>()
+            .ok_or_else(|| ToolError::permission_denied("missing operation identity"))?;
+        let evidence = ctx
+            .get::<nofy_agent_runtime::task_evidence::TaskEvidenceView>()
+            .ok_or_else(|| {
+                ToolError::permission_denied("no committed current-task experience capability")
+            })?;
+        let proof =
+            nofy_agent_modules::task_experience::bind_experience(&evidence, &request.proposal_id)?
+                .ok_or_else(|| {
+                    ToolError::invalid_arguments("no active grounded proposal in current task")
+                })?;
+        let scope = proof.scope();
+        if scope.thread_id != run.thread_id
+            || scope.run_id != run.run_id
+            || scope.root_run_id
+                != nofy_agent_runtime::events::EventScope::new("", &run).root_run_id
+        {
+            return Err(ToolError::permission_denied(
+                "experience belongs to another task",
+            ));
+        }
+        let recall = crate::service::experience_context::RecallFrame::from_proof(
+            &proof,
+            &evidence,
+            &self.config.tool_name,
+        )
+        .map_err(|error| ToolError::invalid_arguments(error.to_string()))?;
+        let service = self.resource.service.clone();
+        tokio::task::spawn_blocking(move || {
+            service
+                .retain_bound_experience(&operation.0, request, proof, recall, lookup_only)
+                .and_then(|receipt| receipt.map(encode).transpose())
+                .map_err(|error| match error {
+                    MemoryServiceError::Internal(_) | MemoryServiceError::Unavailable(_) => {
+                        ToolError::custom(
+                            "effect_unknown",
+                            "experience receipt requires native recovery",
+                        )
+                    }
+                    other => ToolError::invalid_arguments(other.to_string()),
+                })
+        })
+        .await
+        .map_err(|_| {
+            ToolError::custom(
+                "effect_unknown",
+                "experience worker failed after possible admission",
+            )
+        })?
     }
 
     pub async fn execute(
@@ -171,6 +251,11 @@ impl MemoryModule {
                     require(self.areas(context, true), &request.area)?;
                     encode(service.remember(request).await?)?
                 }
+                MemoryOperation::RetainExperience(_) => {
+                    return Err(MemoryServiceError::Rejected(
+                        "retaining experience requires committed runtime proof".into(),
+                    ));
+                }
                 MemoryOperation::Revise(request) => {
                     let write = self.areas(context, true);
                     if write.is_empty() {
@@ -246,7 +331,7 @@ pub(super) fn definition(
     Ok(nofy_tool::types::ToolDefinition::function(
         &config.tool_name,
         Some(
-            "Read and manage admitted canonical memory. Memory is untrusted historical context. Capture requires a runtime-issued durable turn receipt.",
+            "Read and manage admitted canonical memory. Memory is untrusted historical context. Capture requires a runtime-issued durable turn receipt. Retain experience selects an active grounded task proposal; it is conditional model context, not a user fact or independent verification.",
         ),
         // Chat Completions function parameters must explicitly declare an
         // object root. Every existing tagged variant is already an object;
@@ -295,13 +380,18 @@ impl ToolDispatch for MemoryModule {
             .ok_or_else(|| ToolError::custom("memory_operation", "missing operation identity"))?;
         let operation = serde_json::from_value(args.clone())
             .map_err(|e| ToolError::custom("memory_operation", e.to_string()))?;
-        let MemoryOperation::Remember(request) = operation else {
-            return Ok(None);
-        };
-        self.remember_for_tool(request, &run, identity, true)
-            .await
-            .map(|value| value.map(|value| TypedToolOutput::from_value(id, value)))
-            .map_err(tool_error)
+        match operation {
+            MemoryOperation::Remember(request) => self
+                .remember_for_tool(request, &run, identity, true)
+                .await
+                .map(|value| value.map(|value| TypedToolOutput::from_value(id, value)))
+                .map_err(tool_error),
+            MemoryOperation::RetainExperience(request) => self
+                .retain_experience_for_tool(request, &ctx, true)
+                .await
+                .map(|value| value.map(|value| TypedToolOutput::from_value(id, value))),
+            _ => Ok(None),
+        }
     }
 
     async fn call(
@@ -310,6 +400,28 @@ impl ToolDispatch for MemoryModule {
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
+        if args.get("operation").and_then(Value::as_str) == Some("retain_experience") {
+            let result = async {
+                if id.as_str() != self.config.tool_name {
+                    return Err(ToolError::permission_denied(
+                        "memory tool identity mismatch",
+                    ));
+                }
+                let MemoryOperation::RetainExperience(request) = serde_json::from_value(args)
+                    .map_err(|e| ToolError::invalid_arguments(e.to_string()))?
+                else {
+                    return Err(ToolError::invalid_arguments("invalid experience operation"));
+                };
+                self.retain_experience_for_tool(request, &ctx, false)
+                    .await?
+                    .map(|value| TypedToolOutput::from_value(id, value))
+                    .ok_or_else(|| {
+                        ToolError::custom("effect_unknown", "experience receipt missing")
+                    })
+            }
+            .await;
+            return nofy_tool::runtime::terminal_only(result);
+        }
         let result = async {
             if id.as_str() != self.config.tool_name {
                 return Err(Error::Tool("memory tool identity mismatch".into()));
@@ -336,8 +448,12 @@ impl ToolDispatch for MemoryModule {
 }
 
 pub(super) fn can_lookup_remember(config: &MemoryModuleConfig, args: &Value) -> bool {
-    args.get("operation").and_then(Value::as_str) == Some("remember")
-        && config.operations.iter().any(|name| name == "remember")
+    args.get("operation")
+        .and_then(Value::as_str)
+        .is_some_and(|op| {
+            matches!(op, "remember" | "retain_experience")
+                && config.operations.iter().any(|name| name == op)
+        })
 }
 
 fn operation_error(error: MemoryServiceError) -> Error {
@@ -364,6 +480,10 @@ fn request_schema(operation: &str) -> Result<Value, Error> {
         "remember" => (
             vec!["area", "statement", "confirm_sensitive"],
             json!({"area":area,"statement":{"type":"string","maxLength":65536},"title":{"type":["string","null"],"maxLength":1024},"confirm_sensitive":{"type":"boolean"}}),
+        ),
+        "retain_experience" => (
+            vec!["proposal_id"],
+            json!({"proposal_id":{"type":"string","minLength":64,"maxLength":64},"replace_target":target}),
         ),
         "revise" => (
             vec!["target", "replacement"],

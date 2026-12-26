@@ -15,7 +15,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -23,6 +23,10 @@ use std::{
 const TOKEN: &str = "omni-fixture-administrator-token-00000001";
 #[derive(Default)]
 struct Evidence {
+    archive_mode: bool,
+    experience_mode: bool,
+    native_mode: bool,
+    native_route_changed: AtomicBool,
     effects: AtomicUsize,
     models: AtomicUsize,
     requests: Mutex<Vec<ModelRequest>>,
@@ -100,6 +104,19 @@ impl ToolDispatch for Effect {
         _: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
         let count = self.0.effects.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.0.archive_mode {
+            return nofy_tool::runtime::terminal_only(Ok(TypedToolOutput {
+                tool_id: id,
+                direct_result_proof: None,
+                value: json!({"count":count,"internal":"ARCHIVE-HIDDEN-BUSINESS"}),
+                model_output: vec![nofy_tool::runtime::ContentBlock::Text {
+                    text: format!(
+                        "observed row {count}: {}",
+                        "ARCHIVE-VISIBLE-PROOF ".repeat(300)
+                    ),
+                }],
+            }));
+        }
         nofy_tool::runtime::terminal_only(Ok(TypedToolOutput::from_value(
             id,
             json!({"count":count}),
@@ -148,6 +165,46 @@ fn assembled_child_spec(
 }
 #[async_trait::async_trait]
 impl Model for FixtureModel {
+    fn native_epoch_identity(&self) -> Result<Option<String>, Error> {
+        Ok(self.0.native_mode.then(|| {
+            if self.0.native_route_changed.load(Ordering::SeqCst) {
+                "fixture-chat-native-v2".into()
+            } else {
+                "fixture-chat-native-v1".into()
+            }
+        }))
+    }
+    async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
+        if messages
+            .iter()
+            .any(|m| matches!(m, Message::Opaque { provider, .. } if provider != "fixture-chat/v1"))
+        {
+            return Err(Error::Composition("foreign fixture native history".into()));
+        }
+        Ok(())
+    }
+    async fn certify_native_epoch(
+        &self,
+        exchange: &model::native_epoch::ClosedNativeExchange,
+        _: &RunContext,
+    ) -> Result<Option<model::native_epoch::NativeEpochCertificate>, Error> {
+        if !self.0.native_mode
+            || exchange.producer_adapter_identity.as_deref() != Some("fixture-chat-native-v1")
+        {
+            return Ok(None);
+        }
+        let [Message::Opaque { provider, value }] = exchange.native_messages.as_slice() else {
+            return Ok(None);
+        };
+        if provider != "fixture-chat/v1" {
+            return Ok(None);
+        }
+        Ok(Some(model::native_epoch::NativeEpochCertificate {
+            source_digest: exchange.source_digest.clone(),
+            adapter_identity: "fixture-chat-native-v1".into(),
+            assistant_text: value["content"].as_str().unwrap().to_owned(),
+        }))
+    }
     async fn complete(
         &self,
         request: ModelRequest,
@@ -155,6 +212,190 @@ impl Model for FixtureModel {
     ) -> Result<ModelResponse, Error> {
         self.0.models.fetch_add(1, Ordering::SeqCst);
         self.0.requests.lock().unwrap().push(request.clone());
+        if self.0.experience_mode {
+            let advertised = request
+                .tools
+                .iter()
+                .any(|t| t.function.name == "task_experience");
+            if result(&request, "initial-observation").is_none() {
+                assert!(
+                    !advertised,
+                    "ordinary initial request must not advertise a lesson tool before any evidence"
+                );
+                return Ok(call("initial-observation", "count_effect", json!({})));
+            }
+            assert!(advertised);
+            if result(&request, "list-observations").is_none() {
+                return Ok(call(
+                    "list-observations",
+                    "task_experience",
+                    json!({"action":"evidence"}),
+                ));
+            }
+            let evidence_id =
+                result(&request, "list-observations").unwrap()["value"]["items"][0]["id"].clone();
+            if result(&request, "propose-working-lesson").is_none() {
+                return Ok(call(
+                    "propose-working-lesson",
+                    "task_experience",
+                    json!({"action":"propose","lesson":"count_effect is an acknowledged counted operation","applies_when":"next independent counted subgoal","evidence_ids":[evidence_id]}),
+                ));
+            }
+            if result(&request, "reuse-working-lesson").is_none() {
+                return Ok(call(
+                    "reuse-working-lesson",
+                    "task_experience",
+                    json!({"action":"lessons"}),
+                ));
+            }
+            let current = &result(&request, "reuse-working-lesson").unwrap()["value"]["items"][0];
+            assert_eq!(
+                current["lesson"],
+                "count_effect is an acknowledged counted operation"
+            );
+            assert_eq!(current["authority"], "model_proposal");
+            if result(&request, "second-subgoal").is_none() {
+                return Ok(call("second-subgoal", "count_effect", json!({})));
+            }
+            return Ok(ModelResponse {
+                output: "used a working lesson across two subgoals".into(),
+                ..Default::default()
+            });
+        }
+        if self.0.archive_mode {
+            if request.tools.is_empty() {
+                let encoded = serde_json::to_string(&request).unwrap();
+                assert!(
+                    !encoded.contains("ARCHIVE-HIDDEN-BUSINESS")
+                        && !encoded.contains("NATIVE-HIDDEN-REASONING"),
+                    "summary may not receive hidden raw value"
+                );
+                return Ok(ModelResponse {
+                    output: "Observed fixture rows; preserve original evidence and constraints."
+                        .into(),
+                    ..Default::default()
+                });
+            }
+            let count = self.0.effects.load(Ordering::SeqCst);
+            if count < 8 {
+                let mut response = call(&format!("large-{count}"), "count_effect", json!({}));
+                if self.0.native_mode {
+                    response.messages = vec![Message::Opaque {
+                        provider: "fixture-chat/v1".into(),
+                        value: json!({"role":"assistant","content":"Read committed row","reasoning_content":"NATIVE-HIDDEN-REASONING ".repeat(320),"tool_calls":response.tool_calls}),
+                    }];
+                    response.info.stop_reason = Some("tool_calls".into());
+                    response.info.provider =
+                        json!({"_model_runtime":{"native_epoch_adapter":"fixture-chat-native-v1"}});
+                }
+                return Ok(response);
+            }
+            let followup=request.messages.iter().any(|m|matches!(m,Message::User{content} if content.ends_with("recall archive continuity follow-up")));
+            let recall_id = if followup {
+                "recall-followup"
+            } else {
+                "recall-main"
+            };
+            if let Some(recalled) = result(&request, recall_id) {
+                let encoded = recalled.to_string();
+                assert!(encoded.contains("ARCHIVE-VISIBLE-PROOF"));
+                assert!(!encoded.contains("ARCHIVE-HIDDEN-BUSINESS"));
+                return Ok(ModelResponse {
+                    output: "archive continuity verified".into(),
+                    ..Default::default()
+                });
+            }
+            let native_note = if followup && self.0.native_mode {
+                request.messages.iter().find_map(|m| match m {
+                    Message::Assistant { content, .. }
+                        if content.contains("Nofy historical working note") =>
+                    {
+                        Some((content.as_str(), 2))
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            if followup && self.0.native_mode {
+                assert!(
+                    native_note.is_some(),
+                    "automatic context planning must consolidate certified historical work"
+                );
+            }
+            let (note, offset) = native_note
+                .or_else(|| {
+                    request.messages.iter().find_map(|message| match message {
+                        Message::Assistant { content, .. }
+                            if content.contains("original source ") =>
+                        {
+                            Some((content.as_str(), 1))
+                        }
+                        Message::Tool { content, .. } => content
+                            .as_str()
+                            .filter(|value| value.contains("original source "))
+                            .map(|value| (value, 0)),
+                        _ => None,
+                    })
+                })
+                .expect("managed Main must carry a model-visible context source");
+            let digest = note
+                .split("original source ")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.function.name == "context_evidence")
+            );
+            if followup && self.0.native_mode {
+                match result(&request, "search-original") {
+                    None => {
+                        return Ok(call(
+                            "search-original",
+                            "context_evidence",
+                            json!({"operation":"search","query":"archive-visible-proof","source_digest":digest,"page_items":1}),
+                        ));
+                    }
+                    Some(hit) => {
+                        let hit = &hit["value"]["matches"][0];
+                        assert_eq!(hit["source_digest"], digest);
+                        assert_eq!(hit["message_offset"], 2);
+                        let fragment = hit["json_fragment"].as_str().unwrap();
+                        assert!(
+                            fragment.contains("ARCHIVE-VISIBLE-PROOF")
+                                && !fragment.contains("ARCHIVE-HIDDEN-BUSINESS")
+                        );
+                    }
+                }
+                // Reproduce the actual paid L7 regression: the model first
+                // mistakes the raw absolute source index for a relative one.
+                match result(&request, "recall-bad-offset") {
+                    None => {
+                        return Ok(call(
+                            "recall-bad-offset",
+                            "context_evidence",
+                            json!({"source_digest":digest,"message_offset":9999,"page_bytes":256}),
+                        ));
+                    }
+                    Some(error) => {
+                        assert_eq!(error["details"]["code"], "evidence_selection_invalid");
+                        assert!(error["details"]["message_count"].as_u64().unwrap() > 8);
+                        assert!(request.messages.iter().any(|m| matches!(m,
+                            Message::Tool {call_id,is_error:true,..} if call_id=="recall-bad-offset")));
+                    }
+                }
+            }
+            return Ok(call(
+                recall_id,
+                "context_evidence",
+                json!({"source_digest":digest,"message_offset":offset,"pointer":"/content/model_output/0/text","page_bytes":256}),
+            ));
+        }
         // State is derived solely from durable model history, never a process counter.
         if let Some(assembly) = request.tools.iter().find(|t| t.function.name == "assemble") {
             let (modules, agent) = assembled_child_spec(
@@ -343,7 +584,7 @@ fn omni_source(
     let kinds = kinds(registry);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (packages, revision) = load_repository_directory(&root.join("modules")).unwrap();
-    assert_eq!(packages.len(), 16);
+    assert_eq!(packages.len(), 17);
     let temporary = tempfile::tempdir().unwrap();
     let store = ModuleStore::open(temporary.path()).unwrap();
     let repo = store
@@ -358,8 +599,8 @@ fn omni_source(
     store
         .synchronize("nofy", &repo.revision, packages, revision)
         .unwrap();
-    let mut source = templates().get("main-agent", Some("0.3.0"), None).unwrap();
-    assert_eq!(imports(&source).unwrap().len(), 13);
+    let mut source = templates().get("main-agent", None, None).unwrap();
+    assert_eq!(imports(&source).unwrap().len(), 14);
     verify_package_sources(&source).unwrap();
     assert!(
         build(&source, &kinds).is_err(),
@@ -397,7 +638,7 @@ fn omni_source(
         (
             "compaction",
             "context-compaction",
-            "0.2.2",
+            "0.3.5",
             json!({"model":"model"}),
         ),
     ] {
@@ -496,7 +737,7 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
     );
     assert!(build(&tampered, &kinds).is_err());
     let mut provider = templates()
-        .get("main-agent", Some("0.3.0"), Some("assistant"))
+        .get("main-agent", None, Some("assistant"))
         .unwrap();
     let configure_op: PatchOp = serde_json::from_value(json!({
         "op": "configure",
@@ -923,5 +1164,129 @@ fn omni_reopens_static_human_workflow_without_repeating_effect() {
             .unwrap();
         assert_eq!(evidence.effects.load(Ordering::SeqCst), 1);
         assert_eq!(evidence.models.load(Ordering::SeqCst), before);
+    });
+}
+
+#[test]
+fn main_agent_archives_committed_sources_and_recalls_after_host_reopen_in_next_turn() {
+    archive_continuity(false);
+}
+
+#[test]
+fn main_agent_automatically_retires_proven_native_history_and_recalls_after_reopen() {
+    archive_continuity(true);
+}
+
+fn archive_continuity(native_mode: bool) {
+    runtime().block_on(async {
+        let evidence=Arc::new(Evidence{archive_mode:true,native_mode,..Default::default()});
+        let registry=registry(evidence.clone());
+        let kinds=kinds(&registry);
+        let mut source=omni_source(&registry,true,true,None);
+        let configure:PatchOp=serde_json::from_value(json!({
+            "op":"configure","agent":"main","settings":{
+                "allowed_tools":["count_effect","context_evidence"],
+                "context_window":if native_mode {65536} else {16384},
+                "compaction_threshold_percent":if native_mode {12} else {25},
+                "model_settings":{"max_output_tokens":512,"stream":false},
+                "compaction_model_settings":{"max_output_tokens":1024,"stream":false}
+            }
+        })).unwrap();
+        let direct_effect:PatchOp=serde_json::from_value(json!({"op":"upsert_module","module_id":"effect","factory":"host.main_fixture_effect","config":{},"agent":"main","slot":"tool_packs"})).unwrap();
+        patch(&mut source,&[configure,direct_effect],&kinds,|_,_,_|unreachable!("no package resolution")).unwrap();
+        let document=system(&source,&registry);
+        let temporary=tempfile::tempdir().unwrap();
+        let state_dir=temporary.path().join("state");
+        let host=open_host(&state_dir,registry.clone()).await;
+        let server=serve(&host).await;
+        let release=post(&server,"/api/v1/releases/deploy",json!({"mode":"publish","source":{"document":document.clone()}})).await["release"].clone();
+        post(&server,"/api/v1/runs",json!({"run_id":"archive-one","thread_id":"archive-thread","system":document["name"],"release":release,"program":"main","text":"archive continuity","attachments":[]})).await;
+        let execution_registry=prepared_registry(&host,&document);
+        let supervisor=RunSupervisor::new(host.store().unwrap().clone());
+        let first=tokio::time::timeout(Duration::from_secs(45),supervisor.execute_submitted(&execution_registry,"archive-one")).await.unwrap().unwrap();
+        let Some(RunOutcome::Completed{state:first_state,..})=first else {panic!("first archive run did not complete")};
+        assert_eq!(first_state.output,"archive continuity verified");
+        if native_mode {
+            assert_eq!(first_state.native_exchanges.len(),8);
+            assert_eq!(first_state.native_scope_proofs.len(),8);
+            assert!(first_state.historical_context_scopes.is_empty());
+            assert!(first_state.native_epoch_projections.is_empty(),"do not retire current native reasoning turn");
+        }
+        assert!(!first_state.context_progress.active_projections.is_empty());
+        assert!(serde_json::to_string(&first_state.messages).unwrap().contains("ARCHIVE-HIDDEN-BUSINESS"));
+        let digest=first_state.context_progress.active_projections[0].source_digest.clone();
+        assert_eq!(evidence.effects.load(Ordering::SeqCst),8);
+        drop(supervisor);drop(server);drop(host);
+        let host=open_host(&state_dir,registry.clone()).await;
+        let server=serve(&host).await;
+        post(&server,"/api/v1/runs",json!({"run_id":"archive-two","thread_id":"archive-thread","system":document["name"],"release":release,"program":"main","text":if native_mode {"/compact recall archive continuity follow-up"} else {"recall archive continuity follow-up"},"attachments":[]})).await;
+        let execution_registry=prepared_registry(&host,&document);
+        let supervisor=RunSupervisor::new(host.store().unwrap().clone());
+        let next=tokio::time::timeout(Duration::from_secs(45),supervisor.execute_submitted(&execution_registry,"archive-two")).await.unwrap_or_else(|e| { let history=evidence.requests.lock().unwrap(); let tail=history.iter().rev().take(8).map(|r| (r.tools.len(),r.messages.iter().filter_map(|m| match m {Message::Tool{call_id,is_error,..}=>Some((call_id.clone(),*is_error)),_=>None}).collect::<Vec<_>>())).collect::<Vec<_>>(); panic!("archive-two timeout: {e}, request count {}, tail {tail:?}",history.len()) }).unwrap();
+        let Some(RunOutcome::Completed{state:next_state,..})=next else {panic!("follow-up archive run did not complete")};
+        assert_eq!(next_state.output,"archive continuity verified");
+        assert_eq!(next_state.context_progress.active_projections[0].source_digest,digest);
+        if native_mode {
+            assert!(!next_state.historical_context_scopes.is_empty());
+            assert_eq!(next_state.native_scope_proofs.len(),8);
+            assert!(next_state.messages.iter().any(|m| matches!(m, Message::Tool {call_id,is_error:true,..} if call_id=="recall-bad-offset")));
+            assert!(next_state.messages.iter().any(|m| matches!(m, Message::Tool {call_id,is_error:false,..} if call_id=="recall-followup")));
+            let raw=serde_json::to_string(&next_state.messages).unwrap();
+            assert!(raw.contains("NATIVE-HIDDEN-REASONING"));
+            assert!(raw.contains("ARCHIVE-HIDDEN-BUSINESS"));
+            let projected=context_policy::projected_messages(&next_state).unwrap();
+            assert!(projected.iter().any(|m| matches!(m,Message::Assistant{content,..} if content.contains("Nofy historical working note"))));
+            assert!(projected.iter().filter(|m|matches!(m,Message::Opaque{..})).count()<8);
+            // An already certified view survives another actual Host reopen,
+            // but an incompatible adapter must pause before *any* model work,
+            // including new compaction, and preserve its authoritative source.
+            let proof = next_state.native_scope_proofs[0].certificate.clone();
+            let preserved_scope = serde_json::to_value(&next_state.historical_context_scopes).unwrap();
+            drop(supervisor); drop(server); drop(host);
+            evidence.native_route_changed.store(true,Ordering::SeqCst);
+            let before=evidence.models.load(Ordering::SeqCst);
+            let host=open_host(&state_dir, registry.clone()).await;
+            let server=serve(&host).await;
+            post(&server,"/api/v1/runs",json!({"run_id":"archive-three","thread_id":"archive-thread","system":document["name"],"release":release,"program":"main","text":"/compact route changed","attachments":[]})).await;
+            let execution_registry=prepared_registry(&host,&document);
+            let supervisor=RunSupervisor::new(host.store().unwrap().clone());
+            let third=tokio::time::timeout(Duration::from_secs(45),supervisor.execute_submitted(&execution_registry,"archive-three")).await.unwrap().unwrap();
+            let Some(RunOutcome::Paused{state:third_state,reason})=third else {panic!("incompatible adapter must pause")};
+            assert_eq!(reason["kind"],"native_epoch_adapter_changed");
+            assert_eq!(third_state.native_scope_proofs[0].certificate,proof);
+            assert_eq!(serde_json::to_value(&third_state.historical_context_scopes).unwrap(),preserved_scope);
+            assert_eq!(before,evidence.models.load(Ordering::SeqCst),"no provider sampling on identity change");
+        }
+        assert_eq!(evidence.effects.load(Ordering::SeqCst),8);
+    });
+}
+
+#[test]
+fn canonical_main_uses_task_local_experience_module_without_extra_learner() {
+    runtime().block_on(async {
+        let evidence=Arc::new(Evidence{experience_mode:true,..Default::default()});
+        let registry=registry(evidence.clone());
+        let kinds=kinds(&registry);
+        let mut source=omni_source(&registry,true,true,None);
+        let configure:PatchOp=serde_json::from_value(json!({"op":"configure","agent":"main","settings":{
+            "allowed_tools":["count_effect","task_experience"]
+        }})).unwrap();
+        let direct_effect:PatchOp=serde_json::from_value(json!({"op":"upsert_module","module_id":"effect","factory":"host.main_fixture_effect","config":{},"agent":"main","slot":"tool_packs"})).unwrap();
+        patch(&mut source,&[configure,direct_effect],&kinds,|_,_,_|unreachable!("no package resolution")).unwrap();
+        let document=system(&source,&registry);
+        let temp=tempfile::tempdir().unwrap();
+        let host=open_host(&temp.path().join("state"),registry.clone()).await;
+        let server=serve(&host).await;
+        let release=post(&server,"/api/v1/releases/deploy",json!({"mode":"publish","source":{"document":document.clone()}})).await["release"].clone();
+        post(&server,"/api/v1/runs",json!({"run_id":"experience-run","thread_id":"experience-thread","system":document["name"],"release":release,"program":"main","text":"two related subgoals","attachments":[]})).await;
+        let supervisor=RunSupervisor::new(host.store().unwrap().clone());
+        let execution_registry=prepared_registry(&host,&document);
+        let outcome=tokio::time::timeout(Duration::from_secs(45),supervisor.execute_submitted(&execution_registry,"experience-run")).await.unwrap().unwrap();
+        let Some(RunOutcome::Completed{state,..})=outcome else{panic!("main experience case not completed")};
+        assert_eq!(state.output,"used a working lesson across two subgoals");
+        assert_eq!(state.committed_tool_evidence.len(),5);
+        assert_eq!(evidence.effects.load(Ordering::SeqCst),2);
+        assert_eq!(evidence.models.load(Ordering::SeqCst),6);
+        assert_eq!(state.messages.iter().filter(|m|matches!(m,Message::Tool {is_error:true,..})).count(),0);
     });
 }

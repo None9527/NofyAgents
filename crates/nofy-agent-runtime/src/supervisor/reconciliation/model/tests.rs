@@ -521,6 +521,7 @@ async fn cancelled_child_model_requires_original_fenced_evidence_and_settles_bot
             unbounded_tokens: false,
             evidence_accepted: false,
             unmetered: false,
+            physical_receipts: Vec::new(),
         })
         .await
         .unwrap();

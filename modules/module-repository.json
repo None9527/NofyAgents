@@ -2,6 +2,7 @@
   "format": "nofy.module-repository/v1",
   "packages": [
     "agent-foundation/context-compaction",
+    "agent-foundation/task-experience",
     "agent-foundation/agent-task",
     "agent-foundation/plan",
     "agent-foundation/agent-collaboration",

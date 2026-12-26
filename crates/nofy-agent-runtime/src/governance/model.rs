@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    Model, ModelChunk, ModelDelta, ModelRequest, ModelResponse, RunContext, model::ModelFailure,
+    Model, ModelChunk, ModelDelta, ModelRequest, ModelResponse, RunContext,
+    model::{ConfirmedFailureUsage, ModelFailure},
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -35,6 +36,11 @@ fn now_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct PartialFailureUsage {
+    known: ConfirmedFailureUsage,
+    unknown_requests: u64,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum CachedModel {
@@ -46,12 +52,65 @@ pub(super) enum CachedModel {
         retry_at_ms: u64,
         #[serde(default)]
         accounting: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_usage: Option<ConfirmedFailureUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_usage: Option<PartialFailureUsage>,
     },
     Stopped {
         reason: String,
         #[serde(default)]
         accounting: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_usage: Option<ConfirmedFailureUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_usage: Option<PartialFailureUsage>,
     },
+}
+async fn record_discarded_usage(
+    context: &RunContext,
+    evidence: (Option<ConfirmedFailureUsage>, Option<PartialFailureUsage>),
+    operation_id: &str,
+    operation: &str,
+    attempt: u32,
+    generation: u32,
+    reason: &str,
+) -> Result<(), Error> {
+    let (usage, partial) = evidence;
+    if let Some(usage) = usage.or(partial.map(|p| p.known))
+        && let Some(sink) = context
+            .capabilities
+            .get::<crate::events::EventSinkBinding>()
+    {
+        let mut info = crate::CompletionInfo {
+            stop_reason: Some(reason.into()),
+            provider: json!({"purpose":"failed_model_response","governance":{
+                "attempts":attempt+1,"operation_id":operation_id,"user_retry_generation":generation
+            }}),
+            ..Default::default()
+        };
+        if let Some(partial) = partial {
+            info.provider["_nofy_physical_usage"] = json!({
+                "known_requests":partial.known.physical_requests,
+                "unknown_requests":partial.unknown_requests,
+                "known_input_tokens":partial.known.input_tokens,
+                "known_output_tokens":partial.known.output_tokens,
+                "receipt_coverage_complete":true
+            });
+        }
+        sink.0
+            .record_once(
+                crate::events::EventScope::new("runtime.model", context),
+                crate::events::RunEvent::ModelUsage {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    info,
+                },
+                &format!("model-failure-usage:{operation}"),
+            )
+            .await?;
+    }
+    Ok(())
 }
 async fn collect_inner<F, Fut>(
     model: &dyn Model,
@@ -184,11 +243,13 @@ where
             reserved,
             BudgetActivity::Operation,
             unbounded_tokens,
-            evidence.result.is_some(),
+            evidence.result.is_some()
+                || evidence.native_settlement.is_some()
+                || evidence.physical_recovery.is_some(),
         )
         .await;
         let admission = match admission {
-            Err(Error::GovernancePaused(reason))
+            Err(Error::GovernancePaused(mut reason))
                 if reason.get("kind").and_then(serde_json::Value::as_str)
                     == Some("budget_uncertain") =>
             {
@@ -202,6 +263,13 @@ where
                         .map_err(|e| Error::Checkpoint(e.to_string()))?;
                     evidence.original_reservation(previous, unbounded);
                     evidence.note().await?;
+                }
+                if let Some(journal) = evidence.physical_journal()? {
+                    let receipts = journal.receipts().await?;
+                    if !receipts.is_empty() {
+                        reason["physical_receipts"] = serde_json::to_value(receipts)
+                            .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    }
                 }
                 return Err(Error::GovernancePaused(reason));
             }
@@ -230,6 +298,8 @@ where
                     h.reservation.request().reserve != original_reserved
                         || h.reservation.request().unbounded_tokens != original_unbounded
                 }) || (evidence.result.is_none()
+                    && evidence.native_settlement.is_none()
+                    && evidence.physical_recovery.is_none()
                     && (original_reserved != reserved || original_unbounded != unbounded_tokens))
                 {
                     return Err(Error::Checkpoint(
@@ -239,121 +309,378 @@ where
                 let reserved = original_reserved;
                 evidence.original_reservation(reserved, original_unbounded);
                 evidence.note().await?;
-                let mut attempt_context = context.clone();
-                let timing = (model.tracks_dispatch() && evidence.result.is_none()).then(|| {
-                    let timing = Arc::new(crate::model::timing::AttemptTiming::default());
-                    attempt_context.capabilities.insert_arc(timing.clone());
-                    timing
-                });
-                let dispatch = (model.tracks_dispatch() && evidence.result.is_none()).then(|| {
-                    let dispatch = Arc::new(crate::model::ModelDispatch::default());
-                    attempt_context.capabilities.insert_arc(dispatch.clone());
-                    dispatch
-                });
-                let result = match &evidence.result {
-                    Some(ModelReconciliationResult::Completed { response }) => Ok(response.clone()),
-                    Some(ModelReconciliationResult::Failed { failure }) => {
-                        let mut failure = failure.clone();
-                        failure.strip_runtime_usage_claims();
-                        Err(Error::ModelFailure(failure))
+                if let Some(receipt) = evidence.native_settlement.take() {
+                    let outcome: CachedModel = serde_json::from_value(receipt.value.clone())
+                        .map_err(|e| {
+                            Error::Checkpoint(format!("invalid prepared native model receipt: {e}"))
+                        })?;
+                    let settled = runtime::settle(&held, receipt).await;
+                    if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
+                        evidence.finish().await?;
                     }
-                    None => collect(model, request.clone(), &attempt_context, &mut emit).await,
-                };
-                let unsent =
-                    result.is_err() && dispatch.is_some_and(|attempt| attempt.close_unsent());
-                let (failure_accounting, failure_cost) = if unsent {
-                    (
-                        "not_dispatched",
-                        BudgetCost {
-                            steps: reserved.steps,
-                            ..Default::default()
-                        },
-                    )
-                } else {
-                    ("reserved_upper_bound", reserved)
-                };
-                let (outcome, used) = match result {
-                    Ok(response) => {
-                        let mut used = BudgetCost {
-                            steps: reserved.steps,
-                            model_calls: model
-                                .calls_used(&response)
-                                .unwrap_or(bound.max_calls)
-                                .max(1),
-                            input_tokens: response.input_tokens,
-                            output_tokens: response.output_tokens,
-                            ..Default::default()
-                        };
-                        if evidence.result.is_some() {
-                            // The accepted response meters both token dimensions. It does not
-                            // independently attest the number of physical provider requests.
-                            used.model_calls = used.model_calls.max(reserved.model_calls);
+                    settled?;
+                    outcome
+                } else if let Some((receipts, physical)) = evidence.physical_recovery.take() {
+                    // We know what was sent and billed, but never manufacture
+                    // a lost model answer. Retry is a *new* admitted physical
+                    // attempt; hosted provider effects require separate proof.
+                    let calls = receipts.len() as u64 - physical.unsent;
+                    let failure_usage = (calls > 0
+                        && (physical.known_input > 0 || physical.known_output > 0))
+                        .then_some(ConfirmedFailureUsage {
+                            input_tokens: physical.known_input,
+                            output_tokens: physical.known_output,
+                            physical_requests: calls,
+                        });
+                    let failure = ModelFailure {
+                        category: "transport".into(),
+                        message: "original physical model requests reconciled; no recoverable native answer".into(),
+                        status: None,
+                        retryable: !crate::model::has_hosted_tools(&request) || calls == physical.no_effect,
+                        retry_after_ms: None,
+                        code: Some("lost_native_response".into()),
+                        details: Value::Null,
+                    };
+                    let outcome = CachedModel::Failed {
+                        failure,
+                        retry_at_ms: now_ms(),
+                        failure_usage,
+                        partial_usage: None,
+                        accounting: if calls == 0 {
+                            "not_dispatched"
+                        } else if failure_usage.is_some() {
+                            "confirmed_failed_response"
+                        } else if calls == physical.no_effect {
+                            "reconciled_no_effect"
+                        } else {
+                            "confirmed_zero_usage"
                         }
-                        (CachedModel::Completed { response }, used)
-                    }
-                    Err(Error::Cancelled) => (
-                        CachedModel::Stopped {
-                            reason: "cancelled".into(),
-                            accounting: failure_accounting.into(),
+                        .into(),
+                    };
+                    let mut value = serde_json::to_value(&outcome)
+                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    value["physical_receipts"] = serde_json::to_value(receipts)
+                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    value["transport_dispatches"] = json!(calls);
+                    let receipt = BudgetReceipt {
+                        used: BudgetCost {
+                            steps: reserved.steps,
+                            model_calls: calls,
+                            input_tokens: physical.known_input,
+                            output_tokens: physical.known_output,
+                            ..Default::default()
                         },
-                        failure_cost,
-                    ),
-                    Err(Error::BudgetExceeded) => (
-                        CachedModel::Stopped {
-                            reason: "budget_exceeded".into(),
-                            accounting: failure_accounting.into(),
-                        },
-                        failure_cost,
-                    ),
-                    Err(Error::Checkpoint(message)) => return Err(Error::Checkpoint(message)),
-                    Err(Error::GovernancePaused(reason)) => {
-                        return Err(Error::GovernancePaused(reason));
+                        value,
+                    };
+                    evidence.prepare_settlement(receipt.clone()).await?;
+                    let settled = runtime::settle(&held, receipt).await;
+                    if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
+                        evidence.finish().await?;
                     }
-                    Err(error) => {
-                        let failure = match error {
-                            Error::ModelFailure(failure) => failure,
-                            error => ModelFailure {
-                                category: "adapter".into(),
-                                message: error.to_string(),
-                                status: None,
-                                retryable: false,
-                                retry_after_ms: None,
-                                code: None,
-                                details: Value::Null,
-                            },
+                    settled?;
+                    outcome
+                } else {
+                    let mut attempt_context = context.clone();
+                    let timing =
+                        (model.tracks_dispatch() && evidence.result.is_none()).then(|| {
+                            let timing = Arc::new(crate::model::timing::AttemptTiming::default());
+                            attempt_context.capabilities.insert_arc(timing.clone());
+                            timing
+                        });
+                    let dispatch = if model.tracks_dispatch() && evidence.result.is_none() {
+                        let dispatch = Arc::new(
+                            crate::model::ModelDispatch::journaled(evidence.physical_journal()?)
+                                .with_authority(
+                                    context
+                                        .capabilities
+                                        .get::<crate::model::physical::ReceiptAuthorityBinding>(),
+                                ),
+                        );
+                        attempt_context.capabilities.insert_arc(dispatch.clone());
+                        Some(dispatch)
+                    } else {
+                        None
+                    };
+                    let result = match &evidence.result {
+                        Some(ModelReconciliationResult::Completed { response }) => {
+                            Ok(response.clone())
+                        }
+                        Some(ModelReconciliationResult::Failed { failure }) => {
+                            let mut failure = failure.clone();
+                            failure.strip_runtime_usage_claims();
+                            Err(Error::ModelFailure(failure))
+                        }
+                        None => collect(model, request.clone(), &attempt_context, &mut emit).await,
+                    };
+                    // Closing also fences late sends and late usage callbacks on
+                    // a canceled attempt. Conservative token reservation and
+                    // measured local transport starts are independent dimensions.
+                    let transport = dispatch
+                        .as_ref()
+                        .map(|attempt| attempt.close_attempt())
+                        .transpose()?;
+                    let physical_receipts = match &dispatch {
+                        Some(dispatch) => dispatch.physical_receipts().await?,
+                        None => Vec::new(),
+                    };
+                    let physical = crate::model::physical::summarize(&physical_receipts)?;
+                    let coverage_complete = transport.is_some_and(|(sent, _)| {
+                        !physical_receipts.is_empty() && sent == physical_receipts.len() as u64
+                    });
+                    let unknown_requests = physical.unknown
+                        + if physical_receipts.is_empty() {
+                            0
+                        } else {
+                            transport.map_or(0, |(sent, _)| {
+                                sent.saturating_sub(physical_receipts.len() as u64)
+                            })
                         };
-                        let backoff = control
-                            .retry
-                            .base_delay_ms
-                            .saturating_mul(1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX));
-                        let delay = failure
-                            .retry_after_ms
-                            .unwrap_or(backoff)
-                            .min(control.retry.max_delay_ms);
+                    let exactly_classified = transport.is_some_and(|(sent, _)| {
+                        sent > 0 && physical_receipts.len() as u64 == sent && physical.unknown == 0
+                    });
+                    // Once IO may have happened, a socket timeout/gateway failure is
+                    // not automatic permission to send this logical request again.
+                    // Keep the existing pending reservation and release live worker
+                    // resources. The original reconciliation authority can settle it.
+                    if physical.ambiguous_transport
+                        && let Err(Error::ModelFailure(failure)) = &result
+                        && failure.retryable
+                    {
+                        return Err(Error::GovernancePaused(json!({
+                            "kind":"budget_uncertain", "operation_id":operation,
+                            "original_reservation":reserved, "original_unbounded_tokens":original_unbounded,
+                            "transport_failure":{"category":failure.category,"code":failure.code,"status":failure.status},
+                            "physical_receipts":physical_receipts
+                        })));
+                    }
+                    let unsent = result.is_err()
+                        && transport.is_some_and(|(sent, _)| {
+                            sent == 0 || (exactly_classified && physical.unsent == sent)
+                        });
+                    let failure_usage =
+                        if result.is_err() && exactly_classified && physical.known_requests > 0 {
+                            Some(ConfirmedFailureUsage {
+                                input_tokens: physical.known_input,
+                                output_tokens: physical.known_output,
+                                physical_requests: physical.known_requests,
+                            })
+                        } else {
+                            match &result {
+                                Err(Error::Cancelled | Error::BudgetExceeded) => {
+                                    transport.and_then(|(_, usage)| usage)
+                                }
+                                Err(Error::ModelFailure(f))
+                                    if f.category == "protocol"
+                                        && f.code.as_deref() == Some("completion_length")
+                                        && !f.retryable =>
+                                {
+                                    transport.and_then(|(_, usage)| usage)
+                                }
+                                _ => None,
+                            }
+                        };
+                    let partial_usage = (result.is_err()
+                        && failure_usage.is_none()
+                        && physical.known_requests > 0
+                        && unknown_requests > 0)
+                        .then_some(PartialFailureUsage {
+                            known: ConfirmedFailureUsage {
+                                input_tokens: physical.known_input,
+                                output_tokens: physical.known_output,
+                                physical_requests: physical.known_requests,
+                            },
+                            unknown_requests,
+                        });
+                    let (failure_accounting, failure_cost) = if let Some(usage) = failure_usage {
                         (
-                            CachedModel::Failed {
-                                failure,
-                                retry_at_ms: now_ms().saturating_add(delay),
+                            if matches!(&result, Err(Error::Cancelled | Error::BudgetExceeded)) {
+                                "confirmed_stopped_response"
+                            } else {
+                                "confirmed_failed_response"
+                            },
+                            BudgetCost {
+                                steps: reserved.steps,
+                                model_calls: usage.physical_requests,
+                                input_tokens: usage.input_tokens,
+                                output_tokens: usage.output_tokens,
+                                ..Default::default()
+                            },
+                        )
+                    } else if unsent {
+                        (
+                            "not_dispatched",
+                            BudgetCost {
+                                steps: reserved.steps,
+                                ..Default::default()
+                            },
+                        )
+                    } else {
+                        let mut conservative = reserved;
+                        if let Some((sent, _)) = transport {
+                            conservative.model_calls = sent.saturating_sub(physical.unsent);
+                        }
+                        // Preserve every known partial even when the original
+                        // token bound was unbounded (zero reserve).
+                        conservative.input_tokens =
+                            conservative.input_tokens.max(physical.known_input);
+                        conservative.output_tokens =
+                            conservative.output_tokens.max(physical.known_output);
+                        ("reserved_upper_bound", conservative)
+                    };
+                    let (outcome, used) = match result {
+                        Ok(mut response) => {
+                            if !physical_receipts.is_empty() {
+                                // Runtime-authored receipt classification. An
+                                // unknown provider response never becomes a
+                                // confirmed usage event merely because another
+                                // model completed the task.
+                                if !response.info.provider.is_object() {
+                                    response.info.provider =
+                                        json!({"native":response.info.provider});
+                                }
+                                response.info.provider["_nofy_physical_usage"] = json!({
+                                    "known_requests": physical.known_requests,
+                                    "unknown_requests": unknown_requests,
+                                    "receipt_coverage_complete":coverage_complete,
+                                    "unsent": physical.unsent,
+                                    "known_input_tokens": physical.known_input,
+                                    "known_output_tokens": physical.known_output,
+                                });
+                            } else if let Some(provider) = response.info.provider.as_object_mut() {
+                                provider.remove("_nofy_physical_usage");
+                            }
+                            if coverage_complete {
+                                response.input_tokens = physical.known_input;
+                                response.output_tokens = physical.known_output;
+                            }
+                            let mut used = BudgetCost {
+                                steps: reserved.steps,
+                                model_calls: model
+                                    .calls_used(&response)
+                                    .unwrap_or(bound.max_calls)
+                                    .max(1),
+                                input_tokens: response.input_tokens,
+                                output_tokens: response.output_tokens,
+                                ..Default::default()
+                            };
+                            if let Some((sent, _)) = transport {
+                                if sent > 0 {
+                                    used.model_calls = sent;
+                                }
+                            }
+                            if !physical_receipts.is_empty() {
+                                used.model_calls = used.model_calls.saturating_sub(physical.unsent);
+                                if unknown_requests > 0 {
+                                    used.input_tokens = used
+                                        .input_tokens
+                                        .max(reserved.input_tokens)
+                                        .max(physical.known_input);
+                                    used.output_tokens = used
+                                        .output_tokens
+                                        .max(reserved.output_tokens)
+                                        .max(physical.known_output);
+                                }
+                            }
+                            if evidence.result.is_some() {
+                                // The accepted response meters both token dimensions. It does not
+                                // independently attest the number of physical provider requests.
+                                used.model_calls = used.model_calls.max(reserved.model_calls);
+                            }
+                            (CachedModel::Completed { response }, used)
+                        }
+                        Err(Error::Cancelled) => (
+                            CachedModel::Stopped {
+                                reason: "cancelled".into(),
                                 accounting: failure_accounting.into(),
+                                failure_usage,
+                                partial_usage,
                             },
                             failure_cost,
-                        )
+                        ),
+                        Err(Error::BudgetExceeded) => (
+                            CachedModel::Stopped {
+                                reason: "budget_exceeded".into(),
+                                accounting: failure_accounting.into(),
+                                failure_usage,
+                                partial_usage,
+                            },
+                            failure_cost,
+                        ),
+                        Err(Error::Checkpoint(message)) => return Err(Error::Checkpoint(message)),
+                        Err(Error::GovernancePaused(reason)) => {
+                            return Err(Error::GovernancePaused(reason));
+                        }
+                        Err(error) => {
+                            let failure = match error {
+                                Error::ModelFailure(failure) => failure,
+                                error => ModelFailure {
+                                    category: "adapter".into(),
+                                    message: error.to_string(),
+                                    status: None,
+                                    retryable: false,
+                                    retry_after_ms: None,
+                                    code: None,
+                                    details: Value::Null,
+                                },
+                            };
+                            let backoff = control.retry.base_delay_ms.saturating_mul(
+                                1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX),
+                            );
+                            let delay = failure
+                                .retry_after_ms
+                                .unwrap_or(backoff)
+                                .min(control.retry.max_delay_ms);
+                            (
+                                CachedModel::Failed {
+                                    failure,
+                                    retry_at_ms: now_ms().saturating_add(delay),
+                                    accounting: failure_accounting.into(),
+                                    failure_usage,
+                                    partial_usage,
+                                },
+                                failure_cost,
+                            )
+                        }
+                    };
+                    let mut value = serde_json::to_value(&outcome)
+                        .map_err(|e| Error::Checkpoint(e.to_string()))?;
+                    if let Some((sent, _)) = transport {
+                        value
+                            .as_object_mut()
+                            .ok_or_else(|| Error::Checkpoint("invalid model receipt".into()))?
+                            .insert("transport_dispatches".into(), json!(sent));
                     }
-                };
-                let mut value =
-                    serde_json::to_value(&outcome).map_err(|e| Error::Checkpoint(e.to_string()))?;
-                if let Some(metrics) = timing.and_then(|t| t.snapshot()) {
-                    value
-                        .as_object_mut()
-                        .ok_or_else(|| Error::Checkpoint("invalid model receipt".into()))?
-                        .insert("transport_timing".into(), json!(metrics));
+                    if !physical_receipts.is_empty() {
+                        let receipt = value
+                            .as_object_mut()
+                            .ok_or_else(|| Error::Checkpoint("invalid model receipt".into()))?;
+                        receipt.insert(
+                            "physical_receipts".into(),
+                            serde_json::to_value(physical_receipts)
+                                .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                        );
+                        if matches!(&outcome, CachedModel::Completed { .. }) && unknown_requests > 0
+                        {
+                            receipt.insert("accounting".into(), json!("partial_provider_usage"));
+                        }
+                    }
+                    if let Some(metrics) = timing.and_then(|t| t.snapshot()) {
+                        value
+                            .as_object_mut()
+                            .ok_or_else(|| Error::Checkpoint("invalid model receipt".into()))?
+                            .insert("transport_timing".into(), json!(metrics));
+                    }
+                    let receipt = BudgetReceipt { used, value };
+                    if dispatch.is_some() {
+                        evidence.prepare_settlement(receipt.clone()).await?;
+                    }
+                    let settled = runtime::settle(&held, receipt).await;
+                    if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
+                        evidence.finish().await?;
+                    }
+                    settled?;
+                    outcome
                 }
-                let settled = runtime::settle(&held, BudgetReceipt { used, value }).await;
-                if settled.is_ok() || matches!(&settled, Err(Error::BudgetExceeded)) {
-                    evidence.finish().await?;
-                }
-                settled?;
-                outcome
             }
         };
         match cached {
@@ -378,10 +705,25 @@ where
                 }
                 return Ok(response);
             }
-            CachedModel::Stopped { reason, .. } if reason == "budget_exceeded" => {
-                return Err(Error::BudgetExceeded);
-            }
-            CachedModel::Stopped { .. } => {
+            CachedModel::Stopped {
+                reason,
+                failure_usage,
+                partial_usage,
+                ..
+            } => {
+                record_discarded_usage(
+                    context,
+                    (failure_usage, partial_usage),
+                    operation_id,
+                    &operation,
+                    attempt,
+                    generation,
+                    &reason,
+                )
+                .await?;
+                if reason == "budget_exceeded" {
+                    return Err(Error::BudgetExceeded);
+                }
                 if let Some(journal) = &recovery {
                     journal
                         .cancelled(context, operation_id, &fingerprint, generation)
@@ -392,8 +734,20 @@ where
             CachedModel::Failed {
                 failure,
                 retry_at_ms,
+                failure_usage,
+                partial_usage,
                 ..
             } => {
+                record_discarded_usage(
+                    context,
+                    (failure_usage, partial_usage),
+                    operation_id,
+                    &operation,
+                    attempt,
+                    generation,
+                    "failed",
+                )
+                .await?;
                 if !failure.retryable
                     || attempt + 1 >= control.retry.max_attempts
                     || failure

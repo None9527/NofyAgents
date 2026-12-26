@@ -9,6 +9,12 @@ pub use receipt::DurableTurnReceipt;
 
 #[async_trait]
 pub trait ContextSource: Send + Sync {
+    /// Explicit opt-in to read-only, committed current-task observations.
+    /// Ordinary context sources retain their original behavior.
+    fn uses_task_evidence(&self) -> bool {
+        false
+    }
+
     /// Optional pure/local preparation for a source that performs durable
     /// effects. The runtime freezes this value before calling
     /// `contribute_prepared`; no model or other external effect belongs here.

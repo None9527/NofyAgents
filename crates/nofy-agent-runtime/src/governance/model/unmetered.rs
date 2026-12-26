@@ -27,6 +27,7 @@ where
         unbounded_tokens: true,
         evidence_accepted: false,
         unmetered: true,
+        physical_receipts: Vec::new(),
     };
     let admission = journal.start_unmetered(target.clone()).await?;
     let cached = match admission {
@@ -34,56 +35,108 @@ where
         admission => {
             journal.note_model_attempt(target.clone()).await?;
             let evidence = journal.model_evidence(&ticket).await?;
-            let result = match evidence {
-                Some(ModelReconciliationResult::Completed { response }) => Ok(response),
-                Some(ModelReconciliationResult::Failed { mut failure }) => {
-                    failure.strip_runtime_usage_claims();
-                    Err(Error::ModelFailure(failure))
-                }
-                None if matches!(admission, UnmeteredAdmission::Uncertain) => {
-                    return Err(Error::GovernancePaused(
-                        json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true}),
-                    ));
-                }
-                None => collect(model, request, context, emit).await,
-            };
-            let outcome = match result {
-                Ok(response) => CachedModel::Completed { response },
-                Err(Error::Cancelled) => CachedModel::Stopped {
-                    reason: "cancelled".into(),
-                    accounting: "unmetered".into(),
-                },
-                Err(Error::BudgetExceeded) => CachedModel::Stopped {
-                    reason: "budget_exceeded".into(),
-                    accounting: "unmetered".into(),
-                },
-                Err(error @ (Error::Checkpoint(_) | Error::GovernancePaused(_))) => {
-                    return Err(error);
-                }
-                Err(error) => {
-                    let failure = match error {
-                        Error::ModelFailure(failure) => failure,
-                        other => ModelFailure {
-                            category: "adapter".into(),
-                            message: other.to_string(),
-                            status: None,
-                            retryable: false,
-                            retry_after_ms: None,
-                            code: None,
-                            details: Value::Null,
-                        },
-                    };
-                    CachedModel::Failed {
-                        failure,
-                        retry_at_ms: 0,
-                        accounting: "unmetered".into(),
+            let physical_journal = journal.physical_journal(ticket.clone())?;
+            let prepared = physical_journal.settlement().await?;
+            if prepared.is_some() && evidence.is_some() {
+                return Err(Error::Checkpoint(
+                    "operator evidence conflicts with prepared native model receipt".into(),
+                ));
+            }
+            if let Some(prepared) = prepared {
+                let outcome = serde_json::from_value(prepared.value).map_err(|e| {
+                    Error::Checkpoint(format!("invalid prepared native model receipt: {e}"))
+                })?;
+                journal.settle_unmetered(&target, outcome).await?
+            } else {
+                let mut attempt_context = context.clone();
+                let dispatch = if model.tracks_dispatch() && evidence.is_none() {
+                    let dispatch = Arc::new(
+                        crate::model::ModelDispatch::journaled(Some(physical_journal))
+                            .with_authority(
+                                context
+                                    .capabilities
+                                    .get::<crate::model::physical::ReceiptAuthorityBinding>(),
+                            ),
+                    );
+                    attempt_context.capabilities.insert_arc(dispatch.clone());
+                    Some(dispatch)
+                } else {
+                    None
+                };
+                let result = match evidence {
+                    Some(ModelReconciliationResult::Completed { response }) => Ok(response),
+                    Some(ModelReconciliationResult::Failed { mut failure }) => {
+                        failure.strip_runtime_usage_claims();
+                        Err(Error::ModelFailure(failure))
                     }
+                    None if matches!(admission, UnmeteredAdmission::Uncertain) => {
+                        return Err(Error::GovernancePaused(
+                            json!({"kind":"model_uncertain","ticket":ticket,"unmetered":true}),
+                        ));
+                    }
+                    None => collect(model, request, &attempt_context, emit).await,
+                };
+                if let Some(dispatch) = &dispatch {
+                    dispatch.close_attempt()?;
                 }
-            };
-            journal.settle_unmetered(&target, outcome).await?
+                let outcome = match result {
+                    Ok(response) => CachedModel::Completed { response },
+                    Err(Error::Cancelled) => CachedModel::Stopped {
+                        reason: "cancelled".into(),
+                        accounting: "unmetered".into(),
+                        failure_usage: None,
+                        partial_usage: None,
+                    },
+                    Err(Error::BudgetExceeded) => CachedModel::Stopped {
+                        reason: "budget_exceeded".into(),
+                        accounting: "unmetered".into(),
+                        failure_usage: None,
+                        partial_usage: None,
+                    },
+                    Err(error @ (Error::Checkpoint(_) | Error::GovernancePaused(_))) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        let failure = match error {
+                            Error::ModelFailure(failure) => failure,
+                            other => ModelFailure {
+                                category: "adapter".into(),
+                                message: other.to_string(),
+                                status: None,
+                                retryable: false,
+                                retry_after_ms: None,
+                                code: None,
+                                details: Value::Null,
+                            },
+                        };
+                        CachedModel::Failed {
+                            failure,
+                            retry_at_ms: 0,
+                            accounting: "unmetered".into(),
+                            failure_usage: None,
+                            partial_usage: None,
+                        }
+                    }
+                };
+                if dispatch.is_some() {
+                    journal
+                        .physical_journal(ticket.clone())?
+                        .prepare_settlement(BudgetReceipt {
+                            used: BudgetCost::default(),
+                            value: serde_json::to_value(&outcome)
+                                .map_err(|e| Error::Checkpoint(e.to_string()))?,
+                        })
+                        .await?;
+                }
+                journal.settle_unmetered(&target, outcome).await?
+            }
         }
     };
     journal.finish_model_attempt(&ticket).await?;
+    let _ = journal
+        .physical_journal(ticket.clone())?
+        .clear_settlement()
+        .await;
     match cached {
         CachedModel::Completed { response } => {
             journal

@@ -335,7 +335,11 @@ where
     {
         return Ok(result);
     }
-    if resumable && result.is_err() {
+    if resumable
+        && result
+            .as_ref()
+            .is_err_and(|error| !dispatch.definitive_error(error))
+    {
         return Ok(result);
     }
     runtime::settle(

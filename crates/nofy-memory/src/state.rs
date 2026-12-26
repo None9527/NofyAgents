@@ -17,6 +17,10 @@ use crate::schema::{
 };
 
 mod durable;
+#[cfg(feature = "agent-runtime")]
+mod experience;
+#[cfg(feature = "agent-runtime")]
+pub(crate) use experience::ExperienceIntent;
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -529,7 +533,8 @@ impl UnifiedState {
         let tombstone_id = blake3::hash(format!("forget:{target_id}").as_bytes())
             .to_hex()
             .to_string();
-        self.scope.execute(
+        let transaction = self.scope.unchecked_transaction()?;
+        transaction.execute(
             "INSERT OR IGNORE INTO tombstones
              (id, target_kind, target_id, previous_hash, reason, created_at, retention_deadline)
              VALUES (?1, 'memory', ?2, ?3, ?4, ?5, ?6)",
@@ -542,6 +547,11 @@ impl UnifiedState {
                 retention_deadline,
             ],
         )?;
+        transaction.execute(
+            "UPDATE task_experience_receipts_v1 SET phase='revoked',receipt=NULL WHERE observation_id=?1",
+            [target_id],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -556,6 +566,10 @@ impl UnifiedState {
             [&observation_id],
         )?;
         transaction.execute("DELETE FROM files WHERE id = ?1", [&observation_id])?;
+        transaction.execute(
+            "UPDATE task_experience_receipts_v1 SET phase='revoked',receipt=NULL WHERE observation_id=?1",
+            [&observation_id],
+        )?;
         transaction.commit()?;
         Ok(())
     }

@@ -16,6 +16,77 @@ pub(crate) fn db_error(error: impl std::fmt::Display) -> Error {
     Error::Checkpoint(format!("sqlite: {error}"))
 }
 
+/// Decode the logical checkpoint inside the same storage transaction as a
+/// supervisor/query/recovery read. The raw source may be stored separately.
+pub(crate) fn decode_checkpoint_payload(
+    tx: &Transaction<'_>,
+    key: &str,
+    payload: &str,
+) -> Result<Checkpoint, Error> {
+    use crate::context_policy::storage;
+    let mut checkpoint: Checkpoint = serde_json::from_str(payload).map_err(db_error)?;
+    for (source, archive_key) in storage::sources(key, &checkpoint)? {
+        let record: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&archive_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let (revision, payload) =
+            record.ok_or_else(|| Error::Checkpoint("context source archive missing".into()))?;
+        let archive: Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+        if revision != archive.revision {
+            return Err(Error::Checkpoint(
+                "context source archive revision changed".into(),
+            ));
+        }
+        storage::restore_source(key, &mut checkpoint, &source, archive)?;
+    }
+    storage::finish_restore(checkpoint)
+}
+
+fn encode_checkpoint_payload(
+    tx: &Transaction<'_>,
+    key: &str,
+    checkpoint: Checkpoint,
+) -> Result<String, Error> {
+    use crate::context_policy::storage;
+    let (encoded, archives) = storage::pack(key, checkpoint)?;
+    for (archive_key, archive) in archives {
+        let saved: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&archive_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((revision, payload)) = saved {
+            let existing: Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+            if revision != existing.revision {
+                return Err(Error::Checkpoint(
+                    "context source archive revision changed".into(),
+                ));
+            }
+            storage::verify_immutable(&existing, &archive)?;
+        } else {
+            let payload = serde_json::to_string(&archive).map_err(db_error)?;
+            let changed=tx.execute(
+                "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2) ON CONFLICT(key) DO NOTHING",
+                params![archive_key,payload],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err(Error::Checkpoint(
+                    "context source archive changed concurrently".into(),
+                ));
+            }
+        }
+    }
+    serde_json::to_string(&encoded).map_err(db_error)
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     connection: Arc<Mutex<PlacedConnection>>,
@@ -802,13 +873,13 @@ impl SqliteStore {
             let row: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
-                    [key],
+                    [&key],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(db_error)?;
             row.map(|(revision, payload)| {
-                let checkpoint: Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+                let checkpoint = decode_checkpoint_payload(tx, &key, &payload)?;
                 if i64::try_from(checkpoint.revision).ok() != Some(revision) {
                     return Err(Error::Checkpoint(
                         "checkpoint revision metadata mismatch".into(),
@@ -838,12 +909,12 @@ impl SqliteStore {
         }
         let revision = i64::try_from(next).map_err(db_error)?;
         let expected = expected.map(i64::try_from).transpose().map_err(db_error)?;
-        let payload = serde_json::to_string(&checkpoint).map_err(db_error)?;
         let key = key.to_string();
         let clock = self.clock.clone();
         self.transaction_scoped(lease.clone(), move |tx| {
             let now=clock.now_ms();
             if let Some(lease)=lease {check_lease(tx,&lease,now)?;}
+            let payload=encode_checkpoint_payload(tx,&key,checkpoint)?;
             let changed=if let Some(expected)=expected {
                 tx.execute("UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4",params![revision,payload,key,expected]).map_err(db_error)?
             } else {
@@ -974,6 +1045,9 @@ impl Checkpointer for SqliteStore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for GuardedCheckpointer {
+    fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
+        Some(self.lease.checkpoint_epoch())
+    }
     fn is_durable(&self) -> bool {
         true
     }

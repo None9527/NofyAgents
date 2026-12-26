@@ -104,6 +104,12 @@ impl ModelRecovery {
             run_id: context.run_id.clone(),
         }
     }
+    pub(crate) fn physical_journal(
+        &self,
+        ticket: ModelReconciliationTicket,
+    ) -> Result<crate::model::physical::Journal, Error> {
+        crate::model::physical::Journal::new(self.store.clone(), &self.composition, ticket)
+    }
     fn check_context(&self, context: &RunContext) -> Result<(), Error> {
         if context.thread_id != self.thread_id || context.run_id != self.run_id {
             return Err(Error::Checkpoint(

@@ -1,5 +1,21 @@
 use super::*;
 
+fn negative_input_key(
+    dispatch: &dyn nofy_tool::runtime::ToolDispatch,
+    call: &ToolCall,
+    tool_revision: &str,
+) -> Result<Option<String>, Error> {
+    if dispatch.approval_effect() != nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly {
+        return Ok(None);
+    }
+    dispatch
+        .recovery_identity()
+        .map(|identity| {
+            crate::system::content_digest(&(tool_revision, &call.name, identity, &call.arguments))
+        })
+        .transpose()
+}
+
 impl AgentHost<'_> {
     pub(super) async fn commit(&mut self) -> Result<(), Error> {
         crate::events::flush_event_sink(&self.context).await?;
@@ -188,6 +204,27 @@ impl AgentHost<'_> {
                 }
             }
         }
+        // Reuse only a stable negative from the same exact read-only input,
+        // after hooks/argument validation and admission policy have run.
+        // A recovery of an uncertain operation always follows reconciliation.
+        if !resume
+            && !self.state.deterministic_tool_failures.is_empty()
+            && let Some(key) =
+                negative_input_key(dispatch.as_ref(), &call, &self.state.tool_revision)?
+            && let Some(previous) = self
+                .state
+                .deterministic_tool_failures
+                .iter()
+                .find(|item| item.key == key)
+        {
+            let reason = format!(
+                "identical deterministic tool input already failed: {}; use another method or change the input",
+                previous.reason
+            );
+            self.reject_hook_tool(&call, reason, "reused_failure")
+                .await?;
+            return Ok(Step::Continue);
+        }
         self.state.in_flight = Some(call.clone());
         self.commit().await?;
         self.emit(if resume {
@@ -222,9 +259,26 @@ impl AgentHost<'_> {
         {
             ctx.insert(crate::mailbox::UserToolInvocation::issue(command)?);
         }
-        ctx.insert(crate::context::ToolInvocationState(Arc::new(
-            self.state.clone(),
-        )));
+        let invocation_state = Arc::new(self.state.clone());
+        ctx.insert(crate::context::ToolInvocationState(
+            invocation_state.clone(),
+        ));
+        // A read-only snapshot is authoritative only when its current
+        // checkpoint revision has already been committed to durable storage.
+        if crate::task_evidence::enabled(&self.context)
+            && self
+                .agent
+                .checkpoint_store()
+                .is_some_and(|store| store.is_durable())
+            && let Some(revision) = self.revision
+        {
+            ctx.insert(crate::task_evidence::TaskEvidenceView::new(
+                invocation_state,
+                crate::events::EventScope::new(&self.agent.name, &self.context),
+                self.agent.composition.clone(),
+                revision,
+            ));
+        }
         ctx.insert(nofy_tool::runtime::ResumeInvocation(resume && resumable));
         let control = crate::composition::ChildControl::default();
         ctx.insert(control.clone());
@@ -272,9 +326,87 @@ impl AgentHost<'_> {
                 ChildOutcome::Checkpoint(error) => Err(Error::Checkpoint(error)),
             };
         }
-        if resumable && let Err(error) = &result {
+        if resumable
+            && let Err(error) = &result
+            && !dispatch.definitive_error(error)
+        {
             return Err(Error::Tool(format!("resumable dispatcher failed: {error}")));
         }
+        // Compute an eligible direct result from the verified typed terminal
+        // receipt, never from arbitrary content or an output-supplied flag.
+        // Commit it atomically with paired tool history and cleared in-flight
+        // state. If the process vanished before this boundary, the normal
+        // governed receipt/reconciliation path remains the authority.
+        let direct = if let Some(intent) = self.state.direct_result_intent.as_ref()
+            && intent.call == call
+            && self.state.pending_tools.len() == 1
+            && self.state.input_progress.command.is_none()
+            && self.agent.model.is_some()
+            && !self.context.cancel.is_cancelled()
+        {
+            if let (Some(contract), Ok(output)) = (dispatch.direct_result_contract(), &result) {
+                if dispatch.approval_effect()
+                    == nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
+                    && dispatch.recovery_identity().as_deref() == Some(&contract.identity)
+                    && intent.contract_identity == contract.identity
+                    && output.direct_result_proof.as_ref().is_some_and(|proof| {
+                        proof.matches(
+                            &contract.identity,
+                            &operation,
+                            &call.arguments,
+                            &output.value,
+                        )
+                    })
+                    && output.tool_id.as_str() == call.name
+                    && crate::settings::validate_json_value(&contract.output_schema, &output.value)
+                        .is_ok()
+                {
+                    use sha2::{Digest, Sha256};
+                    let text = serde_json::to_string(&output.value)
+                        .map_err(|e| Error::Tool(e.to_string()))?;
+                    let receipt = crate::state::DirectResultReceipt {
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        operation_id: operation.clone(),
+                        contract_identity: contract.identity,
+                        result_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                    };
+                    Some((text, output.value.clone(), receipt))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Err(error) = &result
+            && dispatch.deterministic_input_failure(error)
+            && !self.context.cancel.is_cancelled()
+            && let Some(key) =
+                negative_input_key(dispatch.as_ref(), &call, &self.state.tool_revision)?
+        {
+            let reason = error
+                .details
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("deterministic_input_failure")
+                .chars()
+                .take(128)
+                .collect();
+            let previous = &mut self.state.deterministic_tool_failures;
+            if !previous.iter().any(|item| item.key == key) {
+                // Bound only retained negative-evidence memory. Eviction
+                // never blocks a new argument, a different version or a turn.
+                if previous.len() >= 256 {
+                    previous.pop_front();
+                }
+                previous.push_back(crate::state::DeterministicToolFailure { key, reason });
+            }
+        }
+        self.state.direct_result_intent = None;
         let (content, is_error) = match result {
             Ok(output) => (
                 serde_json::to_value(output).map_err(|e| Error::Tool(e.to_string()))?,
@@ -290,8 +422,38 @@ impl AgentHost<'_> {
             content: content.clone(),
             is_error,
         });
+        if crate::task_evidence::enabled(&self.context)
+            && self
+                .agent
+                .checkpoint_store()
+                .is_some_and(|store| store.is_durable())
+        {
+            let revision = self
+                .revision
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| Error::Checkpoint("checkpoint revision exhausted".into()))?;
+            crate::task_evidence::CommittedToolEvidence::record(
+                &mut self.state,
+                &crate::events::EventScope::new(&self.agent.name, &self.context),
+                &self.agent.composition,
+                &operation,
+                &call,
+                revision,
+            )?;
+        }
         self.state.pending_tools.pop_front();
         self.state.in_flight = None;
+        if let Some((text, value, receipt)) = direct {
+            self.state.output = text;
+            self.state.complete = true;
+            self.state.completion_info = crate::CompletionInfo {
+                stop_reason: Some("direct_tool_result".into()),
+                structured_output: Some(value),
+                ..Default::default()
+            };
+            self.state.direct_result = Some(receipt);
+        }
         self.state.hook_progress.prepared_tool = None;
         self.queue_hook(
             if is_error {

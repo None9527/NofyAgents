@@ -25,7 +25,7 @@ fn load(tx: &Transaction<'_>, key: &str) -> Result<Option<Checkpoint>, Error> {
         .optional()
         .map_err(db_error)?;
     row.map(|(revision, payload)| {
-        let cp: Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+        let cp = crate::durable::decode_checkpoint_payload(tx, key, &payload)?;
         if cp.version != 1 || cp.revision != revision {
             return Err(checkpoint(
                 "Hook effect checkpoint version/revision changed",

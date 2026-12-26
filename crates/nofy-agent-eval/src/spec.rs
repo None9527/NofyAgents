@@ -580,6 +580,9 @@ pub struct EvalThresholds {
     /// determined by the same business and tool assertions in both arms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_workflow_handoff: Option<crate::WorkflowHandoffRequirement>,
+    /// Independent held-out eligibility, direct delivery and bypass evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_direct_result: Option<crate::DirectResultRequirement>,
 
     pub zero_regression_tags: Vec<String>,
     pub forbid_any_regression: bool,
@@ -615,6 +618,9 @@ impl EvalThresholds {
         if let Some(requirement) = &self.candidate_workflow_handoff {
             requirement.validate()?;
         }
+        if let Some(requirement) = &self.candidate_direct_result {
+            requirement.validate()?;
+        }
         if self.zero_regression_tags.len() > 32 {
             return Err(EvalError::Invalid(
                 "zero_regression_tags exceeds maximum count".into(),
@@ -633,6 +639,7 @@ impl EvalThresholds {
             min_pass_rate_delta: None,
             min_token_savings_if_equal_pass: None,
             candidate_workflow_handoff: None,
+            candidate_direct_result: None,
             zero_regression_tags: Vec::new(),
             forbid_any_regression: false,
             relative_cost_bounds: RelativeCostBounds::default(),

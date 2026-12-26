@@ -284,7 +284,16 @@ impl Agent {
             {
                 (RunStatus::Truncated, None)
             }
-            Ok(RunOutcome::Completed { .. }) => (RunStatus::Completed, None),
+            Ok(RunOutcome::Completed { state, .. }) => {
+                let reason = state.direct_result.as_ref().and_then(|receipt| {
+                    use sha2::{Digest, Sha256};
+                    (state.completion_info.stop_reason.as_deref() == Some("direct_tool_result")
+                        && receipt.result_sha256
+                            == format!("{:x}", Sha256::digest(state.output.as_bytes())))
+                    .then(|| json!({"direct_result":receipt}))
+                });
+                (RunStatus::Completed, reason)
+            }
             Ok(RunOutcome::Paused { reason, .. }) => (RunStatus::Paused, Some(reason.clone())),
             Ok(RunOutcome::Cancelled { .. }) => (RunStatus::Cancelled, None),
             Ok(RunOutcome::BudgetExceeded { .. }) => (

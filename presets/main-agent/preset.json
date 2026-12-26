@@ -125,12 +125,14 @@
             }
           }
         },
-        "digest": "764e4fd712c016596808741ad3fa9560eece27f022d513551ba9ae3cd30dd85f",
+        "digest": "8ee8767b06bd607b2d0abbe31651fc3cfda1d03d46b429c8a98875884db3eb04",
         "exports": {
+          "evidence": "evidence",
           "journal": "journal",
           "policy": "policy"
         },
         "factories": {
+          "evidence": "tool.context_evidence",
           "journal": "binding.model_journal",
           "policy": "context.programmed"
         },
@@ -150,7 +152,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.2.2"
+        "version": "0.3.5"
       },
       "coordination": {
         "bindings": {},
@@ -308,7 +310,7 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "cc5a82a32c8d9f61993aadddc78e5ce1c35eb5b019ad740d2b480da81eff0690",
+        "digest": "31bde15b15fa00bb4256caa3699238dda24da2b9c757693bce579a32ad54b11a",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -333,7 +335,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.1.3"
       },
       "provider-messages": {
         "bindings": {},
@@ -574,6 +576,22 @@
         },
         "repository": "nofy",
         "version": "0.1.0"
+      },
+      "experience": {
+        "bindings": {},
+        "digest": "d2792f61ad122026b08ea219c40116aa7ae347bb57f7c9feefc4817e71b34452",
+        "exports": {
+          "binding": "binding",
+          "tools": "tools"
+        },
+        "factories": {
+          "binding": "binding.task_evidence",
+          "tools": "tool.task_experience"
+        },
+        "name": "task-experience",
+        "parameters": {},
+        "repository": "nofy",
+        "version": "0.1.0"
       }
     },
     "modules": [
@@ -701,6 +719,9 @@
             },
             {
               "$module": "compaction.journal"
+            },
+            {
+              "$module": "experience.binding"
             }
           ],
           "context_policies": [
@@ -771,6 +792,12 @@
             },
             {
               "$module": "kernel-sdk"
+            },
+            {
+              "$module": "compaction.evidence"
+            },
+            {
+              "$module": "experience.tools"
             },
             {
               "$when": {

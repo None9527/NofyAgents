@@ -107,6 +107,27 @@ pub struct MemoryExplanation {
     pub can_forget: bool,
 }
 
+/// Select an active, runtime-bound task proposal; no caller-supplied lesson
+/// text, user authority or source evidence is accepted at this write boundary.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainExperienceRequest {
+    pub proposal_id: String,
+    #[serde(default)]
+    pub replace_target: Option<MemoryTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedExperienceReceipt {
+    pub target: MemoryTarget,
+    pub proposal_id: String,
+    pub authority: String,
+    pub source_hash: String,
+    pub superseded_target: Option<String>,
+    pub snapshot_generation: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RememberRequest {
     pub area: MemoryArea,

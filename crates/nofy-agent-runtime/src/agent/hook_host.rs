@@ -307,6 +307,8 @@ impl AgentHost<'_> {
         self.state.complete = true;
         self.state.output = reason.clone();
         self.state.completion_info.refusal = Some(reason);
+        self.state.direct_result_intent = None;
+        self.state.direct_result = None;
         self.state.hook_progress.pending_input = None;
         self.state.hook_progress.prepared_model = None;
         if self
@@ -475,6 +477,7 @@ impl AgentHost<'_> {
         source: &str,
     ) -> Result<(), Error> {
         self.state.in_flight = None;
+        self.state.direct_result_intent = None;
         self.state.hook_progress.prepared_tool = None;
         let result_index = self.state.messages.len();
         let content = json!({"error":reason});
@@ -494,7 +497,7 @@ impl AgentHost<'_> {
             self.hook_operation(&format!("denied:{}", call.id)),
             json!({"call":call,"reason":reason,"source":source}),
         );
-        if matches!(source, "parse" | "validation") {
+        if matches!(source, "parse" | "validation" | "reused_failure") {
             self.queue_recipe(
                 crate::recipe::Boundary::AfterTool,
                 Some(call.clone()),
@@ -551,9 +554,37 @@ impl AgentHost<'_> {
                     prepared.hooks_done,
                 )
             } else {
+                let mut catalog_context = self.context.clone();
+                catalog_context.capabilities.insert(
+                    crate::context_policy::ContextEvidenceAvailability(
+                        !self.state.context_progress.active_projections.is_empty()
+                            || !self.state.native_epoch_projections.is_empty()
+                            || !self.state.historical_context_scopes.is_empty(),
+                    ),
+                );
+                catalog_context.capabilities.insert(
+                    crate::task_evidence::TaskEvidenceAvailability(
+                        crate::task_evidence::enabled(&self.context)
+                            && self
+                                .agent
+                                .checkpoint_store()
+                                .is_some_and(|store| store.is_durable())
+                            && self.revision.is_some_and(|revision| {
+                                crate::task_evidence::available(
+                                    &self.state,
+                                    &crate::events::EventScope::new(
+                                        &self.agent.name,
+                                        &self.context,
+                                    ),
+                                    &self.agent.composition,
+                                    revision,
+                                )
+                            }),
+                    ),
+                );
                 let mut request = ModelRequest {
-                    messages: self.state.messages.clone(),
-                    tools: self.tools.scoped_definitions(&self.context),
+                    messages: crate::context_policy::projected_messages(&self.state)?,
+                    tools: self.tools.scoped_definitions(&catalog_context),
                     settings: self.agent.settings.model.clone(),
                 };
                 let Some(messages) = self.context_source_messages(&revisions).await? else {
@@ -631,8 +662,62 @@ impl AgentHost<'_> {
             // Apply static scope after hooks and middleware (including restored
             // prepared requests). Dispatch still evaluates every policy on the call.
             let exposed = crate::policy::exposed_tools(&self.context, &self.agent.policies);
-            request.tools.retain(|tool| exposed(&tool.function.name));
+            let mut catalog_context = self.context.clone();
+            catalog_context.capabilities.insert(
+                crate::context_policy::ContextEvidenceAvailability(
+                    !self.state.context_progress.active_projections.is_empty()
+                        || !self.state.native_epoch_projections.is_empty()
+                        || !self.state.historical_context_scopes.is_empty(),
+                ),
+            );
+            catalog_context
+                .capabilities
+                .insert(crate::task_evidence::TaskEvidenceAvailability(
+                    crate::task_evidence::enabled(&self.context)
+                        && self
+                            .agent
+                            .checkpoint_store()
+                            .is_some_and(|store| store.is_durable())
+                        && self.revision.is_some_and(|revision| {
+                            crate::task_evidence::available(
+                                &self.state,
+                                &crate::events::EventScope::new(&self.agent.name, &self.context),
+                                &self.agent.composition,
+                                revision,
+                            )
+                        }),
+                ));
+            request.tools.retain(|tool| {
+                exposed(&tool.function.name)
+                    && self.tools.get(&tool.function.name).is_some_and(|entry| {
+                        entry
+                            .dispatch
+                            .should_advertise(&catalog_context.capabilities)
+                    })
+            });
+
             validate_model_settings(self.agent.sampled_model()?, &request.settings)?;
+            for (identity, policy) in &self.agent.context_policies {
+                if let Err(error) = policy.validate_prepared_request(&request) {
+                    let capacity_pause = matches!(&error, Error::GovernancePaused(reason)
+                        if reason.get("kind").and_then(Value::as_str)==Some("context_estimate_exceeded"));
+                    // Re-preparing must not replay a committed custom
+                    // before_model hook; such a hook retains its explicit pause.
+                    if capacity_pause
+                        && self.agent.hooks.is_none()
+                        && policy.selects_native_epochs()
+                        && self.state.context_progress.reopen_for_capacity(identity)
+                    {
+                        // The complete prepared request genuinely does not fit;
+                        // a different eligible source may now be attempted.
+                        self.state.hook_progress.prepared_model = None;
+                        self.state.hook_progress.prepared_sources = None;
+                        self.commit().await?;
+                        return Ok(Err(Step::Continue));
+                    }
+                    return Err(error);
+                }
+            }
             return Ok(Ok(request));
         }
         Err(Error::Checkpoint(

@@ -152,7 +152,7 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .map_err(db_error)?;
-            let checkpoint: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+            let checkpoint = crate::durable::decode_checkpoint_payload(tx, &lease.key, &payload)?;
             if checkpoint.state.input_progress.initial.as_ref() != Some(&proof)
                 || checkpoint.state.execution_run_id.as_ref() != Some(&proof.run_id)
                 || digest(checkpoint.composition.as_bytes()) != saved.submission.composition_digest

@@ -51,8 +51,11 @@ impl SqliteStore {
                    'outcome', json_extract(payload,'$.receipt.value.outcome'),
                    'accounting', json_extract(payload,'$.receipt.value.accounting'),
                    'transport_timing', json_extract(payload,'$.receipt.value.transport_timing'),
+                   'transport_dispatches', json_extract(payload,'$.receipt.value.transport_dispatches'),
+                   'physical_receipts', json_extract(payload,'$.receipt.value.physical_receipts'),
                    'response_input', json_extract(payload,'$.receipt.value.response.input_tokens'),
-                   'response_output', json_extract(payload,'$.receipt.value.response.output_tokens'))
+                   'response_output', json_extract(payload,'$.receipt.value.response.output_tokens'),
+                   'failure_usage', json_extract(payload,'$.receipt.value.failure_usage'))
                  FROM agent_runtime_budget_operations
                  WHERE root_key=?1 AND operation_key>?2 ORDER BY operation_key LIMIT ?3",
             ).map_err(db_error)?;

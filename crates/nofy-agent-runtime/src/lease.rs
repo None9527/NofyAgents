@@ -53,6 +53,13 @@ impl Lease {
     pub fn owner(&self) -> &str {
         &self.owner
     }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn checkpoint_epoch(&self) -> crate::state::CheckpointEpoch {
+        crate::state::CheckpointEpoch {
+            scope: crate::identity::key_hash("checkpoint-owner-v1", &[&self.authority, &self.key]),
+            generation: self.fence,
+        }
+    }
     pub fn fence(&self) -> i64 {
         self.fence
     }

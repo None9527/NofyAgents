@@ -165,7 +165,7 @@ fn apply(
     let cp = checkpoint
         .as_ref()
         .map(|(revision, payload)| {
-            let cp: crate::Checkpoint = serde_json::from_str(payload).map_err(db_error)?;
+            let cp = crate::durable::decode_checkpoint_payload(tx, &lease.key, payload)?;
             if cp.version != 1 || cp.revision != *revision || cp.composition != root.composition {
                 return Err(Error::Checkpoint(
                     "abandonment checkpoint metadata changed".into(),

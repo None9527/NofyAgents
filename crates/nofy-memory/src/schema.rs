@@ -137,6 +137,15 @@ CREATE TABLE IF NOT EXISTS files (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_experience_receipts_v1 (
+    proposal_id TEXT PRIMARY KEY,
+    proof_hash TEXT NOT NULL,
+    observation_id TEXT NOT NULL UNIQUE,
+    first_operation_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('pending','completed','revoked')),
+    receipt TEXT
+);
 CREATE TABLE IF NOT EXISTS observation_states (
     observation_id TEXT PRIMARY KEY,
     file_id TEXT NOT NULL UNIQUE,

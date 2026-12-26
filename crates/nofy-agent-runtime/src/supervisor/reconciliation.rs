@@ -200,7 +200,7 @@ fn evidence_checkpoint(
         .map_err(db_error)?;
     let (revision, payload) =
         row.ok_or_else(|| Error::Checkpoint("missing reconciliation checkpoint".into()))?;
-    let cp: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+    let cp = crate::durable::decode_checkpoint_payload(tx, key, &payload)?;
     if cp.revision != revision || cp.version != 1 {
         return Err(Error::Checkpoint(
             "reconciliation checkpoint revision changed".into(),
@@ -287,8 +287,7 @@ impl RecoveryLifecycle for SqliteStore {
                     .map_err(db_error)?;
                 stored
                     .map(|(revision, data)| {
-                        let cp: crate::Checkpoint =
-                            serde_json::from_str(&data).map_err(db_error)?;
+                        let cp = crate::durable::decode_checkpoint_payload(tx, key, &data)?;
                         if cp.version != 1 || cp.revision != revision {
                             return Err(Error::Checkpoint(
                                 "cancelled model checkpoint changed".into(),

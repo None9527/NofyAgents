@@ -10,6 +10,9 @@ pub(super) fn protocol() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","entries"],"properties":{
                 "kind":{"const":"artifact"},"entries":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},"settings_schema":{"type":["string","null"],"minLength":1,"maxLength":256}}}
         ]},
+        "native_epoch":{"type":"boolean"},
+        "request_message_projection":{"type":"boolean"},
+        "stream_retained_keys":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},
         "capabilities":{"type":"object","additionalProperties":false,"properties":{
             "streaming":{"type":"boolean"},"image_input":{"type":"boolean"},"structured_output":{"type":"boolean"},
             "settings_schema":{"type":["object","boolean","null"]}
@@ -18,7 +21,7 @@ pub(super) fn protocol() -> Value {
             "max_requests":integer(1,8),"max_frames":integer(1,1000000),
             "max_input_bytes":integer(256,16*1024*1024),"max_state_bytes":integer(256,16*1024*1024),
             "max_frame_bytes":integer(256,16*1024*1024),"max_response_bytes":integer(256,256*1024*1024),
-            "max_operations":integer(1,100000000),"max_step_operations":integer(1,10000000),"step_timeout_ms":integer(1,10000)
+            "max_operations":integer(1,100000000),"max_step_operations":integer(1,10000000),"step_timeout_ms":integer(1,10000),"max_eval_memory_bytes":integer(16*1024*1024,128*1024*1024)
         }}
     }})
 }

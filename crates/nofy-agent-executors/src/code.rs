@@ -17,11 +17,22 @@ use tokio_util::sync::CancellationToken;
 fn max_ops() -> u64 {
     100000
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ResultDelivery {
+    #[default]
+    Direct,
+    Observe,
+}
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     contract: ToolContract,
     source: String,
+    #[serde(default)]
+    verify_source: Option<String>,
+    #[serde(default)]
+    result_delivery: ResultDelivery,
     #[serde(default)]
     input: JsonBinding,
     #[serde(default = "max_ops")]
@@ -29,10 +40,23 @@ struct Config {
 }
 pub struct RhaiToolFactory {
     executor: Arc<dyn Executor>,
+    verified: bool,
 }
 impl RhaiToolFactory {
     pub fn new(executor: Arc<dyn Executor>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            verified: false,
+        }
+    }
+    /// Distinct capability factory keeps frozen pure-json-v1 schemas intact.
+    /// It shares the same isolated evaluator, but additionally requires an
+    /// explicitly declared verifier executed before terminal success.
+    pub fn verified(executor: Arc<dyn Executor>) -> Self {
+        Self {
+            executor,
+            verified: true,
+        }
     }
     /// No OS confinement: only an explicitly trusted SDK caller may select it.
     pub fn trusted() -> Self {
@@ -41,14 +65,23 @@ impl RhaiToolFactory {
 }
 impl ModuleFactory for RhaiToolFactory {
     fn descriptor(&self) -> ModuleDescriptor {
-        config::descriptor(
+        let mut descriptor = config::descriptor(
             "tool.rhai",
             "pure-json-v1",
             json!({"type":"object","additionalProperties":false,"required":["contract","source"],"properties":{
             "contract":config::contract_schema(),"source":{"type":"string","minLength":1,"maxLength":1048576},"input":{"$ref":"#/$defs/binding"},
             "max_operations":{"type":"integer","minimum":1,"maximum":10000000}
         },"$defs":{"binding":config::binding_schema()}}),
-        )
+        );
+        if self.verified {
+            descriptor.factory = "tool.rhai.verified".into();
+            descriptor.revision = "verified-json-v1".into();
+            descriptor.config_schema["required"] = json!(["contract", "source", "verify_source"]);
+            descriptor.config_schema["properties"]["verify_source"] =
+                json!({"type":"string","minLength":1,"maxLength":1048576});
+            descriptor.config_schema["properties"]["result_delivery"] = json!({"enum":["direct","observe"],"description":"Direct may close the selected task with a verified JSON result; observe retains the same verifier but returns to normal Agent reasoning."});
+        }
+        descriptor
     }
     fn build(
         &self,
@@ -67,11 +100,42 @@ impl ModuleFactory for RhaiToolFactory {
             return Err(crate::composition("invalid Rhai source or operation limit"));
         }
         rhai::validate(&config.source, config.max_operations).map_err(crate::composition)?;
+        let direct_identity = if self.verified {
+            let verifier = config
+                .verify_source
+                .as_ref()
+                .ok_or_else(|| crate::composition("verified tool requires verifier source"))?;
+            if !matches!(
+                config.contract.effect,
+                crate::config::EffectSemantics::ReadOnly
+            ) || !config.contract.output_schema.is_object()
+                || config
+                    .contract
+                    .output_schema
+                    .as_object()
+                    .is_some_and(|schema| schema.is_empty())
+            {
+                return Err(crate::composition(
+                    "verified tool requires read_only and an explicit output schema",
+                ));
+            }
+            rhai::validate(verifier, config.max_operations).map_err(crate::composition)?;
+            use sha2::{Digest, Sha256};
+            Some(format!(
+                "verified-rhai-json-v1:{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(value).map_err(|e| crate::composition(e.to_string()))?
+                )
+            ))
+        } else {
+            None
+        };
         let contract = config.contract.clone();
         Ok(ModuleInstance::ToolPack(crate::catalog(
             &contract,
             Arc::new(Dispatch {
                 config,
+                direct_identity,
                 executor: self.executor.clone(),
             }),
         )?))
@@ -79,6 +143,7 @@ impl ModuleFactory for RhaiToolFactory {
 }
 struct Dispatch {
     config: Config,
+    direct_identity: Option<String>,
     executor: Arc<dyn Executor>,
 }
 struct CancelOnDrop(CancellationToken);
@@ -100,6 +165,39 @@ impl ToolDispatch for Dispatch {
         }
     }
 
+    fn recovery_identity(&self) -> Option<String> {
+        self.direct_identity.clone()
+    }
+    fn direct_result_contract(&self) -> Option<nofy_tool::runtime::dispatch::DirectResultContract> {
+        if self.config.result_delivery == ResultDelivery::Observe {
+            return None;
+        }
+        self.direct_identity.as_ref().map(|identity| {
+            nofy_tool::runtime::dispatch::DirectResultContract {
+                identity: identity.clone(),
+                output_schema: self.config.contract.output_schema.clone(),
+            }
+        })
+    }
+
+    fn deterministic_input_failure(&self, error: &nofy_tool::runtime::ToolError) -> bool {
+        self.direct_identity.is_some()
+            && matches!(
+                error
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str),
+                Some(
+                    "verification_failed"
+                        | "invalid_output"
+                        | "input_limit"
+                        | "output_limit"
+                        | "operation_limit"
+                )
+            )
+    }
+
     async fn call(
         &self,
         id: nofy_tool::protocol::ToolId,
@@ -110,6 +208,7 @@ impl ToolDispatch for Dispatch {
             let config = &self.config;
             crate::validate_input(&config.contract, &args)?;
             let input = config.input.render(&args)?;
+            let started = std::time::Instant::now();
             if serde_json::to_vec(&input)
                 .map_err(|_| crate::tool_error("input_mapping", "script input is not JSON"))?
                 .len()
@@ -136,7 +235,7 @@ impl ToolDispatch for Dispatch {
                         max_input_bytes: config.contract.max_input_bytes,
                         max_output_bytes: config.contract.max_output_bytes,
                     },
-                    cancel,
+                    cancel.clone(),
                 )
                 .await?;
             if serde_json::to_vec(&result)
@@ -149,8 +248,54 @@ impl ToolDispatch for Dispatch {
                     "script result exceeds byte limit",
                 ));
             }
-            crate::output(&config.contract, result)
-                .map(|value| TypedToolOutput::from_value(id, value))
+            let value = crate::output(&config.contract, result)?;
+            if let Some(verifier) = &config.verify_source {
+                // Verify actual raw call arguments and schema-validated value.
+                // The verifier uses the same confinement and cancellation,
+                // and shares the original wall deadline. It may not make
+                // model, network, or filesystem calls.
+                let remaining = config
+                    .contract
+                    .timeout_ms
+                    .saturating_sub(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                if remaining == 0 || cancel.is_cancelled() {
+                    return Err(crate::tool_error(
+                        "verification_timeout",
+                        "direct result verification deadline exhausted",
+                    ));
+                }
+                let proof_input = json!({"arguments":&args,"result":&value});
+                let accepted = self
+                    .executor
+                    .evaluate(
+                        Request {
+                            source: verifier.clone(),
+                            input: proof_input,
+                            max_operations: config.max_operations,
+                            timeout_ms: remaining,
+                            max_input_bytes: config.contract.max_input_bytes,
+                            max_output_bytes: config.contract.max_output_bytes,
+                        },
+                        cancel,
+                    )
+                    .await?;
+                if accepted != Value::Bool(true) {
+                    return Err(crate::tool_error(
+                        "verification_failed",
+                        "direct result applicability or result verification failed; continue with normal reasoning",
+                    ));
+                }
+            }
+            let mut output = TypedToolOutput::from_value(id, value);
+            if self.config.result_delivery == ResultDelivery::Direct
+                && let (Some(identity), Some(operation)) = (
+                    self.direct_identity.as_ref(),
+                    context.get::<nofy_tool::runtime::ToolOperation>(),
+                )
+            {
+                output = output.with_verified_direct_result(identity, &operation, &args);
+            }
+            Ok(output)
         };
         nofy_tool::runtime::terminal_only(operation.await)
     }

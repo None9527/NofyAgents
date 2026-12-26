@@ -527,7 +527,13 @@ impl MemoryIndex {
             let status = statuses
                 .get(&observation.id.as_uuid().to_string())
                 .cloned()
-                .unwrap_or_else(|| "active".to_owned());
+                .unwrap_or_else(|| {
+                    if observation.kind == ObservationKind::ExperienceProposal {
+                        "uncommitted".to_owned()
+                    } else {
+                        "active".to_owned()
+                    }
+                });
             observation_records.push((path, content_hash, observation, status));
         }
 
@@ -552,6 +558,9 @@ impl MemoryIndex {
             self.last_refresh_stats.files_reindexed += 1;
         }
         for (path, content_hash, observation, mut status) in observation_records {
+            if status == "uncommitted" {
+                continue;
+            }
             if superseded.contains(&observation.id.as_uuid().to_string()) {
                 status = "superseded".to_owned();
             }
@@ -760,7 +769,13 @@ impl MemoryIndex {
                 let status = statuses
                     .get(&observation.id.as_uuid().to_string())
                     .cloned()
-                    .unwrap_or_else(|| "active".to_owned());
+                    .unwrap_or_else(|| {
+                        if observation.kind == ObservationKind::ExperienceProposal {
+                            "uncommitted".to_owned()
+                        } else {
+                            "active".to_owned()
+                        }
+                    });
                 observation_records.push((path, content_hash, observation, status));
             }
             Some((observation_records, all_obs_files))
@@ -808,6 +823,9 @@ impl MemoryIndex {
             self.last_refresh_stats.files_removed += removed_obs_count;
             let superseded = superseded_observation_ids(&observation_records);
             for (path, content_hash, observation, mut status) in observation_records {
+                if status == "uncommitted" {
+                    continue;
+                }
                 if superseded.contains(&observation.id.as_uuid().to_string()) {
                     status = "superseded".to_owned();
                 }
@@ -953,6 +971,7 @@ impl MemoryIndex {
         {
             Some("user_correction") => 1.35,
             Some("explicit") => 1.20,
+            Some("experience_proposal") => 0.90,
             _ => 1.0,
         }
     }
@@ -1710,18 +1729,24 @@ fn fingerprint_from_hashes(
 fn superseded_observation_ids(
     observations: &[(PathBuf, String, Observation, String)],
 ) -> HashSet<String> {
-    // Corrections are immutable evidence. Their supersedes edges are the
-    // authoritative projection even if an interrupted writer has not yet
-    // updated the older observation's mutable status row.
+    let proposal_ids = observations
+        .iter()
+        .filter(|(_, _, o, _)| o.kind == ObservationKind::ExperienceProposal)
+        .map(|(_, _, o, _)| o.id)
+        .collect::<HashSet<_>>();
     observations
         .iter()
-        .filter(|(_, _, observation, status)| {
-            *status == "active" && observation.kind == ObservationKind::UserCorrection
+        .filter(|(_, _, o, status)| {
+            *status == "active"
+                && matches!(
+                    o.kind,
+                    ObservationKind::UserCorrection | ObservationKind::ExperienceProposal
+                )
         })
-        .flat_map(|(_, _, observation, _)| {
-            observation
-                .supersedes
+        .flat_map(|(_, _, o, _)| {
+            o.supersedes
                 .iter()
+                .filter(|id| o.kind == ObservationKind::UserCorrection || proposal_ids.contains(id))
                 .map(|id| id.as_uuid().to_string())
         })
         .collect()
@@ -1935,6 +1960,7 @@ fn observation_kind_name(kind: ObservationKind) -> &'static str {
         ObservationKind::Project => "project",
         ObservationKind::Reference => "reference",
         ObservationKind::Explicit => "explicit",
+        ObservationKind::ExperienceProposal => "experience_proposal",
     }
 }
 

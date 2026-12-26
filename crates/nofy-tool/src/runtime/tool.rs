@@ -141,6 +141,42 @@ pub struct TypedToolOutput {
     pub tool_id: ToolId,
     pub value: Value,
     pub model_output: Vec<ContentBlock>,
+    /// Runtime-envelope evidence, not model-facing tool payload. Ordinary
+    /// results and operator-supplied reconciliations never set this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_result_proof: Option<DirectResultProof>,
+}
+
+/// Proof of verified success of one immutable, admitted pure tool operation.
+/// The host-installed dispatcher is the trust boundary; untrusted business
+/// output cannot manufacture this envelope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectResultProof {
+    contract_identity: String,
+    operation_id: String,
+    arguments_sha256: String,
+    result_sha256: String,
+}
+
+impl DirectResultProof {
+    fn digest(value: &Value) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    }
+
+    pub fn matches(
+        &self,
+        contract_identity: &str,
+        operation_id: &str,
+        arguments: &Value,
+        result: &Value,
+    ) -> bool {
+        self.contract_identity == contract_identity
+            && self.operation_id == operation_id
+            && self.arguments_sha256 == Self::digest(arguments)
+            && self.result_sha256 == Self::digest(result)
+    }
 }
 
 impl TypedToolOutput {
@@ -150,7 +186,25 @@ impl TypedToolOutput {
             tool_id,
             value,
             model_output,
+            direct_result_proof: None,
         }
+    }
+    /// Call only after the trusted dispatcher has independently verified the
+    /// actual result. The proof is tied to the admitted operation and values;
+    /// a later cached/reconciled response cannot invent it from business JSON.
+    pub fn with_verified_direct_result(
+        mut self,
+        contract_identity: &str,
+        operation: &super::dispatch::ToolOperation,
+        arguments: &Value,
+    ) -> Self {
+        self.direct_result_proof = Some(DirectResultProof {
+            contract_identity: contract_identity.to_owned(),
+            operation_id: operation.0.clone(),
+            arguments_sha256: DirectResultProof::digest(arguments),
+            result_sha256: DirectResultProof::digest(&self.value),
+        });
+        self
     }
 }
 
@@ -226,6 +280,7 @@ impl<T: Tool> ToolDyn for T {
                             tool_id: tool_id.clone(),
                             value,
                             model_output,
+                            direct_result_proof: None,
                         }))
                     }
                     Err(err) => ToolStreamItem::Terminal(Err(ToolError::execution(

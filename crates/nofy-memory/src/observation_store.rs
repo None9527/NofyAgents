@@ -6,7 +6,9 @@ use thiserror::Error;
 
 use crate::atomic_file;
 use crate::layout::UnifiedMemoryLayout;
-use crate::model::{MemoryScope, Observation, ObservationId, ObservationStatus, OperationId};
+use crate::model::{
+    MemoryScope, Observation, ObservationId, ObservationKind, ObservationStatus, OperationId,
+};
 use crate::state::{StateError, UnifiedState};
 
 #[derive(Debug, Error)]
@@ -36,6 +38,13 @@ impl ObservationStore {
         observation: &Observation,
         status: ObservationStatus,
     ) -> Result<PathBuf, ObservationStoreError> {
+        if observation.kind == ObservationKind::ExperienceProposal {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "model experience requires committed runtime proof and native retention",
+            )
+            .into());
+        }
         let scope = self.layout.scope(&observation.scope);
         let _scope_write = crate::scope_write_lock::ScopeWriteGuard::acquire(scope.root())?;
         let relative = format!("observations/{}.md", observation.id.as_uuid());

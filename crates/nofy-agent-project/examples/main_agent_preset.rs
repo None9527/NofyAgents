@@ -742,6 +742,7 @@ fn base_settings_schema() -> Value {
                 "default": [
                     "task",
                     "agent_messages",
+                    "context_evidence",
                     "ask_user",
                     "workflow_execute",
                     "workflow_agent",
@@ -931,6 +932,7 @@ fn main() -> Result<()> {
                         "tool_packs": [
                             reference("main-tools"),
                             reference("kernel-sdk"),
+                            reference("compaction.evidence"),
                             conditional("/workspace_enabled", reference("files.file-read")),
                             conditional("/workspace_enabled", reference("files.file-write")),
                             conditional("/workspace_enabled", reference("files.file-edit")),

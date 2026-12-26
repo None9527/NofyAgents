@@ -954,6 +954,8 @@ pub(super) fn cancelled_task_transition(
                 ModelReconciliationResult::Failed { .. } => "reserved_upper_bound",
             }
             .into(),
+            failure_usage: None,
+            partial_usage: None,
         })
         .map_err(|_| invalid("cancelled task evidence encoding"))?
     } else {

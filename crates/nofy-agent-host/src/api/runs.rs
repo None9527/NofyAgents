@@ -1134,73 +1134,64 @@ async fn input_http(
     send_run_input_in_process(&host, request).await.map(Json)
 }
 
+async fn root_input_address(
+    store: &dyn nofy_agent_runtime::runtime_contract::RuntimeQueries,
+    root_id: &str,
+    requested_thread: Option<String>,
+    requested_agent: Option<String>,
+) -> Result<InputAddress> {
+    // ExecutionRecord can appear between this lookup and mailbox admission.
+    // Use the immutable accepted job's concrete Agent identity, never the
+    // public program alias (e.g. main != main-agent), even before execution.
+    let (thread_id, agent) = if let Some(job) = store.execution_job(root_id).await? {
+        (
+            job.submission.thread_id,
+            job.submission.snapshot.name().to_owned(),
+        )
+    } else {
+        let record = store.execution_record(root_id).await?.ok_or_else(|| {
+            nofy_agent_runtime::Error::Checkpoint("mailbox root run does not exist".into())
+        })?;
+        (record.thread_id, record.snapshot.name().to_owned())
+    };
+    Ok(InputAddress {
+        root_run_id: root_id.to_owned(),
+        run_id: root_id.to_owned(),
+        thread_id: requested_thread.unwrap_or(thread_id),
+        agent: requested_agent.unwrap_or(agent),
+    })
+}
+
 /// Deliver durable steer, follow-up, or host-tool input to an active run in-process.
 pub(crate) async fn send_run_input_in_process(
     host: &KernelHost,
     input: RunInputRequest,
 ) -> Result<Value> {
     let root_id = resolve_root_id(host.runtime_queries(), &input.run_id).await?;
-    let managed_run = managed(host.runtime_queries(), &root_id).await?;
+    managed(host.runtime_queries(), &root_id).await?;
 
-    let address = match input.target_run_id.as_deref() {
-        None => {
-            let record = host.runtime_queries().execution_record(&root_id).await?;
-            let thread_id = input.thread_id.unwrap_or_else(|| {
-                record.as_ref().map_or_else(
-                    || managed_run.request.thread_id.clone(),
-                    |r| r.thread_id.clone(),
-                )
-            });
-            let agent = input.agent.unwrap_or_else(|| {
-                record.as_ref().map_or_else(
-                    || managed_run.request.program.clone(),
-                    |r| r.snapshot.name().to_owned(),
-                )
-            });
-            InputAddress {
-                root_run_id: root_id.clone(),
-                run_id: root_id.clone(),
-                thread_id,
-                agent,
-            }
-        }
-        Some(target) if target == root_id => {
-            let record = host.runtime_queries().execution_record(&root_id).await?;
-            let thread_id = input.thread_id.unwrap_or_else(|| {
-                record.as_ref().map_or_else(
-                    || managed_run.request.thread_id.clone(),
-                    |r| r.thread_id.clone(),
-                )
-            });
-            let agent = input.agent.unwrap_or_else(|| {
-                record.as_ref().map_or_else(
-                    || managed_run.request.program.clone(),
-                    |r| r.snapshot.name().to_owned(),
-                )
-            });
-            InputAddress {
-                root_run_id: root_id.clone(),
-                run_id: root_id.clone(),
-                thread_id,
-                agent,
-            }
-        }
-        Some(target) => {
-            let child = host
-                .runtime_queries()
-                .children(&root_id)
-                .await?
-                .into_iter()
-                .find(|c| c.run_id == target)
-                .ok_or_else(|| {
-                    HostError::Invalid("target_run_id is outside this run tree".into())
-                })?;
-            InputAddress {
-                root_run_id: root_id.clone(),
-                run_id: child.run_id,
-                thread_id: input.thread_id.unwrap_or(child.thread_id),
-                agent: input.agent.unwrap_or(child.agent_name),
-            }
+    let target = input.target_run_id.as_deref().unwrap_or(&root_id);
+    let address = if target == root_id {
+        root_input_address(
+            host.runtime_queries(),
+            &root_id,
+            input.thread_id,
+            input.agent,
+        )
+        .await?
+    } else {
+        let child = host
+            .runtime_queries()
+            .children(&root_id)
+            .await?
+            .into_iter()
+            .find(|c| c.run_id == target)
+            .ok_or_else(|| HostError::Invalid("target_run_id is outside this run tree".into()))?;
+        InputAddress {
+            root_run_id: root_id.clone(),
+            run_id: child.run_id,
+            thread_id: input.thread_id.unwrap_or(child.thread_id),
+            agent: input.agent.unwrap_or(child.agent_name),
         }
     };
 
@@ -2094,7 +2085,7 @@ mod tests {
                 "main": {
                     "kind": "agent",
                     "definition": {
-                        "name": "main",
+                        "name": "runtime-main",
                         "model": { "id": "model", "version": "1" },
                         "prompt": { "id": "prompt", "version": "1" }
                     }
@@ -2122,6 +2113,28 @@ mod tests {
             .await
             .unwrap();
         (dir, host, token)
+    }
+
+    #[tokio::test]
+    async fn queued_mailbox_uses_accepted_agent_identity_not_program_alias() {
+        let (_dir, host, _) = test_host_with_run("mail-before-worker").await;
+        let store = host.runtime_queries();
+        assert!(
+            store
+                .execution_record("mail-before-worker")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let managed = managed(store, "mail-before-worker").await.unwrap();
+        assert_eq!(managed.request.program, "main");
+        let address = root_input_address(store, "mail-before-worker", None, None)
+            .await
+            .unwrap();
+        assert_eq!(address.agent, "runtime-main");
+        assert_eq!(address.thread_id, "thread-mail-before-worker");
+        assert_eq!(address.root_run_id, "mail-before-worker");
+        assert_eq!(address.run_id, address.root_run_id);
     }
 
     #[test]

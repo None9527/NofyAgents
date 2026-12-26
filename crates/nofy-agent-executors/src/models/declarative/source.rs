@@ -28,6 +28,12 @@ pub(super) struct Declaration {
     source: Source,
     capabilities: ModelCapabilities,
     #[serde(default)]
+    native_epoch: bool,
+    #[serde(default)]
+    request_message_projection: bool,
+    #[serde(default)]
+    stream_retained_keys: Vec<String>,
+    #[serde(default)]
     limits: Limits,
 }
 impl Declaration {
@@ -94,6 +100,9 @@ impl Declaration {
         Ok(Protocol {
             source,
             capabilities: self.capabilities,
+            native_epoch: self.native_epoch,
+            request_message_projection: self.request_message_projection,
+            stream_retained_keys: self.stream_retained_keys,
             limits: self.limits,
         })
     }

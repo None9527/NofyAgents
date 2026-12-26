@@ -204,8 +204,8 @@ pub(super) fn begin_run_in_tx(
             .optional()
             .map_err(db_error)?;
         if let Some((revision, payload)) = checkpoint {
-            let mut checkpoint: crate::Checkpoint =
-                serde_json::from_str(&payload).map_err(db_error)?;
+            let mut checkpoint =
+                crate::durable::decode_checkpoint_payload(tx, &lease.key, &payload)?;
             if checkpoint.state.has_pending_work() {
                 return Err(Error::Checkpoint(
                     "thread has unfinished work; resume its existing run".into(),
@@ -216,6 +216,12 @@ pub(super) fn begin_run_in_tx(
                     // Turn-Boundary Immutable Pinning + Next-Turn Adoption:
                     // Previous turn is terminal with zero pending work; cleanly
                     // re-pin the thread checkpoint to the new turn's release composition.
+                    checkpoint.state.native_epoch_handoff =
+                        crate::context_policy::NativeEpochHandoff::prepare(
+                            &checkpoint.state,
+                            &record.run_id,
+                            &record.composition,
+                        )?;
                     checkpoint.composition = record.composition.clone();
                     checkpoint.revision = revision.saturating_add(1);
                     let updated = serde_json::to_string(&checkpoint).map_err(db_error)?;

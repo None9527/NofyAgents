@@ -66,6 +66,243 @@ async fn only_an_unsent_attempt_releases_the_provider_budget_after_a_local_failu
     assert!(fence.close_unsent());
     assert!(fence.before_send().is_err());
 }
+#[tokio::test]
+async fn confirmed_length_failure_charges_exact_once_and_ignores_untrusted_or_stale_claims() {
+    use crate::model::{ConfirmedFailureUsage, ModelDispatch};
+    struct Truncated {
+        mode: u8,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Model for Truncated {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<crate::model::ModelRequestBound, Error> {
+            Ok(crate::model::ModelRequestBound {
+                max_calls: 2,
+                max_input_tokens: Some(100),
+                max_output_tokens: Some(50),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+            dispatch.before_send()?;
+            if self.mode != 0 {
+                dispatch.confirm_failed_response_usage(ConfirmedFailureUsage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    physical_requests: 1,
+                });
+            }
+            if self.mode == 2 {
+                dispatch.before_send()?;
+            }
+            Err(Error::ModelFailure(ModelFailure {
+                category: "protocol".into(),
+                code: Some("completion_length".into()),
+                message: "truncated".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                details: json!({"_model_runtime_failure_usage":{
+                    "input_tokens": 1, "output_tokens": 1, "physical_requests": 1
+                }}),
+            }))
+        }
+    }
+    #[derive(Default)]
+    struct Sink(std::sync::Mutex<std::collections::BTreeMap<String, crate::events::RunEvent>>);
+    #[async_trait::async_trait]
+    impl crate::events::EventSink for Sink {
+        async fn record(
+            &self,
+            _: crate::events::EventScope,
+            _: crate::events::RunEvent,
+        ) -> Result<(), Error> {
+            panic!("failed usage must have stable producer identity")
+        }
+        async fn record_once(
+            &self,
+            _: crate::events::EventScope,
+            event: crate::events::RunEvent,
+            key: &str,
+        ) -> Result<(), Error> {
+            self.0.lock().unwrap().entry(key.into()).or_insert(event);
+            Ok(())
+        }
+    }
+    for mode in 0..=2 {
+        let (mut ctx, _, store, scope, _, _guard) = setup().await;
+        let sink = Arc::new(Sink::default());
+        ctx.capabilities
+            .insert(crate::events::EventSinkBinding(sink.clone()));
+        let model = Truncated {
+            mode,
+            calls: AtomicUsize::new(0),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                sample(&model, &ctx, "truncated").await,
+                Err(Error::ModelFailure(_))
+            ));
+        }
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.reserved, BudgetCost::default());
+        assert_eq!(ledger.active_operations, 0);
+        if mode == 1 {
+            assert_eq!(
+                (
+                    ledger.used.model_calls,
+                    ledger.used.input_tokens,
+                    ledger.used.output_tokens
+                ),
+                (1, 17, 9)
+            );
+            let events = sink.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                events.values().next().unwrap(),
+                crate::events::RunEvent::ModelUsage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(
+                (
+                    ledger.used.model_calls,
+                    ledger.used.input_tokens,
+                    ledger.used.output_tokens
+                ),
+                (if mode == 2 { 2 } else { 1 }, 100, 50)
+            );
+            assert!(sink.0.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn parsed_completion_cancelled_before_delivery_keeps_usage_without_effects() {
+    use crate::model::{ConfirmedFailureUsage, ModelDispatch};
+    struct CancelBeforeDelivery(bool);
+    #[async_trait::async_trait]
+    impl Model for CancelBeforeDelivery {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<crate::model::ModelRequestBound, Error> {
+            Ok(crate::model::ModelRequestBound {
+                max_calls: 2,
+                max_input_tokens: Some(100),
+                max_output_tokens: Some(50),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let dispatch = context.capabilities.get::<ModelDispatch>().unwrap();
+            dispatch.before_send()?;
+            if self.0 {
+                dispatch.confirm_completed_response_usage(ConfirmedFailureUsage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    physical_requests: 1,
+                });
+            }
+            // The observer has not received the terminal response.
+            context.cancel.cancel();
+            std::future::pending().await
+        }
+    }
+    #[derive(Default)]
+    struct Sink(std::sync::Mutex<std::collections::BTreeMap<String, crate::events::RunEvent>>);
+    #[async_trait::async_trait]
+    impl crate::events::EventSink for Sink {
+        async fn record(
+            &self,
+            _: crate::events::EventScope,
+            _: crate::events::RunEvent,
+        ) -> Result<(), Error> {
+            panic!("stopped usage requires durable producer identity");
+        }
+        async fn record_once(
+            &self,
+            _: crate::events::EventScope,
+            event: crate::events::RunEvent,
+            key: &str,
+        ) -> Result<(), Error> {
+            self.0.lock().unwrap().entry(key.into()).or_insert(event);
+            Ok(())
+        }
+    }
+    for known in [false, true] {
+        let (mut context, _, store, scope, _, _guard) = setup().await;
+        let sink = Arc::new(Sink::default());
+        context
+            .capabilities
+            .insert(crate::events::EventSinkBinding(sink.clone()));
+        assert!(matches!(
+            sample(
+                &CancelBeforeDelivery(known),
+                &context,
+                "cancel-before-delivery"
+            )
+            .await,
+            Err(Error::Cancelled)
+        ));
+        let ledger = store.inspect(&scope).await.unwrap().unwrap();
+        assert_eq!(ledger.used.model_calls, 1);
+        assert_eq!(
+            (ledger.used.input_tokens, ledger.used.output_tokens),
+            if known { (17, 9) } else { (100, 50) }
+        );
+        assert_eq!(ledger.reserved, BudgetCost::default());
+        assert_eq!(ledger.active_operations, 0);
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), usize::from(known));
+        if known {
+            assert!(matches!(
+                events.values().next().unwrap(),
+                crate::events::RunEvent::ModelUsage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    ..
+                }
+            ));
+        }
+    }
+    // Closing the fence is atomic with receipt capture. Never revive a
+    // canceled transport or overwrite its settled usage with late evidence.
+    let dispatch = ModelDispatch::default();
+    dispatch.before_send().unwrap();
+    assert_eq!(dispatch.close_attempt().unwrap(), (1, None));
+    dispatch.confirm_completed_response_usage(ConfirmedFailureUsage {
+        input_tokens: 17,
+        output_tokens: 9,
+        physical_requests: 1,
+    });
+    assert_eq!(dispatch.close_attempt().unwrap(), (1, None));
+    assert!(dispatch.before_send().is_err());
+}
+
 #[async_trait::async_trait]
 impl Model for WaitingModel {
     async fn request_bound(
@@ -240,7 +477,7 @@ fn response(output: &str) -> ModelResponse {
     }
 }
 async fn sample(
-    model: &WaitingModel,
+    model: &dyn Model,
     context: &RunContext,
     operation: &str,
 ) -> Result<ModelResponse, Error> {
@@ -690,4 +927,211 @@ async fn changed_model_bounds_replay_and_reconcile_old_dispatched_attempts_only(
         BudgetClaim::Replay(_)
     ));
     assert_eq!(model.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn native_prepared_settlement_recovers_without_reissuing_or_double_charging() {
+    use crate::model::physical::PhysicalObservation;
+    let (context, journal, store, scope, model, _guard) = setup().await;
+    let fingerprint = recovery::fingerprint(&request()).unwrap();
+    let operation = "native-write-ahead";
+    let operation_key = serde_json::to_string(&(operation, 0u32)).unwrap();
+    let reserve = BudgetCost {
+        steps: 1,
+        model_calls: 1,
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    let held = runtime::reserve(
+        &context,
+        &operation_key,
+        &fingerprint,
+        reserve,
+        BudgetActivity::Operation,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(held, runtime::GroupAdmission::Ready(_)));
+    let evidence = AttemptEvidence::new(
+        Some(Arc::new(journal.clone())),
+        &context,
+        operation,
+        &fingerprint,
+        0,
+        0,
+        reserve,
+        false,
+    )
+    .await
+    .unwrap();
+    evidence.note().await.unwrap();
+    let transport = crate::model::ModelDispatch::journaled(evidence.physical_journal().unwrap());
+    let physical = transport
+        .before_physical_send("a".repeat(64), "b".repeat(64))
+        .await
+        .unwrap();
+    physical
+        .observe(PhysicalObservation::Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+        })
+        .await
+        .unwrap();
+    let mut value = serde_json::to_value(CachedModel::Completed {
+        response: response("native recovered"),
+    })
+    .unwrap();
+    value["transport_dispatches"] = json!(1);
+    value["physical_receipts"] =
+        serde_json::to_value(transport.physical_receipts().await.unwrap()).unwrap();
+    evidence
+        .prepare_settlement(BudgetReceipt {
+            used: BudgetCost {
+                steps: 1,
+                model_calls: 1,
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            },
+            value,
+        })
+        .await
+        .unwrap();
+    // Crash BEFORE BudgetStore settlement; the next invocation must replay
+    // the exact native result without opening the model adapter.
+    drop(held);
+    drop(transport);
+    drop(evidence);
+    assert_eq!(
+        sample(&model, &context, operation).await.unwrap().output,
+        "native recovered"
+    );
+    assert_eq!(
+        sample(&model, &context, operation).await.unwrap().output,
+        "native recovered"
+    );
+    let ledger = store.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            ledger.used.model_calls,
+            ledger.used.input_tokens,
+            ledger.used.output_tokens
+        ),
+        (1, 3, 2)
+    );
+    assert_eq!(ledger.reserved, BudgetCost::default());
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    let ticket = journal
+        .evidence_ticket(&context, operation, &fingerprint, 0, 0)
+        .unwrap();
+    let physical = journal.physical_journal(ticket).unwrap();
+    assert!(physical.settlement().await.unwrap().is_none());
+    assert_eq!(physical.receipts().await.unwrap().len(), 1);
+    assert!(
+        physical
+            .claim(2, "c".repeat(64), "d".repeat(64))
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn ambiguous_native_transport_does_not_auto_retry_across_routes() {
+    use crate::model::{ModelDispatch, ModelRequestBound, physical::PhysicalObservation};
+    struct Gateway {
+        route: char,
+        fail: bool,
+        accepted: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Model for Gateway {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let dispatch = context.capabilities.get::<ModelDispatch>().unwrap();
+            let physical = dispatch
+                .before_physical_send(self.route.to_string().repeat(64), "e".repeat(64))
+                .await?;
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                // Provider accepted, but the transport connection disappeared.
+                return Err(Error::ModelFailure(ModelFailure {
+                    category: "transport".into(),
+                    message: "lost answer".into(),
+                    status: None,
+                    retryable: true,
+                    retry_after_ms: None,
+                    code: Some("transport".into()),
+                    details: Value::Null,
+                }));
+            }
+            physical
+                .observe(PhysicalObservation::Usage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                })
+                .await?;
+            Ok(response("new logical work"))
+        }
+    }
+    let (context, journal, store, scope, _, _guard) = setup().await;
+    let a = Gateway {
+        route: 'a',
+        fail: true,
+        accepted: AtomicUsize::new(0),
+    };
+    let b = Gateway {
+        route: 'b',
+        fail: false,
+        accepted: AtomicUsize::new(0),
+    };
+    assert!(
+        matches!(sample_model(&a,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
+        Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_uncertain")
+    );
+    assert!(
+        matches!(sample_model(&b,request(),&context,"uncertain",true, |_|async{Ok(())}).await,
+        Err(Error::GovernancePaused(reason)) if reason["kind"]=="budget_uncertain")
+    );
+    assert_eq!(a.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(b.accepted.load(Ordering::SeqCst), 0);
+    let target = journal.model_targets().await.unwrap().remove(0);
+    let physical = journal
+        .physical_journal(target.ticket.clone())
+        .unwrap()
+        .receipts()
+        .await
+        .unwrap();
+    assert_eq!(physical.len(), 1);
+    assert!(physical[0].observation.is_none());
+    assert_eq!(physical[0].request.route, "a".repeat(64));
+    assert_eq!(
+        sample_model(&b, request(), &context, "fresh", true, |_| async { Ok(()) })
+            .await
+            .unwrap()
+            .output,
+        "new logical work"
+    );
+    assert_eq!(b.accepted.load(Ordering::SeqCst), 1);
+    let summary = store.inspect(&scope).await.unwrap().unwrap();
+    assert_eq!(summary.used.model_calls, 1);
+    assert_eq!(summary.reserved.model_calls, 1);
 }

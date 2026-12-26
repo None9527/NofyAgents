@@ -354,6 +354,11 @@ impl NetworkRuntimeCore {
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("checkpoint revision exhausted"))?;
+        next.state.native_epoch_handoff = crate::context_policy::NativeEpochHandoff::prepare(
+            &cp.state,
+            &record.run_id,
+            &record.composition,
+        )?;
         next.composition = record.composition.clone();
         self.save_checkpoint(tx, key, Some(cp.revision), next).await
     }

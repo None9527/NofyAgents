@@ -1,7 +1,7 @@
 //! Unified in-process safety guard and pure core package for all Rhai engines.
 //!
 //! Enforces:
-//! - A hard compound evaluation memory ceiling (`MAX_EVAL_MEMORY_BYTES` = 16 MiB) across
+//! - A hard compound evaluation memory ceiling (16 MiB by default, separately\n//!   declared and input-scaled for model protocol adapters) across
 //!   both cumulative heap allocations and live variables/containers/call frames.
 //! - Fail-closed accounting for write-locked shared closure captures (`Union::Shared`) and
 //!   large non-refcounted container clones (`Map` keys / nested containers) during `on_var`.
@@ -31,6 +31,8 @@ type ExclusiveRange = std::ops::Range<rhai::INT>;
 type InclusiveRange = std::ops::RangeInclusive<rhai::INT>;
 
 pub const MAX_EVAL_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Larger, explicitly declared protocol-only ceiling; general script guards remain unchanged.
+pub const MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_SINGLE_STRING_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CALL_LEVELS: usize = 32;
 pub const MAX_STRINGS_INTERNED: usize = 1024;
@@ -86,8 +88,15 @@ pub struct MemoryGuard {
 
 impl MemoryGuard {
     pub fn new(limit: usize) -> Arc<Self> {
+        Self::with_bounded_limit(limit.min(MAX_EVAL_MEMORY_BYTES))
+    }
+    /// For model protocol adapters only, with their separately validated ceiling.
+    pub fn for_model_protocol(limit: usize) -> Arc<Self> {
+        Self::with_bounded_limit(limit.min(MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES))
+    }
+    fn with_bounded_limit(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            limit: limit.min(MAX_EVAL_MEMORY_BYTES),
+            limit,
             max_map_key_bytes: AtomicUsize::new(MAX_SINGLE_STRING_BYTES),
             alloc_bytes: AtomicUsize::new(0),
             last_alloc_snapshot: AtomicUsize::new(0),
@@ -145,7 +154,11 @@ impl MemoryGuard {
     pub fn trip(&self) -> Box<EvalAltResult> {
         self.exceeded.store(true, Ordering::Relaxed);
         Box::new(EvalAltResult::ErrorDataTooLarge(
-            MEMORY_LIMIT_LABEL.into(),
+            if self.limit == MAX_EVAL_MEMORY_BYTES {
+                MEMORY_LIMIT_LABEL.into()
+            } else {
+                format!("Evaluation memory limit ({} bytes)", self.limit).into()
+            },
             Position::NONE,
         ))
     }
@@ -242,6 +255,21 @@ fn is_scalar_or_range_variant(value: &Dynamic) -> bool {
 /// Measure full logical byte footprint of a `Dynamic` (strings, blobs, arrays, map keys + values,
 /// curried `FnPtr`s). Fails closed if a `Shared` closure capture is write-locked or if an unknown
 /// heap-owning opaque variant is encountered.
+/// Measure immutable state parked outside a reducer's active scope, so a
+/// caller can reserve its footprint against the same compound memory cap.
+pub fn resident_dynamic_bytes(value: &Dynamic) -> Result<usize, Box<EvalAltResult>> {
+    let mut bytes = 0;
+    measure_dynamic(
+        value,
+        0,
+        &mut bytes,
+        MAX_EVAL_MEMORY_BYTES,
+        MAX_SINGLE_STRING_BYTES,
+    )
+    .map_err(|_| MemoryGuard::new(MAX_EVAL_MEMORY_BYTES).trip())?;
+    Ok(bytes)
+}
+
 fn measure_dynamic(
     value: &Dynamic,
     depth: usize,

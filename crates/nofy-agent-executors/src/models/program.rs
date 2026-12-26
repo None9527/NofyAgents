@@ -1,10 +1,10 @@
-use crate::models::{count_encoded, encoded, failure, invalid};
+use crate::models::{count_encoded, count_encoded_size, encoded, failure, invalid};
 use nofy_agent_runtime::{
     Error, ModelCapabilities,
     model::ModelFailure,
     rhai_guard::{
-        self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES,
-        MemoryGuard,
+        self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES,
+        MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
     },
     system::content_digest,
 };
@@ -58,6 +58,12 @@ pub struct Limits {
     pub max_operations: u64,
     pub max_step_operations: u64,
     pub step_timeout_ms: u64,
+    /// Adapter-declared maximum for request/finish evaluation; small requests still use the base guard.
+    #[serde(skip_serializing_if = "is_default_eval_memory")]
+    pub max_eval_memory_bytes: usize,
+}
+fn is_default_eval_memory(value: &usize) -> bool {
+    *value == MAX_EVAL_MEMORY_BYTES
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -71,10 +77,19 @@ impl Default for Limits {
             max_operations: 10000000,
             max_step_operations: 500000,
             step_timeout_ms: 2000,
+            max_eval_memory_bytes: MAX_EVAL_MEMORY_BYTES,
         }
     }
 }
 impl Limits {
+    /// Actual bounded input size drives only the adapter evaluation resource.
+    /// A generous compound-allocation factor covers canonical/wire trees, function
+    /// frames and guarded transformations without consuming provider context.
+    fn memory_for_input(&self, bytes: usize) -> usize {
+        MAX_EVAL_MEMORY_BYTES
+            .max(bytes.saturating_mul(64))
+            .min(self.max_eval_memory_bytes)
+    }
     fn validate(&self) -> Result<(), Error> {
         if !(1..=8).contains(&self.max_requests)
             || !(1..=1000000).contains(&self.max_frames)
@@ -89,6 +104,8 @@ impl Limits {
             || !(1..=100000000).contains(&self.max_operations)
             || !(1..=10000000).contains(&self.max_step_operations)
             || !(1..=10000).contains(&self.step_timeout_ms)
+            || !(MAX_EVAL_MEMORY_BYTES..=MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES)
+                .contains(&self.max_eval_memory_bytes)
         {
             return Err(invalid("invalid model protocol execution limits"));
         }
@@ -100,11 +117,30 @@ impl Limits {
 pub struct Protocol {
     pub source: String,
     pub capabilities: ModelCapabilities,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_epoch: bool,
+    /// Opt-in lossless ordered, independent message projection. Admission and\n    /// exchange state receive only a settings/tools/append-only message shell;\n    /// the driver retains and renders the full immutable canonical prefix.\n    /// Opted-in history validation must be independently batch-validatable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_message_projection: bool,
+    /// Explicit protocol-owned immutable fields, invisible during SSE event
+    /// reduction and restored exactly once at finish. Empty preserves legacy
+    /// semantics and source identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_retained_keys: Vec<String>,
     #[serde(default)]
     pub limits: Limits,
 }
 
 fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> Engine {
+    engine_with_resident(limits, spent, cancel, 0, MAX_EVAL_MEMORY_BYTES)
+}
+fn engine_with_resident(
+    limits: &Limits,
+    spent: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    resident: usize,
+    memory_budget: usize,
+) -> Engine {
     // Raw engine + shared pure core whitelist (excludes sleep & ambient wall clock).
     let mut engine = Engine::new_raw();
     rhai_guard::register_pure_core(&mut engine);
@@ -116,7 +152,7 @@ fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> 
         .set_max_variables(256)
         .set_max_functions(128)
         .set_max_modules(0);
-    let guard = MemoryGuard::new(MAX_EVAL_MEMORY_BYTES);
+    let guard = MemoryGuard::for_model_protocol(memory_budget.saturating_sub(resident));
     rhai_guard::install(
         &mut engine,
         limits.max_state_bytes,
@@ -312,14 +348,32 @@ impl Protocol {
     #[cfg(test)]
     fn pure(&self, input: Value) -> Result<Value, Error> {
         let ast = self.compile()?;
-        let engine = engine(&self.limits, Arc::default(), CancellationToken::new());
-        evaluate(&engine, &ast, input, self.limits.max_input_bytes)
+        let input_bytes = count_encoded_size(&input, self.limits.max_input_bytes)?;
+        let budget = self.limits.memory_for_input(input_bytes);
+        let engine = engine_with_resident(
+            &self.limits,
+            Arc::default(),
+            CancellationToken::new(),
+            0,
+            budget,
+        );
+        evaluate(&engine, &ast, input, self.limits.max_input_bytes, budget)
     }
     pub fn validate(&self) -> Result<(), Error> {
         self.compile().map(|_| ())
     }
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.limits.validate()?;
+        let unique = self
+            .stream_retained_keys
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        if unique.len() != self.stream_retained_keys.len()
+            || unique.len() > 16
+            || unique.iter().any(|key| key.is_empty() || key.len() > 128)
+        {
+            return Err(invalid("invalid retained stream state keys"));
+        }
         if self.source.trim().is_empty() || self.source.len() > 65536 {
             return Err(invalid("protocol source requires 1..=65536 bytes"));
         }
@@ -371,7 +425,7 @@ fn typed_failure(value: Value) -> Result<Error, Error> {
     Ok(failure.into())
 }
 
-fn map_eval_error(error: &rhai::EvalAltResult, phase: &str) -> Error {
+fn map_eval_error(error: &rhai::EvalAltResult, phase: &str, memory_budget: usize) -> Error {
     let mut root = error;
     while let rhai::EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
     | rhai::EvalAltResult::ErrorInModule(_, inner, _) = root
@@ -395,12 +449,12 @@ fn map_eval_error(error: &rhai::EvalAltResult, phase: &str) -> Error {
             .into(),
             Terminal::MemoryLimit => ModelFailure {
                 category: "model_protocol".into(),
-                message: "model protocol evaluation exceeded 16 MiB memory limit".into(),
+                message: format!("model protocol evaluation exceeded {} MiB memory limit", memory_budget.div_ceil(1024*1024)),
                 status: None,
                 retryable: false,
                 retry_after_ms: None,
                 code: Some("memory_limit".into()),
-                details: serde_json::json!({"phase": phase}),
+                details: serde_json::json!({"phase": phase,"memory_budget_bytes":memory_budget}),
             }
             .into(),
             Terminal::OperationLimit => ModelFailure {
@@ -418,7 +472,10 @@ fn map_eval_error(error: &rhai::EvalAltResult, phase: &str) -> Error {
     if matches!(root, rhai::EvalAltResult::ErrorDataTooLarge(..)) {
         return ModelFailure {
             category: "model_protocol".into(),
-            message: "model protocol evaluation exceeded 16 MiB memory limit".into(),
+            message: format!(
+                "model protocol evaluation exceeded {} MiB memory limit",
+                memory_budget.div_ceil(1024 * 1024)
+            ),
             status: None,
             retryable: false,
             retry_after_ms: None,
@@ -456,8 +513,13 @@ fn map_json_error(error: &rhai::EvalAltResult, fallback: &str) -> Error {
     }
 }
 
-fn evaluate(engine: &Engine, ast: &rhai::AST, input: Value, cap: usize) -> Result<Value, Error> {
-    count_encoded(&input, cap)?;
+fn evaluate(
+    engine: &Engine,
+    ast: &rhai::AST,
+    input: Value,
+    cap: usize,
+    memory_budget: usize,
+) -> Result<Value, Error> {
     let phase = input
         .get("phase")
         .and_then(Value::as_str)
@@ -471,7 +533,7 @@ fn evaluate(engine: &Engine, ast: &rhai::AST, input: Value, cap: usize) -> Resul
     scope.push_dynamic("args", dynamic);
     let output = engine
         .eval_ast_with_scope::<Dynamic>(&mut scope, ast)
-        .map_err(|error| map_eval_error(&error, &phase))?;
+        .map_err(|error| map_eval_error(&error, &phase, memory_budget))?;
     let value = crate::models::json::value(&output, cap)
         .map_err(|error| map_json_error(&error, "output"))?;
     if let Some(object) = value.as_object()
@@ -481,6 +543,14 @@ fn evaluate(engine: &Engine, ast: &rhai::AST, input: Value, cap: usize) -> Resul
         return Err(typed_failure(failure.clone())?);
     }
     Ok(value)
+}
+
+pub(crate) struct ResidentStreamState {
+    active: Dynamic,
+    retained: rhai::Map,
+    active_cap: usize,
+    retained_nodes: usize,
+    retained_memory_bytes: usize,
 }
 
 pub(crate) struct Compiled {
@@ -508,30 +578,84 @@ impl Compiled {
             return Err(failure("evaluation_limits"));
         }
         let spent = Arc::new(AtomicU64::new(spent));
-        let engine = engine(&self.program.limits, spent.clone(), cancel);
-        let value = evaluate(&engine, &self.ast, input, cap)?;
+        let input_bytes = count_encoded_size(&input, cap)?;
+        let budget = self.program.limits.memory_for_input(input_bytes);
+        let engine = engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
+        let value = evaluate(&engine, &self.ast, input, cap, budget)?;
         Ok(crate::models::execution::Evaluation {
             value,
             spent: spent.load(Ordering::Relaxed),
         })
     }
-    pub(crate) fn begin_stream(&self, state: Value, cap: usize) -> Result<Dynamic, Error> {
+    pub(crate) fn begin_stream(
+        &self,
+        mut state: Value,
+        cap: usize,
+    ) -> Result<ResidentStreamState, Error> {
         if cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
         let state_cap = self.program.limits.max_state_bytes.min(cap);
         count_encoded(&state, state_cap)?;
-        crate::models::json::dynamic(&state, state_cap)
-            .map_err(|error| map_json_error(&error, "input"))
+        let mut retained = serde_json::Map::new();
+        if !self.program.stream_retained_keys.is_empty() {
+            let active = state
+                .as_object_mut()
+                .ok_or_else(|| failure("retained_stream_state"))?;
+            for key in &self.program.stream_retained_keys {
+                let value = active
+                    .remove(key)
+                    .ok_or_else(|| failure("retained_stream_state"))?;
+                retained.insert(key.clone(), value);
+            }
+        }
+        // Reserve the bytes for immutable fields throughout the entire stream.
+        // Retained data cannot be read or modified by the reducer and never
+        // becomes part of the repeated Rhai scope/clone/memory-budget walk.
+        let retained = Value::Object(retained);
+        let reserved = if self.program.stream_retained_keys.is_empty() {
+            0
+        } else {
+            encoded(&retained, state_cap)?.len()
+        };
+        let active_cap = state_cap
+            .checked_sub(reserved)
+            .filter(|cap| *cap >= 2)
+            .ok_or_else(|| failure("json_byte_limit"))?;
+        let active = crate::models::json::dynamic(&state, active_cap)
+            .map_err(|error| map_json_error(&error, "input"))?;
+        // Validate the detached subtree with the same node/type/depth
+        // constraints before it can remain resident.
+        let retained = crate::models::json::dynamic(&retained, state_cap)
+            .map_err(|error| map_json_error(&error, "input"))?;
+        let retained_nodes =
+            crate::models::json::check_dynamic_budget_reserving(&retained, state_cap, 0)
+                .map_err(|error| map_json_error(&error, "input"))?
+                .saturating_sub(1); // separate map root is rejoined, not an extra node
+        crate::models::json::check_dynamic_budget_reserving(&active, active_cap, retained_nodes)
+            .map_err(|error| map_json_error(&error, "input"))?;
+        let retained_memory_bytes = if self.program.stream_retained_keys.is_empty() {
+            0
+        } else {
+            rhai_guard::resident_dynamic_bytes(&retained)
+                .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?
+        };
+        Ok(ResidentStreamState {
+            active,
+            retained: retained.cast::<rhai::Map>(),
+            active_cap,
+            retained_nodes,
+            retained_memory_bytes,
+        })
     }
     pub(crate) fn push_event(
         &self,
-        state: Dynamic,
+        state: ResidentStreamState,
         frame: Value,
         spent: u64,
         cap: usize,
         cancel: CancellationToken,
-    ) -> Result<(Dynamic, crate::models::execution::Evaluation), Error> {
+    ) -> Result<(ResidentStreamState, crate::models::execution::Evaluation), Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -544,15 +668,28 @@ impl Compiled {
             .map_err(|error| map_json_error(&error, "input"))?;
         let mut args = rhai::Map::new();
         args.insert("phase".into(), Dynamic::from("event"));
-        args.insert("state".into(), state);
+        let ResidentStreamState {
+            active,
+            retained,
+            active_cap,
+            retained_nodes,
+            retained_memory_bytes,
+        } = state;
+        args.insert("state".into(), active);
         args.insert("frame".into(), frame_dynamic);
         let spent = Arc::new(AtomicU64::new(spent));
-        let engine = engine(&self.program.limits, spent.clone(), cancel);
+        let engine = engine_with_resident(
+            &self.program.limits,
+            spent.clone(),
+            cancel,
+            retained_memory_bytes,
+            MAX_EVAL_MEMORY_BYTES,
+        );
         let mut scope = rhai::Scope::new();
         scope.push_dynamic("args", Dynamic::from_map(args));
         let output = engine
             .eval_ast_with_scope::<Dynamic>(&mut scope, &self.ast)
-            .map_err(|error| map_eval_error(&error, "event"))?;
+            .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?;
         let mut map = output
             .try_cast::<rhai::Map>()
             .ok_or_else(|| failure("event_contract"))?;
@@ -583,10 +720,26 @@ impl Compiled {
         if !deltas.is_array() {
             return Err(failure("event_contract"));
         }
-        crate::models::json::check_dynamic_budget(&new_state, self.program.limits.max_state_bytes)
+        if !retained.is_empty() {
+            let active = new_state
+                .read_lock::<rhai::Map>()
+                .ok_or_else(|| failure("retained_stream_state"))?;
+            if retained.keys().any(|key| active.contains_key(key.as_str()))
+                || active.len().saturating_add(retained.len()) > MAX_MAP_SIZE
+            {
+                return Err(failure("retained_stream_state"));
+            }
+        }
+        crate::models::json::check_dynamic_budget_reserving(&new_state, active_cap, retained_nodes)
             .map_err(|error| map_json_error(&error, "output"))?;
         Ok((
-            new_state,
+            ResidentStreamState {
+                active: new_state,
+                retained,
+                active_cap,
+                retained_nodes,
+                retained_memory_bytes,
+            },
             crate::models::execution::Evaluation {
                 value: serde_json::json!({"deltas": deltas, "finished": finished}),
                 spent: spent.load(Ordering::Relaxed),
@@ -595,7 +748,7 @@ impl Compiled {
     }
     pub(crate) fn finish_stream(
         &self,
-        state: Dynamic,
+        state: ResidentStreamState,
         spent: u64,
         cap: usize,
         cancel: CancellationToken,
@@ -606,16 +759,39 @@ impl Compiled {
         if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
+        let ResidentStreamState {
+            active, retained, ..
+        } = state;
+        let state = if retained.is_empty() {
+            active
+        } else {
+            let mut map = active
+                .try_cast::<rhai::Map>()
+                .ok_or_else(|| failure("retained_stream_state"))?;
+            for (key, value) in retained {
+                if map.insert(key, value).is_some() {
+                    return Err(failure("retained_stream_state"));
+                }
+            }
+            Dynamic::from_map(map)
+        };
+        // The recombined tree remains inside the original final-state limit;
+        // retained data cannot bypass the final evaluator's ordinary guard.
+        crate::models::json::check_dynamic_budget(&state, self.program.limits.max_state_bytes)
+            .map_err(|error| map_json_error(&error, "output"))?;
+        let resident = rhai_guard::resident_dynamic_bytes(&state)
+            .map_err(|error| map_eval_error(&error, "finish", MAX_EVAL_MEMORY_BYTES))?;
+        let budget = self.program.limits.memory_for_input(resident);
         let mut args = rhai::Map::new();
         args.insert("phase".into(), Dynamic::from("finish"));
         args.insert("state".into(), state);
         let spent = Arc::new(AtomicU64::new(spent));
-        let engine = engine(&self.program.limits, spent.clone(), cancel);
+        let engine = engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
         let mut scope = rhai::Scope::new();
         scope.push_dynamic("args", Dynamic::from_map(args));
         let output = engine
             .eval_ast_with_scope::<Dynamic>(&mut scope, &self.ast)
-            .map_err(|error| map_eval_error(&error, "finish"))?;
+            .map_err(|error| map_eval_error(&error, "finish", budget))?;
         let value = crate::models::json::value(&output, cap)
             .map_err(|error| map_json_error(&error, "output"))?;
         if let Some(object) = value.as_object()
@@ -635,6 +811,230 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};
+
+    #[test]
+    fn chat_request_uses_bounded_input_scaled_protocol_memory_and_preserves_wire() {
+        let common = include_str!("../../../../modules/models/chat-completions/common.rhai");
+        let chat =
+            include_str!("../../../../modules/models/chat-completions/chat_completions.rhai");
+        let make = |chat: &str, budget: usize| Protocol {
+            source: format!("{common}\n{chat}"),
+            capabilities: Default::default(),
+            native_epoch: true,
+            request_message_projection: budget > MAX_EVAL_MEMORY_BYTES,
+            stream_retained_keys: vec!["request".into(), "trail".into()],
+            limits: Limits {
+                max_requests: 8,
+                max_eval_memory_bytes: budget,
+                ..Default::default()
+            },
+        };
+        let new = make(chat, MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES);
+        let render = |protocol: &Protocol, mut input: Value| -> Result<Value, Error> {
+            let original = if protocol.request_message_projection {
+                input["request_message_projection"] = json!(true);
+                std::mem::replace(&mut input["request"]["messages"], json!([]))
+            } else {
+                json!([])
+            };
+            let mut exchange = protocol.pure(input)?;
+            if let Some(suffix) = exchange.as_object_mut().unwrap().remove("project_messages") {
+                let mut wire = Vec::new();
+                for list in [&original, &suffix] {
+                    for batch in list.as_array().unwrap().chunks(32) {
+                        let projected =
+                            protocol.pure(json!({"phase":"request_messages","messages":batch}))?;
+                        wire.extend(projected.as_array().unwrap().iter().cloned());
+                    }
+                }
+                exchange["body"]["messages"] = json!(wire);
+            }
+            Ok(exchange)
+        };
+
+        assert_eq!(new.limits.memory_for_input(128), MAX_EVAL_MEMORY_BYTES);
+        assert_eq!(
+            new.limits.memory_for_input(usize::MAX),
+            MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES
+        );
+        let mut messages = vec![json!({"role":"system","content":"system"})];
+        for i in 0..138 {
+            let id = format!("call-{i}");
+            messages.push(json!({"role":"user","content":format!("source {i}")}));
+            messages.push(json!({"role":"opaque","provider":"openai.chat_completions/v1","value":{"role":"assistant","content":"","reasoning_content":"native protocol detail ".repeat(180),"tool_calls":[{"id":id,"type":"function","function":{"name":"read","arguments":"{}"}}]}}));
+            messages.push(json!({"role":"tool","call_id":id,"content":{"tool_id":"read","value":{"internal":"hidden business"},"model_output":[{"type":"text","text":"source record ".repeat(120)}]},"is_error":false}));
+            messages.push(json!({"role":"opaque","provider":"openai.chat_completions/v1","value":{"role":"assistant","content":format!("verified {i}"),"reasoning_content":"completed task ".repeat(40)}}));
+        }
+        let req = json!({"messages":messages,"tools":[],"settings":{"max_output_tokens":12288}});
+        let input = json!({"phase":"request","model":"test","request":req,"admission":{"max_requests":1,"max_output_tokens":12288}});
+        let result = render(&new, input.clone())
+            .expect("large canonical chat must render under bounded adapter allocation");
+        assert_eq!(result["state"]["request"]["messages"], json!([]));
+        assert_eq!(
+            result["state"]["request"]["settings"],
+            input["request"]["settings"]
+        );
+        let wire = result["body"]["messages"].as_array().unwrap();
+        assert_eq!(wire.len(), 553);
+        assert_eq!(
+            wire[2]["reasoning_content"],
+            messages[2]["value"]["reasoning_content"]
+        );
+        assert!(
+            !serde_json::to_string(&wire[3])
+                .unwrap()
+                .contains("hidden business")
+        );
+        // Optional exact real failed synthetic fixture. No provider calls, no
+        // private trace included in the repository.
+        if let Ok(path) = std::env::var("NOFY_PROTOCOL_REQUEST_FIXTURE") {
+            let req: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let input = json!({"phase":"request","model":"test","request":req,"admission":{"max_requests":8,"max_output_tokens":12288}});
+            let real = render(&new, input.clone()).expect("exact previously rejected request");
+            assert_eq!(real["state"]["request"]["messages"], json!([]));
+            assert_eq!(
+                real["state"]["request"]["settings"],
+                input["request"]["settings"]
+            );
+            assert_eq!(
+                real["body"]["messages"].as_array().unwrap().len(),
+                req["messages"].as_array().unwrap().len()
+            );
+            if let Ok(old_path) = std::env::var("NOFY_PROTOCOL_OLD_CHAT_SOURCE") {
+                let old = std::fs::read_to_string(old_path).unwrap();
+                let prior = make(&old, MAX_EVAL_MEMORY_BYTES);
+                let old_error = prior
+                    .pure(input.clone())
+                    .expect_err("old protocol memory rejection must reproduce offline");
+                assert!(
+                    matches!(old_error,Error::ModelFailure(ref f) if f.code.as_deref()==Some("memory_limit"))
+                );
+                let mut small = input.clone();
+                small["request"]["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .truncate(12);
+                let mut reference = prior.pure(small.clone()).unwrap();
+                reference["state"]["request"]["messages"] = json!([]);
+                let mut candidate = render(&new, small).unwrap();
+                candidate["state"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("deferred_messages");
+                assert!(
+                    reference == candidate,
+                    "small-request wire and append-only state semantics unchanged"
+                );
+                // Compare every element of the actual request against the old
+                // formatter on small independent slices. Its monolithic whole
+                // request already reproduced the memory rejection above.
+                let mut reference_wire = Vec::new();
+                let mut reference_body = None;
+                for batch in req["messages"].as_array().unwrap().chunks(16) {
+                    let mut slice = input.clone();
+                    slice["request"]["messages"] = json!(batch);
+                    let mut reference = prior.pure(slice).expect("offline reference slice");
+                    let wire = reference["body"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("messages")
+                        .unwrap();
+                    reference_wire.extend(wire.as_array().unwrap().iter().cloned());
+                    reference_body = Some(reference["body"].clone());
+                }
+                let mut reference = reference_body.unwrap();
+                reference["messages"] = json!(reference_wire);
+                assert!(
+                    reference == real["body"],
+                    "lossless exact large wire parity"
+                );
+            }
+            eprintln!(
+                "exact long request offline rendered, {} input bytes, {} messages",
+                serde_json::to_vec(&req).unwrap().len(),
+                req["messages"].as_array().unwrap().len()
+            );
+        }
+    }
+    #[test]
+    fn retained_stream_fields_are_isolated_restored_and_fenced() {
+        let token = CancellationToken::new();
+        let make = |event: &str| {
+            Compiled::new(Arc::new(Protocol {
+                source: format!(
+                    r#"switch args.phase {{
+                    "event" => {{ let state = args.state; {event} }},
+                    "finish" => #{{retained:args.state.request, count:args.state.count}},
+                    _ => ()
+                }}"#
+                ),
+                capabilities: Default::default(),
+                native_epoch: false,
+                request_message_projection: false,
+                stream_retained_keys: vec!["request".into()],
+                limits: Default::default(),
+            }))
+            .unwrap()
+        };
+        let good = make(
+            r#"if state.request != () { throw "retained context was visible"; }
+            state.count += 1;
+            #{state:state,deltas:[],finished:false}"#,
+        );
+        let raw = json!({"request":{"messages":["original","second"]},"count":0});
+        let mut state = good.begin_stream(raw.clone(), 1 << 20).unwrap();
+        let mut spent = 0;
+        for _ in 0..10 {
+            let (next, result) = good
+                .push_event(state, json!({}), spent, 1 << 20, token.clone())
+                .unwrap();
+            state = next;
+            spent = result.spent;
+        }
+        let result = good
+            .finish_stream(state, spent, 1 << 20, token.clone())
+            .unwrap();
+        assert_eq!(result.value, json!({"retained":raw["request"],"count":10}));
+        assert!(good.begin_stream(json!({"count":0}), 1 << 20).is_err());
+        let collision = make(
+            r#"state.request = #{injected:true};
+            #{state:state,deltas:[],finished:false}"#,
+        );
+        let state = collision.begin_stream(raw, 1 << 20).unwrap();
+        assert!(
+            collision
+                .push_event(state, json!({}), 0, 1 << 20, token.clone())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retained_stream_state_cannot_evade_total_byte_limit() {
+        let protocol = Protocol {
+            source: format!(
+                r#"let state=args.state; state.data = "{}";
+            #{{state:state,deltas:[],finished:false}}"#,
+                "b".repeat(400)
+            ),
+            capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec!["request".into()],
+            limits: Limits {
+                max_state_bytes: 1024,
+                ..Default::default()
+            },
+        };
+        let compiled = Compiled::new(Arc::new(protocol)).unwrap();
+        let state = compiled
+            .begin_stream(json!({"request":"a".repeat(800),"data":""}), 1024)
+            .unwrap();
+        assert!(
+            compiled
+                .push_event(state, json!({}), 0, 1024, CancellationToken::new())
+                .is_err()
+        );
+    }
 
     #[test]
     fn protocol_failure_cannot_claim_reserved_adapter_usage() {
@@ -658,6 +1058,9 @@ mod tests {
             source: "#{value: args.value, parsed: json_parse(args.text), encoded: json_stringify(args.value)}"
                 .into(),
             capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec![],
             limits: Default::default(),
         };
         let result = protocol
@@ -683,6 +1086,9 @@ mod tests {
             let protocol = Protocol {
                 source: expr.into(),
                 capabilities: Default::default(),
+                native_epoch: false,
+                request_message_projection: false,
+                stream_retained_keys: vec![],
                 limits: Default::default(),
             };
             assert!(
@@ -693,6 +1099,9 @@ mod tests {
         let cached = Protocol {
             source: "#{ok: args.n + 1}".into(),
             capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec![],
             limits: Default::default(),
         };
         let first = cached.compile().unwrap();
@@ -705,6 +1114,9 @@ mod tests {
         let protocol = Arc::new(Protocol {
             source: "#{value: args.value}".into(),
             capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 200,
                 ..Default::default()
@@ -739,6 +1151,9 @@ mod tests {
         let protocol = Protocol {
             source: "let x = 1 / 0; false".into(),
             capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec![],
             limits: Default::default(),
         };
         protocol.validate().unwrap();
@@ -769,6 +1184,9 @@ mod tests {
         let timeout_protocol = Protocol {
             source: "try { loop {} } catch (e) { true }".into(),
             capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 100_000_000,
                 max_step_operations: 10_000_000,
@@ -818,6 +1236,9 @@ mod tests {
             let protocol = Protocol {
                 source: source.into(),
                 capabilities: Default::default(),
+                native_epoch: false,
+                request_message_projection: false,
+                stream_retained_keys: vec![],
                 limits: Limits {
                     max_state_bytes: 16 * 1024 * 1024,
                     max_operations: 100_000_000,

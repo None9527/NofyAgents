@@ -112,6 +112,16 @@ pub(crate) fn inherited_scope(
         }
         scan.check()?;
     }
+    // An opaque auxiliary identity can be resolved during validation by
+    // certifying its supervised owner. That certification populates the scan
+    // with the owner's known composition; subsequent companion checkpoints
+    // in the very same transaction then expose its declarations. Retain the
+    // actual inherited closure rather than an empty placeholder in that case.
+    // This is still the exact fenced, already admitted owner, not a permit for
+    // an unrelated declaration or a new execution.
+    if parent.is_none() && scan.coverage.opaque_compositions != 0 {
+        parent = Some(owner_declarations(tx, owner)?);
+    }
     // Only opaque auxiliary state under an already committed supervised root
     // remains. It cannot introduce modules beyond that root's frozen closure.
     Ok(Some(parent.unwrap_or_default()))

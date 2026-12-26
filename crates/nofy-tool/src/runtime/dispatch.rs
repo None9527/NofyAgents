@@ -12,6 +12,12 @@ use super::tool::{ToolStream, ToolStreamItem, TypedToolOutput};
 /// Object-safe dispatch contract implemented by tool routers and adapters.
 #[async_trait]
 pub trait ToolDispatch: Send + Sync {
+    /// Pure dynamic advertisement within the current model-call scope. This
+    /// is presentation only; it never grants invocation authority.
+    fn should_advertise(&self, _context: &super::context::TypedExtensions) -> bool {
+        true
+    }
+
     /// Resolve the advertised or selected call schema within the admitted capabilities.
     fn scoped_parameters(
         &self,
@@ -26,8 +32,33 @@ pub trait ToolDispatch: Send + Sync {
         ApprovalEffect::Unknown
     }
 
+    /// Opt-in final-result capability. Only a pinned, read-only dispatcher
+    /// may certify this contract. Successful calls must already satisfy its
+    /// deterministic applicability/result verifier; a failed verifier returns
+    /// a normal tool error. The runtime independently validates the schema.
+    /// This is declaration metadata, never a flag supplied by tool output.
+    fn direct_result_contract(&self) -> Option<DirectResultContract> {
+        None
+    }
+
+    /// A pinned pure dispatcher may certify that a particular failure depends
+    /// only on the admitted arguments and this immutable implementation.
+    /// Deterministic negative evidence may avoid redundant execution of the
+    /// same input during the current task. Transient, permission, external
+    /// state, and unknown-effect failures must never opt in.
+    fn deterministic_input_failure(&self, _error: &ToolError) -> bool {
+        false
+    }
+
     /// Whether this dispatch target supports durable invocation recovery.
     fn is_resumable(&self) -> bool {
+        false
+    }
+
+    /// Explicitly certify that this returned error is a terminal outcome
+    /// of the original invocation, not an unresolved controller or effect.
+    /// Resumable tools default to preserving all errors for recovery.
+    fn definitive_error(&self, _error: &ToolError) -> bool {
         false
     }
 
@@ -77,6 +108,13 @@ pub trait ToolDispatch: Send + Sync {
             "dispatch stream ended without a terminal item",
         ))
     }
+}
+
+/// Immutable contract for a model-selected final JSON result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectResultContract {
+    pub identity: String,
+    pub output_schema: Value,
 }
 
 /// Side-effect classification exposed to runtime approval policies.

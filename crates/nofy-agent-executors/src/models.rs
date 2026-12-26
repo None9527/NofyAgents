@@ -83,6 +83,10 @@ fn encoded(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Error
 
 /// Validate the serialized JSON byte size without allocating an output buffer.
 fn count_encoded(value: &impl serde::Serialize, limit: usize) -> Result<(), Error> {
+    count_encoded_size(value, limit).map(|_| ())
+}
+
+fn count_encoded_size(value: &impl serde::Serialize, limit: usize) -> Result<usize, Error> {
     struct Counter {
         bytes: usize,
         limit: usize,
@@ -101,5 +105,5 @@ fn count_encoded(value: &impl serde::Serialize, limit: usize) -> Result<(), Erro
     }
     let mut writer = Counter { bytes: 0, limit };
     serde_json::to_writer(&mut writer, value).map_err(|_| failure("json_byte_limit"))?;
-    Ok(())
+    Ok(writer.bytes)
 }

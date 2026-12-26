@@ -289,12 +289,17 @@ impl Binding {
             .capabilities
             .validate_settings(&request.settings)?;
         count_encoded(request, self.program.limits.max_input_bytes)?;
+        let admission_request = if self.program.request_message_projection {
+            serde_json::json!({"messages":[],"tools":request.tools,"settings":request.settings})
+        } else {
+            serde_json::to_value(request).map_err(|_| failure("admission_contract"))?
+        };
         let value = self
             .pure(
                 serde_json::json!({
                     "phase": "admit",
                     "model": model,
-                    "request": request,
+                    "request": admission_request,
                     "max_requests": self.program.limits.max_requests,
                     "endpoint_limits": endpoint
                 }),
@@ -314,20 +319,75 @@ impl Binding {
         Ok(admission)
     }
 
+    pub(crate) async fn native_epoch_view(
+        &self,
+        exchange: &nofy_agent_runtime::model::native_epoch::ClosedNativeExchange,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, Error> {
+        if !self.program.native_epoch {
+            return Ok(None);
+        }
+        // Only the protocol-specific native response and normalized call IDs
+        // are needed to prove continuation safety; no raw local tool values.
+        let value = self
+            .pure(
+                serde_json::json!({
+                    "phase":"native_epoch","native_messages":exchange.native_messages,
+                    "local_call_ids":exchange.local_call_ids,"stop_reason":exchange.stop_reason
+                }),
+                cancel,
+            )
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct View {
+            assistant_text: String,
+        }
+        let view: View = serde_json::from_value(value)
+            .map_err(|_| crate::models::invalid("invalid native epoch certificate view"))?;
+        Ok(Some(view.assistant_text))
+    }
+
     pub(crate) async fn history(
         &self,
         messages: &[nofy_agent_runtime::Message],
     ) -> Result<(), Error> {
-        let value = self
-            .pure(
-                serde_json::json!({"phase": "history", "messages": messages}),
-                CancellationToken::new(),
-            )
-            .await?;
-        if value != Value::Bool(true) {
-            return Err(crate::models::invalid(
-                "model protocol rejected retained history",
-            ));
+        count_encoded(&messages, self.program.limits.max_input_bytes)?;
+        let chunk_size = if self.program.request_message_projection {
+            32
+        } else {
+            messages.len().max(1)
+        };
+        // Opt-in protocol promises independent message validation; no native
+        // data is lost, and non-opt-in history semantics are unchanged.
+        if messages.is_empty() {
+            let value = self
+                .pure(
+                    serde_json::json!({"phase":"history","messages":[]}),
+                    CancellationToken::new(),
+                )
+                .await?;
+            if value != Value::Bool(true) {
+                return Err(crate::models::invalid(
+                    "model protocol rejected retained history",
+                ));
+            }
+        }
+        for chunk in messages.chunks(chunk_size) {
+            let value = self
+                .pure(
+                    serde_json::json!({"phase":"history","messages":chunk}),
+                    CancellationToken::new(),
+                )
+                .await?;
+            if value != Value::Bool(true) {
+                return Err(crate::models::invalid(
+                    "model protocol rejected retained history",
+                ));
+            }
         }
         Ok(())
     }

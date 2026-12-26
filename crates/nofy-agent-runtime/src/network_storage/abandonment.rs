@@ -147,7 +147,10 @@ impl NetworkRuntimeCore {
             .map_err(db_error)?;
         let checkpoint = if let Some(row) = row {
             let payload: String = row.try_get("payload").map_err(db_error)?;
-            let cp: Checkpoint = decode(&payload)?;
+            let cp = self
+                .load_checkpoint(tx, proof.key(), true)
+                .await?
+                .ok_or_else(|| invalid("abandonment checkpoint disappeared"))?;
             let rev: i64 = row.try_get("revision").map_err(db_error)?;
             if row.try_get::<String, _>("original_key").map_err(db_error)? != proof.key()
                 || cp.version != 1

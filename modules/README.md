@@ -4,7 +4,7 @@
 
 The repository contains 16 independently versioned packages:
 
-- Foundation (7): context compaction (`context-compaction@0.2.2`), bounded skill task, plan, collaboration, Human question, execution escalation and resilience.
+- Foundation (7): context compaction (`context-compaction@0.3.5`), bounded skill task, plan, collaboration, Human question, execution escalation and resilience.
 - Main-agent (3): inherited root guardrails/shared budget, bounded delegate, declaration-driven assembly.
 - Model (4): frozen Chat Completions (`model-chat-completions@0.1.0`), OpenAI Responses (`model-responses@0.1.0`), Anthropic Messages (`model-messages@0.1.0`) protocols with explicitly configured connection/model, and declarative multi-model supply (`model-supply@0.1.0`) providing ordered failover, role/predicate routing, and optional image/context overflow fallbacks.
 - Workspace (2): bounded workspace file tools/rules/cwd (`workspace-files@0.2.1`) and confined command execution (`workspace-command@0.1.0`, backed by unified `resource.process_sandbox` and `tool.process`).

@@ -123,7 +123,7 @@ async fn guarded_program_admission_rolls_back_and_preserves_effects_and_state_on
     store.release(&arbitrary).await.unwrap();
     assert!(store.load("forged-owner").await.unwrap().is_none());
     let owner = store
-        .acquire(key, "owner", Duration::from_secs(30))
+        .acquire(key.clone(), "owner", Duration::from_secs(30))
         .await
         .unwrap();
     policy.0.deny_entry.store(true, Ordering::SeqCst);
@@ -162,6 +162,33 @@ async fn guarded_program_admission_rolls_back_and_preserves_effects_and_state_on
         )
         .await
         .unwrap();
+    // One root context-compaction commit can create multiple immutable
+    // companion archives of its exact admitted composition simultaneously.
+    // The first owner certification must not make the second look like a
+    // new declaration requiring a maintenance-blocked commit permit.
+    let composition = store.load(&key).await.unwrap().unwrap().composition;
+    store
+        .transaction_scoped(Some(owner.clone()), move |tx| {
+            let payload = serde_json::to_string(&Checkpoint {
+                version: 1,
+                revision: 1,
+                composition,
+                state: Default::default(),
+            })
+            .map_err(db_error)?;
+            for key in ["archive-companion-one", "archive-companion-two"] {
+                tx.execute(
+                    "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2)",
+                    rusqlite::params![key, payload],
+                )
+                .map_err(db_error)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store.load("archive-companion-one").await.unwrap().is_some());
+    assert!(store.load("archive-companion-two").await.unwrap().is_some());
     assert_eq!(policy.0.validations.lock().unwrap().len(), before_inherited);
     store.release(&owner).await.unwrap();
     let retained = inventory(&store).await.unwrap();

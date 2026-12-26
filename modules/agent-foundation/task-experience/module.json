@@ -1,0 +1,31 @@
+{
+  "format": "nofy.module-package/v1",
+  "name": "task-experience",
+  "version": "0.1.0",
+  "description": "Task-local checkpointed execution evidence and conditional model-proposed working lessons, without external memory writes.",
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "inputs": {},
+  "modules": [
+    {
+      "reference": {
+        "$module": "binding"
+      },
+      "factory": "binding.task_evidence",
+      "config": {}
+    },
+    {
+      "reference": {
+        "$module": "tools"
+      },
+      "factory": "tool.task_experience",
+      "config": {}
+    }
+  ],
+  "exports": {
+    "binding": "binding",
+    "tools": "tools"
+  }
+}

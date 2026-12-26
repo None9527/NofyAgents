@@ -107,7 +107,7 @@ fn source_proof(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
-    let cp: crate::Checkpoint = serde_json::from_str(&payload).map_err(db_error)?;
+    let cp = crate::durable::decode_checkpoint_payload(tx, &b.thread_key, &payload)?;
     let payload: String = tx
         .query_row(
             "SELECT payload FROM agent_runtime_runs WHERE id = ?1 AND thread_key = ?2",
