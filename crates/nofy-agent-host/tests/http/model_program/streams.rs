@@ -180,7 +180,14 @@ fn frames(profile: &str, body: Value) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn three_external_protocols_stream_and_replay_signed_unsigned_history_through_helpers() {
-    for profile in ["chat_completions", "responses", "messages"] {
+    for (profile, native) in [
+        ("chat_completions", false),
+        ("responses", false),
+        ("messages", false),
+        ("chat_completions", true),
+        ("responses", true),
+        ("messages", true),
+    ] {
         let release = CancellationToken::new();
         let frame_release = release.clone();
         let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -217,12 +224,37 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         .await;
         let dir = tempfile::tempdir().unwrap();
         let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
-        let artifact = protocol_artifact();
+        let mut artifact = protocol_artifact();
+        // Native binding is exact to the respective installed control source.
+        // The legacy combined example intentionally shares Chat's common source.
+        if native {
+            let common = match profile {
+                "responses" => Some(include_str!(
+                    "../../../../../modules/models/responses/common.rhai"
+                )),
+                "messages" => Some(include_str!(
+                    "../../../../../modules/models/messages/common.rhai"
+                )),
+                _ => None,
+            };
+            if let Some(common) = common {
+                artifact["files"]["common.rhai"] = json!(common);
+            }
+        }
         let manifest = protocol_manifest();
+        let mut protocol_cfg = manifest["profiles"][profile]["protocol"].clone();
+        if native {
+            protocol_cfg["request_message_projection"] = json!(true);
+            protocol_cfg["native_codec"] = json!(match profile {
+                "responses" => "responses_v1",
+                "messages" => "messages_v1",
+                _ => "chat_completions_v1",
+            });
+        }
         let r = |id: &str| json!({"id":id,"version":"1"});
         let source = json!({"schema_version":1,"name":"isolated-profile","modules":[
             {"reference":r("code"),"factory":"resource.artifact","config":{"bundle":artifact}},
-            {"reference":r("protocol"),"factory":"resource.model_protocol","config":manifest["profiles"][profile]["protocol"],"dependencies":{"artifact":r("code")}},
+            {"reference":r("protocol"),"factory":"resource.model_protocol","config":protocol_cfg,"dependencies":{"artifact":r("code")}},
             {"reference":r("connection"),"factory":"resource.model_connection","config":{"base_url":format!("{}/v1/",provider.url),"allow_insecure_http":true,"models":["test-model"],"headers":{"anthropic-version":"2023-06-01"}}},
             {"reference":r("model"),"factory":"model.programmed","config":{"model":"test-model"},"dependencies":{"protocol":r("protocol"),"connection":r("connection")}},
             {"reference":r("prompt"),"factory":"prompt.static","config":{"text":"test"}}
@@ -317,6 +349,13 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
 
 #[tokio::test]
 async fn isolated_helper_reduces_long_sse_stream_incrementally_with_exact_output() {
+    long_sse_stream(false).await;
+}
+#[tokio::test]
+async fn native_codec_reduces_long_sse_stream_through_same_host_boundary() {
+    long_sse_stream(true).await;
+}
+async fn long_sse_stream(native: bool) {
     const FRAMES: usize = 2500;
     let provider = serve(Router::new().route(
         "/v1/chat/completions",
@@ -365,6 +404,9 @@ async fn isolated_helper_reduces_long_sse_stream_incrementally_with_exact_output
     let manifest = protocol_manifest();
     let mut protocol_cfg = manifest["profiles"]["chat_completions"]["protocol"].clone();
     protocol_cfg["limits"]["max_operations"] = json!(50_000_000);
+    if native {
+        protocol_cfg["native_codec"] = json!("chat_completions_v1");
+    }
     let r = |id: &str| json!({"id":id,"version":"1"});
     let source = json!({
         "schema_version": 1,
@@ -412,6 +454,7 @@ async fn isolated_helper_reduces_long_sse_stream_incrementally_with_exact_output
         }
     }
     let elapsed = started.elapsed();
+    println!("2500 frames native={native}: {elapsed:?}");
     let expected: String = (0..FRAMES).map(|i| format!("w{i:04}|")).collect();
     let response = completed.expect("completed response");
     assert_eq!(delta_count, FRAMES);

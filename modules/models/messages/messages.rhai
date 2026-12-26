@@ -36,12 +36,13 @@ fn cache_blocks(blocks) {
 }
 fn make_exchange(model, request, trail, attempt, admission, opts) {
     let strict_disabled = opts?.strict_disabled ?? false;
+    let deferred = opts?.deferred_messages ?? false;
     if !history(request.messages) { reject("opaque_history", "Messages requires explicit conversion of foreign native history"); }
     let s = settings(request);
     let thinking = s.reasoning_effort != () && s.reasoning_effort != "none" && s.reasoning_effort != "minimal";
     let system = [];
     let messages = [];
-    for message in request.messages {
+    if !deferred { for message in request.messages {
         let content = [];
         let role = "user";
         switch message.role {
@@ -77,7 +78,7 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
             _ => reject("message_role", "unsupported canonical message role")
         }
         messages = append_message(messages, role, content);
-    }
+    } }
     let tools = [];
     if s.tool_choice != "none" {
         for tool in request.tools {
@@ -100,7 +101,7 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
             system.push(#{type: "text", text: "Return the final answer as JSON satisfying " + json_stringify(s.json_schema)});
         }
     }
-    if s.cache_prompt ?? true {
+    if !deferred && (s.cache_prompt ?? true) {
         system = cache_blocks(system);
         if messages.len() > 0 {
             messages[messages.len() - 1].content = cache_blocks(messages[messages.len() - 1].content);
@@ -125,10 +126,16 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
     }
     if s.temperature != () { body.temperature = s.temperature; }
     if s.top_p != () { body.top_p = s.top_p; }
-    #{path: "messages", body: body, mode: if streaming { "sse" } else { "json" },
+    let exchange = #{path: "messages", body: body, mode: if streaming { "sse" } else { "json" },
         state: #{model: model, request: request, trail: trail, attempt: attempt, admission: admission,
             strict_tools_disabled: strict_disabled,
-            message: #{role: "assistant", content: []}, blocks: [], arguments: [], stopped: [], usage: #{}}}
+            message: #{role: "assistant", content: []}, blocks: [], arguments: [], stopped: [], usage: #{}}};
+    if deferred {
+        exchange.project_messages = request.messages;
+        exchange.body.remove("messages");
+        exchange.state.deferred_messages = true;
+    }
+    exchange
 }
 fn event(state, frame) {
     let data = json_parse(frame.data);
@@ -232,7 +239,7 @@ fn final_response(state) {
         let native = opaque("anthropic.messages/v1", #{role:"assistant",content:state.message.content});
         state.trail.push(native); state.request.messages.push(native);
         let next = make_exchange(state.model, state.request, state.trail, state.attempt, state.admission,
-            #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
+            #{strict_disabled: state.strict_tools_disabled ?? false, deferred_messages:state.deferred_messages ?? false, format_disabled: state.structured_format_disabled ?? false});
         next.state.hosted_rounds = rounds + 1;
         return #{next:next,input_tokens:token_count(state.usage,"input_tokens",true) + token_count(state.usage,"cache_creation_input_tokens",false) + token_count(state.usage,"cache_read_input_tokens",false),output_tokens:token_count(state.usage,"output_tokens",true)};
     }
@@ -282,7 +289,7 @@ switch args.phase {
     "admit" => admit(args.request, "messages", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
     "http_error" => http_error(args, "messages"),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{deferred_messages:args.request_message_projection ?? false}),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

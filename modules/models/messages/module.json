@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-messages",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Frozen Anthropic Messages protocol and model adapter; connection and secret references supplied explicitly.",
   "parameters_schema": {
     "type": "object",
@@ -290,8 +290,11 @@
               "structured_output": true
             },
             "limits": {
-              "max_requests": 8
-            }
+              "max_requests": 8,
+              "max_eval_memory_bytes": 134217728
+            },
+            "native_codec": "messages_v1",
+            "request_message_projection": true
           },
           "dependencies": {
             "artifact": {

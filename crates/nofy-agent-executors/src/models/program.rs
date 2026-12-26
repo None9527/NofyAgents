@@ -116,6 +116,8 @@ impl Limits {
 #[serde(deny_unknown_fields)]
 pub struct Protocol {
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_codec: Option<crate::models::native::NativeCodec>,
     pub capabilities: ModelCapabilities,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_epoch: bool,
@@ -364,6 +366,30 @@ impl Protocol {
     }
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.limits.validate()?;
+        if let Some(codec) = self.native_codec
+            && !codec.validates_control(&self.source)
+        {
+            return Err(invalid(
+                "native codec requires its exact versioned control source",
+            ));
+        }
+        // The versioned Responses/Messages projection requires the matching
+        // native body assembler. Legacy/custom programs keep their original
+        // generic message projection contract; do not silently send a body
+        // finalized for a different wire shape.
+        if self.request_message_projection
+            && self.native_codec.is_none()
+            && [
+                crate::models::native::NativeCodec::ResponsesV1,
+                crate::models::native::NativeCodec::MessagesV1,
+            ]
+            .iter()
+            .any(|codec| codec.validates_control(&self.source))
+        {
+            return Err(invalid(
+                "this versioned request projection requires its native codec",
+            ));
+        }
         let unique = self
             .stream_retained_keys
             .iter()
@@ -545,7 +571,12 @@ fn evaluate(
     Ok(value)
 }
 
-pub(crate) struct ResidentStreamState {
+pub(crate) enum ResidentStreamState {
+    Rhai(RhaiStreamState),
+    Native(crate::models::native::NativeStream),
+}
+
+pub(crate) struct RhaiStreamState {
     active: Dynamic,
     retained: rhai::Map,
     active_cap: usize,
@@ -577,6 +608,60 @@ impl Compiled {
         if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
+        if self.program.native_codec.is_some()
+            && input.get("phase").and_then(Value::as_str) == Some("event")
+        {
+            count_encoded(&input, cap)?;
+            let mut input = input;
+            let fields = input
+                .as_object_mut()
+                .ok_or_else(|| failure("event_contract"))?;
+            let state = fields
+                .remove("state")
+                .ok_or_else(|| failure("event_contract"))?;
+            let frame = fields
+                .remove("frame")
+                .ok_or_else(|| failure("event_contract"))?;
+            let state = self.begin_stream(state, cap)?;
+            let (state, mut result) = self.push_event(state, frame, spent, cap, cancel)?;
+            let ResidentStreamState::Native(state) = state else {
+                return Err(failure("event_contract"));
+            };
+            result
+                .value
+                .as_object_mut()
+                .ok_or_else(|| failure("event_contract"))?
+                .insert("state".into(), state.into_state());
+            count_encoded(&result.value, cap)?;
+            return Ok(result);
+        }
+        if let Some(codec) = self.program.native_codec
+            && matches!(
+                input.get("phase").and_then(Value::as_str),
+                Some("history" | "request_messages")
+            )
+        {
+            let input_bytes = count_encoded_size(&input, cap)?;
+            let work = 1u64.saturating_add(input_bytes.div_ceil(16) as u64);
+            let next_spent = spent
+                .checked_add(work)
+                .filter(|n| *n <= self.program.limits.max_operations)
+                .filter(|_| work <= self.program.limits.max_step_operations)
+                .ok_or_else(|| failure("operation_limit"))?;
+            let value = if input.get("phase").and_then(Value::as_str) == Some("history") {
+                codec.history(&input)?
+            } else {
+                codec.render(&input, cap)?
+            };
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            count_encoded(&value, cap)?;
+            return Ok(crate::models::execution::Evaluation {
+                value,
+                spent: next_spent,
+            });
+        }
         let spent = Arc::new(AtomicU64::new(spent));
         let input_bytes = count_encoded_size(&input, cap)?;
         let budget = self.program.limits.memory_for_input(input_bytes);
@@ -596,6 +681,11 @@ impl Compiled {
             return Err(failure("evaluation_limits"));
         }
         let state_cap = self.program.limits.max_state_bytes.min(cap);
+        if let Some(codec) = self.program.native_codec {
+            return Ok(ResidentStreamState::Native(
+                crate::models::native::NativeStream::new(codec, state, state_cap)?,
+            ));
+        }
         count_encoded(&state, state_cap)?;
         let mut retained = serde_json::Map::new();
         if !self.program.stream_retained_keys.is_empty() {
@@ -640,13 +730,13 @@ impl Compiled {
             rhai_guard::resident_dynamic_bytes(&retained)
                 .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?
         };
-        Ok(ResidentStreamState {
+        Ok(ResidentStreamState::Rhai(RhaiStreamState {
             active,
             retained: retained.cast::<rhai::Map>(),
             active_cap,
             retained_nodes,
             retained_memory_bytes,
-        })
+        }))
     }
     pub(crate) fn push_event(
         &self,
@@ -663,12 +753,35 @@ impl Compiled {
             return Err(failure("evaluation_limits"));
         }
         let frame_cap = self.program.limits.max_frame_bytes.min(cap);
-        count_encoded(&frame, frame_cap)?;
+        let frame_bytes = count_encoded_size(&frame, frame_cap)?;
+        let state = match state {
+            ResidentStreamState::Native(mut native) => {
+                let work = 1u64.saturating_add(frame_bytes.div_ceil(16) as u64);
+                let next_spent = spent
+                    .checked_add(work)
+                    .filter(|n| *n <= self.program.limits.max_operations)
+                    .filter(|_| work <= self.program.limits.max_step_operations)
+                    .ok_or_else(|| failure("operation_limit"))?;
+                let value = native.push(&frame, frame_cap)?;
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                count_encoded(&value, frame_cap)?;
+                return Ok((
+                    ResidentStreamState::Native(native),
+                    crate::models::execution::Evaluation {
+                        value,
+                        spent: next_spent,
+                    },
+                ));
+            }
+            ResidentStreamState::Rhai(state) => state,
+        };
         let frame_dynamic = crate::models::json::dynamic(&frame, frame_cap)
             .map_err(|error| map_json_error(&error, "input"))?;
         let mut args = rhai::Map::new();
         args.insert("phase".into(), Dynamic::from("event"));
-        let ResidentStreamState {
+        let RhaiStreamState {
             active,
             retained,
             active_cap,
@@ -733,13 +846,13 @@ impl Compiled {
         crate::models::json::check_dynamic_budget_reserving(&new_state, active_cap, retained_nodes)
             .map_err(|error| map_json_error(&error, "output"))?;
         Ok((
-            ResidentStreamState {
+            ResidentStreamState::Rhai(RhaiStreamState {
                 active: new_state,
                 retained,
                 active_cap,
                 retained_nodes,
                 retained_memory_bytes,
-            },
+            }),
             crate::models::execution::Evaluation {
                 value: serde_json::json!({"deltas": deltas, "finished": finished}),
                 spent: spent.load(Ordering::Relaxed),
@@ -759,7 +872,15 @@ impl Compiled {
         if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
-        let ResidentStreamState {
+        let state = match state {
+            ResidentStreamState::Native(native) => {
+                let state = native.into_state();
+                count_encoded(&state, self.program.limits.max_state_bytes)?;
+                return self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel);
+            }
+            ResidentStreamState::Rhai(state) => state,
+        };
+        let RhaiStreamState {
             active, retained, ..
         } = state;
         let state = if retained.is_empty() {
@@ -820,6 +941,7 @@ mod tests {
         let make = |chat: &str, budget: usize| Protocol {
             source: format!("{common}\n{chat}"),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: true,
             request_message_projection: budget > MAX_EVAL_MEMORY_BYTES,
             stream_retained_keys: vec!["request".into(), "trail".into()],
@@ -969,6 +1091,7 @@ mod tests {
                 }}"#
                 ),
                 capabilities: Default::default(),
+                native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
                 stream_retained_keys: vec!["request".into()],
@@ -1017,6 +1140,7 @@ mod tests {
                 "b".repeat(400)
             ),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec!["request".into()],
@@ -1058,6 +1182,7 @@ mod tests {
             source: "#{value: args.value, parsed: json_parse(args.text), encoded: json_stringify(args.value)}"
                 .into(),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec![],
@@ -1086,6 +1211,7 @@ mod tests {
             let protocol = Protocol {
                 source: expr.into(),
                 capabilities: Default::default(),
+                native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
                 stream_retained_keys: vec![],
@@ -1099,6 +1225,7 @@ mod tests {
         let cached = Protocol {
             source: "#{ok: args.n + 1}".into(),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec![],
@@ -1114,6 +1241,7 @@ mod tests {
         let protocol = Arc::new(Protocol {
             source: "#{value: args.value}".into(),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec![],
@@ -1151,6 +1279,7 @@ mod tests {
         let protocol = Protocol {
             source: "let x = 1 / 0; false".into(),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec![],
@@ -1184,6 +1313,7 @@ mod tests {
         let timeout_protocol = Protocol {
             source: "try { loop {} } catch (e) { true }".into(),
             capabilities: Default::default(),
+            native_codec: None,
             native_epoch: false,
             request_message_projection: false,
             stream_retained_keys: vec![],
@@ -1236,6 +1366,7 @@ mod tests {
             let protocol = Protocol {
                 source: source.into(),
                 capabilities: Default::default(),
+                native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
                 stream_retained_keys: vec![],

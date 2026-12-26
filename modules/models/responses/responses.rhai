@@ -48,7 +48,8 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
     let format_disabled = (opts?.format_disabled ?? false)
         || ((s.structured_output_fallback ?? "auto") == "prompt" && has_any_tools(request, s));
     let streaming = s.stream ?? true;
-    let body = #{model: model, input: response_input(request.messages), stream: streaming, store: false};
+    let deferred = opts?.deferred_messages ?? false;
+    let body = #{model: model, input: if deferred { request.messages } else { response_input(request.messages) }, stream: streaming, store: false};
     let tools = [];
     for tool in request.tools {
         let wire = tool_schema_for_wire(tool, s, strict_disabled);
@@ -89,10 +90,16 @@ fn make_exchange(model, request, trail, attempt, admission, opts) {
                 }};
         }
     }
-    #{path: "responses", body: body, mode: if streaming { "sse" } else { "json" },
+    let exchange = #{path: "responses", body: body, mode: if streaming { "sse" } else { "json" },
         state: #{model: model, request: request, trail: trail, attempt: attempt, admission: admission,
             strict_tools_disabled: strict_disabled, structured_format_disabled: format_disabled,
-            response: #{}, items: [], completed: [], seen: false}}
+            response: #{}, items: [], completed: [], seen: false}};
+    if deferred {
+        exchange.project_messages = exchange.body.input;
+        exchange.body.remove("input");
+        exchange.state.deferred_messages = true;
+    }
+    exchange
 }
 fn response_error(error) {
     fail(#{category: "provider", message: "Responses provider failed the completion", status: (),
@@ -194,7 +201,8 @@ switch args.phase {
     "admit" => admit(args.request, "responses", args.endpoint_limits, args.max_requests),
     "history" => history(args.messages),
     "http_error" => http_error(args, "responses"),
-    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{}),
+    "request" => make_exchange(args.model, args.request, [], 0, args.admission, #{deferred_messages:args.request_message_projection ?? false}),
+    "request_messages" => response_input(args.messages),
     "event" => event(args.state, args.frame),
     "finish" => final_response(args.state),
     _ => reject("phase", "unknown model protocol phase")

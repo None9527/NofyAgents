@@ -455,9 +455,15 @@ async fn execute(
     let (mut input_tokens, mut output_tokens, mut frames, mut total_bytes) = (0, 0, 0u64, 0usize);
     for calls in 1..=admission.max_requests {
         if let Some(messages) = exchange.project_messages.take() {
+            let target =
+                if program.native_codec == Some(crate::models::native::NativeCodec::ResponsesV1) {
+                    "input"
+                } else {
+                    "messages"
+                };
             if !program.request_message_projection
                 || !exchange.body.is_object()
-                || exchange.body.get("messages").is_some()
+                || exchange.body.get(target).is_some()
             {
                 return Err(failure("request_message_projection_contract"));
             }
@@ -476,11 +482,24 @@ async fn execute(
                 return Err(failure("request_message_projection_limit"));
             }
             count_encoded(&projected, program.limits.max_input_bytes)?;
-            exchange
-                .body
-                .as_object_mut()
-                .ok_or_else(|| failure("request_message_projection_contract"))?
-                .insert("messages".into(), Value::Array(projected));
+            if program.native_codec == Some(crate::models::native::NativeCodec::MessagesV1) {
+                crate::models::native::structured_request::apply_messages(
+                    &mut exchange.body,
+                    projected,
+                    exchange
+                        .state
+                        .get("request")
+                        .and_then(|r| r.get("settings"))
+                        .unwrap_or(&Value::Null),
+                    program.limits.max_input_bytes,
+                )?;
+            } else {
+                exchange
+                    .body
+                    .as_object_mut()
+                    .ok_or_else(|| failure("request_message_projection_contract"))?
+                    .insert(target.into(), Value::Array(projected));
+            }
         } else if program.request_message_projection {
             return Err(failure("request_message_projection_contract"));
         }

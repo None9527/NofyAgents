@@ -10,6 +10,7 @@ pub(super) fn protocol() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","entries"],"properties":{
                 "kind":{"const":"artifact"},"entries":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},"settings_schema":{"type":["string","null"],"minLength":1,"maxLength":256}}}
         ]},
+        "native_codec":{"enum":["chat_completions_v1","responses_v1","messages_v1"]},
         "native_epoch":{"type":"boolean"},
         "request_message_projection":{"type":"boolean"},
         "stream_retained_keys":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},

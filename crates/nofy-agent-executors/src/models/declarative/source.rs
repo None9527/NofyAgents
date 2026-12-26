@@ -28,6 +28,8 @@ pub(super) struct Declaration {
     source: Source,
     capabilities: ModelCapabilities,
     #[serde(default)]
+    native_codec: Option<crate::models::native::NativeCodec>,
+    #[serde(default)]
     native_epoch: bool,
     #[serde(default)]
     request_message_projection: bool,
@@ -99,6 +101,7 @@ impl Declaration {
         };
         Ok(Protocol {
             source,
+            native_codec: self.native_codec,
             capabilities: self.capabilities,
             native_epoch: self.native_epoch,
             request_message_projection: self.request_message_projection,

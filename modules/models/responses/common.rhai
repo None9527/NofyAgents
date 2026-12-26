@@ -124,7 +124,7 @@ fn http_error(args, backend) {
             && (s.structured_output_fallback ?? "auto") == "auto" && !format_off
             && is_structured_format_conflict_error(args.status, args.body) {
             let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
-                #{strict_disabled: strict_off, format_disabled: true});
+                #{strict_disabled: strict_off, format_disabled: true, deferred_messages:st.deferred_messages ?? false});
             next.state.hosted_rounds = st.hosted_rounds ?? 0;
             next.state.length_retries_used = st.length_retries_used ?? 0;
             return #{next: next, input_tokens: 0, output_tokens: 0};
@@ -132,7 +132,7 @@ fn http_error(args, backend) {
         if (s.strict_tools ?? "off") == "prefer" && !strict_off
             && is_strict_tool_limit_error(args.status, args.body) {
             let next = make_exchange(st.model, st.request, st.trail, st.attempt, st.admission,
-                #{strict_disabled: true, format_disabled: format_off});
+                #{strict_disabled: true, format_disabled: format_off, deferred_messages:st.deferred_messages ?? false});
             next.state.hosted_rounds = st.hosted_rounds ?? 0;
             next.state.length_retries_used = st.length_retries_used ?? 0;
             return #{next: next, input_tokens: 0, output_tokens: 0};
@@ -220,7 +220,7 @@ fn length_retry_counted(state, input_tokens, output_tokens, message) {
     request.messages.push(#{role: "user", content:
         "The previous response exceeded the output limit and was discarded before any local tool call executed. Produce a shorter complete response. If tools are needed, emit only one complete small local tool call at a time; do not batch large edits or repeat reasoning."});
     let next = make_exchange(state.model, request, state.trail, state.attempt, state.admission,
-        #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
+        #{strict_disabled: state.strict_tools_disabled ?? false, deferred_messages:state.deferred_messages ?? false, format_disabled: state.structured_format_disabled ?? false});
     next.state.hosted_rounds = state.hosted_rounds ?? 0;
     next.state.length_retries_used = used + 1;
     #{next: next, input_tokens: input_tokens, output_tokens: output_tokens, retry_reason:"completion_length"}
@@ -400,7 +400,7 @@ fn finish(state, response) {
         state.trail += repair;
         state.request.messages += repair;
         let next = make_exchange(state.model, state.request, state.trail, state.attempt + 1, state.admission,
-            #{strict_disabled: state.strict_tools_disabled ?? false, format_disabled: state.structured_format_disabled ?? false});
+            #{strict_disabled: state.strict_tools_disabled ?? false, deferred_messages:state.deferred_messages ?? false, format_disabled: state.structured_format_disabled ?? false});
         next.state.hosted_rounds = state.hosted_rounds ?? 0;
         next.state.length_retries_used = state.length_retries_used ?? 0;
         return #{next: next, input_tokens: response.input_tokens, output_tokens: response.output_tokens};

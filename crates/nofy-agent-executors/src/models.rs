@@ -8,6 +8,7 @@ mod errors;
 pub mod execution;
 mod json;
 mod json_resilience;
+mod native;
 mod program;
 use nofy_agent_runtime::{Error, model::ModelFailure};
 

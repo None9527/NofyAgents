@@ -9,6 +9,7 @@ use crate::models::{
 };
 pub use crate::models::{
     connection::{Config as ConnectionConfig, EndpointLimits, HeaderCredential, Tls},
+    native::NativeCodec,
     program::{Limits as ProtocolLimits, Protocol},
 };
 use nofy_agent_runtime::{

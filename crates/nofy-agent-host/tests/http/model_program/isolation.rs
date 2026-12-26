@@ -13,6 +13,7 @@ fn program(source: impl Into<String>) -> Arc<Protocol> {
     Arc::new(Protocol {
         source: source.into(),
         capabilities: Default::default(),
+        native_codec: None,
         native_epoch: false,
         request_message_projection: false,
         stream_retained_keys: vec![],
