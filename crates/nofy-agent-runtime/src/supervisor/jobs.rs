@@ -79,6 +79,7 @@ fn insert(
                 "job run ID reused with different submission".into(),
             ));
         }
+        crate::durable::media_stage::publish_job_media(tx, submission, false)?;
         return Ok(ProgramJobRecord {
             sequence,
             digest: hash,
@@ -157,6 +158,7 @@ fn insert(
     )
     .map_err(db_error)?;
     let sequence = u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
+    crate::durable::media_stage::publish_job_media(tx, submission, true)?;
     managed::sessions::profiles::admission::enqueue(tx, &saved, sequence, now)?;
     Ok(ProgramJobRecord {
         sequence,

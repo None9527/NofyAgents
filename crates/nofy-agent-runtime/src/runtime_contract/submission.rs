@@ -132,7 +132,7 @@ impl ProgramSubmission {
             &self.composition_digest,
         )?;
         if let Some(input) = &self.input {
-            crate::mailbox::validate_message(input)?;
+            crate::mailbox::validate_job_message(input)?;
         }
         if self.snapshot.version != 2
             || self.snapshot.is_agent() != self.input.is_some()

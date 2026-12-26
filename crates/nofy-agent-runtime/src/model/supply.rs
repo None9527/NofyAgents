@@ -765,7 +765,7 @@ fn request_char_len(request: &ModelRequest) -> usize {
                 .iter()
                 .map(|part| match part {
                     InputPart::Text { text } => text.len(),
-                    InputPart::Image { .. } => 0,
+                    InputPart::Image { .. } | InputPart::Media { .. } => 0,
                 })
                 .sum(),
             Message::Assistant {

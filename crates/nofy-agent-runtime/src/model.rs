@@ -68,8 +68,15 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
-    Text { text: String },
-    Image { url: String },
+    Text {
+        text: String,
+    },
+    Image {
+        url: String,
+    },
+    Media {
+        reference: crate::media::MediaReference,
+    },
 }
 
 /// Opaque items retain provider-native data without making the core depend on

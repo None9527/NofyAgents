@@ -123,6 +123,15 @@ impl MailEnvelope {
     }
 }
 pub(crate) fn validate_message(message: &PendingInterjection<InputPart>) -> Result<(), Error> {
+    validate_message_parts(message, false)
+}
+pub(crate) fn validate_job_message(message: &PendingInterjection<InputPart>) -> Result<(), Error> {
+    validate_message_parts(message, true)
+}
+fn validate_message_parts(
+    message: &PendingInterjection<InputPart>,
+    allow_media: bool,
+) -> Result<(), Error> {
     if message.text.len() > 65536
         || message.attachments.len() > 8
         || (message.text.is_empty() && message.attachments.is_empty())
@@ -138,6 +147,7 @@ pub(crate) fn validate_message(message: &PendingInterjection<InputPart>) -> Resu
                 if url.starts_with("https://")
                     || url.starts_with("http://")
                     || url.starts_with("data:image/") => {}
+            InputPart::Media { reference } if allow_media => reference.validate()?,
             _ => {
                 return Err(Error::Composition(
                     "input attachments must be text up to 64 KiB or HTTP(S)/data images".into(),

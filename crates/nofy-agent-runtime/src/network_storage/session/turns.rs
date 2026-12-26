@@ -177,7 +177,7 @@ impl NetworkRuntimeCore {
         bounded_name(&id)?;
         bounded_name(&request.command_id)?;
         bounded_name(run_id)?;
-        crate::mailbox::validate_message(input)?;
+        crate::mailbox::validate_job_message(input)?;
         if submission.run_id != *run_id
             || managed.run_id != *run_id
             || submission.thread_key() != lease.key()

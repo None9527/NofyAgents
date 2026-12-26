@@ -28,6 +28,14 @@ impl Agent {
             if content.is_empty() {
                 return Err(Error::Composition("input content must not be empty".into()));
             }
+            if content
+                .iter()
+                .any(|part| matches!(part, crate::InputPart::Media { .. }))
+            {
+                return Err(Error::Composition(
+                    "typed media requires an installed authorized materializer".into(),
+                ));
+            }
             let has_images = content
                 .iter()
                 .any(|part| matches!(part, crate::InputPart::Image { .. }));

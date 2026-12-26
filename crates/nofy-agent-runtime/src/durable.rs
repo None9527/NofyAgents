@@ -182,7 +182,7 @@ pub struct SqliteStore {
     #[cfg(test)]
     committed_writes: Arc<std::sync::atomic::AtomicU64>,
 }
-mod media_stage;
+pub(crate) mod media_stage;
 mod observe;
 mod query_ports;
 pub use crate::events::WorkspaceChanges;

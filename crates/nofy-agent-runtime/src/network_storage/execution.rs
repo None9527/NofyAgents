@@ -490,6 +490,7 @@ impl NetworkRuntimeCore {
                     return Err(invalid("managed run ID reused with different request"));
                 }
             }
+            self.publish_job_media(tx, &saved.submission, false).await?;
             return Ok(old);
         }
         open_thread(&thread)?;
@@ -578,6 +579,7 @@ impl NetworkRuntimeCore {
             .execute(&mut **tx)
             .await
             .map_err(db_error)?;
+        self.publish_job_media(tx, &saved.submission, true).await?;
         let job = ProgramJobRecord {
             sequence: sequence as u64,
             digest: hash,

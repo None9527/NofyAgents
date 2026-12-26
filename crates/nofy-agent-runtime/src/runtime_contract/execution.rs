@@ -210,7 +210,7 @@ pub fn managed_request_digest(request: &ManagedRunRequest) -> Result<String, Err
         ));
     }
     if let Some(input) = &request.input {
-        crate::mailbox::validate_message(input)?;
+        crate::mailbox::validate_job_message(input)?;
     }
     if let Some(parameters) = &request.parameters {
         crate::system::invocation::validate_parameters(parameters)?;

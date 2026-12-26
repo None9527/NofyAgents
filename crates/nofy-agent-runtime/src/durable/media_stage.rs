@@ -8,6 +8,7 @@ pub(super) fn install(db: &Connection) -> Result<(), Error> {
     db.execute_batch(
         "CREATE TABLE agent_runtime_media_objects(
             incarnation TEXT PRIMARY KEY NOT NULL,
+            reference_id TEXT NOT NULL UNIQUE,
             digest TEXT NOT NULL,
             payload TEXT NOT NULL
         );",
@@ -17,30 +18,79 @@ pub(super) fn install(db: &Connection) -> Result<(), Error> {
 }
 
 pub(super) fn probe(db: &Connection) -> Result<(), Error> {
-    db.prepare("SELECT incarnation,digest,payload FROM agent_runtime_media_objects LIMIT 0")
-        .map_err(db_error)?;
+    db.prepare(
+        "SELECT incarnation,reference_id,digest,payload FROM agent_runtime_media_objects LIMIT 0",
+    )
+    .map_err(db_error)?;
     Ok(())
 }
 
 fn existing(tx: &Transaction<'_>, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error> {
-    let record: Option<(String, String)> = tx
+    let record: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT digest,payload FROM agent_runtime_media_objects WHERE incarnation=?1",
+            "SELECT reference_id,digest,payload FROM agent_runtime_media_objects WHERE incarnation=?1",
             [ticket.incarnation().as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(db_error)?;
     record
-        .map(|(digest, payload)| {
+        .map(|(reference_id, digest, payload)| {
             let stage: MediaStage = serde_json::from_str(&payload).map_err(db_error)?;
-            if crate::system::content_digest(&stage)? != digest {
+            if crate::system::content_digest(&stage)? != digest
+                || reference_id != ticket.reference_id()
+            {
                 return Err(db_error("media stage record digest changed"));
             }
             stage.validate_for(ticket)?;
             Ok(stage)
         })
         .transpose()
+}
+
+/// Called only by the original job admission transaction (including replay).
+/// No reference is reachable if the job insert or any later admission step
+/// rolls back. No scan/table access when the job contains no media.
+pub(crate) fn publish_job_media(
+    tx: &Transaction<'_>,
+    submission: &crate::runtime_contract::ProgramSubmission,
+    allow_publish: bool,
+) -> Result<(), Error> {
+    let references = crate::media::job_media_references(submission)?;
+    if references.is_empty() {
+        return Ok(());
+    }
+    let authority: String = tx
+        .query_row("SELECT nofy_lease_authority()", [], |row| row.get(0))
+        .map_err(db_error)?;
+    for (origin, reference) in references {
+        let row: Option<(String, String, String)> = tx.query_row(
+            "SELECT incarnation,digest,payload FROM agent_runtime_media_objects WHERE reference_id=?1",
+            [reference.id()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(db_error)?;
+        let (incarnation, digest, payload) =
+            row.ok_or_else(|| db_error("media source reservation missing"))?;
+        let original: MediaStage = serde_json::from_str(&payload).map_err(db_error)?;
+        if original.ticket().incarnation().as_str() != incarnation
+            || crate::system::content_digest(&original)? != digest
+        {
+            return Err(db_error("media stage record identity changed"));
+        }
+        let published =
+            original
+                .clone()
+                .publish_job(&authority, &origin, reference, allow_publish)?;
+        if published != original {
+            let changed = tx.execute(
+                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
+                params![incarnation, crate::system::content_digest(&published)?, serde_json::to_string(&published).map_err(db_error)?, digest],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err(db_error("media reference publication changed concurrently"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl SqliteStore {
@@ -75,8 +125,8 @@ impl MediaStageCatalog for SqliteStore {
                     )
                 } else {
                     tx.execute(
-                        "INSERT INTO agent_runtime_media_objects(incarnation,digest,payload) VALUES(?1,?2,?3)",
-                        params![ticket.incarnation().as_str(), digest, payload],
+                        "INSERT INTO agent_runtime_media_objects(incarnation,reference_id,digest,payload) VALUES(?1,?2,?3,?4)",
+                        params![ticket.incarnation().as_str(), ticket.reference_id(), digest, payload],
                     )
                 }.map_err(db_error)?;
                 if changed != 1 {
@@ -126,6 +176,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_reference_is_atomic_with_original_job_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let ticket = crate::media::publication_contract(&store, store.logical_identity()).await;
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert!(matches!(
+            reopened
+                .media_stage(&ticket)
+                .await
+                .unwrap()
+                .unwrap()
+                .state(),
+            MediaStageState::Reachable { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn migrates_legacy_schema_but_never_recreates_missing_v2_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtime.db");
@@ -136,9 +205,17 @@ mod tests {
         }).await.unwrap();
         drop(store);
         let upgraded = SqliteStore::open(&path).unwrap();
-        let ticket =
-            MediaStageTicket::fresh(upgraded.logical_identity().to_owned(), "store".into())
-                .unwrap();
+        let ticket = MediaStageTicket::fresh(
+            upgraded.logical_identity().to_owned(),
+            "store".into(),
+            crate::media::JobMediaOrigin {
+                run_id: "migration".into(),
+                thread_id: "migration".into(),
+                attachment_index: 0,
+            },
+            "image/png".into(),
+        )
+        .unwrap();
         assert_eq!(
             upgraded
                 .mutate_media_stage(&ticket, MediaStageCommand::Reserve)

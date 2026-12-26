@@ -11,6 +11,77 @@ fn conflict(message: &str) -> Error {
     Error::Checkpoint(format!("media stage: {message}"))
 }
 
+/// Exact origin reserved before ingest. It is checked against the actual
+/// committed ProgramSubmission, never used on its own to authorize a read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobMediaOrigin {
+    pub run_id: String,
+    pub thread_id: String,
+    /// Position within PendingInterjection.attachments, not framed text.
+    pub attachment_index: u64,
+}
+
+impl JobMediaOrigin {
+    fn validate(&self) -> Result<(), Error> {
+        if [&self.run_id, &self.thread_id]
+            .into_iter()
+            .any(|id| id.trim().is_empty() || id.len() > 4096)
+        {
+            return Err(conflict("invalid job origin identity"));
+        }
+        Ok(())
+    }
+}
+
+/// Model-facing reference metadata: no physical locator, writer ticket, or
+/// storage path. Possession of the opaque id/digest does not grant access.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReference {
+    id: String,
+    declared_mime: String,
+    sha256: String,
+    byte_len: u64,
+}
+
+fn valid_mime(value: &str) -> bool {
+    let Some((kind, subtype)) = value.split_once('/') else {
+        return false;
+    };
+    value.len() <= 256
+        && [kind, subtype].into_iter().all(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+        })
+}
+impl MediaReference {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn declared_mime(&self) -> &str {
+        &self.declared_mime
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+    pub fn validate(&self) -> Result<(), Error> {
+        MediaIncarnation::parse(self.id.clone())?;
+        if !valid_mime(&self.declared_mime)
+            || !super::canonical_digest(&self.sha256)
+            || self.byte_len == 0
+        {
+            return Err(conflict("invalid reference metadata"));
+        }
+        Ok(())
+    }
+}
+
 /// Generated before any byte I/O. Retrying an admission after lost ACK must
 /// submit the same ticket, never accidentally allocate a second incarnation.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,15 +91,26 @@ pub struct MediaStageTicket {
     store: String,
     incarnation: MediaIncarnation,
     writer: MediaIncarnation,
+    reference_id: String,
+    origin: JobMediaOrigin,
+    declared_mime: String,
 }
 
 impl MediaStageTicket {
-    pub fn fresh(authority: String, store: String) -> Result<Self, Error> {
+    pub fn fresh(
+        authority: String,
+        store: String,
+        origin: JobMediaOrigin,
+        declared_mime: String,
+    ) -> Result<Self, Error> {
         let ticket = Self {
             authority,
             store,
             incarnation: MediaIncarnation::new(),
             writer: MediaIncarnation::new(),
+            reference_id: MediaIncarnation::new().as_str().to_owned(),
+            origin,
+            declared_mime,
         };
         ticket.validate()?;
         Ok(ticket)
@@ -44,7 +126,15 @@ impl MediaStageTicket {
         &self.incarnation
     }
 
+    pub fn reference_id(&self) -> &str {
+        &self.reference_id
+    }
+    pub fn origin(&self) -> &JobMediaOrigin {
+        &self.origin
+    }
     pub fn validate(&self) -> Result<(), Error> {
+        self.origin.validate()?;
+        MediaIncarnation::parse(self.reference_id.clone())?;
         self.incarnation.validate()?;
         self.writer.validate()?;
         if self.authority.is_empty()
@@ -54,6 +144,9 @@ impl MediaStageTicket {
             || self.authority.chars().any(char::is_control)
             || self.store.chars().any(char::is_control)
             || self.writer == self.incarnation
+            || self.reference_id == self.incarnation.as_str()
+            || self.reference_id == self.writer.as_str()
+            || !valid_mime(&self.declared_mime)
         {
             return Err(conflict("invalid authority/store/writer identity"));
         }
@@ -69,6 +162,9 @@ impl MediaStageTicket {
 pub enum MediaStageState {
     Reserved,
     Verified {
+        blob: MediaBlob,
+    },
+    Reachable {
         blob: MediaBlob,
     },
     Abandoned {
@@ -92,12 +188,60 @@ impl MediaStage {
         &self.state
     }
 
+    /// A trusted producer can construct the descriptor from a confirmed
+    /// original, but it becomes reachable only in the owning job admission.
+    pub fn reference(&self) -> Result<MediaReference, Error> {
+        let blob = match &self.state {
+            MediaStageState::Verified { blob } | MediaStageState::Reachable { blob } => blob,
+            _ => return Err(conflict("stage has no publishable reference")),
+        };
+        self.validate_for(&self.ticket)?;
+        let reference = MediaReference {
+            id: self.ticket.reference_id.clone(),
+            declared_mime: self.ticket.declared_mime.clone(),
+            sha256: blob.sha256().to_owned(),
+            byte_len: blob.byte_len(),
+        };
+        reference.validate()?;
+        Ok(reference)
+    }
+
+    // Only the existing Runtime admission transaction may invoke this.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn publish_job(
+        mut self,
+        authority: &str,
+        origin: &JobMediaOrigin,
+        reference: &MediaReference,
+        allow_publish: bool,
+    ) -> Result<Self, Error> {
+        if self.ticket.authority() != authority
+            || self.ticket.origin() != origin
+            || &self.reference()? != reference
+        {
+            return Err(conflict(
+                "media source or reference does not match admitted job",
+            ));
+        }
+        match &self.state {
+            MediaStageState::Reachable { .. } => Ok(self),
+            MediaStageState::Verified { blob } if allow_publish => {
+                self.state = MediaStageState::Reachable { blob: blob.clone() };
+                Ok(self)
+            }
+            _ => Err(conflict(
+                "media reference not committed by original admission",
+            )),
+        }
+    }
+
     pub fn validate_for(&self, ticket: &MediaStageTicket) -> Result<(), Error> {
         ticket.validate()?;
         if &self.ticket != ticket {
             return Err(conflict("original reservation identity differs"));
         }
         if let MediaStageState::Verified { blob }
+        | MediaStageState::Reachable { blob }
         | MediaStageState::Abandoned {
             verified: Some(blob),
         } = &self.state
@@ -109,6 +253,33 @@ impl MediaStage {
         }
         Ok(())
     }
+}
+
+/// Media descriptors carried by one concrete job admission. The caller uses
+/// the real submission fields and original attachment order, not a requested
+/// scope supplied by an Agent.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn job_media_references(
+    submission: &crate::runtime_contract::ProgramSubmission,
+) -> Result<Vec<(JobMediaOrigin, &MediaReference)>, Error> {
+    let mut references = Vec::new();
+    if let Some(input) = &submission.input {
+        for (index, attachment) in input.attachments.iter().enumerate() {
+            if let crate::InputPart::Media { reference } = attachment {
+                reference.validate()?;
+                references.push((
+                    JobMediaOrigin {
+                        run_id: submission.run_id.clone(),
+                        thread_id: submission.thread_id.clone(),
+                        attachment_index: u64::try_from(index)
+                            .map_err(|_| conflict("attachment index overflow"))?,
+                    },
+                    reference,
+                ));
+            }
+        }
+    }
+    Ok(references)
 }
 
 /// Shared transition semantics drive the real SQLite and network authority
@@ -146,8 +317,11 @@ impl MediaStageCommand {
                 }
                 current.state = MediaStageState::Verified { blob };
             }
-            (Self::Verify(blob), MediaStageState::Verified { blob: original })
-                if &blob == original => {}
+            (
+                Self::Verify(blob),
+                MediaStageState::Verified { blob: original }
+                | MediaStageState::Reachable { blob: original },
+            ) if &blob == original => {}
             (Self::Verify(_), _) => {
                 return Err(conflict(
                     "cannot replace or revive verified/abandoned stage",
@@ -162,6 +336,9 @@ impl MediaStageCommand {
                 };
             }
             (Self::Abandon, MediaStageState::Abandoned { .. }) => {}
+            (Self::Abandon, MediaStageState::Reachable { .. }) => {
+                return Err(conflict("reachable source cannot be abandoned"));
+            }
         }
         Ok(current)
     }
@@ -186,7 +363,17 @@ pub(crate) async fn catalog_contract(
 ) -> MediaStageTicket {
     use crate::media::{LocalMediaBlobStore, MediaBlobStore};
     use futures::stream;
-    let ticket = MediaStageTicket::fresh(authority.to_owned(), "test-media-store".into()).unwrap();
+    let ticket = MediaStageTicket::fresh(
+        authority.to_owned(),
+        "test-media-store".into(),
+        JobMediaOrigin {
+            run_id: "test-run".into(),
+            thread_id: "test-thread".into(),
+            attachment_index: 0,
+        },
+        "image/png".into(),
+    )
+    .unwrap();
     use MediaStageCommand as Command;
     assert!(catalog.media_stage(&ticket).await.unwrap().is_none());
     let (a, b) = tokio::join!(
@@ -285,5 +472,182 @@ pub(crate) async fn catalog_contract(
             .unwrap(),
         retired
     );
+    ticket
+}
+
+/// Exercise the real queue admission rather than a stand-alone state mock.
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+pub(crate) async fn publication_contract<
+    A: crate::runtime_contract::RuntimeAuthority + MediaStageCatalog,
+>(
+    catalog: &A,
+    authority: &str,
+) -> MediaStageTicket {
+    use crate::{
+        InputPart, Model, ModelRequest, ModelResponse, RunContext, StaticPrompt,
+        interjection::PendingInterjection,
+        media::{LocalMediaBlobStore, MediaBlobStore},
+        program::CompiledProgram,
+        registry::{InstanceFactory, ModuleDefinition, ModuleInstance, ModuleRef, ModuleRegistry},
+        runtime_contract::ProgramSubmission,
+    };
+    use futures::stream;
+    use std::sync::Arc;
+    struct Never;
+    #[async_trait]
+    impl Model for Never {
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            Err(conflict("publication fixture must never dispatch"))
+        }
+    }
+    let mut registry = ModuleRegistry::default();
+    registry
+        .register_factory(Arc::new(InstanceFactory::new(
+            "media.fixture.model",
+            "1",
+            ModuleInstance::Model(Arc::new(Never)),
+        )))
+        .unwrap();
+    registry
+        .register_factory(Arc::new(InstanceFactory::new(
+            "media.fixture.prompt",
+            "1",
+            ModuleInstance::Prompt(Arc::new(StaticPrompt("Inspect original media.".into()))),
+        )))
+        .unwrap();
+    for (id, factory) in [
+        ("model", "media.fixture.model"),
+        ("prompt", "media.fixture.prompt"),
+    ] {
+        registry
+            .define(ModuleDefinition {
+                reference: ModuleRef::new(id, "1"),
+                factory: factory.into(),
+                config: serde_json::json!({}),
+                dependencies: Default::default(),
+            })
+            .unwrap();
+    }
+    let definition = serde_json::from_value(serde_json::json!({
+        "name":"media-job-fixture", "model":{"id":"model","version":"1"}, "prompt":{"id":"prompt","version":"1"}
+    })).unwrap();
+    let compiled =
+        CompiledProgram::for_agent(&crate::compile::compile_agent(definition, &registry).unwrap())
+            .unwrap();
+    let run = format!("media-run-{}", MediaIncarnation::new().as_str());
+    let thread = format!("media-thread-{}", MediaIncarnation::new().as_str());
+    let origin = JobMediaOrigin {
+        run_id: run.clone(),
+        thread_id: thread.clone(),
+        attachment_index: 0,
+    };
+    let ticket = MediaStageTicket::fresh(
+        authority.into(),
+        "test-store".into(),
+        origin.clone(),
+        "image/png".into(),
+    )
+    .unwrap();
+    let wrong_position = MediaStageTicket::fresh(
+        authority.into(),
+        "test-store".into(),
+        origin,
+        "image/png".into(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+    let mut descriptors = Vec::new();
+    for stage in [&ticket, &wrong_position] {
+        catalog
+            .mutate_media_stage(stage, MediaStageCommand::Reserve)
+            .await
+            .unwrap();
+        let blob = store
+            .ingest(
+                stage.incarnation(),
+                Box::pin(stream::iter([Ok(b"raw evidence".to_vec())])),
+                None,
+            )
+            .await
+            .unwrap();
+        let verified = catalog
+            .mutate_media_stage(stage, MediaStageCommand::Verify(blob))
+            .await
+            .unwrap();
+        descriptors.push(InputPart::Media {
+            reference: verified.reference().unwrap(),
+        });
+    }
+    let submit = |id: &str, attachments: Vec<InputPart>| {
+        ProgramSubmission::for_program(
+            &compiled,
+            &thread,
+            id,
+            Some(PendingInterjection {
+                text: "Inspect.".into(),
+                attachments,
+            }),
+        )
+        .unwrap()
+    };
+    // Inserting the first reference and failing the second must roll back the
+    // whole job plus its first reference. Equal bytes confer no access.
+    assert!(
+        catalog
+            .enqueue_program_job(submit(&run, descriptors.clone()))
+            .await
+            .is_err()
+    );
+    assert!(catalog.execution_job(&run).await.unwrap().is_none());
+    for stage in [&ticket, &wrong_position] {
+        assert!(matches!(
+            catalog.media_stage(stage).await.unwrap().unwrap().state(),
+            MediaStageState::Verified { .. }
+        ));
+    }
+    let part = descriptors.first().unwrap().clone();
+    let denied = crate::governance::sample_model(
+        &Never,
+        ModelRequest {
+            messages: vec![crate::Message::UserParts {
+                content: vec![part.clone()],
+            }],
+            tools: vec![],
+            settings: serde_json::Value::Null,
+        },
+        &RunContext::default(),
+        "media-before-materialization",
+        false,
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(denied, Error::Composition(ref message) if message.contains("unmaterialized media reference"))
+    );
+    let valid = submit(&run, vec![part.clone()]);
+    let accepted = catalog.enqueue_program_job(valid.clone()).await.unwrap();
+    let replay = catalog.enqueue_program_job(valid).await.unwrap();
+    assert_eq!(accepted.digest, replay.digest);
+    let reachable = catalog.media_stage(&ticket).await.unwrap().unwrap();
+    assert!(matches!(
+        reachable.state(),
+        MediaStageState::Reachable { .. }
+    ));
+    assert!(
+        catalog
+            .mutate_media_stage(&ticket, MediaStageCommand::Abandon)
+            .await
+            .is_err()
+    );
+    let misuse = format!("media-misuse-{}", MediaIncarnation::new().as_str());
+    assert!(
+        catalog
+            .enqueue_program_job(submit(&misuse, vec![part]))
+            .await
+            .is_err()
+    );
+    assert!(catalog.execution_job(&misuse).await.unwrap().is_none());
     ticket
 }

@@ -25,12 +25,13 @@ impl NetworkRuntimeCore {
             let ddl = self.query(
                 concat!(
                     "CREATE TABLE IF NOT EXISTS nofy_runtime_media_objects_v1 (",
-                    "incarnation VARCHAR(36) PRIMARY KEY, digest VARCHAR(64) NOT NULL, ",
-                    "payload TEXT NOT NULL)"
+                    "incarnation VARCHAR(36) PRIMARY KEY, reference_id VARCHAR(36) NOT NULL UNIQUE, ",
+                    "digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL)"
                 ),
                 concat!(
                     "CREATE TABLE IF NOT EXISTS nofy_runtime_media_objects_v1 (",
                     "incarnation VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, ",
+                    "reference_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE, ",
                     "digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, ",
                     "payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL) ENGINE=InnoDB"
                 ),
@@ -59,7 +60,7 @@ impl NetworkRuntimeCore {
             }
         }
         // Once marked 2 never silently recreate a missing catalog.
-        sqlx::query("SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 LIMIT 0")
+        sqlx::query("SELECT incarnation,reference_id,digest,payload FROM nofy_runtime_media_objects_v1 LIMIT 0")
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
@@ -82,13 +83,13 @@ impl NetworkRuntimeCore {
     ) -> Result<Option<MediaStage>, Error> {
         let stmt = if lock {
             self.query(
-                "SELECT digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=$1 FOR UPDATE",
-                "SELECT digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=? FOR UPDATE",
+                "SELECT reference_id,digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=$1 FOR UPDATE",
+                "SELECT reference_id,digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=? FOR UPDATE",
             )
         } else {
             self.query(
-                "SELECT digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=$1",
-                "SELECT digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=?",
+                "SELECT reference_id,digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=$1",
+                "SELECT reference_id,digest,payload FROM nofy_runtime_media_objects_v1 WHERE incarnation=?",
             )
         };
         let row = sqlx::query(stmt)
@@ -101,6 +102,8 @@ impl NetworkRuntimeCore {
                 decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
             if crate::system::content_digest(&stage)?
                 != row.try_get::<String, _>("digest").map_err(db_error)?
+                || row.try_get::<String, _>("reference_id").map_err(db_error)?
+                    != ticket.reference_id()
             {
                 return Err(invalid("media stage record digest changed"));
             }
@@ -108,6 +111,79 @@ impl NetworkRuntimeCore {
             Ok(stage)
         })
         .transpose()
+    }
+    async fn update_media_stage(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        prior: &MediaStage,
+        stage: &MediaStage,
+    ) -> Result<(), Error> {
+        let stmt = self.query(
+                "UPDATE nofy_runtime_media_objects_v1 SET digest=$2,payload=$3 WHERE incarnation=$1 AND digest=$4",
+                "UPDATE nofy_runtime_media_objects_v1 SET digest=?,payload=? WHERE incarnation=? AND digest=?",
+            );
+        let previous = crate::system::content_digest(prior)?;
+        let digest = crate::system::content_digest(stage)?;
+        let payload = encode(stage)?;
+        let changed = match self.dialect {
+            NetworkDialect::Postgres => sqlx::query(stmt)
+                .bind(prior.ticket().incarnation().as_str())
+                .bind(digest)
+                .bind(payload)
+                .bind(previous),
+            NetworkDialect::MySql => sqlx::query(stmt)
+                .bind(digest)
+                .bind(payload)
+                .bind(prior.ticket().incarnation().as_str())
+                .bind(previous),
+        }
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(invalid("media stage changed concurrently"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn publish_job_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        submission: &crate::runtime_contract::ProgramSubmission,
+        allow_publish: bool,
+    ) -> Result<(), Error> {
+        for (origin, reference) in crate::media::job_media_references(submission)? {
+            let stmt = self.query(
+                "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=$1 FOR UPDATE",
+                "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=? FOR UPDATE",
+            );
+            let row = sqlx::query(stmt)
+                .bind(reference.id())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| invalid("media source reservation missing"))?;
+            let stage: MediaStage =
+                decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
+            if stage.ticket().incarnation().as_str()
+                != row.try_get::<String, _>("incarnation").map_err(db_error)?
+                || crate::system::content_digest(&stage)?
+                    != row.try_get::<String, _>("digest").map_err(db_error)?
+            {
+                return Err(invalid("media stage record identity changed"));
+            }
+            let published = stage.clone().publish_job(
+                self.authority_identity(),
+                &origin,
+                reference,
+                allow_publish,
+            )?;
+            if published != stage {
+                self.update_media_stage(tx, &stage, &published).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -125,46 +201,22 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         let committed = if prior.as_ref() == Some(&stage) {
             stage
         } else if let Some(prior) = prior {
-            let stmt = self.query(
-                "UPDATE nofy_runtime_media_objects_v1 SET digest=$2,payload=$3 WHERE incarnation=$1 AND digest=$4",
-                "UPDATE nofy_runtime_media_objects_v1 SET digest=?,payload=? WHERE incarnation=? AND digest=?",
-            );
-            let previous = crate::system::content_digest(&prior)?;
-            let digest = crate::system::content_digest(&stage)?;
-            let payload = encode(&stage)?;
-            let changed = match self.dialect {
-                NetworkDialect::Postgres => sqlx::query(stmt)
-                    .bind(ticket.incarnation().as_str())
-                    .bind(digest)
-                    .bind(payload)
-                    .bind(previous),
-                NetworkDialect::MySql => sqlx::query(stmt)
-                    .bind(digest)
-                    .bind(payload)
-                    .bind(ticket.incarnation().as_str())
-                    .bind(previous),
-            }
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?
-            .rows_affected();
-            if changed != 1 {
-                return Err(invalid("media stage changed concurrently"));
-            }
+            self.update_media_stage(&mut tx, &prior, &stage).await?;
             stage
         } else {
             let stmt = self.query(
                 concat!(
-                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,digest,payload) ",
-                    "VALUES($1,$2,$3) ON CONFLICT(incarnation) DO NOTHING"
+                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
+                    "VALUES($1,$2,$3,$4) ON CONFLICT(incarnation) DO NOTHING"
                 ),
                 concat!(
-                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,digest,payload) ",
-                    "VALUES(?,?,?) ON DUPLICATE KEY UPDATE incarnation=incarnation"
+                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
+                    "VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE incarnation=incarnation"
                 ),
             );
             sqlx::query(stmt)
                 .bind(ticket.incarnation().as_str())
+                .bind(ticket.reference_id())
                 .bind(crate::system::content_digest(&stage)?)
                 .bind(encode(&stage)?)
                 .execute(&mut *tx)
@@ -196,8 +248,19 @@ mod tests {
     async fn contract(url: &str) {
         let store = NetworkRuntimeCore::connect(url).await.unwrap();
         let ticket = catalog_contract(&store, store.authority_identity()).await;
+        let published =
+            crate::media::publication_contract(&store, store.authority_identity()).await;
         drop(store);
         let reopened = NetworkRuntimeCore::connect(url).await.unwrap();
+        assert!(matches!(
+            reopened
+                .media_stage(&published)
+                .await
+                .unwrap()
+                .unwrap()
+                .state(),
+            MediaStageState::Reachable { .. }
+        ));
         assert!(matches!(
             reopened
                 .media_stage(&ticket)
