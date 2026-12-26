@@ -394,6 +394,8 @@ def main(argv=None):
     parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
     parser.add_argument("--reference-root",type=Path)
     parser.add_argument("--ci-logs",type=Path)
+    parser.add_argument("--prior-c5-state",type=Path,action="append",default=[],
+                        help="Read-only prior C5 campaign state; exclude every previously admitted case pair")
     parser.add_argument("--native-preflight",type=Path)
     parser.add_argument("--memory-preflight",type=Path)
     parser.add_argument("--codec-profile",type=Path)

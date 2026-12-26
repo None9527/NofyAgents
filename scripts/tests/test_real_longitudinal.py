@@ -1,10 +1,11 @@
 """Offline tests of C5 independent scoring and physical-friction evidence."""
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from live_eval.real_longitudinal_ops import expectations, parse, compact
-from live_eval.real_longitudinal_runner import tool_friction, verifier_args
+from live_eval.real_longitudinal_runner import tool_friction, verifier_args, remaining_case_plan
 class RealLongitudinalTests(unittest.TestCase):
     def test_mixed_and_missing_after_are_not_conflated(self):
         before={"tests":[{"test":"mixed","status":"FAILED"},{"test":"mixed","status":"ok"},
@@ -51,6 +52,42 @@ class RealLongitudinalTests(unittest.TestCase):
         self.assertEqual(got["repeat_failed_exact_arguments"],1)
         self.assertEqual(got["unavailable_executable_errors"],3)
         self.assertEqual(got["repeated_unavailable_executable"],2)
+
+    def test_continuation_excludes_admitted_pairs_and_enforces_original_ceiling(self):
+        tasks = {cid: {"task": {"id": cid}} for cid in ("a", "b", "c", "d", "e", "f")}
+        order = [("aflow-shared-contract", "a", "learn"), ("aflow-shared-contract", "b", "holdout"),
+                 ("aflow-shared-contract", "c", "holdout"), ("model-protocol", "d", "learn"),
+                 ("model-protocol", "e", "holdout"), ("model-protocol", "f", "holdout")]
+        with tempfile.TemporaryDirectory() as tmp:
+            prior=Path(tmp)/"prior"; campaign=prior/"c5-real-longitudinal"; authority=prior/"authority"
+            campaign.mkdir(parents=True);authority.mkdir()
+            (campaign/"manifest.json").write_text(json.dumps({"protocol":"nofy.c5.real-longitudinal/v1",
+                "model":"m","arms":["cold","experience"],"tasks":tasks}))
+            (campaign/"summary.json").write_text(json.dumps({"continuity_rows":[],
+                "gateway":{"states":{"unknown":1,"completed":2},"admitted_attempts":3,"request_limit":10}}))
+            (campaign/"cold-a.intent.json").write_text("{}")
+            (campaign/"cold-b.intent.json").write_text("{}")
+            dbpath=authority/"dispatch.sqlite3"
+            with sqlite3.connect(dbpath) as db:
+                db.execute("CREATE TABLE attempt (id INTEGER PRIMARY KEY, status TEXT, request_digest TEXT)")
+                db.executemany("INSERT INTO attempt(status,request_digest) VALUES(?,?)",
+                               [("unknown","old"),("completed","one"),("completed","two")])
+            prior_bytes=dbpath.read_bytes()
+            selected,remaining,proof=remaining_case_plan(tasks,order,"m",7,[prior])
+            self.assertEqual(set(selected),{"d","e","f"})
+            self.assertEqual(remaining,order[3:])
+            self.assertEqual(proof["excluded_admitted_pairs"],["a","b"])
+            self.assertEqual(proof["prior_authorities"][0]["unknown_request_digests"],["old"])
+            self.assertEqual(proof["prior_attempts"],3)
+            self.assertEqual(prior_bytes,dbpath.read_bytes())
+            with self.assertRaisesRegex(RuntimeError,"ceiling"):
+                remaining_case_plan(tasks,order,"m",8,[prior])
+            with self.assertRaisesRegex(ValueError,"duplicate"):
+                remaining_case_plan(tasks,order,"m",4,[prior,prior])
+            with self.assertRaisesRegex(RuntimeError,"incompatible"):
+                remaining_case_plan(tasks,order,"other",7,[prior])
+            with self.assertRaisesRegex(RuntimeError,"source/task changed"):
+                remaining_case_plan(tasks|{"a":{"task":{"id":"replaced"}}},order,"m",7,[prior])
 
     def test_native_verifier_split_preserves_exact_source(self):
         code="# " + "研究"*4000 + "\nprint('VERIFIED')"

@@ -3,7 +3,7 @@ No repeated paid admission. Same main preset, tools, source and evidence;
 the only deliberate arm difference is training-time experience retention.
 """
 from __future__ import annotations
-import collections,hashlib,json,os,time
+import collections,hashlib,json,os,sqlite3,time
 from pathlib import Path
 
 from .client import NofyHttpClient
@@ -51,6 +51,71 @@ def task_set(ref,logs):
         order.extend((family,h,"holdout") for h in held)
     assert len(by_id)==9 and set(by_id)=={i for _,i,_ in order}
     return by_id,order
+
+def remaining_case_plan(tasks, order, model, request_limit, prior_states):
+    """Validate immutable prior receipts and remove their paired cases.
+
+    A fresh experiment can never silently retry an admitted or uncertain case.
+    If a family no longer has both a learning and held-out goal, omit it from
+    this transfer experiment rather than invent a new comparison.
+    """
+    if not prior_states:
+        return tasks, order, None
+    attempted=set();proofs=[];used=0;ceiling=None;seen=set()
+    for state in prior_states:
+        state=state.resolve()
+        if state in seen:
+            raise ValueError("duplicate prior C5 authority")
+        seen.add(state)
+        directory=state/"c5-real-longitudinal"
+        manifest_path=directory/"manifest.json";summary_path=directory/"summary.json"
+        manifest=json.loads(manifest_path.read_text());summary=json.loads(summary_path.read_text())
+        if (manifest.get("protocol")!="nofy.c5.real-longitudinal/v1"
+                or manifest.get("model")!=model or manifest.get("arms")!=list(ARMS)
+                or summary.get("continuity_rows")):
+            raise RuntimeError("incompatible prior campaign or continuity admissions")
+        normalized_tasks=json.loads(json.dumps(tasks))
+        if not all(cid in normalized_tasks and task==normalized_tasks[cid] for cid,task in manifest["tasks"].items()):
+            raise RuntimeError("prior C5 source/task changed")
+        # The prior DB is opened explicitly read-only. Validate exactly the
+        # terminal receipt census, not a previous estimate of usage.
+        with sqlite3.connect((state/"authority/dispatch.sqlite3").as_uri()+"?mode=ro",uri=True) as db:
+            receipts=db.execute("SELECT status,request_digest FROM attempt ORDER BY id").fetchall()
+        statuses=dict(collections.Counter(status for status,_ in receipts))
+        if ("admitted" in statuses or statuses!=summary["gateway"]["states"]
+                or len(receipts)!=summary["gateway"]["admitted_attempts"]):
+            raise RuntimeError("prior physical ledger and terminal summary disagree")
+        intents=[]
+        for entry in sorted(directory.glob("*.intent.json")):
+            label=entry.name.removesuffix(".intent.json")
+            arm,cid=label.split("-",1)
+            if arm not in ARMS or cid not in manifest["tasks"]:
+                raise RuntimeError("unknown prior admission intent")
+            attempted.add(cid);intents.append(label)
+        if not receipts or not intents:
+            raise RuntimeError("prior C5 campaign has no admissible history")
+        used+=len(receipts)
+        if ceiling is None:
+            ceiling=summary["gateway"]["request_limit"]
+        proofs.append({"manifest_sha256":hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                       "summary_sha256":hashlib.sha256(summary_path.read_bytes()).hexdigest(),
+                       "attempts":len(receipts),"states":statuses,"intents":intents,
+                       "unknown_request_digests":[d for status,d in receipts if status in ("unknown","usage_unknown")]})
+    if request_limit+used>ceiling:
+        raise RuntimeError("new and prior C5 admissions exceed original campaign ceiling")
+    remaining=[];excluded=[]
+    for family in FAMILY_ORDER:
+        candidates=[cid for fam,cid,_ in order if fam==family and cid not in attempted]
+        if len(candidates)<2:
+            excluded.extend({"family":family,"case":cid,"reason":"not enough fresh cases for paired learning and holdout"} for cid in candidates)
+            continue
+        remaining.extend((family,cid,"learn" if idx==0 else "holdout") for idx,cid in enumerate(candidates))
+    if not remaining:
+        raise RuntimeError("no independent C5 comparison remains")
+    selected={cid:tasks[cid] for _,cid,_ in remaining}
+    return selected,remaining,{"prior_authorities":proofs,"prior_attempts":used,
+        "original_ceiling":ceiling,"excluded_admitted_pairs":sorted(attempted),
+        "excluded_unpaired":excluded,"prior_unknown_replayed":False}
 
 def continuity_specs(logs):
     ops=assemble(logs)
@@ -170,11 +235,15 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
             or memory_rows["holdout"]["retained"]!=0 or memory_rows["holdout"]["reads"]!=1
             or memory_rows["cold"]["retained"]!=0 or memory_rows["cold"]["reads"]!=1):
         raise RuntimeError("native experience preflight required")
+    by_id,order,continuation=remaining_case_plan(by_id,order,gateway.model,args.request_limit,
+        getattr(args,"prior_c5_state",[]))
     out=phase_dir(args.state_dir,"c5-real-longitudinal",{
         "protocol":"nofy.c5.real-longitudinal/v1","model":gateway.model,"preset_version":main_agent_preset_version(),
         "arms":ARMS,"order":order,"tasks":by_id,"continuity":continuity,"continuity_source_hashes":{p:digest(v) for p,v in continuity_files.items()},"preflight_sha256":hashlib.sha256(args.native_preflight.read_bytes()).hexdigest(),
         "memory_preflight_sha256":hashlib.sha256(args.memory_preflight.read_bytes()).hexdigest(),
+        "continuation":continuation,
         "semantics":"same official main; both arms have read-only memory for holdouts; retention possible only in experience training; independent failed training cannot transfer"})
+    active_families=tuple(family for family in FAMILY_ORDER if any(f==family for f,_,_ in order))
     scrub=SecretScrubber();scrub.register(gateway.token);hosts={};contexts={};rows=[];cleanup={};failure=None;skips=[];continued=[]
     try:
         # One isolated Host per arm; separate project-memory namespace per family.
@@ -183,7 +252,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                 api_key_env=key_env,scrubber=scrub,concurrency=4,keep_state=True)
             hosts[arm]=m
             cli=NofyHttpClient(m.start(),m.token,scrubber=scrub)
-            for family in FAMILY_ORDER:
+            for family in active_families:
                 identifier=f"c5-{arm}-{family}"
                 dep=deploy_main_agent_project(cli,project_id=identifier,system_name=identifier,
                     base_url=gateway.base_url,model=gateway.model,workspace_dir=m.omni_ws_dir,
@@ -217,10 +286,14 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                 for arm,m in hosts.items():
                     start=time.monotonic()
                     cli=NofyHttpClient(m.restart(hard_kill=True),m.token,scrubber=scrub)
-                    for fam in FAMILY_ORDER:contexts[arm,fam]["client"]=cli
+                    for fam in active_families:contexts[arm,fam]["client"]=cli
                     write_once(out/(f"{arm}-{family}.restart.json"),{"host_starts":m.start_count,"hard_kill":True,"wall_ms":int(1000*(time.monotonic()-start))})
         for arm in ARMS:
-            family="ci-incident";ctx=contexts[arm,family];m=hosts[arm]
+            family="ci-incident"
+            if family not in active_families:
+                skips.extend({"family":family,"arm":arm,"case":q["id"],"reason":"no fresh paired CI learning family"} for q in continuity)
+                continue
+            ctx=contexts[arm,family];m=hosts[arm]
             if arm=="experience" and not ctx["verified_training"]:
                 skips.extend({"family":family,"arm":arm,"case":q["id"],"reason":"unverified learning"} for q in continuity)
                 continue
