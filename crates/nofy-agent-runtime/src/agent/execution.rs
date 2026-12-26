@@ -28,13 +28,13 @@ impl Agent {
             if content.is_empty() {
                 return Err(Error::Composition("input content must not be empty".into()));
             }
-            if content
+            let has_media = content
                 .iter()
-                .any(|part| matches!(part, crate::InputPart::Media { .. }))
-            {
-                return Err(Error::Composition(
-                    "typed media requires an installed authorized materializer".into(),
-                ));
+                .any(|part| matches!(part, crate::InputPart::Media { .. }));
+            for part in &content {
+                if let crate::InputPart::Media { reference } = part {
+                    crate::media::validate_original_model_media(&context, reference)?;
+                }
             }
             let has_images = content
                 .iter()
@@ -55,7 +55,7 @@ impl Agent {
                     ));
                 }
             }
-            Some(if has_images {
+            Some(if has_images || has_media {
                 Message::UserParts { content }
             } else {
                 Message::User {

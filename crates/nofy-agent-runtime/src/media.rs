@@ -4,9 +4,16 @@
 //! The catalog/owner authority will issue scoped references and fence deletion;
 //! a digest or physical blob record never grants access to an Agent.
 mod local;
+mod model_input;
 mod read;
 mod stage;
 pub use local::LocalMediaBlobStore;
+pub(crate) use model_input::OriginalMediaBinding;
+#[cfg(feature = "sqlite")]
+pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
+pub use model_input::{
+    has_media_references, read_original_model_media, validate_original_model_media,
+};
 pub use read::{
     JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest,
     MediaStoreResolver, read_original_job_bytes,

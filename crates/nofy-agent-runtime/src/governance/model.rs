@@ -820,18 +820,10 @@ where
             .get("store")
             .is_none_or(|v| v.is_null() || v == false)
         && crate::model_journal::enabled(context);
-    // A stored reference is not an image or a provider file handle. Until
-    // authorized media materialization supplies the route-specific form, a
-    // model must not silently see a text-only substitute or trigger billing.
-    if request.messages.iter().any(|message| match message {
-        crate::Message::UserParts { content } => content
-            .iter()
-            .any(|part| matches!(part, crate::InputPart::Media { .. })),
-        _ => false,
-    }) {
-        return Err(Error::Composition(
-            "unmaterialized media reference in model request".into(),
-        ));
+    // A typed reference remains logical throughout governance. Only a
+    // route with an explicit authorized media contract can reach dispatch.
+    if crate::media::has_media_references(&request) {
+        model.validate_media_input(&request, context)?;
     }
     let Some(control) = context.capabilities.get::<BudgetControl>() else {
         if crate::model_journal::enabled(context) {

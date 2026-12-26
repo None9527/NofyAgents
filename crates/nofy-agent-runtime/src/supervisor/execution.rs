@@ -21,7 +21,17 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             store,
             ttl: Duration::from_secs(30),
             session_registry: None,
+            media_resolver: None,
         }
+    }
+    /// Supply the trusted byte-store resolver for job-owned media. The Runtime
+    /// still obtains every read grant from its own durable catalog.
+    pub fn with_media_store_resolver(
+        mut self,
+        resolver: Arc<dyn crate::media::MediaStoreResolver>,
+    ) -> Self {
+        self.media_resolver = Some(resolver);
+        self
     }
     pub fn with_session_registry(mut self, registry: crate::registry::ModuleRegistry) -> Self {
         self.session_registry = Some(Arc::new(registry));

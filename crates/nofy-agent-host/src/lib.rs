@@ -80,6 +80,7 @@ pub struct KernelHostBuilder {
     loader_helper: Option<PathBuf>,
     extensions: Vec<Arc<dyn HostExtension>>,
     runtime_selection: RuntimeSelection,
+    media_resolver: Option<Arc<dyn nofy_agent_runtime::media::MediaStoreResolver>>,
 }
 
 impl KernelHostBuilder {
@@ -93,6 +94,7 @@ impl KernelHostBuilder {
             loader_helper: None,
             extensions: Vec::new(),
             runtime_selection: RuntimeSelection::default(),
+            media_resolver: None,
         }
     }
 
@@ -121,6 +123,16 @@ impl KernelHostBuilder {
     /// Pin the standalone `nofy-proc-daemon` helper binary for sandboxed tools.
     pub fn with_loader_helper(mut self, path: impl Into<PathBuf>) -> Self {
         self.loader_helper = Some(path.into());
+        self
+    }
+
+    /// Install byte stores for atomically submitted job-owned media. The
+    /// native Runtime remains the sole source of read authorization.
+    pub fn with_media_store_resolver(
+        mut self,
+        resolver: Arc<dyn nofy_agent_runtime::media::MediaStoreResolver>,
+    ) -> Self {
+        self.media_resolver = Some(resolver);
         self
     }
 
@@ -305,8 +317,12 @@ impl KernelHostBuilder {
         }
 
         let control = ControlPlane::new(Arc::new(catalog), registry.clone());
-        let supervisor =
-            Arc::new(RunSupervisor::new(runtime.clone()).with_session_registry(registry.clone()));
+        let mut supervisor =
+            RunSupervisor::new(runtime.clone()).with_session_registry(registry.clone());
+        if let Some(resolver) = self.media_resolver {
+            supervisor = supervisor.with_media_store_resolver(resolver);
+        }
+        let supervisor = Arc::new(supervisor);
         let registry = Arc::new(registry);
         let wake = Arc::new(tokio::sync::Notify::new());
         let stop = CancellationToken::new();

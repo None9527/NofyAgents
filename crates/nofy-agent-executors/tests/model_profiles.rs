@@ -3750,3 +3750,229 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
         }
     }
 }
+
+/// A real submitted-job worker reopens the native authority and immutable byte
+/// store, then sends the exact PNG through each official native wire codec.
+/// The journal/checkpoint retains only its typed source identity.
+#[tokio::test]
+async fn native_original_media_reaches_three_wires_without_checkpoint_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use nofy_agent_runtime::{
+        Checkpointer, InputPart, RunOutcome, StaticPrompt,
+        compile::compile_agent,
+        durable::SqliteStore,
+        interjection::PendingInterjection,
+        media::{
+            JobMediaOrigin, LocalMediaBlobStore, MediaBlobStore, MediaStageCatalog,
+            MediaStageCommand, MediaStageTicket, MediaStoreResolver,
+        },
+        program::CompiledProgram,
+        registry::{InstanceFactory, ModuleDefinition, ModuleRef, ModuleRegistry},
+        runtime_contract::{JobLifecycle, ProgramSubmission},
+        supervisor::RunSupervisor,
+    };
+    struct Resolve(Arc<dyn MediaBlobStore>);
+    impl MediaStoreResolver for Resolve {
+        fn resolve(&self, identity: &str) -> Result<Arc<dyn MediaBlobStore>, Error> {
+            if identity != "fixture-media" {
+                return Err(Error::Composition("unknown fixture store".into()));
+            }
+            Ok(self.0.clone())
+        }
+    }
+    // A tiny original 1x1 PNG. Its exact encoded bytes are used as the
+    // independent wire assertion, not reconstructed by the adapter.
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFZkAAAAASUVORK5CYII=").unwrap();
+    let encoded = STANDARD.encode(&png);
+    for profile in ["chat_completions", "responses", "messages"] {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let server = server(vec![if profile == "chat_completions" {
+            Wire::Wait(gate.clone())
+        } else {
+            frames(profile, ordinary(profile, "original seen"))
+        }])
+        .await;
+        let (artifact, mut config) = declarations(profile);
+        config["native_codec"] = json!(match profile {
+            "chat_completions" => "chat_completions_v1",
+            "responses" => "responses_v1",
+            _ => "messages_v2",
+        });
+        config["request_message_projection"] = json!(true);
+        let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
+        let protocol = ProtocolFactory::trusted()
+            .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
+            .unwrap();
+        let mut config = manifest()["profiles"][profile]["connection"].clone();
+        config["base_url"] = json!(server.url);
+        config["allow_insecure_http"] = json!(true);
+        config["allow_private_networks"] = json!(true);
+        config["models"] = json!(["model"]);
+        let connection = ConnectionFactory::resilient(Arc::new(Credentials))
+            .unwrap()
+            .build(&config, &BTreeMap::new())
+            .unwrap();
+        let model = ProgrammedModelFactory::default()
+            .build(
+                &json!({"model":"model"}),
+                &BTreeMap::from([
+                    ("protocol".into(), protocol),
+                    ("connection".into(), connection),
+                ]),
+            )
+            .unwrap();
+        let mut registry = ModuleRegistry::default();
+        for (name, module) in [
+            ("model", model),
+            (
+                "prompt",
+                ModuleInstance::Prompt(Arc::new(StaticPrompt("Inspect the image.".into()))),
+            ),
+        ] {
+            let factory = format!("fixture.media.{name}");
+            registry
+                .register_factory(Arc::new(InstanceFactory::new(&factory, "1", module)))
+                .unwrap();
+            registry
+                .define(ModuleDefinition {
+                    reference: ModuleRef::new(name, "1"),
+                    factory,
+                    config: json!({}),
+                    dependencies: Default::default(),
+                })
+                .unwrap();
+        }
+        registry
+            .register_factory(Arc::new(
+                nofy_agent_runtime::model_journal::ModelJournalFactory,
+            ))
+            .unwrap();
+        registry
+            .define(ModuleDefinition {
+                reference: ModuleRef::new("journal", "1"),
+                factory: "binding.model_journal".into(),
+                config: json!({}),
+                dependencies: Default::default(),
+            })
+            .unwrap();
+        let definition = serde_json::from_value(json!({
+            "name":"media-fixture", "model":{"id":"model","version":"1"},
+            "prompt":{"id":"prompt","version":"1"},
+            "bindings":[{"id":"journal","version":"1"}],
+            "settings": {"model":{"stream":profile != "chat_completions"}}
+        }))
+        .unwrap();
+        let compiled =
+            CompiledProgram::for_agent(&compile_agent(definition, &registry).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runtime.sqlite");
+        let media = dir.path().join("media");
+        let store = SqliteStore::open(&db).unwrap();
+        let bytes = LocalMediaBlobStore::open(&media).unwrap();
+        let origin = JobMediaOrigin {
+            run_id: "original".into(),
+            thread_id: "media-thread".into(),
+            attachment_index: 0,
+        };
+        let ticket = MediaStageTicket::fresh(
+            store.logical_identity().into(),
+            "fixture-media".into(),
+            origin,
+            "image/png".into(),
+        )
+        .unwrap();
+        store
+            .mutate_media_stage(&ticket, MediaStageCommand::Reserve)
+            .await
+            .unwrap();
+        let blob = bytes
+            .ingest(
+                ticket.incarnation(),
+                Box::pin(futures::stream::iter([Ok(png.clone())])),
+                None,
+            )
+            .await
+            .unwrap();
+        let stored = store
+            .mutate_media_stage(&ticket, MediaStageCommand::Verify(blob))
+            .await
+            .unwrap();
+        let reference = stored.reference().unwrap();
+        let original = ProgramSubmission::for_program(
+            &compiled,
+            "media-thread",
+            "original",
+            Some(PendingInterjection {
+                text: "Inspect.".into(),
+                attachments: vec![InputPart::Media {
+                    reference: reference.clone(),
+                }],
+            }),
+        )
+        .unwrap();
+        let key = original.thread_key();
+        store.enqueue_program_job(original).await.unwrap();
+        drop(store);
+        drop(bytes);
+        let store = SqliteStore::open(&db).unwrap();
+        let bytes = LocalMediaBlobStore::open(&media).unwrap();
+        let supervisor = RunSupervisor::new(store.clone())
+            .with_media_store_resolver(Arc::new(Resolve(Arc::new(bytes))));
+        let result = if profile == "chat_completions" {
+            let worker =
+                tokio::spawn(
+                    async move { supervisor.execute_submitted(&registry, "original").await },
+                );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while server.capture.requests.lock().unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // The provider has accepted the request but blocked its reply.
+            // Verify the *actual pending* checkpoint, not just the final state.
+            let live = store.load(&key).await.unwrap().unwrap();
+            assert!(live.state.pending_model.as_ref().is_some_and(|pending| {
+                pending.request.messages.iter().any(|message| matches!(
+                    message, Message::UserParts { content } if content.iter().any(|part| matches!(
+                        part, InputPart::Media { reference: retained } if retained == &reference
+                    ))
+                ))
+            }));
+            assert!(!serde_json::to_string(&live).unwrap().contains(&encoded));
+            gate.notify_one();
+            worker.await.unwrap().unwrap().unwrap()
+        } else {
+            supervisor
+                .execute_submitted(&registry, "original")
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            matches!(result, RunOutcome::Completed { .. }),
+            "{profile}: {result:?}"
+        );
+        {
+            let requests = server.capture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{profile}: unexpected model calls");
+            let wire = requests.first().unwrap().1.to_string();
+            assert_eq!(
+                wire.matches(&encoded).count(),
+                1,
+                "{profile}: exact bytes only once"
+            );
+            assert!(!wire.contains(reference.id()));
+        }
+        let checkpoint = store.load(&key).await.unwrap().unwrap();
+        assert!(checkpoint.state.messages.iter().any(|message| matches!(
+            message, Message::UserParts { content } if content.iter().any(|part| matches!(
+                part, InputPart::Media { reference: retained } if retained == &reference
+            ))
+        )));
+        let persisted = serde_json::to_string(&checkpoint).unwrap();
+        assert!(!persisted.contains(&encoded));
+        assert!(!persisted.contains("data:image/"));
+    }
+}

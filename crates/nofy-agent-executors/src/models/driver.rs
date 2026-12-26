@@ -14,8 +14,8 @@ use futures::{Stream, StreamExt};
 use nofy_agent_runtime::model::timing::{AttemptTiming, Phase};
 use nofy_agent_runtime::model::{PhysicalDispatch, physical::PhysicalObservation};
 use nofy_agent_runtime::{
-    Error, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest, ModelResponse,
-    ModelStream, RunContext, model::ModelRequestBound,
+    Error, InputPart, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest,
+    ModelResponse, ModelStream, RunContext, model::ModelRequestBound,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -146,6 +146,41 @@ impl Drop for OutputStream {
     }
 }
 
+impl ProgrammedModel {
+    // Original blobs are expanded only in this explicit wire data plane, not
+    // in Runtime history, journal fingerprint, routing, admission or compact.
+    async fn materialize_original_images(
+        &self,
+        mut request: ModelRequest,
+        context: &RunContext,
+    ) -> Result<ModelRequest, Error> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if !nofy_agent_runtime::media::has_media_references(&request) {
+            return Ok(request);
+        }
+        self.validate_media_input(&request, context)?;
+        for message in &mut request.messages {
+            if let Message::UserParts { content } = message {
+                for part in content {
+                    if let InputPart::Media { reference } = part {
+                        let bytes = nofy_agent_runtime::media::read_original_model_media(
+                            context,
+                            reference,
+                            Some(self.program.limits.max_input_bytes as u64),
+                        )
+                        .await?;
+                        let mime = reference.declared_mime().to_ascii_lowercase();
+                        *part = InputPart::Image {
+                            url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                        };
+                    }
+                }
+            }
+        }
+        Ok(request)
+    }
+}
+
 #[async_trait::async_trait]
 impl Model for ProgrammedModel {
     fn tracks_dispatch(&self) -> bool {
@@ -199,6 +234,55 @@ impl Model for ProgrammedModel {
             },
         ))
     }
+    fn validate_media_input(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<(), Error> {
+        if !nofy_agent_runtime::media::has_media_references(request) {
+            return Ok(());
+        }
+        if self.program.native_codec.is_none()
+            || !self.program.request_message_projection
+            || !self.program.capabilities.image_input
+        {
+            return Err(Error::Composition(
+                "selected route cannot losslessly materialize original media".into(),
+            ));
+        }
+        let mut encoded = 0u64;
+        for message in &request.messages {
+            if let Message::UserParts { content } = message {
+                for part in content {
+                    if let InputPart::Media { reference } = part {
+                        if !reference
+                            .declared_mime()
+                            .to_ascii_lowercase()
+                            .starts_with("image/")
+                        {
+                            return Err(Error::Composition(
+                                "selected route supports original images, not this media type"
+                                    .into(),
+                            ));
+                        }
+                        nofy_agent_runtime::media::validate_original_model_media(
+                            context, reference,
+                        )?;
+                        encoded = encoded
+                            .saturating_add(reference.byte_len().div_ceil(3).saturating_mul(4))
+                            .saturating_add(reference.declared_mime().len() as u64)
+                            .saturating_add(13);
+                    }
+                }
+            }
+        }
+        if encoded > self.program.limits.max_input_bytes as u64 {
+            return Err(Error::Composition(
+                "original images exceed selected route wire capacity".into(),
+            ));
+        }
+        Ok(())
+    }
     fn capabilities(&self) -> ModelCapabilities {
         self.program.capabilities.clone()
     }
@@ -215,6 +299,7 @@ impl Model for ProgrammedModel {
         request: &ModelRequest,
         context: &RunContext,
     ) -> Result<ModelRequestBound, Error> {
+        self.validate_media_input(request, context)?;
         let limits = self.connection.config.endpoint_limits.get(&self.model);
         let admission = self
             .program
@@ -252,6 +337,7 @@ impl Model for ProgrammedModel {
         if context.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        self.validate_media_input(&request, context)?;
         self.validate_settings(&request.settings)?;
         encoded(&request, self.program.limits.max_input_bytes)?;
         let admission = self
@@ -263,6 +349,15 @@ impl Model for ProgrammedModel {
                 context.cancel.clone(),
             )
             .await?;
+        let request = if nofy_agent_runtime::media::has_media_references(&request) {
+            let projected = self.materialize_original_images(request, context).await?;
+            // Admission used the logical request. The existing transport cap
+            // is checked against the actual native wire representation.
+            encoded(&projected, self.program.limits.max_input_bytes)?;
+            projected
+        } else {
+            request
+        };
         let program = self.program.clone();
         let connection = self.connection.clone();
         let model = self.model.clone();

@@ -3,6 +3,7 @@
 use crate::program::{CompiledProgram, ExecutionPlan};
 mod child_retry;
 mod execution;
+mod media;
 mod permission_mode;
 mod scoped_approvals;
 mod storage;
@@ -256,4 +257,5 @@ pub struct RunSupervisor<A: RuntimeAuthority = SqliteStore> {
     store: A,
     ttl: Duration,
     session_registry: Option<Arc<crate::registry::ModuleRegistry>>,
+    media_resolver: Option<crate::media::ResolverHandle>,
 }

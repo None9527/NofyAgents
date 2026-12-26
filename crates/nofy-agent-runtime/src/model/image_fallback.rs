@@ -129,7 +129,7 @@ impl ImageFallback {
         }
     }
     fn view(&self, mut request: ModelRequest) -> Option<(ModelRequest, u64)> {
-        if super::has_hosted_tools(&request) {
+        if super::has_hosted_tools(&request) || crate::media::has_media_references(&request) {
             return None;
         }
         match self.mode {
@@ -198,6 +198,13 @@ impl Model for ImageFallback {
     }
     fn capabilities(&self) -> ModelCapabilities {
         self.model.capabilities()
+    }
+    fn validate_media_input(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<(), Error> {
+        self.model.validate_media_input(request, context)
     }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.model.validate_settings(settings)

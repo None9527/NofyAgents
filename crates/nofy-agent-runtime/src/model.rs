@@ -603,6 +603,20 @@ pub trait Model: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities::default()
     }
+    /// Pure route/source validation before any provider reservation. Models
+    /// must opt in explicitly; ordinary legacy image URLs are unaffected.
+    fn validate_media_input(
+        &self,
+        request: &ModelRequest,
+        _context: &RunContext,
+    ) -> Result<(), Error> {
+        if crate::media::has_media_references(request) {
+            return Err(Error::Composition(
+                "unmaterialized media reference in model request".into(),
+            ));
+        }
+        Ok(())
+    }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.capabilities().validate_settings(settings)
     }

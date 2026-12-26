@@ -294,6 +294,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 "job initialization must continue through the job worker".into(),
             ));
         }
+        self.bind_original_media(context, &saved.submission, lease)?;
         let receipt = Arc::new(InitialReceipt {
             store: self.store.clone(),
             lease: lease.clone(),

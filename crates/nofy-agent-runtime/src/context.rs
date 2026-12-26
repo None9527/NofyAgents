@@ -54,6 +54,7 @@ pub(crate) struct RunServices {
     #[cfg(feature = "sqlite")]
     turn_approval: Option<std::sync::Arc<crate::supervisor::TurnApprovalPolicy>>,
     hook_effects: Option<std::sync::Arc<crate::hooks::primitive::NativeControl>>,
+    original_media: Option<std::sync::Arc<crate::media::OriginalMediaBinding>>,
 }
 impl RunServices {
     pub fn capture(context: &RunContext) -> Self {
@@ -70,6 +71,7 @@ impl RunServices {
             #[cfg(feature = "sqlite")]
             turn_approval: context.capabilities.get(),
             hook_effects: context.capabilities.get(),
+            original_media: context.capabilities.get(),
         }
     }
     pub fn restore(self, context: &mut RunContext) -> Result<(), crate::Error> {
@@ -96,6 +98,9 @@ impl RunServices {
         #[cfg(feature = "sqlite")]
         if let Some(supervisor) = self.supervisor {
             context.capabilities.insert_arc(supervisor);
+        }
+        if let Some(media) = self.original_media {
+            context.capabilities.insert_arc(media);
         }
         if let Some(effects) = self.hook_effects {
             context.capabilities.insert_arc(effects);

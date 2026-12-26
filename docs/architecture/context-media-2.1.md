@@ -100,3 +100,54 @@ Existing text-only request construction, meter admission and native
 protocol codecs remain unchanged on the ordinary path. This is a
 model-facing projection over the existing evidence authority, not an
 extra reasoning model, blanket media budget or vendor-locked kernel.
+
+### Implemented original-image wire slice (not historical/media GC acceptance)
+
+The initial job worker now installs a private live source binding from the
+actual committed job submission and its own fenced lease. The Host/SDK may
+supply a trusted byte-store resolver, but it cannot manufacture access by
+registering a storage backend or by copying a digest. The runtime checks
+both run and thread identities; inherited child contexts cannot claim their
+parent's original sources. The normal initial-input checkpoint is committed
+and acknowledged before an adapter can obtain a read hold.
+
+The logical request, model router, native journal fingerprint and compaction
+history retain typed media references. The ordinary model dispatch boundary
+requires an explicit adapter media contract before resource admission.
+Only official native codecs with the native request projection and declared
+image-input capability materialize original images in this slice. Their
+transport-side reader acquires a new one-use durable hold, resolves the
+catalog-issued store identity, independently verifies complete original byte
+length and SHA-256, and releases only after the physical byte stream has
+ended or reached a known quiescent boundary. An aborted in-flight read
+retains its hold. Temporary bytes are encoded in the native transport path,
+not in the logical request or repeated Rhai control-state tree.
+
+Routers match typed image intent; incompatible backup routes are skipped
+instead of silently substituting text or charging for an impossible model
+call. The legacy image/context omission fallback cannot strip a request
+containing typed sources. Unsupported modalities, missing bindings and
+capacity violations fail explicitly. The existing adapter wire capacity is
+enforced on encoded bytes; it is not a model context-window policy.
+
+The local integration fixture uses a real submitted-job worker, reopened
+SQLite authority and reopened immutable store, and exact original PNG bytes.
+The three official native protocol loopbacks each receive the original bytes
+once; while the Chat Completions provider is deliberately blocked after
+acceptance, the persisted pending request is inspected and contains the
+typed reference, not base64. Final checkpoints retain that same original
+reference. The fixture does not claim real visual recognition quality,
+historical attachment resolution, resumable cross-branch access or deletion
+safety; those are distinct gates. No caching of arbitrary encoded variants
+or full-video materialization has been added. Unknown physical retirement
+remains pinned rather than deleting based on elapsed time.
+
+Next: use the same native authority for prior same-thread committed sources,
+with a distinct original-source proof and the current active reader lease.
+A closed source must precede the active job and belong to its exact thread
+identity; branch copies require their own validated lineage, not content hash
+equality. Keep semantic selection separate: a compact prompt may refer to
+the original source and verified views, but must never include the raw
+media by default. Native evidence retrieval should recover the exact view
+only when requested. GC is deferred until complete live reachability and
+physical reader/writer retirement are established across all these paths.

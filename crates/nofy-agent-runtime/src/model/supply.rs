@@ -270,6 +270,17 @@ impl Model for FallbackModel {
         }
     }
 
+    fn validate_media_input(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<(), Error> {
+        let Some((_, primary)) = self.targets.first() else {
+            return Err(Error::Composition("model.fallback has no targets".into()));
+        };
+        primary.validate_media_input(request, context)
+    }
+
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         if let Some((_, primary)) = self.targets.first() {
             primary.validate_settings(settings)?;
@@ -308,6 +319,7 @@ impl Model for FallbackModel {
         let Some((_, primary)) = self.targets.first() else {
             return Err(Error::Composition("model.fallback has no targets".into()));
         };
+        self.validate_media_input(request, context)?;
         let primary_bound = primary.request_bound(request, context).await?;
         if !self.can_failover(request) {
             return Ok(primary_bound);
@@ -316,6 +328,11 @@ impl Model for FallbackModel {
         let mut total_input = primary_bound.max_input_tokens;
         let mut total_output = primary_bound.max_output_tokens;
         for (_, backup) in self.targets.iter().skip(1) {
+            if crate::media::has_media_references(request)
+                && backup.validate_media_input(request, context).is_err()
+            {
+                continue;
+            }
             let bound = backup.request_bound(request, context).await?;
             total_calls = total_calls.checked_add(bound.max_calls).ok_or_else(|| {
                 Error::Composition("model.fallback request bound overflow".into())
@@ -361,11 +378,24 @@ impl Model for FallbackModel {
         request: ModelRequest,
         context: &RunContext,
     ) -> Result<ModelStream, Error> {
+        self.validate_media_input(&request, context)?;
         let failover_allowed = self.can_failover(&request);
         let mut bounds = Vec::with_capacity(self.targets.len());
         for (idx, (_, model)) in self.targets.iter().enumerate() {
             if idx == 0 || failover_allowed {
-                bounds.push(model.request_bound(&request, context).await?);
+                if idx != 0
+                    && crate::media::has_media_references(&request)
+                    && model.validate_media_input(&request, context).is_err()
+                {
+                    // Keep index alignment for unselected incompatible backups.
+                    bounds.push(ModelRequestBound {
+                        max_calls: 0,
+                        max_input_tokens: Some(0),
+                        max_output_tokens: Some(0),
+                    });
+                } else {
+                    bounds.push(model.request_bound(&request, context).await?);
+                }
             }
         }
         let state = FallbackStreamState {
@@ -455,6 +485,16 @@ impl Model for FallbackModel {
                             if let Some((slot_name, candidate)) =
                                 state.wrapper.targets.get(candidate_idx)
                             {
+                                if crate::media::has_media_references(&state.request)
+                                    && candidate
+                                        .validate_media_input(&state.request, &state.context)
+                                        .is_err()
+                                {
+                                    state.failures.push(json!({
+                                        "target": slot_name, "skipped": "incompatible_original_media"
+                                    }));
+                                    continue;
+                                }
                                 if candidate
                                     .validate_settings(&state.request.settings)
                                     .is_err()
@@ -747,9 +787,14 @@ struct RouterModel {
 
 fn request_has_images(request: &ModelRequest) -> bool {
     request.messages.iter().any(|message| match message {
-        Message::UserParts { content } => content
-            .iter()
-            .any(|part| matches!(part, InputPart::Image { .. })),
+        Message::UserParts { content } => content.iter().any(|part| match part {
+            InputPart::Image { .. } => true,
+            InputPart::Media { reference } => reference
+                .declared_mime()
+                .to_ascii_lowercase()
+                .starts_with("image/"),
+            _ => false,
+        }),
         _ => false,
     })
 }
@@ -916,6 +961,16 @@ impl Model for RouterModel {
                 .any(|model| model.capabilities().structured_output),
             settings_schema: None,
         }
+    }
+
+    fn validate_media_input(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<(), Error> {
+        let (_, _, selected) = self.select(request);
+        let (_, forwarded) = self.prepare_request(request.clone())?;
+        selected.validate_media_input(&forwarded, context)
     }
 
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
