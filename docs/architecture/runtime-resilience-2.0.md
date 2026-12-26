@@ -1,0 +1,199 @@
+# Runtime Resilience 2.0 — 长推理与故障恢复设计评审稿
+
+状态：设计评审，尚未实现。基线：main d080cc77；C5 候选 60a4a3b6。
+目标：模型能力优先、低摩擦、可信执行、异构可替换，不新增第二主 Agent 或第二套 Runtime/账本。
+本阶段暂停 C5 真实模型评测；不重新发出两个未知物理请求。之前的实验数据保持原样。
+
+## 1. 根因和证据等级
+
+C5 首轮 HTTP 500（120.24s，无单位用量回执），原请求未知。续跑是独立 authority；
+5 次 HTTP 200 完成（83,878 input + 2,751 output），第 6 次 HTTP 200 在 119.97s
+下游 BrokenPipeError，无终止标记或用量。与连接 timeout_ms=120000 一致，
+不能判断上游如果继续执行的结果或收费。不是业务评分。续跑里已发生 22 次本地工具调用，
+不能从对话头重新开始。两次未知回执不得修改、丢弃或默认零收费。
+
+参考源码固定版本（非推断专有产品内部）：
+
+| 项目 | 可确认事实 | 借鉴与边界 |
+|---|---|---|
+| Codex ba057e4 | model-provider-info/src/lib.rs：HTTP 4 次重试配置、stream 5 次重试配置、idle 300s、WS connect 15s。core/src/responses_retry.rs：错误决定、退避、Retry-After、WS→HTTPS，特定断连可持续等待。sse/responses.rs：等待下一事件的 idle timer | 分离连接、采样重试、流恢复；重新采样不等于恢复已接受的原流。 |
+| DeepSeek Harness fcc0ad46 | llm-deepseek/src/adapter.ts + defaults.ts：300s idle watchdog，在流读期间刷新活动；llm/src/retry-policy.ts：normal 5 次、always 可持续等待；llm-retry/src/index.ts：先记 retry 事件、再 cancellable backoff | route 拥有策略，Runtime 执行。不要照搬不区分实际副作用的 always。 |
+| Pi 0c5b7ee | coding-agent/src/core/settings-defaults.ts：Agent 3 次，2s base；ai/src/utils/provider-retry.ts：SDK 内置重试关闭，显式可取消退避、Retry-After | 不能叠加 SDK、gateway、Runtime 等多层重试造成乘法放大。 |
+| Comma 66ab3dc | systems/gateway/comma-station-gateway/src/api.rs：明确未发送与已经送达但结果未知的错误区分 | 工具执行应区分传输失败与外部效果未知。该文件是 station 工具协议，不是其 LLM 推理实现。 |
+
+结论：成熟框架通常把传输存活和思考总时长分开；Nofy 已拥有更严格的持久化证据与物理发送权威，
+但默认的时间策略过窄，且未知计费与未知外部效果耦合。二者均须修复，不能用弱化证据来获得可用性。
+
+## 2. 现有调用链和影响矩阵
+
+Main Agent / 自定义 Agent / compaction / child / workflow
+ -> shared sample_model / ModelRequest + pending_model
+ -> governance (scope / reservation / fingerprint / generation / attempt)
+ -> model.supply / image_fallback / context_fallback
+ -> model executor / protocol Native Codec 或 Rhai adapter
+ -> HTTP/连接池/stream
+ -> ModelChunk.Completed -> 已确认模型响应持久化 -> 本地工具执行
+ -> Host/SSE/CLI 读事件与 run 控制（不是模型物理发送者）。
+
+| 现有位置 | 事实 | 调整方向 |
+|---|---|---|
+| executors/models/connection.rs + driver.rs + errors.rs | 120s 默认，HTTP client 和外层 tokio deadline 叠加；流读 idle 默认 30s（评测覆盖 60s）；HTTP client 无隐式重试 | 有效时间策略只解析一次；分离 connect、first activity、read idle、可选绝对期限。有限协议步骤、输出内存/资源上限独立保留。 |
+| executors/models/declarative/schema.rs；3 个 modules/models/*/module.json；supply/module.json；main-agent settings.schema.json/preset.json | timeout 与 idle 的正整数及 600000 上限分布在多级公开 schema；主备连接亦复制 | 在生成源上统一版本化连接契约，旧发布固定语义（v1 的显式 120s 不悄悄重释），新发布缺省 no total deadline；generated preset 与 schema 同步。 |
+| runtime/model.rs::*ModelFailure, ModelDelta, ModelChunk | retryable bool 与 status/code；Status delta 不算 substantive；has_hosted_tools 只检查请求声明 | 输出和故障事实与策略建议分开；适配器声明 capabilities，宿主验证权限，不把 bool 当成重放许可。 |
+| runtime/model/supply.rs::FallbackModel；image_fallback.rs | 未交付 substantive chunk 才可切换，ambiguous transport 阻断，hosted tools 默认禁止自动 fallback；历史兼容检查；预留多路物理上界 | 不删这些边界。所有新物理发送共享 admission；降低不必要的多路预留须另外证明逐次准入正确。修改有效上下文的回退是新逻辑采样，不能伪装原请求。 |
+| governance/{profile,declarative,runtime,model}.rs + InstalledBudget | max_attempts 1..=5 进入安装权威、声明、治理身份（digest）和组合 min；sample_model 按 attempts 循环、保存 retry_at、支持取消 | 不是把 max 改大即可。保留既有冻结 Identity 与账本别名；把 route 退避/选择与硬累计预算解耦，重试仍在同一账本，必须使用新物理身份。 |
+| model/physical.rs；governance/recovery.rs / evidence.rs / model/evidence.rs | pre-IO claim、物理序列、request digest、ReceiptAuthority、已准备结算、重放保护。retry ticket 只给已结算失败；证据 ticket attempt<5、证据大小有界 | 复用 journal，不引入第二权威。新 attempt 变更需版本化并更新 ticket、索引、校验、回收；禁止用大数字或伪造 receipt 绕过。 |
+| governance/model/unmetered.rs / recovery/unmetered.rs | durable unmetered 也有 journal；已有不同分支，异常路径语义非完全一致 | 同一失败、效果、重试和证据契约适用于 metered/unmetered，测试二者；无 token ceiling ≠ 无账本。 |
+| governance/{engine,runtime,capacity,sqlite,network,memory}.rs | active_operations 增于 reserve，减于 settle；worker liveness 是观察，不能释放 durable usage；未知预留可使其他工作继续等待/阻断 | 必须拆分物理本地槽、远端可能在途状态与计费预留；不可仅在 timeout 后减少 active 计数。远端实际容量不可由本地断线假定释放。 |
+| runtime/agent/model_host.rs, state.rs, context_policy, supervisor/*, network_storage/* | pending_model 持久化原请求和 context revisions，压缩封段要求完整交换；已完成工具进入消息历史；子恢复、对账、对象保留都引用原 journal | 失败代次原文/事件保留、只提交一个完整胜者；续传与新采样严格区分；跨模型/配置版本必须经已有兼容及 fenced transition。 |
+| Host api/runs.rs、client、CLI | Host wait 15s 默认、SSE lifetime 1h，CLI 已明确等待超时不停止 run；控制可查询 root 和 child retry/reconciliation tickets | 保留观测与执行隔离；不用 browser/CLI timer 杀后台。统一状态投影、可从 cursor 重连。 |
+| Eval spec.rs + case_host / engine；scripts/live_eval/main_agent.py、campaign_gateway.py、C5 | native case timeout 最大 600s；评测 helper 120s/60s，gateway 上游 socket 150s；campaign unknown 阻断全队列 | Eval 的评分观察窗口、单用例取消策略、外层轮询与生产请求时间都独立。继续试验须显式定义 admission guard；未知成本不能被当作零，也无需把未相关的其他独立目标判失败。 |
+
+## 3. 三条正交状态，不增加并行执行体系
+
+每个逻辑 model operation 由已存在 thread/run/operation_id + request fingerprint 识别。
+generation 是新的采样结果候选；attempt 是该代执行尝试；physical request id 是一次实际
+可能发出的请求。重连同一 provider response ID 不是重新采样；新请求必须有新物理 ID。
+route、credential authority、发布身份、context/native exchange lineage 绑定，不上传私有凭据。
+
+A. **执行进度**：intent persisted → admitted → claimed → streaming → completed/failed/cancelled；
+   transport interrupted 并不等价于远端失败。claim 是本地 fence，不是远端已接收证明。
+B. **效果状态**：没有可能的外部效果 / 有权威 no-effect 证明 / 已确认效果 / 可能有作用而未确认。
+   前两类允许在策略和预算允许时新采样；最后一类禁止重复提交相同影响。
+   纯推理必须由受信任安装的 route/adapter contract 和冻结请求共同证明；未知第三方 adapter
+   或 gateway 隐式 hosted tools 默认保守。仅检查 hosted_tools 为空不足以对任意第三方做保证。
+C. **计费状态**：已知用量、明确未发、权威 no-admission、已知部分+未知余量、未知待查。
+   HTTP status、socket cancel、无响应、missing usage、404 查询不能证明零用量或无效果。
+   用户允许成本不是允许未确认外部动作重复。
+
+状态组合通过现有 physical journal、model journal、budget scope 投影导出，不能持久化
+三个相互矛盾的独立真值库。设计中 evidence、policy decision、chosen action 必须有明确区分；
+所有决策的输入、outcome、复核权威可追溯。只要没有可证明的副作用阻断、真实硬预算或权限阻断，
+工作应继续而不要求用户参与传输事故处理。
+
+### 3.1 不确定计费的合法后续
+
+定义新版本的原子 transition『封闭原执行候选、保留原未知账务并解除本地执行占用』。
+这是设计要求，不是当前 settle 能力。原 physical receipt 原样保留；补充迟到用量在同一账本
+以原 attempt ID 追加一次不可变 settlement amendment，绝不覆盖初始事实。
+若最大 token/总次数/金额是硬授权边界，必须保留该次已知最坏上界和实际已确认用量，
+在剩余额度内新 admission；没有可信上界时不能承诺硬额度。明确短路的无发送不能被错误计费。
+无硬 token 限制场景无需冻结无限 token 预留，但要报告未知请求数量与计费风险，仍守并发、权限、
+运营者明确物理请求上限/期限；计费结算后不能双加。未知账务保留对账索引直到权威确证或明确
+归档未决，查询超时不会创建零费。不能因另一个模型成功就冲销原请求。
+请求声明/响应头都不能由模型自证真实；对外模块的副作用能力按可信安装的声明校验。
+
+必要的存储变更：在现有 BudgetStore 的同一 versioned operation/receipt namespace 内引入
+可证明的历史待对账状态和本地占用 release。保留原预算保留和可追溯 attempt/source。
+原事务 fence 内同时更新操作状态、执行占用、预留、reconciliation 索引、可选新代 admission；
+实际每次物理发送 claim 仍先于 IO。失败中途 crash 恢复可精确重放 transition，迟到 receipt
+按 ID 幂等补充，只更新账务不替换已获胜答案或执行旧工具。SQLite/PG/MySQL 和 in-memory
+行为一致；不允许因为 adapter 恢复时变更 bound 而扩大旧授权。
+从现有 reserved/active/liveness 推导新权威的迁移方案要先通过崩溃测试再确定具体数据形状；
+若不能原子交接，不能启用自动 unknown 续跑。
+
+### 3.2 流式响应、模型切换与本地工具
+
+原生 resume（provider 确认支持同一 response/sequence）可续收，保留 native request ID、
+cursor、去重并校验顺序与缺口。若服务无可靠续传能力，标记旧 stream interrupted，
+新 generation 独立呈现；不能把两个模型的 reasoning/tool fragments 拼成一个完成响应。
+UI 事件允许展示临时文本，但必须 generation/attempt 隔离，明确 superseded/committed，
+历史只把验证完成候选作为权威助手消息；保留旧事件供查证。迟到旧代 delta 不得更新当前对话。
+Tool call 只来自完整验证、已持久化的获胜 exchange；partial JSON 绝不能提前触发本地工具。
+已完成的本地工具回执及工作区状态沿原 run 恢复，不从头重做。Hosted tools 有独立外部效果，
+只有 provider 可信的幂等/状态查询/无效果证明可解除重放门禁。
+native opaque/refusal/structured output、compaction/child 等仍走现有兼容与证据链。
+模型不受固定思维模板限制；需要换协议时可用已有无损历史/可验证投影重新构建新的采样请求。
+
+## 4. 策略归属与合理默认
+
+| 时间/资源 | 归属 | 缺省/语义 |
+|---|---|---|
+| connect/TLS | Transport | 15–30s 起始建议，具体路由可调整，仅建连。 |
+| 首响应/首语义活动 | Provider Adapter/Transport | 以 5min 为保守起点，模型能力/队列特征可覆盖；没有 header、只有 header 或仅心跳分别观察。 |
+| stream idle | Transport | 以 5min 为保守起点；只在等待网络 IO 时计时，避免把本地解码/队列背压误判远端 idle。 |
+| semantic progress | route health + Main | reasoning delta、tool fragments、状态/原始 byte activity 的证据分别记录。heartbeat 不是完成进展；长无语义活动提示/诊断，不仅因此硬杀健康推理。 |
+| optional attempt absolute deadline | deployment/operator authority | 新版默认无；明确用户/服务约束时使用。无期限仍可取消、仍有资源/内存保护。 |
+| task deadline | task-tree authority | 默认无总时间限制；显式 deadline 跨重启保持，不能重置，子继承。 |
+| backoff / recovery | route policy + Runtime | 尊重有效 Retry-After、指数退避和 jitter、取消、路由冷却。默认快速恢复几次后转入低频冷却/备用路由/暂停等待，不无上限热循环。 |
+| tool / subprocess / verifier | 各执行器契约 | 独立期限与取消、进程树回收和效果验证。不能随 LLM timeout 放开工具超时。 |
+| Host lease / API / SSE | Host | lease 表示本地 ownership 与 fencing；观测会话超时仅重连。资源槽释放不推定远端无效果。 |
+| Eval observer | Eval | 观察限额和明确实际取消应分别定义；标记 outcome unknown/incomplete，不把测试超时当业务错误。 |
+
+模型决策与 route 基础设施之间：可确定的瞬时网络故障由运行时自动重试，不额外消耗模型调用；
+在 verified semantic boundary 将恢复摘要/可用 routes 提供给 Main，允许它选下一步、拆分独立任务、
+修改策略、调度子 Agent/workflow、请求切换复杂模型。不可执行未知副作用的门禁不能被推理覆盖。
+已有治理的 retry attempt 上限 v1 仍按冻结配置执行；新版本采用选择性策略：默认有限的连续重试
+到达后进入冷却或 provider 有明确恢复信号才继续，用户有授权总限额时必须守住；不必要求普通用户
+填十几个时间/次数参数，供部署者按 route/能力配置即可。新的 policy 不得重新开户；
+安装权威、profile digest、alias/live transition 必须提供迁移/旧版兼容策略。
+
+## 5. 故障决策表（预期行为）
+
+| 证据/场景 | 动作 |
+|---|---|
+| 本地验证失败、明确未发送、凭据无效/不支持参数 | 先修配置；明确临时未发送可重试；永久错误不盲试。 |
+| 429、可辨识 503 或明确暂时性拒绝 | 按服务建议退避；仍保留该次物理观察。5xx 不自动证明 no-effect。 |
+| 持续有效流超过 120s/600s | 不因任意总时长截断；显式硬限额/取消仍生效。 |
+| 一段 SSE lost、usage 尚未知、provider 可可靠重接 | 恢复原响应；若不能重接不假装有续传。 |
+| 纯推理断流/500（路线可信且无外部效果），账务未知 | 封闭旧执行候选，保留债务；按明确授权/真实预算新采样或备用路由，生成新物理 ID，经同一恢复权威。 |
+| native result 完整但 usage 缺失 | 保留合法业务结果和账务未知，若无硬额度约束可继续；不要为补账重复模型/工具。 |
+| Hosted tools 或工具请求可能已影响外部状态 | 先查询确切执行回执/目标状态，未确认不重放；仅互不依赖且不冲突的工作可继续。 |
+| 取消/新 steer | 取消当前执行、阻止后续发送/副作用，保留已观察事实；新 steer 创建正确请求并绑定上下文版本。 |
+| Host crash/lease lost | 旧 worker fence，查询原 provider receipt；重新获权后不覆盖原物理记录；恢复正当新 generation。 |
+| provider unavailable 长时间 | 释放本地 slots/等候，不自旋、不毫无必要每次唤醒 Main；可用 route 或其它任务继续。 |
+| 账目存在硬约束且未知预留不够 | 只暂停受该预算影响的工作；不能把额度当无限、不能另开户绕过。 |
+| stale response/model event/工具回执 | 根据 operation/generation/lease/version 归档或拒绝；不会改变已经提交的胜者。 |
+
+## 6. 施工顺序：一个完整阶段，三个有依赖的验收门
+
+M1 **长流生命周期闭环**。先修 duplicated timeout source/transport policy/route schemas；
+control plane 的观察超时不取消任务；冻结 v1 release 可重放，官方新版本 3 协议 Native 与 Rhai
+fallback、model-supply、Eval 兼容。用可控 loopback 做 15min+ 真实持续流、慢首包、大上下文、
+idle、backpressure、取消对照（短缩时故障注入也保留，不能替代真实长流）。
+不修改 unknown 结算，阶段性保持旧门禁，直到 M2 验收。
+
+M2 **单权威恢复与账务分离**。新增 versioned transition/补充对账先做 offline contract；固定
+三轴状态机/route 效果契约；复用 model journal、BudgetStore、ReceiptAuthority、现有 supervisor action、
+child/compaction。统一 metered/unmetered、fencing、late result、physical idempotency、
+已完成工具不重跑，明确 status 与正文提交区别。验证本地槽释放不等于账务释放、预留的硬限额不越权。
+同步 profile/retry ticket、安装资源、公共 SDK 兼容、SQLite/PG/MySQL。先实证哪些既有组件可直接复用，
+不可提前承诺所有改动都只涉及 Python。
+
+M3 **产品自主恢复与实际任务**。Main 只接收失败摘要及有关候选，不被强制使用固定路由，
+控制面支持 retry/backoff/wait/reconciled/superseded 投影和 Host restart/reconnect；
+实际远端无结果回执能力的 route 明确降级。无人工参与的连续多工具、多会话、子 Agent、workflow、
+跨模型、改需求恢复；对照原始 C5 成功目标与剩余未入场任务，在新冻结 manifest 记录独立实验。
+原两个 unknown 收据独立，未跑与业务失败不混淆。不为刷通过率更换任务评分。
+M1/M2/M3是同一个阶段的依赖门，不另开平行 feature branch，不堆无证据特性。
+验收后一次性候选三端/三数据库回归，报告再决定合并 main。
+
+## 7. 验收矩阵（阻断门）
+
+| 类别 | 注入/实验 | 强制证据 |
+|---|---|---|
+| 时间与存活 | 首响应慢，持续流15min+，only heartbeat/idle，大 stream 与本地背压，3 codec + 外部适配 | 活跃流完成，idle 信号准确，阈值相互不覆盖，取消/资源回收。 |
+| HTTP 及可取消退避 | DNS/建连、未送达；429 Retry-After；500 未知；401/400；WS转HTTP（如能力支持） | 不隐藏重试、真实发送次数、服务器等待建议、无越权或无限热重试。 |
+| 流恢复 | 终止标志前断流、有/无 resend cursor、late old frames、乱序重复、首包已返回 | 一个权威完成结果；新旧代隔离；部分 tool JSON 无副作用。 |
+| 账务 | 未发、未知、部分用量、完成无用量、迟到 usage；硬与无硬限额 | 保留风险、原始收据、迟补幂等；已知/未知分别统计，本地 slots 恢复，硬额度不超。 |
+| crash / concurrency | claim 前后、原结果/receipt 持久化之间、defer/re-admit、late settlement、双 worker、root/child | 事务 CAS fence，无重复 admission/settlement、原证据不被替换。 |
+| 作用安全 | hosted tool、未知效果工具、受信任纯推理 adapter、无声明 adapter | 未知效果阻断重放；有 no-effect proof 才解除；独立任务可进展。 |
+| 状态与历史 | compaction、跨模型 opaque 历史、同 session steer、中断后重启、旧 release | 可验证完整原文、上下文版本、已执行 tool IDs 和结果一致；未提交片段不污染语义记忆。 |
+| 部署边界 | Win/Linux/macOS，SQLite/PG/MySQL，公共 SDK v1/base + 新版 release | 旧 schema、已存 checkpoint、旧 recovery tickets 兼容，新增契约生成/校验闭环。 |
+| 真任务/Eval | 5–10 个含真实代码修改/CI/文档/工具故障的长程目标，真实模型 A/B | correctness 优先；人介入、重复工具、请求、时长、成功率、未知计费单列。成功不依赖手写特例，长流不被误杀。 |
+
+退出前，不把“reqwest 改成 600 秒”“测试过一个 timeout”或“HTTP 200”视为系统成熟。
+先验收正常流、再明确未知恢复、最后完整业务效果。结果必须保留失败和未知样本。
+
+## 8. 非目标与关键未决项
+
+- 不改 Agent Loop 固化控制，不强行统一第三方模型或业务 Schema，不做第二 Main Agent，不做 UI。
+- 不全面取消安全/内存/工具边界，不把成本优化替代智能。不为了支持较长流就永久保留整个内存流；
+  复用事件流与增量存储，必要时 profile 证明瓶颈再改变存储。
+- 同一个 operation 的新采样与同一次 provider stream resume 是不同动作。绝不承诺所有 API 都能 resume。
+- 不按网络心跳假定模型生成成功；真正的首响应/idle 参数初始建议须经大 context/慢本地模型真实实测。
+- 未知账务的原子 defer/reconcile 如何编码、是否需要 v2 store API，以及哪些 adapter 能以可信方式证明
+  无外部效果，必须在 M2 的设计实现评审前给出具体事务/迁移证明。
+  已发现两个重要冗余：metered/unmetered 分支、各层重试/fallback 嵌套，先收敛共享语义，
+  不为了删除代码而破坏可替换工厂。没有已证明的权威链就保持原有保守暂停。
+- 本文不授权新 paid admission；恢复 C5 之前需完成相关门禁并保留全部历史 ledger。
