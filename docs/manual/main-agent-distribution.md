@@ -25,7 +25,7 @@ On Windows, supply Windows binaries and a platform such as windows-x86_64; filen
 - LICENSE and THIRD-PARTY-NOTICES, copied explicitly from the repository.
 - modules/module-repository.json and every referenced package's source-files.json allowlist.
 - presets/main-agent from its source-files.json allowlist.
-- A minimal presets/index.json with main-agent@0.3.0 as the only default project preset. This tool only emits and verifies the current canonical distribution. Historical distributions may be checked with their original packager; ordinary Runtime release import remains independent of the source preset.
+- A minimal presets/index.json with main-agent@0.3.5 as the only default project preset. This tool only emits and verifies the current canonical distribution. Historical distributions may be checked with their original packager; ordinary Runtime release import remains independent of the source preset.
 - inventory.json recording distribution version, declared kernel version/target, package identities and files.
 - SHA256SUMS.json recording each payload's SHA256, byte size and executable flag, including inventory.json.
 

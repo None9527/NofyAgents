@@ -88,5 +88,5 @@
 
 ## 参考用户态（`presets/main-agent`）与零 Omni 独立接入
 
-- **参考用户态 `main-agent@0.3.0`**：位于 `presets/main-agent`，开发态直接从 `modules/module-repository.json` 解析 `module_imports`。它挂载唯一统一进程内 SDK 工厂 **`tool.kernel_sdk`**（取代已退役的零散 SDK 工厂）、受限动态装配工具 `tool.dynamic_assembly`（`assemble`）、根内子代理消息板 `tool.agent_messages`、上下文压缩、持久人工门控及工作区/命令隔离模块。详见 [Nofy Agent 手册](../../presets/main-agent/README.md)与[独立交付包](main-agent-distribution.md)。
+- **参考用户态 `main-agent@0.3.5`**：位于 `presets/main-agent`，开发态直接从 `modules/module-repository.json` 解析 `module_imports`。它挂载唯一统一进程内 SDK 工厂 **`tool.kernel_sdk`**（取代已退役的零散 SDK 工厂）、受限动态装配工具 `tool.dynamic_assembly`（`assemble`）、根内子代理消息板 `tool.agent_messages`、上下文压缩、持久人工门控及工作区/命令隔离模块。详见 [Nofy Agent 手册](../../presets/main-agent/README.md)与[独立交付包](main-agent-distribution.md)。
 - **零 Omni 第三方独立 Agent**：内核与 `presets/main-agent` 零耦合。外部开发者可完全不传 `--preset-dir` 与 `--module-dir` 启动 `nofyd`，直接通过 `release.deploy`（`source: {"document": ...}`）或 `project.*` 装配任意独立第三方 Agent 并获得全部 OS 能力，详见[零 Omni 外部第三方 Agent 示例](../../examples/external-agent/README.md)。

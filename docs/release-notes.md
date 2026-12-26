@@ -18,7 +18,7 @@
   - 5 项会话操作（`session.send` / `session.list` / `session.inspect` / `session.branch` / `session.mutate`）、`run.input`（`steer` / `follow_up` / `host_tool`）与并行 `attached` / `background` 子代理协作（零误差共享预算账本）；
   - `nofy-agent-eval` 提供隔离工作区 `SandboxVerifier`、字节级 SHA-256 `readonly_paths` 防篡改、`approval_policy`（`auto_approve_effects` / `fail_on_pause`）、`<= 8 KiB` `EvalDiagnosis`、配对 A/B `eval.run` 与原子 `gate.promote`（回归自动 `RolledBack`，在途会话 `Turn-Boundary Immutable Pinning`）。
 - **参考用户态与零 Omni 独立外部 Agent**：
-  - 默认参考用户态 `presets/main-agent`（`main-agent@0.3.0`，历史版本 `omni@0.1.0` 已退出活跃预设注册表）、16 包版本化模块仓库（`modules/module-repository.json`）与可选独立托管入口（`nofy_agent_runtime::managed::run`）；
+  - 默认参考用户态 `presets/main-agent`（`main-agent@0.3.3`，历史版本 `omni@0.1.0` 已退出活跃预设注册表）、16 包版本化模块仓库（`modules/module-repository.json`）与可选独立托管入口（`nofy_agent_runtime::managed::run`）；
   - [零 Omni 外部第三方 Agent 示例](../examples/external-agent/README.md)：完全脱离 `presets/main-agent` 与 `modules/main-agent`，启动 `nofyd` 不传 `--preset-dir` / `--module-dir`、零修改内核 Rust 代码即可接入全部 Agent-Native OS 原语。
 
 ## 静态门禁与实测验证体系

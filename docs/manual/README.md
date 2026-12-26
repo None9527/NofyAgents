@@ -4,7 +4,7 @@
 
 | 入口 | 内容 |
 |---|---|
-| [Nofy Agent](../../presets/main-agent/README.md) | 唯一默认 `main-agent@0.3.0` 预设配置、唯一进程内 `tool.kernel_sdk`、模型供给与上下文压缩（单一事实源） |
+| [Nofy Agent](../../presets/main-agent/README.md) | 唯一默认 `main-agent@0.3.5` 预设配置、唯一进程内 `tool.kernel_sdk`、模型供给与上下文压缩（单一事实源） |
 | [Nofy Agent 预设说明与提示词](../../presets/main-agent/文件说明.md) | `presets/main-agent/` 目录清单与主提示词（[presets/main-agent/prompt.md](../../presets/main-agent/prompt.md)） |
 | [Nofy Agent 源码分发](main-agent-distribution.md) | `scripts/package-main-agent.py` 离线白名单打包、清单与完整性校验 |
 | [MCP 装配指南](assembly.md) | 无须框架源码的创建、补丁、部署、运行与排错 |
