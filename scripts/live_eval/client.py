@@ -697,7 +697,9 @@ class NofyHttpClient:
                                 ev = data_obj.get("event")
                                 if isinstance(ev, dict):
                                     ev_type = ev.get("type")
-                                    if ev_type == "model_delta" and first_delta_ms is None:
+                                    delta = ev.get("delta")
+                                    if (ev_type == "model_delta" and first_delta_ms is None
+                                            and isinstance(delta, dict) and delta.get("kind") != "status"):
                                         first_delta_ms = elapsed_ms
                                     if ev_type == "terminated":
                                         terminal_seen = True

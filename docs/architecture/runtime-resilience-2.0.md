@@ -500,3 +500,10 @@ Retry-After 超过整个窗口只产生首个物理请求；重开窗口保持�
 main-agent@0.3.12 / guardrails@0.2.1 默认安装恢复窗口，不要求用户设置重试次数；旧 Release 及显式旧配置仍可重现。并发容量排队后、实际候选 dispatch 前再次检查绝对恢复窗口，过期未发候选按未发送结算，不扩大原始 unknown reservation。容量等待本身可以继续等待独立健康工作释放 slot；这不是新物理发送的许可。
 
 真实 Host 的两个 attached 请求暂停/取消回归揭示了独立阻塞条件：父 Agent 因不同工具效果审批暂停时，对其中一个 child 的明确模型回执登记不能恢复整棵树、抢占另一 child 的原请求语义。审批决定可能已经经 HTTP 持久化，而负责恢复的 FIFO command 尚待执行。因此必须根据原 root 已持久化的 approval 暂停 outcome，仅登记回执并结算该管理命令，由独立审批 command 执行恢复。真实测试覆盖先入队两个回执并重复提交、再审批继续，以及 root 取消后两笔对账；两个 child 各一次物理请求，严格保留原审批与账务断言。模拟父响应明确提供正数用量，避免把无有效用量证明的零误视为已结算。
+
+### M3：候选流观察与已提交历史分离
+
+V2 Runtime 以 `ModelDelta::Status("nofy_model_attempt_v1")` 发布 operation、request fingerprint、generation、attempt；阶段为 started / stream_completed / stream_interrupted / selected。消息是观察而非附加真值库；started 在发出候选前 flush，stream 关闭标记在原 delta flush 后，selected 由已结算或已封存的最终可用语义结果产生（包括精确 replay），不是用户会话已提交。Agent 原先 checkpoint 之后的 ModelCompleted 仍是规范历史提交事件。相同 operation 下新 attempt 独立展示，不能合并旧文本或部分工具参数。适配器自称同名状态一律降格为保留原数据的 adapter_status。status 不计入首 token / 首有效推理延迟。
+真实 Native HTTP/SSE 回归覆盖 500、实际流返回文字和半个工具参数后连接断裂、未知与受信部署路线四种组合：仅已获纯生成证明的路线产生新候选，旧预览不进入历史或触发工具，ModelCompleted 仅出现于最终合法候选；metered 和 unmetered 测试仍保留旧原始账、先丢 retry ACK 再恢复及最终选中回执回放不增物理请求。
+
+OpenAI 官方 Background Responses 支持显式创建 background + stream 后按 response ID 和 starting_after cursor 重连（https://developers.openai.com/api/docs/guides/background）；服务端暂留数据，不能把现有默认前台/不存储请求自动改成 background。当前 DeepSeek 自定义网关及普通 Chat Completions SSE 未验证这一契约，故不伪造 same-response resume。后续可由受信任 provider adapter 明确声明并独立验证原响应连续性。

@@ -292,6 +292,15 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
         fn supports_deferred_accounting(&self) -> bool {
             true
         }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            context: &RunContext,
+        ) -> Result<crate::ModelStream, Error> {
+            Ok(interrupted_candidate_fixture(
+                self.complete(request, context).await,
+            ))
+        }
         async fn complete(
             &self,
             _: ModelRequest,
@@ -339,20 +348,42 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
         tools: vec![],
         settings: Value::Null,
     };
+    let mut first_events = Vec::new();
     assert!(matches!(
-        sample_model(&model, req.clone(), &ctx, "operation", true, |_| async {
-            Err(Error::Checkpoint("lost retry ack".into()))
+        sample_model(&model, req.clone(), &ctx, "operation", true, |event| {
+            let fail =
+                matches!(&event, ModelDelta::Status { name, .. } if name == "governance_retry");
+            first_events.push(event);
+            async move {
+                if fail {
+                    Err(Error::Checkpoint("lost retry ack".into()))
+                } else {
+                    Ok(())
+                }
+            }
         })
         .await,
         Err(Error::Checkpoint(_))
+    ));
+    assert_attempt_trace(
+        &first_events,
+        &recovery::fingerprint(&req.clone()).unwrap(),
+        &[(0, "started"), (0, "stream_interrupted")],
+    );
+    assert!(first_events.iter().any(|event| matches!(event, ModelDelta::Status { name, data }
+        if name == "adapter_status" && data["name"] == ATTEMPT_STATUS && data["data"]["attempt"] == 999)));
+    assert!(first_events.iter().any(
+        |event| matches!(event, ModelDelta::ToolCall { id: Some(id), .. } if id == "partial")
     ));
     assert_eq!(model.0.load(Ordering::SeqCst), 1);
     let pending = journal.model_targets().await.unwrap();
     assert_eq!(pending.len(), 1);
     let first = pending[0].physical_receipts[0].request.id.clone();
+    let mut winner_events = Vec::new();
     assert_eq!(
-        sample_model(&model, req.clone(), &ctx, "operation", true, |_| async {
-            Ok(())
+        sample_model(&model, req.clone(), &ctx, "operation", true, |event| {
+            winner_events.push(event);
+            async { Ok(()) }
         })
         .await
         .unwrap()
@@ -360,6 +391,17 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
         "winner"
     );
     assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    assert_attempt_trace(
+        &winner_events,
+        &recovery::fingerprint(&req.clone()).unwrap(),
+        &[(1, "started"), (1, "stream_completed"), (1, "selected")],
+    );
+    assert!(
+        !winner_events
+            .iter()
+            .any(|event| matches!(event, ModelDelta::ToolCall { .. }))
+    );
+
     assert_eq!(journal.model_targets().await.unwrap().len(), 1);
     let ticket = journal
         .evidence_ticket(
@@ -401,12 +443,21 @@ async fn generation_only_unmetered_successor_preserves_original_and_replays_winn
         ),
         (4, 1)
     );
+    let mut replay_events = Vec::new();
     assert_eq!(
-        sample_model(&model, req, &ctx, "operation", true, |_| async { Ok(()) })
-            .await
-            .unwrap()
-            .output,
+        sample_model(&model, req.clone(), &ctx, "operation", true, |event| {
+            replay_events.push(event);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap()
+        .output,
         "winner"
+    );
+    assert_attempt_trace(
+        &replay_events,
+        &recovery::fingerprint(&req.clone()).unwrap(),
+        &[(1, "selected")],
     );
     assert_eq!(model.0.load(Ordering::SeqCst), 2);
     assert!(journal.model_targets().await.unwrap().is_empty());

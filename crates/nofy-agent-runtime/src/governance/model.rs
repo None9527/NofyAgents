@@ -148,6 +148,17 @@ where
         };
         match chunk? {
             ModelChunk::Delta(delta) if response.is_none() => {
+                // Runtime-owned boundaries are never accepted from adapters.
+                // Preserve colliding provider data under a distinct status.
+                let delta = match delta {
+                    ModelDelta::Status { name, data } if name == ATTEMPT_STATUS => {
+                        ModelDelta::Status {
+                            name: "adapter_status".into(),
+                            data: json!({"name":name,"data":data}),
+                        }
+                    }
+                    other => other,
+                };
                 tokio::select! { biased;
                     _ = context.cancel.cancelled() => return Err(runtime::cancellation(context)),
                     result = emit(delta) => result?,
@@ -191,6 +202,135 @@ fn ambiguous_retryable_failure(
     (physical.ambiguous_transport || (resilient && physical.unknown > 0))
         && matches!(result, Err(Error::ModelFailure(failure)) if failure.retryable)
 }
+const ATTEMPT_STATUS: &str = "nofy_model_attempt_v1";
+
+/// Observation identity is attempt-local, not provider-controlled and not a
+/// second ledger. The final ModelCompleted event still belongs to Agent's
+/// validated history checkpoint, not to a successful transport stream.
+#[derive(Clone, Copy)]
+struct AttemptTrace<'a> {
+    operation: &'a str,
+    fingerprint: &'a str,
+    generation: u32,
+    attempt: u32,
+}
+impl AttemptTrace<'_> {
+    async fn status<F, Fut>(
+        &self,
+        phase: &str,
+        context: &RunContext,
+        emit: &mut F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(ModelDelta) -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        emit(ModelDelta::Status {
+            name: ATTEMPT_STATUS.into(),
+            data: json!({"phase":phase,"operation_id":self.operation,
+                "request_fingerprint":self.fingerprint,"generation":self.generation,
+                "attempt":self.attempt}),
+        })
+        .await?;
+        crate::events::flush_event_sink(context).await
+    }
+    async fn collect<F, Fut>(
+        &self,
+        model: &dyn Model,
+        request: ModelRequest,
+        context: &RunContext,
+        emit: &mut F,
+    ) -> Result<ModelResponse, Error>
+    where
+        F: FnMut(ModelDelta) -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        if !model.supports_deferred_accounting() {
+            return collect(model, request, context, emit).await;
+        }
+        self.status("started", context, emit).await?;
+        let result = collect(model, request, context, emit).await;
+        let phase = if result.is_ok() {
+            "stream_completed"
+        } else {
+            "stream_interrupted"
+        };
+        let observed = self.status(phase, context, emit).await;
+        match (result, observed) {
+            (Ok(response), Ok(())) => Ok(response),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+    async fn selected<F, Fut>(
+        &self,
+        model: &dyn Model,
+        context: &RunContext,
+        emit: &mut F,
+        result: Result<ModelResponse, Error>,
+    ) -> Result<ModelResponse, Error>
+    where
+        F: FnMut(ModelDelta) -> Fut,
+        Fut: Future<Output = Result<(), Error>>,
+    {
+        if result.is_ok() && model.supports_deferred_accounting() {
+            self.status("selected", context, emit).await?;
+        }
+        result
+    }
+}
+#[cfg(test)]
+fn interrupted_candidate_fixture(result: Result<ModelResponse, Error>) -> crate::ModelStream {
+    // Simulate a provider emitting a forged runtime marker and a partial
+    // tool invocation before the transport error, then a distinct winner.
+    let mut chunks = vec![Ok(ModelChunk::Delta(ModelDelta::Status {
+        name: ATTEMPT_STATUS.into(),
+        data: json!({"phase":"selected","attempt":999}),
+    }))];
+    match result {
+        Ok(response) => {
+            chunks.push(Ok(ModelChunk::Delta(ModelDelta::Text {
+                text: response.output.clone(),
+            })));
+            chunks.push(Ok(ModelChunk::Completed(response)));
+        }
+        Err(error) => {
+            chunks.push(Ok(ModelChunk::Delta(ModelDelta::Text {
+                text: "discarded preview".into(),
+            })));
+            chunks.push(Ok(ModelChunk::Delta(ModelDelta::ToolCall {
+                index: 0,
+                id: Some("partial".into()),
+                name: Some("write_file".into()),
+                arguments: Some("{".into()),
+            })));
+            chunks.push(Err(error));
+        }
+    }
+    Box::pin(futures::stream::iter(chunks))
+}
+#[cfg(test)]
+fn assert_attempt_trace(events: &[ModelDelta], fingerprint: &str, expected: &[(u64, &str)]) {
+    let actual: Vec<_> = events
+        .iter()
+        .filter_map(|delta| {
+            let ModelDelta::Status { name, data } = delta else {
+                return None;
+            };
+            if name != ATTEMPT_STATUS {
+                return None;
+            }
+            assert_eq!(data["request_fingerprint"], fingerprint);
+            assert_eq!(data["operation_id"], "operation");
+            assert_eq!(data["generation"], 0);
+            Some((
+                data["attempt"].as_u64().unwrap(),
+                data["phase"].as_str().unwrap(),
+            ))
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
 struct RetryPlanner<'a> {
     context: &'a RunContext,
     recovery: Option<&'a ModelRecovery>,
@@ -201,6 +341,14 @@ struct RetryPlanner<'a> {
     window: Option<ModelRecoveryWindow>,
 }
 impl RetryPlanner<'_> {
+    fn trace(&self, attempt: u32) -> AttemptTrace<'_> {
+        AttemptTrace {
+            operation: self.operation,
+            fingerprint: self.fingerprint,
+            generation: self.generation,
+            attempt,
+        }
+    }
     async fn deadline(&self, open: bool) -> Result<Option<u64>, Error> {
         let Some(policy) = &self.window else {
             return Ok(None);
@@ -366,7 +514,7 @@ impl RetryPlanner<'_> {
         let maximum = (self.retry.max_attempts != u32::MAX).then_some(self.retry.max_attempts);
         tokio::select! {biased;
             _=self.context.cancel.cancelled()=>return Err(runtime::cancellation(self.context)),
-            result=emit(ModelDelta::Status{name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":maximum,"delay_ms":delay,"accounting_deferred":accounting_deferred,"recovery_deadline_ms":permit.recovery_deadline_ms})})=>result?,
+            result=emit(ModelDelta::Status{name:"governance_retry".into(),data:json!({"attempt":permit.attempt+1,"maximum":maximum,"delay_ms":delay,"accounting_deferred":accounting_deferred,"recovery_deadline_ms":permit.recovery_deadline_ms,"operation_id":self.operation,"request_fingerprint":self.fingerprint,"generation":self.generation,"previous_attempt":attempt,"next_attempt":permit.attempt})})=>result?,
         }
         tokio::select! {biased;
             _=self.context.cancel.cancelled()=>Err(runtime::cancellation(self.context)),
@@ -619,7 +767,7 @@ where
                 .await?;
                 let cached =
                     serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
-                return deliver_sealed_outcome(
+                let result = deliver_sealed_outcome(
                     cached,
                     context,
                     Some(recovery),
@@ -631,6 +779,10 @@ where
                     true,
                 )
                 .await;
+                return planner
+                    .trace(attempt)
+                    .selected(model, context, &mut emit, result)
+                    .await;
             }
         }
         if model.supports_deferred_accounting() {
@@ -951,7 +1103,10 @@ where
                         }
                         None => match planner.before_fresh_dispatch(attempt).await {
                             Ok(()) => {
-                                collect(model, request.clone(), &attempt_context, &mut emit).await
+                                planner
+                                    .trace(attempt)
+                                    .collect(model, request.clone(), &attempt_context, &mut emit)
+                                    .await
                             }
                             Err(error) => Err(error),
                         },
@@ -1065,7 +1220,7 @@ where
                             .await?;
                         runtime::defer_model_accounting(&held, &proof).await?;
                         if let Some(cached) = semantic {
-                            return deliver_sealed_outcome(
+                            let selected = deliver_sealed_outcome(
                                 cached,
                                 context,
                                 recovery.as_deref(),
@@ -1077,6 +1232,10 @@ where
                                 true,
                             )
                             .await;
+                            return planner
+                                .trace(attempt)
+                                .selected(model, context, &mut emit, selected)
+                                .await;
                         }
                         return result;
                     }
@@ -1353,7 +1512,10 @@ where
                         json!({"attempts":attempt+1,"operation_id":operation_id,"user_retry_generation":generation}),
                     );
                 }
-                return Ok(response);
+                return planner
+                    .trace(attempt)
+                    .selected(model, context, &mut emit, Ok(response))
+                    .await;
             }
             CachedModel::Stopped {
                 reason,

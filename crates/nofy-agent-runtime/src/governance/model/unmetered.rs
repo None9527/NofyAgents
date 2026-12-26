@@ -90,7 +90,7 @@ where
             .await?;
             let cached =
                 serde_json::from_value(sealed).map_err(|e| Error::Checkpoint(e.to_string()))?;
-            return deliver_sealed_outcome(
+            let result = deliver_sealed_outcome(
                 cached,
                 context,
                 Some(&journal),
@@ -102,6 +102,10 @@ where
                 false,
             )
             .await;
+            return planner
+                .trace(attempt)
+                .selected(model, context, emit, result)
+                .await;
         }
         let target = ModelReconciliationTarget {
             ticket: ticket.clone(),
@@ -239,7 +243,12 @@ where
                             ));
                         }
                         None => match planner.before_fresh_dispatch(attempt).await {
-                            Ok(()) => collect(model, request.clone(), &attempt_context, emit).await,
+                            Ok(()) => {
+                                planner
+                                    .trace(attempt)
+                                    .collect(model, request.clone(), &attempt_context, emit)
+                                    .await
+                            }
                             Err(error) => Err(error),
                         },
                     };
@@ -289,7 +298,7 @@ where
                                     .prepare_semantic_deferral(&[], sent, &receipts, true, sealed)
                                     .await?;
                                 if let Some(cached) = semantic {
-                                    return deliver_sealed_outcome(
+                                    let selected = deliver_sealed_outcome(
                                         cached,
                                         context,
                                         Some(&journal),
@@ -301,6 +310,10 @@ where
                                         false,
                                     )
                                     .await;
+                                    return planner
+                                        .trace(attempt)
+                                        .selected(model, context, emit, selected)
+                                        .await;
                                 }
                                 return result;
                             }
@@ -369,7 +382,10 @@ where
                 journal
                     .completed(context, operation, &fingerprint, generation)
                     .await?;
-                Ok(response)
+                planner
+                    .trace(attempt)
+                    .selected(model, context, emit, Ok(response))
+                    .await
             }
             CachedModel::Failed {
                 failure,

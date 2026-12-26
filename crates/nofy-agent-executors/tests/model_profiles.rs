@@ -30,6 +30,7 @@ enum Wire {
     Error(u16, Value),
     Wait(Arc<tokio::sync::Notify>),
     Broken,
+    BrokenAfter(String),
 }
 #[derive(Default)]
 struct Capture {
@@ -67,14 +68,17 @@ async fn provider(
             gate.notified().await;
             Json(chat("late")).into_response()
         }
-        Wire::Broken => {
-            let stream = futures::stream::once(async {
-                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: "))
-            })
-            .chain(futures::stream::once(async {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                Err(std::io::Error::other("fixture connection closed"))
-            }));
+        wire @ (Wire::Broken | Wire::BrokenAfter(_)) => {
+            let body = match wire {
+                Wire::BrokenAfter(body) => axum::body::Bytes::from(body),
+                _ => axum::body::Bytes::from_static(b"data: "),
+            };
+            let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(body) }).chain(
+                futures::stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    Err(std::io::Error::other("fixture connection closed"))
+                }),
+            );
             (
                 [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
                 axum::body::Body::from_stream(stream),
@@ -3156,19 +3160,33 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
     use nofy_agent_executors::models::declarative::{
         GenerationRoutePolicy, NativeCodec, TrustedGenerationRoute,
     };
+    use nofy_agent_runtime::events::RunEvent;
     use nofy_agent_runtime::{
         AgentBuilder, Components, InMemoryCheckpointer, RunInput, RunOutcome, Settings,
         StaticPrompt, governance::*,
     };
-    for trusted in [false, true] {
-        let server = server(vec![
+    for (trusted, partial_stream) in [(false, false), (true, false), (false, true), (true, true)] {
+        let first = if partial_stream {
+            Wire::BrokenAfter(format!(
+                "event: message\ndata: {}\n\n",
+                json!({
+                    "choices":[{"index":0,"delta":{"role":"assistant","content":"discarded-native-preview",
+                    "tool_calls":[{"index":0,"id":"discarded-partial-tool","type":"function",
+                        "function":{"name":"write_file","arguments":"{"}}]},"finish_reason":null}]
+                })
+            ))
+        } else {
             Wire::Error(
                 500,
                 json!({"error":{"message":"lost upstream answer","type":"server_error"}}),
-            ),
-            Wire::Json(chat("recovered")),
-        ])
-        .await;
+            )
+        };
+        let winner = if partial_stream {
+            frames("chat_completions", chat("recovered"))
+        } else {
+            Wire::Json(chat("recovered"))
+        };
+        let server = server(vec![first, winner]).await;
         let (artifact, mut config) = declarations("chat_completions");
         config["native_codec"] = json!("chat_completions_v1");
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
@@ -3242,17 +3260,84 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
             .model("m")
             .prompt("p")
             .settings(Settings {
-                model: json!({"stream":false}),
+                model: json!({"stream":partial_stream}),
                 ..Default::default()
             })
             .compile(&components)
             .unwrap()
             .with_checkpointer(Arc::new(InMemoryCheckpointer::default()))
             .with_governance(profile.clone());
-        let result = agent
-            .invoke(RunInput::new("question"), RunContext::new("thread", "run"))
-            .await
-            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (result, observed) = tokio::join!(
+            agent.stream(
+                RunInput::new("question"),
+                RunContext::new("thread", "run"),
+                tx
+            ),
+            async {
+                let mut events = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    events.push(event);
+                }
+                events
+            }
+        );
+        let result = result.unwrap();
+        let phases: Vec<_> = observed
+            .iter()
+            .filter_map(|event| {
+                let RunEvent::ModelDelta {
+                    delta: ModelDelta::Status { name, data },
+                } = event
+                else {
+                    return None;
+                };
+                if name != "nofy_model_attempt_v1" {
+                    return None;
+                }
+                Some((
+                    data["attempt"].as_u64().unwrap(),
+                    data["phase"].as_str().unwrap(),
+                ))
+            })
+            .collect();
+        let expected = if trusted {
+            vec![
+                (0, "started"),
+                (0, "stream_interrupted"),
+                (1, "started"),
+                (1, "stream_completed"),
+                (1, "selected"),
+            ]
+        } else {
+            vec![(0, "started"), (0, "stream_interrupted")]
+        };
+        assert_eq!(
+            phases, expected,
+            "trusted={trusted}, partial_stream={partial_stream}"
+        );
+        if partial_stream {
+            assert!(observed.iter().any(|event| matches!(event, RunEvent::ModelDelta{delta:ModelDelta::Text{text}} if text=="discarded-native-preview")));
+            assert!(observed.iter().any(|event| matches!(event, RunEvent::ModelDelta{delta:ModelDelta::ToolCall{id:Some(id),..}} if id=="discarded-partial-tool")));
+        }
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, RunEvent::ToolStarted { .. }))
+        );
+        let commits: Vec<_> = observed
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::ModelCompleted { output } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits, if trusted { vec!["recovered"] } else { vec![] });
+        if let RunOutcome::Completed { state, .. } | RunOutcome::Paused { state, .. } = &result {
+            let history = serde_json::to_string(&state.messages).unwrap();
+            assert!(!history.contains("discarded-native-preview"));
+            assert!(!history.contains("discarded-partial-tool"));
+        }
         let ledger = store
             .inspect(&BudgetScope {
                 root_run_id: "run".into(),

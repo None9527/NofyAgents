@@ -1210,6 +1210,15 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
                 max_output_tokens: Some(5),
             })
         }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            context: &RunContext,
+        ) -> Result<crate::ModelStream, Error> {
+            Ok(interrupted_candidate_fixture(
+                self.complete(request, context).await,
+            ))
+        }
         async fn complete(
             &self,
             _: ModelRequest,
@@ -1290,12 +1299,32 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         };
         // Fault injection exactly after durable retirement and native ledger deferral,
         // before the successor is allowed to acquire a new physical request.
+        let mut first_events = Vec::new();
         assert!(matches!(
-            sample_model(&model, request(), &context, "operation", true, |_| async {
-                Err(Error::Checkpoint("lost retry notification".into()))
+            sample_model(&model, request(), &context, "operation", true, |event| {
+                let fail =
+                    matches!(&event, ModelDelta::Status { name, .. } if name == "governance_retry");
+                first_events.push(event);
+                async move {
+                    if fail {
+                        Err(Error::Checkpoint("lost retry notification".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
             })
             .await,
             Err(Error::Checkpoint(_))
+        ));
+        assert_attempt_trace(
+            &first_events,
+            &recovery::fingerprint(&request()).unwrap(),
+            &[(0, "started"), (0, "stream_interrupted")],
+        );
+        assert!(first_events.iter().any(|event| matches!(event, ModelDelta::Status { name, data }
+        if name == "adapter_status" && data["name"] == ATTEMPT_STATUS && data["data"]["attempt"] == 999)));
+        assert!(first_events.iter().any(
+            |event| matches!(event, ModelDelta::ToolCall { id: Some(id), .. } if id == "partial")
         ));
         let pending = journal.model_targets().await.unwrap().remove(0);
         let original = pending.physical_receipts[0].request.clone();
@@ -1312,8 +1341,10 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         context
             .capabilities
             .insert(ModelRecovery::new(checkpoints, "composition", &context));
-        let next = sample_model(&model, request(), &context, "operation", true, |_| async {
-            Ok(())
+        let mut winner_events = Vec::new();
+        let next = sample_model(&model, request(), &context, "operation", true, |event| {
+            winner_events.push(event);
+            async { Ok(()) }
         })
         .await;
         if max_calls == 1 {
@@ -1333,6 +1364,17 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
             continue;
         }
         assert_eq!(next.unwrap().output, "winner");
+        assert_attempt_trace(
+            &winner_events,
+            &recovery::fingerprint(&request()).unwrap(),
+            &[(1, "started"), (1, "stream_completed"), (1, "selected")],
+        );
+        assert!(
+            !winner_events
+                .iter()
+                .any(|event| matches!(event, ModelDelta::ToolCall { .. }))
+        );
+
         assert_eq!(model.calls.load(Ordering::SeqCst), 2);
         let ledger = store.inspect(&scope).await.unwrap().unwrap();
         assert_eq!(
@@ -1389,14 +1431,21 @@ async fn generation_only_successor_survives_lost_ack_and_keeps_original_accounti
         .await
         .unwrap();
         assert!(again.settled && again.already_settled);
+        let mut replay_events = Vec::new();
         assert_eq!(
-            sample_model(&model, request(), &context, "operation", true, |_| async {
-                Ok(())
+            sample_model(&model, request(), &context, "operation", true, |event| {
+                replay_events.push(event);
+                async { Ok(()) }
             })
             .await
             .unwrap()
             .output,
             "winner"
+        );
+        assert_attempt_trace(
+            &replay_events,
+            &recovery::fingerprint(&request()).unwrap(),
+            &[(1, "selected")],
         );
         assert_eq!(model.calls.load(Ordering::SeqCst), 2);
         let ledger = store.inspect(&scope).await.unwrap().unwrap();

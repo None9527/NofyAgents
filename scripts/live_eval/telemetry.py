@@ -420,7 +420,9 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
                 first_model_start_ts = ts
 
         elif etype == "model_delta":
-            if first_delta_ts is None and isinstance(ts, int):
+            delta = ev.get("delta")
+            if (first_delta_ts is None and isinstance(ts, int)
+                    and isinstance(delta, dict) and delta.get("kind") != "status"):
                 first_delta_ts = ts
 
         elif etype == "model_completed":

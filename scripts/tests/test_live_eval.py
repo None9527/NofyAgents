@@ -504,6 +504,11 @@ class TestTelemetryAndFrictionClassification(unittest.TestCase):
                 "event": {"type": "terminated", "status": "completed", "reason": None},
             },
         ]
+        # Control/attempt status can precede the first provider delta, but
+        # must not be counted as a token or inflate observed inference speed.
+        events.insert(1, {"timestamp_ms": 1001, "scope": {"root_run_id": "r1", "run_id": "r1"},
+                         "event": {"type": "model_delta", "delta": {"kind": "status",
+                            "name": "nofy_model_attempt_v1", "data": {"phase": "started"}}}})
         stats = analyze_event_trace(events)
         self.assertEqual(stats["confirmed_input_tokens"], 120)
         self.assertEqual(stats["confirmed_output_tokens"], 40)
