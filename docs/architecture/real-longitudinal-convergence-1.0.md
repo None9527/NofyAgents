@@ -78,3 +78,24 @@ operator-authorized CI log inputs and the native and memory preflight reports.
 The operator's physical campaign limit is an experiment guard, not a runtime
 turn or subagent quota. All report artifacts/sensitive runtime details remain
 in the isolated campaign directory.
+
+## First real campaign: provider interruption (2026-12-26)
+
+Candidate d2a0c742 admitted one physical request for the first cold training
+goal. The upstream returned HTTP 500 (server_error / internal_server_error)
+approximately 120.24 seconds after admission, with no provider usage receipt.
+The native run paused as budget-uncertain; it did not execute any tools.
+The initial case snapshot preceded gateway settlement; the final durable
+ledger classifies the single attempt as unknown, not rejected or zero-usage.
+There are zero confirmed input/output tokens, not evidence of zero billing.
+All subsequent goals were not admitted; both isolated hosts shut down with
+zero residual orphans and zombies.
+
+The native case verdict is not a model-intelligence or business-quality
+measurement because inference never returned a usable response. The campaign
+is stopped and must not replay this request or count its absence of usage as
+free. The six source pairs, three independent operations pairs and three
+memory-authority controls validated offline remain valid. A new independent
+comparison on a healthy provider, if authorized, must retain the original
+unknown result, clearly identify the new model/authority and not merge
+incomparable observations into the same paired estimate.
