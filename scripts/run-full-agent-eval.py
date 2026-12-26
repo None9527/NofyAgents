@@ -173,7 +173,18 @@ def task_result(client, gateway, manifest_case, deploy, out, scrubber, *, sessio
     sent = client.expect_ok(client.session_send(payload), cid)
     rid = str(sent["run_id"])
     write_once(out / (cid + ".run.json"), {"run_id": rid, "session_id": sent.get("session_id")})
-    result, timed_out = client.wait_run_settled(rid, timeout_sec=300)
+    return finish_task_result(client, gateway, manifest_case, deploy, out, scrubber,
+                              rid=rid, session_id=sent.get("session_id"), before=before, t0=t0)
+
+
+def finish_task_result(client, gateway, manifest_case, deploy, out, scrubber, *,
+                       rid, session_id, before, t0, wall_prefix_ms=0):
+    """Read a newly submitted or already-admitted isolated run exactly once."""
+    cid = manifest_case["id"]
+    result, timed_out = client.wait_run_settled(
+        rid, timeout_sec=300,
+        auto_approve=manifest_case.get("approval_policy") == "auto_approve_effects",
+    )
     events = client.collect_run_events(rid)
     stats = measured_run_stats(client, rid, events)
     after = gateway.summary()
@@ -201,8 +212,8 @@ def task_result(client, gateway, manifest_case, deploy, out, scrubber, *, sessio
     if mode == "delegate":
         checks["two_child_runs"] = len(stats["subagent_run_ids"]) >= 2
     record = {"case": cid, "passed": all(checks.values()), "checks": checks,
-              "wall_ms": int(1000 * (time.monotonic() - t0)), "result": result, "stats": stats,
-              "release": deploy["release"], "events": events, "session_id": sent.get("session_id"),
+              "wall_ms": wall_prefix_ms + int(1000 * (time.monotonic() - t0)), "result": result, "stats": stats,
+              "release": deploy["release"], "events": events, "session_id": session_id,
               "gateway_before": before, "gateway_after": after}
     write_once(out / (cid + ".result.json"), scrubber.scrub_obj(record))
     print(canonical({"case": cid, "passed": record["passed"], "checks": checks,
@@ -377,10 +388,13 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--nofyd-bin", required=True, type=Path)
     parser.add_argument("--nofy-bin", required=True, type=Path)
-    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory"], required=True)
+    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus"], required=True)
     parser.add_argument("--request-limit",type=int,default=REQUEST_LIMIT,help="Explicit operator campaign ceiling")
     parser.add_argument("--recovery-author-state",type=Path,help="Private prior author Host state for the exact v3 continuation")
     parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
+    parser.add_argument("--reference-root",type=Path)
+    parser.add_argument("--codec-profile",type=Path)
+    parser.add_argument("--segmented-profile",type=Path)
     args = parser.parse_args(argv)
     if args.phase=="l11-capability-evolution-v3" and args.recovery_author_state is None:
         parser.error("L11 v3 requires exact retained author state")
@@ -395,6 +409,11 @@ def main(argv=None):
         gateway.assert_open()
         if args.phase == "pilot":
             return run_pilot(args, gateway)
+        if args.phase == "real-corpus":
+            if not all((args.reference_root,args.codec_profile,args.segmented_profile)):
+                raise ValueError("real-corpus requires explicit frozen source and measurement paths")
+            return run_autonomy(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,
+                                phase_dir=phase_dir,write_once=write_once,task_result=task_result)
         pilot = json.loads((args.state_dir / "pilot" / "summary.json").read_text())
         if not pilot.get("passed"):
             raise RuntimeError("real pilot did not pass")

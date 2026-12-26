@@ -16,13 +16,19 @@ DIRECT_TOOLS = ["read_file","write_file","edit_file","make_directory","list_file
                 "search_files","run_command","ask_user","nofy_schema"]
 
 
-def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once):
+def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once, task_result=None):
     advisory = args.phase == "resource-advisory"
     clarified = args.phase == "autonomy-clarified"
     hard = args.phase == "autonomy-hard"
-    tasks = build_hard_tasks(root) if hard else build_clarified_tasks() if clarified else build_tasks()
+    real = args.phase == "real-corpus"
+    provenance = None
+    if real:
+        from .real_corpus import build
+        tasks, provenance = build(args.reference_root, args.codec_profile, args.segmented_profile)
+    else:
+        tasks = build_hard_tasks(root) if hard else build_clarified_tasks() if clarified else build_tasks()
     study_arms = ("advisory-on","advisory-off") if advisory else ("direct","main")
-    if hard:
+    if hard or real:
         order = [(t, study_arms if i%2==0 else tuple(reversed(study_arms)), 0) for i,t in enumerate(tasks)]
     elif clarified:
         order = [(t, study_arms if i%2==0 else tuple(reversed(study_arms)), 0) for i,t in enumerate(tasks)]
@@ -33,18 +39,20 @@ def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once):
         order = [(t, study_arms if i%2==0 else tuple(reversed(study_arms)), 0) for i,t in enumerate(tasks)]
     else:
         order = list(experiment_order(tasks))
-    phase_name = "resource-advisory" if advisory else "autonomy-clarified" if clarified else "autonomy-hard" if hard else "autonomy"
+    phase_name = "real-corpus" if real else "resource-advisory" if advisory else "autonomy-clarified" if clarified else "autonomy-hard" if hard else "autonomy"
     out = phase_dir(args.state_dir, phase_name, {"protocol":"nofy.full-agent-eval/v1",
         "stage":phase_name, "model":gateway.model, "tasks":tasks,
         "order":[{"case":t["id"],"arms":list(a),"repeat":n} for t,a,n in order],
         "direct_tools":None if advisory else DIRECT_TOOLS, "main":"official default",
         "advisory_ablation":"only context.resource_status link and unreferenced module removed" if advisory else None,
         "clarification":"exact field names and row-count semantics; expected results unchanged; original study retained" if clarified else None,
-        "note":"small synthetic pilot corpus; native dynamic session mechanisms separately measured in S3"})
+        "source_provenance":provenance,
+        "note":"frozen actual public repository code and observed isolated-runtime telemetry; no repeated sales/benchmark trials" if real else "small synthetic pilot corpus; native dynamic session mechanisms separately measured in S3"})
     scrubber = SecretScrubber()
     scrubber.register(gateway.token)
     hosts, clients, releases, rows, cleanup = {}, {}, {}, [], {}
     failure = None
+    continuity = []
     try:
         for arm in study_arms:
             manager = NofyDaemonManager(repo_root=root, nofyd_bin=args.nofyd_bin, nofy_bin=args.nofy_bin,
@@ -80,7 +88,7 @@ def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once):
                 write_once(out / f"{label}.intent.json", {"eval_id":label,"release":dep["release"],"gateway_before":before})
                 t0=time.monotonic()
                 client.expect_ok(client.eval_run(payload), "submit independent autonomy fixture")
-                response, timeout = client.eval_poll_until_terminal(label, timeout_sec=720 if hard else 480)
+                response, timeout = client.eval_poll_until_terminal(label, timeout_sec=720 if hard or real else 480)
                 diagnostic=response.body
                 case_rows=client.eval_case_results(label)
                 case=case_rows.get(task["id"])
@@ -113,6 +121,27 @@ def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once):
                     raise RuntimeError("autonomy phase has incomplete or unknown execution evidence")
                 # A real verifier failing on candidate code is a measured
                 # business failure, not an incomplete measurement.
+        if real:
+            from .real_corpus import continuity_cases
+            files,cases=continuity_cases(args.codec_profile,args.segmented_profile)
+            if task_result is None: raise RuntimeError("real corpus needs existing session evaluator")
+            for arm in study_arms:
+                manager=hosts[arm]
+                for filename,content in files.items():
+                    write_once(manager.omni_ws_dir/filename,json.loads(content))
+                dep,client=releases[arm],clients[arm]
+                session_id=None
+                for turn,spec in enumerate(cases):
+                    if turn:
+                        client=NofyHttpClient(manager.restart(hard_kill=True),manager.token,scrubber=scrubber)
+                        clients[arm]=client
+                    record=task_result(client,gateway,dict(spec,id=f"{arm}-{spec['id']}",approval_policy="auto_approve_effects"),dep,out,scrubber,session_id=session_id)
+                    continuity.append({"arm":arm,"turn":turn+1,"case":record["case"],"passed":record["passed"],
+                        "checks":record["checks"],"wall_ms":record["wall_ms"],"model_calls":record["stats"]["model_calls"],
+                        "confirmed_tokens":record["stats"]["total_confirmed_tokens"],"hard_restart_before":bool(turn)})
+                    session_id=record["session_id"]
+                    if not all(record["checks"].get(k,False) for k in ("terminal","ledger","confirmed_usage","physical_dispatch","settled_gateway")):
+                        raise RuntimeError("real continuation lacks complete evidence")
     except Exception as exc:
         failure=scrubber.scrub_text(exc)
     finally:
@@ -120,7 +149,7 @@ def run_autonomy(args, gateway, *, root, key_env, phase_dir, write_once):
             cleanup[arm]=manager.cleanup()
         write_once(out / "cleanup.json",cleanup)
     summary={"complete":failure is None and len(rows)==len(order)*2,"planned":len(order)*2,
-             "executed":len(rows),"rows":rows,"gateway":gateway.summary(),"failure":failure,"cleanup":cleanup}
+             "executed":len(rows),"rows":rows,"continuity":continuity,"gateway":gateway.summary(),"failure":failure,"cleanup":cleanup}
     write_once(out / "summary.json",scrubber.scrub_obj(summary))
     print(json.dumps({"phase":phase_name,"complete":summary["complete"],"executed":len(rows),
                       "planned":len(order)*2},ensure_ascii=False),flush=True)
