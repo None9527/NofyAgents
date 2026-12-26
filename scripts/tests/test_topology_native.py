@@ -373,8 +373,9 @@ class NativeTopologyTest(unittest.TestCase):
                 self.assertEqual(counts,before)
                 # Independent new plan: the provider returns a tool-call
                 # choice without required usage. Native bounded execution
-                # rejects it as usage_unavailable, accounts the reserved
-                # request conservatively and retains the failed authority.
+                # rejects it as usage_unavailable and retains the original
+                # reservation as unknown accounting, not fabricated usage.
+                # Worker capacity is released without releasing the cap.
                 waiting.clear(); omit_usage.set()
                 unknown_source,unknown_digest=prepare("unknown-usage-plan")
                 unknown=root/"unknown-usage-execution"
@@ -399,10 +400,20 @@ class NativeTopologyTest(unittest.TestCase):
                                  [("protocol","usage_unavailable",False)])
                 observation=row["case_runtime_observation"]
                 self.assertEqual(observation["job_status"],"failed")
-                self.assertTrue(any(l["charged_used"]["model_calls"]==1
-                                    and l["charged_used"]["input_tokens"]>0
-                                    and l["charged_used"]["output_tokens"]>0
-                                    for l in observation["native_budget"]["root_ledgers"]))
+                native = observation["native_budget"]
+                self.assertTrue(native["page_exhausted"])
+                self.assertEqual(len(native["root_ledgers"]), 1)
+                held = native["root_ledgers"][0]
+                self.assertEqual(held["reserved"]["model_calls"], 1)
+                self.assertEqual(held["reserved"]["input_tokens"], 16384)
+                self.assertEqual(held["reserved"]["output_tokens"], 2048)
+                self.assertEqual(held["charged_used"]["model_calls"], 0)
+                self.assertEqual(held["charged_used"]["input_tokens"], 0)
+                self.assertEqual(held["charged_used"]["output_tokens"], 0)
+                self.assertEqual(held["active_operations"], 0)
+                self.assertEqual(held["active_children"], 0)
+                self.assertEqual(held["effective_limits"]["max_model_calls"], 16)
+                self.assertEqual(held["effective_limits"]["max_total_tokens"], 100000)
                 self.assertEqual(len(trace[before:]),1)
                 self.assertEqual({r[0] for r in trace[before:]},{topology_plan.TRAIN[0]})
                 self.assertFalse((unknown/"slot-02-intent.json").exists())

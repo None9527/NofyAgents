@@ -25,7 +25,7 @@ MARKER = "execution-intent.json"
 LEAF_FACTORIES = {"policy.approval", "prompt.static", "policy.on_tools", "binding.cwd",
                   "tool.process", "resource.process_sandbox", "resource.artifact",
                   "resource.directory", "context.rules", "resource.process_local",
-                  "policy.tool_scope", "resource.budget", "governance.budget",
+                  "policy.tool_scope", "resource.budget", "resource.budget_window", "governance.budget", "governance.budget_window",
                   "resource.model_connection", "resource.model_connection_v2", "model.programmed", "resource.model_protocol",
                   "prompt.document"}
 RESULT_LIMIT = 16 * 1024 * 1024

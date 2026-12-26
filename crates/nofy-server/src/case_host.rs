@@ -220,15 +220,20 @@ impl IndependentCaseBlueprint {
             let Some(module) = modules.iter().find(|m| &m.reference == reference) else {
                 return false;
             };
-            if module.factory != "governance.budget" {
-                return false;
-            }
+            // Frozen V1 and V2 are distinct implementations of the same
+            // native floor. Keep their dependency pairings exact; a matching
+            // name alone never proves that the ledger is connected.
+            let ledger_factory = match module.factory.as_str() {
+                "governance.budget" => "resource.budget",
+                "governance.budget_window" => "resource.budget_window",
+                _ => return false,
+            };
             let Some(ledger) = module.dependencies.get("budget") else {
                 return false;
             };
             if !modules
                 .iter()
-                .any(|m| &m.reference == ledger && m.factory == "resource.budget")
+                .any(|m| &m.reference == ledger && m.factory == ledger_factory)
             {
                 return false;
             }
@@ -862,6 +867,36 @@ mod tests {
                     .is_err()
             );
         }
+        let mut window_quota = quota.clone();
+        window_quota.factory = "governance.budget_window".into();
+        let mut window_ledger = ledger.clone();
+        window_ledger.factory = "resource.budget_window".into();
+        assert!(
+            policy
+                .validate_budget_floor(&[window_quota.clone(), window_ledger.clone()], &floor)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_budget_floor(&[window_quota.clone(), window_ledger.clone()], &[])
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_budget_floor(&[window_quota.clone(), ledger.clone()], &floor)
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_budget_floor(&[quota.clone(), window_ledger.clone()], &floor)
+                .is_err()
+        );
+        window_quota.config = json!({"limits":{"max_model_calls":5,"max_total_tokens":20000}});
+        assert!(
+            policy
+                .validate_budget_floor(&[window_quota, window_ledger], &floor)
+                .is_err()
+        );
         let mut not_native = ledger.clone();
         not_native.factory = "resource.custom".into();
         assert!(

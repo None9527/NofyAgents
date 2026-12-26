@@ -131,9 +131,14 @@ def verify(out, expected_digest):
     control.validate_graph_change(documents["serial"], documents["parallel"])
     control.validate_writer_authority(documents["single"], documents["serial"])
     for arm, doc in documents.items():
-        governors = [module for module in doc["modules"] if module["factory"] == "governance.budget"]
-        ledgers = [module for module in doc["modules"] if module["factory"] == "resource.budget"]
+        native_pairs = {"governance.budget": "resource.budget",
+                        "governance.budget_window": "resource.budget_window"}
+        governors = [module for module in doc["modules"] if module["factory"] in native_pairs]
+        ledgers = [module for module in doc["modules"] if module["factory"] in native_pairs.values()]
         if (len(governors) != 1 or len(ledgers) != 1
+                or ledgers[0]["factory"] != native_pairs[governors[0]["factory"]]
+                or governors[0].get("dependencies", {}).get("budget") != ledgers[0]["reference"]
+                or governors[0]["reference"] not in doc.get("required_governance", [])
                 or any(governors[0]["config"]["limits"].get(key) != value
                        for key, value in NUMERIC_CEILING.items())):
             raise ValueError("published root budget mismatch")

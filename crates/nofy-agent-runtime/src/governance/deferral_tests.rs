@@ -86,6 +86,23 @@ async fn verify_after_reopen(
         assert_eq!(value.active_operations, 0);
         assert_eq!(value.reserved, original.reserve);
     }
+    // With the old worker slot free, a request that individually fits the
+    // original ceiling must still be denied if the unresolved physical
+    // reservation would make its cumulative projection exceed the limit.
+    let mut too_many = request("overlap-call-cap");
+    too_many.reserve.model_calls = 2;
+    assert!(matches!(
+        store.admit_group(floors, &too_many, false).await.unwrap(),
+        BudgetGroupDecision::Denied { denial, .. }
+            if denial.reason == "reserved_capacity" && denial.dimension == "model_calls"
+    ));
+    let mut too_large = request("overlap-token-cap");
+    too_large.reserve.input_tokens = 80;
+    assert!(matches!(
+        store.admit_group(floors, &too_large, false).await.unwrap(),
+        BudgetGroupDecision::Denied { denial, .. }
+            if denial.reason == "reserved_capacity" && denial.dimension == "total_tokens"
+    ));
     let mut foreign = proof.clone();
     foreign.evidence_digest = "c".repeat(64);
     assert!(store.defer_model_group(&held, &foreign).await.is_err());

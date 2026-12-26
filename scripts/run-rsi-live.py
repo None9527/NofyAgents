@@ -298,6 +298,10 @@ def model_settings(args, system: str, *, workspace: Path | None, builder: bool =
                                       "max_duration_ms": 480000 if builder else (180000 if args.task=="code" else 90000)},
                               allowed_tools=["nofy_" + op.replace(".", "_") for op in OPS] if builder else (
                                   ["read_file", "edit_file", "write_file", "list_files", "search_files"] if workspace else ["agent_messages"]))
+    # Historical controlled topology approvals included explicit 120s/60s
+    # transport limits. Preserve them on the new schema for frozen studies;
+    # the ordinary product and full Eval do not inherit this legacy cap.
+    settings["connection"].update({"timeout_ms": 120000, "idle_timeout_ms": 60000})
     # Operator-only preparation may choose a distinct finite case ceiling.
     override = getattr(args, "case_ceiling_override", None)
     if override is not None:
