@@ -743,6 +743,7 @@ fn base_settings_schema() -> Value {
                     "task",
                     "agent_messages",
                     "context_evidence",
+                    "task_experience",
                     "ask_user",
                     "workflow_execute",
                     "workflow_agent",
@@ -933,6 +934,7 @@ fn main() -> Result<()> {
                             reference("main-tools"),
                             reference("kernel-sdk"),
                             reference("compaction.evidence"),
+                            reference("experience.tools"),
                             conditional("/workspace_enabled", reference("files.file-read")),
                             conditional("/workspace_enabled", reference("files.file-write")),
                             conditional("/workspace_enabled", reference("files.file-edit")),
@@ -943,7 +945,8 @@ fn main() -> Result<()> {
                         ],
                         "bindings": [
                             conditional("/workspace_enabled", reference("files.cwd")),
-                            reference("compaction.journal")
+                            reference("compaction.journal"),
+                            reference("experience.binding")
                         ],
                         "context_policies": [reference("compaction.policy")],
                         "context_sources": [
@@ -1037,6 +1040,14 @@ fn main() -> Result<()> {
             "model_settings": {"$parameter": "/compaction_model_settings_resolved"}
         }),
         json!({"model": compaction_model_ref}),
+    )?;
+    import_package(
+        &mut system["module_imports"],
+        &modules_dir,
+        "agent-foundation/task-experience",
+        "experience",
+        json!({}),
+        json!({}),
     )?;
     import_package(
         &mut system["module_imports"],

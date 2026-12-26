@@ -223,6 +223,22 @@
         "repository": "nofy",
         "version": "0.2.0"
       },
+      "experience": {
+        "bindings": {},
+        "digest": "d2792f61ad122026b08ea219c40116aa7ae347bb57f7c9feefc4817e71b34452",
+        "exports": {
+          "binding": "binding",
+          "tools": "tools"
+        },
+        "factories": {
+          "binding": "binding.task_evidence",
+          "tools": "tool.task_experience"
+        },
+        "name": "task-experience",
+        "parameters": {},
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
       "files": {
         "bindings": {},
         "digest": "90f0dac914f8be1db49748acb3ace887fb3b1f238fd578ae2f5117bc264d6ad6",
@@ -574,22 +590,6 @@
             "$parameter": "/supply_vision_with_backup"
           }
         },
-        "repository": "nofy",
-        "version": "0.1.0"
-      },
-      "experience": {
-        "bindings": {},
-        "digest": "d2792f61ad122026b08ea219c40116aa7ae347bb57f7c9feefc4817e71b34452",
-        "exports": {
-          "binding": "binding",
-          "tools": "tools"
-        },
-        "factories": {
-          "binding": "binding.task_evidence",
-          "tools": "tool.task_experience"
-        },
-        "name": "task-experience",
-        "parameters": {},
         "repository": "nofy",
         "version": "0.1.0"
       }
