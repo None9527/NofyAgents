@@ -275,3 +275,60 @@ Project/Eval 123 项通过、Python 193/199 通过（6 个既有条件跳过）�
 层次确认：时间生命周期是 executor / Runtime 的版本化公共能力，Host 注册并承载，
 Main Agent 只通过声明选择工厂，完全不处理底层重试和 deadline。第三方 Agent 用同一工厂。
 M2 不在 Main Agent 中构造任何专属恢复状态。
+
+## M2 事务设计审查与第一层施工（2026-12-27）
+
+经源码追踪，真实关键耦合在 BudgetStore 的 Operation—not 在 Main Agent：
+claim 后 active_operations 一直占用，直到 settle 才同时释放 reserved 并增加 used。
+当前 metered 遇到 ambiguous_transport 直接暂停，而 durable unmetered 分支会把部分未知失败
+作为普通失败并清掉 pending；不能扩大重试次数掩盖这两个问题。
+
+### 先证明账本的不可分割事务
+
+现存 Scope/Operation/Receipt/Events 是唯一预算权威，保留原表，不新增账本。
+新增 typed ModelDeferral（非反序列化，不由模型/模块配置构造）将原 operation_id、fingerprint、
+全体有序 floors 与 durable physical intent 摘要绑定。defer_model_group 是所有 floors 的同一事务，
+默认 custom store 拒绝不支持的原子操作；原收据仍为空，dispatched fence 保留。事务仅：
+- 释放一份原本地运行占用 active_operations，并停止相应 liveness，不代表远端槽已释放；
+- 原 reserved 完全保留，不虚构 used=0；原 PhysicalReceipt 仍保存已知与未知的真实证据；
+- 原 Operation 加不可变 deferred_digest，budget root schema 升至 v2。旧引擎的 v1-only
+  事务校验因此拒绝更改该账本，绝不悄悄降级；正常未进入 deferral 的账本仍是 v1。
+- 已关闭候选不能再次 claim；相同 deferral 可幂等重试，伪造 digest、已结算或不一致 floor 拒绝。
+- 后续原 receipt 使用原有 settle_group：减少原 reserved、结算原实际用量，但不重复扣
+  active_operations（尤其另一个执行候选已经占用该槽时）。
+
+这不是启用自动续跑。下一步必须让 physical journal 产生这份 typed proof，不能直接用错误码构造。
+本地、SQLite、PG、MySQL 共用纯状态转移，同一原生事务存所有 floors；FencedRuntimeState
+及通用 Runtime authority wrapper 都转发新能力。当前内存与 SQLite 重启、过期 owner fence、
+双 floor 失配回滚、旧请求拒绝、新活动与迟到原结算、显式 hard cap 均已有测试。
+专用真实 PG/MySQL fixture 已加入原 storage CI；本机未运行该数据库服务。
+
+### 下一门：物理 attempt 的写前意图与临界区
+
+复用 model/physical.rs 现有 CAS journal，新增不可变 deferral intent（不再引入独立状态库）：
+绑定原 ticket、原 physical receipt snapshot、scope 及完整 BudgetRequest 列表、错误原因和可信
+effect classification。原始未知的 snapshot 不能被迟到观察冲掉。必要顺序如下：
+1. 检查 route 的受信任纯推理能力与冻结实际请求；关闭 ModelDispatch 的发送门，
+   对未知 hosted 外部效果默认不续跑。BudgetStore 本地容量不是 provider remote concurrency 保证，
+   实际 Executor/route 槽仍用自身真实 liveness 控制。
+2. CAS 持久化原 attempt 的关闭 + deferral intent，原物理 claim 从此不可再出发。
+   现有 prepare_settlement 已经是类似写前日志，但其 closed 会阻止 unfinished_receipts；
+   必须区分 closed-for-send 与 settled，已有 deferred 的 journal 仍允许原授权的账务 lookup。
+3. 执行 group transaction，再持久化/读取原 logical attempt 已退出的权威决策。任何 crash 区间，
+   都先按原 intent 重做幂等 deferral—not 重发旧 request。只有完成该事务且另一次 admission
+   成功之后，才有新的采样权。不得通过伪造 BudgetReceipt 把未结算伪装成 Replay 成功。
+4. 同一 logical operation 的新代次跨重启可继续。旧候选已失去提交业务结果的权限；
+   provider receipt 到达只对原 floors 对账：通过原 journal/authority 验证，保留原未知证据，
+   写入独立的原账务最终结算而不是替换获胜上下文或执行旧 tool。唯一可信主提交
+   仍使用既有 pending_model/context revision 机制。
+5. 为避免旧任务完成后原未知费用失联，deferral intent 必须保存全部原 floor identity 与
+   reservation/fingerprint，并与现有 reconciliation pending/index/retention 同步；不让
+   finish_model_attempt/clear_settlement 删除未决账务。只有原账务确认后清 pending。
+6. 确认未发送、确定拒绝、明确已完成响应但缺账务等分别走各自状态；有已完成合法业务回复时
+   不因缺失用量而重新采样。metered/unmetered 落地共享的事实分类与语义候选关闭规则，
+   仅计费提交路径随存储能力不同；未知的未计量请求也绝不能被默认零费用。
+
+截至此提交仅已实现第一个账本事务层，生产调用链仍未启用 deferral，需完成物理意图和可信路由、
+可重试的 generation/attempt 调度、崩溃与迟到账务验收才启用。Main Agent 无任何新增专属状态，
+SDK 自定义 Agent 与 workflow/child/compaction 同样可使用。未消除旧有 unknown-transport 暂停，
+也没有恢复 paid C5。

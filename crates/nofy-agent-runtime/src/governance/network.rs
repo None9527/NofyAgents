@@ -42,7 +42,11 @@ async fn locked_root(
         let summary: BudgetSummary =
             decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
         let cursor: i64 = row.try_get("event_cursor").map_err(db_error)?;
-        if original != key || &summary.spec.scope != scope || summary.version != 1 || cursor < 0 {
+        if original != key
+            || &summary.spec.scope != scope
+            || !matches!(summary.version, 1 | 2)
+            || cursor < 0
+        {
             return Err(invalid("budget root identity or cursor changed"));
         }
         Ok(LockedRoot { summary, cursor })
@@ -451,6 +455,38 @@ async fn refresh_capacity_liveness(
     finish(core, tx, Some(proof)).await?;
     Ok(refreshed)
 }
+async fn defer_model_group(
+    core: &NetworkRuntimeCore,
+    lease: Option<&Lease>,
+    reservations: &[BudgetReservation],
+    proof: &ModelDeferral,
+) -> Result<Vec<BudgetSummary>, Error> {
+    validate_deferral(reservations, proof)?;
+    let mut tx = begin(core, lease).await?;
+    let now = core.now(&mut tx).await? as u64;
+    let mut result = Vec::with_capacity(reservations.len());
+    for r in reservations {
+        let root = locked_root(core, &mut tx, r.scope())
+            .await?
+            .ok_or_else(|| invalid("budget root missing"))?;
+        let op = operation(core, &mut tx, r.scope(), &r.request().operation_id)
+            .await?
+            .ok_or_else(|| invalid("budget operation missing"))?;
+        let transition = engine::defer_model(root.summary, op, r, proof, now)?;
+        write_transition(
+            core,
+            &mut tx,
+            r.scope(),
+            &r.request().operation_id,
+            root.cursor,
+            &transition,
+        )
+        .await?;
+        result.push(transition.summary);
+    }
+    finish(core, tx, lease).await?;
+    Ok(result)
+}
 async fn settle_group(
     core: &NetworkRuntimeCore,
     proof: Option<&Lease>,
@@ -593,6 +629,13 @@ impl BudgetStore for NetworkRuntimeCore {
     ) -> Result<BudgetGroupDecision, Error> {
         admit_group(self, None, specs, request, controlled_resume).await
     }
+    async fn defer_model_group(
+        &self,
+        reservations: &[BudgetReservation],
+        proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        defer_model_group(self, None, reservations, proof).await
+    }
     async fn settle_group(
         &self,
         reservations: &[BudgetReservation],
@@ -666,6 +709,13 @@ impl BudgetStore for NetworkFencedState {
             controlled_resume,
         )
         .await
+    }
+    async fn defer_model_group(
+        &self,
+        reservations: &[BudgetReservation],
+        proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        defer_model_group(&self.core, Some(&self.proof), reservations, proof).await
     }
     async fn settle_group(
         &self,
@@ -991,7 +1041,7 @@ impl NetworkRuntimeCore {
             let key: String = row.try_get("original_key").map_err(db_error)?;
             let value: BudgetSummary =
                 decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
-            if value.version != 1 || value.spec.scope.key() != key {
+            if !matches!(value.version, 1 | 2) || value.spec.scope.key() != key {
                 return Err(invalid("stored budget identity changed"));
             }
             next = Some(key);

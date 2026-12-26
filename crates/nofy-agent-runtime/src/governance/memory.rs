@@ -136,6 +136,40 @@ impl BudgetStore for InMemoryBudgetStore {
         }
         Ok(decision)
     }
+    async fn defer_model_group(
+        &self,
+        reservations: &[BudgetReservation],
+        proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        validate_deferral(reservations, proof)?;
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| invalid("budget store poisoned"))?;
+        let mut steps = Vec::with_capacity(reservations.len());
+        for r in reservations {
+            let root = data
+                .roots
+                .get(&r.scope)
+                .cloned()
+                .ok_or_else(|| invalid("budget root missing"))?;
+            let op = data
+                .operations
+                .get(&(r.scope.clone(), r.request.operation_id.clone()))
+                .cloned()
+                .ok_or_else(|| invalid("budget operation missing"))?;
+            steps.push(engine::defer_model(root, op, r, proof, (self.clock)())?);
+        }
+        u64::try_from(data.events.len())
+            .map_err(|_| invalid("budget event cursor overflow"))?
+            .checked_add(steps.iter().filter(|t| t.event.is_some()).count() as u64)
+            .ok_or_else(|| invalid("budget cursor exhausted"))?;
+        let mut summaries = Vec::with_capacity(steps.len());
+        for (r, t) in reservations.iter().zip(steps) {
+            summaries.push(commit(&mut data, &r.scope, &r.request.operation_id, t)?.0);
+        }
+        Ok(summaries)
+    }
     async fn settle_group(
         &self,
         reservations: &[BudgetReservation],

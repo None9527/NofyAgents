@@ -334,6 +334,21 @@ pub struct BudgetReceipt {
     pub used: BudgetCost,
     pub value: Value,
 }
+/// Internal model recovery proof. Only trusted Runtime code can construct it;
+/// never deserialize a model response, module config, or operator assertion into it.
+/// A store implementation may inspect the exact original evidence digest.
+#[derive(Clone, Debug)]
+pub struct ModelDeferral {
+    pub(crate) operation_id: String,
+    pub(crate) fingerprint: String,
+    pub(crate) scopes: Vec<BudgetScope>,
+    pub(crate) evidence_digest: String,
+}
+impl ModelDeferral {
+    pub fn evidence_digest(&self) -> &str {
+        &self.evidence_digest
+    }
+}
 /// Only stores issue reservation handles. They cannot be deserialized from a
 /// model response or uploaded configuration.
 #[derive(Clone, Debug)]
@@ -495,6 +510,19 @@ pub trait BudgetStore: Send + Sync {
     ) -> Result<bool, Error> {
         Ok(false)
     }
+    /// Release the original local operation occupancy atomically across all
+    /// floors, without releasing any usage reservation or authorizing replay.
+    /// An unsupported/custom store fails closed, not via a sequence of writes.
+    #[doc(hidden)]
+    async fn defer_model_group(
+        &self,
+        _reservations: &[BudgetReservation],
+        _proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        Err(Error::Composition(
+            "budget store does not support model deferral".into(),
+        ))
+    }
     /// Actual usage and original effect receipt must settle all native floors
     /// together. A custom store cannot pretend separate ledgers are atomic.
     async fn settle_group(
@@ -523,3 +551,6 @@ pub trait BudgetStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<BudgetEvent>, Error>;
 }
+
+#[cfg(test)]
+mod deferral_tests;

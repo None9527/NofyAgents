@@ -8,6 +8,10 @@ pub(super) struct Operation {
     pub dispatched: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<DispatchLiveness>,
+    /// The original local attempt has ended; its accounting reserve has NOT.
+    /// The immutable digest binds the durable physical deferral intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_digest: Option<String>,
 }
 /// Local worker evidence, not proof that a remote provider stopped.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,7 +221,7 @@ pub(super) fn enroll(
         return Err(invalid("budget scope is required and must be bounded"));
     }
     let mut summary = match old {
-        Some(summary) if summary.version != 1 || summary.spec != *spec => {
+        Some(summary) if !matches!(summary.version, 1 | 2) || summary.spec != *spec => {
             return Err(invalid("budget identity/limits changed during recovery"));
         }
         Some(summary) => summary,
@@ -422,6 +426,7 @@ pub(super) fn reserve(
             receipt: None,
             dispatched: false,
             liveness: None,
+            deferred_digest: None,
         }),
         decision: Some(BudgetDecision::Granted(BudgetReservation {
             scope: spec.scope.clone(),
@@ -443,7 +448,7 @@ pub(super) fn claim(
     reservation: &BudgetReservation,
     now: u64,
 ) -> Result<(Transition, BudgetClaim), Error> {
-    if summary.version != 1
+    if !matches!(summary.version, 1 | 2)
         || summary.spec.scope != reservation.scope
         || operation.request != reservation.request
     {
@@ -521,7 +526,7 @@ pub(super) fn amend(
     command_id: &str,
     now: u64,
 ) -> Result<Transition, Error> {
-    if summary.version != 1 || summary.spec != *before {
+    if !matches!(summary.version, 1 | 2) || summary.spec != *before {
         return Err(invalid("live budget specification changed"));
     }
     if let Some(denied) = exceeds(limits, summary.used.add(summary.reserved)?)? {
@@ -602,6 +607,98 @@ pub(super) fn amend(
         }),
     })
 }
+/// Validate the exact proof and every floor before any store writes.
+pub(super) fn validate_deferral(
+    reservations: &[BudgetReservation],
+    proof: &ModelDeferral,
+) -> Result<(), Error> {
+    validate_group_reservations(reservations)?;
+    if proof.evidence_digest.len() != 64
+        || !proof.evidence_digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !reservations
+            .iter()
+            .map(|r| &r.scope)
+            .eq(proof.scopes.iter())
+        || reservations.iter().any(|r| {
+            let request = &r.request;
+            request.operation_id != proof.operation_id
+                || request.fingerprint != proof.fingerprint
+                || request.activity != BudgetActivity::Operation
+                || request.reserve.model_calls == 0
+                || request.reserve.tool_calls != 0
+                || request.reserve.child_calls != 0
+        })
+    {
+        return Err(invalid(
+            "model deferral does not match original reservations",
+        ));
+    }
+    Ok(())
+}
+
+/// A distinct transition, not a receipt/settlement. Keep all worst-case usage
+/// reserved and do NOT clear the durable dispatched fence. A late settlement
+/// uses the old reservation and skips the already-released local occupancy.
+pub(super) fn defer_model(
+    mut summary: BudgetSummary,
+    mut operation: Operation,
+    reservation: &BudgetReservation,
+    proof: &ModelDeferral,
+    now: u64,
+) -> Result<Transition, Error> {
+    if !matches!(summary.version, 1 | 2)
+        || summary.spec.scope != reservation.scope
+        || operation.request != reservation.request
+        || !operation.dispatched
+        || operation.request.activity != BudgetActivity::Operation
+        || operation.request.reserve.model_calls == 0
+        || operation.request.operation_id != proof.operation_id
+        || operation.request.fingerprint != proof.fingerprint
+    {
+        return Err(invalid("model deferral changed the original dispatch"));
+    }
+    if let Some(existing) = &operation.deferred_digest {
+        if existing != &proof.evidence_digest || summary.version != 2 {
+            return Err(invalid("model deferral evidence changed"));
+        }
+        // Exact repeat after lost ACK is safe even after late settlement.
+        return Ok(Transition {
+            summary,
+            operation: None,
+            decision: None,
+            event: None,
+        });
+    }
+    if operation.receipt.is_some() {
+        return Err(invalid("cannot defer a settled model operation"));
+    }
+    summary.active_operations = summary
+        .active_operations
+        .checked_sub(1)
+        .ok_or_else(|| invalid("active operation underflow"))?;
+    summary.version = 2;
+    summary.last_seen_ms = now.max(summary.last_seen_ms);
+    summary
+        .tracked_claims
+        .remove(&operation.request.operation_id);
+    operation.liveness = None;
+    operation.deferred_digest = Some(proof.evidence_digest.clone());
+    let time_ms = summary.last_seen_ms;
+    Ok(Transition {
+        summary,
+        operation: Some(operation),
+        decision: None,
+        event: Some(BudgetEvent {
+            cursor: 0,
+            time_ms,
+            operation_id: reservation.request.operation_id.clone(),
+            kind: "model_accounting_deferred".into(),
+            cost: reservation.request.reserve,
+            denial: None,
+        }),
+    })
+}
+
 pub(super) fn settle(
     mut summary: BudgetSummary,
     mut operation: Operation,
@@ -609,7 +706,7 @@ pub(super) fn settle(
     receipt: BudgetReceipt,
     now: u64,
 ) -> Result<Transition, Error> {
-    if summary.version != 1
+    if !matches!(summary.version, 1 | 2)
         || summary.spec.scope != reservation.scope
         || operation.request != reservation.request
     {
@@ -641,7 +738,7 @@ pub(super) fn settle(
     let now = now.max(summary.last_seen_ms);
     summary.last_seen_ms = now;
     match reservation.request.activity {
-        BudgetActivity::Operation => {
+        BudgetActivity::Operation if operation.deferred_digest.is_none() => {
             summary.active_operations = summary
                 .active_operations
                 .checked_sub(1)
@@ -653,7 +750,7 @@ pub(super) fn settle(
                 .checked_sub(1)
                 .ok_or_else(|| invalid("active child underflow"))?
         }
-        BudgetActivity::None => {}
+        BudgetActivity::Operation | BudgetActivity::None => {}
     }
     let mut bounded_usage = receipt.used;
     if reservation.request.unbounded_tokens {

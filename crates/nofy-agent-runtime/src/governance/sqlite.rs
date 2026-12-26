@@ -35,7 +35,7 @@ pub(crate) fn inspect_primitive(
     for scope in scopes {
         let key = scope.key();
         let root = summary(tx, &key)?.ok_or_else(|| invalid("Hook original budget missing"))?;
-        if root.version != 1 || root.spec.scope != *scope {
+        if !matches!(root.version, 1 | 2) || root.spec.scope != *scope {
             return Err(invalid("Hook budget identity changed"));
         }
         operations.push(operation(tx, &key, id)?);
@@ -304,6 +304,43 @@ async fn refresh_capacity_liveness(
         })
         .await
 }
+async fn defer_model_group(
+    store: &SqliteStore,
+    lease: Option<Lease>,
+    reservations: &[BudgetReservation],
+    proof: &ModelDeferral,
+) -> Result<Vec<BudgetSummary>, Error> {
+    validate_deferral(reservations, proof)?;
+    let reservations = reservations.to_vec();
+    let proof = proof.clone();
+    let clock = store.clock.clone();
+    store
+        .transaction(move |tx| {
+            let now = clock.now_ms();
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, now)?;
+            }
+            let mut result = Vec::with_capacity(reservations.len());
+            for r in reservations {
+                let key = r.scope.key();
+                let transition = engine::defer_model(
+                    summary(tx, &key)?.ok_or_else(|| invalid("budget root missing"))?,
+                    operation(tx, &key, &r.request.operation_id)?
+                        .ok_or_else(|| invalid("budget operation missing"))?,
+                    &r,
+                    &proof,
+                    now,
+                )?;
+                write(tx, &key, &r.request.operation_id, &transition)?;
+                result.push(transition.summary);
+            }
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            Ok(result)
+        })
+        .await
+}
 async fn settle_group(
     store: &SqliteStore,
     lease: Option<Lease>,
@@ -433,6 +470,13 @@ impl BudgetStore for SqliteStore {
     ) -> Result<BudgetGroupDecision, Error> {
         admit_group(self, None, specs, request, controlled_resume).await
     }
+    async fn defer_model_group(
+        &self,
+        reservations: &[BudgetReservation],
+        proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        defer_model_group(self, None, reservations, proof).await
+    }
     async fn settle_group(
         &self,
         reservations: &[BudgetReservation],
@@ -506,6 +550,13 @@ impl BudgetStore for GuardedCheckpointer {
             controlled_resume,
         )
         .await
+    }
+    async fn defer_model_group(
+        &self,
+        reservations: &[BudgetReservation],
+        proof: &ModelDeferral,
+    ) -> Result<Vec<BudgetSummary>, Error> {
+        defer_model_group(&self.store, Some(self.lease.clone()), reservations, proof).await
     }
     async fn settle_group(
         &self,

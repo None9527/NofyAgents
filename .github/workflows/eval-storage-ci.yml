@@ -107,6 +107,7 @@ jobs:
         run: |
           cargo test --locked -p nofy-agent-runtime --no-default-features --features network-storage --test network_substrate -- --ignored --test-threads=1
           cargo test --locked -p nofy-agent-runtime --all-features --lib network_storage:: -- --ignored --test-threads=1
+          cargo test --locked -p nofy-agent-runtime --all-features --lib governance::deferral_tests:: -- --include-ignored --test-threads=1
           cargo test --locked -p nofy-agent-runtime --all-features --lib context_policy::storage::tests:: -- --ignored --test-threads=1
           cargo test --locked -p nofy-agent-runtime --all-features --lib context_policy::history_segments::tests:: -- --ignored --test-threads=1
       - name: Run shared SQLite, PostgreSQL and MySQL Host session and maintenance acceptance

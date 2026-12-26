@@ -27,7 +27,7 @@ impl SqliteStore {
                 "SELECT payload FROM agent_runtime_budget_roots WHERE key=?1", [&key], |r| r.get(0),
             ).optional().map_err(db_error)?;
             let summary: Option<BudgetSummary> = summary.as_deref().map(serde_json::from_str).transpose().map_err(db_error)?;
-            if summary.as_ref().is_some_and(|s| s.version != 1 || s.spec.scope != scope) {
+            if summary.as_ref().is_some_and(|s| !matches!(s.version, 1 | 2) || s.spec.scope != scope) {
                 return Err(Error::Checkpoint("stored budget identity changed".into()));
             }
             let mut denied = std::collections::BTreeSet::new();
@@ -115,7 +115,7 @@ impl SqliteStore {
                 .take(limit)
                 .map(|(key, payload)| {
                     let value: BudgetSummary = serde_json::from_str(&payload).map_err(db_error)?;
-                    if value.version != 1 || value.spec.scope.key() != key {
+                    if !matches!(value.version, 1 | 2) || value.spec.scope.key() != key {
                         return Err(Error::Checkpoint("stored budget identity changed".into()));
                     }
                     Ok(value)
