@@ -273,7 +273,7 @@ impl AgentHost<'_> {
             // Peer notes are bounded by the envelope; the synthetic framing
             // can be longer than the ordinary user-input text limit.
             crate::media::verify_mailbox_media_view(&view, &[attachment])?;
-            if !navigable && !(images && offer.reference().declared_mime().starts_with("image/")) {
+            if !(navigable || images && offer.reference().declared_mime().starts_with("image/")) {
                 return self
                     .settle_input(
                         delivery,
