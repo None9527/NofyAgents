@@ -627,7 +627,7 @@ fn omni_source(
         (
             "delegate",
             "main-agent-delegate",
-            "0.2.0",
+            "0.2.1",
             json!({"model":"model","tools":"child-tools"}),
         ),
         (

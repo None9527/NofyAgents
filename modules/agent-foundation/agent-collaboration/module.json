@@ -1,8 +1,8 @@
 {
   "format": "nofy.module-package/v1",
   "name": "agent-collaboration",
-  "version": "0.1.0",
-  "description": "Root-scoped asynchronous message board for collaborating child tasks.",
+  "version": "0.1.1",
+  "description": "Root-scoped asynchronous messages and explicit native media handoffs between attached Agents.",
   "parameters_schema": {
     "type": "object",
     "additionalProperties": false
@@ -14,7 +14,9 @@
         "$module": "messages"
       },
       "factory": "tool.agent_messages",
-      "config": {}
+      "config": {
+        "media_handoff": true
+      }
     }
   ],
   "exports": {

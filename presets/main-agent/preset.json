@@ -156,7 +156,7 @@
       },
       "coordination": {
         "bindings": {},
-        "digest": "ad12c766872d211db3d1313ff1fced1898f8f6ae2ade66d2d44030a1472bec1a",
+        "digest": "18ca2cfc880cc94d559b0e92700a702e165f968d4d4c5701de3a54c51e0ca33b",
         "exports": {
           "messages": "messages"
         },
@@ -166,7 +166,7 @@
         "name": "agent-collaboration",
         "parameters": {},
         "repository": "nofy",
-        "version": "0.1.0"
+        "version": "0.1.1"
       },
       "delegate": {
         "bindings": {
@@ -201,7 +201,7 @@
             "$module": "child-tools"
           }
         },
-        "digest": "c05f30d0b96422257b0c3e5e88b9e5e82d59d0caebc5d089a20f300ad445e47f",
+        "digest": "493dfefbddeb6a6f749ca6b3deb01b52b1ba5f0b9910715f58d366bb82cdaedf",
         "exports": {
           "tools": "delegate"
         },
@@ -221,7 +221,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.2.0"
+        "version": "0.2.1"
       },
       "experience": {
         "bindings": {},
