@@ -61,6 +61,10 @@ pub enum MailInput {
     Tool {
         call: ToolCall,
     },
+    /// Native-only offer. Public mailbox producers must reject it.
+    PeerMedia {
+        offer: crate::media::PeerMediaOffer,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +72,7 @@ pub enum InputKind {
     Interject,
     FollowUp,
     Tool,
+    PeerMedia,
 }
 impl MailInput {
     pub fn kind(&self) -> InputKind {
@@ -75,6 +80,7 @@ impl MailInput {
             Self::Interject { .. } => InputKind::Interject,
             Self::FollowUp { .. } => InputKind::FollowUp,
             Self::Tool { .. } => InputKind::Tool,
+            Self::PeerMedia { .. } => InputKind::PeerMedia,
         }
     }
 }
@@ -97,6 +103,7 @@ impl MailEnvelope {
             MailInput::Interject { message } | MailInput::FollowUp { message } => {
                 validate_message(message)?
             }
+            MailInput::PeerMedia { offer } => offer.validate_for(&self.address, &self.input_id)?,
             MailInput::Tool { call } => {
                 if !call.id.is_empty() {
                     return Err(Error::Composition(

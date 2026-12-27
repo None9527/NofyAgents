@@ -141,6 +141,11 @@ fn terminal(status: &str) -> bool {
 #[async_trait::async_trait]
 impl MailboxSender for SqliteStore {
     async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {
+        if matches!(&envelope.input, MailInput::PeerMedia { .. }) {
+            return Err(Error::Composition(
+                "peer media requires native handoff authority".into(),
+            ));
+        }
         let digest = envelope.fingerprint()?;
         let address = envelope.address.key()?;
         let payload = serde_json::to_string(&envelope).map_err(db_error)?;

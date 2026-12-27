@@ -3,11 +3,13 @@
 //! This is a trusted storage port, not a model tool or a read authorization.
 //! The catalog/owner authority will issue scoped references and fence deletion;
 //! a digest or physical blob record never grants access to an Agent.
+mod handoff;
 mod local;
 mod model_input;
 mod read;
 mod stage;
 mod tool;
+pub use handoff::PeerMediaOffer;
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;
 #[cfg(feature = "sqlite")]

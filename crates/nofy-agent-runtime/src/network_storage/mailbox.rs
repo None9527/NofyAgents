@@ -229,6 +229,11 @@ async fn require_fenced_recipient(
 #[async_trait::async_trait]
 impl MailboxSender for NetworkRuntimeCore {
     async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {
+        if matches!(&envelope.input, crate::mailbox::MailInput::PeerMedia { .. }) {
+            return Err(Error::Composition(
+                "peer media requires native handoff authority".into(),
+            ));
+        }
         let digest = envelope.fingerprint()?;
         let key = envelope.address.key()?;
         let payload = encode(&envelope)?;

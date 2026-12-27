@@ -51,7 +51,10 @@ impl MailboxMediaOrigin {
         self.address.key()?;
         if self.input_id.trim().is_empty()
             || self.input_id.len() > 256
-            || self.kind == crate::mailbox::InputKind::Tool
+            || !matches!(
+                self.kind,
+                crate::mailbox::InputKind::Interject | crate::mailbox::InputKind::FollowUp
+            )
         {
             return Err(conflict("invalid mailbox origin identity"));
         }

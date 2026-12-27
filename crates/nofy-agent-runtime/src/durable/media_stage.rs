@@ -206,6 +206,14 @@ pub(crate) fn confirm_mailbox_media(
     delivery: &crate::mailbox::MailDelivery,
     replay: bool,
 ) -> Result<(), Error> {
+    if matches!(
+        &delivery.envelope.input,
+        crate::mailbox::MailInput::PeerMedia { .. }
+    ) {
+        return Err(Error::Checkpoint(
+            "missing native peer media acceptance".into(),
+        ));
+    }
     let references = crate::media::mailbox_media_references(&delivery.envelope)?;
     if references.is_empty() {
         return Ok(());
