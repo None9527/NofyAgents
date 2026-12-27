@@ -270,8 +270,10 @@ async fn surviving_pty_outlives_host_restart_and_reattaches_without_abandonment(
     let code = r#"import os,sys,time,threading
 print('BOOT-READY', flush=True)
 def ticker():
-    for i in range(1, 5):
+    i = 0
+    while True:
         time.sleep(0.12)
+        i += 1
         print(f'TICK-{i}', flush=True)
 for line in sys.stdin:
     text = line.strip()
@@ -318,11 +320,47 @@ for line in sys.stdin:
     // Simulate an ungraceful Host crash/restart by dropping KernelHost and HTTP
     // server WITHOUT calling shutdown() or drain().
     server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
     drop(kernel);
 
-    // Let the detached surviving PTY keep emitting output into nofy-proc-daemon
-    // while the Host is completely absent.
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    // Observe the resident daemon while the Host is absent. A fixed TICK-1
+    // may already have arrived in the acknowledgement snapshot on a slow CI
+    // runner. Prove fresh downtime output by measuring cursor advancement
+    // instead, then require the reopened Host to replay those exact bytes.
+    let daemon = nofy_sandbox::DaemonClient::open_for_state_dir(state.path()).unwrap();
+    let session_id = id.as_str().unwrap();
+    let daemon_cursor = || {
+        let live = daemon
+            .session_list_if_running_sync()
+            .unwrap()
+            .expect("surviving PTY daemon disappeared");
+        let surviving = live
+            .iter()
+            .find(|entry| entry.session_id == session_id)
+            .expect("surviving PTY disappeared");
+        assert_eq!(surviving.state, "running");
+        surviving.stdout_cursor
+    };
+    let absent_cursor = daemon_cursor();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // Include more than a complete tick even if the first read splits a line.
+        while daemon_cursor() < absent_cursor.saturating_add(24) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("surviving PTY did not emit output while Host was absent");
+    let downtime = daemon
+        .session_attach(session_id, cursor, 0, 65536, 0)
+        .await
+        .unwrap();
+    assert_eq!(downtime.state, "running");
+    assert_eq!(downtime.stdout.cursor, cursor);
+    assert!(downtime.stdout.next_cursor > absent_cursor);
+    let expected_end = downtime.stdout.next_cursor;
+    let expected = String::from_utf8(downtime.stdout.data).unwrap();
+    assert!(expected.contains("TICK-"), "downtime={expected:?}");
+    drop(daemon);
 
     // Recreate a brand-new KernelHost on the exact same state directory.
     let reopened = host(state.path()).await;
@@ -372,18 +410,24 @@ for line in sys.stdin:
                 "surviving PTY was unexpectedly marked non-running after Host restart: {view}"
             );
             assert_eq!(view["eof"], false, "{view}");
-            gathered.push_str(view["stdout"]["text"].as_str().unwrap_or(""));
-            next_cursor = view["stdout"]["next_cursor"].as_u64().unwrap();
+            assert_eq!(view["stdout"]["cursor"], next_cursor, "{view}");
+            let text = view["stdout"]["text"].as_str().unwrap();
+            gathered.push_str(text);
+            let reported_cursor = view["stdout"]["next_cursor"].as_u64().unwrap();
+            assert_eq!(reported_cursor, next_cursor + text.len() as u64);
+            next_cursor = reported_cursor;
             final_view = view;
-            if gathered.contains("TICK-4") {
+            if next_cursor >= expected_end {
                 break;
             }
         }
     })
     .await
     .unwrap_or_else(|_| panic!("missed downtime ticks; gathered={gathered:?}, last={final_view}"));
-    assert!(gathered.contains("TICK-1"), "gathered={gathered:?}");
-    assert!(gathered.contains("TICK-4"), "gathered={gathered:?}");
+    assert!(
+        gathered.starts_with(&expected),
+        "downtime={expected:?}, gathered={gathered:?}"
+    );
     assert_eq!(final_view["inputs"]["cmd-before"]["state"], "committed");
 
     // Continue writing interactive commands to the reattached PTY after restart.
