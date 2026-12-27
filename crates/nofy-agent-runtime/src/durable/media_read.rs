@@ -169,6 +169,21 @@ impl JobMediaReadCatalog for SqliteStore {
             check_lease(tx, &lease, clock.now_ms())?;
             active_reader(tx, &lease, request.reader_run_id())?;
             let reader = source_job(tx, request.reader_run_id())?;
+            if let Some(address) = request.child_address() {
+                crate::mailbox::verify_active_media_child(tx, &lease, address)?;
+                let stage = source_stage(tx, request.reference().id())?;
+                let crate::media::MediaSourceOrigin::Mailbox(origin) = stage.ticket().origin()
+                else {
+                    return Err(db_error("attached recipient cannot read another producer"));
+                };
+                let delivery = crate::mailbox::media_delivery(tx, origin)?;
+                let grant = MediaReadGrant::authorize_child_mailbox(
+                    &lease, &reader, &stage, &delivery, &request,
+                )?;
+                let admission = admit(tx, grant)?;
+                check_lease(tx, &lease, clock.now_ms())?;
+                return Ok(admission);
+            }
             let stage = source_stage(tx, request.reference().id())?;
             let source = source_job(tx, stage.ticket().origin().root_run_id())?;
             let inherited = source.submission.thread_key() != reader.submission.thread_key();

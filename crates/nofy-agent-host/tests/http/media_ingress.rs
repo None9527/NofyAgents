@@ -1072,3 +1072,173 @@ async fn mailbox_media_barrier_contract(a: Vec<u8>, b: Vec<u8>, live: bool, netw
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+#[tokio::test]
+async fn mailbox_media_attached_child_isolates_exact_recipient() {
+    child_media_contract(vec![51, 52, 53, 54], false, None).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_attached_child_mailbox_media() {
+    let b = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_B").unwrap()).unwrap();
+    child_media_contract(b, true, None).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native PostgreSQL media Host database"]
+async fn network_media_child_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    child_media_contract(vec![51, 52, 53, 54], false, Some(&url)).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native MySQL media Host database"]
+async fn network_media_child_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    child_media_contract(vec![51, 52, 53, 54], false, Some(&url)).await;
+}
+
+async fn child_media_contract(b: Vec<u8>, live: bool, network: Option<&str>) {
+    use nofy_agent_runtime::{
+        mailbox::{InputAddress, InputKind},
+        media::MailboxMediaOrigin,
+    };
+    let wire = STANDARD.encode(&b);
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = calls.clone();
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let first_signal = first_entered.clone();
+    let first_gate = Arc::new(tokio::sync::Notify::new());
+    let gate = first_gate.clone();
+    let second_entered = Arc::new(tokio::sync::Notify::new());
+    let peer_signal = second_entered.clone();
+    let second_gate = Arc::new(tokio::sync::Notify::new());
+    let peer_gate = second_gate.clone();
+    let relay=serve(Router::new().route("/v1/chat/completions",route_post(move |Json(body):Json<Value>|{
+        let captured=captured.clone();let first_signal=first_signal.clone();let gate=gate.clone();let peer_signal=peer_signal.clone();let peer_gate=peer_gate.clone();
+        async move {
+            let index={let mut requests=captured.lock().unwrap();let index=requests.len();requests.push(body.clone());index};
+            if index==0 {first_signal.notify_one();gate.notified().await;}
+            if index==2 {peer_signal.notify_one();peer_gate.notified().await;}
+            if live {
+                let response=reqwest::Client::new().post("http://127.0.0.1:30000/v1/chat/completions").json(&body).send().await.unwrap();
+                let status=response.status();let ty=response.headers()["content-type"].clone();let bytes=response.bytes().await.unwrap();
+                return (status,[(axum::http::header::CONTENT_TYPE,ty)],bytes).into_response();
+            }
+            let answer=if index==1 {"Blue"}else{"Ready"};
+            Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":answer},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}})).into_response()
+        }
+    }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), network).await;
+    let server = serve(host.router()).await;
+    let model = if live { "qwen4-35b-a3b" } else { "test-model" };
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    doc["modules"][0]["config"]["models"] = json!([model]);
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][1]["config"]["model"] = json!(model);
+    doc["modules"][2]["config"]["text"] = json!(
+        "Follow the most recent user message. If an image is supplied and the user asks its color, reply only with that color."
+    );
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    let def = json!({"name":"visual-worker","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"settings":{"model":{"stream":false,"temperature":0,"max_output_tokens":256}}});
+    doc["programs"] = json!({"execute":{"kind":"workflow","input":{},"document":{
+        "host":{"name":"visual-workflow"},"entry":{"id":"main","version":"1"},
+        "agents":[{"reference":{"id":"worker","version":"1"},"definition":def}],
+        "workflows":[{"reference":{"id":"main","version":"1"},"input_schema":true,"output_schema":true,
+            "nodes":[{"id":"first","input":{"from":"literal","value":"Reply only Ready until given a picture."},"action":{"kind":"agent","agent":{"id":"worker","version":"1"}}},
+                     {"id":"peer","needs":["first"],"input":{"from":"literal","value":"Reply only Ready."},"action":{"kind":"agent","agent":{"id":"worker","version":"1"}}}],
+            "output":{"from":"node","node":"first"}}]
+    }}});
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/runs",json!({"run_id":"child-media-root","thread_id":"child-media-thread","system":"portable-assistant","release":release,"program":"execute"})).await;
+    tokio::time::timeout(Duration::from_secs(15), first_entered.notified())
+        .await
+        .unwrap();
+    let children = host
+        .runtime_queries()
+        .children("child-media-root")
+        .await
+        .unwrap();
+    let first = children
+        .iter()
+        .find(|child| child.agent_name == "visual-worker" && child.status == "running")
+        .unwrap();
+    let address = InputAddress {
+        root_run_id: first.root_run_id.clone(),
+        run_id: first.run_id.clone(),
+        thread_id: first.thread_id.clone(),
+        agent: first.agent_name.clone(),
+    };
+    let reference = host
+        .stage_mailbox_media(
+            MailboxMediaOrigin {
+                address: address.clone(),
+                input_id: "child-correction".into(),
+                kind: InputKind::Interject,
+                attachment_index: 0,
+            },
+            "image/png".into(),
+            stream(&b),
+            None,
+        )
+        .await
+        .unwrap();
+    let path = "/api/v1/runs/child-media-root/inputs";
+    let input = json!({"kind":"steer","text":"What color is this new image? Reply only with its color.","attachments":[InputPart::Media{reference:reference.clone()}],"target_run_id":address.run_id,"idempotency_key":"child-correction"});
+    let receipt = post(&server, path, input.clone()).await;
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(post(&server, path, input.clone()).await, receipt);
+    first_gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), second_entered.notified())
+        .await
+        .unwrap();
+    let children = host
+        .runtime_queries()
+        .children("child-media-root")
+        .await
+        .unwrap();
+    let peer = children
+        .iter()
+        .find(|child| {
+            child.agent_name == "visual-worker"
+                && child.run_id != first.run_id
+                && child.status == "running"
+        })
+        .unwrap();
+    let foreign = json!({"kind":"steer","text":"Foreign source","attachments":[InputPart::Media{reference:reference.clone()}],"target_run_id":peer.run_id,"idempotency_key":"child-correction"});
+    let (status, _) = request(&server, reqwest::Method::POST, path, ADMIN, foreign).await;
+    assert!((400..600).contains(&status));
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].to_string().matches(&wire).count(), 0);
+        assert_eq!(requests[1].to_string().matches(&wire).count(), 1);
+        assert_eq!(requests[2].to_string().matches(&wire).count(), 0);
+    }
+    second_gate.notify_one();
+    let done = outcome(&server, "child-media-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let delivered = post(&server, path, input).await;
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(delivered["sequence"], receipt["sequence"]);
+    // Actual child output is part of the workflow result, not the parent's
+    // ability to materialize the child's retained image.
+    assert!(
+        done["outcome"]["output"]
+            .to_string()
+            .to_lowercase()
+            .contains("blue"),
+        "{done}"
+    );
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}

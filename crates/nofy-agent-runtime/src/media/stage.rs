@@ -556,14 +556,6 @@ pub(crate) fn mailbox_media_references(
             references.push((MediaSourceOrigin::Mailbox(origin), reference));
         }
     }
-    // This phase binds the supervised root Agent reader. A child must acquire
-    // its own recipient-scoped reader before accepting media; it must never
-    // fall back to the parent's live binding.
-    if !references.is_empty() && envelope.address.run_id != envelope.address.root_run_id {
-        return Err(conflict(
-            "attached child mailbox media reader is not installed",
-        ));
-    }
     // Deterministic catalog lock order across concurrent network transactions.
     references.sort_by(|a, b| a.1.id().cmp(b.1.id()));
     if references.windows(2).any(|p| p[0].1.id() == p[1].1.id()) {

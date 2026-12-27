@@ -79,6 +79,8 @@ pub struct HistoricalMediaReadRequest {
     id: MediaIncarnation,
     reader_run_id: String,
     thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_address: Option<crate::mailbox::InputAddress>,
     reference: MediaReference,
     start: u64,
     end: u64,
@@ -94,12 +96,35 @@ impl HistoricalMediaReadRequest {
             id: MediaIncarnation::new(),
             reader_run_id,
             thread_id,
+            child_address: None,
             reference,
             start: range.start,
             end: range.end,
         };
         request.validate()?;
         Ok(request)
+    }
+    /// An attached recipient is not the root reader. Its own address is
+    /// verified against the native child record under the root worker lease.
+    pub fn fresh_child(
+        address: crate::mailbox::InputAddress,
+        reference: MediaReference,
+        range: Range<u64>,
+    ) -> Result<Self, Error> {
+        let request = Self {
+            id: MediaIncarnation::new(),
+            reader_run_id: address.root_run_id.clone(),
+            thread_id: address.thread_id.clone(),
+            child_address: Some(address),
+            reference,
+            start: range.start,
+            end: range.end,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+    pub fn child_address(&self) -> Option<&crate::mailbox::InputAddress> {
+        self.child_address.as_ref()
     }
     pub fn reader_run_id(&self) -> &str {
         &self.reader_run_id
@@ -118,6 +143,15 @@ impl HistoricalMediaReadRequest {
             attachment_index: 0,
         }
         .validate()?;
+        if let Some(address) = &self.child_address {
+            address.key()?;
+            if address.root_run_id != self.reader_run_id
+                || address.run_id == address.root_run_id
+                || address.thread_id != self.thread_id
+            {
+                return Err(invalid("invalid attached media reader address"));
+            }
+        }
         self.reference.validate()?;
         if self.start >= self.end || self.end > self.reference.byte_len() {
             return Err(invalid("historical range outside original bytes"));
@@ -296,7 +330,8 @@ impl MediaReadGrant {
     ) -> Result<Self, Error> {
         request.validate()?;
         reader.submission.validate()?;
-        if reader.status != JobStatus::Running
+        if request.child_address().is_some()
+            || reader.status != JobStatus::Running
             || reader.submission.run_id != request.reader_run_id
             || reader.submission.thread_id != request.thread_id
             || reader.submission.thread_key() != lease.key()
@@ -404,7 +439,8 @@ impl MediaReadGrant {
         request.validate()?;
         reader.submission.validate()?;
         let same_run = source.submission.run_id == reader.submission.run_id;
-        if reader.status != JobStatus::Running
+        if request.child_address().is_some()
+            || reader.status != JobStatus::Running
             || reader.submission.run_id != request.reader_run_id
             || reader.submission.thread_id != request.thread_id
             || reader.submission.thread_key() != lease.key()
@@ -446,6 +482,52 @@ impl MediaReadGrant {
                 run_id: reader.submission.run_id.clone(),
                 job_digest: reader.digest.clone(),
             }),
+            Some(receipt_digest),
+            blob,
+        )
+    }
+
+    /// The native transaction must have already proved the exact running
+    /// attached child under this root lease. No parent/peer media scope is
+    /// inherited, even when the child knows a valid opaque reference.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn authorize_child_mailbox(
+        lease: &Lease,
+        root: &ProgramJobRecord,
+        stage: &MediaStage,
+        delivery: &crate::mailbox::MailDelivery,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<Self, Error> {
+        request.validate()?;
+        let address = request
+            .child_address()
+            .ok_or_else(|| invalid("missing attached media reader address"))?;
+        if root.status != JobStatus::Running
+            || root.submission.run_id != address.root_run_id
+            || root.submission.thread_key() != lease.key()
+        {
+            return Err(invalid("attached media reader root is not active"));
+        }
+        let (blob, receipt_digest) = verify_published_mailbox_source_inner(
+            lease.authority(),
+            root,
+            stage,
+            delivery,
+            request.reference(),
+            Some(address),
+        )?;
+        Self::from_verified_source(
+            lease,
+            root,
+            stage,
+            MediaReadRequest {
+                id: request.id.clone(),
+                origin: stage.ticket().origin().clone(),
+                reference: request.reference.clone(),
+                start: request.start,
+                end: request.end,
+            },
+            None,
             Some(receipt_digest),
             blob,
         )
@@ -505,6 +587,18 @@ pub(crate) fn verify_published_mailbox_source<'a>(
     delivery: &crate::mailbox::MailDelivery,
     reference: &MediaReference,
 ) -> Result<(&'a MediaBlob, String), Error> {
+    verify_published_mailbox_source_inner(authority, job, stage, delivery, reference, None)
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+fn verify_published_mailbox_source_inner<'a>(
+    authority: &str,
+    job: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    delivery: &crate::mailbox::MailDelivery,
+    reference: &MediaReference,
+    child_address: Option<&crate::mailbox::InputAddress>,
+) -> Result<(&'a MediaBlob, String), Error> {
     use crate::mailbox::InputStatus;
     stage.validate_for(stage.ticket())?;
     job.submission.validate()?;
@@ -519,9 +613,13 @@ pub(crate) fn verify_published_mailbox_source<'a>(
         || delivery.reason.is_some()
         || !proof.matches_delivery(delivery)
         || origin.address.root_run_id != job.submission.run_id
-        || origin.address.run_id != job.submission.run_id
-        || origin.address.thread_id != job.submission.thread_id
-        || origin.address.agent != job.submission.snapshot.name()
+        || if let Some(child) = child_address {
+            &origin.address != child || child.run_id == child.root_run_id
+        } else {
+            origin.address.run_id != job.submission.run_id
+                || origin.address.thread_id != job.submission.thread_id
+                || origin.address.agent != job.submission.snapshot.name()
+        }
         || stage.ticket().authority() != authority
         || &stage.reference()? != reference
         || !super::mailbox_media_references(&delivery.envelope)?

@@ -123,6 +123,44 @@ pub(crate) fn confirm_mailbox_media(
     } else {
         let address = &delivery.envelope.address;
         let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
+        let composition =
+            if address.run_id == address.root_run_id {
+                let payload: String = tx
+                    .query_row(
+                        "SELECT payload FROM agent_runtime_runs WHERE id=?1",
+                        [&address.root_run_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                let root: crate::history::ExecutionRecord =
+                    serde_json::from_str(&payload).map_err(db_error)?;
+                if root.run_id != address.run_id
+                    || root.thread_id != address.thread_id
+                    || root.snapshot.name() != address.agent
+                {
+                    return Err(db_error("mailbox media root identity changed"));
+                }
+                root.composition
+            } else {
+                let child_key = serde_json::to_string(&(&address.root_run_id, &address.run_id))
+                    .map_err(db_error)?;
+                let payload: String = tx.query_row(
+                "SELECT payload FROM agent_runtime_children WHERE key=?1 AND mode='attached'",
+                [&child_key], |row| row.get(0),
+            ).map_err(db_error)?;
+                let child: crate::history::ChildRunRecord =
+                    serde_json::from_str(&payload).map_err(db_error)?;
+                if child.root_run_id != address.root_run_id
+                    || child.run_id != address.run_id
+                    || child.thread_id != address.thread_id
+                    || child.agent_name != address.agent
+                    || child.checkpoint_key.as_deref() != Some(key.as_str())
+                    || child.status != "running"
+                {
+                    return Err(db_error("mailbox media child identity changed"));
+                }
+                child.composition
+            };
         let (revision, payload): (u64, String) = tx
             .query_row(
                 "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
@@ -133,7 +171,7 @@ pub(crate) fn confirm_mailbox_media(
             .map_err(db_error)?
             .ok_or_else(|| db_error("mailbox media checkpoint missing"))?;
         let cp = crate::durable::decode_checkpoint_payload(tx, &key, &payload)?;
-        if cp.revision != revision || cp.version != 1 {
+        if cp.revision != revision || cp.version != 1 || cp.composition != composition {
             return Err(db_error("mailbox media checkpoint identity changed"));
         }
         Some(crate::media::MailboxMediaAcceptance::from_checkpoint(

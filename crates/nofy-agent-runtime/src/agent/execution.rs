@@ -4,7 +4,7 @@ impl Agent {
     pub(super) async fn run_inner(
         &self,
         input: RunInput,
-        context: RunContext,
+        mut context: RunContext,
         events: Option<mpsc::Sender<RunEvent>>,
         driver_started: &mut bool,
     ) -> Result<RunOutcome, Error> {
@@ -78,6 +78,9 @@ impl Agent {
         } else {
             None
         };
+        if self.model.is_some() {
+            crate::media::bind_child_media(&mut context, &self.name, existing.as_ref())?;
+        }
         let revision = existing.as_ref().map(|c| c.revision);
         let mut state = match existing {
             Some(c) => {
@@ -318,6 +321,10 @@ impl Agent {
                 state.execution_run_id = Some(context.run_id.clone());
             }
             if crate::model_journal::enabled(&context)
+                || context
+                    .capabilities
+                    .get::<crate::media::OriginalMediaBinding>()
+                    .is_some()
                 || self.settings.input_delivery.duplex
                 || self.recipe.is_some()
                 || context

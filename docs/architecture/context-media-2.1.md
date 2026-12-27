@@ -411,7 +411,15 @@ check that the first frozen request has A but never B, the successor contains
 B exactly once after the settled tool result, and the tool effect runs once.
 This is a deliberate recoverable gate, not a claimed process-crash test.
 Network backend tests use the same ordinary Host fixtures with real PostgreSQL
-and MySQL in CI. Attached child media is explicitly not admitted until the
-child has its own reader under the root lease; a child cannot reuse the parent's
-binding. Tool-produced media and derived representations follow the same
-source algebra but remain the subsequent implementation boundary.
+and MySQL in CI. Attached child Agents derive their own private reader when they enter
+their invocation after native child admission. Their visibility cache uses
+only their own checkpoint, not parent or peer context. The live root lease
+fences the actual native recipient; a child-addressed request is independently
+checked against the exact running attached record and its same-address
+acceptance certificate. The ack transaction validates the native recipient
+checkpoint key, composition and run identity. Root and peer readers cannot
+materialize a child source solely by obtaining its opaque descriptor.
+Ordinary Host validation covers a workflow whose first child receives a new
+image while running and whose second child cannot acquire or read it, including
+real Qwen4 inference (three physical calls, 1.63 seconds). Tool-produced media
+and derived representations remain separate implementation boundaries.

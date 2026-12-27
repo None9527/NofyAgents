@@ -105,6 +105,20 @@ fn decode((sequence, digest, payload, status, reason): Row) -> Result<MailDelive
     delivery.validate()?;
     Ok(delivery)
 }
+pub(crate) fn verify_active_media_child(
+    tx: &Transaction<'_>,
+    lease: &crate::lease::Lease,
+    address: &InputAddress,
+) -> Result<(), Error> {
+    let (root_key, status) = recipient(tx, address, true, true)?;
+    if root_key != lease.key() || address.run_id == address.root_run_id || status != "running" {
+        return Err(db_error(
+            "attached media reader is not the active child recipient",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn media_delivery(
     tx: &Transaction<'_>,
     origin: &crate::media::MailboxMediaOrigin,

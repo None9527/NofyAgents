@@ -11,6 +11,11 @@ use std::sync::Arc;
 pub(crate) trait OriginalMediaReader: Send + Sync {
     fn validate(&self, reference: &MediaReference) -> Result<(), Error>;
     fn admit_committed(&self, reference: &MediaReference) -> Result<(), Error>;
+    fn for_child(
+        &self,
+        address: crate::mailbox::InputAddress,
+        checkpoint: Option<&crate::Checkpoint>,
+    ) -> Result<Arc<dyn OriginalMediaReader>, Error>;
     async fn read(
         &self,
         reference: &MediaReference,
@@ -42,6 +47,29 @@ fn source(context: &RunContext) -> Result<Arc<OriginalMediaBinding>, Error> {
         ));
     }
     Ok(binding)
+}
+
+/// Derive a fresh recipient-scoped reader when an attached Agent enters its
+/// own invocation. A cloned parent binding is never itself usable by a child.
+pub(crate) fn bind_child_media(
+    context: &mut RunContext,
+    agent: &str,
+    checkpoint: Option<&crate::Checkpoint>,
+) -> Result<(), Error> {
+    let Some(parent) = context.capabilities.get::<OriginalMediaBinding>() else {
+        return Ok(());
+    };
+    if parent.run_id == context.run_id && parent.thread_id == context.thread_id {
+        return Ok(());
+    }
+    let address = crate::mailbox::InputAddress::for_run(agent, context);
+    let reader = parent.reader.for_child(address, checkpoint)?;
+    context.capabilities.insert(OriginalMediaBinding {
+        run_id: context.run_id.clone(),
+        thread_id: context.thread_id.clone(),
+        reader,
+    });
+    Ok(())
 }
 
 /// Only the AgentHost invokes this after the native mailbox acknowledgment

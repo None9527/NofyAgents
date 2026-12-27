@@ -8,7 +8,7 @@ mod model_input;
 mod read;
 mod stage;
 pub use local::LocalMediaBlobStore;
-pub(crate) use model_input::{OriginalMediaBinding, admit_committed_model_media};
+pub(crate) use model_input::{OriginalMediaBinding, admit_committed_model_media, bind_child_media};
 #[cfg(feature = "sqlite")]
 pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
 pub use model_input::{

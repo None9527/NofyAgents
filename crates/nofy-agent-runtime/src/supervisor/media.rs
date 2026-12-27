@@ -17,6 +17,7 @@ struct BoundOriginalReader<A: RuntimeAuthority> {
     historical: RwLock<BTreeMap<String, MediaReference>>,
     run_id: String,
     thread_id: String,
+    child_address: Option<crate::mailbox::InputAddress>,
 }
 impl<A: RuntimeAuthority> BoundOriginalReader<A> {
     fn origin(&self, reference: &MediaReference) -> Result<Option<&JobMediaOrigin>, Error> {
@@ -68,6 +69,35 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
         Ok(())
     }
 
+    fn for_child(
+        &self,
+        address: crate::mailbox::InputAddress,
+        checkpoint: Option<&crate::Checkpoint>,
+    ) -> Result<Arc<dyn OriginalMediaReader>, Error> {
+        address.key()?;
+        let root = self
+            .child_address
+            .as_ref()
+            .map_or(self.run_id.as_str(), |current| current.root_run_id.as_str());
+        if address.root_run_id != root || address.run_id == address.root_run_id {
+            return Err(Error::Checkpoint(
+                "attached media reader escaped its root identity".into(),
+            ));
+        }
+        let sources = BTreeMap::new();
+        let historical = retained_media(&sources, checkpoint)?;
+        Ok(Arc::new(Self {
+            store: self.store.clone(),
+            resolver: self.resolver.clone(),
+            lease: self.lease.clone(),
+            sources,
+            historical: RwLock::new(historical),
+            run_id: address.run_id.clone(),
+            thread_id: address.thread_id.clone(),
+            child_address: Some(address),
+        }))
+    }
+
     async fn read(
         &self,
         reference: &MediaReference,
@@ -94,12 +124,20 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
             )
             .await
         } else {
-            let request = HistoricalMediaReadRequest::fresh(
-                self.run_id.clone(),
-                self.thread_id.clone(),
-                reference.clone(),
-                0..reference.byte_len(),
-            )?;
+            let request = if let Some(address) = &self.child_address {
+                HistoricalMediaReadRequest::fresh_child(
+                    address.clone(),
+                    reference.clone(),
+                    0..reference.byte_len(),
+                )?
+            } else {
+                HistoricalMediaReadRequest::fresh(
+                    self.run_id.clone(),
+                    self.thread_id.clone(),
+                    reference.clone(),
+                    0..reference.byte_len(),
+                )?
+            };
             read_historical_job_bytes(
                 catalog,
                 self.resolver.as_ref(),
@@ -111,6 +149,42 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
             .await
         }
     }
+}
+/// Scope visibility from the exact committed checkpoint, never the
+/// parent's messages or a model-proposed request.
+fn retained_media(
+    sources: &BTreeMap<String, (JobMediaOrigin, MediaReference)>,
+    checkpoint: Option<&crate::Checkpoint>,
+) -> Result<BTreeMap<String, MediaReference>, Error> {
+    let mut historical = BTreeMap::new();
+    for message in checkpoint.into_iter().flat_map(|cp| {
+        cp.state
+            .messages
+            .iter()
+            .chain(cp.state.input_progress.capture.values())
+    }) {
+        if let crate::Message::UserParts { content } = message {
+            for part in content {
+                if let crate::InputPart::Media { reference } = part {
+                    if let Some((_, current)) = sources.get(reference.id()) {
+                        if current != reference {
+                            return Err(Error::Checkpoint(
+                                "retained media conflicts with admitted source".into(),
+                            ));
+                        }
+                    } else if historical
+                        .insert(reference.id().to_owned(), reference.clone())
+                        .is_some_and(|old| old != *reference)
+                    {
+                        return Err(Error::Checkpoint(
+                            "conflicting retained media source".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(historical)
 }
 impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(super) fn bind_original_media(
@@ -143,36 +217,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 }
             }
         }
-        // The worker sees the exact fenced checkpoint, not a proposed model
-        // request. A model cannot grant itself access by inventing a ref ID.
-        let mut historical = BTreeMap::new();
-        for message in checkpoint.into_iter().flat_map(|cp| {
-            cp.state
-                .messages
-                .iter()
-                .chain(cp.state.input_progress.capture.values())
-        }) {
-            if let crate::Message::UserParts { content } = message {
-                for part in content {
-                    if let crate::InputPart::Media { reference } = part {
-                        if let Some((_, current)) = sources.get(reference.id()) {
-                            if current != reference {
-                                return Err(Error::Checkpoint(
-                                    "retained media conflicts with admitted source".into(),
-                                ));
-                            }
-                        } else if historical
-                            .insert(reference.id().to_owned(), reference.clone())
-                            .is_some_and(|old| old != *reference)
-                        {
-                            return Err(Error::Checkpoint(
-                                "conflicting retained media source".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        let historical = retained_media(&sources, checkpoint)?;
         if sources.is_empty()
             && historical.is_empty()
             && (self.media_resolver.is_none() || self.store.media_catalog().is_none())
@@ -200,6 +245,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 historical: RwLock::new(historical),
                 run_id: submission.run_id.clone(),
                 thread_id: submission.thread_id.clone(),
+                child_address: None,
             }),
         });
         Ok(())

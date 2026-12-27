@@ -180,6 +180,21 @@ async fn read_delivery(
 }
 /// Read the immutable delivered evidence without taking foreign session or
 /// address writer locks. The catalog independently verifies status and proof.
+pub(super) async fn verify_active_media_child(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    lease: &crate::lease::Lease,
+    address: &InputAddress,
+) -> Result<(), Error> {
+    let (root_key, status) = recipient(core, tx, address, true, true).await?;
+    if root_key != lease.key() || address.run_id == address.root_run_id || status != "running" {
+        return Err(invalid(
+            "attached media reader is not the active child recipient",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn media_delivery(
     core: &NetworkRuntimeCore,
     tx: &mut NativeTransaction<'_>,

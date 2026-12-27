@@ -161,6 +161,23 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
             .read_job(&mut tx, request.reader_run_id(), true)
             .await?
             .ok_or_else(|| invalid("historical reader job missing"))?;
+        if let Some(address) = request.child_address() {
+            super::mailbox::verify_active_media_child(self, &mut tx, lease, address).await?;
+            let stage = self
+                .read_media_source(&mut tx, request.reference().id())
+                .await?;
+            let crate::media::MediaSourceOrigin::Mailbox(origin) = stage.ticket().origin() else {
+                return Err(invalid("attached recipient cannot read another producer"));
+            };
+            let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
+            let grant = MediaReadGrant::authorize_child_mailbox(
+                lease, &reader, &stage, &delivery, request,
+            )?;
+            let admission = self.admit_media_read(&mut tx, grant).await?;
+            self.check_lease(&mut tx, lease).await?;
+            tx.commit().await?;
+            return Ok(admission);
+        }
         let stage = self
             .read_media_source(&mut tx, request.reference().id())
             .await?;
