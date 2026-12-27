@@ -138,6 +138,11 @@ impl AgentHost<'_> {
                     }
                 }
             }
+            if ack.rejection.is_none()
+                && let MailInput::PeerMedia { offer } = &ack.delivery.envelope.input
+            {
+                crate::media::admit_committed_model_media(&self.context, offer.reference())?;
+            }
             self.emit(RunEvent::Input {
                 input_id: ack.delivery.envelope.input_id,
                 sequence: ack.delivery.sequence,
@@ -210,7 +215,10 @@ impl AgentHost<'_> {
                     };
                     let next = match follow_up {
                         Some(delivery) => Some(delivery),
-                        None => binding.0.claim(&address, InputKind::Tool).await?,
+                        None => match binding.0.claim(&address, InputKind::PeerMedia).await? {
+                            Some(peer) => Some(peer),
+                            None => binding.0.claim(&address, InputKind::Tool).await?,
+                        },
                     };
                     match next {
                         Some(delivery) => delivery,
@@ -248,6 +256,36 @@ impl AgentHost<'_> {
             self.state.input_progress.command = Some(command);
             self.commit().await?;
             return Ok(Some(Step::Continue));
+        }
+        if let MailInput::PeerMedia { offer } = &delivery.envelope.input {
+            let view = offer.message();
+            let attachment = crate::InputPart::Media {
+                reference: offer.reference().clone(),
+            };
+            // Strict legacy model routes may not be able to carry this media.
+            // A navigable route can represent any native typed original.
+            let images = self.agent.model_capabilities().image_input;
+            let navigable = self
+                .agent
+                .model
+                .as_ref()
+                .is_some_and(|model| model.supports_media_navigation());
+            // Peer notes are bounded by the envelope; the synthetic framing
+            // can be longer than the ordinary user-input text limit.
+            crate::media::verify_mailbox_media_view(&view, &[attachment])?;
+            if !navigable && !(images && offer.reference().declared_mime().starts_with("image/")) {
+                return self
+                    .settle_input(
+                        delivery,
+                        Some("recipient model cannot receive this media".into()),
+                    )
+                    .await;
+            }
+            self.start_mailbox_input()?;
+            let index = self.state.messages.len();
+            self.state.messages.push(view);
+            self.state.hook_progress.synthetic_inputs.push(index);
+            return self.settle_input_at(delivery, None, Some(index)).await;
         }
         let (MailInput::Interject { message: input } | MailInput::FollowUp { message: input }) =
             &delivery.envelope.input
@@ -330,6 +368,14 @@ impl AgentHost<'_> {
         delivery: MailDelivery,
         rejection: Option<String>,
     ) -> Result<Option<Step<RunOutcome>>, Error> {
+        self.settle_input_at(delivery, rejection, None).await
+    }
+    async fn settle_input_at(
+        &mut self,
+        delivery: MailDelivery,
+        rejection: Option<String>,
+        peer_index: Option<usize>,
+    ) -> Result<Option<Step<RunOutcome>>, Error> {
         let rejection = rejection.map(|reason| reason.chars().take(1024).collect::<String>());
         self.state
             .input_progress
@@ -348,6 +394,7 @@ impl AgentHost<'_> {
         self.state.input_progress.unacknowledged = Some(InputAcknowledgment {
             delivery,
             rejection,
+            peer_index,
         });
         // The transcript, its raw provenance, and the delivery ID commit before
         // the queue is acknowledged. Recovery only acknowledges after this CAS.

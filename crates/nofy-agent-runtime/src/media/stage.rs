@@ -1225,7 +1225,10 @@ pub(crate) async fn publication_contract<
     // The common native source contract also proves an explicit peer offer:
     // a real admitted sender/child, immutable source and mailbox under the
     // same root lease. Pending offers cannot acquire read authority.
-    use crate::mailbox::{InputAddress, InputStatus, MailboxSender};
+    use crate::mailbox::{
+        InputAcknowledgment, InputAddress, InputInbox, InputKind, InputStatus, MailInput,
+        MailboxSender,
+    };
     let sender = InputAddress {
         root_run_id: run.clone(),
         run_id: run.clone(),
@@ -1324,7 +1327,7 @@ pub(crate) async fn publication_contract<
             .unwrap()
             .is_none()
     );
-    for address in [child_address, sibling_address] {
+    for address in [child_address.clone(), sibling_address.clone()] {
         let pending =
             super::HistoricalMediaReadRequest::fresh_child(address, reference.clone(), 0..1)
                 .unwrap();
@@ -1333,6 +1336,85 @@ pub(crate) async fn publication_contract<
             "pending offer is not a read grant"
         );
     }
+    // A claimed delivery alone and a malformed committed view cannot
+    // mint a recipient acceptance. Only the exact synthetic view may ACK.
+    let claimed_peer = fenced
+        .claim(&child_address, InputKind::PeerMedia)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_peer.sequence, delivery.sequence);
+    assert!(
+        fenced.acknowledge(&claimed_peer, None).await.is_err(),
+        "no recipient checkpoint"
+    );
+    let MailInput::PeerMedia { offer: peer } = &claimed_peer.envelope.input else {
+        panic!("typed peer delivery expected");
+    };
+    let child_key = crate::state::checkpoint_key(&child_address.agent, &child_address.thread_id);
+    let mut recipient_cp = crate::Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: compiled.composition_identity().to_string(),
+        state: crate::RunState {
+            execution_run_id: Some(child_address.run_id.clone()),
+            messages: vec![crate::Message::User {
+                content: "not the certified view".into(),
+            }],
+            ..Default::default()
+        },
+    };
+    recipient_cp.state.hook_progress.synthetic_inputs.push(0);
+    recipient_cp
+        .state
+        .input_progress
+        .delivered
+        .insert(delivery.sequence, delivery.digest.clone());
+    recipient_cp.state.input_progress.unacknowledged = Some(InputAcknowledgment {
+        delivery: claimed_peer.clone(),
+        rejection: None,
+        peer_index: Some(0),
+    });
+    fenced
+        .save(&child_key, None, recipient_cp.clone())
+        .await
+        .unwrap();
+    assert!(
+        fenced.acknowledge(&claimed_peer, None).await.is_err(),
+        "wrong synthetic view"
+    );
+    recipient_cp.revision += 1;
+    recipient_cp.state.messages = vec![peer.message()];
+    fenced
+        .save(&child_key, Some(1), recipient_cp.clone())
+        .await
+        .unwrap();
+    let mut forged = claimed_peer.clone();
+    forged.digest = "a".repeat(64);
+    assert!(fenced.acknowledge(&forged, None).await.is_err());
+    fenced.acknowledge(&claimed_peer, None).await.unwrap();
+    recipient_cp.revision += 1;
+    recipient_cp.state.input_progress.unacknowledged = None;
+    fenced
+        .save(&child_key, Some(2), recipient_cp.clone())
+        .await
+        .unwrap();
+    // Delivery replay after the checkpoint moves beyond the ACK must remain
+    // idempotent, without consulting a no-longer-present ACK.
+    fenced.acknowledge(&claimed_peer, None).await.unwrap();
+    let delivered_peer =
+        MailboxSender::input_status(catalog, &child_address, &delivery.envelope.input_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(delivered_peer.status, InputStatus::Delivered);
+    assert!(
+        fenced
+            .claim(&child_address, InputKind::PeerMedia)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         catalog.media_stage(&ticket).await.unwrap().unwrap(),
         reachable

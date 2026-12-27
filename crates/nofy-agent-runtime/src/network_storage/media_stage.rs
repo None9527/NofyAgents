@@ -297,9 +297,7 @@ impl NetworkRuntimeCore {
             &delivery.envelope.input,
             crate::mailbox::MailInput::PeerMedia { .. }
         ) {
-            return Err(Error::Checkpoint(
-                "missing native peer media acceptance".into(),
-            ));
+            return self.confirm_peer_media(tx, delivery, replay).await;
         }
         let references = crate::media::mailbox_media_references(&delivery.envelope)?;
         if references.is_empty() {

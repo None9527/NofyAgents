@@ -134,6 +134,41 @@ pub(crate) fn issue(
     Ok(delivery)
 }
 
+/// Native recipient acknowledgment and acceptance are one transaction.
+pub(crate) fn confirm(
+    tx: &Transaction<'_>,
+    delivery: &MailDelivery,
+    replay: bool,
+) -> Result<(), Error> {
+    let old = load(tx, &delivery.envelope.input_id)?
+        .ok_or_else(|| db_error("peer media acceptance has no native offer"))?;
+    let stage = super::media_read::source_stage(tx, &old.reference_id)?;
+    let checkpoint = if replay {
+        None
+    } else {
+        Some(sender_checkpoint(tx, &delivery.envelope.address)?)
+    };
+    let accepted = old.confirm(
+        delivery,
+        &stage,
+        checkpoint.as_ref().map(|(cp, _)| cp),
+        checkpoint
+            .as_ref()
+            .map(|(_, composition)| composition.as_str()),
+    )?;
+    if accepted != old {
+        let changed = tx.execute(
+            "UPDATE agent_runtime_media_handoffs SET digest=?1,payload=?2 WHERE offer_id=?3 AND digest=?4",
+            params![crate::system::content_digest(&accepted)?, serde_json::to_string(&accepted).map_err(db_error)?,
+                old.offer_id, crate::system::content_digest(&old)?],
+        ).map_err(db_error)?;
+        if changed != 1 {
+            return Err(db_error("peer media acceptance changed concurrently"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

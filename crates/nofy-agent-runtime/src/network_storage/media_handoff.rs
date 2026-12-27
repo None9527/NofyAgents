@@ -132,4 +132,55 @@ impl NetworkRuntimeCore {
             .map_err(db_error)?;
         Ok(delivery)
     }
+    pub(super) async fn confirm_peer_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        delivery: &MailDelivery,
+        replay: bool,
+    ) -> Result<(), Error> {
+        let old = self
+            .load_media_handoff(tx, &delivery.envelope.input_id)
+            .await?
+            .ok_or_else(|| invalid("peer media acceptance has no native offer"))?;
+        let stage = self.read_media_source(tx, &old.reference_id).await?;
+        let checkpoint = if replay {
+            None
+        } else {
+            let address = &delivery.envelope.address;
+            let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
+            let composition = self.recipient_composition(tx, address, &key).await?;
+            let cp = self
+                .load_checkpoint(tx, &key, true)
+                .await?
+                .ok_or_else(|| invalid("peer media recipient checkpoint missing"))?;
+            Some((cp, composition))
+        };
+        let accepted = old.confirm(
+            delivery,
+            &stage,
+            checkpoint.as_ref().map(|(cp, _)| cp),
+            checkpoint
+                .as_ref()
+                .map(|(_, composition)| composition.as_str()),
+        )?;
+        if accepted != old {
+            let stmt = self.query(
+                "UPDATE nofy_runtime_media_handoffs_v1 SET digest=$1,payload=$2 WHERE offer_id=$3 AND digest=$4",
+                "UPDATE nofy_runtime_media_handoffs_v1 SET digest=?,payload=? WHERE offer_id=? AND digest=?",
+            );
+            let changed = sqlx::query(stmt)
+                .bind(crate::system::content_digest(&accepted)?)
+                .bind(encode(&accepted)?)
+                .bind(&old.offer_id)
+                .bind(crate::system::content_digest(&old)?)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected();
+            if changed != 1 {
+                return Err(invalid("peer media acceptance changed concurrently"));
+            }
+        }
+        Ok(())
+    }
 }

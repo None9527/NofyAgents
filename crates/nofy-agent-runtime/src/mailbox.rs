@@ -66,7 +66,7 @@ pub enum MailInput {
     },
     /// Native-only offer. Public mailbox producers must reject it.
     PeerMedia {
-        offer: crate::media::PeerMediaOffer,
+        offer: Box<crate::media::PeerMediaOffer>,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +270,8 @@ impl InputProgress {
 pub struct InputAcknowledgment {
     pub delivery: MailDelivery,
     pub rejection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_index: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,6 +423,7 @@ pub(crate) fn finish_user_command(
     state.input_progress.unacknowledged = Some(InputAcknowledgment {
         delivery: command.delivery,
         rejection: is_error.then(|| "user tool command returned an error".into()),
+        peer_index: None,
     });
     Ok(())
 }
