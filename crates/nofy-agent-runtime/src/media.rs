@@ -10,7 +10,7 @@ mod read;
 mod stage;
 mod tool;
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
-pub(crate) use handoff::PeerMediaRecord;
+pub(crate) use handoff::{HistoricalPeerMedia, PeerMediaRecord};
 pub use handoff::{PeerMediaIntent, PeerMediaOffer};
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;
@@ -28,14 +28,14 @@ pub use model_input::{
     validate_original_model_media,
 };
 pub use nofy_tool::runtime::{MediaViewProvenance, MediaViewTransform};
-#[cfg(any(feature = "sqlite", feature = "network-storage"))]
-pub(crate) use read::PeerReadProof;
 pub use read::{
     HistoricalMediaReadRequest, JobMediaReadCatalog, MediaRangeObservation, MediaRangeSink,
     MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest, MediaStoreResolver,
     read_context_media_range_to, read_historical_job_bytes, read_original_job_bytes,
     read_original_job_range_to,
 };
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use read::{PeerReadProof, verify_peer_original_source};
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use read::{
     verify_published_job_source, verify_published_mailbox_source, verify_published_tool_source,

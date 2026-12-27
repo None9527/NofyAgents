@@ -14,11 +14,19 @@ impl NetworkRuntimeCore {
         &self,
         tx: &mut NativeTransaction<'_>,
         id: &str,
+        lock: bool,
     ) -> Result<Option<PeerMediaRecord>, Error> {
-        let stmt = self.query(
+        let stmt = if lock {
+            self.query(
             "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=$1 FOR UPDATE",
             "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=? FOR UPDATE",
-        );
+        )
+        } else {
+            self.query(
+            "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=$1",
+            "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=?",
+        )
+        };
         let row = sqlx::query(stmt)
             .bind(id)
             .fetch_optional(&mut **tx)
@@ -69,7 +77,9 @@ impl NetworkRuntimeCore {
         .await?;
         let envelope = intent.envelope(recipient.clone())?;
         let reference = intent.offer.reference();
-        let prior = self.load_media_handoff(tx, &envelope.input_id).await?;
+        let prior = self
+            .load_media_handoff(tx, &envelope.input_id, true)
+            .await?;
         let existing =
             super::mailbox::read_delivery(self, tx, &recipient, &envelope.input_id).await?;
         if let Some(prior) = prior {
@@ -139,7 +149,7 @@ impl NetworkRuntimeCore {
         replay: bool,
     ) -> Result<(), Error> {
         let old = self
-            .load_media_handoff(tx, &delivery.envelope.input_id)
+            .load_media_handoff(tx, &delivery.envelope.input_id, true)
             .await?
             .ok_or_else(|| invalid("peer media acceptance has no native offer"))?;
         let stage = self.read_media_source(tx, &old.reference_id).await?;
@@ -203,7 +213,7 @@ impl NetworkRuntimeCore {
         for row in ids {
             let id: String = row.try_get("offer_id").map_err(db_error)?;
             let record = self
-                .load_media_handoff(tx, &id)
+                .load_media_handoff(tx, &id, false)
                 .await?
                 .ok_or_else(|| invalid("peer media receipt missing"))?;
             if record.recipient != *address || record.reference_id != reference_id {
@@ -212,11 +222,93 @@ impl NetworkRuntimeCore {
             if record.acceptance.is_none() {
                 continue;
             }
-            let delivery = super::mailbox::read_delivery(self, tx, address, &id)
+            let delivery = super::mailbox::read_delivery_unlocked(self, tx, address, &id)
                 .await?
                 .ok_or_else(|| invalid("accepted peer delivery missing"))?;
             record.verify_delivery(&delivery)?;
             return Ok(Some((record, delivery)));
+        }
+        Ok(None)
+    }
+    pub(super) async fn historical_root_peer_media_for(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        reader: &crate::runtime_contract::ProgramJobRecord,
+        reference: &crate::media::MediaReference,
+        cut: Option<&[crate::Message]>,
+    ) -> Result<Option<crate::media::HistoricalPeerMedia>, Error> {
+        use crate::runtime_contract::JobStatus;
+        let stmt = self.query(
+            "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 WHERE reference_id=$1 ORDER BY mail_seq",
+            "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 WHERE reference_id=? ORDER BY mail_seq",
+        );
+        let rows = sqlx::query(stmt)
+            .bind(reference.id())
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        for row in rows {
+            let id: String = row.try_get("offer_id").map_err(db_error)?;
+            let record = self
+                .load_media_handoff(tx, &id, false)
+                .await?
+                .ok_or_else(|| invalid("peer media receipt missing"))?;
+            if record.reference_id != reference.id() {
+                return Err(invalid("peer media reference index differs"));
+            }
+            let Some(acceptance) = &record.acceptance else {
+                continue;
+            };
+            if record.recipient.root_run_id != record.recipient.run_id {
+                continue;
+            }
+            let recipient_job = self
+                .read_job(tx, &record.recipient.run_id, false)
+                .await?
+                .ok_or_else(|| invalid("peer media recipient job missing"))?;
+            record.verify_root_job(&recipient_job)?;
+            if recipient_job.status != JobStatus::Closed {
+                continue;
+            }
+            let same_job = recipient_job.submission.run_id == reader.submission.run_id;
+            let inherited = recipient_job.submission.thread_key() != reader.submission.thread_key();
+            let eligible = if same_job {
+                match cut {
+                    Some(messages) => record.inside_cut(messages)?,
+                    None => false,
+                }
+            } else if !inherited {
+                recipient_job.sequence < reader.sequence
+            } else {
+                self.inherited_media_candidate(
+                    tx,
+                    reader,
+                    &recipient_job,
+                    reference,
+                    Some((acceptance.message_index, &acceptance.view_digest)),
+                )
+                .await?
+            };
+            if !eligible {
+                continue;
+            }
+            let delivery = super::mailbox::read_delivery_unlocked(self, tx, &record.recipient, &id)
+                .await?
+                .ok_or_else(|| invalid("accepted historical peer delivery missing"))?;
+            record.verify_delivery(&delivery)?;
+            if delivery.status != crate::mailbox::InputStatus::Delivered
+                || delivery.reason.is_some()
+            {
+                return Err(invalid(
+                    "accepted historical peer delivery is not delivered",
+                ));
+            }
+            return Ok(Some(crate::media::HistoricalPeerMedia {
+                record,
+                delivery,
+                recipient_job,
+                inherited,
+            }));
         }
         Ok(None)
     }

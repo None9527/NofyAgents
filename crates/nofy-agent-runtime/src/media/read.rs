@@ -645,7 +645,7 @@ impl MediaReadGrant {
             || reader.submission.run_id != request.reader_run_id
             || reader.submission.thread_key() != lease.key()
             || current.thread_id != request.thread_id
-            || proof.record.recipient != current
+            || !proof.recipient_matches(reader, &current, request.child_address().is_some())?
             || proof.record.acceptance.is_none()
             || proof.delivery.status != InputStatus::Delivered
             || proof.delivery.reason.is_some()
@@ -653,40 +653,13 @@ impl MediaReadGrant {
         {
             return Err(invalid("peer media has no exact accepted recipient grant"));
         }
-        let (blob, source_digest) = match stage.ticket().origin() {
-            MediaSourceOrigin::Job(_) => (
-                verify_published_job_source(lease.authority(), source, stage, request.reference())?,
-                None,
-            ),
-            MediaSourceOrigin::Mailbox(origin) => {
-                let delivery = proof
-                    .original_delivery
-                    .ok_or_else(|| invalid("peer original mailbox receipt missing"))?;
-                let child = (origin.address.run_id != origin.address.root_run_id)
-                    .then_some(&origin.address);
-                let (blob, digest) = verify_published_mailbox_source_inner(
-                    lease.authority(),
-                    source,
-                    stage,
-                    delivery,
-                    request.reference(),
-                    child,
-                )?;
-                (blob, Some(digest))
-            }
-            MediaSourceOrigin::Tool(origin) => {
-                let child = (origin.address.run_id != origin.address.root_run_id)
-                    .then_some(&origin.address);
-                let (blob, digest) = verify_published_tool_source_inner(
-                    lease.authority(),
-                    source,
-                    stage,
-                    request.reference(),
-                    child,
-                )?;
-                (blob, Some(digest))
-            }
-        };
+        let (blob, source_digest) = verify_peer_original_source(
+            lease.authority(),
+            source,
+            stage,
+            request.reference(),
+            proof.original_delivery,
+        )?;
         let mut grant = Self::from_verified_source(
             lease,
             source,
@@ -728,6 +701,77 @@ pub(crate) struct PeerReadProof<'a> {
     pub record: &'a super::PeerMediaRecord,
     pub delivery: &'a crate::mailbox::MailDelivery,
     pub original_delivery: Option<&'a crate::mailbox::MailDelivery>,
+    pub recipient_job: &'a ProgramJobRecord,
+    /// Only set by the native authority after a positive branch-prefix proof.
+    pub inherited: bool,
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+impl PeerReadProof<'_> {
+    fn recipient_matches(
+        &self,
+        reader: &ProgramJobRecord,
+        current: &crate::mailbox::InputAddress,
+        child: bool,
+    ) -> Result<bool, Error> {
+        self.recipient_job.submission.validate()?;
+        if self.record.recipient == *current {
+            return Ok(!self.inherited && self.recipient_job.digest == reader.digest);
+        }
+        if child {
+            return Ok(false);
+        }
+        let address = &self.record.recipient;
+        let accepted = self.recipient_job;
+        self.record.verify_root_job(accepted)?;
+        Ok(address.run_id == address.root_run_id
+            && address.run_id == accepted.submission.run_id
+            && address.thread_id == accepted.submission.thread_id
+            && address.agent == accepted.submission.snapshot.name()
+            && accepted.status == JobStatus::Closed
+            && if self.inherited {
+                accepted.submission.thread_key() != reader.submission.thread_key()
+            } else {
+                accepted.submission.thread_key() == reader.submission.thread_key()
+                    && accepted.sequence < reader.sequence
+            })
+    }
+}
+
+/// Independent original producer proof for an accepted peer relation. This
+/// is not authority to read: the caller must additionally prove the exact
+/// recipient and active or inherited reader lineage.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn verify_peer_original_source<'a>(
+    authority: &str,
+    source: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    reference: &MediaReference,
+    original_delivery: Option<&crate::mailbox::MailDelivery>,
+) -> Result<(&'a MediaBlob, Option<String>), Error> {
+    match stage.ticket().origin() {
+        MediaSourceOrigin::Job(_) => Ok((
+            verify_published_job_source(authority, source, stage, reference)?,
+            None,
+        )),
+        MediaSourceOrigin::Mailbox(origin) => {
+            let delivery = original_delivery
+                .ok_or_else(|| invalid("peer original mailbox receipt missing"))?;
+            let child =
+                (origin.address.run_id != origin.address.root_run_id).then_some(&origin.address);
+            let (blob, digest) = verify_published_mailbox_source_inner(
+                authority, source, stage, delivery, reference, child,
+            )?;
+            Ok((blob, Some(digest)))
+        }
+        MediaSourceOrigin::Tool(origin) => {
+            let child =
+                (origin.address.run_id != origin.address.root_run_id).then_some(&origin.address);
+            let (blob, digest) =
+                verify_published_tool_source_inner(authority, source, stage, reference, child)?;
+            Ok((blob, Some(digest)))
+        }
+    }
 }
 
 /// Validate the published source independently of the current reader. The

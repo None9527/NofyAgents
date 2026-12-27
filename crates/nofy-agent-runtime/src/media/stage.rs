@@ -1438,9 +1438,12 @@ pub(crate) async fn publication_contract<
         super::MediaReadAdmission::AlreadyHeld
     ));
     catalog.finish_media_read(&received_grant).await.unwrap();
-    let sibling_read =
-        super::HistoricalMediaReadRequest::fresh_child(sibling_address, reference.clone(), 0..1)
-            .unwrap();
+    let sibling_read = super::HistoricalMediaReadRequest::fresh_child(
+        sibling_address.clone(),
+        reference.clone(),
+        0..1,
+    )
+    .unwrap();
     assert!(
         catalog
             .hold_context_media(&lease, &sibling_read)
@@ -1448,20 +1451,323 @@ pub(crate) async fn publication_contract<
             .is_err(),
         "accepted grant cannot leak to sibling"
     );
+    // Explicit onward handoff proves the child's accepted relation, rather
+    // than ambient root visibility. A sibling receives the same incarnation.
+    let mut child_dispatch = recipient_cp.clone();
+    child_dispatch.revision += 1;
+    let child_call = crate::ToolCall {
+        id: "peer-onward-fixture".into(),
+        name: "agent_messages".into(),
+        arguments: serde_json::json!({}),
+    };
+    child_dispatch.state.in_flight = Some(child_call.clone());
+    child_dispatch
+        .state
+        .pending_tools
+        .push_back(child_call.clone());
+    child_dispatch.state.tool_revision = "peer-fixture-revision".into();
+    let child_op = crate::tools::operation_key(
+        &child_dispatch.state,
+        &RunContext::new(
+            child_address.thread_id.clone(),
+            child_address.run_id.clone(),
+        ),
+        &child_call,
+    )
+    .unwrap();
+    fenced
+        .save(
+            &child_key,
+            Some(recipient_cp.revision),
+            child_dispatch.clone(),
+        )
+        .await
+        .unwrap();
+    let onward = super::PeerMediaIntent::fixture(
+        child_address.clone(),
+        child_call,
+        child_op,
+        reference.clone(),
+        sibling_id.clone(),
+    );
+    let onward_delivery = catalog.offer_peer_media(&lease, &onward).await.unwrap();
+    assert_eq!(onward_delivery.envelope.address, sibling_address);
+    let onward_claim = fenced
+        .claim(&sibling_address, InputKind::PeerMedia)
+        .await
+        .unwrap()
+        .unwrap();
+    let MailInput::PeerMedia {
+        offer: onward_offer,
+    } = &onward_claim.envelope.input
+    else {
+        panic!("peer expected");
+    };
+    let sibling_key =
+        crate::state::checkpoint_key(&sibling_address.agent, &sibling_address.thread_id);
+    let mut sibling_cp = crate::Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: compiled.composition_identity().to_string(),
+        state: crate::RunState {
+            execution_run_id: Some(sibling_address.run_id.clone()),
+            messages: vec![onward_offer.message()],
+            ..Default::default()
+        },
+    };
+    sibling_cp.state.hook_progress.synthetic_inputs.push(0);
+    sibling_cp
+        .state
+        .input_progress
+        .delivered
+        .insert(onward_claim.sequence, onward_claim.digest.clone());
+    sibling_cp.state.input_progress.unacknowledged = Some(InputAcknowledgment {
+        delivery: onward_claim.clone(),
+        rejection: None,
+        peer_index: Some(0),
+    });
+    fenced.save(&sibling_key, None, sibling_cp).await.unwrap();
+    fenced.acknowledge(&onward_claim, None).await.unwrap();
+    let onward_read = super::HistoricalMediaReadRequest::fresh_child(
+        sibling_address.clone(),
+        reference.clone(),
+        0..1,
+    )
+    .unwrap();
+    let super::MediaReadAdmission::Granted(onward_grant) = catalog
+        .hold_context_media(&lease, &onward_read)
+        .await
+        .unwrap()
+    else {
+        panic!("explicit onward grant");
+    };
+    assert_eq!(onward_grant.blob().incarnation(), ticket.incarnation());
+    catalog.finish_media_read(&onward_grant).await.unwrap();
+
+    // A completely different producer: original attached child mailbox media.
+    // Root has no ambient access; explicit child->root acceptance is required.
+    let child_media_id = "child-original-input";
+    let child_ticket = MediaStageTicket::fresh_source(
+        authority.into(),
+        "test-store".into(),
+        MailboxMediaOrigin {
+            address: child_address.clone(),
+            input_id: child_media_id.into(),
+            kind: InputKind::Interject,
+            attachment_index: 0,
+        }
+        .into(),
+        "image/png".into(),
+    )
+    .unwrap();
+    catalog
+        .mutate_media_stage(&child_ticket, MediaStageCommand::Reserve)
+        .await
+        .unwrap();
+    let child_blob = store
+        .ingest(
+            child_ticket.incarnation(),
+            Box::pin(stream::iter([Ok(payload.clone())])),
+            None,
+        )
+        .await
+        .unwrap();
+    let child_verified = catalog
+        .mutate_media_stage(&child_ticket, MediaStageCommand::Verify(child_blob))
+        .await
+        .unwrap();
+    let root_peer_reference = child_verified.reference().unwrap();
+    let child_input = MailboxSender::submit(
+        catalog,
+        crate::mailbox::MailEnvelope {
+            address: child_address.clone(),
+            input_id: child_media_id.into(),
+            input: MailInput::Interject {
+                message: PendingInterjection {
+                    text: "child original".into(),
+                    attachments: vec![InputPart::Media {
+                        reference: root_peer_reference.clone(),
+                    }],
+                },
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let child_claim = fenced
+        .claim(&child_address, InputKind::Interject)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_claim.sequence, child_input.sequence);
+    let mut child_source_cp = child_dispatch.clone();
+    child_source_cp.revision += 1;
+    child_source_cp.state.in_flight = None;
+    child_source_cp.state.pending_tools.clear();
+    let child_index = child_source_cp.state.messages.len();
+    let child_raw = crate::Message::UserParts {
+        content: vec![
+            InputPart::Text {
+                text: "child original".into(),
+            },
+            InputPart::Media {
+                reference: root_peer_reference.clone(),
+            },
+        ],
+    };
+    child_source_cp.state.messages.push(child_raw.clone());
+    child_source_cp
+        .state
+        .input_progress
+        .capture
+        .insert(child_index, child_raw);
+    child_source_cp
+        .state
+        .hook_progress
+        .synthetic_inputs
+        .push(child_index);
+    child_source_cp
+        .state
+        .input_progress
+        .delivered
+        .insert(child_claim.sequence, child_claim.digest.clone());
+    child_source_cp.state.input_progress.unacknowledged = Some(InputAcknowledgment {
+        delivery: child_claim.clone(),
+        rejection: None,
+        peer_index: None,
+    });
+    fenced
+        .save(
+            &child_key,
+            Some(child_dispatch.revision),
+            child_source_cp.clone(),
+        )
+        .await
+        .unwrap();
+    fenced.acknowledge(&child_claim, None).await.unwrap();
+    let child_original_stage = catalog.media_stage(&child_ticket).await.unwrap().unwrap();
+    let denied_root = super::HistoricalMediaReadRequest::fresh(
+        run.clone(),
+        thread.clone(),
+        root_peer_reference.clone(),
+        0..1,
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .hold_context_media(&lease, &denied_root)
+            .await
+            .is_err(),
+        "child original is not ambient root media"
+    );
+    let mut child_send_cp = child_source_cp.clone();
+    child_send_cp.revision += 1;
+    child_send_cp.state.input_progress.unacknowledged = None;
+    let child_send_call = crate::ToolCall {
+        id: "child-to-root-fixture".into(),
+        name: "agent_messages".into(),
+        arguments: serde_json::json!({}),
+    };
+    child_send_cp.state.in_flight = Some(child_send_call.clone());
+    child_send_cp
+        .state
+        .pending_tools
+        .push_back(child_send_call.clone());
+    let op = crate::tools::operation_key(
+        &child_send_cp.state,
+        &RunContext::new(
+            child_address.thread_id.clone(),
+            child_address.run_id.clone(),
+        ),
+        &child_send_call,
+    )
+    .unwrap();
+    fenced
+        .save(&child_key, Some(child_source_cp.revision), child_send_cp)
+        .await
+        .unwrap();
+    let to_root = super::PeerMediaIntent::fixture(
+        child_address.clone(),
+        child_send_call,
+        op,
+        root_peer_reference.clone(),
+        run.clone(),
+    );
+    let root_offer = catalog.offer_peer_media(&lease, &to_root).await.unwrap();
+    assert_eq!(root_offer.envelope.address, sender);
+    assert!(
+        catalog
+            .hold_context_media(&lease, &denied_root)
+            .await
+            .is_err(),
+        "unaccepted child offer"
+    );
+    let root_claim = fenced
+        .claim(&sender, InputKind::PeerMedia)
+        .await
+        .unwrap()
+        .unwrap();
+    let MailInput::PeerMedia {
+        offer: root_peer_offer,
+    } = &root_claim.envelope.input
+    else {
+        panic!("peer expected")
+    };
     assert_eq!(
         catalog.media_stage(&ticket).await.unwrap().unwrap(),
         reachable
     );
     let mut restored = before;
     restored.revision = dispatch.revision + 1;
+    let root_peer_index = restored.state.messages.len();
+    restored.state.messages.push(root_peer_offer.message());
+    restored
+        .state
+        .hook_progress
+        .synthetic_inputs
+        .push(root_peer_index);
+    restored
+        .state
+        .input_progress
+        .delivered
+        .insert(root_claim.sequence, root_claim.digest.clone());
+    restored.state.input_progress.unacknowledged = Some(InputAcknowledgment {
+        delivery: root_claim.clone(),
+        rejection: None,
+        peer_index: Some(root_peer_index),
+    });
     fenced
-        .save(lease.key(), Some(dispatch.revision), restored)
+        .save(lease.key(), Some(dispatch.revision), restored.clone())
         .await
         .unwrap();
     assert!(
         catalog.offer_peer_media(&lease, &offer).await.is_err(),
         "settled dispatch cannot issue or replay"
     );
+    fenced.acknowledge(&root_claim, None).await.unwrap();
+    let previous = restored.revision;
+    restored.revision += 1;
+    restored.state.input_progress.unacknowledged = None;
+    fenced
+        .save(lease.key(), Some(previous), restored)
+        .await
+        .unwrap();
+    let super::MediaReadAdmission::Granted(root_peer_grant) = catalog
+        .hold_context_media(&lease, &denied_root)
+        .await
+        .unwrap()
+    else {
+        panic!("accepted child original");
+    };
+    assert_eq!(
+        root_peer_grant.blob().incarnation(),
+        child_ticket.incarnation()
+    );
+    assert_eq!(
+        catalog.media_stage(&child_ticket).await.unwrap().unwrap(),
+        child_original_stage
+    );
+    catalog.finish_media_read(&root_peer_grant).await.unwrap();
     for target in [&child_id, &sibling_id] {
         catalog
             .end_attached_child(&lease, &run, target, "completed".into(), None)
@@ -2019,6 +2325,28 @@ pub(crate) async fn publication_contract<
         .unwrap();
     catalog
         .acknowledge_initial_job_input(&reader, &claimed.saved)
+        .await
+        .unwrap();
+    let inherited_peer = super::HistoricalMediaReadRequest::fresh(
+        later.clone(),
+        thread.clone(),
+        root_peer_reference.clone(),
+        0..1,
+    )
+    .unwrap();
+    let super::MediaReadAdmission::Granted(historic_peer_grant) = catalog
+        .hold_context_media(&reader, &inherited_peer)
+        .await
+        .unwrap()
+    else {
+        panic!("later root turn inherited accepted child original");
+    };
+    assert_eq!(
+        historic_peer_grant.blob().incarnation(),
+        child_ticket.incarnation()
+    );
+    catalog
+        .finish_media_read(&historic_peer_grant)
         .await
         .unwrap();
     assert!(

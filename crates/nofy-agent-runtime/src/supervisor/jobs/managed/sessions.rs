@@ -8,8 +8,8 @@ use crate::runtime_contract::{
 pub(super) mod branches;
 pub(in crate::supervisor) mod profiles;
 mod titles;
-pub(crate) use branches::verify_inherited_media;
 pub use branches::{ForkSource, SessionBranch, SessionFork};
+pub(crate) use branches::{inherited_media_candidate, verify_inherited_media};
 pub use profiles::admission::SessionPolicyEpoch;
 pub use profiles::{
     SessionChange, SessionCommand, SessionCommandError, SessionPlan, SessionPlanView,

@@ -160,6 +160,8 @@ impl NetworkRuntimeCore {
                     record: &record,
                     delivery: &delivery,
                     original_delivery: original.as_ref(),
+                    recipient_job: &reader,
+                    inherited: false,
                 },
             );
         }
@@ -189,6 +191,31 @@ impl NetworkRuntimeCore {
             .read_job(tx, stage.ticket().origin().root_run_id(), same_thread)
             .await?
             .ok_or_else(|| invalid("historical source job missing"))?;
+        if let Some(peer) = self
+            .historical_root_peer_media_for(tx, &reader, request.reference(), None)
+            .await?
+        {
+            let original = match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    Some(super::mailbox::media_delivery(self, tx, origin).await?)
+                }
+                _ => None,
+            };
+            return MediaReadGrant::authorize_peer(
+                lease,
+                &reader,
+                &source,
+                &stage,
+                request,
+                crate::media::PeerReadProof {
+                    record: &peer.record,
+                    delivery: &peer.delivery,
+                    original_delivery: original.as_ref(),
+                    recipient_job: &peer.recipient_job,
+                    inherited: peer.inherited,
+                },
+            );
+        }
         let inherited = source.submission.thread_key() != reader.submission.thread_key();
         if inherited {
             self.verify_inherited_media(tx, &reader, &source, request.reference())

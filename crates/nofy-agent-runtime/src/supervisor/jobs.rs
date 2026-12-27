@@ -36,7 +36,9 @@ pub(in crate::supervisor) use managed::sessions::{
     bind_session, budget_root, can_adopt_turn_composition,
     profiles::admission::finish as session_finished,
 };
-pub(crate) use managed::sessions::{resource_root_for_run, verify_inherited_media};
+pub(crate) use managed::sessions::{
+    inherited_media_candidate, resource_root_for_run, verify_inherited_media,
+};
 pub use managed::{
     Abandonment, ManagedAction, ManagedActionRecord, ManagedCommand, ManagedRun, ManagedRunRequest,
     RunCommand,

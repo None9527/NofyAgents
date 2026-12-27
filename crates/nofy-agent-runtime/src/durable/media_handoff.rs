@@ -13,7 +13,9 @@ pub(super) fn install(db: &Connection) -> Result<(), Error> {
             payload TEXT NOT NULL
         );
         CREATE INDEX agent_runtime_media_handoff_recipient
-            ON agent_runtime_media_handoffs(recipient_hash,reference_id);",
+            ON agent_runtime_media_handoffs(recipient_hash,reference_id);
+        CREATE INDEX agent_runtime_media_handoff_reference
+            ON agent_runtime_media_handoffs(reference_id,mail_seq);",
     )
     .map_err(db_error)?;
     probe(db)
@@ -197,6 +199,79 @@ pub(crate) fn accepted_for(
             .ok_or_else(|| db_error("accepted peer delivery missing"))?;
         record.verify_delivery(&delivery)?;
         return Ok(Some((record, delivery)));
+    }
+    Ok(None)
+}
+
+/// A historical root peer grant is eligible only on the precise reader
+/// thread, or an actual ancestor with a certified copied view. A branch
+/// admission supplies its exact prefix; an active read excludes its own run.
+pub(crate) fn historical_root_for(
+    tx: &Transaction<'_>,
+    reader: &crate::runtime_contract::ProgramJobRecord,
+    reference: &crate::media::MediaReference,
+    cut: Option<&[crate::Message]>,
+) -> Result<Option<crate::media::HistoricalPeerMedia>, Error> {
+    use crate::runtime_contract::JobStatus;
+    let mut statement = tx.prepare(
+        "SELECT offer_id FROM agent_runtime_media_handoffs WHERE reference_id=?1 ORDER BY mail_seq"
+    ).map_err(db_error)?;
+    let ids = statement
+        .query_map([reference.id()], |row| row.get::<_, String>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    for id in ids {
+        let record = load(tx, &id)?.ok_or_else(|| db_error("peer media receipt missing"))?;
+        if record.reference_id != reference.id() {
+            return Err(db_error("peer media reference index differs"));
+        }
+        let Some(acceptance) = &record.acceptance else {
+            continue;
+        };
+        if record.recipient.root_run_id != record.recipient.run_id {
+            continue;
+        }
+        let recipient_job = super::media_read::source_job(tx, &record.recipient.run_id)?;
+        record.verify_root_job(&recipient_job)?;
+        if recipient_job.status != JobStatus::Closed {
+            continue;
+        }
+        let same_job = recipient_job.submission.run_id == reader.submission.run_id;
+        let inherited = recipient_job.submission.thread_key() != reader.submission.thread_key();
+        let eligible = if same_job {
+            match cut {
+                Some(messages) => record.inside_cut(messages)?,
+                None => false,
+            }
+        } else if !inherited {
+            recipient_job.sequence < reader.sequence
+        } else {
+            crate::supervisor::jobs::inherited_media_candidate(
+                tx,
+                reader,
+                &recipient_job,
+                reference,
+                Some((acceptance.message_index, &acceptance.view_digest)),
+            )?
+        };
+        if !eligible {
+            continue;
+        }
+        let delivery = crate::mailbox::lookup_delivery(tx, &record.recipient, &id)?
+            .ok_or_else(|| db_error("accepted historical peer delivery missing"))?;
+        record.verify_delivery(&delivery)?;
+        if delivery.status != crate::mailbox::InputStatus::Delivered || delivery.reason.is_some() {
+            return Err(db_error(
+                "accepted historical peer delivery is not delivered",
+            ));
+        }
+        return Ok(Some(crate::media::HistoricalPeerMedia {
+            record,
+            delivery,
+            recipient_job,
+            inherited,
+        }));
     }
     Ok(None)
 }

@@ -101,15 +101,35 @@ pub(crate) fn verify_inherited_media(
     origin: &ProgramJobRecord,
     reference: &crate::media::MediaReference,
 ) -> Result<(), Error> {
+    if inherited_media_candidate(tx, reader, origin, reference, None)? {
+        Ok(())
+    } else {
+        Err(Error::Checkpoint(
+            "media source is outside the reader's branch lineage".into(),
+        ))
+    }
+}
+
+pub(crate) fn inherited_media_candidate(
+    tx: &rusqlite::Transaction<'_>,
+    reader: &ProgramJobRecord,
+    origin: &ProgramJobRecord,
+    reference: &crate::media::MediaReference,
+    required_view: Option<(usize, &str)>,
+) -> Result<bool, Error> {
     let invalid =
         || Error::Checkpoint("media source is outside the reader's branch lineage".into());
-    let id: String = tx
+    let id: Option<String> = tx
         .query_row(
             "SELECT id FROM agent_runtime_sessions WHERE thread_key=?1",
             [reader.submission.thread_key()],
             |r| r.get(0),
         )
+        .optional()
         .map_err(db_error)?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
     let mut target = read(tx, &id)?.ok_or_else(invalid)?;
     verify_media_session_member(
         tx,
@@ -123,7 +143,9 @@ pub(crate) fn verify_inherited_media(
         if !visited.insert(target.session.id.clone()) {
             return Err(invalid());
         }
-        let branch = target.branch.as_ref().ok_or_else(invalid)?;
+        let Some(branch) = target.branch.as_ref() else {
+            return Ok(false);
+        };
         let parent = read(tx, &branch.parent_session_id)?.ok_or_else(invalid)?;
         let command = profiles::commands::operation(tx, &branch.command_id)?.ok_or_else(invalid)?;
         let fork = ForkSource {
@@ -134,6 +156,17 @@ pub(crate) fn verify_inherited_media(
             through_message: Some(branch.through_message),
         };
         let (record, parent) = source_record_for_binding(tx, &fork, parent)?;
+        let prep = command
+            .prepared
+            .as_ref()
+            .and_then(|p| p.branch.as_ref())
+            .ok_or_else(invalid)?;
+        if !crate::runtime_contract::branch_media_references(&prep.messages)?
+            .iter()
+            .any(|r| r == reference)
+        {
+            return Ok(false);
+        }
         crate::runtime_contract::verify_branch_media_prefix(&target, &command, &record, reference)?;
         if parent.thread_key == origin.submission.thread_key() {
             let (fork_sequence, _, _, _) = load(tx, &branch.source_run_id)?.ok_or_else(invalid)?;
@@ -144,10 +177,17 @@ pub(crate) fn verify_inherited_media(
                 origin.sequence,
                 &origin.digest,
             )?;
-            if origin.sequence > fork_sequence {
-                return Err(invalid());
+            if origin.sequence == fork_sequence
+                && let Some((index, digest)) = required_view
+            {
+                let Some(view) = prep.messages.get(index) else {
+                    return Ok(false);
+                };
+                if crate::system::content_digest(view)? != digest {
+                    return Ok(false);
+                }
             }
-            return Ok(());
+            return Ok(origin.sequence <= fork_sequence);
         }
         target = parent;
     }
@@ -226,6 +266,37 @@ pub(super) fn install(
                 return Err(Error::Checkpoint(
                     "branch media source job is not closed".into(),
                 ));
+            }
+            if let Some(peer) = crate::durable::media_handoff::historical_root_for(
+                tx,
+                &fork,
+                reference,
+                Some(&seed.messages),
+            )? {
+                peer.record.verify_source(&stage, &peer.delivery)?;
+                let original_delivery = match stage.ticket().origin() {
+                    crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                        Some(crate::mailbox::media_delivery(tx, origin)?)
+                    }
+                    _ => None,
+                };
+                crate::media::verify_peer_original_source(
+                    authority,
+                    &original,
+                    &stage,
+                    reference,
+                    original_delivery.as_ref(),
+                )?;
+                if !peer.inherited {
+                    verify_media_session_member(
+                        tx,
+                        &binding,
+                        &peer.recipient_job.submission.run_id,
+                        peer.recipient_job.sequence,
+                        &peer.recipient_job.digest,
+                    )?;
+                }
+                continue;
             }
             match stage.ticket().origin() {
                 crate::media::MediaSourceOrigin::Job(_) => {

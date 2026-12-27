@@ -195,18 +195,45 @@ pub(super) async fn read_delivery(
     address: &InputAddress,
     id: &str,
 ) -> Result<Option<MailDelivery>, Error> {
-    let stmt = core.query(
-        concat!(
-            "SELECT address_key,input_id,mail_seq,digest,payload,stat",
-            "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
-            "address_hash=$1 AND input_hash=$2 FOR UPDATE",
-        ),
-        concat!(
-            "SELECT address_key,input_id,mail_seq,digest,payload,stat",
-            "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
-            "address_hash=? AND input_hash=? FOR UPDATE",
-        ),
-    );
+    read_delivery_with_lock(core, tx, address, id, true).await
+}
+
+/// Accepted deliveries in historical reads are immutable; do not lock a
+/// foreign branch's mailbox rows merely to inspect its acceptance.
+pub(super) async fn read_delivery_unlocked(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    address: &InputAddress,
+    id: &str,
+) -> Result<Option<MailDelivery>, Error> {
+    read_delivery_with_lock(core, tx, address, id, false).await
+}
+async fn read_delivery_with_lock(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    address: &InputAddress,
+    id: &str,
+    lock: bool,
+) -> Result<Option<MailDelivery>, Error> {
+    let stmt = if lock {
+        core.query(
+            concat!(
+                "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+                "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+                "address_hash=$1 AND input_hash=$2 FOR UPDATE",
+            ),
+            concat!(
+                "SELECT address_key,input_id,mail_seq,digest,payload,stat",
+                "us,reason FROM nofy_runtime_mailbox_v1 WHERE ",
+                "address_hash=? AND input_hash=? FOR UPDATE",
+            ),
+        )
+    } else {
+        core.query(
+        "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=$1 AND input_hash=$2",
+        "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=? AND input_hash=?",
+    )
+    };
     let row = sqlx::query(stmt)
         .bind(digest_key(&address.key()?))
         .bind(digest_key(id))

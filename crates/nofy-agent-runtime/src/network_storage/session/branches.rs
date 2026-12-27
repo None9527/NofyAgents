@@ -74,18 +74,42 @@ impl NetworkRuntimeCore {
         origin: &ProgramJobRecord,
         reference: &crate::media::MediaReference,
     ) -> Result<(), Error> {
+        if self
+            .inherited_media_candidate(tx, reader, origin, reference, None)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "media source is outside the reader's branch lineage",
+            ))
+        }
+    }
+
+    pub(in crate::network_storage) async fn inherited_media_candidate(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        reader: &ProgramJobRecord,
+        origin: &ProgramJobRecord,
+        reference: &crate::media::MediaReference,
+        required_view: Option<(usize, &str)>,
+    ) -> Result<bool, Error> {
         let outside = || invalid("media source is outside the reader's branch lineage");
-        let mut target = self
+        let Some(mut target) = self
             .session_on_thread(tx, &reader.submission.thread_key())
             .await?
-            .ok_or_else(outside)?;
+        else {
+            return Ok(false);
+        };
         self.verify_session_member(tx, &target, reader).await?;
         let mut visited = BTreeSet::new();
         for _ in 0..128 {
             if !visited.insert(target.session.id.clone()) {
                 return Err(outside());
             }
-            let branch = target.branch.as_ref().ok_or_else(outside)?;
+            let Some(branch) = target.branch.as_ref() else {
+                return Ok(false);
+            };
             // Ancestor execution and branch receipts are immutable. Do not
             // accumulate foreign thread writer locks while holding reader lease.
             let parent = self
@@ -104,6 +128,17 @@ impl NetworkRuntimeCore {
                 through_message: Some(branch.through_message),
             };
             let (record, parent) = self.branch_source_for_binding(tx, &fork, parent).await?;
+            let prep = command
+                .prepared
+                .as_ref()
+                .and_then(|p| p.branch.as_ref())
+                .ok_or_else(outside)?;
+            if !branch_media_references(&prep.messages)?
+                .iter()
+                .any(|r| r == reference)
+            {
+                return Ok(false);
+            }
             verify_branch_media_prefix(&target, &command, &record, reference)?;
             if parent.thread_key == origin.submission.thread_key() {
                 let fork_job = self
@@ -111,10 +146,17 @@ impl NetworkRuntimeCore {
                     .await?
                     .ok_or_else(outside)?;
                 self.verify_session_member(tx, &parent, origin).await?;
-                if origin.sequence > fork_job.sequence {
-                    return Err(outside());
+                if origin.sequence == fork_job.sequence
+                    && let Some((index, digest)) = required_view
+                {
+                    let Some(view) = prep.messages.get(index) else {
+                        return Ok(false);
+                    };
+                    if crate::system::content_digest(view)? != digest {
+                        return Ok(false);
+                    }
                 }
-                return Ok(());
+                return Ok(origin.sequence <= fork_job.sequence);
             }
             target = parent;
         }
@@ -224,6 +266,31 @@ impl NetworkRuntimeCore {
                     .ok_or_else(|| invalid("branch media source missing"))?;
                 if original.status != JobStatus::Closed {
                     return Err(invalid("branch media source job is not closed"));
+                }
+                if let Some(peer) = self
+                    .historical_root_peer_media_for(tx, &fork, reference, Some(&seed.messages))
+                    .await?
+                {
+                    peer.record.verify_source(&stage, &peer.delivery)?;
+                    let original_delivery = match stage.ticket().origin() {
+                        crate::media::MediaSourceOrigin::Mailbox(origin) => Some(
+                            crate::network_storage::mailbox::media_delivery(self, tx, origin)
+                                .await?,
+                        ),
+                        _ => None,
+                    };
+                    crate::media::verify_peer_original_source(
+                        self.authority_identity(),
+                        &original,
+                        &stage,
+                        reference,
+                        original_delivery.as_ref(),
+                    )?;
+                    if !peer.inherited {
+                        self.verify_session_member(tx, &b, &peer.recipient_job)
+                            .await?;
+                    }
+                    continue;
                 }
                 match stage.ticket().origin() {
                     crate::media::MediaSourceOrigin::Job(_) => {

@@ -170,6 +170,8 @@ pub(crate) fn verify_context_media_access(
                 record: &record,
                 delivery: &delivery,
                 original_delivery: original.as_ref(),
+                recipient_job: &reader,
+                inherited: false,
             },
         );
     }
@@ -190,6 +192,30 @@ pub(crate) fn verify_context_media_access(
     }
     let stage = source_stage(tx, request.reference().id())?;
     let source = source_job(tx, stage.ticket().origin().root_run_id())?;
+    if let Some(peer) =
+        super::media_handoff::historical_root_for(tx, &reader, request.reference(), None)?
+    {
+        let original = match stage.ticket().origin() {
+            crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                Some(crate::mailbox::media_delivery(tx, origin)?)
+            }
+            _ => None,
+        };
+        return MediaReadGrant::authorize_peer(
+            lease,
+            &reader,
+            &source,
+            &stage,
+            request,
+            crate::media::PeerReadProof {
+                record: &peer.record,
+                delivery: &peer.delivery,
+                original_delivery: original.as_ref(),
+                recipient_job: &peer.recipient_job,
+                inherited: peer.inherited,
+            },
+        );
+    }
     let inherited = source.submission.thread_key() != reader.submission.thread_key();
     if inherited {
         crate::supervisor::jobs::verify_inherited_media(tx, &reader, &source, request.reference())?;

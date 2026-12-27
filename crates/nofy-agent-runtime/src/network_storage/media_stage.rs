@@ -100,7 +100,7 @@ impl NetworkRuntimeCore {
         if version <= 3 {
             let ddl = self.query(
                 "CREATE TABLE IF NOT EXISTS nofy_runtime_media_handoffs_v1 (offer_id VARCHAR(80) PRIMARY KEY, mail_seq BIGINT NOT NULL UNIQUE, recipient_hash VARCHAR(64) NOT NULL, reference_id VARCHAR(36) NOT NULL, digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_handoffs_v1 (offer_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, mail_seq BIGINT NOT NULL UNIQUE, recipient_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, reference_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, INDEX nofy_media_handoff_recipient(recipient_hash,reference_id)) ENGINE=InnoDB",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_handoffs_v1 (offer_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, mail_seq BIGINT NOT NULL UNIQUE, recipient_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, reference_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, INDEX nofy_media_handoff_recipient(recipient_hash,reference_id), INDEX nofy_media_handoff_reference(reference_id,mail_seq)) ENGINE=InnoDB",
             );
             sqlx::query(ddl)
                 .execute(&self.pool)
@@ -108,6 +108,7 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
             if matches!(self.dialect, NetworkDialect::Postgres) {
                 sqlx::query("CREATE INDEX IF NOT EXISTS nofy_media_handoff_recipient ON nofy_runtime_media_handoffs_v1(recipient_hash,reference_id)").execute(&self.pool).await.map_err(db_error)?;
+                sqlx::query("CREATE INDEX IF NOT EXISTS nofy_media_handoff_reference ON nofy_runtime_media_handoffs_v1(reference_id,mail_seq)").execute(&self.pool).await.map_err(db_error)?;
             }
             if sqlx::query("SELECT offer_id FROM nofy_runtime_media_handoffs_v1 LIMIT 1")
                 .fetch_optional(&mut *tx)

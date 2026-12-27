@@ -390,6 +390,43 @@ impl PeerMediaRecord {
         Ok(accepted)
     }
 
+    /// Exact root job corresponding to an accepted recipient. Closed-turn
+    /// and ancestry eligibility are checked independently by the authority.
+    pub(crate) fn verify_root_job(
+        &self,
+        job: &crate::runtime_contract::ProgramJobRecord,
+    ) -> Result<(), Error> {
+        use sha2::{Digest, Sha256};
+        job.submission.validate()?;
+        let acceptance = self
+            .acceptance
+            .as_ref()
+            .ok_or_else(|| Error::Checkpoint("peer media is not accepted".into()))?;
+        if self.recipient.root_run_id != self.recipient.run_id
+            || self.recipient.run_id != job.submission.run_id
+            || self.recipient.thread_id != job.submission.thread_id
+            || self.recipient.agent != job.submission.snapshot.name()
+            || format!("{:x}", Sha256::digest(acceptance.composition.as_bytes()))
+                != job.submission.composition_digest
+        {
+            return Err(Error::Checkpoint(
+                "peer media recipient job identity changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inside_cut(&self, messages: &[crate::Message]) -> Result<bool, Error> {
+        let acceptance = self
+            .acceptance
+            .as_ref()
+            .ok_or_else(|| Error::Checkpoint("peer media is not accepted".into()))?;
+        let Some(view) = messages.get(acceptance.message_index) else {
+            return Ok(false);
+        };
+        Ok(crate::system::content_digest(view)? == acceptance.view_digest)
+    }
+
     pub(crate) fn recipient_hash(&self) -> Result<String, Error> {
         crate::system::content_digest(&self.recipient)
     }
@@ -416,6 +453,13 @@ impl PeerMediaRecord {
     }
 }
 
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct HistoricalPeerMedia {
+    pub record: PeerMediaRecord,
+    pub delivery: crate::mailbox::MailDelivery,
+    pub recipient_job: crate::runtime_contract::ProgramJobRecord,
+    pub inherited: bool,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
