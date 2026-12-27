@@ -170,16 +170,20 @@ impl JobMediaReadCatalog for SqliteStore {
             active_reader(tx, &lease, request.reader_run_id())?;
             let reader = source_job(tx, request.reader_run_id())?;
             if let Some(address) = request.child_address() {
-                crate::mailbox::verify_active_media_child(tx, &lease, address)?;
+                crate::mailbox::verify_active_media_recipient(tx, &lease, address)?;
                 let stage = source_stage(tx, request.reference().id())?;
-                let crate::media::MediaSourceOrigin::Mailbox(origin) = stage.ticket().origin()
-                else {
-                    return Err(db_error("attached recipient cannot read another producer"));
+                let grant = match stage.ticket().origin() {
+                    crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                        let delivery = crate::mailbox::media_delivery(tx, origin)?;
+                        MediaReadGrant::authorize_child_mailbox(
+                            &lease, &reader, &stage, &delivery, &request,
+                        )?
+                    }
+                    crate::media::MediaSourceOrigin::Tool(_) => MediaReadGrant::authorize_tool(
+                        &lease, &reader, &reader, &stage, &request, false,
+                    )?,
+                    _ => return Err(db_error("attached recipient cannot read another producer")),
                 };
-                let delivery = crate::mailbox::media_delivery(tx, origin)?;
-                let grant = MediaReadGrant::authorize_child_mailbox(
-                    &lease, &reader, &stage, &delivery, &request,
-                )?;
                 let admission = admit(tx, grant)?;
                 check_lease(tx, &lease, clock.now_ms())?;
                 return Ok(admission);
@@ -208,6 +212,9 @@ impl JobMediaReadCatalog for SqliteStore {
                         &lease, &reader, &source, &stage, &delivery, &request, inherited,
                     )?
                 }
+                crate::media::MediaSourceOrigin::Tool(_) => MediaReadGrant::authorize_tool(
+                    &lease, &reader, &source, &stage, &request, inherited,
+                )?,
             };
             let admission = admit(tx, grant)?;
             check_lease(tx, &lease, clock.now_ms())?;

@@ -107,6 +107,101 @@ pub(crate) fn publish_media_sources(
     Ok(())
 }
 
+fn recipient_composition(
+    tx: &Transaction<'_>,
+    address: &crate::mailbox::InputAddress,
+    key: &str,
+) -> Result<String, Error> {
+    let composition = if address.run_id == address.root_run_id {
+        let payload: String = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_runs WHERE id=?1",
+                [&address.root_run_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let root: crate::history::ExecutionRecord =
+            serde_json::from_str(&payload).map_err(db_error)?;
+        if root.run_id != address.run_id
+            || root.thread_id != address.thread_id
+            || root.snapshot.name() != address.agent
+        {
+            return Err(db_error("media recipient root identity changed"));
+        }
+        root.composition
+    } else {
+        let child_key =
+            serde_json::to_string(&(&address.root_run_id, &address.run_id)).map_err(db_error)?;
+        let payload: String = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_children WHERE key=?1 AND mode='attached'",
+                [&child_key],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let child: crate::history::ChildRunRecord =
+            serde_json::from_str(&payload).map_err(db_error)?;
+        if child.root_run_id != address.root_run_id
+            || child.run_id != address.run_id
+            || child.thread_id != address.thread_id
+            || child.agent_name != address.agent
+            || child.checkpoint_key.as_deref() != Some(key)
+            || child.status != "running"
+        {
+            return Err(db_error("media recipient child identity changed"));
+        }
+        child.composition
+    };
+    Ok(composition)
+}
+
+pub(crate) fn publish_tool_media(
+    tx: &Transaction<'_>,
+    lease: &crate::lease::Lease,
+    key: &str,
+    expected: Option<i64>,
+    checkpoint: &crate::Checkpoint,
+    commit: &crate::media::ToolMediaCommit,
+) -> Result<(), Error> {
+    crate::mailbox::verify_active_media_recipient(tx, lease, commit.address())?;
+    let composition = recipient_composition(tx, commit.address(), key)?;
+    let (revision, payload): (i64, String) = tx
+        .query_row(
+            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?
+        .ok_or_else(|| db_error("tool media previous checkpoint missing"))?;
+    let previous = crate::durable::decode_checkpoint_payload(tx, key, &payload)?;
+    if Some(revision) != expected
+        || i64::try_from(previous.revision).ok() != Some(revision)
+        || previous.composition != composition
+    {
+        return Err(db_error("tool media previous checkpoint identity changed"));
+    }
+    let (references, proof) = commit.verify(key, &previous, checkpoint)?;
+    for (origin, reference) in references {
+        let stage = crate::durable::media_read::source_stage(tx, reference.id())?;
+        let confirmed =
+            stage
+                .clone()
+                .confirm_tool(lease.authority(), &origin, &reference, &proof)?;
+        if confirmed != stage {
+            let changed=tx.execute(
+                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
+                params![stage.ticket().incarnation().as_str(),crate::system::content_digest(&confirmed)?,
+                    serde_json::to_string(&confirmed).map_err(db_error)?,crate::system::content_digest(&stage)?],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err(db_error("tool media publication changed concurrently"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Commit the immutable acceptance proof in the very same transaction as
 /// the native Delivered acknowledgement; replay never creates a new proof.
 pub(crate) fn confirm_mailbox_media(
@@ -123,44 +218,7 @@ pub(crate) fn confirm_mailbox_media(
     } else {
         let address = &delivery.envelope.address;
         let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
-        let composition =
-            if address.run_id == address.root_run_id {
-                let payload: String = tx
-                    .query_row(
-                        "SELECT payload FROM agent_runtime_runs WHERE id=?1",
-                        [&address.root_run_id],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_error)?;
-                let root: crate::history::ExecutionRecord =
-                    serde_json::from_str(&payload).map_err(db_error)?;
-                if root.run_id != address.run_id
-                    || root.thread_id != address.thread_id
-                    || root.snapshot.name() != address.agent
-                {
-                    return Err(db_error("mailbox media root identity changed"));
-                }
-                root.composition
-            } else {
-                let child_key = serde_json::to_string(&(&address.root_run_id, &address.run_id))
-                    .map_err(db_error)?;
-                let payload: String = tx.query_row(
-                "SELECT payload FROM agent_runtime_children WHERE key=?1 AND mode='attached'",
-                [&child_key], |row| row.get(0),
-            ).map_err(db_error)?;
-                let child: crate::history::ChildRunRecord =
-                    serde_json::from_str(&payload).map_err(db_error)?;
-                if child.root_run_id != address.root_run_id
-                    || child.run_id != address.run_id
-                    || child.thread_id != address.thread_id
-                    || child.agent_name != address.agent
-                    || child.checkpoint_key.as_deref() != Some(key.as_str())
-                    || child.status != "running"
-                {
-                    return Err(db_error("mailbox media child identity changed"));
-                }
-                child.composition
-            };
+        let composition = recipient_composition(tx, address, &key)?;
         let (revision, payload): (u64, String) = tx
             .query_row(
                 "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",

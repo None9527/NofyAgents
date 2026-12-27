@@ -16,6 +16,15 @@ pub(crate) trait OriginalMediaReader: Send + Sync {
         address: crate::mailbox::InputAddress,
         checkpoint: Option<&crate::Checkpoint>,
     ) -> Result<Arc<dyn OriginalMediaReader>, Error>;
+    fn address(&self) -> crate::mailbox::InputAddress;
+    fn tool_media_writable(&self) -> bool;
+    async fn stage_tool(
+        &self,
+        origin: super::ToolMediaOrigin,
+        mime: String,
+        source: super::MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<MediaReference, Error>;
     async fn read(
         &self,
         reference: &MediaReference,
@@ -79,6 +88,41 @@ pub(crate) fn admit_committed_model_media(
     reference: &MediaReference,
 ) -> Result<(), Error> {
     source(context)?.reader.admit_committed(reference)
+}
+
+/// Mint the private writer scope only for the actual runtime-admitted
+/// invocation. A provider/tool argument cannot supply this extension.
+pub(crate) fn bind_tool_media(
+    run: &RunContext,
+    tools: &mut nofy_tool::runtime::ToolCallContext,
+    call: &crate::ToolCall,
+    operation_id: &str,
+    revision: &str,
+    fingerprint: &str,
+) -> Result<(), Error> {
+    tools.extensions.remove::<super::ToolMediaScope>();
+    let Some(binding) = run.capabilities.get::<OriginalMediaBinding>() else {
+        return Ok(());
+    };
+    if binding.run_id != run.run_id
+        || binding.thread_id != run.thread_id
+        || tools
+            .get::<crate::context::ToolInvocationState>()
+            .is_none_or(|view| view.state().in_flight.as_ref() != Some(call))
+    {
+        // A controller, hook, or unrelated primitive cannot reuse a parent
+        // model tool's producer capability.
+        return Ok(());
+    }
+    tools.insert(super::ToolMediaScope {
+        address: binding.reader.address(),
+        call: call.clone(),
+        operation_id: operation_id.into(),
+        revision: revision.into(),
+        fingerprint: fingerprint.into(),
+        reader: binding.reader.clone(),
+    });
+    Ok(())
 }
 
 /// Trusted model adapters use this pure validation before reserving a request.
@@ -159,29 +203,39 @@ pub fn has_media_references(request: &ModelRequest) -> bool {
     })
 }
 
+pub(crate) fn message_media_references(message: &Message) -> Result<Vec<MediaReference>, Error> {
+    let mut refs = Vec::new();
+    match message {
+        Message::UserParts { content } => {
+            for part in content {
+                if let InputPart::Media { reference } = part {
+                    reference.validate()?;
+                    refs.push(reference.clone());
+                }
+            }
+        }
+        Message::Tool {
+            content,
+            is_error: false,
+            ..
+        } => {
+            for block in tool_model_blocks(content)
+                .into_iter()
+                .flatten()
+                .filter(|block| is_media_block(block))
+            {
+                refs.push(media_block_reference(block)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(refs)
+}
+
 pub fn model_media_references(request: &ModelRequest) -> Result<Vec<MediaReference>, Error> {
     let mut refs = Vec::new();
     for message in &request.messages {
-        match message {
-            Message::UserParts { content } => {
-                for part in content {
-                    if let InputPart::Media { reference } = part {
-                        reference.validate()?;
-                        refs.push(reference.clone());
-                    }
-                }
-            }
-            Message::Tool { content, .. } => {
-                for block in tool_model_blocks(content)
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| is_media_block(block))
-                {
-                    refs.push(media_block_reference(block)?);
-                }
-            }
-            _ => {}
-        }
+        refs.extend(message_media_references(message)?);
     }
     Ok(refs)
 }

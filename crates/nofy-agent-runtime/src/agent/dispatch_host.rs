@@ -18,6 +18,12 @@ fn negative_input_key(
 
 impl AgentHost<'_> {
     pub(super) async fn commit(&mut self) -> Result<(), Error> {
+        self.commit_with_media(None).await
+    }
+    async fn commit_with_media(
+        &mut self,
+        media: Option<crate::media::ToolMediaCommit>,
+    ) -> Result<(), Error> {
         crate::events::flush_event_sink(&self.context).await?;
         if let Some(store) = &self.agent.checkpoint {
             let next = self
@@ -25,19 +31,24 @@ impl AgentHost<'_> {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| Error::Checkpoint("checkpoint revision exhausted".into()))?;
-            store
-                .save(
-                    &self.key,
-                    self.revision,
-                    Checkpoint {
-                        version: 1,
-                        revision: next,
-                        composition: self.agent.composition.clone(),
-                        state: self.state.clone(),
-                    },
-                )
-                .await?;
+            let checkpoint = Checkpoint {
+                version: 1,
+                revision: next,
+                composition: self.agent.composition.clone(),
+                state: self.state.clone(),
+            };
+            if let Some(media) = media {
+                store
+                    .save_tool_media(&self.key, self.revision, checkpoint, media)
+                    .await?;
+            } else {
+                store.save(&self.key, self.revision, checkpoint).await?;
+            }
             self.revision = Some(next);
+        } else if media.is_some() {
+            return Err(Error::Checkpoint(
+                "tool media needs native checkpoint commit".into(),
+            ));
         }
         Ok(())
     }
@@ -287,7 +298,7 @@ impl AgentHost<'_> {
         }
         let completed_call = call.clone();
         let operation = crate::tools::operation_key(&self.state, &self.context, &call)?;
-        let result = crate::governance::dispatch_tool(
+        let mut result = crate::governance::dispatch_tool(
             dispatch.as_ref(),
             &call,
             ctx,
@@ -332,12 +343,24 @@ impl AgentHost<'_> {
         {
             return Err(Error::Tool(format!("resumable dispatcher failed: {error}")));
         }
+        let has_media = result.as_ref().is_ok_and(|output| {
+            output
+                .model_output
+                .iter()
+                .any(|block| matches!(block, nofy_tool::runtime::ContentBlock::Media { .. }))
+        });
+        if has_media && let Ok(output) = &mut result {
+            // A media response needs model interpretation; a direct-result
+            // proof of business JSON cannot bypass its original bytes.
+            output.direct_result_proof = None;
+        }
         // Compute an eligible direct result from the verified typed terminal
         // receipt, never from arbitrary content or an output-supplied flag.
         // Commit it atomically with paired tool history and cleared in-flight
         // state. If the process vanished before this boundary, the normal
         // governed receipt/reconciliation path remains the authority.
-        let direct = if let Some(intent) = self.state.direct_result_intent.as_ref()
+        let direct = if !has_media
+            && let Some(intent) = self.state.direct_result_intent.as_ref()
             && intent.call == call
             && self.state.pending_tools.len() == 1
             && self.state.input_progress.command.is_none()
@@ -417,11 +440,35 @@ impl AgentHost<'_> {
                 true,
             ),
         };
-        self.state.messages.push(Message::Tool {
+        let message = Message::Tool {
             call_id: call.id.clone(),
             content: content.clone(),
             is_error,
-        });
+        };
+        let media = if has_media {
+            let fingerprint = crate::governance::primitive_fingerprint(
+                dispatch.as_ref(),
+                &call,
+                &self.state.tool_revision,
+            )?;
+            Some(
+                crate::media::ToolMediaCommit::prepare(
+                    &self.context,
+                    &self.agent.name,
+                    &call,
+                    &operation,
+                    &self.state.tool_revision,
+                    &fingerprint,
+                    &message,
+                )?
+                .ok_or_else(|| {
+                    Error::Checkpoint("typed tool media terminal proof missing".into())
+                })?,
+            )
+        } else {
+            None
+        };
+        self.state.messages.push(message);
         if crate::task_evidence::enabled(&self.context)
             && self
                 .agent
@@ -470,7 +517,19 @@ impl AgentHost<'_> {
             Some(self.state.messages.len() - 1),
         )?;
         crate::mailbox::finish_user_command(&mut self.state, &call.id, is_error)?;
-        self.commit().await?;
+        self.commit_with_media(media).await?;
+        if has_media {
+            for block in crate::media::tool_model_blocks(&content)
+                .into_iter()
+                .flatten()
+                .filter(|b| crate::media::is_media_block(b))
+            {
+                crate::media::admit_committed_model_media(
+                    &self.context,
+                    &crate::media::media_block_reference(block)?,
+                )?;
+            }
+        }
         self.emit(RunEvent::ToolCompleted {
             call_id: call.id,
             result: content,

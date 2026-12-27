@@ -886,10 +886,17 @@ impl NetworkRuntimeCore {
         expected: Option<u64>,
         cp: Checkpoint,
         proof: Option<&Lease>,
+        media: Option<crate::media::ToolMediaCommit>,
     ) -> Result<(), Error> {
         let mut tx = self.begin().await?;
         if let Some(proof) = proof {
             self.check_lease(&mut tx, proof).await?;
+        }
+        if let Some(media) = &media {
+            let proof =
+                proof.ok_or_else(|| invalid("tool media requires fenced checkpoint writer"))?;
+            self.publish_tool_media(&mut tx, proof, key, expected, &cp, media)
+                .await?;
         }
         self.save_checkpoint(&mut tx, key, expected, cp).await?;
         if let Some(proof) = proof {
@@ -908,7 +915,7 @@ impl Checkpointer for NetworkRuntimeCore {
         self.load_bound(key, None).await
     }
     async fn save(&self, key: &str, expected: Option<u64>, cp: Checkpoint) -> Result<(), Error> {
-        self.save_bound(key, expected, cp, None).await
+        self.save_bound(key, expected, cp, None, None).await
     }
 }
 #[async_trait::async_trait]
@@ -924,7 +931,18 @@ impl Checkpointer for NetworkFencedState {
     }
     async fn save(&self, key: &str, expected: Option<u64>, cp: Checkpoint) -> Result<(), Error> {
         self.core
-            .save_bound(key, expected, cp, Some(&self.proof))
+            .save_bound(key, expected, cp, Some(&self.proof), None)
+            .await
+    }
+    async fn save_tool_media(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+        commit: crate::media::ToolMediaCommit,
+    ) -> Result<(), Error> {
+        self.core
+            .save_bound(key, expected, cp, Some(&self.proof), Some(commit))
             .await
     }
 }

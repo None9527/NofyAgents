@@ -58,6 +58,38 @@ impl MailboxMediaOrigin {
     }
 }
 
+/// Exact trusted tool dispatch and model-facing output block position.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolMediaOrigin {
+    pub address: crate::mailbox::InputAddress,
+    pub operation_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub tool_revision: String,
+    pub dispatch_fingerprint: String,
+    pub block_index: u64,
+}
+
+impl ToolMediaOrigin {
+    fn validate(&self) -> Result<(), Error> {
+        self.address.key()?;
+        if [
+            &self.operation_id,
+            &self.call_id,
+            &self.tool_name,
+            &self.tool_revision,
+        ]
+        .into_iter()
+        .any(|id| id.trim().is_empty())
+            || !super::canonical_digest(&self.dispatch_fingerprint)
+        {
+            return Err(conflict("invalid tool media operation identity"));
+        }
+        Ok(())
+    }
+}
+
 /// A single source algebra for the immutable physical catalog. The legacy
 /// job variant remains the same untagged JSON object, including field order,
 /// to preserve existing serialized tickets and receipt digests. The mailbox
@@ -67,6 +99,7 @@ impl MailboxMediaOrigin {
 pub enum MediaSourceOrigin {
     Job(JobMediaOrigin),
     Mailbox(MailboxMediaOrigin),
+    Tool(ToolMediaOrigin),
 }
 
 impl MediaSourceOrigin {
@@ -74,24 +107,29 @@ impl MediaSourceOrigin {
         match self {
             Self::Job(origin) => &origin.run_id,
             Self::Mailbox(origin) => &origin.address.root_run_id,
+            Self::Tool(origin) => &origin.address.root_run_id,
         }
     }
     pub fn thread_id(&self) -> &str {
         match self {
             Self::Job(origin) => &origin.thread_id,
             Self::Mailbox(origin) => &origin.address.thread_id,
+            Self::Tool(origin) => &origin.address.thread_id,
         }
     }
     pub fn job(&self) -> Result<&JobMediaOrigin, Error> {
         match self {
             Self::Job(origin) => Ok(origin),
-            Self::Mailbox(_) => Err(conflict("media origin is not an initial job attachment")),
+            Self::Mailbox(_) | Self::Tool(_) => {
+                Err(conflict("media origin is not an initial job attachment"))
+            }
         }
     }
     pub(super) fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Job(origin) => origin.validate(),
             Self::Mailbox(origin) => origin.validate(),
+            Self::Tool(origin) => origin.validate(),
         }
     }
 }
@@ -104,6 +142,12 @@ impl From<JobMediaOrigin> for MediaSourceOrigin {
 impl From<MailboxMediaOrigin> for MediaSourceOrigin {
     fn from(origin: MailboxMediaOrigin) -> Self {
         Self::Mailbox(origin)
+    }
+}
+
+impl From<ToolMediaOrigin> for MediaSourceOrigin {
+    fn from(origin: ToolMediaOrigin) -> Self {
+        Self::Tool(origin)
     }
 }
 
@@ -376,11 +420,28 @@ pub(crate) fn verify_mailbox_media_view(
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ToolMediaAcceptance {
+    pub checkpoint_revision: u64,
+    pub result_digest: String,
+}
+impl ToolMediaAcceptance {
+    fn validate(&self) -> Result<(), Error> {
+        if self.checkpoint_revision == 0 || !super::canonical_digest(&self.result_digest) {
+            return Err(conflict("invalid tool media acceptance receipt"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MediaStage {
     ticket: MediaStageTicket,
     state: MediaStageState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mailbox_acceptance: Option<MailboxMediaAcceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_acceptance: Option<ToolMediaAcceptance>,
 }
 
 impl MediaStage {
@@ -473,6 +534,32 @@ impl MediaStage {
         self.mailbox_acceptance.as_ref()
     }
 
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn confirm_tool(
+        mut self,
+        authority: &str,
+        origin: &MediaSourceOrigin,
+        reference: &MediaReference,
+        proof: &ToolMediaAcceptance,
+    ) -> Result<Self, Error> {
+        proof.validate()?;
+        self = self.publish_source(authority, origin, reference, true)?;
+        if self
+            .tool_acceptance
+            .as_ref()
+            .is_some_and(|existing| existing != proof)
+        {
+            return Err(conflict("tool media terminal receipt changed"));
+        }
+        self.tool_acceptance = Some(proof.clone());
+        self.validate_for(&self.ticket)?;
+        Ok(self)
+    }
+
+    pub(crate) fn tool_acceptance(&self) -> Option<&ToolMediaAcceptance> {
+        self.tool_acceptance.as_ref()
+    }
+
     pub fn validate_for(&self, ticket: &MediaStageTicket) -> Result<(), Error> {
         ticket.validate()?;
         if &self.ticket != ticket {
@@ -486,6 +573,14 @@ impl MediaStage {
                 return Err(conflict(
                     "mailbox acceptance is inconsistent with source state",
                 ));
+            }
+        }
+        if let Some(proof) = &self.tool_acceptance {
+            proof.validate()?;
+            if !matches!(self.ticket.origin(), MediaSourceOrigin::Tool(_))
+                || !matches!(self.state, MediaStageState::Reachable { .. })
+            {
+                return Err(conflict("tool acceptance inconsistent with source state"));
             }
         }
         if let MediaStageState::Verified { blob }
@@ -586,6 +681,7 @@ impl MediaStageCommand {
                     ticket: ticket.clone(),
                     state: MediaStageState::Reserved,
                     mailbox_acceptance: None,
+                    tool_acceptance: None,
                 }),
                 _ => Err(conflict("original reservation missing")),
             };
@@ -625,6 +721,31 @@ impl MediaStageCommand {
         }
         Ok(current)
     }
+}
+
+/// One byte-ingest lifecycle for Host inputs and trusted tool producers.
+pub async fn stage_original_bytes(
+    catalog: &dyn MediaStageCatalog,
+    backend: &dyn super::MediaBlobStore,
+    ticket: &MediaStageTicket,
+    source: super::MediaByteStream,
+    max_bytes: Option<u64>,
+) -> Result<MediaReference, Error> {
+    let reserved = catalog
+        .mutate_media_stage(ticket, MediaStageCommand::Reserve)
+        .await?;
+    reserved.validate_for(ticket)?;
+    if reserved.state() != &MediaStageState::Reserved {
+        return Err(conflict("fresh original is not reserved"));
+    }
+    let blob = backend
+        .ingest(ticket.incarnation(), source, max_bytes)
+        .await?;
+    let verified = catalog
+        .mutate_media_stage(ticket, MediaStageCommand::Verify(blob))
+        .await?;
+    verified.validate_for(ticket)?;
+    verified.reference()
 }
 
 /// Optional durable staging capability of a RuntimeAuthority. No model tool

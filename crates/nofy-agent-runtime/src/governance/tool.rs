@@ -263,6 +263,14 @@ where
     } else {
         None
     };
+    crate::media::bind_tool_media(
+        &run,
+        &mut context,
+        call,
+        operation_id,
+        revision,
+        &fingerprint,
+    )?;
     let execute = async {
         let mut stream = dispatch.call(id, call.arguments.clone(), context).await;
         while let Some(item) = stream.next().await {

@@ -7,8 +7,7 @@ use nofy_agent_runtime::{
     lease::LeaseAuthority,
     media::{
         JobMediaOrigin, LocalMediaBlobStore, MailboxMediaOrigin, MediaBlobStore, MediaByteStream,
-        MediaReference, MediaSourceOrigin, MediaStageCommand, MediaStageState, MediaStageTicket,
-        MediaStoreResolver,
+        MediaReference, MediaSourceOrigin, MediaStageTicket, MediaStoreResolver,
     },
     runtime_contract::RuntimeAuthorityPort,
 };
@@ -37,6 +36,9 @@ impl MediaStoreResolver for ManagedMediaIngress {
             ));
         }
         Ok(self.store.clone())
+    }
+    fn writable_store(&self) -> Option<(String, Arc<dyn MediaBlobStore>)> {
+        Some((self.identity.clone(), self.store.clone()))
     }
 }
 
@@ -106,23 +108,13 @@ impl KernelHost {
             origin,
             declared_mime,
         )?;
-        let reserved = catalog
-            .mutate_media_stage(&ticket, MediaStageCommand::Reserve)
-            .await?;
-        reserved.validate_for(&ticket)?;
-        if reserved.state() != &MediaStageState::Reserved {
-            return Err(HostError::Unavailable(
-                "fresh media stage is not reserved".into(),
-            ));
-        }
-        let blob = ingress
-            .store
-            .ingest(ticket.incarnation(), source, max_bytes)
-            .await?;
-        let verified = catalog
-            .mutate_media_stage(&ticket, MediaStageCommand::Verify(blob))
-            .await?;
-        verified.validate_for(&ticket)?;
-        Ok(verified.reference()?)
+        Ok(nofy_agent_runtime::media::stage_original_bytes(
+            catalog,
+            ingress.store.as_ref(),
+            &ticket,
+            source,
+            max_bytes,
+        )
+        .await?)
     }
 }

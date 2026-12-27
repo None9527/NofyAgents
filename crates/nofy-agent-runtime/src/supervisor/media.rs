@@ -17,6 +17,7 @@ struct BoundOriginalReader<A: RuntimeAuthority> {
     historical: RwLock<BTreeMap<String, MediaReference>>,
     run_id: String,
     thread_id: String,
+    agent: String,
     child_address: Option<crate::mailbox::InputAddress>,
 }
 impl<A: RuntimeAuthority> BoundOriginalReader<A> {
@@ -94,8 +95,53 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
             historical: RwLock::new(historical),
             run_id: address.run_id.clone(),
             thread_id: address.thread_id.clone(),
+            agent: address.agent.clone(),
             child_address: Some(address),
         }))
+    }
+
+    fn address(&self) -> crate::mailbox::InputAddress {
+        self.child_address
+            .clone()
+            .unwrap_or_else(|| crate::mailbox::InputAddress {
+                root_run_id: self.run_id.clone(),
+                run_id: self.run_id.clone(),
+                thread_id: self.thread_id.clone(),
+                agent: self.agent.clone(),
+            })
+    }
+
+    fn tool_media_writable(&self) -> bool {
+        self.store.media_catalog().is_some() && self.resolver.writable_store().is_some()
+    }
+
+    async fn stage_tool(
+        &self,
+        origin: crate::media::ToolMediaOrigin,
+        mime: String,
+        source: crate::media::MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<MediaReference, Error> {
+        if origin.address != self.address() {
+            return Err(Error::Checkpoint(
+                "tool media writer recipient changed".into(),
+            ));
+        }
+        let catalog = self
+            .store
+            .media_catalog()
+            .ok_or_else(|| Error::Composition("runtime has no media stage catalog".into()))?;
+        let (identity, backend) = self.resolver.writable_store().ok_or_else(|| {
+            Error::Composition("no writable original-media store installed".into())
+        })?;
+        let ticket = crate::media::MediaStageTicket::fresh_source(
+            self.lease.authority().into(),
+            identity,
+            origin.into(),
+            mime,
+        )?;
+        crate::media::stage_original_bytes(catalog, backend.as_ref(), &ticket, source, max_bytes)
+            .await
     }
 
     async fn read(
@@ -163,24 +209,20 @@ fn retained_media(
             .iter()
             .chain(cp.state.input_progress.capture.values())
     }) {
-        if let crate::Message::UserParts { content } = message {
-            for part in content {
-                if let crate::InputPart::Media { reference } = part {
-                    if let Some((_, current)) = sources.get(reference.id()) {
-                        if current != reference {
-                            return Err(Error::Checkpoint(
-                                "retained media conflicts with admitted source".into(),
-                            ));
-                        }
-                    } else if historical
-                        .insert(reference.id().to_owned(), reference.clone())
-                        .is_some_and(|old| old != *reference)
-                    {
-                        return Err(Error::Checkpoint(
-                            "conflicting retained media source".into(),
-                        ));
-                    }
+        for reference in crate::media::message_media_references(message)? {
+            if let Some((_, current)) = sources.get(reference.id()) {
+                if current != &reference {
+                    return Err(Error::Checkpoint(
+                        "retained media conflicts with admitted source".into(),
+                    ));
                 }
+            } else if historical
+                .insert(reference.id().to_owned(), reference.clone())
+                .is_some_and(|old| old != reference)
+            {
+                return Err(Error::Checkpoint(
+                    "conflicting retained media source".into(),
+                ));
             }
         }
     }
@@ -245,6 +287,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 historical: RwLock::new(historical),
                 run_id: submission.run_id.clone(),
                 thread_id: submission.thread_id.clone(),
+                agent: submission.snapshot.name().to_owned(),
                 child_address: None,
             }),
         });

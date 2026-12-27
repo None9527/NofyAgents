@@ -221,7 +221,7 @@ impl MediaReadRecord {
         if !super::canonical_digest(&self.job_digest)
             || match &self.request.origin {
                 MediaSourceOrigin::Job(_) => self.source_receipt_digest.is_some(),
-                MediaSourceOrigin::Mailbox(_) => self
+                MediaSourceOrigin::Mailbox(_) | MediaSourceOrigin::Tool(_) => self
                     .source_receipt_digest
                     .as_ref()
                     .is_none_or(|s| !super::canonical_digest(s)),
@@ -533,6 +533,68 @@ impl MediaReadGrant {
         )
     }
 
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn authorize_tool(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &HistoricalMediaReadRequest,
+        inherited: bool,
+    ) -> Result<Self, Error> {
+        request.validate()?;
+        let same_run = source.submission.run_id == reader.submission.run_id;
+        let child = request.child_address();
+        if reader.status != JobStatus::Running
+            || reader.submission.run_id != request.reader_run_id
+            || reader.submission.thread_key() != lease.key()
+            || if child.is_some() {
+                !same_run || inherited || source.status != JobStatus::Running
+            } else {
+                reader.submission.thread_id != request.thread_id
+                    || if same_run {
+                        inherited || source.status != JobStatus::Running
+                    } else {
+                        source.status != JobStatus::Closed
+                            || if inherited {
+                                source.submission.thread_key() == reader.submission.thread_key()
+                            } else {
+                                source.sequence >= reader.sequence
+                                    || source.submission.thread_key()
+                                        != reader.submission.thread_key()
+                            }
+                    }
+            }
+        {
+            return Err(invalid("tool media is outside the active reader lineage"));
+        }
+        let (blob, receipt_digest) = verify_published_tool_source_inner(
+            lease.authority(),
+            source,
+            stage,
+            request.reference(),
+            child,
+        )?;
+        Self::from_verified_source(
+            lease,
+            source,
+            stage,
+            MediaReadRequest {
+                id: request.id.clone(),
+                origin: stage.ticket().origin().clone(),
+                reference: request.reference.clone(),
+                start: request.start,
+                end: request.end,
+            },
+            (!same_run).then(|| HistoricalReader {
+                run_id: reader.submission.run_id.clone(),
+                job_digest: reader.digest.clone(),
+            }),
+            Some(receipt_digest),
+            blob,
+        )
+    }
+
     pub fn verify_replay(&self, prior: &MediaReadRecord) -> Result<(), Error> {
         prior.validate()?;
         if prior != &self.record || prior.released {
@@ -636,6 +698,53 @@ fn verify_published_mailbox_source_inner<'a>(
     Ok((blob, crate::system::content_digest(proof)?))
 }
 
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn verify_published_tool_source<'a>(
+    authority: &str,
+    job: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    reference: &MediaReference,
+) -> Result<(&'a MediaBlob, String), Error> {
+    verify_published_tool_source_inner(authority, job, stage, reference, None)
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+fn verify_published_tool_source_inner<'a>(
+    authority: &str,
+    job: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    reference: &MediaReference,
+    child: Option<&crate::mailbox::InputAddress>,
+) -> Result<(&'a MediaBlob, String), Error> {
+    stage.validate_for(stage.ticket())?;
+    job.submission.validate()?;
+    let MediaSourceOrigin::Tool(origin) = stage.ticket().origin() else {
+        return Err(invalid("not a tool original source"));
+    };
+    let proof = stage
+        .tool_acceptance()
+        .ok_or_else(|| invalid("tool original has no committed terminal proof"))?;
+    if origin.address.root_run_id != job.submission.run_id
+        || if let Some(child) = child {
+            &origin.address != child || child.run_id == child.root_run_id
+        } else {
+            origin.address.run_id != job.submission.run_id
+                || origin.address.thread_id != job.submission.thread_id
+                || origin.address.agent != job.submission.snapshot.name()
+        }
+        || stage.ticket().authority() != authority
+        || &stage.reference()? != reference
+    {
+        return Err(invalid(
+            "tool media origin does not match admitted recipient",
+        ));
+    }
+    let MediaStageState::Reachable { blob } = stage.state() else {
+        return Err(invalid("tool original not published"));
+    };
+    Ok((blob, crate::system::content_digest(proof)?))
+}
+
 /// An exact acquisition replay observes the existing hold without minting a
 /// second physical reader. A caller that lost the original grant must allocate
 /// a fresh reader ID; the old hold remains pinned until positively retired.
@@ -684,6 +793,11 @@ pub trait JobMediaReadCatalog: Send + Sync {
 /// Returning a backend is not a read permission.
 pub trait MediaStoreResolver: Send + Sync {
     fn resolve(&self, identity: &str) -> Result<std::sync::Arc<dyn super::MediaBlobStore>, Error>;
+    /// An explicit writable original-store binding, not inferred from a
+    /// read resolver. SDKs may remain read-only by leaving this absent.
+    fn writable_store(&self) -> Option<(String, std::sync::Arc<dyn super::MediaBlobStore>)> {
+        None
+    }
 }
 
 /// Transient original-byte materialization for native wire encoders. Only a

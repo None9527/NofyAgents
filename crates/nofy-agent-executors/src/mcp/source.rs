@@ -273,7 +273,8 @@ impl ToolDispatch for Dispatch {
                 )
                 .with_details(value));
             }
-            Ok(TypedToolOutput::from_value(id, value))
+            let output = TypedToolOutput::from_value(id, value);
+            materialize_mcp_originals(output, &context, self.config.max_output_bytes as u64).await
         };
         let result = tokio::select! { biased;
             _ = cancel.cancelled() => Err(crate::tool_error("cancelled", "MCP tool cancelled")),
@@ -282,6 +283,78 @@ impl ToolDispatch for Dispatch {
         nofy_tool::runtime::terminal_only(result)
     }
 }
+/// MCP's content array is an explicit protocol boundary. Replace only its
+/// validated image data fields with runtime originals; don't mutate arbitrary
+/// structuredContent/business JSON, and never send media bytes to compaction.
+async fn materialize_mcp_originals(
+    mut output: TypedToolOutput,
+    context: &ToolCallContext,
+    max_bytes: u64,
+) -> Result<TypedToolOutput, ToolError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use nofy_tool::runtime::ContentBlock;
+    if !nofy_agent_runtime::media::tool_media_available(context) {
+        return Ok(output);
+    }
+    let offset = usize::from(
+        output
+            .value
+            .get("structuredContent")
+            .is_some_and(|value| !value.is_null()),
+    );
+    let content = output
+        .value
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| protocol("MCP content missing after validation"))?;
+    for (index, item) in content.iter_mut().enumerate() {
+        if item.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let data = item
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| protocol("MCP image data missing"))?;
+        let mime = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .ok_or_else(|| protocol("MCP image MIME missing"))?
+            .to_owned();
+        let output_index = index + offset;
+        if !matches!(output.model_output.get(output_index),Some(ContentBlock::Image{mime_type,data:typed,..}) if mime_type==&mime && typed==data)
+        {
+            return Err(protocol("MCP image result block identity differs"));
+        }
+        let bytes = STANDARD
+            .decode(data)
+            .map_err(|_| protocol("invalid MCP image encoding"))?;
+        let reference = nofy_agent_runtime::media::stage_tool_media(
+            context,
+            output_index as u64,
+            mime,
+            Box::pin(futures::stream::once(async move { Ok(bytes) })),
+            Some(max_bytes),
+        )
+        .await
+        .map_err(|e| crate::tool_error("media_stage", e.to_string()))?;
+        let descriptor = reference.descriptor();
+        let object = item
+            .as_object_mut()
+            .ok_or_else(|| protocol("MCP image block is not an object"))?;
+        object.remove("data");
+        object.insert("type".into(), json!("media"));
+        object.insert(
+            "reference".into(),
+            serde_json::to_value(&descriptor)
+                .map_err(|_| protocol("media descriptor encoding failed"))?,
+        );
+        output.model_output[output_index] = ContentBlock::Media {
+            reference: descriptor,
+        };
+    }
+    Ok(output)
+}
+
 fn validate_result(value: &Value, schema: Option<&Value>) -> Result<(), ToolError> {
     let content = value
         .get("content")

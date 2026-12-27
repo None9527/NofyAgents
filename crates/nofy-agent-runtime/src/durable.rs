@@ -1020,6 +1020,7 @@ impl SqliteStore {
         expected: Option<u64>,
         checkpoint: Checkpoint,
         lease: Option<Lease>,
+        media: Option<crate::media::ToolMediaCommit>,
     ) -> Result<(), Error> {
         let next = expected
             .unwrap_or(0)
@@ -1036,8 +1037,12 @@ impl SqliteStore {
         let clock = self.clock.clone();
         self.transaction_scoped(lease.clone(), move |tx| {
             let now = clock.now_ms();
-            if let Some(lease) = lease {
-                check_lease(tx, &lease, now)?;
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, now)?;
+            }
+            if let Some(media) = &media {
+                let lease = lease.as_ref().ok_or_else(||db_error("tool media requires a fenced checkpoint writer"))?;
+                media_stage::publish_tool_media(tx,lease,&key,expected,&checkpoint,media)?;
             }
             let payload = encode_checkpoint_payload(tx, &key, checkpoint)?;
             const UPDATE_CHECKPOINT: &str = "UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4";
@@ -1172,7 +1177,8 @@ impl Checkpointer for SqliteStore {
         expected: Option<u64>,
         checkpoint: Checkpoint,
     ) -> Result<(), Error> {
-        self.save_guarded(key, expected, checkpoint, None).await
+        self.save_guarded(key, expected, checkpoint, None, None)
+            .await
     }
 }
 #[async_trait::async_trait]
@@ -1193,7 +1199,24 @@ impl Checkpointer for GuardedCheckpointer {
         checkpoint: Checkpoint,
     ) -> Result<(), Error> {
         self.store
-            .save_guarded(key, expected, checkpoint, Some(self.lease.clone()))
+            .save_guarded(key, expected, checkpoint, Some(self.lease.clone()), None)
+            .await
+    }
+    async fn save_tool_media(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        checkpoint: Checkpoint,
+        commit: crate::media::ToolMediaCommit,
+    ) -> Result<(), Error> {
+        self.store
+            .save_guarded(
+                key,
+                expected,
+                checkpoint,
+                Some(self.lease.clone()),
+                Some(commit),
+            )
             .await
     }
 }

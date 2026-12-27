@@ -188,20 +188,17 @@ pub trait SessionLifecycle: LeaseAuthority {
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn branch_media_references(
     messages: &[Message],
-) -> Result<Vec<&crate::media::MediaReference>, Error> {
+) -> Result<Vec<crate::media::MediaReference>, Error> {
     let mut references = std::collections::BTreeMap::new();
     for message in messages {
-        if let Message::UserParts { content } = message {
-            for part in content {
-                if let crate::InputPart::Media { reference } = part
-                    && references
-                        .insert(reference.id(), reference)
-                        .is_some_and(|old| old != reference)
-                {
-                    return Err(Error::Checkpoint(
-                        "conflicting media references in fork history".into(),
-                    ));
-                }
+        for reference in crate::media::message_media_references(message)? {
+            if references
+                .insert(reference.id().to_owned(), reference.clone())
+                .is_some_and(|old| old != reference)
+            {
+                return Err(Error::Checkpoint(
+                    "conflicting media references in fork history".into(),
+                ));
             }
         }
     }
@@ -218,7 +215,7 @@ pub(crate) fn verify_branch_media_prefix(
     source: &crate::history::ExecutionRecord,
     reference: &crate::media::MediaReference,
 ) -> Result<(), Error> {
-    use crate::{Checkpoint, InputPart, RunState, system::content_digest};
+    use crate::{Checkpoint, RunState, system::content_digest};
     let invalid = || Error::Checkpoint("media is not in the exact committed branch prefix".into());
     let branch = target.branch.as_ref().ok_or_else(invalid)?;
     let prep = operation.prepared.as_ref().ok_or_else(invalid)?;
@@ -262,11 +259,17 @@ pub(crate) fn verify_branch_media_prefix(
     }
     let copied = branch_history(source, seed.source.through_message)?;
     if copied != seed.messages
-        || !copied.iter().any(|message| matches!(message, Message::UserParts { content } if
-            content.iter().any(|part| matches!(part, InputPart::Media { reference: exact } if exact == reference))))
+        || !branch_media_references(&copied)?
+            .iter()
+            .any(|exact| exact == reference)
         || content_digest(&Checkpoint {
-            version: 1, revision: 0, composition: seed.composition.clone(),
-            state: RunState { messages: copied, ..Default::default() },
+            version: 1,
+            revision: 0,
+            composition: seed.composition.clone(),
+            state: RunState {
+                messages: copied,
+                ..Default::default()
+            },
         })? != branch.seed_digest
     {
         return Err(invalid());

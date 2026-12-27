@@ -186,6 +186,21 @@ pub trait Checkpointer: Send + Sync {
         expected: Option<u64>,
         checkpoint: Checkpoint,
     ) -> Result<(), Error>;
+    /// A media-producing tool settles its immutable source and exact paired
+    /// terminal checkpoint in one native authority transaction. Stores that
+    /// do not implement the source catalog must fail rather than fabricate a
+    /// readable tool reference.
+    async fn save_tool_media(
+        &self,
+        _key: &str,
+        _expected: Option<u64>,
+        _checkpoint: Checkpoint,
+        _commit: crate::media::ToolMediaCommit,
+    ) -> Result<(), Error> {
+        Err(Error::Checkpoint(
+            "checkpoint store does not support tool media publication".into(),
+        ))
+    }
 }
 
 #[derive(Default)]

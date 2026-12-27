@@ -180,6 +180,74 @@ impl NetworkRuntimeCore {
         Ok(())
     }
 
+    async fn recipient_composition(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        address: &crate::mailbox::InputAddress,
+        key: &str,
+    ) -> Result<String, Error> {
+        let composition = if address.run_id == address.root_run_id {
+            let (_, run) = self.lock_run_thread(tx, &address.root_run_id).await?;
+            if run.record.run_id != address.run_id
+                || run.record.thread_id != address.thread_id
+                || run.record.snapshot.name() != address.agent
+            {
+                return Err(invalid("media recipient root identity changed"));
+            }
+            run.record.composition
+        } else {
+            let child = self
+                .read_child(tx, &address.root_run_id, &address.run_id)
+                .await?
+                .ok_or_else(|| invalid("mailbox media child missing"))?;
+            if child.root_run_id != address.root_run_id
+                || child.run_id != address.run_id
+                || child.thread_id != address.thread_id
+                || child.agent_name != address.agent
+                || child.checkpoint_key.as_deref() != Some(key)
+                || child.status != "running"
+            {
+                return Err(invalid("media recipient child identity changed"));
+            }
+            child.composition
+        };
+        Ok(composition)
+    }
+
+    pub(super) async fn publish_tool_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        lease: &crate::lease::Lease,
+        key: &str,
+        expected: Option<u64>,
+        checkpoint: &crate::Checkpoint,
+        commit: &crate::media::ToolMediaCommit,
+    ) -> Result<(), Error> {
+        super::mailbox::verify_active_media_recipient(self, tx, lease, commit.address()).await?;
+        let composition = self
+            .recipient_composition(tx, commit.address(), key)
+            .await?;
+        let previous = self
+            .load_checkpoint(tx, key, true)
+            .await?
+            .ok_or_else(|| invalid("tool media previous checkpoint missing"))?;
+        if Some(previous.revision) != expected || previous.composition != composition {
+            return Err(invalid("tool media previous checkpoint identity changed"));
+        }
+        let (references, proof) = commit.verify(key, &previous, checkpoint)?;
+        for (origin, reference) in references {
+            let stage = self.read_media_source(tx, reference.id()).await?;
+            let confirmed =
+                stage
+                    .clone()
+                    .confirm_tool(lease.authority(), &origin, &reference, &proof)?;
+            if confirmed != stage {
+                self.update_media_stage(tx, &stage, &confirmed).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn confirm_mailbox_media(
         &self,
         tx: &mut NativeTransaction<'_>,
@@ -195,31 +263,7 @@ impl NetworkRuntimeCore {
         } else {
             let address = &delivery.envelope.address;
             let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
-            let composition = if address.run_id == address.root_run_id {
-                let (_, run) = self.lock_run_thread(tx, &address.root_run_id).await?;
-                if run.record.run_id != address.run_id
-                    || run.record.thread_id != address.thread_id
-                    || run.record.snapshot.name() != address.agent
-                {
-                    return Err(invalid("mailbox media root identity changed"));
-                }
-                run.record.composition
-            } else {
-                let child = self
-                    .read_child(tx, &address.root_run_id, &address.run_id)
-                    .await?
-                    .ok_or_else(|| invalid("mailbox media child missing"))?;
-                if child.root_run_id != address.root_run_id
-                    || child.run_id != address.run_id
-                    || child.thread_id != address.thread_id
-                    || child.agent_name != address.agent
-                    || child.checkpoint_key.as_deref() != Some(key.as_str())
-                    || child.status != "running"
-                {
-                    return Err(invalid("mailbox media child identity changed"));
-                }
-                child.composition
-            };
+            let composition = self.recipient_composition(tx, address, &key).await?;
             let cp = self
                 .load_checkpoint(tx, &key, true)
                 .await?

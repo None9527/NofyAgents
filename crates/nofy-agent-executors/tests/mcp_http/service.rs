@@ -30,6 +30,7 @@ pub struct Service {
     pub entered: CancellationToken,
     pub release: CancellationToken,
     pub token: Arc<Mutex<String>>,
+    pub image_data: Arc<Mutex<Option<String>>>,
 }
 impl Service {
     pub fn mode(&self, mode: &str) {
@@ -136,7 +137,10 @@ async fn handler(
             state
                 .max_concurrent_calls
                 .fetch_max(active, Ordering::SeqCst);
-            let effect = json!({"content":[{"type":"text","text":"本地协议结果"}],"structuredContent":{"value":message["params"]["arguments"]["value"].as_i64().unwrap()+1},"isError":false,"_meta":{"local":true}});
+            let mut effect = json!({"content":[{"type":"text","text":"本地协议结果"}],"structuredContent":{"value":message["params"]["arguments"]["value"].as_i64().unwrap()+1},"isError":false,"_meta":{"local":true}});
+            if let Some(data) = state.image_data.lock().unwrap().clone() {
+                effect["content"] = json!([{"type":"image","data":data,"mimeType":"image/png"}]);
+            }
             state.effects.lock().unwrap().push(effect.clone());
             state.entered.cancel();
             if mode == "wait" {

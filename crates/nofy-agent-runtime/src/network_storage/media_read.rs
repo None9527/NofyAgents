@@ -162,17 +162,22 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
             .await?
             .ok_or_else(|| invalid("historical reader job missing"))?;
         if let Some(address) = request.child_address() {
-            super::mailbox::verify_active_media_child(self, &mut tx, lease, address).await?;
+            super::mailbox::verify_active_media_recipient(self, &mut tx, lease, address).await?;
             let stage = self
                 .read_media_source(&mut tx, request.reference().id())
                 .await?;
-            let crate::media::MediaSourceOrigin::Mailbox(origin) = stage.ticket().origin() else {
-                return Err(invalid("attached recipient cannot read another producer"));
+            let grant = match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
+                    MediaReadGrant::authorize_child_mailbox(
+                        lease, &reader, &stage, &delivery, request,
+                    )?
+                }
+                crate::media::MediaSourceOrigin::Tool(_) => {
+                    MediaReadGrant::authorize_tool(lease, &reader, &reader, &stage, request, false)?
+                }
+                _ => return Err(invalid("attached recipient cannot read another producer")),
             };
-            let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
-            let grant = MediaReadGrant::authorize_child_mailbox(
-                lease, &reader, &stage, &delivery, request,
-            )?;
             let admission = self.admit_media_read(&mut tx, grant).await?;
             self.check_lease(&mut tx, lease).await?;
             tx.commit().await?;
@@ -206,6 +211,9 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
                 MediaReadGrant::authorize_mailbox(
                     lease, &reader, &source, &stage, &delivery, request, inherited,
                 )?
+            }
+            crate::media::MediaSourceOrigin::Tool(_) => {
+                MediaReadGrant::authorize_tool(lease, &reader, &source, &stage, request, inherited)?
             }
         };
         let admission = self.admit_media_read(&mut tx, grant).await?;

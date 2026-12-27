@@ -423,3 +423,53 @@ Ordinary Host validation covers a workflow whose first child receives a new
 image while running and whose second child cannot acquire or read it, including
 real Qwen4 inference (three physical calls, 1.63 seconds). Tool-produced media
 and derived representations remain separate implementation boundaries.
+
+### Agent tool originals: exact terminal checkpoint publication
+
+A third disjoint source variant identifies the actual root/child address,
+operation ID, call ID, frozen tool revision and dispatch fingerprint, tool
+name, and model-output block index. The same immutable byte stage and
+physical hold records serve all three producers. Legacy job and mailbox
+source/receipt representations are unchanged. A tool obtains a private
+writer only after native operation admission and from its own in-flight
+Agent invocation. The writer is not an inherited parent capability and
+cannot accept caller-supplied operation identities. A writable store binding
+is explicit; read-only resolvers and standalone SDK adapters do not acquire
+one automatically.
+
+The trusted terminal dispatch exposes a typed Media block, not arbitrary
+JSON with a guessed base64 key. A small ToolMediaCommit is made from the
+actual terminal output and passed to the native checkpoint CAS. SQLite and
+network stores independently validate the exact previous in-flight
+checkpoint, run/recipient, frozen composition/tool revision, operation
+identity and result digest, and exact typed source block positions. The
+source is published with its immutable terminal acceptance certificate in
+the *same transaction* as the paired new checkpoint. Any mismatched slot,
+digest, lease or checkpoint aborts publication. The normal checkpoint and
+budget/operation settlement remain the authorities; no serialized second
+journal, per-turn marker, or new database table is introduced. The raw blob
+may be pinned but unreachable if a tool never settles. Receipt replay uses
+the original descriptor; it cannot write bytes a second time or mint an
+unconfirmed result. The live reader registers an accepted source only
+after the CAS succeeds. Reopened readers seed only their exact checkpoint,
+including explicit typed tool results; inherited session branches prove the
+same exact copied prefix and source root. Separate child recipients cannot
+implicitly read one another's originals.
+
+Native tool adapters may stream originals directly with stage_tool_media.
+The MCP adapter additionally replaces the binary data field of validated
+image content blocks with a durable typed reference (structuredContent and
+unrelated JSON remain unchanged); this is a known protocol field, not a
+recursive data search. An absent writable producer preserves the existing
+read-only/unsupervised adapter contract. Image-only routes still reject
+unsupported media; handling audio/video model representations, direct
+model-free tool/workflow media transfer and physical GC are later boundaries.
+
+Validation uses ordinary managed Host with a real declared native image
+tool and Qwen4; the model calls it once, the tool stages an original, and
+a before-model gate deterministically pauses after committed terminal output
+before successor transport. Rebuilding the Host and resolving that exact
+gate keeps the effect count at one; successor and fork each receive the
+original exactly once; no base64 in durable checkpoint. Separate MCP end-to-end
+fixture verifies native remote image output and retained structuredContent
+without inline base64. Both are independent of the image-input/branch tests.

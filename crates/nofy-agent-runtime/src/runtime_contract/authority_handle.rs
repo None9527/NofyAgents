@@ -153,6 +153,15 @@ impl Checkpointer for FencedRuntimeState {
     ) -> Result<(), Error> {
         Checkpointer::save(self.0.as_ref(), key, expected, checkpoint).await
     }
+    async fn save_tool_media(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        checkpoint: Checkpoint,
+        commit: crate::media::ToolMediaCommit,
+    ) -> Result<(), Error> {
+        Checkpointer::save_tool_media(self.0.as_ref(), key, expected, checkpoint, commit).await
+    }
 }
 #[async_trait::async_trait]
 impl BudgetStore for FencedRuntimeState {
@@ -318,6 +327,13 @@ impl $($generics)* Checkpointer for $target {
         checkpoint: Checkpoint,
     ) -> Result<(), Error> {
         Checkpointer::save(self.0.as_ref(), key, expected, checkpoint).await
+    }
+    async fn save_tool_media(
+        &self,
+        key:&str, expected:Option<u64>, checkpoint:Checkpoint,
+        commit:crate::media::ToolMediaCommit,
+    ) -> Result<(),Error> {
+        Checkpointer::save_tool_media(self.0.as_ref(),key,expected,checkpoint,commit).await
     }
 }
 #[async_trait::async_trait]

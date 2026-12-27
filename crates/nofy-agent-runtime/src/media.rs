@@ -7,8 +7,12 @@ mod local;
 mod model_input;
 mod read;
 mod stage;
+mod tool;
 pub use local::LocalMediaBlobStore;
-pub(crate) use model_input::{OriginalMediaBinding, admit_committed_model_media, bind_child_media};
+pub(crate) use model_input::{
+    OriginalMediaBinding, admit_committed_model_media, bind_child_media, bind_tool_media,
+    message_media_references,
+};
 #[cfg(feature = "sqlite")]
 pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
 pub use model_input::{
@@ -22,8 +26,12 @@ pub use read::{
     read_original_job_bytes,
 };
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
-pub(crate) use read::{verify_published_job_source, verify_published_mailbox_source};
+pub(crate) use read::{
+    verify_published_job_source, verify_published_mailbox_source, verify_published_tool_source,
+};
 pub use stage::*;
+pub(crate) use tool::ToolMediaScope;
+pub use tool::{ToolMediaCommit, stage_tool_media, tool_media_available};
 
 /// Optional media catalog issued by the same Runtime authority, never an independent side database.
 pub trait MediaCatalog: MediaStageCatalog + JobMediaReadCatalog {}

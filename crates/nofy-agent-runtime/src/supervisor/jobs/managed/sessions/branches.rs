@@ -219,7 +219,7 @@ pub(super) fn install(
     if !refs.is_empty() {
         use crate::durable::media_read::{source_job, source_stage};
         let fork = source_job(tx, &seed.source.source_run_id)?;
-        for reference in refs {
+        for reference in &refs {
             let stage = source_stage(tx, reference.id())?;
             let original = source_job(tx, stage.ticket().origin().root_run_id())?;
             if original.status != JobStatus::Closed {
@@ -237,6 +237,11 @@ pub(super) fn install(
                     let delivery = crate::mailbox::media_delivery(tx, origin)?;
                     crate::media::verify_published_mailbox_source(
                         authority, &original, &stage, &delivery, reference,
+                    )?;
+                }
+                crate::media::MediaSourceOrigin::Tool(_) => {
+                    crate::media::verify_published_tool_source(
+                        authority, &original, &stage, reference,
                     )?;
                 }
             }

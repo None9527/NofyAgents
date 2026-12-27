@@ -297,3 +297,75 @@ async fn original_mcp_intent_recovers_after_real_exit_without_repeating_server_e
     stop.cancel();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_image_uses_original_media_instead_of_inline_checkpoint_bytes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = vec![81, 82, 83, 84, 85, 86];
+    let encoded = STANDARD.encode(&bytes);
+    let protocol = protocol_service::server().await;
+    *protocol.state.token.lock().unwrap() = "fixture-provider-token".into();
+    *protocol.state.image_data.lock().unwrap() = Some(encoded.clone());
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = requests.clone();
+    let provider=serve(Router::new().route("/v1/chat/completions",route_post(move |Json(body):Json<Value>|{
+        let captured=captured.clone();
+        async move{
+            let index={let mut requests=captured.lock().unwrap();let index=requests.len();requests.push(body);index};
+            if index==0 {
+                Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"mcp-original","type":"function","function":{"name":"project_read","arguments":"{\"value\":7}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+            } else {
+                Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Image received"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+            }
+        }
+    }))).await;
+    let mut doc = source(&protocol.url, false, 1);
+    let mut model = serde_json::to_value(document(&provider.url)).unwrap();
+    model["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    model["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["modules"]
+        .as_array_mut()
+        .unwrap()
+        .extend(model["modules"].as_array().unwrap().iter().cloned());
+    doc["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|module| module["reference"] == r("quota"))
+        .unwrap()["config"]["limits"]["max_model_calls"] = json!(2);
+    doc["programs"]["execute"] = json!({"kind":"agent","definition":{"name":"mcp-visual-agent","model":r("model"),"prompt":r("prompt"),"tool_sources":[r("tools")],"settings":{"model":{"stream":false,"max_output_tokens":64}}}});
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(kernel.router()).await;
+    let release = import_value(&server, doc).await;
+    let (stop, worker) = worker(&kernel);
+    post(&server,"/api/v1/runs",json!({"run_id":"mcp-media","thread_id":"mcp-media-thread","system":"mcp-assistant","release":release,"program":"execute","text":"Read the image","attachments":[]})).await;
+    let done = outcome(&server, "mcp-media").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(protocol.state.calls.load(Ordering::SeqCst), 1);
+    {
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].to_string().contains(&encoded));
+        assert_eq!(calls[1].to_string().matches(&encoded).count(), 1);
+    }
+    use nofy_agent_runtime::Checkpointer;
+    let job = kernel
+        .runtime_queries()
+        .execution_job("mcp-media")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = kernel
+        .runtime()
+        .load(&job.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = serde_json::to_string(&cp).unwrap();
+    assert!(!raw.contains(&encoded), "MCP image copied into checkpoint");
+    assert!(raw.contains("\"type\":\"media\""));
+    assert!(raw.contains("\"structuredContent\":{\"value\":8}"));
+    stop.cancel();
+    worker.await.unwrap();
+}

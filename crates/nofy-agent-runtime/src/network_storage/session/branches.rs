@@ -216,7 +216,7 @@ impl NetworkRuntimeCore {
                 .read_job(tx, &seed.source.source_run_id, false)
                 .await?
                 .ok_or_else(|| invalid("branch source job missing"))?;
-            for reference in refs {
+            for reference in &refs {
                 let stage = self.read_media_source(tx, reference.id()).await?;
                 let original = self
                     .read_job(tx, stage.ticket().origin().root_run_id(), false)
@@ -243,6 +243,14 @@ impl NetworkRuntimeCore {
                             &original,
                             &stage,
                             &delivery,
+                            reference,
+                        )?;
+                    }
+                    crate::media::MediaSourceOrigin::Tool(_) => {
+                        crate::media::verify_published_tool_source(
+                            self.authority_identity(),
+                            &original,
+                            &stage,
                             reference,
                         )?;
                     }

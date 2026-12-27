@@ -1242,3 +1242,322 @@ async fn child_media_contract(b: Vec<u8>, live: bool, network: Option<&str>) {
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+#[derive(Clone)]
+struct FixtureImageTool {
+    image: Arc<Vec<u8>>,
+    calls: Arc<AtomicUsize>,
+    block_index: u64,
+}
+impl nofy_tool::runtime::Tool for FixtureImageTool {
+    type Args = Value;
+    type Output = Value;
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("capture_image").unwrap()
+    }
+    fn description(
+        &self,
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new(
+            "capture_image",
+            "Capture one new image and return its original for visual inspection",
+        )
+    }
+    async fn run(
+        &self,
+        ctx: nofy_tool::runtime::ToolCallContext,
+        _: Value,
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let reference = nofy_agent_runtime::media::stage_tool_media(
+            &ctx,
+            self.block_index,
+            "image/png".into(),
+            stream(&self.image),
+            None,
+        )
+        .await
+        .map_err(|err| nofy_tool::runtime::ToolError::custom("media", err.to_string()))?;
+        Ok(json!({"content":[{"type":"media","reference":reference.descriptor()}]}))
+    }
+}
+async fn tool_media_host(
+    path: &std::path::Path,
+    image: Arc<Vec<u8>>,
+    calls: Arc<AtomicUsize>,
+    network: Option<&str>,
+    block_index: u64,
+) -> KernelHost {
+    use nofy_agent_runtime::{
+        registry::{InstanceFactory, ModuleInstance},
+        tools::{ToolCatalog, ToolEntry},
+    };
+    make_test_state_dir_private(path);
+    let mut registry =
+        native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
+    let mut tools = ToolCatalog::new();
+    tools
+        .insert(ToolEntry::typed(FixtureImageTool {
+            image,
+            calls,
+            block_index,
+        }))
+        .unwrap();
+    registry
+        .register_factory(Arc::new(InstanceFactory::new(
+            "test.media_tool",
+            "1",
+            ModuleInstance::ToolPack(tools),
+        )))
+        .unwrap();
+    let builder = KernelHost::builder(path, auth()).with_registry(registry);
+    #[cfg(feature = "network-runtime-storage")]
+    let builder = match network {
+        Some(url) => builder.with_network_runtime(url.to_owned()),
+        None => builder,
+    };
+    #[cfg(not(feature = "network-runtime-storage"))]
+    assert!(network.is_none());
+    builder.build().await.unwrap()
+}
+
+#[tokio::test]
+async fn tool_original_media_commit_reopen_and_inherit() {
+    tool_original_media_contract(vec![61, 62, 63, 64], false, None).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_tool_original_media() {
+    let b = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_B").unwrap()).unwrap();
+    tool_original_media_contract(b, true, None).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native PostgreSQL media Host database"]
+async fn network_media_tool_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    tool_original_media_contract(vec![61, 62, 63, 64], false, Some(&url)).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native MySQL media Host database"]
+async fn network_media_tool_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    tool_original_media_contract(vec![61, 62, 63, 64], false, Some(&url)).await;
+}
+
+async fn tool_original_media_contract(b: Vec<u8>, live: bool, network: Option<&str>) {
+    let encoded = STANDARD.encode(&b);
+    let image = Arc::new(b);
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = calls.clone();
+    let pause_count = Arc::new(AtomicUsize::new(0));
+    let paused = pause_count.clone();
+    let relay=serve(Router::new()
+        .route("/v1/chat/completions",route_post(move |Json(body):Json<Value>|{
+            let captured=captured.clone();
+            async move{
+                let index={let mut requests=captured.lock().unwrap();let i=requests.len();requests.push(body.clone());i};
+                if live {
+                    let response=reqwest::Client::new().post("http://127.0.0.1:30000/v1/chat/completions").json(&body).send().await.unwrap();
+                    let status=response.status();let ty=response.headers()["content-type"].clone();let bytes=response.bytes().await.unwrap();
+                    return (status,[(axum::http::header::CONTENT_TYPE,ty)],bytes).into_response();
+                }
+                if index==0 {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"capture-call","type":"function","function":{"name":"capture_image","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":1}})).into_response()
+                }else {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Blue"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}})).into_response()
+                }
+            }
+        }))
+        .route("/service/pause",route_post(move |Json(event):Json<Value>|{
+            let paused=paused.clone();
+            async move {
+                let has_tool=event["payload"]["request"]["messages"].as_array().is_some_and(|m|m.iter().any(|m|m["role"]=="tool"));
+                if has_tool && paused.fetch_add(1,Ordering::SeqCst)==0{
+                    Json(json!({"decision":"pause","reason":{"kind":"fixture_tool_media_committed"}}))
+                } else {Json(json!({"decision":"continue"}))}
+            }
+        }))
+    ).await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = tool_media_host(dir.path(), image.clone(), tool_calls.clone(), network, 0).await;
+    let server = serve(host.router()).await;
+    let model = if live { "qwen4-35b-a3b" } else { "test-model" };
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    doc["modules"][0]["config"]["models"] = json!([model]);
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][1]["config"]["model"] = json!(model);
+    doc["modules"][2]["config"]["text"] = json!(
+        "If the user asks to capture an image, call capture_image exactly once. Inspect its returned image and answer only its color. For later questions use the most recent image already in history, do not capture again."
+    );
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    doc["modules"].as_array_mut().unwrap().extend([
+        json!({"reference":{"id":"capture","version":"1"},"factory":"test.media_tool","config":{}}),
+        json!({"reference":{"id":"service","version":"1"},"factory":"resource.http","config":{"base_url":format!("{}/service/",relay.url),"methods":["POST"]}}),
+        json!({"reference":{"id":"pause-tool","version":"1"},"factory":"tool.http_connected","config":{"contract":{"name":"pause_after_capture"},"path":"pause","method":"POST"},"dependencies":{"connection":{"id":"service","version":"1"}}}),
+        json!({"reference":{"id":"pause-handler","version":"1"},"factory":"hook.executor","config":{"tool":"pause_after_capture"},"dependencies":{"executor":{"id":"pause-tool","version":"1"}}}),
+        json!({"reference":{"id":"pause-hook","version":"1"},"factory":"hook.subscription","config":{"event":"before_model","timeout_ms":30000},"dependencies":{"handler":{"id":"pause-handler","version":"1"}}})
+    ]);
+    doc["programs"]["chat"]["definition"]["tool_packs"] = json!([{"id":"capture","version":"1"}]);
+    doc["programs"]["chat"]["definition"]["hooks"] = json!([{"id":"pause-hook","version":"1"}]);
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/sessions/send",json!({
+        "session_id":"tool-media-session","run_id":"tool-media-root","thread_id":"tool-media-thread",
+        "system":"portable-assistant","release":release,"program":"chat",
+        "text":"Capture an image with your tool and tell me its color. Reply only with the color.",
+        "attachments":[],"idempotency_key":"tool-media-start"
+    })).await;
+    let paused = outcome(&server, "tool-media-root").await;
+    assert_eq!(paused["status"], "paused", "{}", run_diagnostics(&paused));
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let job = host
+        .runtime_queries()
+        .execution_job("tool-media-root")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = host
+        .runtime()
+        .load(&job.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = serde_json::to_string(&cp).unwrap();
+    assert!(!raw.contains(&encoded), "checkpoint retained raw bytes");
+    assert!(raw.contains("\"type\":\"media\""), "missing typed original");
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+    drop(host);
+    let host = tool_media_host(dir.path(), image, tool_calls.clone(), network, 0).await;
+    let server = serve(host.router()).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    let rec = recovery(&server, "tool-media-root").await;
+    let ticket = rec["reconciliation"]["hooks"]["targets"][0]["ticket"].clone();
+    assert_eq!(ticket["kind"], "gate", "{rec}");
+    control(&server,"tool-media-root",json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"resume-media-tool","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
+    let action = action_result(&server, "tool-media-root", "resume-media-tool").await;
+    assert!(action["error"].is_null(), "{action}");
+    let done = outcome(&server, "tool-media-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    let fork=post(&server,"/api/v1/sessions/branch",json!({"source_session_id":"tool-media-session","source_run_id":"tool-media-root","session_id":"tool-media-fork-session","run_id":"tool-media-fork","thread_id":"tool-media-fork-thread","text":"What color was the original captured image? Reply only with the color.","idempotency_key":"tool-media-fork"})).await;
+    assert_eq!(fork["phase"], "applied", "{fork}");
+    let done = outcome(&server, "tool-media-fork").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].to_string().matches(&encoded).count(), 0);
+        assert_eq!(requests[1].to_string().matches(&encoded).count(), 1);
+        assert_eq!(requests[2].to_string().matches(&encoded).count(), 1);
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}
+
+#[tokio::test]
+async fn tool_media_wrong_output_slot_cannot_publish_or_reach_model() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let service=serve(Router::new().route("/v1/chat/completions",route_post(move||{
+        let seen=seen.clone();
+        async move {
+            seen.fetch_add(1,Ordering::SeqCst);
+            Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"capture-call","type":"function","function":{"name":"capture_image","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+        }
+    }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let host = tool_media_host(
+        dir.path(),
+        Arc::new(vec![91, 92, 93]),
+        effects.clone(),
+        None,
+        1,
+    )
+    .await;
+    let server = serve(host.router()).await;
+    let mut doc = serde_json::to_value(document(&service.url)).unwrap();
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    doc["modules"].as_array_mut().unwrap().push(
+        json!({"reference":{"id":"capture","version":"1"},"factory":"test.media_tool","config":{}}),
+    );
+    doc["programs"]["chat"]["definition"]["tool_packs"] = json!([{"id":"capture","version":"1"}]);
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/runs",json!({"run_id":"bad-tool-media","thread_id":"bad-tool-media-thread","system":"portable-assistant","release":release,"program":"chat","text":"Capture the image","attachments":[]})).await;
+    let done = outcome(&server, "bad-tool-media").await;
+    assert_ne!(done["status"], "completed", "{done}");
+    assert!(
+        run_diagnostics(&done)
+            .to_string()
+            .contains("media source or reference does not match admitted source"),
+        "{done}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    // The native checkpoint transaction failed; the original stays verified
+    // (pinned), but it is not a published source or a model-visible result.
+    let db = rusqlite::Connection::open(host.store().unwrap().path().unwrap()).unwrap();
+    let payload: String = db
+        .query_row(
+            "SELECT payload FROM agent_runtime_media_objects",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let record: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(record["state"]["state"], "verified", "{record}");
+    assert!(record.get("tool_acceptance").is_none());
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM agent_runtime_media_reads",
+            [],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}
