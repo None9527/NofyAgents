@@ -96,6 +96,10 @@ pub struct Config {
     /// Endpoint-enforced per-physical-request guarantees, not token estimates.
     #[serde(default)]
     pub endpoint_limits: BTreeMap<String, EndpointLimits>,
+    /// Optional capability supplied by a trusted endpoint/model declaration.
+    /// It can restrict protocol image support, never invent it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub endpoint_image_input: BTreeMap<String, bool>,
 }
 /// Resolved once at construction. V1 retains its historical identity and deadlines.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -320,6 +324,15 @@ impl Connection {
         }) {
             return Err(invalid("invalid endpoint-enforced model limits"));
         }
+        if config
+            .endpoint_image_input
+            .keys()
+            .any(|name| !config.models.contains(name))
+        {
+            return Err(invalid(
+                "endpoint image capability refers to undeclared model",
+            ));
+        }
         Ok(Self {
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
             config,
@@ -535,6 +548,7 @@ mod tests {
             idle_timeout_ms: 1000,
             max_concurrency: 4,
             endpoint_limits: BTreeMap::new(),
+            endpoint_image_input: BTreeMap::new(),
         };
         let connection = Connection::new(config, credentials.clone()).unwrap();
         assert!(!connection.client.initialized());
@@ -568,6 +582,7 @@ mod tests {
             idle_timeout_ms: 1000,
             max_concurrency: 4,
             endpoint_limits: BTreeMap::new(),
+            endpoint_image_input: BTreeMap::new(),
         };
         let connection = Connection::new(config.clone(), credentials.clone()).unwrap();
         let (_, first_headers) = connection.client().await.unwrap();
@@ -634,6 +649,7 @@ mod tests {
             idle_timeout_ms: 1000,
             max_concurrency: 4,
             endpoint_limits: BTreeMap::new(),
+            endpoint_image_input: BTreeMap::new(),
         };
         for blocked in [
             "http://169.254.169.254/latest/",

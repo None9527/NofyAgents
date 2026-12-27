@@ -265,7 +265,11 @@ impl std::ops::Deref for Binding {
 }
 
 impl Binding {
-    async fn pure(&self, input: Value, cancel: CancellationToken) -> Result<Value, Error> {
+    pub(crate) async fn pure(
+        &self,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, Error> {
         let cap = self.program.limits.max_input_bytes;
         let reply = self
             .executor

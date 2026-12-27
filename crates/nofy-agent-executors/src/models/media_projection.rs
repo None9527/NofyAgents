@@ -250,6 +250,59 @@ impl MediaProjection {
         }))
     }
 
+    /// Measure the real protocol-rendered envelope with a four-character
+    /// placeholder in each selected image. No source bytes are fetched.
+    /// Native codec rendering preserves Base64 exactly, so its size delta is
+    /// independent of image content. If wire framing (not canonical JSON)
+    /// is the limiting resource, withhold earlier expensive parts and repeat.
+    pub(super) fn fit_wire(
+        mut self,
+        max_bytes: usize,
+        mut measure: impl FnMut(&ModelRequest) -> Result<usize, Error>,
+    ) -> Result<Option<Self>, Error> {
+        loop {
+            let mut wire_shell = self.shell.clone();
+            let mut deferred = 0u128;
+            for part in self.candidates.iter().filter(|p| p.withheld.is_none()) {
+                part.pos
+                    .put(&mut wire_shell, image(&part.reference, "AA==".into()));
+                deferred += (part.reference.byte_len() as u128).div_ceil(3) * 4 - 4;
+            }
+            let wire_bytes = measure(&wire_shell)? as u128 + deferred;
+            if wire_bytes <= max_bytes as u128 {
+                return Ok(Some(self));
+            }
+            let required = wire_bytes - max_bytes as u128;
+            let mut saved = 0u128;
+            // Prefer the latest model-requested observation. Never drop small
+            // images whose metadata costs more than the actual image.
+            for part in &mut self.candidates {
+                if part.withheld.is_some() {
+                    continue;
+                }
+                let Some(saving) = part
+                    .image_bytes
+                    .and_then(|n| n.checked_sub(part.marker_bytes))
+                else {
+                    continue;
+                };
+                if saving == 0 {
+                    continue;
+                }
+                part.withheld = Some(Withheld::WireCapacity);
+                part.pos.put(&mut self.shell, part.representation());
+                saved += saving;
+                if saved >= required {
+                    break;
+                }
+            }
+            if saved == 0 {
+                return Ok(None);
+            }
+            self.encoded_bytes -= saved as usize;
+        }
+    }
+
     pub(super) fn full(&self) -> bool {
         self.candidates.iter().all(|part| part.withheld.is_none())
     }
@@ -387,6 +440,40 @@ mod tests {
             matches!(&plan.shell().messages[1],Message::Tool { call_id,content,.. } if call_id=="crop" && content["model_output"][1]["type"]=="image")
         );
         assert!(media::has_media_references(&req));
+    }
+
+    #[test]
+    fn exact_wire_envelope_can_withhold_part_that_fits_canonical() {
+        let original = reference("image/png", 4096);
+        let latest = reference("image/png", 256);
+        let req = request(vec![
+            InputPart::Media {
+                reference: original.clone(),
+            },
+            InputPart::Media {
+                reference: latest.clone(),
+            },
+        ]);
+        let cap = 6150;
+        let plan = MediaProjection::plan(&req, true, cap, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(plan.full());
+        let plan = plan
+            .fit_wire(cap, |shell| {
+                // An isolated provider envelope includes additional controls;
+                // the pure mock identity codec includes placeholders verbatim.
+                Ok(count_encoded_size(shell, usize::MAX)? + 512)
+            })
+            .unwrap()
+            .unwrap();
+        let delivery = plan.delivery();
+        assert_eq!(delivery[0]["withheld_reason"], "wire_capacity");
+        assert_eq!(delivery[1]["status"], "delivered");
+        assert!(
+            matches!(&plan.shell().messages[0],Message::UserParts{content}
+            if matches!(&content[0],InputPart::Text{text} if text.contains(original.id())))
+        );
     }
 
     #[test]

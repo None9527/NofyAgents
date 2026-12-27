@@ -637,6 +637,15 @@ pub trait Model: Send + Sync {
         self.validate_media_input(request, context)?;
         Ok(MediaReadiness::Full)
     }
+    /// The complete, IO-free transport preflight may run the installed pure
+    /// codec/control program. No provider dispatch or source-byte read.
+    async fn media_dispatch_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        self.media_readiness(request, context)
+    }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.capabilities().validate_settings(settings)
     }

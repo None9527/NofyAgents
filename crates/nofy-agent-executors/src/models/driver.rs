@@ -148,6 +148,17 @@ impl Drop for OutputStream {
 }
 
 impl ProgrammedModel {
+    fn image_input(&self) -> bool {
+        self.program.capabilities.image_input
+            && self
+                .connection
+                .config
+                .endpoint_image_input
+                .get(&self.model)
+                .copied()
+                .unwrap_or(true)
+    }
+
     fn navigates_media(&self, request: &ModelRequest) -> bool {
         self.program.media_navigation
             && nofy_agent_runtime::media::has_media_references(request)
@@ -174,7 +185,7 @@ impl ProgrammedModel {
         }
         MediaProjection::plan(
             request,
-            self.program.capabilities.image_input,
+            self.image_input(),
             self.program.limits.max_input_bytes,
             |reference| {
                 nofy_agent_runtime::media::validate_original_model_media(context, reference)
@@ -189,6 +200,48 @@ impl ProgrammedModel {
     ) -> Result<MediaProjection, Error> {
         self.media_plan(request, context)?
             .ok_or_else(|| failure("json_byte_limit"))
+    }
+
+    async fn prepare_media(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<Option<(MediaProjection, crate::models::program::Admission)>, Error> {
+        let Some(plan) = self.media_plan(request, context)? else {
+            return Ok(None);
+        };
+        let admission = self
+            .program
+            .admit(
+                plan.shell(),
+                &self.model,
+                self.connection.config.endpoint_limits.get(&self.model),
+                context.cancel.clone(),
+            )
+            .await?;
+        // Exact pinned control program: use the same initial exchange shell
+        // as transport execution, but neither materialize nor dispatch.
+        let exchange: Exchange = serde_json::from_value(
+            self.program
+                .pure(
+                    json!({
+                        "phase":"request","model":self.model,
+                        "request":{"messages":[],"tools":request.tools,"settings":request.settings},
+                        "admission":admission,"request_message_projection":true
+                    }),
+                    context.cancel.clone(),
+                )
+                .await?,
+        )
+        .map_err(|_| failure("request_contract"))?;
+        let cap = self.program.limits.max_input_bytes;
+        let plan = plan.fit_wire(cap, |shell| {
+            if context.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            preview_wire_size(&self.program, &exchange, shell)
+        })?;
+        Ok(plan.map(|plan| (plan, admission)))
     }
 
     // Original blobs are expanded only in this explicit wire data plane, not
@@ -308,7 +361,7 @@ impl Model for ProgrammedModel {
         }
         if self.program.native_codec.is_none()
             || !self.program.request_message_projection
-            || !self.program.capabilities.image_input
+            || !self.image_input()
         {
             return Err(Error::Composition(
                 "selected route cannot losslessly materialize original media".into(),
@@ -353,8 +406,24 @@ impl Model for ProgrammedModel {
         self.validate_media_input(request, context)?;
         Ok(MediaReadiness::Full)
     }
+    async fn media_dispatch_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        if !self.navigates_media(request) {
+            return self.media_readiness(request, context);
+        }
+        Ok(match self.prepare_media(request, context).await? {
+            Some((plan, _)) if plan.full() => MediaReadiness::Full,
+            Some(_) => MediaReadiness::Navigable,
+            None => MediaReadiness::Unavailable,
+        })
+    }
     fn capabilities(&self) -> ModelCapabilities {
-        self.program.capabilities.clone()
+        let mut caps = self.program.capabilities.clone();
+        caps.image_input = self.image_input();
+        caps
     }
     fn calls_used(&self, response: &ModelResponse) -> Option<u64> {
         response
@@ -369,23 +438,18 @@ impl Model for ProgrammedModel {
         request: &ModelRequest,
         context: &RunContext,
     ) -> Result<ModelRequestBound, Error> {
-        let projection = if self.navigates_media(request) {
-            Some(self.require_media_plan(request, context)?)
+        let limits = self.connection.config.endpoint_limits.get(&self.model);
+        let admission = if self.navigates_media(request) {
+            self.prepare_media(request, context)
+                .await?
+                .ok_or_else(|| failure("json_byte_limit"))?
+                .1
         } else {
             self.validate_media_input(request, context)?;
-            None
+            self.program
+                .admit(request, &self.model, limits, context.cancel.clone())
+                .await?
         };
-        let admission_request = projection.as_ref().map_or(request, MediaProjection::shell);
-        let limits = self.connection.config.endpoint_limits.get(&self.model);
-        let admission = self
-            .program
-            .admit(
-                admission_request,
-                &self.model,
-                limits,
-                context.cancel.clone(),
-            )
-            .await?;
         let calls = admission.max_requests;
         Ok(ModelRequestBound {
             max_calls: calls,
@@ -419,34 +483,34 @@ impl Model for ProgrammedModel {
             return Err(Error::Cancelled);
         }
         self.validate_settings(&request.settings)?;
-        let projection = if self.navigates_media(&request) {
-            Some(self.require_media_plan(&request, context)?)
-        } else {
-            self.validate_media_input(&request, context)?;
-            None
-        };
-        let admission_request = projection.as_ref().map_or(&request, MediaProjection::shell);
-        let admission = self
-            .program
-            .admit(
-                admission_request,
-                &self.model,
-                self.connection.config.endpoint_limits.get(&self.model),
-                context.cancel.clone(),
-            )
-            .await?;
-        let (request, media_delivery) = if let Some(plan) = projection {
+        let (request, media_delivery, admission) = if self.navigates_media(&request) {
+            let (plan, admission) = self
+                .prepare_media(&request, context)
+                .await?
+                .ok_or_else(|| failure("json_byte_limit"))?;
             let delivery = plan.delivery();
             let materialized = plan
                 .materialize(context, self.program.limits.max_input_bytes)
                 .await?;
-            (materialized, Some(delivery))
-        } else if nofy_agent_runtime::media::has_media_references(&request) {
-            let projected = self.materialize_original_images(request, context).await?;
-            encoded(&projected, self.program.limits.max_input_bytes)?;
-            (projected, None)
+            (materialized, Some(delivery), admission)
         } else {
-            (request, None)
+            self.validate_media_input(&request, context)?;
+            let admission = self
+                .program
+                .admit(
+                    &request,
+                    &self.model,
+                    self.connection.config.endpoint_limits.get(&self.model),
+                    context.cancel.clone(),
+                )
+                .await?;
+            if nofy_agent_runtime::media::has_media_references(&request) {
+                let projected = self.materialize_original_images(request, context).await?;
+                encoded(&projected, self.program.limits.max_input_bytes)?;
+                (projected, None, admission)
+            } else {
+                (request, None, admission)
+            }
         };
         let program = self.program.clone();
         let connection = self.connection.clone();
@@ -623,6 +687,84 @@ async fn project_message_batches<T: serde::Serialize>(
     }
     Ok(projected)
 }
+fn apply_projected_messages(
+    program: &Protocol,
+    body: &mut Value,
+    projected: Vec<Value>,
+    settings: &Value,
+    cap: usize,
+) -> Result<(), Error> {
+    use crate::models::native::NativeCodec;
+    let target = if program.native_codec == Some(NativeCodec::ResponsesV1) {
+        "input"
+    } else {
+        "messages"
+    };
+    if !program.request_message_projection || !body.is_object() || body.get(target).is_some() {
+        return Err(failure("request_message_projection_contract"));
+    }
+    if projected.len() > 16384 {
+        return Err(failure("request_message_projection_limit"));
+    }
+    count_encoded(&projected, cap)?;
+    if matches!(
+        program.native_codec,
+        Some(NativeCodec::MessagesV1 | NativeCodec::MessagesV2)
+    ) {
+        crate::models::native::structured_request::apply_messages(body, projected, settings, cap)?;
+    } else {
+        body.as_object_mut()
+            .ok_or_else(|| failure("request_message_projection_contract"))?
+            .insert(target.into(), Value::Array(projected));
+    }
+    Ok(())
+}
+
+/// Measure the actual initial provider envelope and intermediate native
+/// projected-message array. The empty-source-size difference is supplied by
+/// MediaProjection::fit_wire; the identical native codec renders both.
+fn preview_wire_size(
+    program: &Protocol,
+    exchange: &Exchange,
+    shell: &ModelRequest,
+) -> Result<usize, Error> {
+    let codec = program
+        .native_codec
+        .ok_or_else(|| failure("request_message_projection_contract"))?;
+    let appended = exchange
+        .project_messages
+        .as_ref()
+        .ok_or_else(|| failure("request_message_projection_contract"))?;
+    let mut projected = Vec::new();
+    let mut push = |input| -> Result<(), Error> {
+        let Value::Array(mut rendered) = codec.render(&input, usize::MAX)? else {
+            return Err(failure("request_message_projection_contract"));
+        };
+        projected.append(&mut rendered);
+        Ok(())
+    };
+    for chunk in shell.messages.chunks(32) {
+        push(json!({"phase":"request_messages","messages":chunk}))?;
+    }
+    for chunk in appended.chunks(32) {
+        push(json!({"phase":"request_messages","messages":chunk}))?;
+    }
+    let message_size = crate::models::count_encoded_size(&projected, usize::MAX)?;
+    let mut body = exchange.body.clone();
+    apply_projected_messages(
+        program,
+        &mut body,
+        projected,
+        exchange
+            .state
+            .get("request")
+            .and_then(|r| r.get("settings"))
+            .unwrap_or(&Value::Null),
+        usize::MAX,
+    )?;
+    Ok(message_size.max(crate::models::count_encoded_size(&body, usize::MAX)?))
+}
+
 async fn execute(
     session: &Session,
     program: &Protocol,
@@ -654,18 +796,6 @@ async fn execute(
     let (mut input_tokens, mut output_tokens, mut frames, mut total_bytes) = (0, 0, 0u64, 0usize);
     for calls in 1..=admission.max_requests {
         if let Some(messages) = exchange.project_messages.take() {
-            let target =
-                if program.native_codec == Some(crate::models::native::NativeCodec::ResponsesV1) {
-                    "input"
-                } else {
-                    "messages"
-                };
-            if !program.request_message_projection
-                || !exchange.body.is_object()
-                || exchange.body.get(target).is_some()
-            {
-                return Err(failure("request_message_projection_contract"));
-            }
             if cached_wire_prefix.is_none() {
                 cached_wire_prefix =
                     Some(project_message_batches(session, program, &original_messages).await?);
@@ -677,34 +807,17 @@ async fn execute(
             // The protocol owns only append-only messages for response-format
             // hints and retries. Reuse the exact already-rendered prefix.
             projected.extend(project_message_batches(session, program, &messages).await?);
-            if projected.len() > 16384 {
-                return Err(failure("request_message_projection_limit"));
-            }
-            count_encoded(&projected, program.limits.max_input_bytes)?;
-            if matches!(
-                program.native_codec,
-                Some(
-                    crate::models::native::NativeCodec::MessagesV1
-                        | crate::models::native::NativeCodec::MessagesV2
-                )
-            ) {
-                crate::models::native::structured_request::apply_messages(
-                    &mut exchange.body,
-                    projected,
-                    exchange
-                        .state
-                        .get("request")
-                        .and_then(|r| r.get("settings"))
-                        .unwrap_or(&Value::Null),
-                    program.limits.max_input_bytes,
-                )?;
-            } else {
+            apply_projected_messages(
+                program,
+                &mut exchange.body,
+                projected,
                 exchange
-                    .body
-                    .as_object_mut()
-                    .ok_or_else(|| failure("request_message_projection_contract"))?
-                    .insert(target.into(), Value::Array(projected));
-            }
+                    .state
+                    .get("request")
+                    .and_then(|r| r.get("settings"))
+                    .unwrap_or(&Value::Null),
+                program.limits.max_input_bytes,
+            )?;
         } else if program.request_message_projection {
             return Err(failure("request_message_projection_contract"));
         }
@@ -1084,4 +1197,77 @@ async fn execute(
         }
     }
     Err(failure("request_count"))
+}
+
+#[cfg(test)]
+mod media_wire_tests {
+    use super::*;
+    use crate::models::native::NativeCodec;
+    use nofy_agent_runtime::ToolCall;
+
+    #[test]
+    fn native_wire_placeholder_size_matches_actual_payload_for_all_protocols() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        for codec in [
+            NativeCodec::ChatCompletionsV1,
+            NativeCodec::ResponsesV1,
+            NativeCodec::MessagesV2,
+        ] {
+            let program = Protocol {
+                source: String::new(),
+                native_codec: Some(codec),
+                capabilities: Default::default(),
+                native_epoch: false,
+                request_message_projection: true,
+                media_navigation: true,
+                stream_retained_keys: vec![],
+                limits: Default::default(),
+            };
+            let exchange = Exchange {
+                path: String::new(),
+                body: json!({"model":"fixture","stream":false,"max_tokens":500}),
+                mode: Mode::Json,
+                state: json!({"request":{"settings":{}}}),
+                project_messages: Some(vec![
+                    json!({"role":"system","content":"extra protocol hint"}),
+                ]),
+            };
+            let make = |payload: &str| ModelRequest {
+                messages: vec![
+                    Message::System {
+                        content: "Observe evidence".into(),
+                    },
+                    Message::UserParts {
+                        content: vec![
+                            InputPart::Text {
+                                text: "image".into(),
+                            },
+                            InputPart::Image {
+                                url: format!("data:image/png;base64,{payload}"),
+                            },
+                        ],
+                    },
+                    Message::Assistant {
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call".into(),
+                            name: "view".into(),
+                            arguments: json!({}),
+                        }],
+                    },
+                    Message::Tool {
+                        call_id: "call".into(),
+                        is_error: false,
+                        content: json!({"tool_id":"view","value":{"metadata":"not projected as visual evidence"},"model_output":[{"type":"text","text":"view"},{"type":"image","mime_type":"image/png","data":payload}]}),
+                    },
+                ],
+                tools: vec![],
+                settings: json!({}),
+            };
+            let rendered = STANDARD.encode([123u8; 2047]);
+            let small = preview_wire_size(&program, &exchange, &make("AA==")).unwrap();
+            let full = preview_wire_size(&program, &exchange, &make(&rendered)).unwrap();
+            assert_eq!(full - small, 2 * (rendered.len() - 4), "{codec:?}");
+        }
+    }
 }

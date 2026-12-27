@@ -196,17 +196,14 @@ impl FallbackModel {
         &self,
         request: &ModelRequest,
         context: &RunContext,
-    ) -> Result<Option<ModelTargets>, Error> {
+    ) -> Result<Option<(ModelTargets, MediaReadiness)>, Error> {
         if !crate::media::has_media_references(request) {
             return Ok(None);
         }
         let Some((_, primary)) = self.targets.first() else {
             return Err(Error::Composition("model.fallback has no targets".into()));
         };
-        let readiness = primary.media_readiness(request, context)?;
-        if readiness == MediaReadiness::Full {
-            return Ok(None);
-        }
+        let readiness = primary.media_dispatch_readiness(request, context).await?;
         let mut full = Vec::new();
         let mut navigable = Vec::new();
         for (index, (slot, target)) in self.targets.iter().enumerate() {
@@ -216,7 +213,7 @@ impl FallbackModel {
             let r = if index == 0 {
                 readiness
             } else {
-                match target.media_readiness(request, context) {
+                match target.media_dispatch_readiness(request, context).await {
                     Ok(r) => r,
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(_) => continue,
@@ -243,13 +240,15 @@ impl FallbackModel {
                 MediaReadiness::Unavailable => unreachable!(),
             }
         }
+        let selected_readiness = if !full.is_empty() {
+            MediaReadiness::Full
+        } else if !navigable.is_empty() {
+            MediaReadiness::Navigable
+        } else {
+            MediaReadiness::Unavailable
+        };
         full.extend(navigable);
-        if full.is_empty() {
-            return Err(Error::Composition(
-                "no eligible model route can present retained media".into(),
-            ));
-        }
-        Ok(Some(full))
+        Ok(Some((full, selected_readiness)))
     }
 
     fn accepts(&self, error: &Error) -> bool {
@@ -379,6 +378,18 @@ impl Model for FallbackModel {
         Ok(readiness)
     }
 
+    async fn media_dispatch_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        if let Some((_, readiness)) = self.media_order(request, context).await? {
+            Ok(readiness)
+        } else {
+            self.media_readiness(request, context)
+        }
+    }
+
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         if let Some((_, primary)) = self.targets.first() {
             primary.validate_settings(settings)?;
@@ -416,7 +427,10 @@ impl Model for FallbackModel {
     ) -> Result<ModelRequestBound, Error> {
         self.validate_media_input(request, context)?;
         let planned = self.media_order(request, context).await?;
-        let targets = planned.as_ref().unwrap_or(&self.targets);
+        let targets = planned
+            .as_ref()
+            .map(|(targets, _)| targets)
+            .unwrap_or(&self.targets);
         let Some((_, primary)) = targets.first() else {
             return Err(Error::Composition("model.fallback has no targets".into()));
         };
@@ -482,7 +496,12 @@ impl Model for FallbackModel {
         self.validate_media_input(&request, context)?;
         let planned = self.media_order(&request, context).await?;
         let mut wrapper = self.clone();
-        if let Some(targets) = planned.as_ref() {
+        if let Some((targets, _)) = planned.as_ref() {
+            if targets.is_empty() {
+                return Err(Error::Composition(
+                    "no eligible model route can present retained media".into(),
+                ));
+            }
             wrapper.targets = targets.clone();
         }
         let failover_allowed = wrapper.can_failover(&request);
@@ -1103,6 +1122,16 @@ impl Model for RouterModel {
         let (_, _, selected) = self.select(request);
         let (_, forwarded) = self.prepare_request(request.clone())?;
         selected.media_readiness(&forwarded, context)
+    }
+
+    async fn media_dispatch_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        let (_, _, selected) = self.select(request);
+        let (_, forwarded) = self.prepare_request(request.clone())?;
+        selected.media_dispatch_readiness(&forwarded, context).await
     }
 
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {

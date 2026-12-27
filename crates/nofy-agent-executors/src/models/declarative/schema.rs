@@ -46,6 +46,7 @@ pub(super) fn connection(resilient: bool) -> Value {
         }},
         "proxy_url":{"type":["string","null"],"maxLength":4096},"allow_insecure_http":{"type":"boolean"},"allow_private_networks":{"type":"boolean"},
         "timeout_ms":integer(1,600000),"idle_timeout_ms":integer(1,600000),"max_concurrency":integer(1,32),
+        "endpoint_image_input":{"type":"object","maxProperties":1024,"additionalProperties":{"type":"boolean"}},
         "endpoint_limits":{"type":"object","maxProperties":1024,"additionalProperties":{
             "type":"object","additionalProperties":false,"required":["max_input_tokens","max_output_tokens"],"properties":{
                 "max_input_tokens":integer(1,u64::MAX/8),"max_output_tokens":integer(1,u64::MAX/8)

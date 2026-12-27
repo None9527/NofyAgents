@@ -213,6 +213,13 @@ impl Model for ImageFallback {
     ) -> Result<MediaReadiness, Error> {
         self.model.media_readiness(request, context)
     }
+    async fn media_dispatch_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        self.model.media_dispatch_readiness(request, context).await
+    }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.model.validate_settings(settings)
     }
