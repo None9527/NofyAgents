@@ -6,6 +6,7 @@ use nofy_agent_runtime::{
     context_policy::{
         ContextEvidenceAvailability, EvidenceQueryError, browse_projected_evidence,
         query_projected_evidence, search_projected_evidence, select_projected_media,
+        select_retained_media,
     },
     registry::*,
 };
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub struct ContextEvidenceFactory;
-struct EvidenceDispatch(bool, bool, bool);
+struct EvidenceDispatch(bool, bool, bool, bool);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
@@ -76,9 +77,12 @@ struct ReadArgs {
 #[serde(deny_unknown_fields)]
 struct MediaArgs {
     operation: String,
-    source_digest: String,
     #[serde(default)]
-    message_offset: usize,
+    source_digest: Option<String>,
+    #[serde(default)]
+    reference_id: Option<String>,
+    #[serde(default)]
+    message_offset: Option<usize>,
     #[serde(default)]
     part_index: Option<usize>,
 }
@@ -89,7 +93,7 @@ impl ModuleFactory for ContextEvidenceFactory {
             factory: "tool.context_evidence".into(),
             revision: "1".into(),
             kind: ModuleKind::ToolPack,
-            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"discover_scopes":{"type":"boolean"},"search_evidence":{"type":"boolean"},"media_evidence":{"type":"boolean"}}}),
+            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"discover_scopes":{"type":"boolean"},"search_evidence":{"type":"boolean"},"media_evidence":{"type":"boolean"},"retained_media_evidence":{"type":"boolean"}}}),
             input_schema: None,
             output_schema: None,
             dependencies: Default::default(),
@@ -117,6 +121,15 @@ impl ModuleFactory for ContextEvidenceFactory {
             .get("media_evidence")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let retained = config
+            .get("retained_media_evidence")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if retained && !media {
+            return Err(Error::Composition(
+                "retained media evidence requires media evidence".into(),
+            ));
+        }
         if media && !discover {
             return Err(Error::Composition(
                 "media evidence requires discovery".into(),
@@ -185,9 +198,13 @@ impl ModuleFactory for ContextEvidenceFactory {
                 }}),
             );
         }
+        if retained {
+            definition.function.parameters["properties"]["reference_id"] = json!({"type":"string","description":"Exact retained original or derived reference ID; alternative to projected source_digest and offsets for operation=media."});
+            definition.function.description=Some("Recover original session evidence. operation=browse lists projected source digests, operation=read reads exact JSON, operation=search finds original text when enabled. operation=media selects an exact retained reference_id, or a certified projected source_digest with relative message_offset and optional part_index. The reference stays the same; the native route may deliver pixels or an explicit NOT observed marker when it cannot fit/support the media. Use media_image_info and media_image_region if helpful. Metadata is not a pixel observation; do not assert unseen contents. Notes are navigation, not verified facts.".into());
+        }
         tools.insert(ToolEntry {
             definition,
-            dispatch: Arc::new(EvidenceDispatch(discover, search, media)),
+            dispatch: Arc::new(EvidenceDispatch(discover, search, media, retained)),
         })?;
         Ok(ModuleInstance::ToolPack(tools))
     }
@@ -198,6 +215,7 @@ impl ToolDispatch for EvidenceDispatch {
         context
             .get::<ContextEvidenceAvailability>()
             .is_some_and(|availability| availability.0)
+            || (self.3 && nofy_agent_runtime::media::media_navigation_available(context))
     }
     fn approval_effect(&self) -> ApprovalEffect {
         ApprovalEffect::ReadOnly
@@ -213,7 +231,9 @@ impl ToolDispatch for EvidenceDispatch {
     }
     fn recovery_identity(&self) -> Option<String> {
         Some(
-            if self.2 {
+            if self.3 {
+                "active-context-evidence/v5-retained-media"
+            } else if self.2 {
                 "active-context-evidence/v4-media"
             } else if self.1 {
                 "active-context-evidence/v3"
@@ -245,13 +265,31 @@ impl ToolDispatch for EvidenceDispatch {
                 let request: MediaArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::invalid_arguments(e.to_string()))?;
                 debug_assert_eq!(request.operation, "media");
-                let reference = select_projected_media(
-                    view.state(),
-                    &request.source_digest,
-                    request.message_offset,
-                    request.part_index,
-                )
-                .map_err(|e| match e {
+                let selected = if let Some(reference_id) = request.reference_id.as_deref() {
+                    if !self.3
+                        || request.source_digest.is_some()
+                        || request.message_offset.is_some()
+                        || request.part_index.is_some()
+                    {
+                        return Err(ToolError::invalid_arguments(
+                            "reference_id requires retained-media capability and excludes projected selectors",
+                        ));
+                    }
+                    select_retained_media(view.state(), Some(reference_id), None)
+                } else {
+                    let digest = request.source_digest.as_deref().ok_or_else(|| {
+                        ToolError::invalid_arguments(
+                            "source_digest or retained reference_id required",
+                        )
+                    })?;
+                    select_projected_media(
+                        view.state(),
+                        digest,
+                        request.message_offset.unwrap_or(0),
+                        request.part_index,
+                    )
+                };
+                let reference = selected.map_err(|e| match e {
                     EvidenceQueryError::Selection { reason, .. } => {
                         ToolError::invalid_arguments(reason)
                     }
@@ -270,10 +308,22 @@ impl ToolDispatch for EvidenceDispatch {
                 } else {
                     "Exact retained original media follows; infer from the image, not from metadata.".into()
                 };
+                let description = if self.3 {
+                    format!(
+                        "{description} Reference selected; the physical route may report NOT observed. Only infer from actually delivered media."
+                    )
+                } else {
+                    description
+                };
                 let descriptor = reference.descriptor();
+                let value = if let Some(reference_id) = request.reference_id {
+                    json!({"reference_id":reference_id,"reference":descriptor})
+                } else {
+                    json!({"source_digest":request.source_digest,"message_offset":request.message_offset.unwrap_or(0),"part_index":request.part_index,"reference":descriptor})
+                };
                 return Ok(TypedToolOutput {
                     tool_id: id,
-                    value: json!({"source_digest":request.source_digest,"message_offset":request.message_offset,"part_index":request.part_index,"reference":descriptor}),
+                    value,
                     model_output: vec![
                         ContentBlock::Text { text: description },
                         ContentBlock::Media {

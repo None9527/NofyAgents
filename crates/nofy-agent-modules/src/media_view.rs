@@ -1,12 +1,13 @@
 //! Explicit image-region adapter. Selection is Agent-owned; the Runtime
 //! authenticates original bytes and publishes the derived evidence.
 use nofy_agent_runtime::{
-    Error, ToolCatalog, ToolEntry,
+    Error, RunContext, ToolCatalog, ToolEntry,
     context::ToolInvocationState,
     context_policy::{EvidenceQueryError, select_projected_media, select_retained_media},
     media::{
-        MediaRangeSink, MediaViewTransform, media_view_available, read_tool_media_parent,
-        stage_tool_derived_media,
+        MEDIA_INTEGRITY_CHUNK, MediaRangeSink, MediaReference, MediaViewTransform,
+        media_navigation_available, media_view_available, read_original_media_range_to,
+        read_tool_media_parent, stage_tool_derived_media,
     },
     registry::*,
 };
@@ -24,6 +25,7 @@ use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 
 pub struct ImageRegionFactory;
 struct ImageRegionDispatch;
+struct ImageInfoDispatch;
 
 #[derive(Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -46,6 +48,23 @@ enum Source {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InfoArgs {
+    #[serde(default)]
+    source: Source,
+}
+
+fn source_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{
+        "kind":{"enum":["latest","latest_part","reference","projected"]},
+        "id":{"type":"string","description":"Exact retained media reference ID for reference"},
+        "source_digest":{"type":"string","description":"Certified source digest for projected"},
+        "message_offset":{"type":"integer","minimum":0},
+        "part_index":{"type":"integer","minimum":0}
+    }})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegionArgs {
     #[serde(default)]
     source: Source,
@@ -61,7 +80,7 @@ impl ModuleFactory for ImageRegionFactory {
             factory: "tool.media_image_region".into(),
             revision: "1".into(),
             kind: ModuleKind::ToolPack,
-            config_schema: json!({"type":"object","additionalProperties":false}),
+            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"geometry":{"type":"boolean"}}}),
             input_schema: None,
             output_schema: None,
             dependencies: Default::default(),
@@ -89,13 +108,7 @@ impl ModuleFactory for ImageRegionFactory {
                 "additionalProperties":false,
                 "required":["x","y","width","height"],
                 "properties":{
-                    "source":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{
-                        "kind":{"enum":["latest","latest_part","reference","projected"]},
-                        "id":{"type":"string","description":"Exact retained media reference ID for reference"},
-                        "source_digest":{"type":"string","description":"Certified source digest for projected"},
-                        "message_offset":{"type":"integer","minimum":0},
-                        "part_index":{"type":"integer","minimum":0}
-                    }},
+                    "source":source_schema(),
                     "x":{"type":"integer","minimum":0},
                     "y":{"type":"integer","minimum":0},
                     "width":{"type":"integer","minimum":1},
@@ -107,6 +120,14 @@ impl ModuleFactory for ImageRegionFactory {
             definition,
             dispatch: Arc::new(ImageRegionDispatch),
         })?;
+        if config.get("geometry").and_then(Value::as_bool) == Some(true) {
+            tools.insert(ToolEntry {
+                definition: ToolDefinition::function("media_image_info", Some(
+                    "Read trusted header geometry of an authorized PNG/JPEG (not a pixel observation). Use this when an original's encoded bytes cannot fit the current model route, then select a useful region with media_image_region. Select the exact retained reference ID or a certified projected source; the original is not modified."
+                ), json!({"type":"object","additionalProperties":false,"properties":{"source":source_schema()}})),
+                dispatch: Arc::new(ImageInfoDispatch),
+            })?;
+        }
         Ok(ModuleInstance::ToolPack(tools))
     }
 }
@@ -188,6 +209,117 @@ impl ToolDispatch for ImageRegionDispatch {
     }
 }
 
+fn select_source(
+    ctx: &ToolCallContext,
+    source: &Source,
+    id: &ToolId,
+) -> Result<MediaReference, ToolError> {
+    let invocation = ctx
+        .get::<ToolInvocationState>()
+        .ok_or_else(|| ToolError::permission_denied("no active media evidence view"))?;
+    let state = invocation.state();
+    match source {
+        Source::Latest => select_retained_media(state, None, None),
+        Source::LatestPart { part_index } => select_retained_media(state, None, Some(*part_index)),
+        Source::Reference { id } => select_retained_media(state, Some(id), None),
+        Source::Projected {
+            source_digest,
+            message_offset,
+            part_index,
+        } => select_projected_media(state, source_digest, *message_offset, *part_index),
+    }
+    .map_err(|e| match e {
+        EvidenceQueryError::Selection { reason, .. } => ToolError::invalid_arguments(reason),
+        EvidenceQueryError::Integrity(error) => ToolError::execution(id.clone(), error.to_string()),
+    })
+}
+
+fn image_format(parent: &MediaReference) -> Result<image::ImageFormat, ToolError> {
+    match parent.declared_mime().to_ascii_lowercase().as_str() {
+        "image/png" => Ok(image::ImageFormat::Png),
+        "image/jpeg" => Ok(image::ImageFormat::Jpeg),
+        _ => Err(ToolError::invalid_arguments(
+            "image adapter supports PNG and JPEG",
+        )),
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolDispatch for ImageInfoDispatch {
+    fn should_advertise(&self, context: &TypedExtensions) -> bool {
+        media_navigation_available(context)
+    }
+    fn approval_effect(&self) -> ApprovalEffect {
+        ApprovalEffect::ReadOnly
+    }
+    async fn call(
+        &self,
+        id: ToolId,
+        args: Value,
+        ctx: ToolCallContext,
+    ) -> ToolStream<TypedToolOutput> {
+        terminal_only(image_info(id, args, ctx).await)
+    }
+}
+
+async fn image_info(
+    id: ToolId,
+    args: Value,
+    ctx: ToolCallContext,
+) -> Result<TypedToolOutput, ToolError> {
+    let args: InfoArgs = serde_json::from_value(args)
+        .map_err(|err| ToolError::invalid_arguments(err.to_string()))?;
+    let parent = select_source(&ctx, &args.source, &id)?;
+    let format = image_format(&parent)?;
+    let run = ctx
+        .get::<RunContext>()
+        .ok_or_else(|| ToolError::permission_denied("no admitted media reader"))?;
+    let mut bytes = ImageBytes::default();
+    let len = parent.byte_len();
+    let mut offset = 0;
+    let mut end = len.min(MEDIA_INTEGRITY_CHUNK as u64);
+    let dimensions = loop {
+        read_original_media_range_to(&run, &parent, offset..end, &mut bytes)
+            .await
+            .map_err(|err| ToolError::execution(id.clone(), err.to_string()))?;
+        // No pixel raster decode. Read progressively only when an unusually
+        // long header has not yet yielded dimensions. Each range is read once.
+        let (returned, result) = tokio::task::spawn_blocking(move || {
+            let result = image::ImageReader::with_format(Cursor::new(bytes.0.as_slice()), format)
+                .into_dimensions();
+            (bytes, result)
+        })
+        .await
+        .map_err(|err| ToolError::execution(id.clone(), err.to_string()))?;
+        bytes = returned;
+        match result {
+            Ok(size) => break size,
+            Err(err) if end == len => {
+                return Err(ToolError::invalid_arguments(format!(
+                    "image header decode failed: {err}"
+                )));
+            }
+            Err(_) => {
+                offset = end;
+                end = len.min(end.saturating_mul(2));
+            }
+        }
+    };
+    let value = json!({"reference_id":parent.id(),"sha256":parent.sha256(),"declared_mime":parent.declared_mime(),
+        "width":dimensions.0,"height":dimensions.1,"coordinate_space":"decoded_encoded_pixels",
+        "header_bytes_inspected":end,"pixel_observation":false});
+    Ok(TypedToolOutput {
+        tool_id: id,
+        value: value.clone(),
+        model_output: vec![ContentBlock::Text {
+            text: format!(
+                "Verified header geometry, not a visual/pixel observation: {value}. Select coordinates only as useful; no original bytes were changed."
+            ),
+        }],
+        direct_result_proof: None,
+    })
+}
+
 async fn image_region(
     id: ToolId,
     args: Value,
@@ -204,33 +336,8 @@ async fn image_region(
             "invalid image region geometry",
         ));
     }
-    let invocation = ctx
-        .get::<ToolInvocationState>()
-        .ok_or_else(|| ToolError::permission_denied("no active media evidence view"))?;
-    let state = invocation.state();
-    let parent = match &args.source {
-        Source::Latest => select_retained_media(state, None, None),
-        Source::LatestPart { part_index } => select_retained_media(state, None, Some(*part_index)),
-        Source::Reference { id } => select_retained_media(state, Some(id), None),
-        Source::Projected {
-            source_digest,
-            message_offset,
-            part_index,
-        } => select_projected_media(state, source_digest, *message_offset, *part_index),
-    }
-    .map_err(|e| match e {
-        EvidenceQueryError::Selection { reason, .. } => ToolError::invalid_arguments(reason),
-        EvidenceQueryError::Integrity(error) => ToolError::execution(id.clone(), error.to_string()),
-    })?;
-    let format = match parent.declared_mime().to_ascii_lowercase().as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        _ => {
-            return Err(ToolError::invalid_arguments(
-                "image region adapter supports PNG and JPEG",
-            ));
-        }
-    };
+    let parent = select_source(&ctx, &args.source, &id)?;
+    let format = image_format(&parent)?;
     let mut bytes = ImageBytes::default();
     let parent_read = read_tool_media_parent(&ctx, &parent, 0..parent.byte_len(), &mut bytes)
         .await

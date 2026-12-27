@@ -18,9 +18,10 @@ pub(crate) use model_input::{
     OriginalMediaBinding, admit_committed_model_media, bind_child_media, bind_tool_media,
 };
 pub use model_input::{
-    has_media_references, is_media_block, media_block_reference, media_view_available,
-    model_media_references, read_original_media_range_to, read_original_model_media,
-    tool_model_blocks, tool_model_blocks_mut, validate_original_model_media,
+    has_media_references, is_media_block, media_block_reference, media_navigation_available,
+    media_view_available, model_media_references, read_original_media_range_to,
+    read_original_model_media, tool_model_blocks, tool_model_blocks_mut,
+    validate_original_model_media,
 };
 pub use nofy_tool::runtime::{MediaViewProvenance, MediaViewTransform};
 pub use read::{

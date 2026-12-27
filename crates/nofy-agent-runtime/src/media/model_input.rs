@@ -130,6 +130,14 @@ pub(crate) fn bind_tool_media(
 
 /// Pure tool-advertisement hint. Native invocation and reader checks remain
 /// mandatory; an extension or boolean does not grant access.
+/// Navigation is read-only and is independent of whether the bound
+/// immutable store permits a new derived view.
+pub fn media_navigation_available(extensions: &nofy_tool::runtime::TypedExtensions) -> bool {
+    extensions
+        .get::<OriginalMediaBinding>()
+        .is_some_and(|binding| binding.reader.has_visible_media())
+}
+
 pub fn media_view_available(extensions: &nofy_tool::runtime::TypedExtensions) -> bool {
     extensions
         .get::<OriginalMediaBinding>()
