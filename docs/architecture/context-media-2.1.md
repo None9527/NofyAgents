@@ -492,3 +492,129 @@ The deterministic compact/retrieve test runs four physical fixture calls
 and exactly one original-image retrieval after the metadata-only summary.
 The same actual local Qwen4 workflow also succeeds, with the original
 attachment still retained in the checkpoint and no inline base64.
+
+
+## Media 2.2: scoped reads, derived views and explicit transfer (next-stage design)
+
+Baseline: 2639b0bb, three platforms and SQLite/PostgreSQL/MySQL acceptance
+completed. This section is a plan, not a claim that the following capabilities
+are implemented. No UI work or replacement Agent Loop is required.
+
+### Stage V1 — range data plane, with the existing native authority
+
+The current catalog already admits `MediaReadRequest` and
+`HistoricalMediaReadRequest` ranges and records an immutable physical hold;
+`MediaBlobStore::read_range` verifies the touched chunks. The consumer path is
+still deliberately whole-object-only: `validate_full_read` demands 0..length,
+`collect_original` assembles and verifies one full byte buffer, and
+`BoundOriginalReader::read` always requests the whole object. Expose a scoped
+range consumer for trusted adapters without widening admission or returning
+an unowned byte stream.
+
+- Keep native job/mailbox/tool/branch/child lineage and reader lease checks,
+  existing physical read records, store resolver, and opaque reference. Do
+  not add a second byte catalog or permission map. An ID/hash is not authority.
+- A range is a half-open byte interval of the exact immutable original, never
+  a pixel/page/time coordinate. Pass the exact range through the existing
+  grant; enforce nonempty/in-bounds, exact length, and physical chunk integrity.
+  The trusted backend contract validates touched chunks before exposing their
+  slice, including custom backends; test corruption and short/overlong chunks.
+  Full reads continue to verify the original content SHA-256.
+- An adapter processes chunks inside the lifetime of the acquired hold. Only
+  a physically completed read, error/EOF, or a positively quiescent cancellation
+  boundary finishes that hold. If a future disappears or a read/write remains
+  uncertain, preserve the native hold for reconciliation. Never return a
+  detached caller-owned stream whose destructor silently publishes release.
+  Do not allocate a second full object simply to read a range.
+- The existing model original-byte path remains compatible. The new trusted
+  adapter API has no implicit default range, forced resolution or model context
+  cap; explicit backend or route capacity is a real operational constraint.
+
+Acceptance: same and historical root, authorized mailbox and tool sources,
+attached child, inherited branch and restart; exact range crossing chunk
+boundaries, large local source without full materialization, wrong reference,
+wrong recipient, out-of-bounds, corrupt chunk, cancelled/aborted reader and
+no premature hold release. Native SQLite/PG/MySQL must share the same proof
+semantics. Plain text and original-image wire behavior must not regress.
+
+### Stage V2 — deterministic views through ordinary extensible adapters
+
+A derived view is new immutable bytes with certified provenance, not the
+original silently converted to another representation. Use a trusted,
+declared adapter (registered through the existing factory/executor interfaces)
+to interpret a semantic selector. Runtime does not implement universal image,
+video, audio or document policy. The first end-to-end implementation should
+prove one image region or lossless orientation transform, then use the same
+port for timestamp, frame, page or audio adapters. A tool or model-provided
+string is not a trusted transform receipt.
+
+The canonical view identity binds the exact source reference and digest,
+adapter identity + version/code artifact, selector and its coordinate space,
+canonical parameters and operation order, original and output observations
+(e.g. source/display dimensions and transform), actual output digest/length,
+and originating accepted tool operation. Separate requested view identity
+from the resulting physical incarnation; reuse bytes only for the identical
+verified output identity within authorized visibility. A derived view is
+labeled as such in typed evidence and in model context. Preserve the original
+descriptor, exact source and transformation even if the derivative is cached.
+
+Publish a view using the existing tool-stage native terminal CAS. Extend its
+catalog proof narrowly for parent authorization/receipt and transform identity;
+do not introduce a hidden filesystem write path, automatic parent sharing,
+or arbitrary references in business JSON. In an unknown effect, keep staged
+bytes pinned and do not claim a completed transform. Cached representations
+must obey the same source/recipient authority and stable read/eviction proof.
+No default automatic conversion, and no extra model turn for ordinary images.
+
+The model decides whether to request the original or a semantic view. Extend
+the existing scoped context_evidence navigation rather than create a parallel
+memory system. A provider capability declares which media/wire forms it can
+actually consume; distinguish unsupported media, unavailable source, and
+capacity. Keep the exact original route for images that fit. Provider-specific
+upload or codec negotiation belongs in executors, not inner Runtime, and may
+not silently convert media into prose or substitute a preview for evidence.
+Text-only routes can see metadata/navigation explicitly but must not claim
+visual/audio observations. Legacy wire and serialized checkpoints remain
+compatible. Provider-side file IDs/expiry are transport facts, not evidence
+identities; an upload cache can be a later optimization, not a second source.
+
+Acceptance: independent pixel/region truth with original comparison, identical
+transform reproducibility and exact source receipt under reopen and Compact,
+real Qwen4 region inference, cross-route fallback without silent information
+loss, wrong source/selector/version/recipient rejection, bounded streaming
+under a large input, no raw media in checkpoint/pending requests/summary or
+tool business JSON. Measure end-to-end time, bytes and peak memory, not merely
+request size. Preserve original recoverability and model autonomy.
+
+### Stage V3 — explicit handoff and lifecycle closure
+
+A child does not inherit the parent's media authority by cloning extensions.
+An explicit handoff must originate from a verified visible source and a
+declared exact recipient (native root/child/thread/run/address or model-free
+workflow edge), with accepted operation/input/sequence and stable identity.
+Reuse existing native admission/acknowledgement or committed typed result
+where possible; record a durable handoff receipt, not a fresh source origin
+or duplicate blob. A recipient reads only its accepted subset; an unaccepted,
+replayed-but-different, rejected, or cancelled transfer is not a grant.
+Branch/rewind must prove handed-off media was in the exact copied prefix.
+Do not give sibling agents broad access or introduce a second Agent.
+
+Only after producer, view, handoff and pending-operation roots are represented
+in native reachability can physical GC or cross-Host transfer be enabled.
+Separate logical retention from physical quiescence: no deletion by elapsed
+TTL or stale worker lease, no deletion while reserved/uncertain writer,
+unreleased reader, retained history/branch, unresolved effect, handoff,
+derivation parent, or export/migration can reach the incarnation.
+A durable GC decision must bind the exact non-reused incarnation, catalog
+generation and fences, with replay-safe delete and independent confirmation.
+A database copy alone is not a full backup; transport immutable manifests and
+bytes, verify all digests before activate, and preserve authority/recipient
+semantics under a compatible migration. Never clean arbitrary workspace files.
+
+Acceptance: explicit selective sharing without new byte copy; child/peer/
+unrelated denial and replays, crash/reopen around native acceptance and physical
+reads, branch/rewind, exact cross-backend semantics. GC/transfer require a
+separate adversarial fault-injection matrix (writers/readers interrupted
+between physical I/O and durable acknowledgement, concurrent new references,
+partial export and missing/corrupt bytes, rollback). Ship deletion only after
+positive quiescence and complete live reachability proofs; until then pin.
