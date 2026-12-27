@@ -800,6 +800,70 @@ pub trait MediaStoreResolver: Send + Sync {
     }
 }
 
+/// Trusted range consumer. Chunks are provisional until the read returns Ok;
+/// a sink must not publish derived evidence from a failed or abandoned read.
+/// The native read owns the physical stream and its durable hold throughout.
+#[async_trait::async_trait]
+pub trait MediaRangeSink: Send {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Error>;
+}
+
+/// Native observation of one successfully completed byte range. Its digest
+/// identifies those bytes, not an access capability or a semantic view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaRangeObservation {
+    pub bytes_read: u64,
+    pub sha256: String,
+}
+
+pub(super) struct CollectBytes(pub(super) Vec<u8>);
+#[async_trait::async_trait]
+impl MediaRangeSink for CollectBytes {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+        self.0
+            .try_reserve(chunk.len())
+            .map_err(|_| invalid("original materialization allocation failed"))?;
+        self.0.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+/// Read the exact admitted range while retaining the native physical hold.
+/// A range is a byte interval, not a semantic selector or media resize.
+pub async fn read_original_job_range_to(
+    catalog: &dyn JobMediaReadCatalog,
+    resolver: &dyn MediaStoreResolver,
+    lease: &Lease,
+    request: &MediaReadRequest,
+    sink: &mut dyn MediaRangeSink,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<MediaRangeObservation, Error> {
+    request.validate()?;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let admission = catalog.hold_job_media(lease, request).await?;
+    finish_range_read(catalog, resolver, admission, sink, cancel).await
+}
+
+/// The same range consumer for a retained or newly accepted source, with
+/// independent native source and reader lineage proof at hold admission.
+pub async fn read_context_media_range_to(
+    catalog: &dyn JobMediaReadCatalog,
+    resolver: &dyn MediaStoreResolver,
+    lease: &Lease,
+    request: &HistoricalMediaReadRequest,
+    sink: &mut dyn MediaRangeSink,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<MediaRangeObservation, Error> {
+    request.validate()?;
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let admission = catalog.hold_context_media(lease, request).await?;
+    finish_range_read(catalog, resolver, admission, sink, cancel).await
+}
+
 /// Transient original-byte materialization for native wire encoders. Only a
 /// live original-job grant authorizes the read. No bytes enter a checkpoint or
 /// the catalog. This path is for representations requiring the complete input;
@@ -818,8 +882,9 @@ pub async fn read_original_job_bytes(
 ) -> Result<Vec<u8>, Error> {
     request.validate()?;
     validate_full_read(request.reference(), request.range(), max_bytes, cancel)?;
-    let admission = catalog.hold_job_media(lease, request).await?;
-    finish_full_read(catalog, resolver, admission, cancel).await
+    let mut sink = CollectBytes(Vec::new());
+    read_original_job_range_to(catalog, resolver, lease, request, &mut sink, cancel).await?;
+    Ok(sink.0)
 }
 
 /// Historical materialization uses the identical physical integrity and hold
@@ -834,11 +899,12 @@ pub async fn read_historical_job_bytes(
 ) -> Result<Vec<u8>, Error> {
     request.validate()?;
     validate_full_read(request.reference(), request.range(), max_bytes, cancel)?;
-    let admission = catalog.hold_context_media(lease, request).await?;
-    finish_full_read(catalog, resolver, admission, cancel).await
+    let mut sink = CollectBytes(Vec::new());
+    read_context_media_range_to(catalog, resolver, lease, request, &mut sink, cancel).await?;
+    Ok(sink.0)
 }
 
-fn validate_full_read(
+pub(super) fn validate_full_read(
     reference: &MediaReference,
     range: Range<u64>,
     max_bytes: Option<u64>,
@@ -859,36 +925,41 @@ fn validate_full_read(
     Ok(())
 }
 
-async fn finish_full_read(
+async fn finish_range_read(
     catalog: &dyn JobMediaReadCatalog,
     resolver: &dyn MediaStoreResolver,
     admission: MediaReadAdmission,
+    sink: &mut dyn MediaRangeSink,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<u8>, Error> {
+) -> Result<MediaRangeObservation, Error> {
     let MediaReadAdmission::Granted(grant) = admission else {
         return Err(invalid("original read grant was not newly issued"));
     };
     // The stream exists only in this future, never as an escaped caller-owned
     // value. Finish after EOF/error or at an observed quiescent chunk boundary.
-    let result = collect_original(resolver, &grant, cancel).await;
+    let result = consume_range(resolver, &grant, sink, cancel).await;
     catalog.finish_media_read(&grant).await?;
     result
 }
 
-async fn collect_original(
+async fn consume_range(
     resolver: &dyn MediaStoreResolver,
     grant: &MediaReadGrant,
+    sink: &mut dyn MediaRangeSink,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<u8>, Error> {
+) -> Result<MediaRangeObservation, Error> {
     use futures::StreamExt;
     use sha2::{Digest, Sha256};
     let store = resolver.resolve(grant.store_identity())?;
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut stream = store.read_range(grant.blob(), grant.range()).await?;
-    let expected = grant.reference().byte_len();
-    let mut bytes = Vec::new();
+    let range = grant.range();
+    let expected = range.end - range.start;
+    if range != (0..grant.reference().byte_len()) {
+        return consume_verified_partial(store.as_ref(), grant, sink, cancel).await;
+    }
+    let mut stream = store.read_range(grant.blob(), range).await?;
     let mut hash = Sha256::new();
     let mut total = 0u64;
     loop {
@@ -907,19 +978,111 @@ async fn collect_original(
         if chunk.is_empty() || total > expected {
             return Err(invalid("backend returned an invalid original byte stream"));
         }
-        bytes
-            .try_reserve(chunk.len())
-            .map_err(|_| invalid("original materialization allocation failed"))?;
         hash.update(&chunk);
-        bytes.extend_from_slice(&chunk);
+        sink.write_chunk(&chunk).await?;
     }
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    if total != expected || format!("{:x}", hash.finalize()) != grant.reference().sha256() {
+    let sha256 = format!("{:x}", hash.finalize());
+    if total != expected || sha256 != grant.reference().sha256() {
         return Err(invalid(
-            "materialized original bytes differ from immutable identity",
+            "materialized range bytes differ from immutable identity or length",
         ));
     }
-    Ok(bytes)
+    Ok(MediaRangeObservation {
+        bytes_read: total,
+        sha256,
+    })
+}
+
+/// A partial slice cannot be authenticated by hashing the slice against the
+/// original's full digest. Read the touched physical chunks, independently
+/// verify their manifest digests, and give the sink only the granted slice.
+/// Adjacent chunk bytes are storage-internal and never passed to the caller.
+async fn consume_verified_partial(
+    store: &dyn super::MediaBlobStore,
+    grant: &MediaReadGrant,
+    sink: &mut dyn MediaRangeSink,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<MediaRangeObservation, Error> {
+    use futures::StreamExt;
+    use sha2::{Digest, Sha256};
+    let blob = grant.blob();
+    let range = grant.range();
+    let stride = super::MEDIA_INTEGRITY_CHUNK as u64;
+    let start = range.start / stride * stride;
+    let end = range
+        .end
+        .div_ceil(stride)
+        .saturating_mul(stride)
+        .min(blob.byte_len());
+    let mut stream = store.read_range(blob, start..end).await?;
+    let mut offset = start;
+    let mut pending = Vec::new();
+    let mut hash = Sha256::new();
+    let mut selected = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        // As for whole reads, do not race cancellation against pending I/O.
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
+        let chunk = chunk?;
+        let buffered_at = offset.saturating_add(pending.len() as u64);
+        if chunk.is_empty() || chunk.len() as u64 > end.saturating_sub(buffered_at) {
+            return Err(invalid("backend returned invalid physical range length"));
+        }
+        let mut bytes = chunk.as_slice();
+        while !bytes.is_empty() {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let chunk_len = stride.min(end - offset) as usize;
+            let needed = chunk_len - pending.len();
+            let (part, rest) = bytes.split_at(needed.min(bytes.len()));
+            bytes = rest;
+            let physical = if pending.is_empty() && part.len() == chunk_len {
+                // Common case: a verified-aligned backend yields a full chunk.
+                part
+            } else {
+                pending
+                    .try_reserve(part.len())
+                    .map_err(|_| invalid("physical range chunk allocation failed"))?;
+                pending.extend_from_slice(part);
+                if pending.len() != chunk_len {
+                    continue;
+                }
+                pending.as_slice()
+            };
+            let index = offset / stride;
+            let digest = format!("{:x}", Sha256::digest(physical));
+            if blob.chunk_sha256().get(index as usize) != Some(&digest) {
+                return Err(invalid("physical range chunk digest differs from manifest"));
+            }
+            let chunk_end = offset + chunk_len as u64;
+            let from = range.start.saturating_sub(offset) as usize;
+            let until = (range.end.min(chunk_end) - offset) as usize;
+            let slice = physical
+                .get(from..until)
+                .ok_or_else(|| invalid("selected range outside verified chunk"))?;
+            hash.update(slice);
+            selected += slice.len() as u64;
+            sink.write_chunk(slice).await?;
+            offset = chunk_end;
+            pending.clear();
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if offset != end || !pending.is_empty() || selected != range.end - range.start {
+        return Err(invalid("physical range did not complete"));
+    }
+    Ok(MediaRangeObservation {
+        bytes_read: selected,
+        sha256: format!("{:x}", hash.finalize()),
+    })
 }

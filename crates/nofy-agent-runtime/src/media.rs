@@ -19,13 +19,14 @@ pub(crate) use model_input::{
 };
 pub use model_input::{
     has_media_references, is_media_block, media_block_reference, model_media_references,
-    read_original_model_media, tool_model_blocks, tool_model_blocks_mut,
-    validate_original_model_media,
+    read_original_media_range_to, read_original_model_media, tool_model_blocks,
+    tool_model_blocks_mut, validate_original_model_media,
 };
 pub use read::{
-    HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
-    MediaReadRecord, MediaReadRequest, MediaStoreResolver, read_historical_job_bytes,
-    read_original_job_bytes,
+    HistoricalMediaReadRequest, JobMediaReadCatalog, MediaRangeObservation, MediaRangeSink,
+    MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest, MediaStoreResolver,
+    read_context_media_range_to, read_historical_job_bytes, read_original_job_bytes,
+    read_original_job_range_to,
 };
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use read::{
@@ -198,6 +199,9 @@ pub trait MediaBlobStore: Send + Sync {
         source: MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaBlob, Error>;
+    /// Return only the requested byte interval, checking all touched
+    /// immutable manifest chunks before yielding their slices. An adapter
+    /// returning unverified storage bytes does not implement this contract.
     async fn read_range(
         &self,
         blob: &MediaBlob,

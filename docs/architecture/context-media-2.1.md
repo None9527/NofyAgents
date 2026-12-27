@@ -517,8 +517,10 @@ an unowned byte stream.
 - A range is a half-open byte interval of the exact immutable original, never
   a pixel/page/time coordinate. Pass the exact range through the existing
   grant; enforce nonempty/in-bounds, exact length, and physical chunk integrity.
-  The trusted backend contract validates touched chunks before exposing their
-  slice, including custom backends; test corruption and short/overlong chunks.
+  For partial reads the native consumer requests only the aligned touched
+  chunks from the trusted backend, checks their manifest hashes independently,
+  and exposes exactly the granted slice (no adjacent bytes). Extra memory is
+  at most one chunk for fragmented streams; no second full object read.
   Full reads continue to verify the original content SHA-256.
 - An adapter processes chunks inside the lifetime of the acquired hold. Only
   a physically completed read, error/EOF, or a positively quiescent cancellation
@@ -618,3 +620,25 @@ separate adversarial fault-injection matrix (writers/readers interrupted
 between physical I/O and durable acknowledgement, concurrent new references,
 partial export and missing/corrupt bytes, rollback). Ship deletion only after
 positive quiescence and complete live reachability proofs; until then pin.
+
+#### V1 implementation evidence (local before platform/database CI)
+
+Whole and partial reads now share the same admitted consumer and scoped reader
+entry. The full wire compatibility path still assembles only a demanded
+original and checks its complete hash. Partial reads verify aligned manifest
+chunks independently, including arbitrarily fragmented backend chunks, then
+stream only the exact requested slice and return its length and digest.
+The digest is an observation, never a permission. Aborted in-flight reads
+retain their existing native hold. No new storage schema or Agent round.
+
+The common publication contract now uses a multi-chunk 2 MiB+ original,
+tests a crossing 18-byte interval, verifies byte-exact output and a digest,
+rejects invalid/corrupt/short/overlong physical chunks, tests fragmented
+backends and cancellation/abandoned hold, and exercises historical reads.
+The ordinary managed Host independently exercises a native range-reading
+tool from the current source and an inherited source after reopen/fork,
+with rejection of an equal-content foreign descriptor. SQLite contract and
+five local store tests passed, Host media suite 8 active cases passed,
+and real Qwen4 repeated original-image Compact/recall (four physical
+requests, one image recall; Red then Blue). The real PostgreSQL/MySQL
+contract uses the same fixture and awaits this new candidate's CI.

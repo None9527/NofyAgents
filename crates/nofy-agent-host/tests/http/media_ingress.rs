@@ -1561,3 +1561,195 @@ async fn tool_media_wrong_output_slot_cannot_publish_or_reach_model() {
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+#[derive(Default)]
+struct ProbeBytes(Vec<u8>);
+#[async_trait::async_trait]
+impl nofy_agent_runtime::media::MediaRangeSink for ProbeBytes {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+        self.0.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct FixtureRangeProbe {
+    refs: Arc<Mutex<Option<[nofy_agent_runtime::media::MediaReference; 2]>>>,
+    observed: Arc<AtomicUsize>,
+}
+impl nofy_tool::runtime::Tool for FixtureRangeProbe {
+    type Args = Value;
+    type Output = Value;
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("probe_range").unwrap()
+    }
+    fn description(
+        &self,
+        _: &nofy_tool::runtime::ListToolsContext,
+    ) -> nofy_tool::types::ToolDescription {
+        nofy_tool::types::ToolDescription::new("probe_range", "Inspect an exact media byte range")
+    }
+    async fn run(
+        &self,
+        ctx: nofy_tool::runtime::ToolCallContext,
+        _: Value,
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
+        let [visible, foreign] = self.refs.lock().unwrap().clone().unwrap();
+        let context = ctx.get::<nofy_agent_runtime::RunContext>().unwrap();
+        let mut sink = ProbeBytes::default();
+        assert!(
+            nofy_agent_runtime::media::read_original_media_range_to(
+                &context,
+                &foreign,
+                2..5,
+                &mut sink
+            )
+            .await
+            .is_err()
+        );
+        assert!(sink.0.is_empty());
+        let observation = nofy_agent_runtime::media::read_original_media_range_to(
+            &context,
+            &visible,
+            2..5,
+            &mut sink,
+        )
+        .await
+        .map_err(|err| nofy_tool::runtime::ToolError::custom("range", err.to_string()))?;
+        assert_eq!(sink.0, [30, 40, 50]);
+        assert_eq!(observation.bytes_read, 3);
+        self.observed.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"range_sha256":observation.sha256, "verified":true}))
+    }
+}
+
+#[tokio::test]
+async fn native_tool_range_reads_only_its_exact_admitted_original() {
+    use nofy_agent_runtime::{
+        registry::{InstanceFactory, ModuleInstance},
+        tools::{ToolCatalog, ToolEntry},
+    };
+    let observed = Arc::new(AtomicUsize::new(0));
+    let refs = Arc::new(Mutex::new(None));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let relay = serve(Router::new().route(
+        "/v1/chat/completions",
+        route_post(move |Json(_): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let index = seen.fetch_add(1, Ordering::SeqCst);
+                if index.is_multiple_of(2) {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":format!("range-call-{index}"),"type":"function","function":{"name":"probe_range","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+                } else {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"verified"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+                }
+            }
+        }),
+    )).await;
+    let dir = tempfile::tempdir().unwrap();
+    make_test_state_dir_private(dir.path());
+    let make_host = || async {
+        let mut registry =
+            native::registry(Arc::new(Credentials(Arc::new(AtomicUsize::new(0))))).unwrap();
+        let mut tools = ToolCatalog::new();
+        tools
+            .insert(ToolEntry::typed(FixtureRangeProbe {
+                refs: refs.clone(),
+                observed: observed.clone(),
+            }))
+            .unwrap();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "test.media_probe",
+                "1",
+                ModuleInstance::ToolPack(tools),
+            )))
+            .unwrap();
+        KernelHost::builder(dir.path(), auth())
+            .with_registry(registry)
+            .build()
+            .await
+            .unwrap()
+    };
+    let host = make_host().await;
+    let server = serve(host.router()).await;
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    doc["modules"].as_array_mut().unwrap().push(
+        json!({"reference":{"id":"probe","version":"1"},"factory":"test.media_probe","config":{}}),
+    );
+    doc["programs"]["chat"]["definition"]["tool_packs"] = json!([{"id":"probe","version":"1"}]);
+    let release = import_value(&server, doc).await;
+    let bytes = [10, 20, 30, 40, 50, 60];
+    let original = host
+        .stage_original_media(
+            origin("range-root", "range-thread", 0),
+            "image/png".into(),
+            stream(&bytes),
+            None,
+        )
+        .await
+        .unwrap();
+    let foreign = host
+        .stage_original_media(
+            origin("range-foreign", "foreign-thread", 0),
+            "image/png".into(),
+            stream(&bytes),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(original.sha256(), foreign.sha256());
+    *refs.lock().unwrap() = Some([original.clone(), foreign]);
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(
+        &server,
+        "/api/v1/sessions/send",
+        json!({
+            "session_id":"range-session","run_id":"range-root","thread_id":"range-thread",
+            "system":"portable-assistant","release":release,"program":"chat",
+            "text":"probe the original","attachments":[InputPart::Media {reference:original}],
+            "idempotency_key":"range-first"
+        }),
+    )
+    .await;
+    let done = outcome(&server, "range-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+    drop(host);
+
+    let host = make_host().await;
+    let server = serve(host.router()).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    let fork = post(
+        &server,
+        "/api/v1/sessions/branch",
+        json!({
+            "source_session_id":"range-session","source_run_id":"range-root",
+            "session_id":"range-fork-session","run_id":"range-fork","thread_id":"range-fork-thread",
+            "text":"probe retained original","idempotency_key":"range-fork"
+        }),
+    )
+    .await;
+    assert_eq!(fork["phase"], "applied", "{fork}");
+    let done = outcome(&server, "range-fork").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}

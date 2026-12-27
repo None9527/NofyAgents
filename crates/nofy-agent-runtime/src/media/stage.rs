@@ -984,6 +984,9 @@ pub(crate) async fn publication_contract<
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let store = LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+    let stride = crate::media::MEDIA_INTEGRITY_CHUNK;
+    let mut payload = b"raw evidence".to_vec();
+    payload.extend((0..2 * stride + 37).map(|i| (i % 251) as u8));
     let mut descriptors = Vec::new();
     for stage in [&ticket, &wrong_position] {
         catalog
@@ -993,7 +996,7 @@ pub(crate) async fn publication_contract<
         let blob = store
             .ingest(
                 stage.incarnation(),
-                Box::pin(stream::iter([Ok(b"raw evidence".to_vec())])),
+                Box::pin(stream::iter([Ok(payload.clone())])),
                 None,
             )
             .await
@@ -1270,7 +1273,7 @@ pub(crate) async fn publication_contract<
         super::read_original_job_bytes(catalog, &resolve, &lease, &materialization, None, &cancel)
             .await
             .unwrap(),
-        b"raw evidence"
+        payload.as_slice()
     );
     assert!(
         catalog
@@ -1289,7 +1292,7 @@ pub(crate) async fn publication_contract<
         super::read_original_job_bytes(catalog, &resolve, &lease, &cancelled, None, &cancel)
             .await
             .unwrap(),
-        b"raw evidence"
+        payload.as_slice()
     );
 
     struct IncorrectBytes;
@@ -1305,10 +1308,13 @@ pub(crate) async fn publication_contract<
         }
         async fn read_range(
             &self,
-            _: &MediaBlob,
+            blob: &MediaBlob,
             _: std::ops::Range<u64>,
         ) -> Result<super::MediaByteStream, Error> {
-            Ok(Box::pin(stream::iter([Ok(b"bad evidence".to_vec())])))
+            Ok(Box::pin(stream::iter([Ok(vec![
+                0;
+                blob.byte_len() as usize
+            ])])))
         }
         async fn delete_incarnation(&self, _: &MediaIncarnation) -> Result<(), Error> {
             Err(conflict("unsupported test delete"))
@@ -1328,6 +1334,236 @@ pub(crate) async fn publication_contract<
         .is_err()
     );
     assert!(catalog.hold_job_media(&lease, &corrupt).await.is_err());
+
+    #[derive(Default)]
+    struct RangeSink {
+        bytes: Vec<u8>,
+        chunks: usize,
+        cancel_after_chunk: Option<tokio_util::sync::CancellationToken>,
+    }
+    #[async_trait]
+    impl super::MediaRangeSink for RangeSink {
+        async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+            self.chunks += 1;
+            self.bytes.extend_from_slice(chunk);
+            if let Some(cancel) = &self.cancel_after_chunk {
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+    let range = (stride - 7)..(stride + 11);
+    let partial = || {
+        super::MediaReadRequest::fresh(
+            ticket.job_origin().unwrap().clone(),
+            reference.clone(),
+            range.start as u64..range.end as u64,
+        )
+        .unwrap()
+    };
+    let request_range = partial();
+    let mut sink = RangeSink::default();
+    let observation = super::read_original_job_range_to(
+        catalog,
+        &resolve,
+        &lease,
+        &request_range,
+        &mut sink,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let expected = payload.get(range.clone()).unwrap();
+    assert_eq!(&sink.bytes, expected);
+    assert_eq!(sink.chunks, 2);
+    assert_eq!(observation.bytes_read, expected.len() as u64);
+    use sha2::Digest;
+    assert_eq!(
+        observation.sha256,
+        format!("{:x}", sha2::Sha256::digest(expected))
+    );
+    assert!(
+        catalog
+            .hold_job_media(&lease, &request_range)
+            .await
+            .is_err()
+    );
+
+    // A backend can fragment a physical chunk arbitrarily. The consumer
+    // still verifies whole chunks, never reading the unrelated third chunk.
+    struct FragmentedRange(Vec<u8>);
+    #[async_trait]
+    impl MediaBlobStore for FragmentedRange {
+        async fn ingest(
+            &self,
+            _: &MediaIncarnation,
+            _: super::MediaByteStream,
+            _: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            Err(conflict("unsupported test ingest"))
+        }
+        async fn read_range(
+            &self,
+            blob: &MediaBlob,
+            requested: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            assert_eq!(requested, 0..2 * crate::media::MEDIA_INTEGRITY_CHUNK as u64);
+            assert!(requested.end < blob.byte_len());
+            let chunks = self
+                .0
+                .get(requested.start as usize..requested.end as usize)
+                .unwrap()
+                .chunks(65_521)
+                .map(|bytes| Ok(bytes.to_vec()))
+                .collect::<Vec<_>>();
+            Ok(Box::pin(stream::iter(chunks)))
+        }
+        async fn delete_incarnation(&self, _: &MediaIncarnation) -> Result<(), Error> {
+            Err(conflict("unsupported test delete"))
+        }
+    }
+    let fragmented = partial();
+    let fragmented_resolver = Resolver(Arc::new(FragmentedRange(payload.clone())));
+    let mut sink = RangeSink::default();
+    assert_eq!(
+        super::read_original_job_range_to(
+            catalog,
+            &fragmented_resolver,
+            &lease,
+            &fragmented,
+            &mut sink,
+            &cancel,
+        )
+        .await
+        .unwrap(),
+        observation
+    );
+    assert_eq!(sink.bytes, expected);
+    assert_eq!(sink.chunks, 2);
+
+    let wrong_range = super::MediaReadRequest::fresh(
+        ticket.job_origin().unwrap().clone(),
+        reference.clone(),
+        0..reference.byte_len().saturating_add(1),
+    );
+    assert!(wrong_range.is_err());
+
+    // Cancellation at a completed chunk boundary releases this exact read,
+    // while a hard-aborted in-flight backend future stays pinned.
+    let interrupted = partial();
+    let stop_range = tokio_util::sync::CancellationToken::new();
+    let mut sink = RangeSink {
+        cancel_after_chunk: Some(stop_range.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        super::read_original_job_range_to(
+            catalog,
+            &resolve,
+            &lease,
+            &interrupted,
+            &mut sink,
+            &stop_range,
+        )
+        .await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(sink.chunks, 1);
+    assert!(catalog.hold_job_media(&lease, &interrupted).await.is_err());
+
+    struct InvalidRange(usize);
+    #[async_trait]
+    impl MediaBlobStore for InvalidRange {
+        async fn ingest(
+            &self,
+            _: &MediaIncarnation,
+            _: super::MediaByteStream,
+            _: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            Err(conflict("unsupported test ingest"))
+        }
+        async fn read_range(
+            &self,
+            _: &MediaBlob,
+            _: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            Ok(Box::pin(stream::iter([Ok(vec![0; self.0])])))
+        }
+        async fn delete_incarnation(&self, _: &MediaIncarnation) -> Result<(), Error> {
+            Err(conflict("unsupported test delete"))
+        }
+    }
+    for invalid_len in [0, 2 * stride - 1, 2 * stride, 2 * stride + 1] {
+        let invalid_request = partial();
+        let resolver = Resolver(Arc::new(InvalidRange(invalid_len)));
+        let mut sink = RangeSink::default();
+        assert!(
+            super::read_original_job_range_to(
+                catalog,
+                &resolver,
+                &lease,
+                &invalid_request,
+                &mut sink,
+                &cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            sink.bytes.is_empty(),
+            "invalid physical bytes must not become evidence"
+        );
+        assert!(
+            catalog
+                .hold_job_media(&lease, &invalid_request)
+                .await
+                .is_err()
+        );
+    }
+
+    struct PendingRange(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl MediaBlobStore for PendingRange {
+        async fn ingest(
+            &self,
+            _: &MediaIncarnation,
+            _: super::MediaByteStream,
+            _: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            Err(conflict("unsupported test ingest"))
+        }
+        async fn read_range(
+            &self,
+            _: &MediaBlob,
+            _: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            let started = self.0.clone();
+            Ok(Box::pin(stream::once(async move {
+                started.notify_one();
+                std::future::pending::<Result<Vec<u8>, Error>>().await
+            })))
+        }
+        async fn delete_incarnation(&self, _: &MediaIncarnation) -> Result<(), Error> {
+            Err(conflict("unsupported test delete"))
+        }
+    }
+    let pending = partial();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resolver = Resolver(Arc::new(PendingRange(started.clone())));
+    let mut sink = RangeSink::default();
+    let mut reading = Box::pin(super::read_original_job_range_to(
+        catalog, &resolver, &lease, &pending, &mut sink, &cancel,
+    ));
+    tokio::select! {
+        () = started.notified() => {},
+        done = &mut reading => panic!("in-flight read unexpectedly completed: {done:?}"),
+    }
+    drop(reading);
+    assert!(sink.bytes.is_empty());
+    assert!(matches!(
+        catalog.hold_job_media(&lease, &pending).await.unwrap(),
+        AlreadyHeld
+    ));
 
     // Lease release/staleness cannot retire the original reader. The new
     // owner cannot reuse its hold, and retiring the old reader cannot affect
@@ -1539,8 +1775,8 @@ pub(crate) async fn publication_contract<
             .is_err()
     );
     let second = super::HistoricalMediaReadRequest::fresh(
-        later,
-        thread,
+        later.clone(),
+        thread.clone(),
         reference.clone(),
         0..reference.byte_len(),
     )
@@ -1549,7 +1785,7 @@ pub(crate) async fn publication_contract<
         super::read_historical_job_bytes(catalog, &resolve, &reader, &second, None, &cancel)
             .await
             .unwrap(),
-        b"raw evidence"
+        payload.as_slice()
     );
     assert!(
         catalog
@@ -1557,6 +1793,21 @@ pub(crate) async fn publication_contract<
             .await
             .is_err()
     );
+    let part = super::HistoricalMediaReadRequest::fresh(
+        later,
+        thread,
+        reference.clone(),
+        range.start as u64..range.end as u64,
+    )
+    .unwrap();
+    let mut sink = RangeSink::default();
+    let observation =
+        super::read_context_media_range_to(catalog, &resolve, &reader, &part, &mut sink, &cancel)
+            .await
+            .unwrap();
+    assert_eq!(sink.bytes, expected);
+    assert_eq!(observation.bytes_read, expected.len() as u64);
+    assert!(catalog.hold_context_media(&reader, &part).await.is_err());
     catalog.release_lease(&reader).await.unwrap();
     ticket
 }

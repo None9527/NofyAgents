@@ -2,9 +2,9 @@
 //! lease. Only the same authority can issue the physical reader grant.
 use super::*;
 use crate::media::{
-    HistoricalMediaReadRequest, JobMediaOrigin, MediaReadRequest, MediaReference,
-    OriginalMediaBinding, OriginalMediaReader, ResolverHandle, read_historical_job_bytes,
-    read_original_job_bytes,
+    HistoricalMediaReadRequest, JobMediaOrigin, MediaRangeObservation, MediaRangeSink,
+    MediaReadRequest, MediaReference, OriginalMediaBinding, OriginalMediaReader, ResolverHandle,
+    read_context_media_range_to, read_original_job_range_to,
 };
 use std::{collections::BTreeMap, sync::RwLock};
 use tokio_util::sync::CancellationToken;
@@ -144,52 +144,45 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
             .await
     }
 
-    async fn read(
+    async fn read_range_into(
         &self,
         reference: &MediaReference,
-        max_bytes: Option<u64>,
+        range: std::ops::Range<u64>,
+        sink: &mut dyn MediaRangeSink,
         cancel: &CancellationToken,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<MediaRangeObservation, Error> {
         let origin = self.origin(reference)?;
         let catalog = self.store.media_catalog().ok_or_else(|| {
             Error::Composition("runtime authority has no media read catalog".into())
         })?;
         if let Some(origin) = origin {
-            let request = MediaReadRequest::fresh(
-                origin.clone(),
-                reference.clone(),
-                0..reference.byte_len(),
-            )?;
-            read_original_job_bytes(
+            let request = MediaReadRequest::fresh(origin.clone(), reference.clone(), range)?;
+            read_original_job_range_to(
                 catalog,
                 self.resolver.as_ref(),
                 &self.lease,
                 &request,
-                max_bytes,
+                sink,
                 cancel,
             )
             .await
         } else {
             let request = if let Some(address) = &self.child_address {
-                HistoricalMediaReadRequest::fresh_child(
-                    address.clone(),
-                    reference.clone(),
-                    0..reference.byte_len(),
-                )?
+                HistoricalMediaReadRequest::fresh_child(address.clone(), reference.clone(), range)?
             } else {
                 HistoricalMediaReadRequest::fresh(
                     self.run_id.clone(),
                     self.thread_id.clone(),
                     reference.clone(),
-                    0..reference.byte_len(),
+                    range,
                 )?
             };
-            read_historical_job_bytes(
+            read_context_media_range_to(
                 catalog,
                 self.resolver.as_ref(),
                 &self.lease,
                 &request,
-                max_bytes,
+                sink,
                 cancel,
             )
             .await

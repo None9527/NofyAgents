@@ -1,9 +1,9 @@
 //! Live original-job source binding. Never serialize a resolved byte buffer or
 //! grant in a ModelRequest/checkpoint. A trusted adapter resolves a reference
 //! only at its actual model transport boundary.
-use super::MediaReference;
 #[cfg(feature = "sqlite")]
 use super::MediaStoreResolver;
+use super::{MediaRangeObservation, MediaRangeSink, MediaReference};
 use crate::{Error, InputPart, Message, ModelRequest, RunContext};
 use std::sync::Arc;
 
@@ -25,12 +25,13 @@ pub(crate) trait OriginalMediaReader: Send + Sync {
         source: super::MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaReference, Error>;
-    async fn read(
+    async fn read_range_into(
         &self,
         reference: &MediaReference,
-        max_bytes: Option<u64>,
+        range: std::ops::Range<u64>,
+        sink: &mut dyn MediaRangeSink,
         cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Vec<u8>, Error>;
+    ) -> Result<MediaRangeObservation, Error>;
 }
 
 /// This capability is installed by the supervised original job, not by
@@ -143,9 +144,30 @@ pub async fn read_original_model_media(
 ) -> Result<Vec<u8>, Error> {
     let binding = source(context)?;
     binding.reader.validate(reference)?;
+    let range = 0..reference.byte_len();
+    super::read::validate_full_read(reference, range.clone(), max_bytes, &context.cancel)?;
+    let mut sink = super::read::CollectBytes(Vec::new());
     binding
         .reader
-        .read(reference, max_bytes, &context.cancel)
+        .read_range_into(reference, range, &mut sink, &context.cancel)
+        .await?;
+    Ok(sink.0)
+}
+
+/// Trusted transform adapters can stream an explicitly selected byte range
+/// from the active recipient, with the same native read fences as a model.
+/// No materialized bytes/physical grant escape through the run capability.
+pub async fn read_original_media_range_to(
+    context: &RunContext,
+    reference: &MediaReference,
+    range: std::ops::Range<u64>,
+    sink: &mut dyn MediaRangeSink,
+) -> Result<MediaRangeObservation, Error> {
+    let binding = source(context)?;
+    binding.reader.validate(reference)?;
+    binding
+        .reader
+        .read_range_into(reference, range, sink, &context.cancel)
         .await
 }
 
