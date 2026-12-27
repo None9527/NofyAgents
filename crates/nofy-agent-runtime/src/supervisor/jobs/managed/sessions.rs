@@ -737,7 +737,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         }
         let SessionTurnInput::New { run_id, input } = &request.turn;
         bounded_name(run_id)?;
-        crate::mailbox::validate_job_message(input)?;
+        crate::mailbox::validate_message(input)?;
 
         let body = serde_json::to_value(&request).map_err(db_error)?;
         let hash = content_digest(&("session.turn", session_id, &body))?;
@@ -1147,7 +1147,7 @@ impl SqliteStore {
         bounded_name(&session_key)?;
         bounded_name(&request.command_id)?;
         bounded_name(run_id)?;
-        crate::mailbox::validate_job_message(input)?;
+        crate::mailbox::validate_message(input)?;
         if submission.run_id != *run_id
             || managed_req.run_id != *run_id
             || submission.thread_key() != proof.key

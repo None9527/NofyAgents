@@ -178,6 +178,27 @@ async fn read_delivery(
     row.map(|row| decode_delivery(&row, address, Some(id)))
         .transpose()
 }
+/// Read the immutable delivered evidence without taking foreign session or
+/// address writer locks. The catalog independently verifies status and proof.
+pub(super) async fn media_delivery(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    origin: &crate::media::MailboxMediaOrigin,
+) -> Result<MailDelivery, Error> {
+    let stmt = core.query(
+        "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=$1 AND input_hash=$2",
+        "SELECT address_key,input_id,mail_seq,digest,payload,status,reason FROM nofy_runtime_mailbox_v1 WHERE address_hash=? AND input_hash=?",
+    );
+    let row = sqlx::query(stmt)
+        .bind(digest_key(&origin.address.key()?))
+        .bind(digest_key(&origin.input_id))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| invalid("mailbox media receipt missing"))?;
+    decode_delivery(&row, &origin.address, Some(&origin.input_id))
+}
+
 async fn require_fenced_recipient(
     state: &NetworkFencedState,
     tx: &mut NativeTransaction<'_>,
@@ -210,6 +231,12 @@ impl MailboxSender for NetworkRuntimeCore {
             if old.digest != digest {
                 return Err(invalid("input ID reused with different payload"));
             }
+            self.publish_media_sources(
+                &mut tx,
+                crate::media::mailbox_media_references(&envelope)?,
+                false,
+            )
+            .await?;
             tx.commit().await?;
             return Ok(old);
         }
@@ -254,6 +281,12 @@ impl MailboxSender for NetworkRuntimeCore {
         {
             return Err(invalid("mailbox capacity exceeded"));
         }
+        self.publish_media_sources(
+            &mut tx,
+            crate::media::mailbox_media_references(&envelope)?,
+            true,
+        )
+        .await?;
         let sequence = self.checked_sequence(&mut tx, "mail").await?;
         let stmt = self.query(
             concat!(
@@ -630,10 +663,18 @@ impl InputInbox for NetworkFencedState {
             InputStatus::Delivered
         };
         if old.status == expected && old.reason == rejection {
+            if rejection.is_none() {
+                self.core.confirm_mailbox_media(&mut tx, &old, true).await?;
+            }
             return Ok(());
         }
         if old.status != InputStatus::Claimed {
             return Err(invalid("input ack requires the original claimed delivery"));
+        }
+        if rejection.is_none() {
+            self.core
+                .confirm_mailbox_media(&mut tx, &old, false)
+                .await?;
         }
         let status = if rejection.is_some() {
             "rejected"

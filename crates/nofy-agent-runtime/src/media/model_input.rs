@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[async_trait::async_trait]
 pub(crate) trait OriginalMediaReader: Send + Sync {
     fn validate(&self, reference: &MediaReference) -> Result<(), Error>;
+    fn admit_committed(&self, reference: &MediaReference) -> Result<(), Error>;
     async fn read(
         &self,
         reference: &MediaReference,
@@ -41,6 +42,15 @@ fn source(context: &RunContext) -> Result<Arc<OriginalMediaBinding>, Error> {
         ));
     }
     Ok(binding)
+}
+
+/// Only the AgentHost invokes this after the native mailbox acknowledgment
+/// has committed. This live cache cannot replace the catalog acceptance proof.
+pub(crate) fn admit_committed_model_media(
+    context: &RunContext,
+    reference: &MediaReference,
+) -> Result<(), Error> {
+    source(context)?.reader.admit_committed(reference)
 }
 
 /// Trusted model adapters use this pure validation before reserving a request.

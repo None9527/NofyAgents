@@ -180,13 +180,66 @@ impl NetworkRuntimeCore {
         Ok(())
     }
 
+    pub(super) async fn confirm_mailbox_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        delivery: &crate::mailbox::MailDelivery,
+        replay: bool,
+    ) -> Result<(), Error> {
+        let references = crate::media::mailbox_media_references(&delivery.envelope)?;
+        if references.is_empty() {
+            return Ok(());
+        }
+        let proof = if replay {
+            None
+        } else {
+            let address = &delivery.envelope.address;
+            let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
+            let cp = self
+                .load_checkpoint(tx, &key, true)
+                .await?
+                .ok_or_else(|| invalid("mailbox media checkpoint missing"))?;
+            Some(crate::media::MailboxMediaAcceptance::from_checkpoint(
+                delivery, &cp,
+            )?)
+        };
+        for (origin, reference) in references {
+            let stage = self.read_media_source(tx, reference.id()).await?;
+            let confirmed =
+                stage
+                    .clone()
+                    .confirm_mailbox(&origin, reference, delivery, proof.as_ref())?;
+            if confirmed != stage {
+                self.update_media_stage(tx, &stage, &confirmed).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn publish_job_media(
         &self,
         tx: &mut NativeTransaction<'_>,
         submission: &crate::runtime_contract::ProgramSubmission,
         allow_publish: bool,
     ) -> Result<(), Error> {
-        for (origin, reference) in crate::media::job_media_references(submission)? {
+        self.publish_media_sources(
+            tx,
+            crate::media::job_media_references(submission)?,
+            allow_publish,
+        )
+        .await
+    }
+
+    pub(super) async fn publish_media_sources(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        references: Vec<(
+            crate::media::MediaSourceOrigin,
+            &crate::media::MediaReference,
+        )>,
+        allow_publish: bool,
+    ) -> Result<(), Error> {
+        for (origin, reference) in references {
             let stmt = self.query(
                 "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=$1 FOR UPDATE",
                 "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=? FOR UPDATE",
@@ -206,7 +259,7 @@ impl NetworkRuntimeCore {
             {
                 return Err(invalid("media stage record identity changed"));
             }
-            let published = stage.clone().publish_job(
+            let published = stage.clone().publish_source(
                 self.authority_identity(),
                 &origin,
                 reference,

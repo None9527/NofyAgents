@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-pub(crate) use sqlite::cancel_in_transaction;
+pub(crate) use sqlite::{cancel_in_transaction, media_delivery};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,16 +122,9 @@ impl MailEnvelope {
         Ok(format!("{:x}", Sha256::digest(value)))
     }
 }
+// Common shape validation. Exact source admission belongs to the native
+// job or mailbox transaction, never to this serializer.
 pub(crate) fn validate_message(message: &PendingInterjection<InputPart>) -> Result<(), Error> {
-    validate_message_parts(message, false)
-}
-pub(crate) fn validate_job_message(message: &PendingInterjection<InputPart>) -> Result<(), Error> {
-    validate_message_parts(message, true)
-}
-fn validate_message_parts(
-    message: &PendingInterjection<InputPart>,
-    allow_media: bool,
-) -> Result<(), Error> {
     if message.text.len() > 65536
         || message.attachments.len() > 8
         || (message.text.is_empty() && message.attachments.is_empty())
@@ -147,7 +140,7 @@ fn validate_message_parts(
                 if url.starts_with("https://")
                     || url.starts_with("http://")
                     || url.starts_with("data:image/") => {}
-            InputPart::Media { reference } if allow_media => reference.validate()?,
+            InputPart::Media { reference } => reference.validate()?,
             _ => {
                 return Err(Error::Composition(
                     "input attachments must be text up to 64 KiB or HTTP(S)/data images".into(),

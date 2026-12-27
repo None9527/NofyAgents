@@ -139,7 +139,7 @@ impl JobMediaReadCatalog for SqliteStore {
         let clock = self.clock.clone();
         self.transaction(move |tx| {
             check_lease(tx, &lease, clock.now_ms())?;
-            let job = source_job(tx, &request.origin().run_id)?;
+            let job = source_job(tx, &request.job_origin()?.run_id)?;
             active_reader(tx, &lease, &job.submission.run_id)?;
             let stage = source_stage(tx, request.reference().id())?;
             let grant = MediaReadGrant::authorize(&lease, &job, &stage, &request)?;
@@ -154,6 +154,13 @@ impl JobMediaReadCatalog for SqliteStore {
         lease: &Lease,
         request: &HistoricalMediaReadRequest,
     ) -> Result<MediaReadAdmission, Error> {
+        self.hold_context_media(lease, request).await
+    }
+    async fn hold_context_media(
+        &self,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
         request.validate()?;
         let lease = lease.clone();
         let request = request.clone();
@@ -163,17 +170,29 @@ impl JobMediaReadCatalog for SqliteStore {
             active_reader(tx, &lease, request.reader_run_id())?;
             let reader = source_job(tx, request.reader_run_id())?;
             let stage = source_stage(tx, request.reference().id())?;
-            let source = source_job(tx, &stage.ticket().origin().run_id)?;
-            let grant = if source.submission.thread_key() == reader.submission.thread_key() {
-                MediaReadGrant::authorize_historical(&lease, &reader, &source, &stage, &request)?
-            } else {
+            let source = source_job(tx, stage.ticket().origin().root_run_id())?;
+            let inherited = source.submission.thread_key() != reader.submission.thread_key();
+            if inherited {
                 crate::supervisor::jobs::verify_inherited_media(
                     tx,
                     &reader,
                     &source,
                     request.reference(),
                 )?;
-                MediaReadGrant::authorize_inherited(&lease, &reader, &source, &stage, &request)?
+            }
+            let grant = match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Job(_) if inherited => {
+                    MediaReadGrant::authorize_inherited(&lease, &reader, &source, &stage, &request)?
+                }
+                crate::media::MediaSourceOrigin::Job(_) => MediaReadGrant::authorize_historical(
+                    &lease, &reader, &source, &stage, &request,
+                )?,
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    let delivery = crate::mailbox::media_delivery(tx, origin)?;
+                    MediaReadGrant::authorize_mailbox(
+                        &lease, &reader, &source, &stage, &delivery, &request, inherited,
+                    )?
+                }
             };
             let admission = admit(tx, grant)?;
             check_lease(tx, &lease, clock.now_ms())?;

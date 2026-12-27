@@ -6,8 +6,9 @@ use nofy_agent_runtime::{
     Error,
     lease::LeaseAuthority,
     media::{
-        JobMediaOrigin, LocalMediaBlobStore, MediaBlobStore, MediaByteStream, MediaReference,
-        MediaStageCommand, MediaStageState, MediaStageTicket, MediaStoreResolver,
+        JobMediaOrigin, LocalMediaBlobStore, MailboxMediaOrigin, MediaBlobStore, MediaByteStream,
+        MediaReference, MediaSourceOrigin, MediaStageCommand, MediaStageState, MediaStageTicket,
+        MediaStoreResolver,
     },
     runtime_contract::RuntimeAuthorityPort,
 };
@@ -61,6 +62,31 @@ impl KernelHost {
         source: MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaReference> {
+        self.stage_source_media(origin.into(), declared_mime, source, max_bytes)
+            .await
+    }
+
+    /// Stage bytes for an exact asynchronous input address and attachment slot.
+    /// The caller submits the resulting typed reference through the native
+    /// mailbox. This operation alone does not admit or deliver that input.
+    pub async fn stage_mailbox_media(
+        &self,
+        origin: MailboxMediaOrigin,
+        declared_mime: String,
+        source: MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<MediaReference> {
+        self.stage_source_media(origin.into(), declared_mime, source, max_bytes)
+            .await
+    }
+
+    async fn stage_source_media(
+        &self,
+        origin: MediaSourceOrigin,
+        declared_mime: String,
+        source: MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<MediaReference> {
         let ingress = self.media_ingress.as_ref().ok_or_else(|| {
             HostError::Unavailable("default writable media store is not installed".into())
         })?;
@@ -74,7 +100,7 @@ impl KernelHost {
         let catalog = self.runtime.media_catalog().ok_or_else(|| {
             HostError::Unavailable("runtime does not support original media".into())
         })?;
-        let ticket = MediaStageTicket::fresh(
+        let ticket = MediaStageTicket::fresh_source(
             self.runtime.authority_identity().to_owned(),
             ingress.identity.clone(),
             origin,

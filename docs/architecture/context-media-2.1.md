@@ -367,3 +367,51 @@ maintain a parallel catalog or independent ownership scheme.
   just to register or resolve evidence. Verify on the full actual lifecycle,
   including failed enqueue/output, rejection, hook transformation, duplicate
   receipt, kill/reopen, branch truncation and cancellation.
+
+### In-turn mailbox media: root Agent producer
+
+The stage ticket now has a disjoint source origin (legacy initial job or
+mailbox address/ID/kind/index). The job JSON shape and its digest are unchanged.
+Both producers reuse the same catalog row and native publication primitive,
+with reachability committed atomically with their native admission. Mailbox
+retry verifies the existing reachable reference, never uploads or publishes
+another incarnation. The envelope remains small metadata, not raw bytes.
+
+Reachability is not delivery. The original mailbox claim is checkpointed,
+including exact raw capture and the accepted view. A hook can select or
+omit references from this input; it cannot introduce or duplicate a reference.
+The native acknowledgement transaction loads the exact recipient checkpoint
+once, verifies the pending acknowledgement, receipt sequence/digest and
+unique raw capture, and binds a small immutable acceptance certificate to
+the existing stage row (checkpoint revision, input digest, raw/view digests).
+A Delivered retry checks the existing certificate without creating a new one.
+A rejection or unacknowledged/pending input is not an accepted media source.
+All native read grants verify the current reader lease, typed source, exact
+original descriptor, native Delivered status and acceptance receipt; they
+share the existing physical read hold and stream retirement lifecycle.
+No database table or second catalog is introduced. Later same-thread reads
+and committed branch inheritance use the established job order and prefix
+proof, with the mailbox receipt as source evidence.
+
+The root reader is installed even for a text-only initial job where the
+catalog and resolver are available. It gains exactly accepted media after
+native ACK without rebinding the model route, restart, or LLM registration
+call. Checkpoint reconstruction retains the actual admitted original and
+accepted raw input captures; the live map is a visibility cache, not
+authority. The byte store is still independent of the producer.
+
+Validation: ordinary Host, exact-wire loopback and real RTX 5090 Qwen4
+35B-A3B visual requests; image A -> in-flight user correction with image B,
+same-ID replay, changed answer, subsequent text-only turn after Host reopen
+and cross-session fork. Additional deterministic and real-Qwen variants hold
+a harmless tool effect, submit B during the outstanding tool, then pause at
+the existing before-model gate after durable acceptance; rebuild the Host,
+replay the original input ID, and resolve the same gate. Independently
+check that the first frozen request has A but never B, the successor contains
+B exactly once after the settled tool result, and the tool effect runs once.
+This is a deliberate recoverable gate, not a claimed process-crash test.
+Network backend tests use the same ordinary Host fixtures with real PostgreSQL
+and MySQL in CI. Attached child media is explicitly not admitted until the
+child has its own reader under the root lease; a child cannot reuse the parent's
+binding. Tool-produced media and derived representations follow the same
+source algebra but remain the subsequent implementation boundary.

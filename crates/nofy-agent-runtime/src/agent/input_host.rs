@@ -21,7 +21,12 @@ fn message(input: &PendingInterjection<crate::InputPart>, framed: bool) -> Messa
         }
     }
 }
-fn validate_view(message: &Message, images: bool) -> Result<(), Error> {
+fn validate_view(
+    message: &Message,
+    images: bool,
+    attachments: &[crate::InputPart],
+) -> Result<(), Error> {
+    crate::media::verify_mailbox_media_view(message, attachments)?;
     match message {
         Message::User { content } if content.len() <= 1024 * 1024 => Ok(()),
         Message::UserParts { content } if !content.is_empty() && content.len() <= 9 => {
@@ -33,6 +38,11 @@ fn validate_view(message: &Message, images: bool) -> Result<(), Error> {
                             && (url.starts_with("http://")
                                 || url.starts_with("https://")
                                 || url.starts_with("data:image/")) => {}
+                    crate::InputPart::Media { reference }
+                        if images && reference.declared_mime().starts_with("image/") =>
+                    {
+                        reference.validate()?
+                    }
                     _ => {
                         return Err(Error::Composition(
                             "unsupported mailbox message part".into(),
@@ -116,6 +126,16 @@ impl AgentHost<'_> {
                 .await?;
             self.state.input_progress.unacknowledged = None;
             self.commit().await?;
+            if ack.rejection.is_none()
+                && let MailInput::Interject { message } | MailInput::FollowUp { message } =
+                    &ack.delivery.envelope.input
+            {
+                for attachment in &message.attachments {
+                    if let crate::InputPart::Media { reference } = attachment {
+                        crate::media::admit_committed_model_media(&self.context, reference)?;
+                    }
+                }
+            }
             self.emit(RunEvent::Input {
                 input_id: ack.delivery.envelope.input_id,
                 sequence: ack.delivery.sequence,
@@ -250,7 +270,11 @@ impl AgentHost<'_> {
                 )
                 .await;
         }
-        if let Err(error) = validate_view(&framed, self.agent.model_capabilities().image_input) {
+        if let Err(error) = validate_view(
+            &framed,
+            self.agent.model_capabilities().image_input,
+            &input.attachments,
+        ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
         }
         let operation = format!("mailbox:{}:{}", delivery.sequence, delivery.digest);
@@ -277,7 +301,11 @@ impl AgentHost<'_> {
                     .await;
             }
         };
-        if let Err(error) = validate_view(&view, self.agent.model_capabilities().image_input) {
+        if let Err(error) = validate_view(
+            &view,
+            self.agent.model_capabilities().image_input,
+            &input.attachments,
+        ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
         }
         self.start_mailbox_input()?;

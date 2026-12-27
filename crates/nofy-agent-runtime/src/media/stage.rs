@@ -34,6 +34,79 @@ impl JobMediaOrigin {
     }
 }
 
+/// Exact in-turn input address and original attachment position. The identity
+/// is bound before byte I/O, and is not itself proof of successful delivery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxMediaOrigin {
+    pub address: crate::mailbox::InputAddress,
+    pub input_id: String,
+    pub kind: crate::mailbox::InputKind,
+    pub attachment_index: u64,
+}
+
+impl MailboxMediaOrigin {
+    fn validate(&self) -> Result<(), Error> {
+        self.address.key()?;
+        if self.input_id.trim().is_empty()
+            || self.input_id.len() > 256
+            || self.kind == crate::mailbox::InputKind::Tool
+        {
+            return Err(conflict("invalid mailbox origin identity"));
+        }
+        Ok(())
+    }
+}
+
+/// A single source algebra for the immutable physical catalog. The legacy
+/// job variant remains the same untagged JSON object, including field order,
+/// to preserve existing serialized tickets and receipt digests. The mailbox
+/// shape is disjoint and explicitly carries the full native input identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MediaSourceOrigin {
+    Job(JobMediaOrigin),
+    Mailbox(MailboxMediaOrigin),
+}
+
+impl MediaSourceOrigin {
+    pub fn root_run_id(&self) -> &str {
+        match self {
+            Self::Job(origin) => &origin.run_id,
+            Self::Mailbox(origin) => &origin.address.root_run_id,
+        }
+    }
+    pub fn thread_id(&self) -> &str {
+        match self {
+            Self::Job(origin) => &origin.thread_id,
+            Self::Mailbox(origin) => &origin.address.thread_id,
+        }
+    }
+    pub fn job(&self) -> Result<&JobMediaOrigin, Error> {
+        match self {
+            Self::Job(origin) => Ok(origin),
+            Self::Mailbox(_) => Err(conflict("media origin is not an initial job attachment")),
+        }
+    }
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Job(origin) => origin.validate(),
+            Self::Mailbox(origin) => origin.validate(),
+        }
+    }
+}
+
+impl From<JobMediaOrigin> for MediaSourceOrigin {
+    fn from(origin: JobMediaOrigin) -> Self {
+        Self::Job(origin)
+    }
+}
+impl From<MailboxMediaOrigin> for MediaSourceOrigin {
+    fn from(origin: MailboxMediaOrigin) -> Self {
+        Self::Mailbox(origin)
+    }
+}
+
 /// Model-facing reference metadata: no physical locator, writer ticket, or
 /// storage path. Possession of the opaque id/digest does not grant access.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -101,7 +174,7 @@ pub struct MediaStageTicket {
     incarnation: MediaIncarnation,
     writer: MediaIncarnation,
     reference_id: String,
-    origin: JobMediaOrigin,
+    origin: MediaSourceOrigin,
     declared_mime: String,
 }
 
@@ -110,6 +183,15 @@ impl MediaStageTicket {
         authority: String,
         store: String,
         origin: JobMediaOrigin,
+        declared_mime: String,
+    ) -> Result<Self, Error> {
+        Self::fresh_source(authority, store, origin.into(), declared_mime)
+    }
+
+    pub fn fresh_source(
+        authority: String,
+        store: String,
+        origin: MediaSourceOrigin,
         declared_mime: String,
     ) -> Result<Self, Error> {
         let ticket = Self {
@@ -138,8 +220,11 @@ impl MediaStageTicket {
     pub fn reference_id(&self) -> &str {
         &self.reference_id
     }
-    pub fn origin(&self) -> &JobMediaOrigin {
+    pub fn origin(&self) -> &MediaSourceOrigin {
         &self.origin
+    }
+    pub fn job_origin(&self) -> Result<&JobMediaOrigin, Error> {
+        self.origin.job()
     }
     pub fn validate(&self) -> Result<(), Error> {
         self.origin.validate()?;
@@ -182,11 +267,120 @@ pub enum MediaStageState {
     },
 }
 
+/// Small native acceptance certificate. Publication pins the original for
+/// storage; this second, immutable fact proves the actual user-input commit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MailboxMediaAcceptance {
+    sequence: u64,
+    delivery_digest: String,
+    checkpoint_revision: u64,
+    raw_digest: String,
+    view_digest: String,
+}
+
+impl MailboxMediaAcceptance {
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn from_checkpoint(
+        delivery: &crate::mailbox::MailDelivery,
+        checkpoint: &crate::Checkpoint,
+    ) -> Result<Self, Error> {
+        use crate::{InputPart, Message, mailbox::MailInput};
+        delivery.validate()?;
+        let progress = &checkpoint.state.input_progress;
+        let ack = progress
+            .unacknowledged
+            .as_ref()
+            .ok_or_else(|| conflict("mailbox media missing committed acknowledgement"))?;
+        if checkpoint.state.execution_run_id.as_deref() != Some(&delivery.envelope.address.run_id)
+            || ack.rejection.is_some()
+            || ack.delivery.sequence != delivery.sequence
+            || ack.delivery.digest != delivery.digest
+            || ack.delivery.envelope.fingerprint()? != delivery.digest
+            || progress.delivered.get(&delivery.sequence) != Some(&delivery.digest)
+        {
+            return Err(conflict("mailbox media acknowledgement identity differs"));
+        }
+        let (MailInput::Interject { message } | MailInput::FollowUp { message }) =
+            &delivery.envelope.input
+        else {
+            return Err(conflict("non-message mailbox media acknowledgement"));
+        };
+        let raw = Message::UserParts {
+            content: std::iter::once(InputPart::Text {
+                text: message.text.clone(),
+            })
+            .chain(message.attachments.iter().cloned())
+            .collect(),
+        };
+        let mut matches = progress.capture.iter().filter(|(_, value)| **value == raw);
+        let (index, _) = matches
+            .next()
+            .ok_or_else(|| conflict("mailbox media raw capture missing"))?;
+        if matches.next().is_some() {
+            return Err(conflict("mailbox media raw capture ambiguous"));
+        }
+        let view = checkpoint
+            .state
+            .messages
+            .get(*index)
+            .ok_or_else(|| conflict("mailbox media accepted view missing"))?;
+        verify_mailbox_media_view(view, &message.attachments)?;
+        let proof = Self {
+            sequence: delivery.sequence,
+            delivery_digest: delivery.digest.clone(),
+            checkpoint_revision: checkpoint.revision,
+            raw_digest: crate::system::content_digest(&raw)?,
+            view_digest: crate::system::content_digest(view)?,
+        };
+        proof.validate()?;
+        Ok(proof)
+    }
+    fn validate(&self) -> Result<(), Error> {
+        if self.sequence == 0
+            || self.checkpoint_revision == 0
+            || ![&self.delivery_digest, &self.raw_digest, &self.view_digest]
+                .into_iter()
+                .all(|s| super::canonical_digest(s))
+        {
+            return Err(conflict("invalid mailbox media acceptance receipt"));
+        }
+        Ok(())
+    }
+    pub(crate) fn matches_delivery(&self, delivery: &crate::mailbox::MailDelivery) -> bool {
+        self.sequence == delivery.sequence && self.delivery_digest == delivery.digest
+    }
+}
+
+/// A hook may select or omit an admitted source, but never manufacture a new
+/// media reference or duplicate one input slot into multiple model inputs.
+pub(crate) fn verify_mailbox_media_view(
+    view: &crate::Message,
+    attachments: &[crate::InputPart],
+) -> Result<(), Error> {
+    if let crate::Message::UserParts { content } = view {
+        let mut selected = std::collections::BTreeSet::new();
+        for part in content {
+            if let crate::InputPart::Media { reference } = part {
+                reference.validate()?;
+                if !attachments.iter().any(|actual| actual == part)
+                    || !selected.insert(reference.id())
+                {
+                    return Err(conflict("mailbox hook introduced or duplicated media"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaStage {
     ticket: MediaStageTicket,
     state: MediaStageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mailbox_acceptance: Option<MailboxMediaAcceptance>,
 }
 
 impl MediaStage {
@@ -217,10 +411,10 @@ impl MediaStage {
 
     // Only the existing Runtime admission transaction may invoke this.
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
-    pub(crate) fn publish_job(
+    pub(crate) fn publish_source(
         mut self,
         authority: &str,
-        origin: &JobMediaOrigin,
+        origin: &MediaSourceOrigin,
         reference: &MediaReference,
         allow_publish: bool,
     ) -> Result<Self, Error> {
@@ -229,7 +423,7 @@ impl MediaStage {
             || &self.reference()? != reference
         {
             return Err(conflict(
-                "media source or reference does not match admitted job",
+                "media source or reference does not match admitted source",
             ));
         }
         match &self.state {
@@ -244,10 +438,55 @@ impl MediaStage {
         }
     }
 
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn confirm_mailbox(
+        mut self,
+        origin: &MediaSourceOrigin,
+        reference: &MediaReference,
+        delivery: &crate::mailbox::MailDelivery,
+        proof: Option<&MailboxMediaAcceptance>,
+    ) -> Result<Self, Error> {
+        if self.ticket.origin() != origin
+            || &self.reference()? != reference
+            || !matches!(self.state, MediaStageState::Reachable { .. })
+        {
+            return Err(conflict(
+                "mailbox media source not published for this delivery",
+            ));
+        }
+        if let Some(existing) = &self.mailbox_acceptance {
+            if !existing.matches_delivery(delivery) || proof.is_some_and(|new| new != existing) {
+                return Err(conflict("mailbox media acceptance changed"));
+            }
+        } else {
+            let proof = proof.ok_or_else(|| conflict("mailbox media acceptance is missing"))?;
+            if !proof.matches_delivery(delivery) {
+                return Err(conflict("mailbox media acceptance delivery differs"));
+            }
+            self.mailbox_acceptance = Some(proof.clone());
+        }
+        self.validate_for(&self.ticket)?;
+        Ok(self)
+    }
+
+    pub(crate) fn mailbox_acceptance(&self) -> Option<&MailboxMediaAcceptance> {
+        self.mailbox_acceptance.as_ref()
+    }
+
     pub fn validate_for(&self, ticket: &MediaStageTicket) -> Result<(), Error> {
         ticket.validate()?;
         if &self.ticket != ticket {
             return Err(conflict("original reservation identity differs"));
+        }
+        if let Some(proof) = &self.mailbox_acceptance {
+            proof.validate()?;
+            if !matches!(self.ticket.origin(), MediaSourceOrigin::Mailbox(_))
+                || !matches!(self.state, MediaStageState::Reachable { .. })
+            {
+                return Err(conflict(
+                    "mailbox acceptance is inconsistent with source state",
+                ));
+            }
         }
         if let MediaStageState::Verified { blob }
         | MediaStageState::Reachable { blob }
@@ -270,23 +509,65 @@ impl MediaStage {
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn job_media_references(
     submission: &crate::runtime_contract::ProgramSubmission,
-) -> Result<Vec<(JobMediaOrigin, &MediaReference)>, Error> {
+) -> Result<Vec<(MediaSourceOrigin, &MediaReference)>, Error> {
     let mut references = Vec::new();
     if let Some(input) = &submission.input {
         for (index, attachment) in input.attachments.iter().enumerate() {
             if let crate::InputPart::Media { reference } = attachment {
                 reference.validate()?;
                 references.push((
-                    JobMediaOrigin {
+                    MediaSourceOrigin::Job(JobMediaOrigin {
                         run_id: submission.run_id.clone(),
                         thread_id: submission.thread_id.clone(),
                         attachment_index: u64::try_from(index)
                             .map_err(|_| conflict("attachment index overflow"))?,
-                    },
+                    }),
                     reference,
                 ));
             }
         }
+    }
+    Ok(references)
+}
+
+/// Only the exact immutable envelope can publish a mailbox source. The
+/// accepted delivery is proved separately from the storage publication.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn mailbox_media_references(
+    envelope: &crate::mailbox::MailEnvelope,
+) -> Result<Vec<(MediaSourceOrigin, &MediaReference)>, Error> {
+    use crate::mailbox::MailInput;
+    let (MailInput::Interject { message } | MailInput::FollowUp { message }) = &envelope.input
+    else {
+        return Ok(Vec::new());
+    };
+    let mut references = Vec::new();
+    for (index, attachment) in message.attachments.iter().enumerate() {
+        if let crate::InputPart::Media { reference } = attachment {
+            reference.validate()?;
+            let origin = MailboxMediaOrigin {
+                address: envelope.address.clone(),
+                input_id: envelope.input_id.clone(),
+                kind: envelope.input.kind(),
+                attachment_index: u64::try_from(index)
+                    .map_err(|_| conflict("attachment index overflow"))?,
+            };
+            origin.validate()?;
+            references.push((MediaSourceOrigin::Mailbox(origin), reference));
+        }
+    }
+    // This phase binds the supervised root Agent reader. A child must acquire
+    // its own recipient-scoped reader before accepting media; it must never
+    // fall back to the parent's live binding.
+    if !references.is_empty() && envelope.address.run_id != envelope.address.root_run_id {
+        return Err(conflict(
+            "attached child mailbox media reader is not installed",
+        ));
+    }
+    // Deterministic catalog lock order across concurrent network transactions.
+    references.sort_by(|a, b| a.1.id().cmp(b.1.id()));
+    if references.windows(2).any(|p| p[0].1.id() == p[1].1.id()) {
+        return Err(conflict("duplicate mailbox media reference"));
     }
     Ok(references)
 }
@@ -312,6 +593,7 @@ impl MediaStageCommand {
                 Self::Reserve => Ok(MediaStage {
                     ticket: ticket.clone(),
                     state: MediaStageState::Reserved,
+                    mailbox_acceptance: None,
                 }),
                 _ => Err(conflict("original reservation missing")),
             };
@@ -672,8 +954,12 @@ pub(crate) async fn publication_contract<
         .await
         .unwrap();
     let reference = reachable.reference().unwrap();
-    let request =
-        super::MediaReadRequest::fresh(ticket.origin().clone(), reference.clone(), 4..12).unwrap();
+    let request = super::MediaReadRequest::fresh(
+        ticket.job_origin().unwrap().clone(),
+        reference.clone(),
+        4..12,
+    )
+    .unwrap();
     assert!(
         catalog.hold_job_media(&lease, &request).await.is_err(),
         "queued is not active read authority"
@@ -748,7 +1034,7 @@ pub(crate) async fn publication_contract<
     assert!(catalog.hold_job_media(&foreign, &request).await.is_err());
     catalog.release_lease(&foreign).await.unwrap();
 
-    let mut wrong_origin = ticket.origin().clone();
+    let mut wrong_origin = ticket.job_origin().unwrap().clone();
     wrong_origin.attachment_index = 1;
     let wrong_request =
         super::MediaReadRequest::fresh(wrong_origin, reference.clone(), 4..12).unwrap();
@@ -767,7 +1053,8 @@ pub(crate) async fn publication_contract<
         .unwrap();
     assert_eq!(other.sha256(), reference.sha256());
     let wrong_reference =
-        super::MediaReadRequest::fresh(ticket.origin().clone(), other.clone(), 4..12).unwrap();
+        super::MediaReadRequest::fresh(ticket.job_origin().unwrap().clone(), other.clone(), 4..12)
+            .unwrap();
     assert!(
         catalog
             .hold_job_media(&lease, &wrong_reference)
@@ -824,7 +1111,7 @@ pub(crate) async fn publication_contract<
     let cancel = tokio_util::sync::CancellationToken::new();
     let full = || {
         super::MediaReadRequest::fresh(
-            ticket.origin().clone(),
+            ticket.job_origin().unwrap().clone(),
             reference.clone(),
             0..reference.byte_len(),
         )
@@ -925,8 +1212,12 @@ pub(crate) async fn publication_contract<
             .await
             .is_err()
     );
-    let fresh =
-        super::MediaReadRequest::fresh(ticket.origin().clone(), reference.clone(), 0..3).unwrap();
+    let fresh = super::MediaReadRequest::fresh(
+        ticket.job_origin().unwrap().clone(),
+        reference.clone(),
+        0..3,
+    )
+    .unwrap();
     let Granted(second) = catalog.hold_job_media(&replacement, &fresh).await.unwrap() else {
         panic!("new reader")
     };
@@ -1132,4 +1423,82 @@ pub(crate) async fn publication_contract<
     );
     catalog.release_lease(&reader).await.unwrap();
     ticket
+}
+
+#[cfg(test)]
+mod source_origin_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn original_job_ticket_preserves_legacy_wire_and_digest() {
+        let original = JobMediaOrigin {
+            run_id: "old-run".into(),
+            thread_id: "old-thread".into(),
+            attachment_index: 2,
+        };
+        let ticket = MediaStageTicket::fresh(
+            "authority".into(),
+            "store".into(),
+            original.clone(),
+            "image/png".into(),
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&ticket).unwrap();
+        assert_eq!(wire["origin"], serde_json::to_value(original).unwrap());
+        let legacy = json!({
+            "authority":ticket.authority,
+            "store":ticket.store,
+            "incarnation":ticket.incarnation,
+            "writer":ticket.writer,
+            "reference_id":ticket.reference_id,
+            "origin":{"run_id":"old-run","thread_id":"old-thread","attachment_index":2},
+            "declared_mime":"image/png"
+        });
+        assert_eq!(wire, legacy);
+        assert_eq!(
+            crate::system::content_digest(&ticket).unwrap(),
+            crate::system::content_digest(&legacy).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<MediaStageTicket>(legacy).unwrap(),
+            ticket
+        );
+    }
+
+    #[test]
+    fn mailbox_source_is_disjoint_and_invalid_mixed_shapes_fail_closed() {
+        use crate::mailbox::{InputAddress, InputKind};
+        let origin = MailboxMediaOrigin {
+            address: InputAddress {
+                root_run_id: "root".into(),
+                run_id: "root".into(),
+                thread_id: "thread".into(),
+                agent: "main".into(),
+            },
+            input_id: "input".into(),
+            kind: InputKind::Interject,
+            attachment_index: 0,
+        };
+        let source = MediaSourceOrigin::Mailbox(origin.clone());
+        let mut wire = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            serde_json::from_value::<MediaSourceOrigin>(wire.clone()).unwrap(),
+            source
+        );
+        assert!(source.job().is_err());
+        wire["run_id"] = json!("forged");
+        assert!(serde_json::from_value::<MediaSourceOrigin>(wire).is_err());
+        let mut origin = origin;
+        origin.kind = InputKind::Tool;
+        assert!(
+            MediaStageTicket::fresh_source(
+                "authority".into(),
+                "store".into(),
+                origin.into(),
+                "image/png".into()
+            )
+            .is_err()
+        );
+    }
 }

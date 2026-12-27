@@ -8,7 +8,7 @@ mod model_input;
 mod read;
 mod stage;
 pub use local::LocalMediaBlobStore;
-pub(crate) use model_input::OriginalMediaBinding;
+pub(crate) use model_input::{OriginalMediaBinding, admit_committed_model_media};
 #[cfg(feature = "sqlite")]
 pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
 pub use model_input::{
@@ -16,13 +16,13 @@ pub use model_input::{
     read_original_model_media, tool_model_blocks, tool_model_blocks_mut,
     validate_original_model_media,
 };
-#[cfg(any(feature = "sqlite", feature = "network-storage"))]
-pub(crate) use read::verify_published_job_source;
 pub use read::{
     HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
     MediaReadRecord, MediaReadRequest, MediaStoreResolver, read_historical_job_bytes,
     read_original_job_bytes,
 };
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use read::{verify_published_job_source, verify_published_mailbox_source};
 pub use stage::*;
 
 /// Optional media catalog issued by the same Runtime authority, never an independent side database.

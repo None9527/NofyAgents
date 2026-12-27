@@ -522,3 +522,553 @@ async fn managed_ingress_does_not_poll_source_for_custom_resolver_or_invalid_ori
 }
 
 use sha2::Digest;
+
+#[tokio::test]
+async fn mailbox_media_steer_live_native_request() {
+    mailbox_media_contract(vec![1, 2, 3], vec![4, 5, 6], false, None).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native PostgreSQL media Host database"]
+async fn network_media_mailbox_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    mailbox_media_contract(vec![1, 2, 3], vec![4, 5, 6], false, Some(&url)).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native MySQL media Host database"]
+async fn network_media_mailbox_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    mailbox_media_contract(vec![1, 2, 3], vec![4, 5, 6], false, Some(&url)).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_mailbox_media_steer() {
+    let a = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_A").unwrap()).unwrap();
+    let b = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_B").unwrap()).unwrap();
+    mailbox_media_contract(a, b, true, None).await;
+}
+
+async fn mailbox_media_contract(a: Vec<u8>, b: Vec<u8>, live: bool, network: Option<&str>) {
+    use nofy_agent_runtime::{
+        mailbox::{InputAddress, InputKind},
+        media::MailboxMediaOrigin,
+    };
+    let a_wire = STANDARD.encode(&a);
+    let b_wire = STANDARD.encode(&b);
+    assert_ne!(a_wire, b_wire);
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = calls.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let pending = entered.clone();
+    let gate = release_first.clone();
+    let relay = serve(Router::new().route(
+        "/v1/chat/completions",
+        route_post(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            let pending = pending.clone();
+            let gate = gate.clone();
+            async move {
+                let index = {
+                    let mut requests = captured.lock().unwrap();
+                    let index = requests.len();
+                    requests.push(body.clone());
+                    index
+                };
+                if index == 0 {
+                    pending.notify_one();
+                    gate.notified().await;
+                }
+                if live {
+                    let response = reqwest::Client::new()
+                        .post("http://127.0.0.1:30000/v1/chat/completions")
+                        .json(&body).send().await.unwrap();
+                    let status = response.status();
+                    let content_type = response.headers()["content-type"].clone();
+                    let bytes = response.bytes().await.unwrap();
+                    return (status, [(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response();
+                }
+                let content = if index == 0 { "Red" } else { "Blue" };
+                Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}})).into_response()
+            }
+        }),
+    )).await;
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let host = selected_host(dir.path(), reads.clone(), network).await;
+    let server = serve(host.router()).await;
+    let model = if live { "qwen4-35b-a3b" } else { "test-model" };
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    doc["modules"][0]["config"]["models"] = json!([model]);
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][1]["config"]["model"] = json!(model);
+    doc["modules"][2]["config"]["text"] = json!(
+        "Answer the user's latest visual question using the latest supplied image. Reply only with the requested color."
+    );
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    let release = import_value(&server, doc).await;
+    let first = host
+        .stage_original_media(
+            origin("mail-root", "mail-thread", 0),
+            "image/png".into(),
+            stream(&a),
+            None,
+        )
+        .await
+        .unwrap();
+    let first_part = serde_json::to_value(InputPart::Media { reference: first }).unwrap();
+    let stop = CancellationToken::new();
+    let worker_host = host.clone();
+    let token = stop.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+
+    post(
+        &server,
+        "/api/v1/sessions/send",
+        json!({
+            "session_id":"mail-media-session","run_id":"mail-root","thread_id":"mail-thread",
+            "system":"portable-assistant","release":release,"program":"chat",
+            "text":"What color is the image? Reply only with the color.","attachments":[first_part],
+            "idempotency_key":"initial"
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    let address = InputAddress {
+        root_run_id: "mail-root".into(),
+        run_id: "mail-root".into(),
+        thread_id: "mail-thread".into(),
+        agent: "assistant".into(),
+    };
+    let rejected = host
+        .stage_mailbox_media(
+            MailboxMediaOrigin {
+                address: address.clone(),
+                input_id: "unsupported".into(),
+                kind: InputKind::FollowUp,
+                attachment_index: 0,
+            },
+            "application/pdf".into(),
+            stream(&[71, 72, 73]),
+            None,
+        )
+        .await
+        .unwrap();
+    let rejected_input = json!({"kind":"follow_up","text":"Unsupported attachment for the image route.",
+        "attachments":[InputPart::Media{reference:rejected.clone()}],"idempotency_key":"unsupported"});
+    let rejected_queued = post(
+        &server,
+        "/api/v1/runs/mail-root/inputs",
+        rejected_input.clone(),
+    )
+    .await;
+    assert_eq!(rejected_queued["status"], "pending");
+
+    let next = host
+        .stage_mailbox_media(
+            MailboxMediaOrigin {
+                address: address.clone(),
+                input_id: "correction".into(),
+                kind: InputKind::Interject,
+                attachment_index: 0,
+            },
+            "image/png".into(),
+            stream(&b),
+            None,
+        )
+        .await
+        .unwrap();
+    let next_part = serde_json::to_value(InputPart::Media {
+        reference: next.clone(),
+    })
+    .unwrap();
+    let input = json!({"kind":"steer","text":"Correction: use this new image instead. What color is it? Reply only with the color.","attachments":[next_part],"idempotency_key":"correction"});
+    let mut wrong = input.clone();
+    wrong["idempotency_key"] = json!("wrong-id");
+    let path = "/api/v1/runs/mail-root/inputs";
+    let (status, _) = request(&server, reqwest::Method::POST, path, ADMIN, wrong).await;
+    assert!((400..600).contains(&status));
+    let receipt = post(&server, path, input.clone()).await;
+    assert_eq!(receipt["status"], "pending");
+    assert_eq!(post(&server, path, input.clone()).await, receipt);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(!calls.lock().unwrap()[0].to_string().contains(&b_wire));
+    release_first.notify_one();
+
+    let done = outcome(&server, "mail-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue",
+        "{done}"
+    );
+    let refused = post(&server, path, rejected_input).await;
+    assert_eq!(refused["status"], "rejected");
+    assert_eq!(refused["sequence"], rejected_queued["sequence"]);
+    let delivered = post(&server, path, input).await;
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(delivered["sequence"], receipt["sequence"]);
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].to_string().matches(&a_wire).count(), 1);
+        assert_eq!(requests[0].to_string().matches(&b_wire).count(), 0);
+        assert_eq!(requests[1].to_string().matches(&b_wire).count(), 1);
+    }
+    let job = host
+        .runtime_queries()
+        .execution_job("mail-root")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = host
+        .runtime()
+        .load(&job.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let wire = serde_json::to_string(&cp).unwrap();
+    assert!(wire.contains(next.id()));
+    assert!(!wire.contains(rejected.id()));
+    assert!(!wire.contains(&a_wire) && !wire.contains(&b_wire));
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+    drop(host);
+
+    // Ordinary durable reader after full Host reopen, no reupload.
+    let host = selected_host(dir.path(), reads, network).await;
+    let server = serve(host.router()).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(
+        &server,
+        "/api/v1/sessions/send",
+        json!({
+            "session_id":"mail-media-session","run_id":"mail-next","thread_id":"mail-thread",
+            "system":"portable-assistant","release":release,"program":"chat",
+            "text":"What color was the most recent image I supplied? Reply only with the color.",
+            "attachments":[],"idempotency_key":"next"
+        }),
+    )
+    .await;
+    let done = outcome(&server, "mail-next").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue",
+        "{done}"
+    );
+    let fork_receipt = post(
+        &server,
+        "/api/v1/sessions/branch",
+        json!({
+            "source_session_id":"mail-media-session","source_run_id":"mail-next",
+            "session_id":"mail-fork-session","run_id":"mail-fork","thread_id":"mail-fork-thread",
+            "text":"Inspect the most recent image in this conversation. Reply only with the color.",
+            "idempotency_key":"fork-with-mail"
+        }),
+    )
+    .await;
+    assert_eq!(fork_receipt["phase"], "applied", "{fork_receipt}");
+    let fork = outcome(&server, "mail-fork").await;
+    assert_eq!(fork["status"], "completed", "{fork}");
+    assert_eq!(
+        fork["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].to_string().matches(&b_wire).count(), 1);
+        assert_eq!(requests[3].to_string().matches(&b_wire).count(), 1);
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}
+
+#[tokio::test]
+async fn mailbox_media_after_tool_and_before_successor_restarts_exactly_once() {
+    mailbox_media_barrier_contract(vec![31, 32, 33, 34], vec![41, 42, 43, 44], false, None).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_mailbox_media_after_tool_and_before_successor() {
+    let a = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_A").unwrap()).unwrap();
+    let b = std::fs::read(std::env::var("NOFY_LIVE_MEDIA_B").unwrap()).unwrap();
+    mailbox_media_barrier_contract(a, b, true, None).await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native PostgreSQL media Host database"]
+async fn network_media_barrier_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    mailbox_media_barrier_contract(
+        vec![31, 32, 33, 34],
+        vec![41, 42, 43, 44],
+        false,
+        Some(&url),
+    )
+    .await;
+}
+
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native MySQL media Host database"]
+async fn network_media_barrier_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    mailbox_media_barrier_contract(
+        vec![31, 32, 33, 34],
+        vec![41, 42, 43, 44],
+        false,
+        Some(&url),
+    )
+    .await;
+}
+
+async fn mailbox_media_barrier_contract(a: Vec<u8>, b: Vec<u8>, live: bool, network: Option<&str>) {
+    use nofy_agent_runtime::{
+        mailbox::{InputAddress, InputKind},
+        media::MailboxMediaOrigin,
+    };
+    let a_wire = STANDARD.encode(&a);
+    let b_wire = STANDARD.encode(&b);
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = calls.clone();
+    let effect_count = Arc::new(AtomicUsize::new(0));
+    let count = effect_count.clone();
+    let tool_entered = Arc::new(tokio::sync::Notify::new());
+    let entered = tool_entered.clone();
+    let tool_gate = Arc::new(tokio::sync::Notify::new());
+    let gate = tool_gate.clone();
+    let pause_count = Arc::new(AtomicUsize::new(0));
+    let paused = pause_count.clone();
+    let relay = serve(Router::new()
+        .route("/v1/chat/completions", route_post(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            async move {
+                let index = {
+                    let mut requests = captured.lock().unwrap();
+                    let index = requests.len();
+                    requests.push(body.clone());
+                    index
+                };
+                if live {
+                    let response = reqwest::Client::new()
+                        .post("http://127.0.0.1:30000/v1/chat/completions")
+                        .json(&body).send().await.unwrap();
+                    let status = response.status();
+                    let content_type = response.headers()["content-type"].clone();
+                    let bytes = response.bytes().await.unwrap();
+                    return (status, [(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response();
+                }
+                (if index == 0 {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"effect-call","type":"function","function":{"name":"effect","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+                } else {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Blue"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}))
+                }).into_response()
+            }
+        }))
+        .route("/service/effect", route_post(move || {
+            let count=count.clone(); let entered=entered.clone(); let gate=gate.clone();
+            async move {
+                count.fetch_add(1,Ordering::SeqCst);
+                entered.notify_one();
+                gate.notified().await;
+                Json(json!({"confirmed":true}))
+            }
+        }))
+        .route("/service/before-model", route_post(move |Json(event): Json<Value>| {
+            let paused=paused.clone();
+            async move {
+                if event["payload"]["request"]["messages"].to_string().contains("new picture") {
+                    paused.fetch_add(1,Ordering::SeqCst);
+                    Json(json!({"decision":"pause","reason":{"kind":"fixture_before_successor"}}))
+                } else {
+                    Json(json!({"decision":"continue"}))
+                }
+            }
+        }))
+    ).await;
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let host = selected_host(dir.path(), reads.clone(), network).await;
+    let server = serve(host.router()).await;
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    let model = if live { "qwen4-35b-a3b" } else { "test-model" };
+    doc["modules"][0]["config"]["models"] = json!([model]);
+    doc["modules"][1]["config"]["model"] = json!(model);
+    doc["modules"][2]["config"]["text"] = json!(
+        "When the user requests the effect tool, call it exactly once before answering. After its result, obey the most recent user question, using the newest image rather than an earlier image. Reply only with the color, without calling the tool again."
+    );
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    doc["modules"].as_array_mut().unwrap().extend([
+        json!({"reference":{"id":"service","version":"1"},"factory":"resource.http","config":{"base_url":format!("{}/service/",relay.url),"methods":["POST"]}}),
+        json!({"reference":{"id":"effect","version":"1"},"factory":"tool.http_connected","config":{"contract":{"name":"effect"},"path":"effect","method":"POST"},"dependencies":{"connection":{"id":"service","version":"1"}}}),
+        json!({"reference":{"id":"pause-tool","version":"1"},"factory":"tool.http_connected","config":{"contract":{"name":"pause_before_successor"},"path":"before-model","method":"POST"},"dependencies":{"connection":{"id":"service","version":"1"}}}),
+        json!({"reference":{"id":"pause-handler","version":"1"},"factory":"hook.executor","config":{"tool":"pause_before_successor"},"dependencies":{"executor":{"id":"pause-tool","version":"1"}}}),
+        json!({"reference":{"id":"pause-hook","version":"1"},"factory":"hook.subscription","config":{"event":"before_model","timeout_ms":30000},"dependencies":{"handler":{"id":"pause-handler","version":"1"}}}),
+    ]);
+    doc["programs"]["chat"]["definition"]["tool_packs"] = json!([{"id":"effect","version":"1"}]);
+    doc["programs"]["chat"]["definition"]["hooks"] = json!([{"id":"pause-hook","version":"1"}]);
+    let release = import_value(&server, doc).await;
+    let first = host
+        .stage_original_media(
+            origin("barrier-root", "barrier-thread", 0),
+            "image/png".into(),
+            stream(&a),
+            None,
+        )
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/sessions/send",json!({"session_id":"barrier-session","run_id":"barrier-root","thread_id":"barrier-thread","system":"portable-assistant","release":release,"program":"chat","text":"Inspect the picture, call the effect tool once, then respond.","attachments":[InputPart::Media{reference:first}],"idempotency_key":"start"})).await;
+    tokio::time::timeout(Duration::from_secs(10), tool_entered.notified())
+        .await
+        .unwrap();
+    let next = host
+        .stage_mailbox_media(
+            MailboxMediaOrigin {
+                address: InputAddress {
+                    root_run_id: "barrier-root".into(),
+                    run_id: "barrier-root".into(),
+                    thread_id: "barrier-thread".into(),
+                    agent: "assistant".into(),
+                },
+                input_id: "correction".into(),
+                kind: InputKind::Interject,
+                attachment_index: 0,
+            },
+            "image/png".into(),
+            stream(&b),
+            None,
+        )
+        .await
+        .unwrap();
+    let input = json!({"kind":"steer","text":"Use this new picture instead. Reply only with its color.","attachments":[InputPart::Media{reference:next.clone()}],"idempotency_key":"correction"});
+    let path = "/api/v1/runs/barrier-root/inputs";
+    let pending_receipt = post(&server, path, input.clone()).await;
+    assert_eq!(pending_receipt["status"], "pending");
+    assert_eq!(effect_count.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        calls.lock().unwrap()[0]
+            .to_string()
+            .matches(&b_wire)
+            .count(),
+        0
+    );
+    tool_gate.notify_one();
+    let paused = outcome(&server, "barrier-root").await;
+    assert_eq!(paused["status"], "paused", "{}", run_diagnostics(&paused));
+    assert_eq!(pause_count.load(Ordering::SeqCst), 1);
+    assert_eq!(effect_count.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let job = host
+        .runtime_queries()
+        .execution_job("barrier-root")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = host
+        .runtime()
+        .load(&job.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cp.state.input_progress.unacknowledged.is_none());
+    assert_eq!(
+        cp.state
+            .input_progress
+            .delivered
+            .get(&pending_receipt["sequence"].as_u64().unwrap())
+            .unwrap(),
+        pending_receipt["digest"].as_str().unwrap()
+    );
+    assert!(serde_json::to_string(&cp).unwrap().contains(next.id()));
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+    drop(host);
+
+    // Reopen the same durable Host while paused after committed input but
+    // before the successor physical request. A lost ACK reuses the exact ID.
+    let host = selected_host(dir.path(), reads, network).await;
+    let server = serve(host.router()).await;
+    let delivered = post(&server, path, input).await;
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(delivered["sequence"], pending_receipt["sequence"]);
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    let rec = recovery(&server, "barrier-root").await;
+    let ticket = rec["reconciliation"]["hooks"]["targets"][0]["ticket"].clone();
+    assert_eq!(ticket["kind"], "gate", "{rec}");
+    control(&server,"barrier-root",json!({"action":"reconcile","reconcile_kind":"hook","idempotency_key":"resume-before-model","receipt":{"ticket":ticket,"resolution":{"kind":"decision","decision":{"decision":"continue"}}}})).await;
+    let action = action_result(&server, "barrier-root", "resume-before-model").await;
+    assert!(action["error"].is_null(), "{action}");
+    let done = outcome(&server, "barrier-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    assert_eq!(effect_count.load(Ordering::SeqCst), 1);
+    assert_eq!(pause_count.load(Ordering::SeqCst), 1);
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].to_string().matches(&a_wire).count(), 1);
+        assert_eq!(requests[0].to_string().matches(&b_wire).count(), 0);
+        assert_eq!(requests[1].to_string().matches(&b_wire).count(), 1);
+        let messages = requests[1]["messages"].as_array().unwrap();
+        let effect = messages
+            .iter()
+            .position(|m| m["role"] == "tool" && m["tool_call_id"].as_str().is_some())
+            .unwrap();
+        let correction = messages
+            .iter()
+            .position(|m| m["role"] == "user" && m.to_string().contains(&b_wire))
+            .unwrap();
+        assert!(effect < correction);
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}

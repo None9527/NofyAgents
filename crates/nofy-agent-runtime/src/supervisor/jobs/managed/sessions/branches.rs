@@ -221,13 +221,25 @@ pub(super) fn install(
         let fork = source_job(tx, &seed.source.source_run_id)?;
         for reference in refs {
             let stage = source_stage(tx, reference.id())?;
-            let original = source_job(tx, &stage.ticket().origin().run_id)?;
+            let original = source_job(tx, stage.ticket().origin().root_run_id())?;
             if original.status != JobStatus::Closed {
                 return Err(Error::Checkpoint(
                     "branch media source job is not closed".into(),
                 ));
             }
-            crate::media::verify_published_job_source(authority, &original, &stage, reference)?;
+            match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Job(_) => {
+                    crate::media::verify_published_job_source(
+                        authority, &original, &stage, reference,
+                    )?;
+                }
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    let delivery = crate::mailbox::media_delivery(tx, origin)?;
+                    crate::media::verify_published_mailbox_source(
+                        authority, &original, &stage, &delivery, reference,
+                    )?;
+                }
+            }
             if original.submission.thread_key() == binding.thread_key {
                 verify_media_session_member(
                     tx,

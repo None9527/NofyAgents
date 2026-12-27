@@ -56,7 +56,21 @@ pub(crate) fn publish_job_media(
     submission: &crate::runtime_contract::ProgramSubmission,
     allow_publish: bool,
 ) -> Result<(), Error> {
-    let references = crate::media::job_media_references(submission)?;
+    publish_media_sources(
+        tx,
+        crate::media::job_media_references(submission)?,
+        allow_publish,
+    )
+}
+
+pub(crate) fn publish_media_sources(
+    tx: &Transaction<'_>,
+    references: Vec<(
+        crate::media::MediaSourceOrigin,
+        &crate::media::MediaReference,
+    )>,
+    allow_publish: bool,
+) -> Result<(), Error> {
     if references.is_empty() {
         return Ok(());
     }
@@ -79,7 +93,7 @@ pub(crate) fn publish_job_media(
         let published =
             original
                 .clone()
-                .publish_job(&authority, &origin, reference, allow_publish)?;
+                .publish_source(&authority, &origin, reference, allow_publish)?;
         if published != original {
             let changed = tx.execute(
                 "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
@@ -87,6 +101,59 @@ pub(crate) fn publish_job_media(
             ).map_err(db_error)?;
             if changed != 1 {
                 return Err(db_error("media reference publication changed concurrently"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Commit the immutable acceptance proof in the very same transaction as
+/// the native Delivered acknowledgement; replay never creates a new proof.
+pub(crate) fn confirm_mailbox_media(
+    tx: &Transaction<'_>,
+    delivery: &crate::mailbox::MailDelivery,
+    replay: bool,
+) -> Result<(), Error> {
+    let references = crate::media::mailbox_media_references(&delivery.envelope)?;
+    if references.is_empty() {
+        return Ok(());
+    }
+    let proof = if replay {
+        None
+    } else {
+        let address = &delivery.envelope.address;
+        let key = crate::state::checkpoint_key(&address.agent, &address.thread_id);
+        let (revision, payload): (u64, String) = tx
+            .query_row(
+                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| db_error("mailbox media checkpoint missing"))?;
+        let cp = crate::durable::decode_checkpoint_payload(tx, &key, &payload)?;
+        if cp.revision != revision || cp.version != 1 {
+            return Err(db_error("mailbox media checkpoint identity changed"));
+        }
+        Some(crate::media::MailboxMediaAcceptance::from_checkpoint(
+            delivery, &cp,
+        )?)
+    };
+    for (origin, reference) in references {
+        let stage = crate::durable::media_read::source_stage(tx, reference.id())?;
+        let confirmed =
+            stage
+                .clone()
+                .confirm_mailbox(&origin, reference, delivery, proof.as_ref())?;
+        if confirmed != stage {
+            let changed = tx.execute(
+                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
+                params![stage.ticket().incarnation().as_str(), crate::system::content_digest(&confirmed)?,
+                    serde_json::to_string(&confirmed).map_err(db_error)?, crate::system::content_digest(&stage)?],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err(db_error("mailbox media acceptance changed concurrently"));
             }
         }
     }

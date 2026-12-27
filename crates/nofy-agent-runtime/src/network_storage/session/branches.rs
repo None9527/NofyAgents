@@ -219,18 +219,34 @@ impl NetworkRuntimeCore {
             for reference in refs {
                 let stage = self.read_media_source(tx, reference.id()).await?;
                 let original = self
-                    .read_job(tx, &stage.ticket().origin().run_id, false)
+                    .read_job(tx, stage.ticket().origin().root_run_id(), false)
                     .await?
                     .ok_or_else(|| invalid("branch media source missing"))?;
                 if original.status != JobStatus::Closed {
                     return Err(invalid("branch media source job is not closed"));
                 }
-                crate::media::verify_published_job_source(
-                    self.authority_identity(),
-                    &original,
-                    &stage,
-                    reference,
-                )?;
+                match stage.ticket().origin() {
+                    crate::media::MediaSourceOrigin::Job(_) => {
+                        crate::media::verify_published_job_source(
+                            self.authority_identity(),
+                            &original,
+                            &stage,
+                            reference,
+                        )?;
+                    }
+                    crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                        let delivery =
+                            crate::network_storage::mailbox::media_delivery(self, tx, origin)
+                                .await?;
+                        crate::media::verify_published_mailbox_source(
+                            self.authority_identity(),
+                            &original,
+                            &stage,
+                            &delivery,
+                            reference,
+                        )?;
+                    }
+                }
                 if original.submission.thread_key() == b.thread_key {
                     self.verify_session_member(tx, &b, &original).await?;
                     if original.sequence > fork.sequence {

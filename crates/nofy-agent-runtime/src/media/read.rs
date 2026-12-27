@@ -2,7 +2,8 @@
 //! port, never an Agent tool or a lookup by digest. Historical reads separately
 //! prove the exact earlier source and current same-thread reader.
 use super::{
-    JobMediaOrigin, MediaBlob, MediaIncarnation, MediaReference, MediaStage, MediaStageState,
+    JobMediaOrigin, MediaBlob, MediaIncarnation, MediaReference, MediaSourceOrigin, MediaStage,
+    MediaStageState,
 };
 use crate::{
     Error,
@@ -22,7 +23,7 @@ fn invalid(reason: &str) -> Error {
 #[serde(deny_unknown_fields)]
 pub struct MediaReadRequest {
     id: MediaIncarnation,
-    origin: JobMediaOrigin,
+    origin: MediaSourceOrigin,
     reference: MediaReference,
     start: u64,
     end: u64,
@@ -35,7 +36,7 @@ impl MediaReadRequest {
     ) -> Result<Self, Error> {
         let request = Self {
             id: MediaIncarnation::new(),
-            origin,
+            origin: origin.into(),
             reference,
             start: range.start,
             end: range.end,
@@ -46,8 +47,11 @@ impl MediaReadRequest {
     pub fn id(&self) -> &MediaIncarnation {
         &self.id
     }
-    pub fn origin(&self) -> &JobMediaOrigin {
+    pub fn origin(&self) -> &MediaSourceOrigin {
         &self.origin
+    }
+    pub fn job_origin(&self) -> Result<&JobMediaOrigin, Error> {
+        self.origin.job()
     }
     pub fn reference(&self) -> &MediaReference {
         &self.reference
@@ -141,6 +145,8 @@ pub struct MediaReadRecord {
     job_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     historical_reader: Option<HistoricalReader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_receipt_digest: Option<String>,
     authority: String,
     lease_key: String,
     lease_owner: String,
@@ -166,11 +172,11 @@ impl MediaReadRecord {
         self.request.validate()?;
         self.incarnation.validate()?;
         if let Some(reader) = &self.historical_reader
-            && (reader.run_id == self.request.origin.run_id
+            && (reader.run_id == self.request.origin.root_run_id()
                 || !super::canonical_digest(&reader.job_digest)
                 || (JobMediaOrigin {
                     run_id: reader.run_id.clone(),
-                    thread_id: self.request.origin.thread_id.clone(),
+                    thread_id: self.request.origin.thread_id().to_owned(),
                     attachment_index: 0,
                 })
                 .validate()
@@ -179,6 +185,13 @@ impl MediaReadRecord {
             return Err(invalid("invalid historical reader identity"));
         }
         if !super::canonical_digest(&self.job_digest)
+            || match &self.request.origin {
+                MediaSourceOrigin::Job(_) => self.source_receipt_digest.is_some(),
+                MediaSourceOrigin::Mailbox(_) => self
+                    .source_receipt_digest
+                    .as_ref()
+                    .is_none_or(|s| !super::canonical_digest(s)),
+            }
             || self.authority.is_empty()
             || self.authority.len() > 16384
             || self.lease_key.is_empty()
@@ -336,10 +349,33 @@ impl MediaReadGrant {
                 "reader is not the active original admitted job/source",
             ));
         }
-        let record = MediaReadRecord {
-            request: request.clone(),
-            job_digest: job.digest.clone(),
+        Self::from_verified_source(
+            lease,
+            job,
+            stage,
+            request.clone(),
             historical_reader,
+            None,
+            blob,
+        )
+    }
+
+    /// One physical hold shape and lifetime for every independently verified
+    /// source. Only source admission and lineage proof vary.
+    fn from_verified_source(
+        lease: &Lease,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: MediaReadRequest,
+        historical_reader: Option<HistoricalReader>,
+        source_receipt_digest: Option<String>,
+        blob: &MediaBlob,
+    ) -> Result<Self, Error> {
+        let record = MediaReadRecord {
+            request,
+            job_digest: source.digest.clone(),
+            historical_reader,
+            source_receipt_digest,
             authority: lease.authority().into(),
             lease_key: lease.key().into(),
             lease_owner: lease.owner().into(),
@@ -353,6 +389,66 @@ impl MediaReadGrant {
             record,
             blob: blob.clone(),
         })
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn authorize_mailbox(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        delivery: &crate::mailbox::MailDelivery,
+        request: &HistoricalMediaReadRequest,
+        inherited: bool,
+    ) -> Result<Self, Error> {
+        request.validate()?;
+        reader.submission.validate()?;
+        let same_run = source.submission.run_id == reader.submission.run_id;
+        if reader.status != JobStatus::Running
+            || reader.submission.run_id != request.reader_run_id
+            || reader.submission.thread_id != request.thread_id
+            || reader.submission.thread_key() != lease.key()
+            || if same_run {
+                inherited || source.status != JobStatus::Running
+            } else {
+                source.status != JobStatus::Closed
+                    || if inherited {
+                        source.submission.thread_key() == reader.submission.thread_key()
+                    } else {
+                        source.sequence >= reader.sequence
+                            || source.submission.thread_key() != reader.submission.thread_key()
+                    }
+            }
+        {
+            return Err(invalid(
+                "mailbox media is outside the active reader lineage",
+            ));
+        }
+        let (blob, receipt_digest) = verify_published_mailbox_source(
+            lease.authority(),
+            source,
+            stage,
+            delivery,
+            request.reference(),
+        )?;
+        Self::from_verified_source(
+            lease,
+            source,
+            stage,
+            MediaReadRequest {
+                id: request.id.clone(),
+                origin: stage.ticket().origin().clone(),
+                reference: request.reference.clone(),
+                start: request.start,
+                end: request.end,
+            },
+            (!same_run).then(|| HistoricalReader {
+                run_id: reader.submission.run_id.clone(),
+                job_digest: reader.digest.clone(),
+            }),
+            Some(receipt_digest),
+            blob,
+        )
     }
 
     pub fn verify_replay(&self, prior: &MediaReadRecord) -> Result<(), Error> {
@@ -376,7 +472,7 @@ pub(crate) fn verify_published_job_source<'a>(
     stage.validate_for(stage.ticket())?;
     job.submission.validate()?;
     let submission = &job.submission;
-    let origin = stage.ticket().origin();
+    let origin = stage.ticket().job_origin()?;
     let actual = submission.input.as_ref().and_then(|input| {
         usize::try_from(origin.attachment_index)
             .ok()
@@ -396,6 +492,50 @@ pub(crate) fn verify_published_job_source<'a>(
         return Err(invalid("original media has not been published"));
     };
     Ok(blob)
+}
+
+/// Independently check native Delivered, exact admitted slot, and the
+/// immutable acknowledgement certificate. No prompt, digest lookup or
+/// unacknowledged checkpoint may mint a physical hold.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn verify_published_mailbox_source<'a>(
+    authority: &str,
+    job: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    delivery: &crate::mailbox::MailDelivery,
+    reference: &MediaReference,
+) -> Result<(&'a MediaBlob, String), Error> {
+    use crate::mailbox::InputStatus;
+    stage.validate_for(stage.ticket())?;
+    job.submission.validate()?;
+    delivery.validate()?;
+    let MediaSourceOrigin::Mailbox(origin) = stage.ticket().origin() else {
+        return Err(invalid("media stage is not mailbox sourced"));
+    };
+    let proof = stage
+        .mailbox_acceptance()
+        .ok_or_else(|| invalid("mailbox media not accepted"))?;
+    if delivery.status != InputStatus::Delivered
+        || delivery.reason.is_some()
+        || !proof.matches_delivery(delivery)
+        || origin.address.root_run_id != job.submission.run_id
+        || origin.address.run_id != job.submission.run_id
+        || origin.address.thread_id != job.submission.thread_id
+        || origin.address.agent != job.submission.snapshot.name()
+        || stage.ticket().authority() != authority
+        || &stage.reference()? != reference
+        || !super::mailbox_media_references(&delivery.envelope)?
+            .iter()
+            .any(|(source, candidate)| source == stage.ticket().origin() && *candidate == reference)
+    {
+        return Err(invalid(
+            "mailbox media source or acceptance identity differs",
+        ));
+    }
+    let MediaStageState::Reachable { blob } = stage.state() else {
+        return Err(invalid("mailbox media has not been published"));
+    };
+    Ok((blob, crate::system::content_digest(proof)?))
 }
 
 /// An exact acquisition replay observes the existing hold without minting a
@@ -426,6 +566,15 @@ pub trait JobMediaReadCatalog: Send + Sync {
         Err(invalid(
             "historical media reads are not supported by this catalog",
         ))
+    }
+    /// Resolve a retained or newly accepted original through the active
+    /// reader, independently proving its native producer and lineage.
+    async fn hold_context_media(
+        &self,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        self.hold_historical_job_media(lease, request).await
     }
     /// Completed physical read, including an exact replay after release ACK
     /// loss. It cannot extend a lease or acquire a new read.
@@ -473,7 +622,7 @@ pub async fn read_historical_job_bytes(
 ) -> Result<Vec<u8>, Error> {
     request.validate()?;
     validate_full_read(request.reference(), request.range(), max_bytes, cancel)?;
-    let admission = catalog.hold_historical_job_media(lease, request).await?;
+    let admission = catalog.hold_context_media(lease, request).await?;
     finish_full_read(catalog, resolver, admission, cancel).await
 }
 

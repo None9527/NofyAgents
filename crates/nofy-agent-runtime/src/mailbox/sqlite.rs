@@ -105,6 +105,23 @@ fn decode((sequence, digest, payload, status, reason): Row) -> Result<MailDelive
     delivery.validate()?;
     Ok(delivery)
 }
+pub(crate) fn media_delivery(
+    tx: &Transaction<'_>,
+    origin: &crate::media::MailboxMediaOrigin,
+) -> Result<MailDelivery, Error> {
+    let key = origin.address.key()?;
+    let row = tx.query_row(
+        "SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE address=?1 AND input_id=?2",
+        params![key, origin.input_id], read_row,
+    ).optional().map_err(db_error)?.ok_or_else(|| db_error("mailbox media receipt missing"))?;
+    let delivery = decode(row)?;
+    if delivery.envelope.address != origin.address || delivery.envelope.input_id != origin.input_id
+    {
+        return Err(db_error("mailbox media receipt identity changed"));
+    }
+    Ok(delivery)
+}
+
 fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "refused" | "truncated")
 }
@@ -136,6 +153,11 @@ impl MailboxSender for SqliteStore {
                         "input ID reused with different payload".into(),
                     ));
                 }
+                crate::durable::media_stage::publish_media_sources(
+                    tx,
+                    crate::media::mailbox_media_references(&envelope)?,
+                    false,
+                )?;
                 return Ok(old);
             }
             let (_, status) = recipient(tx, &envelope.address, true, true)?;
@@ -163,6 +185,11 @@ impl MailboxSender for SqliteStore {
             {
                 return Err(Error::Checkpoint("mailbox capacity exceeded".into()));
             }
+            crate::durable::media_stage::publish_media_sources(
+                tx,
+                crate::media::mailbox_media_references(&envelope)?,
+                true,
+            )?;
             tx.execute(
                 "INSERT INTO agent_runtime_mailbox(address, input_id, digest, payload, status)
                  VALUES(?1, ?2, ?3, ?4, 'pending')",
@@ -362,12 +389,18 @@ impl InputInbox for GuardedCheckpointer {
                     InputStatus::Delivered
                 };
                 if old.status == expected && old.reason == rejection {
+                    if rejection.is_none() {
+                        crate::durable::media_stage::confirm_mailbox_media(tx, &old, true)?;
+                    }
                     return Ok(());
                 }
                 if old.status != InputStatus::Claimed {
                     return Err(Error::Checkpoint(
                         "input ack requires the original claimed delivery".into(),
                     ));
+                }
+                if rejection.is_none() {
+                    crate::durable::media_stage::confirm_mailbox_media(tx, &old, false)?;
                 }
                 let status = if rejection.is_some() {
                     "rejected"

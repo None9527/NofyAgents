@@ -6,36 +6,68 @@ use crate::media::{
     OriginalMediaBinding, OriginalMediaReader, ResolverHandle, read_historical_job_bytes,
     read_original_job_bytes,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::RwLock};
 use tokio_util::sync::CancellationToken;
 
-struct OriginalJobReader<A: RuntimeAuthority> {
+struct BoundOriginalReader<A: RuntimeAuthority> {
     store: A,
     resolver: ResolverHandle,
     lease: Lease,
     sources: BTreeMap<String, (JobMediaOrigin, MediaReference)>,
-    historical: BTreeMap<String, MediaReference>,
+    historical: RwLock<BTreeMap<String, MediaReference>>,
     run_id: String,
     thread_id: String,
 }
-impl<A: RuntimeAuthority> OriginalJobReader<A> {
+impl<A: RuntimeAuthority> BoundOriginalReader<A> {
     fn origin(&self, reference: &MediaReference) -> Result<Option<&JobMediaOrigin>, Error> {
         if let Some((origin, saved)) = self.sources.get(reference.id()) {
             if saved == reference {
                 return Ok(Some(origin));
             }
-        } else if self.historical.get(reference.id()) == Some(reference) {
+        } else if self
+            .historical
+            .read()
+            .map_err(|_| Error::Checkpoint("media binding poisoned".into()))?
+            .get(reference.id())
+            == Some(reference)
+        {
             return Ok(None);
         }
         Err(Error::Composition("media does not match an admitted current or retained original source of this active thread".into()))
     }
 }
 #[async_trait::async_trait]
-impl<A: RuntimeAuthority> OriginalMediaReader for OriginalJobReader<A> {
+impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
     fn validate(&self, reference: &MediaReference) -> Result<(), Error> {
         self.origin(reference)?;
         Ok(())
     }
+    fn admit_committed(&self, reference: &MediaReference) -> Result<(), Error> {
+        reference.validate()?;
+        if let Some((_, saved)) = self.sources.get(reference.id()) {
+            if saved != reference {
+                return Err(Error::Checkpoint(
+                    "committed media conflicts with initial source".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let mut history = self
+            .historical
+            .write()
+            .map_err(|_| Error::Checkpoint("media binding poisoned".into()))?;
+        if history
+            .get(reference.id())
+            .is_some_and(|saved| saved != reference)
+        {
+            return Err(Error::Checkpoint(
+                "committed media conflicts with retained source".into(),
+            ));
+        }
+        history.insert(reference.id().into(), reference.clone());
+        Ok(())
+    }
+
     async fn read(
         &self,
         reference: &MediaReference,
@@ -114,7 +146,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         // The worker sees the exact fenced checkpoint, not a proposed model
         // request. A model cannot grant itself access by inventing a ref ID.
         let mut historical = BTreeMap::new();
-        for message in checkpoint.into_iter().flat_map(|cp| &cp.state.messages) {
+        for message in checkpoint.into_iter().flat_map(|cp| {
+            cp.state
+                .messages
+                .iter()
+                .chain(cp.state.input_progress.capture.values())
+        }) {
             if let crate::Message::UserParts { content } = message {
                 for part in content {
                     if let crate::InputPart::Media { reference } = part {
@@ -136,7 +173,10 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 }
             }
         }
-        if sources.is_empty() && historical.is_empty() {
+        if sources.is_empty()
+            && historical.is_empty()
+            && (self.media_resolver.is_none() || self.store.media_catalog().is_none())
+        {
             return Ok(());
         }
         let resolver = self.media_resolver.clone().ok_or_else(|| {
@@ -152,12 +192,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         context.capabilities.insert(OriginalMediaBinding {
             run_id: submission.run_id.clone(),
             thread_id: submission.thread_id.clone(),
-            reader: Arc::new(OriginalJobReader {
+            reader: Arc::new(BoundOriginalReader {
                 store: self.store.clone(),
                 resolver,
                 lease: lease.clone(),
                 sources,
-                historical,
+                historical: RwLock::new(historical),
                 run_id: submission.run_id.clone(),
                 thread_id: submission.thread_id.clone(),
             }),

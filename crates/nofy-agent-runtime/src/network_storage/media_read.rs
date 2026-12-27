@@ -116,11 +116,11 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
             .lock_thread(&mut tx, lease.key(), false)
             .await?
             .ok_or_else(|| invalid("media reader thread missing"))?;
-        if thread.active != request.origin().run_id {
+        if thread.active != request.job_origin()?.run_id {
             return Err(invalid("media source no longer owns this active thread"));
         }
         let job = self
-            .read_job(&mut tx, &request.origin().run_id, true)
+            .read_job(&mut tx, &request.job_origin()?.run_id, true)
             .await?
             .ok_or_else(|| invalid("media source job missing"))?;
         let stage = self
@@ -134,6 +134,13 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
     }
 
     async fn hold_historical_job_media(
+        &self,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadAdmission, Error> {
+        self.hold_context_media(lease, request).await
+    }
+    async fn hold_context_media(
         &self,
         lease: &Lease,
         request: &HistoricalMediaReadRequest,
@@ -160,17 +167,29 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
         // A closed source is immutable. Read a foreign job without taking its
         // thread writer lock and prove the exact branch lineage before issuing
         // a hold; unrelated source IDs never become capabilities.
-        let same_thread = stage.ticket().origin().thread_id == reader.submission.thread_id;
+        let same_thread = stage.ticket().origin().thread_id() == reader.submission.thread_id;
         let source = self
-            .read_job(&mut tx, &stage.ticket().origin().run_id, same_thread)
+            .read_job(&mut tx, stage.ticket().origin().root_run_id(), same_thread)
             .await?
             .ok_or_else(|| invalid("historical source job missing"))?;
-        let grant = if source.submission.thread_key() == reader.submission.thread_key() {
-            MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
-        } else {
+        let inherited = source.submission.thread_key() != reader.submission.thread_key();
+        if inherited {
             self.verify_inherited_media(&mut tx, &reader, &source, request.reference())
                 .await?;
-            MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
+        }
+        let grant = match stage.ticket().origin() {
+            crate::media::MediaSourceOrigin::Job(_) if inherited => {
+                MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
+            }
+            crate::media::MediaSourceOrigin::Job(_) => {
+                MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
+            }
+            crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
+                MediaReadGrant::authorize_mailbox(
+                    lease, &reader, &source, &stage, &delivery, request, inherited,
+                )?
+            }
         };
         let admission = self.admit_media_read(&mut tx, grant).await?;
         self.check_lease(&mut tx, lease).await?;
