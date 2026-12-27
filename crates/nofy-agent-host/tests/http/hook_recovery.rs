@@ -122,22 +122,32 @@ async fn submit(
     (registry, scope)
 }
 async fn effect_started(url: &str) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    effect_started_with_timeout(url, Duration::from_secs(20)).await;
+}
+
+async fn effect_started_with_timeout(url: &str, timeout: Duration) {
+    let client = reqwest::Client::new();
+    let mut count = Value::Null;
+    tokio::time::timeout(timeout, async {
         loop {
-            let count: Value = reqwest::get(format!("{url}/count"))
+            count = client
+                .get(format!("{url}/count"))
+                .send()
                 .await
                 .unwrap()
                 .json()
                 .await
                 .unwrap();
-            if count["effects"] == 1 {
+            let effects = count["effects"].as_u64().unwrap();
+            assert!(effects <= 1, "duplicate hook effects: {count}");
+            if effects == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("original hook not reached within {timeout:?}: {count}"));
 }
 fn values(counts: &[AtomicUsize; 3]) -> Vec<usize> {
     counts.iter().map(|n| n.load(Ordering::SeqCst)).collect()

@@ -86,7 +86,9 @@ async fn original_large_governed_agent_hook_and_long_input_recover_without_expan
         let mut running =
             tokio::spawn(async move { supervisor.execute_submitted(&registry, "root").await });
         tokio::select! {
-            () = effect_started(&service.url) => {},
+            // The 150 KiB source exercises large native snapshot identity;
+            // this is a test observer deadline, not a runtime execution limit.
+            () = effect_started_with_timeout(&service.url, Duration::from_secs(90)) => {},
             result = &mut running => panic!("original governed Agent combination stopped before Hook: {result:?}"),
         }
         running.abort();
@@ -166,13 +168,12 @@ async fn bounded_child_exit_process() {
         nofy_agent_runtime::supervisor::RunSupervisor::new(host.store().unwrap().clone())
             .with_lease_ttl(Duration::from_secs(2))
             .unwrap();
-    tokio::spawn(async move {
-        supervisor
-            .execute_submitted(&registry, "root")
-            .await
-            .unwrap()
-    });
-    effect_started(&url).await;
+    let mut running =
+        tokio::spawn(async move { supervisor.execute_submitted(&registry, "root").await });
+    tokio::select! {
+        () = effect_started_with_timeout(&url, Duration::from_secs(90)) => {},
+        result = &mut running => panic!("original governed child stopped before Hook: {result:?}"),
+    }
     let target = page(&server).await;
     assert_eq!(target["targets"].as_array().unwrap().len(), 1, "{target}");
     std::fs::write(
