@@ -324,6 +324,20 @@
         "repository": "nofy",
         "version": "0.1.0"
       },
+      "media-view": {
+        "bindings": {},
+        "digest": "bcb1caf17f72b12ab8c33f5ea41b473164dbfda775ca8ce3c23f5a3e10657149",
+        "exports": {
+          "region": "region"
+        },
+        "factories": {
+          "region": "tool.media_image_region"
+        },
+        "name": "media-view",
+        "parameters": {},
+        "repository": "nofy",
+        "version": "0.1.0"
+      },
       "provider": {
         "bindings": {},
         "digest": "811a67f26eec04322a8d527c7dc2950702d0196740e32335d8fa5497ad6b6875",
@@ -796,6 +810,9 @@
             },
             {
               "$module": "compaction.evidence"
+            },
+            {
+              "$module": "media-view.region"
             },
             {
               "$module": "experience.tools"

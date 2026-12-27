@@ -1,0 +1,23 @@
+{
+  "format": "nofy.module-package/v1",
+  "name": "media-view",
+  "version": "0.1.0",
+  "description": "On-demand explicit image regions from authorized original media; lossless derived views retain native parent provenance.",
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "inputs": {},
+  "modules": [
+    {
+      "reference": {
+        "$module": "region"
+      },
+      "factory": "tool.media_image_region",
+      "config": {}
+    }
+  ],
+  "exports": {
+    "region": "region"
+  }
+}

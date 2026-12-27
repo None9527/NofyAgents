@@ -642,3 +642,38 @@ five local store tests passed, Host media suite 8 active cases passed,
 and real Qwen4 repeated original-image Compact/recall (four physical
 requests, one image recall; Red then Blue). The real PostgreSQL/MySQL
 contract uses the same fixture and awaits this new candidate's CI.
+
+
+#### V2 implementation evidence (local before full acceptance)
+
+The immutable descriptor/ticket now optionally includes a non-recursive view
+provenance: exact parent ID and whole descriptor digest, parent length/hash,
+successful read range/hash, adapter revision, selector and observations.
+Omitted provenance retains legacy original serialization. A private
+non-serializable ToolMediaParentRead can only be obtained through the current
+native tool's successful authorized byte read; it binds its exact dispatch.
+The tool-stage publication checks the exact output slot and previous
+checkpoint's retained parent identity for newly produced views. Existing
+authorized view relay uses the original acceptance; it creates no new source.
+No separate storage table or authority.
+
+Image region is an independently registered tool module (not Runtime codec).
+The adapter uses PNG/JPEG decoding, explicit decoded encoded-pixel coordinates,
+checked rectangle bounds and lossless PNG output; no automatic orientation,
+resampling or source replacement. Metadata and replay distinguish derived
+from original; the selection can be latest/part, exact retained ref ID, or
+certified projected source+offset. It dynamically advertises only for the
+existing scoped writable reader with visible media. The official single main
+preset 0.3.15 imports this tool module and selects views only when useful.
+
+Independent pixel truth was verified on a generated two-color fixture in the
+ordinary Host. The actual Qwen4 model on RTX5090 selected the region tool,
+received both original and newly derived image in successor wire, and answered
+Blue; after Host reopen and branch the original plus byte-identical crop
+remained visible without a second transformation. Three physical model
+requests; source/derived digest, selector, parent descriptor and actual output
+pixel rectangle checked independently. The network equivalent fixtures require
+one database per deployment. This is not yet full platform/database CI for
+this candidate. Explicit capability degradation/metadata negotiation for
+sources too large or unsupported by a selected model route remains a separate
+boundary; no claim that V2 resolves arbitrary video/audio/document formats.
