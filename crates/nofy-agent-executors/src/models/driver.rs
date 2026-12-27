@@ -1106,7 +1106,10 @@ async fn execute(
                     json!({"calls":calls})
                 };
                 if let Some(delivery) = media_delivery {
-                    owned["media_delivery"] = delivery.clone();
+                    owned
+                        .as_object_mut()
+                        .ok_or_else(|| failure("media_delivery_contract"))?
+                        .insert("media_delivery".into(), delivery.clone());
                 }
                 provider.insert("_model_runtime".into(), owned);
                 response.info.provider = Value::Object(provider);

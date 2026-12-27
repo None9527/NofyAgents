@@ -28,22 +28,25 @@ impl Position {
         }
     }
 
-    fn put(self, request: &mut ModelRequest, representation: Representation) {
+    fn put(self, request: &mut ModelRequest, representation: Representation) -> Result<(), Error> {
+        let error = || failure("media_projection_position_changed");
         match self {
             Self::User(m, p) => {
-                let Message::UserParts { content } = &mut request.messages[m] else {
-                    unreachable!("planned user part");
+                let Some(Message::UserParts { content }) = request.messages.get_mut(m) else {
+                    return Err(error());
                 };
-                content[p] = representation.user();
+                *content.get_mut(p).ok_or_else(error)? = representation.user();
             }
             Self::Tool(m, p) => {
-                let Message::Tool { content, .. } = &mut request.messages[m] else {
-                    unreachable!("planned tool part");
+                let Some(Message::Tool { content, .. }) = request.messages.get_mut(m) else {
+                    return Err(error());
                 };
-                media::tool_model_blocks_mut(content).expect("planned typed tool output")[p] =
-                    representation.tool();
+                *media::tool_model_blocks_mut(content)
+                    .and_then(|blocks| blocks.get_mut(p))
+                    .ok_or_else(error)? = representation.tool();
             }
         }
+        Ok(())
     }
 }
 
@@ -221,7 +224,7 @@ impl MediaProjection {
                 candidate.withheld = None;
                 deferred_bytes += (candidate.reference.byte_len() as u128).div_ceil(3) * 4;
             }
-            candidate.pos.put(&mut shell, candidate.representation());
+            candidate.pos.put(&mut shell, candidate.representation())?;
         }
         let mut used = count_encoded_size(&shell, usize::MAX)? as u128 + deferred_bytes;
         if used > max_bytes as u128 {
@@ -239,7 +242,7 @@ impl MediaProjection {
                 if used + added <= max_bytes as u128 {
                     used += added;
                     candidate.withheld = None;
-                    candidate.pos.put(&mut shell, candidate.representation());
+                    candidate.pos.put(&mut shell, candidate.representation())?;
                 }
             }
         }
@@ -265,7 +268,7 @@ impl MediaProjection {
             let mut deferred = 0u128;
             for part in self.candidates.iter().filter(|p| p.withheld.is_none()) {
                 part.pos
-                    .put(&mut wire_shell, image(&part.reference, "AA==".into()));
+                    .put(&mut wire_shell, image(&part.reference, "AA==".into()))?;
                 deferred += (part.reference.byte_len() as u128).div_ceil(3) * 4 - 4;
             }
             let wire_bytes = measure(&wire_shell)? as u128 + deferred;
@@ -290,7 +293,7 @@ impl MediaProjection {
                     continue;
                 }
                 part.withheld = Some(Withheld::WireCapacity);
-                part.pos.put(&mut self.shell, part.representation());
+                part.pos.put(&mut self.shell, part.representation())?;
                 saved += saving;
                 if saved >= required {
                     break;
@@ -345,7 +348,7 @@ impl MediaProjection {
             part.pos.put(
                 &mut self.shell,
                 image(&part.reference, STANDARD.encode(bytes)),
-            );
+            )?;
         }
         if count_encoded_size(&self.shell, max_bytes)? != self.encoded_bytes {
             return Err(failure("media_projection_size_mismatch"));
@@ -389,7 +392,9 @@ mod tests {
         assert!(plan.full());
         let mut expected = req.clone();
         use base64::{Engine, engine::general_purpose::STANDARD};
-        Position::User(0, 1).put(&mut expected, image(&a, STANDARD.encode([0; 11])));
+        Position::User(0, 1)
+            .put(&mut expected, image(&a, STANDARD.encode([0; 11])))
+            .unwrap();
         let exact = count_encoded_size(&expected, usize::MAX).unwrap();
         assert_eq!(plan.encoded_bytes, exact);
         assert!(

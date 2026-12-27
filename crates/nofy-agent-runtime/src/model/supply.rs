@@ -237,7 +237,7 @@ impl FallbackModel {
             match r {
                 MediaReadiness::Full => full.push((slot.clone(), target.clone())),
                 MediaReadiness::Navigable => navigable.push((slot.clone(), target.clone())),
-                MediaReadiness::Unavailable => unreachable!(),
+                MediaReadiness::Unavailable => continue,
             }
         }
         let selected_readiness = if !full.is_empty() {

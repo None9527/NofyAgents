@@ -199,7 +199,7 @@ impl ModuleFactory for ContextEvidenceFactory {
             );
         }
         if retained {
-            definition.function.parameters["properties"]["reference_id"] = json!({"type":"string","description":"Exact retained original or derived reference ID; alternative to projected source_digest and offsets for operation=media."});
+            definition.function.parameters.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| Error::Composition("media evidence schema properties missing".into()))?.insert("reference_id".into(),json!({"type":"string","description":"Exact retained original or derived reference ID; alternative to projected source_digest and offsets for operation=media."}));
             definition.function.description=Some("Recover original session evidence. operation=browse lists projected source digests, operation=read reads exact JSON, operation=search finds original text when enabled. operation=media selects an exact retained reference_id, or a certified projected source_digest with relative message_offset and optional part_index. The reference stays the same; the native route may deliver pixels or an explicit NOT observed marker when it cannot fit/support the media. Use media_image_info and media_image_region if helpful. Metadata is not a pixel observation; do not assert unseen contents. Notes are navigation, not verified facts.".into());
         }
         tools.insert(ToolEntry {
