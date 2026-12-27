@@ -19,6 +19,8 @@ minijinja = { version = "=2.18.0", features = ["custom_syntax", "fuel", "unstabl
 globset = { workspace = true }
 regex = { workspace = true }
 rhai = { workspace = true }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite"] }

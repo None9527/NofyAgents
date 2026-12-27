@@ -1,6 +1,9 @@
 //! Original-byte production is a capability of one trusted admitted tool
 //! invocation. Its native checkpoint commit is the publication boundary.
-use super::{MediaByteStream, MediaReference, OriginalMediaReader, ToolMediaOrigin};
+use super::{
+    MediaByteStream, MediaRangeObservation, MediaRangeSink, MediaReference, MediaViewProvenance,
+    MediaViewTransform, OriginalMediaReader, ToolMediaOrigin,
+};
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 use super::{MediaSourceOrigin, ToolMediaAcceptance};
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
@@ -58,6 +61,16 @@ pub async fn stage_tool_media(
     source: MediaByteStream,
     max_bytes: Option<u64>,
 ) -> Result<MediaReference, Error> {
+    let (scope, _) = writer_scope(context)?;
+    scope
+        .reader
+        .stage_tool(scope.origin(block_index), mime, None, source, max_bytes)
+        .await
+}
+
+fn writer_scope(
+    context: &ToolCallContext,
+) -> Result<(Arc<ToolMediaScope>, Arc<RunContext>), Error> {
     let scope = context
         .get::<ToolMediaScope>()
         .ok_or_else(|| invalid("no admitted original media writer"))?;
@@ -67,9 +80,82 @@ pub async fn stage_tool_media(
     if InputAddress::for_run(&scope.address.agent, &run) != scope.address {
         return Err(invalid("writer context changed"));
     }
+    Ok((scope, run))
+}
+
+/// Non-serializable evidence that this exact native dispatch successfully
+/// read the authorized parent range. It confers no independent read grant.
+pub struct ToolMediaParentRead {
+    dispatch: ToolMediaOrigin,
+    parent: MediaReference,
+    range: std::ops::Range<u64>,
+    observation: MediaRangeObservation,
+}
+
+/// Read the parent through the scope of the real admitted tool dispatch.
+/// Only successful native reads yield a receipt usable for derived staging.
+pub async fn read_tool_media_parent(
+    context: &ToolCallContext,
+    parent: &MediaReference,
+    range: std::ops::Range<u64>,
+    sink: &mut dyn MediaRangeSink,
+) -> Result<ToolMediaParentRead, Error> {
+    let (scope, run) = writer_scope(context)?;
+    if !scope.reader.tool_media_writable() {
+        return Err(invalid("derived media requires a writable store"));
+    }
+    scope.reader.validate(parent)?;
+    let observation = scope
+        .reader
+        .read_range_into(parent, range.clone(), sink, &run.cancel)
+        .await?;
+    Ok(ToolMediaParentRead {
+        dispatch: scope.origin(0),
+        parent: parent.clone(),
+        range,
+        observation,
+    })
+}
+
+/// A trusted transform publishes new immutable bytes under its own exact
+/// tool output slot. Its parent/read certificate cannot be serialized,
+/// forged by model arguments or carried across a different tool dispatch.
+pub async fn stage_tool_derived_media(
+    context: &ToolCallContext,
+    block_index: u64,
+    parent: &ToolMediaParentRead,
+    transform: MediaViewTransform,
+    mime: String,
+    source: MediaByteStream,
+    max_bytes: Option<u64>,
+) -> Result<MediaReference, Error> {
+    let (scope, _) = writer_scope(context)?;
+    if parent.dispatch != scope.origin(0)
+        || parent.observation.bytes_read != parent.range.end.saturating_sub(parent.range.start)
+    {
+        return Err(invalid(
+            "derived media parent read belongs to another dispatch",
+        ));
+    }
+    let view = MediaViewProvenance {
+        parent_id: parent.parent.id().into(),
+        parent_descriptor_digest: crate::system::content_digest(&parent.parent)?,
+        parent_sha256: parent.parent.sha256().into(),
+        parent_byte_len: parent.parent.byte_len(),
+        source_start: parent.range.start,
+        source_end: parent.range.end,
+        source_sha256: parent.observation.sha256.clone(),
+        transform,
+    };
     scope
         .reader
-        .stage_tool(scope.origin(block_index), mime, source, max_bytes)
+        .stage_tool(
+            scope.origin(block_index),
+            mime,
+            Some(view),
+            source,
+            max_bytes,
+        )
         .await
 }
 
@@ -231,6 +317,17 @@ impl ToolMediaCommit {
                     block_index: index as u64,
                 };
                 let previously_retained = retained.get(reference.id()) == Some(&reference);
+                if !previously_retained && let Some(view) = reference.view() {
+                    let parent = retained.get(&view.parent_id).ok_or_else(|| {
+                        invalid("derived media parent not retained in prior recipient")
+                    })?;
+                    if crate::system::content_digest(parent)? != view.parent_descriptor_digest
+                        || parent.sha256() != view.parent_sha256
+                        || parent.byte_len() != view.parent_byte_len
+                    {
+                        return Err(invalid("derived media parent identity changed"));
+                    }
+                }
                 references.push(ToolMediaAdmission {
                     origin: MediaSourceOrigin::Tool(origin),
                     reference,

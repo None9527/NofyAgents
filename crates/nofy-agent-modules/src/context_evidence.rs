@@ -259,11 +259,27 @@ impl ToolDispatch for EvidenceDispatch {
                         ToolError::execution(id.clone(), error.to_string())
                     }
                 })?;
+                let description = if let Some(view) = reference.view() {
+                    format!(
+                        "Exact retained derived media follows, not the original. Parent {}, adapter {}, selector {}, observations {}.",
+                        view.parent_id,
+                        view.transform.adapter,
+                        view.transform.selector,
+                        view.transform.observations
+                    )
+                } else {
+                    "Exact retained original media follows; infer from the image, not from metadata.".into()
+                };
                 let descriptor = reference.descriptor();
                 return Ok(TypedToolOutput {
                     tool_id: id,
                     value: json!({"source_digest":request.source_digest,"message_offset":request.message_offset,"part_index":request.part_index,"reference":descriptor}),
-                    model_output: vec![ContentBlock::Text { text: "Exact retained original media follows; infer from the image, not from metadata.".into() }, ContentBlock::Media { reference: descriptor }],
+                    model_output: vec![
+                        ContentBlock::Text { text: description },
+                        ContentBlock::Media {
+                            reference: descriptor,
+                        },
+                    ],
                     direct_result_proof: None,
                 });
             }

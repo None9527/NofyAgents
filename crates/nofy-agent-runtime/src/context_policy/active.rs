@@ -411,6 +411,18 @@ pub fn compact_policy_input(message: &Message) -> Message {
 }
 
 fn media_description(reference: &crate::media::MediaReference) -> String {
+    if let Some(view) = reference.view() {
+        return format!(
+            "[derived media retained; media reference {}, MIME {}, {} bytes, SHA-256 {}; parent {}; transform {}; selector {}; this is metadata, not a visual observation]",
+            reference.id(),
+            reference.declared_mime(),
+            reference.byte_len(),
+            reference.sha256(),
+            view.parent_id,
+            view.transform.adapter,
+            view.transform.selector
+        );
+    }
     format!(
         "[original media retained; media reference {}, MIME {}, {} bytes, SHA-256 {}; this is metadata, not a visual observation]",
         reference.id(),
@@ -945,26 +957,82 @@ pub fn select_projected_media(
     part_index: Option<usize>,
 ) -> Result<crate::media::MediaReference, EvidenceQueryError> {
     let (count, message) = projected_evidence_message(state, digest, message_offset)?;
+    choose_media_part(
+        message_media_parts(&message, true)?,
+        part_index,
+        Some(count),
+    )
+}
+
+/// Resolve only exact typed model-visible retained messages. A reference ID
+/// is a selector, not authority; the native reader must still admit it.
+/// Without an ID select the latest media message, never a guessed part.
+pub fn select_retained_media(
+    state: &RunState,
+    reference_id: Option<&str>,
+    part_index: Option<usize>,
+) -> Result<crate::media::MediaReference, EvidenceQueryError> {
     let selection = |reason| EvidenceQueryError::Selection {
         reason,
-        message_count: Some(count),
+        message_count: None,
     };
-    let mut candidates = Vec::new();
-    match message {
-        Message::UserParts { content } => {
-            for (index, part) in content.into_iter().enumerate() {
-                if let crate::InputPart::Media { reference } = part {
-                    reference.validate()?;
-                    candidates.push((index, reference));
+    if let Some(id) = reference_id {
+        if part_index.is_some() {
+            return Err(selection(
+                "reference id and part index are alternative selectors",
+            ));
+        }
+        let mut found = None;
+        for message in &state.messages {
+            for (_, reference) in message_media_parts(message, false)? {
+                if reference.id() == id {
+                    if found.as_ref().is_some_and(|old| old != &reference) {
+                        return Err(invalid("conflicting retained media identity").into());
+                    }
+                    found = Some(reference);
                 }
             }
         }
-        Message::Tool { content, .. } => {
-            if let Some(blocks) = content
-                .get("model_output")
-                .or_else(|| content.get("content"))
-                .and_then(serde_json::Value::as_array)
-            {
+        return found.ok_or_else(|| selection("media reference not retained in this run"));
+    }
+    for message in state.messages.iter().rev() {
+        let candidates = message_media_parts(message, false)?;
+        if !candidates.is_empty() {
+            return choose_media_part(candidates, part_index, None);
+        }
+    }
+    Err(selection("no retained media"))
+}
+
+fn message_media_parts(
+    message: &Message,
+    projected: bool,
+) -> Result<Vec<(usize, crate::media::MediaReference)>, Error> {
+    let mut candidates = Vec::new();
+    match message {
+        Message::UserParts { content } => {
+            for (index, part) in content.iter().enumerate() {
+                if let crate::InputPart::Media { reference } = part {
+                    reference.validate()?;
+                    candidates.push((index, reference.clone()));
+                }
+            }
+        }
+        Message::Tool {
+            content,
+            is_error: false,
+            ..
+        } => {
+            let blocks = if projected {
+                // Certified visible evidence has already removed hidden typed values.
+                content
+                    .get("model_output")
+                    .or_else(|| content.get("content"))
+                    .and_then(serde_json::Value::as_array)
+            } else {
+                crate::media::tool_model_blocks(content)
+            };
+            if let Some(blocks) = blocks {
                 for (index, block) in blocks
                     .iter()
                     .enumerate()
@@ -976,6 +1044,18 @@ pub fn select_projected_media(
         }
         _ => {}
     }
+    Ok(candidates)
+}
+
+fn choose_media_part(
+    mut candidates: Vec<(usize, crate::media::MediaReference)>,
+    part_index: Option<usize>,
+    message_count: Option<usize>,
+) -> Result<crate::media::MediaReference, EvidenceQueryError> {
+    let selection = |reason| EvidenceQueryError::Selection {
+        reason,
+        message_count,
+    };
     if let Some(index) = part_index {
         return candidates
             .into_iter()

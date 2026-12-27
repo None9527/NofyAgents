@@ -35,7 +35,7 @@ pub use active::{
     compact_policy_input, estimate_model_request_text, is_compact_binary_block, projected_messages,
     projection_indexed_source, projection_policy_messages, projection_source_index,
     query_projected_evidence, read_projected_evidence, search_projected_evidence,
-    select_projected_media, unobserved_result_start,
+    select_projected_media, select_retained_media, unobserved_result_start,
 };
 
 /// Read-only information supplied to the model-facing catalog, not a

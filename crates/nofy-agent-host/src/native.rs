@@ -67,6 +67,7 @@ pub fn registry_with_generation_routes(
         Arc::new(nofy_agent_modules::rules::RulesFactory),
         Arc::new(nofy_agent_modules::resource_status::ResourceStatusFactory),
         Arc::new(nofy_agent_modules::context_evidence::ContextEvidenceFactory),
+        Arc::new(nofy_agent_modules::media_view::ImageRegionFactory),
         Arc::new(nofy_agent_runtime::task_evidence::TaskEvidenceBindingFactory),
         Arc::new(nofy_agent_modules::task_experience::TaskExperienceFactory),
         Arc::new(nofy_agent_modules::skills::SkillsFactory::context()),

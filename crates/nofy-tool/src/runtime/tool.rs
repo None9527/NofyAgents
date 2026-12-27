@@ -86,6 +86,32 @@ pub enum ToolProgress {
     Custom { subkind: String, payload: Value },
 }
 
+/// Adapter-specific semantic transform. The Runtime does not prescribe the
+/// meaning of selectors or observations; the declared version identifies it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaViewTransform {
+    pub adapter: String,
+    pub revision: String,
+    pub selector: Value,
+    pub observations: Value,
+}
+
+/// Immutable provenance, not a grant. The parent descriptor digest binds
+/// its complete identity without recursively embedding older views.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaViewProvenance {
+    pub parent_id: String,
+    pub parent_descriptor_digest: String,
+    pub parent_sha256: String,
+    pub parent_byte_len: u64,
+    pub source_start: u64,
+    pub source_end: u64,
+    pub source_sha256: String,
+    pub transform: MediaViewTransform,
+}
+
 /// An immutable reference descriptor in a model-facing block. It conveys
 /// metadata only, never authority or encoded bytes. The receiving Runtime
 /// validates this descriptor against its own admitted source and read lease.
@@ -96,6 +122,8 @@ pub struct MediaReferenceDescriptor {
     pub declared_mime: String,
     pub sha256: String,
     pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Box<MediaViewProvenance>>,
 }
 
 /// Model-facing content block carried in progress items and tool outputs.

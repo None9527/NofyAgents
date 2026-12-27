@@ -5,6 +5,7 @@
 use super::{MediaBlob, MediaIncarnation};
 use crate::Error;
 use async_trait::async_trait;
+use nofy_tool::runtime::MediaViewProvenance;
 use serde::{Deserialize, Serialize};
 
 fn conflict(message: &str) -> Error {
@@ -160,6 +161,27 @@ pub struct MediaReference {
     declared_mime: String,
     sha256: String,
     byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<Box<MediaViewProvenance>>,
+}
+
+fn validate_view(reference_id: &str, view: &MediaViewProvenance) -> Result<(), Error> {
+    MediaIncarnation::parse(view.parent_id.clone())?;
+    if view.parent_id == reference_id
+        || !super::canonical_digest(&view.parent_descriptor_digest)
+        || !super::canonical_digest(&view.parent_sha256)
+        || !super::canonical_digest(&view.source_sha256)
+        || view.source_start >= view.source_end
+        || view.source_end > view.parent_byte_len
+        || (view.source_start == 0
+            && view.source_end == view.parent_byte_len
+            && view.source_sha256 != view.parent_sha256)
+        || view.transform.adapter.trim().is_empty()
+        || view.transform.revision.trim().is_empty()
+    {
+        return Err(conflict("invalid derived media provenance"));
+    }
+    Ok(())
 }
 
 fn valid_mime(value: &str) -> bool {
@@ -182,6 +204,7 @@ impl MediaReference {
             declared_mime: self.declared_mime.clone(),
             sha256: self.sha256.clone(),
             byte_len: self.byte_len,
+            view: self.view.clone(),
         }
     }
     pub fn id(&self) -> &str {
@@ -196,8 +219,14 @@ impl MediaReference {
     pub fn byte_len(&self) -> u64 {
         self.byte_len
     }
+    pub fn view(&self) -> Option<&MediaViewProvenance> {
+        self.view.as_deref()
+    }
     pub fn validate(&self) -> Result<(), Error> {
         MediaIncarnation::parse(self.id.clone())?;
+        if let Some(view) = &self.view {
+            validate_view(&self.id, view)?;
+        }
         if !valid_mime(&self.declared_mime)
             || !super::canonical_digest(&self.sha256)
             || self.byte_len == 0
@@ -220,6 +249,8 @@ pub struct MediaStageTicket {
     reference_id: String,
     origin: MediaSourceOrigin,
     declared_mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<Box<MediaViewProvenance>>,
 }
 
 impl MediaStageTicket {
@@ -238,6 +269,16 @@ impl MediaStageTicket {
         origin: MediaSourceOrigin,
         declared_mime: String,
     ) -> Result<Self, Error> {
+        Self::fresh_with_view(authority, store, origin, declared_mime, None)
+    }
+
+    pub(crate) fn fresh_with_view(
+        authority: String,
+        store: String,
+        origin: MediaSourceOrigin,
+        declared_mime: String,
+        view: Option<MediaViewProvenance>,
+    ) -> Result<Self, Error> {
         let ticket = Self {
             authority,
             store,
@@ -246,6 +287,7 @@ impl MediaStageTicket {
             reference_id: MediaIncarnation::new().as_str().to_owned(),
             origin,
             declared_mime,
+            view: view.map(Box::new),
         };
         ticket.validate()?;
         Ok(ticket)
@@ -273,6 +315,12 @@ impl MediaStageTicket {
     pub fn validate(&self) -> Result<(), Error> {
         self.origin.validate()?;
         MediaIncarnation::parse(self.reference_id.clone())?;
+        if let Some(view) = &self.view {
+            if !matches!(&self.origin, MediaSourceOrigin::Tool(_)) {
+                return Err(conflict("derived media requires a tool producer"));
+            }
+            validate_view(&self.reference_id, view)?;
+        }
         self.incarnation.validate()?;
         self.writer.validate()?;
         if self.authority.is_empty()
@@ -465,6 +513,7 @@ impl MediaStage {
             declared_mime: self.ticket.declared_mime.clone(),
             sha256: blob.sha256().to_owned(),
             byte_len: blob.byte_len(),
+            view: self.ticket.view.clone(),
         };
         reference.validate()?;
         Ok(reference)

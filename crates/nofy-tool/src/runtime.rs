@@ -14,6 +14,6 @@ pub use dispatch::{ApprovalEffect, ResumeInvocation, ToolDispatch, ToolOperation
 pub use error::{ToolError, ToolErrorKind};
 pub use render::{ToolOutput, extract_content_blocks};
 pub use tool::{
-    ContentBlock, MediaReferenceDescriptor, Tool, ToolDyn, ToolProgress, ToolStream,
-    ToolStreamItem, TypedToolOutput, terminal_only, with_progress,
+    ContentBlock, MediaReferenceDescriptor, MediaViewProvenance, MediaViewTransform, Tool, ToolDyn,
+    ToolProgress, ToolStream, ToolStreamItem, TypedToolOutput, terminal_only, with_progress,
 };

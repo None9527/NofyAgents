@@ -1753,3 +1753,30 @@ async fn native_tool_range_reads_only_its_exact_admitted_original() {
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+#[path = "media_ingress/view.rs"]
+mod view;
+
+#[tokio::test]
+async fn image_view_provenance_survives_native_checkpoint_and_fork() {
+    view::contract(false, None).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native PostgreSQL media-view Host database"]
+async fn network_media_view_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_VIEW_POSTGRES_URL").unwrap();
+    view::contract(false, Some(&url)).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires a dedicated native MySQL media-view Host database"]
+async fn network_media_view_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_VIEW_MYSQL_URL").unwrap();
+    view::contract(false, Some(&url)).await;
+}
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_derived_image_view_and_original() {
+    view::contract(true, None).await;
+}

@@ -537,6 +537,72 @@ mod tests {
         assert!(consolidate(&mut state, 1, 5, "image omitted").is_err());
     }
     #[test]
+    fn compacted_derived_tool_media_retains_exact_view_and_parent() {
+        use crate::context_policy::{
+            compact_metadata_message, select_projected_media, select_retained_media,
+        };
+        let mut state = fixture();
+        let parent: crate::media::MediaReference = serde_json::from_value(json!({
+            "id":crate::media::MediaIncarnation::new().as_str(),
+            "declared_mime":"image/png","sha256":"a".repeat(64),"byte_len":100
+        }))
+        .unwrap();
+        let derived: crate::media::MediaReference = serde_json::from_value(json!({
+            "id":crate::media::MediaIncarnation::new().as_str(),
+            "declared_mime":"image/png","sha256":"b".repeat(64),"byte_len":40,
+            "view":{
+                "parent_id":parent.id(),"parent_descriptor_digest":crate::system::content_digest(&parent).unwrap(),
+                "parent_sha256":parent.sha256(),"parent_byte_len":100,
+                "source_start":0,"source_end":100,"source_sha256":parent.sha256(),
+                "transform":{"adapter":"image.region","revision":"1","selector":{"x":12},"observations":{"width":4}}
+            }
+        })).unwrap();
+        parent.validate().unwrap();
+        derived.validate().unwrap();
+        assert!(serde_json::to_value(&parent).unwrap().get("view").is_none());
+        state.messages[1] = Message::UserParts {
+            content: vec![InputPart::Media {
+                reference: parent.clone(),
+            }],
+        };
+        state.messages[3] = Message::Tool {
+            call_id: "r".into(),
+            is_error: false,
+            content: json!({"tool_id":"read","value":{"private":"not visible"},"model_output":[
+                {"type":"text","text":"crop of original"},
+                {"type":"media","reference":derived.descriptor()}
+            ]}),
+        };
+        let metadata =
+            serde_json::to_string(&compact_metadata_message(&state.messages[3])).unwrap();
+        assert!(metadata.contains("derived media") && metadata.contains(parent.id()));
+        assert!(metadata.contains(derived.sha256()) && !metadata.contains("data:image/"));
+        let exact = state.messages.clone();
+        let digest = consolidate(&mut state, 1, 5, "retained original and crop").unwrap();
+        assert_eq!(state.messages, exact);
+        let restored: RunState =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(
+            select_projected_media(&restored, &digest, 0, None).unwrap(),
+            parent
+        );
+        assert_eq!(
+            select_projected_media(&restored, &digest, 2, Some(1)).unwrap(),
+            derived
+        );
+        assert_eq!(
+            select_retained_media(&restored, Some(parent.id()), None).unwrap(),
+            parent
+        );
+        assert_eq!(
+            select_retained_media(&restored, None, None).unwrap(),
+            derived
+        );
+        assert!(select_retained_media(&restored, Some("unrelated"), None).is_err());
+        assert!(select_projected_media(&restored, &digest, 2, Some(0)).is_err());
+    }
+
+    #[test]
     fn typed_media_is_recallable_while_large_legacy_inline_payload_never_enters_policy_view() {
         use crate::context_policy::{
             compact_metadata_message, projection_policy_messages, select_projected_media,

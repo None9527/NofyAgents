@@ -3,7 +3,7 @@ THIRD-PARTY NOTICES
 PART I — PER-PACKAGE ENTRIES
 ================================================================================
 
-Generated from Cargo.lock (389 external packages across all workspace targets).
+Base inventory generated from an earlier Cargo.lock (389 external packages); media-view dependencies add nine entries in Part I.
 
 --------------------------------------------------------------------------------
 adler2 2.0.1
@@ -5494,6 +5494,132 @@ Additional requirements / notices:
   directory, to accept the access lists Windows gives a user's own folders
   instead of exactly one entry, and to check files without holding them. The
   detailed list of changes is in crates/nofy-fs/THIRD_PARTY.md.
+
+--------------------------------------------------------------------------------
+bytemuck 1.25.2
+--------------------------------------------------------------------------------
+Source:  https://github.com/Lokathor/bytemuck
+License: MIT  (upstream declares: Zlib OR Apache-2.0 OR MIT)
+
+Copyright notice:
+  Copyright (c) 2019 Daniel "Lokathor" Gee.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Zlib OR Apache-2.0 OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+byteorder-lite 0.1.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/image-rs/byteorder-lite
+License: MIT  (upstream declares: Unlicense OR MIT)
+
+Copyright notice:
+  Copyright (c) 2015 Andrew Gallant
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: Unlicense OR MIT. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+fdeflate 0.3.7
+--------------------------------------------------------------------------------
+Source:  https://github.com/image-rs/fdeflate
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  No separate copyright line in the included upstream license file.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+image 0.25.10
+--------------------------------------------------------------------------------
+Source:  https://github.com/image-rs/image
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  No separate copyright line in the included upstream license file.
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+moxcms 0.8.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/awxkee/moxcms.git
+License: BSD-3-Clause  (upstream declares: BSD-3-Clause OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) Radzivon Bartoshyk. All rights reserved.
+
+License text: see Part II — BSD-3-Clause
+
+Additional requirements / notices:
+  Upstream license expression: BSD-3-Clause OR Apache-2.0. For this distribution, obligations are satisfied under: BSD-3-Clause.
+
+--------------------------------------------------------------------------------
+png 0.18.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/image-rs/image-png
+License: MIT  (upstream declares: MIT OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) 2015 nwin
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+pxfm 0.1.30
+--------------------------------------------------------------------------------
+Source:  https://github.com/awxkee/pxfm
+License: BSD-3-Clause  (upstream declares: BSD-3-Clause OR Apache-2.0)
+
+Copyright notice:
+  Copyright (c) Radzivon Bartoshyk. All rights reserved.
+
+License text: see Part II — BSD-3-Clause
+
+Additional requirements / notices:
+  Upstream license expression: BSD-3-Clause OR Apache-2.0. For this distribution, obligations are satisfied under: BSD-3-Clause.
+
+--------------------------------------------------------------------------------
+zune-core 0.5.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/etemesi254/zune-image
+License: MIT  (upstream declares: MIT OR Apache-2.0 OR Zlib)
+
+Copyright notice:
+  Copyright (c) zune-image developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0 OR Zlib. For this distribution, obligations are satisfied under: MIT.
+
+--------------------------------------------------------------------------------
+zune-jpeg 0.5.15
+--------------------------------------------------------------------------------
+Source:  https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
+License: MIT  (upstream declares: MIT OR Apache-2.0 OR Zlib)
+
+Copyright notice:
+  Copyright (c) zune-image developers
+
+License text: see Part II — MIT
+
+Additional requirements / notices:
+  Upstream license expression: MIT OR Apache-2.0 OR Zlib. For this distribution, obligations are satisfied under: MIT.
 
 
 ================================================================================

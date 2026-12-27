@@ -18,10 +18,12 @@ pub(crate) trait OriginalMediaReader: Send + Sync {
     ) -> Result<Arc<dyn OriginalMediaReader>, Error>;
     fn address(&self) -> crate::mailbox::InputAddress;
     fn tool_media_writable(&self) -> bool;
+    fn has_visible_media(&self) -> bool;
     async fn stage_tool(
         &self,
         origin: super::ToolMediaOrigin,
         mime: String,
+        view: Option<super::MediaViewProvenance>,
         source: super::MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaReference, Error>;
@@ -124,6 +126,16 @@ pub(crate) fn bind_tool_media(
         reader: binding.reader.clone(),
     });
     Ok(())
+}
+
+/// Pure tool-advertisement hint. Native invocation and reader checks remain
+/// mandatory; an extension or boolean does not grant access.
+pub fn media_view_available(extensions: &nofy_tool::runtime::TypedExtensions) -> bool {
+    extensions
+        .get::<OriginalMediaBinding>()
+        .is_some_and(|binding| {
+            binding.reader.tool_media_writable() && binding.reader.has_visible_media()
+        })
 }
 
 /// Trusted model adapters use this pure validation before reserving a request.

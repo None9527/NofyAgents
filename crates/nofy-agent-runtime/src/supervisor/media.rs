@@ -111,6 +111,14 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
             })
     }
 
+    fn has_visible_media(&self) -> bool {
+        !self.sources.is_empty()
+            || self
+                .historical
+                .read()
+                .is_ok_and(|retained| !retained.is_empty())
+    }
+
     fn tool_media_writable(&self) -> bool {
         self.store.media_catalog().is_some() && self.resolver.writable_store().is_some()
     }
@@ -119,6 +127,7 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
         &self,
         origin: crate::media::ToolMediaOrigin,
         mime: String,
+        view: Option<crate::media::MediaViewProvenance>,
         source: crate::media::MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaReference, Error> {
@@ -134,11 +143,12 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
         let (identity, backend) = self.resolver.writable_store().ok_or_else(|| {
             Error::Composition("no writable original-media store installed".into())
         })?;
-        let ticket = crate::media::MediaStageTicket::fresh_source(
+        let ticket = crate::media::MediaStageTicket::fresh_with_view(
             self.lease.authority().into(),
             identity,
             origin.into(),
             mime,
+            view,
         )?;
         crate::media::stage_original_bytes(catalog, backend.as_ref(), &ticket, source, max_bytes)
             .await
