@@ -828,6 +828,14 @@ pub async fn stage_original_bytes(
 /// object reachable, and GC must additionally protect physical writer liveness.
 #[async_trait]
 pub trait MediaStageCatalog: Send + Sync {
+    /// Native-only explicit peer offer; never inferred from model text.
+    async fn offer_peer_media(
+        &self,
+        _lease: &crate::lease::Lease,
+        _intent: &super::PeerMediaIntent,
+    ) -> Result<crate::mailbox::MailDelivery, Error> {
+        Err(conflict("native media handoff is unavailable"))
+    }
     async fn mutate_media_stage(
         &self,
         ticket: &MediaStageTicket,
@@ -1214,6 +1222,137 @@ pub(crate) async fn publication_contract<
         catalog.execution_job(&run).await.unwrap().unwrap().status,
         crate::runtime_contract::JobStatus::Running
     );
+    // The common native source contract also proves an explicit peer offer:
+    // a real admitted sender/child, immutable source and mailbox under the
+    // same root lease. Pending offers cannot acquire read authority.
+    use crate::mailbox::{InputAddress, InputStatus, MailboxSender};
+    let sender = InputAddress {
+        root_run_id: run.clone(),
+        run_id: run.clone(),
+        thread_id: thread.clone(),
+        agent: accepted.submission.snapshot.name().to_string(),
+    };
+    let child_id = format!("{}-handoff-child", run);
+    let sibling_id = format!("{}-handoff-sibling", run);
+    let mut children = Vec::new();
+    for target in [&child_id, &sibling_id] {
+        let child = crate::history::ChildRunRecord {
+            root_run_id: run.clone(),
+            parent_run_id: run.clone(),
+            run_id: target.clone(),
+            thread_id: format!("{target}-thread"),
+            agent_name: "media-recipient-fixture".into(),
+            composition: compiled.composition_identity().to_string(),
+            status: "running".into(),
+            error: None,
+            kind: Some("agent".into()),
+            checkpoint_key: Some(crate::state::checkpoint_key(
+                "media-recipient-fixture",
+                &format!("{target}-thread"),
+            )),
+            workflow_ref: None,
+            node_id: None,
+        };
+        children.push(InputAddress {
+            root_run_id: run.clone(),
+            run_id: target.clone(),
+            thread_id: child.thread_id.clone(),
+            agent: child.agent_name.clone(),
+        });
+        catalog.begin_attached_child(&lease, child).await.unwrap();
+    }
+    let child_address = children.first().unwrap().clone();
+    let sibling_address = children.last().unwrap().clone();
+    let fenced = catalog.fenced_state(&lease).unwrap();
+    let before = fenced.load(lease.key()).await.unwrap().unwrap();
+    let mut dispatch = before.clone();
+    dispatch.revision += 1;
+    let call = crate::ToolCall {
+        id: "peer-offer-fixture".into(),
+        name: "agent_messages".into(),
+        arguments: serde_json::json!({}),
+    };
+    dispatch.state.in_flight = Some(call.clone());
+    dispatch.state.pending_tools.push_back(call.clone());
+    dispatch.state.tool_revision = "peer-fixture-revision".into();
+    dispatch.state.messages.push(crate::Message::UserParts {
+        content: vec![InputPart::Media {
+            reference: reference.clone(),
+        }],
+    });
+    let op = crate::tools::operation_key(
+        &dispatch.state,
+        &RunContext::new(thread.clone(), run.clone()),
+        &call,
+    )
+    .unwrap();
+    let offer = super::PeerMediaIntent::fixture(
+        sender.clone(),
+        call.clone(),
+        op.clone(),
+        reference.clone(),
+        child_id.clone(),
+    );
+    assert!(
+        catalog.offer_peer_media(&lease, &offer).await.is_err(),
+        "no committed dispatch"
+    );
+    fenced
+        .save(lease.key(), Some(before.revision), dispatch.clone())
+        .await
+        .unwrap();
+    let delivery = catalog.offer_peer_media(&lease, &offer).await.unwrap();
+    assert_eq!(delivery.envelope.address, child_address);
+    assert_eq!(delivery.status, InputStatus::Pending);
+    let repeated = catalog.offer_peer_media(&lease, &offer).await.unwrap();
+    assert_eq!(delivery.sequence, repeated.sequence);
+    assert_eq!(delivery.digest, repeated.digest);
+    let changed = super::PeerMediaIntent::fixture(
+        sender.clone(),
+        call,
+        op,
+        reference.clone(),
+        sibling_id.clone(),
+    );
+    assert!(
+        catalog.offer_peer_media(&lease, &changed).await.is_err(),
+        "one operation cannot change recipient"
+    );
+    assert!(
+        MailboxSender::input_status(catalog, &sibling_address, &delivery.envelope.input_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for address in [child_address, sibling_address] {
+        let pending =
+            super::HistoricalMediaReadRequest::fresh_child(address, reference.clone(), 0..1)
+                .unwrap();
+        assert!(
+            catalog.hold_context_media(&lease, &pending).await.is_err(),
+            "pending offer is not a read grant"
+        );
+    }
+    assert_eq!(
+        catalog.media_stage(&ticket).await.unwrap().unwrap(),
+        reachable
+    );
+    let mut restored = before;
+    restored.revision = dispatch.revision + 1;
+    fenced
+        .save(lease.key(), Some(dispatch.revision), restored)
+        .await
+        .unwrap();
+    assert!(
+        catalog.offer_peer_media(&lease, &offer).await.is_err(),
+        "settled dispatch cannot issue or replay"
+    );
+    for target in [&child_id, &sibling_id] {
+        catalog
+            .end_attached_child(&lease, &run, target, "completed".into(), None)
+            .await
+            .unwrap();
+    }
     let foreign = catalog
         .acquire_lease(
             "unrelated-media-thread".into(),

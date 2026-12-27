@@ -19,6 +19,10 @@ pub(crate) trait OriginalMediaReader: Send + Sync {
     fn address(&self) -> crate::mailbox::InputAddress;
     fn tool_media_writable(&self) -> bool;
     fn has_visible_media(&self) -> bool;
+    async fn offer_peer_media(
+        &self,
+        intent: &super::PeerMediaIntent,
+    ) -> Result<crate::mailbox::MailDelivery, Error>;
     async fn stage_tool(
         &self,
         origin: super::ToolMediaOrigin,

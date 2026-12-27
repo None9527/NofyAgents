@@ -123,6 +123,23 @@ impl<A: RuntimeAuthority> OriginalMediaReader for BoundOriginalReader<A> {
         self.store.media_catalog().is_some() && self.resolver.writable_store().is_some()
     }
 
+    async fn offer_peer_media(
+        &self,
+        intent: &crate::media::PeerMediaIntent,
+    ) -> Result<crate::mailbox::MailDelivery, Error> {
+        if intent.offer.sender() != &self.address() {
+            return Err(Error::Checkpoint(
+                "peer media sender binding changed".into(),
+            ));
+        }
+        self.origin(intent.offer.reference())?;
+        let catalog = self
+            .store
+            .media_catalog()
+            .ok_or_else(|| Error::Composition("native media handoff unavailable".into()))?;
+        catalog.offer_peer_media(&self.lease, intent).await
+    }
+
     async fn stage_tool(
         &self,
         origin: crate::media::ToolMediaOrigin,

@@ -107,7 +107,7 @@ fn update_stage(tx: &Transaction<'_>, prior: &MediaStage, next: &MediaStage) -> 
     Ok(())
 }
 
-fn recipient_composition(
+pub(crate) fn recipient_composition(
     tx: &Transaction<'_>,
     address: &crate::mailbox::InputAddress,
     key: &str,
@@ -264,6 +264,23 @@ impl SqliteStore {
 
 #[async_trait]
 impl MediaStageCatalog for SqliteStore {
+    async fn offer_peer_media(
+        &self,
+        lease: &crate::lease::Lease,
+        intent: &crate::media::PeerMediaIntent,
+    ) -> Result<crate::mailbox::MailDelivery, Error> {
+        let lease = lease.clone();
+        let intent = intent.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            let delivery = crate::durable::media_handoff::issue(tx, &lease, &intent)?;
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(delivery)
+        })
+        .await
+    }
+
     async fn mutate_media_stage(
         &self,
         ticket: &MediaStageTicket,

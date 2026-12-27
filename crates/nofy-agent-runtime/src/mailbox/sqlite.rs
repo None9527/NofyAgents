@@ -134,6 +134,70 @@ pub(crate) fn media_delivery(
     Ok(delivery)
 }
 
+pub(crate) fn resolve_media_recipient(
+    tx: &Transaction<'_>,
+    root_run_id: &str,
+    run_id: &str,
+) -> Result<InputAddress, Error> {
+    let (thread_id, agent) = if root_run_id == run_id {
+        let payload: String = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_runs WHERE id=?1",
+                [root_run_id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let root: ExecutionRecord = serde_json::from_str(&payload).map_err(db_error)?;
+        if root.run_id != root_run_id || !root.snapshot.is_agent() {
+            return Err(db_error("invalid peer media root recipient"));
+        }
+        (root.thread_id, root.snapshot.name().to_string())
+    } else {
+        let key = serde_json::to_string(&(root_run_id, run_id)).map_err(db_error)?;
+        let payload: String = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_children WHERE key=?1 AND mode='attached'",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let child: ChildRunRecord = serde_json::from_str(&payload).map_err(db_error)?;
+        if child.root_run_id != root_run_id
+            || child.run_id != run_id
+            || child.kind.as_deref().is_some_and(|kind| kind != "agent")
+        {
+            return Err(db_error("invalid peer media child recipient"));
+        }
+        (child.thread_id, child.agent_name)
+    };
+    let address = InputAddress {
+        root_run_id: root_run_id.into(),
+        run_id: run_id.into(),
+        thread_id,
+        agent,
+    };
+    recipient(tx, &address, false, true)?;
+    Ok(address)
+}
+
+pub(crate) fn lookup_delivery(
+    tx: &Transaction<'_>,
+    address: &InputAddress,
+    input_id: &str,
+) -> Result<Option<MailDelivery>, Error> {
+    let key = address.key()?;
+    let row = tx.query_row("SELECT sequence,digest,payload,status,reason FROM agent_runtime_mailbox WHERE address=?1 AND input_id=?2",
+        params![key,input_id], read_row).optional().map_err(db_error)?;
+    let result = row.map(decode).transpose()?;
+    if result
+        .as_ref()
+        .is_some_and(|d| &d.envelope.address != address || d.envelope.input_id != input_id)
+    {
+        return Err(db_error("mailbox receipt identity changed"));
+    }
+    Ok(result)
+}
+
 fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "refused" | "truncated")
 }

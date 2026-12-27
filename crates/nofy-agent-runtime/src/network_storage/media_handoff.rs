@@ -1,0 +1,135 @@
+//! Native SQL peer handoff offer. The same root lease and transaction own
+//! the sender check, mailbox delivery and immutable source receipt.
+use super::*;
+use crate::{
+    mailbox::MailDelivery,
+    media::{
+        HistoricalMediaReadRequest, MediaReadGrant, MediaReadRequest, MediaSourceOrigin,
+        PeerMediaIntent, PeerMediaRecord,
+    },
+};
+
+impl NetworkRuntimeCore {
+    async fn load_media_handoff(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        id: &str,
+    ) -> Result<Option<PeerMediaRecord>, Error> {
+        let stmt = self.query(
+            "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=$1 FOR UPDATE",
+            "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 WHERE offer_id=? FOR UPDATE",
+        );
+        let row = sqlx::query(stmt)
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        row.map(|row| {
+            let payload: String = row.try_get("payload").map_err(db_error)?;
+            let record: PeerMediaRecord = decode(&payload)?;
+            record.validate()?;
+            let sequence: i64 = row.try_get("mail_seq").map_err(db_error)?;
+            let recipient: String = row.try_get("recipient_hash").map_err(db_error)?;
+            let reference: String = row.try_get("reference_id").map_err(db_error)?;
+            let digest: String = row.try_get("digest").map_err(db_error)?;
+            if record.offer_id != id
+                || u64::try_from(sequence).ok() != Some(record.sequence)
+                || record.recipient_hash()? != recipient
+                || record.reference_id != reference
+                || crate::system::content_digest(&record)? != digest
+            {
+                return Err(invalid("peer media handoff receipt identity changed"));
+            }
+            Ok(record)
+        })
+        .transpose()
+    }
+
+    pub(super) async fn issue_peer_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        lease: &Lease,
+        intent: &PeerMediaIntent,
+    ) -> Result<MailDelivery, Error> {
+        let sender = intent.offer.sender();
+        super::mailbox::verify_active_media_recipient(self, tx, lease, sender).await?;
+        let key = crate::state::checkpoint_key(&sender.agent, &sender.thread_id);
+        let composition = self.recipient_composition(tx, sender, &key).await?;
+        let cp = self
+            .load_checkpoint(tx, &key, true)
+            .await?
+            .ok_or_else(|| invalid("peer media sender checkpoint missing"))?;
+        intent.verify_sender(&cp, &composition)?;
+        let recipient = super::mailbox::resolve_media_recipient(
+            self,
+            tx,
+            &sender.root_run_id,
+            &intent.recipient_run_id,
+        )
+        .await?;
+        let envelope = intent.envelope(recipient.clone())?;
+        let reference = intent.offer.reference();
+        let prior = self.load_media_handoff(tx, &envelope.input_id).await?;
+        let existing =
+            super::mailbox::read_delivery(self, tx, &recipient, &envelope.input_id).await?;
+        if let Some(prior) = prior {
+            let old = existing.ok_or_else(|| invalid("peer media handoff delivery missing"))?;
+            prior.verify_delivery(&old)?;
+            if old.digest != envelope.fingerprint()? {
+                return Err(invalid("peer media operation replay changed payload"));
+            }
+            return Ok(old);
+        }
+        if existing.is_some() {
+            return Err(invalid("peer media delivery has no native offer proof"));
+        }
+        super::mailbox::verify_active_media_recipient(self, tx, lease, &recipient).await?;
+        let stage = self.read_media_source(tx, reference.id()).await?;
+        let grant = if let MediaSourceOrigin::Job(origin) = stage.ticket().origin()
+            && sender.run_id == sender.root_run_id
+            && origin.run_id == sender.run_id
+        {
+            let job = self
+                .read_job(tx, &sender.run_id, true)
+                .await?
+                .ok_or_else(|| invalid("peer original source job missing"))?;
+            let request = MediaReadRequest::fresh(origin.clone(), reference.clone(), 0..1)?;
+            MediaReadGrant::authorize(lease, &job, &stage, &request)?
+        } else {
+            let request = if sender.run_id == sender.root_run_id {
+                HistoricalMediaReadRequest::fresh(
+                    sender.run_id.clone(),
+                    sender.thread_id.clone(),
+                    reference.clone(),
+                    0..1,
+                )?
+            } else {
+                HistoricalMediaReadRequest::fresh_child(sender.clone(), reference.clone(), 0..1)?
+            };
+            self.verify_context_media_access(tx, lease, &request)
+                .await?
+        };
+        // Merely a candidate access proof: never acquire a physical hold for a
+        // transfer; the original identity and durable stage remain unchanged.
+        let delivery = self.submit_mail_in_transaction(tx, envelope).await?;
+        let record = PeerMediaRecord::new(&delivery, &stage, &cp, &grant)?;
+        let stmt = self.query(
+            "INSERT INTO nofy_runtime_media_handoffs_v1(offer_id,mail_seq,recipient_hash,reference_id,digest,payload) VALUES($1,$2,$3,$4,$5,$6)",
+            "INSERT INTO nofy_runtime_media_handoffs_v1(offer_id,mail_seq,recipient_hash,reference_id,digest,payload) VALUES(?,?,?,?,?,?)",
+        );
+        sqlx::query(stmt)
+            .bind(&record.offer_id)
+            .bind(
+                i64::try_from(record.sequence)
+                    .map_err(|_| invalid("peer media sequence overflow"))?,
+            )
+            .bind(record.recipient_hash()?)
+            .bind(&record.reference_id)
+            .bind(crate::system::content_digest(&record)?)
+            .bind(encode(&record)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        Ok(delivery)
+    }
+}

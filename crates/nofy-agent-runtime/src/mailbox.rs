@@ -7,7 +7,10 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-pub(crate) use sqlite::{cancel_in_transaction, media_delivery, verify_active_media_recipient};
+pub(crate) use sqlite::{
+    cancel_in_transaction, lookup_delivery, media_delivery, resolve_media_recipient,
+    submit_in_transaction, verify_active_media_recipient,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -9,7 +9,9 @@ mod model_input;
 mod read;
 mod stage;
 mod tool;
-pub use handoff::PeerMediaOffer;
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use handoff::PeerMediaRecord;
+pub use handoff::{PeerMediaIntent, PeerMediaOffer};
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;
 #[cfg(feature = "sqlite")]
@@ -39,8 +41,8 @@ pub(crate) use read::{
 pub use stage::*;
 pub(crate) use tool::ToolMediaScope;
 pub use tool::{
-    ToolMediaCommit, ToolMediaParentRead, read_tool_media_parent, stage_tool_derived_media,
-    stage_tool_media, tool_media_available,
+    ToolMediaCommit, ToolMediaParentRead, offer_tool_media, read_tool_media_parent,
+    stage_tool_derived_media, stage_tool_media, tool_media_available,
 };
 
 /// Optional media catalog issued by the same Runtime authority, never an independent side database.

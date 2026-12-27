@@ -25,6 +25,115 @@ pub(super) fn probe(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
+use crate::{
+    lease::Lease,
+    mailbox::{InputAddress, MailDelivery},
+    media::{
+        HistoricalMediaReadRequest, MediaReadGrant, MediaReadRequest, MediaSourceOrigin,
+        PeerMediaIntent, PeerMediaRecord,
+    },
+};
+
+fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<PeerMediaRecord>, Error> {
+    let row = tx.query_row(
+        "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM agent_runtime_media_handoffs WHERE offer_id=?1",
+        [id], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))
+    ).optional().map_err(db_error)?;
+    row.map(|(sequence, recipient, reference, digest, payload)| {
+        let record: PeerMediaRecord = serde_json::from_str(&payload).map_err(db_error)?;
+        record.validate()?;
+        if record.offer_id != id
+            || record.sequence != sequence
+            || record.recipient_hash()? != recipient
+            || record.reference_id != reference
+            || crate::system::content_digest(&record)? != digest
+        {
+            return Err(db_error("peer media handoff receipt identity changed"));
+        }
+        Ok(record)
+    })
+    .transpose()
+}
+
+fn sender_checkpoint(
+    tx: &Transaction<'_>,
+    sender: &InputAddress,
+) -> Result<(crate::Checkpoint, String), Error> {
+    let key = crate::state::checkpoint_key(&sender.agent, &sender.thread_id);
+    let composition = super::media_stage::recipient_composition(tx, sender, &key)?;
+    let (revision, payload): (u64, String) = tx
+        .query_row(
+            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error)?;
+    let cp = super::decode_checkpoint_payload(tx, &key, &payload)?;
+    if cp.revision != revision {
+        return Err(db_error("peer media sender checkpoint changed"));
+    }
+    Ok((cp, composition))
+}
+
+pub(crate) fn issue(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    intent: &PeerMediaIntent,
+) -> Result<MailDelivery, Error> {
+    let sender = intent.offer.sender();
+    crate::mailbox::verify_active_media_recipient(tx, lease, sender)?;
+    let (cp, composition) = sender_checkpoint(tx, sender)?;
+    intent.verify_sender(&cp, &composition)?;
+    let recipient =
+        crate::mailbox::resolve_media_recipient(tx, &sender.root_run_id, &intent.recipient_run_id)?;
+    let envelope = intent.envelope(recipient.clone())?;
+    let reference = intent.offer.reference();
+    let prior = load(tx, &envelope.input_id)?;
+    let existing = crate::mailbox::lookup_delivery(tx, &recipient, &envelope.input_id)?;
+    if let Some(prior) = prior {
+        let old = existing.ok_or_else(|| db_error("peer media handoff delivery missing"))?;
+        prior.verify_delivery(&old)?;
+        if old.digest != envelope.fingerprint()? {
+            return Err(db_error("peer media operation replay changed payload"));
+        }
+        return Ok(old);
+    }
+    if existing.is_some() {
+        return Err(db_error("peer media delivery has no native offer proof"));
+    }
+    crate::mailbox::verify_active_media_recipient(tx, lease, &recipient)?;
+    let stage = super::media_read::source_stage(tx, reference.id())?;
+    let grant = if let MediaSourceOrigin::Job(origin) = stage.ticket().origin()
+        && sender.run_id == sender.root_run_id
+        && origin.run_id == sender.run_id
+    {
+        let job = super::media_read::source_job(tx, &sender.run_id)?;
+        let request = MediaReadRequest::fresh(origin.clone(), reference.clone(), 0..1)?;
+        MediaReadGrant::authorize(lease, &job, &stage, &request)?
+    } else {
+        let request = if sender.run_id == sender.root_run_id {
+            HistoricalMediaReadRequest::fresh(
+                sender.run_id.clone(),
+                sender.thread_id.clone(),
+                reference.clone(),
+                0..1,
+            )?
+        } else {
+            HistoricalMediaReadRequest::fresh_child(sender.clone(), reference.clone(), 0..1)?
+        };
+        super::media_read::verify_context_media_access(tx, lease, &request)?
+    };
+    // The candidate proves source visibility; no hold is admitted and no
+    // bytes are copied. Both rows are committed or rolled back together.
+    let delivery = crate::mailbox::submit_in_transaction(tx, envelope)?;
+    let record = PeerMediaRecord::new(&delivery, &stage, &cp, &grant)?;
+    tx.execute("INSERT INTO agent_runtime_media_handoffs(offer_id,mail_seq,recipient_hash,reference_id,digest,payload) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![record.offer_id, record.sequence, record.recipient_hash()?, record.reference_id,
+            crate::system::content_digest(&record)?, serde_json::to_string(&record).map_err(db_error)?]
+    ).map_err(db_error)?;
+    Ok(delivery)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

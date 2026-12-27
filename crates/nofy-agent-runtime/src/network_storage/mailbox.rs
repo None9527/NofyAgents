@@ -5,6 +5,44 @@ use crate::mailbox::{
     InputAddress, InputInbox, InputKind, InputStatus, MailDelivery, MailEnvelope, MailboxSender,
 };
 
+pub(super) async fn resolve_media_recipient(
+    core: &NetworkRuntimeCore,
+    tx: &mut NativeTransaction<'_>,
+    root_run_id: &str,
+    run_id: &str,
+) -> Result<InputAddress, Error> {
+    let (thread_id, agent) = if root_run_id == run_id {
+        let (_, root) = core.lock_run_thread(tx, root_run_id).await?;
+        if root.record.run_id != root_run_id || !root.record.snapshot.is_agent() {
+            return Err(invalid("invalid peer media root recipient"));
+        }
+        (
+            root.record.thread_id,
+            root.record.snapshot.name().to_string(),
+        )
+    } else {
+        let child = core
+            .read_child(tx, root_run_id, run_id)
+            .await?
+            .ok_or_else(|| invalid("peer media child recipient missing"))?;
+        if child.root_run_id != root_run_id
+            || child.run_id != run_id
+            || child.kind.as_deref().is_some_and(|kind| kind != "agent")
+        {
+            return Err(invalid("invalid peer media child recipient"));
+        }
+        (child.thread_id, child.agent_name)
+    };
+    let address = InputAddress {
+        root_run_id: root_run_id.into(),
+        run_id: run_id.into(),
+        thread_id,
+        agent,
+    };
+    recipient(core, tx, &address, false, true).await?;
+    Ok(address)
+}
+
 fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "refused" | "truncated")
 }
@@ -151,7 +189,7 @@ async fn verify_address(
     }
     Ok(true)
 }
-async fn read_delivery(
+pub(super) async fn read_delivery(
     core: &NetworkRuntimeCore,
     tx: &mut NativeTransaction<'_>,
     address: &InputAddress,

@@ -83,6 +83,18 @@ fn writer_scope(
     Ok((scope, run))
 }
 
+/// Submit an explicit peer offer under the actual trusted tool dispatch.
+pub async fn offer_tool_media(
+    context: &ToolCallContext,
+    recipient_run_id: String,
+    reference: MediaReference,
+    note: String,
+) -> Result<crate::mailbox::MailDelivery, Error> {
+    let (scope, _) = writer_scope(context)?;
+    let intent = super::PeerMediaIntent::from_scope(&scope, recipient_run_id, reference, note)?;
+    scope.reader.offer_peer_media(&intent).await
+}
+
 /// Non-serializable evidence that this exact native dispatch successfully
 /// read the authorized parent range. It confers no independent read grant.
 pub struct ToolMediaParentRead {

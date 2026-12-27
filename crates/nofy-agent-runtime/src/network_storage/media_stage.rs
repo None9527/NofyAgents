@@ -213,7 +213,7 @@ impl NetworkRuntimeCore {
         Ok(())
     }
 
-    async fn recipient_composition(
+    pub(super) async fn recipient_composition(
         &self,
         tx: &mut NativeTransaction<'_>,
         address: &crate::mailbox::InputAddress,
@@ -394,6 +394,19 @@ impl NetworkRuntimeCore {
 
 #[async_trait]
 impl MediaStageCatalog for NetworkRuntimeCore {
+    async fn offer_peer_media(
+        &self,
+        lease: &Lease,
+        intent: &crate::media::PeerMediaIntent,
+    ) -> Result<crate::mailbox::MailDelivery, Error> {
+        let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, lease).await?;
+        let delivery = self.issue_peer_media(&mut tx, lease, intent).await?;
+        self.check_lease(&mut tx, lease).await?;
+        tx.commit().await?;
+        Ok(delivery)
+    }
+
     async fn mutate_media_stage(
         &self,
         ticket: &MediaStageTicket,

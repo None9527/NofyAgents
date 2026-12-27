@@ -15,6 +15,7 @@ mod hook;
 mod inventory;
 mod mailbox;
 mod managed;
+mod media_handoff;
 mod media_read;
 mod media_stage;
 mod observe;
