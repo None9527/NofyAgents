@@ -101,6 +101,78 @@ impl NetworkRuntimeCore {
             },
         )
     }
+    /// Verify source and reader lineage in the caller's fenced native
+    /// transaction; do not create a hold or access physical bytes.
+    pub(super) async fn verify_context_media_access(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        lease: &Lease,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<MediaReadGrant, Error> {
+        request.validate()?;
+        let thread = self
+            .lock_thread(tx, lease.key(), false)
+            .await?
+            .ok_or_else(|| invalid("media reader thread missing"))?;
+        if thread.active != request.reader_run_id() {
+            return Err(invalid(
+                "historical reader no longer owns this active thread",
+            ));
+        }
+        let reader = self
+            .read_job(tx, request.reader_run_id(), true)
+            .await?
+            .ok_or_else(|| invalid("historical reader job missing"))?;
+        if let Some(address) = request.child_address() {
+            super::mailbox::verify_active_media_recipient(self, tx, lease, address).await?;
+            let stage = self.read_media_source(tx, request.reference().id()).await?;
+            let grant = match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    let delivery = super::mailbox::media_delivery(self, tx, origin).await?;
+                    MediaReadGrant::authorize_child_mailbox(
+                        lease, &reader, &stage, &delivery, request,
+                    )?
+                }
+                crate::media::MediaSourceOrigin::Tool(_) => {
+                    MediaReadGrant::authorize_tool(lease, &reader, &reader, &stage, request, false)?
+                }
+                _ => return Err(invalid("attached recipient cannot read another producer")),
+            };
+            return Ok(grant);
+        }
+        let stage = self.read_media_source(tx, request.reference().id()).await?;
+        // A closed source is immutable. Read a foreign job without taking its
+        // thread writer lock and prove the exact branch lineage before issuing
+        // a hold; unrelated source IDs never become capabilities.
+        let same_thread = stage.ticket().origin().thread_id() == reader.submission.thread_id;
+        let source = self
+            .read_job(tx, stage.ticket().origin().root_run_id(), same_thread)
+            .await?
+            .ok_or_else(|| invalid("historical source job missing"))?;
+        let inherited = source.submission.thread_key() != reader.submission.thread_key();
+        if inherited {
+            self.verify_inherited_media(tx, &reader, &source, request.reference())
+                .await?;
+        }
+        let grant = match stage.ticket().origin() {
+            crate::media::MediaSourceOrigin::Job(_) if inherited => {
+                MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
+            }
+            crate::media::MediaSourceOrigin::Job(_) => {
+                MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
+            }
+            crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                let delivery = super::mailbox::media_delivery(self, tx, origin).await?;
+                MediaReadGrant::authorize_mailbox(
+                    lease, &reader, &source, &stage, &delivery, request, inherited,
+                )?
+            }
+            crate::media::MediaSourceOrigin::Tool(_) => {
+                MediaReadGrant::authorize_tool(lease, &reader, &source, &stage, request, inherited)?
+            }
+        };
+        Ok(grant)
+    }
 }
 #[async_trait]
 impl JobMediaReadCatalog for NetworkRuntimeCore {
@@ -148,74 +220,9 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
         request.validate()?;
         let mut tx = self.begin().await?;
         self.check_lease(&mut tx, lease).await?;
-        let thread = self
-            .lock_thread(&mut tx, lease.key(), false)
-            .await?
-            .ok_or_else(|| invalid("media reader thread missing"))?;
-        if thread.active != request.reader_run_id() {
-            return Err(invalid(
-                "historical reader no longer owns this active thread",
-            ));
-        }
-        let reader = self
-            .read_job(&mut tx, request.reader_run_id(), true)
-            .await?
-            .ok_or_else(|| invalid("historical reader job missing"))?;
-        if let Some(address) = request.child_address() {
-            super::mailbox::verify_active_media_recipient(self, &mut tx, lease, address).await?;
-            let stage = self
-                .read_media_source(&mut tx, request.reference().id())
-                .await?;
-            let grant = match stage.ticket().origin() {
-                crate::media::MediaSourceOrigin::Mailbox(origin) => {
-                    let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
-                    MediaReadGrant::authorize_child_mailbox(
-                        lease, &reader, &stage, &delivery, request,
-                    )?
-                }
-                crate::media::MediaSourceOrigin::Tool(_) => {
-                    MediaReadGrant::authorize_tool(lease, &reader, &reader, &stage, request, false)?
-                }
-                _ => return Err(invalid("attached recipient cannot read another producer")),
-            };
-            let admission = self.admit_media_read(&mut tx, grant).await?;
-            self.check_lease(&mut tx, lease).await?;
-            tx.commit().await?;
-            return Ok(admission);
-        }
-        let stage = self
-            .read_media_source(&mut tx, request.reference().id())
+        let grant = self
+            .verify_context_media_access(&mut tx, lease, request)
             .await?;
-        // A closed source is immutable. Read a foreign job without taking its
-        // thread writer lock and prove the exact branch lineage before issuing
-        // a hold; unrelated source IDs never become capabilities.
-        let same_thread = stage.ticket().origin().thread_id() == reader.submission.thread_id;
-        let source = self
-            .read_job(&mut tx, stage.ticket().origin().root_run_id(), same_thread)
-            .await?
-            .ok_or_else(|| invalid("historical source job missing"))?;
-        let inherited = source.submission.thread_key() != reader.submission.thread_key();
-        if inherited {
-            self.verify_inherited_media(&mut tx, &reader, &source, request.reference())
-                .await?;
-        }
-        let grant = match stage.ticket().origin() {
-            crate::media::MediaSourceOrigin::Job(_) if inherited => {
-                MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
-            }
-            crate::media::MediaSourceOrigin::Job(_) => {
-                MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
-            }
-            crate::media::MediaSourceOrigin::Mailbox(origin) => {
-                let delivery = super::mailbox::media_delivery(self, &mut tx, origin).await?;
-                MediaReadGrant::authorize_mailbox(
-                    lease, &reader, &source, &stage, &delivery, request, inherited,
-                )?
-            }
-            crate::media::MediaSourceOrigin::Tool(_) => {
-                MediaReadGrant::authorize_tool(lease, &reader, &source, &stage, request, inherited)?
-            }
-        };
         let admission = self.admit_media_read(&mut tx, grant).await?;
         self.check_lease(&mut tx, lease).await?;
         tx.commit().await?;

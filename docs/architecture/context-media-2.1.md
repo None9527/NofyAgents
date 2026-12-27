@@ -840,3 +840,72 @@ delivered both originals once, with two explicit unobserved wire markers,
 zero physical media reads and closed model-usage receipts. No attachment
 bytes entered the successor request; the exact two references remained
 committed.
+
+## Media 3.0 — Explicit peer handoff and lifecycle
+
+### Boundary and end-to-end invariant
+
+An Agent may explicitly give another attached Agent access to an original
+or derived view it can already access. A handoff transfers a scoped reference,
+not bytes, ownership or the original producer's identity. No recipient gains
+the parent of a derived view, the rest of the sender's context, or a general
+ability to look up objects by digest. The default remains isolation. Main and
+third-party Agents use exactly the same capability. Text reports on the
+message board never confer access.
+
+The native Runtime authority is the only issuer. A handoff binds the active
+sender's exact address, committed dispatch (call, operation, revision and
+fingerprint), exact retained descriptor and original source identity, and
+recipient resolved from the recorded attached tree. The authority verifies
+the sender and recipient under the same root lease and proves the sender's
+current checkpoint actually contains the source. For a later or delegated
+source, it verifies the native origin and the full access lineage. Verification
+is separate from admission of a physical read hold: sending a reference does
+not read the content or acquire a fictitious physical hold.
+
+The first scope is a single active attached root. No wildcard, detached,
+cross-root, or ambient workspace transfer. The existing durable mailbox is
+the delivery channel. Its offer is created atomically with the exact reference
+and recipient receipt; ordinary user mail APIs cannot submit this kind.
+A peer offer is explicitly untrusted Agent data, not a user instruction,
+hook invocation, permission grant or raw user capture.
+
+### Lifecycle and authority
+
+1. Native offer: immutable sender, recipient, original descriptor/source and
+   exact mailbox delivery. Same operation replays the same offer; different
+   payload under the same operation fails. An offer is not a recipient read
+   grant, although it pins the source against reclamation.
+2. Claim and checkpoint acceptance: only at a safe Agent input boundary;
+   commit the exact synthetic transcript slot and delivery acknowledgement.
+   No model request or tool dispatch may consume the offer before native ACK.
+3. Native ACK: verify the committed delivery, composition, transcript index
+   and view digest; seal the acceptance with the mailbox status in the same
+   transaction. A rejected, cancelled, pending or unknown delivery never
+   becomes a grant. After success the scoped reader can admit the exact
+   reference, not an arbitrary ID. Lost ACK and worker restart are idempotent.
+4. Reads: independently verify the original published source and recipient
+   acceptance. Child readers require exact active address; root continuation
+   and branch readers require the historical accepted recipient and an exact
+   retained prefix at the branch cut. Explicit further transfer must prove
+   the sender's own access again; it does not change the original source.
+
+The first implementation must prove parent-to-child, child-to-root and
+sibling exact-recipient isolation, same-original zero-copy, replay after
+producer/recipient transaction interruptions, forbidden forged external
+mailbox and board payloads, negative cross-root and descriptor substitutions,
+prior-job and inherited branch recovery. Run the same native contracts on
+SQLite/PostgreSQL/MySQL, all operating systems, then a real model task where
+the recipient uses the handed-off media. Only publish the official optional
+collaboration action when the native path is complete.
+
+### Reclamation follows handoff, not the reverse
+
+Reclamation is a separate positive reachability and physical quiescence
+decision. A pending or uncertain handoff, accepted reachable checkpoint,
+historical/branch evidence, derived parent, staged tool effect, export or
+active/uncertain read/write hold pins the exact incarnation. Elapsed TTL,
+closed Agent, or absence from its latest prompt is not proof. Deletion must
+be native-authorized and bound to a non-reused incarnation; it must never
+delete user workspace files. Migration moves catalog identity and verified
+bytes together; failed import never activates an incomplete history.

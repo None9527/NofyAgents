@@ -126,6 +126,59 @@ fn active_reader(tx: &Transaction<'_>, lease: &Lease, run_id: &str) -> Result<()
     Ok(())
 }
 
+/// Verify the original source and current reader lineage within the caller's
+/// already-fenced native transaction. This constructs a candidate grant but
+/// creates no durable hold and performs no physical read. Only admit() may
+/// publish an actual read hold.
+pub(crate) fn verify_context_media_access(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    request: &HistoricalMediaReadRequest,
+) -> Result<MediaReadGrant, Error> {
+    request.validate()?;
+    active_reader(tx, lease, request.reader_run_id())?;
+    let reader = source_job(tx, request.reader_run_id())?;
+    if let Some(address) = request.child_address() {
+        crate::mailbox::verify_active_media_recipient(tx, lease, address)?;
+        let stage = source_stage(tx, request.reference().id())?;
+        let grant = match stage.ticket().origin() {
+            crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                let delivery = crate::mailbox::media_delivery(tx, origin)?;
+                MediaReadGrant::authorize_child_mailbox(lease, &reader, &stage, &delivery, request)?
+            }
+            crate::media::MediaSourceOrigin::Tool(_) => {
+                MediaReadGrant::authorize_tool(lease, &reader, &reader, &stage, request, false)?
+            }
+            _ => return Err(db_error("attached recipient cannot read another producer")),
+        };
+        return Ok(grant);
+    }
+    let stage = source_stage(tx, request.reference().id())?;
+    let source = source_job(tx, stage.ticket().origin().root_run_id())?;
+    let inherited = source.submission.thread_key() != reader.submission.thread_key();
+    if inherited {
+        crate::supervisor::jobs::verify_inherited_media(tx, &reader, &source, request.reference())?;
+    }
+    let grant = match stage.ticket().origin() {
+        crate::media::MediaSourceOrigin::Job(_) if inherited => {
+            MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
+        }
+        crate::media::MediaSourceOrigin::Job(_) => {
+            MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
+        }
+        crate::media::MediaSourceOrigin::Mailbox(origin) => {
+            let delivery = crate::mailbox::media_delivery(tx, origin)?;
+            MediaReadGrant::authorize_mailbox(
+                lease, &reader, &source, &stage, &delivery, request, inherited,
+            )?
+        }
+        crate::media::MediaSourceOrigin::Tool(_) => {
+            MediaReadGrant::authorize_tool(lease, &reader, &source, &stage, request, inherited)?
+        }
+    };
+    Ok(grant)
+}
+
 #[async_trait]
 impl JobMediaReadCatalog for SqliteStore {
     async fn hold_job_media(
@@ -167,55 +220,7 @@ impl JobMediaReadCatalog for SqliteStore {
         let clock = self.clock.clone();
         self.transaction(move |tx| {
             check_lease(tx, &lease, clock.now_ms())?;
-            active_reader(tx, &lease, request.reader_run_id())?;
-            let reader = source_job(tx, request.reader_run_id())?;
-            if let Some(address) = request.child_address() {
-                crate::mailbox::verify_active_media_recipient(tx, &lease, address)?;
-                let stage = source_stage(tx, request.reference().id())?;
-                let grant = match stage.ticket().origin() {
-                    crate::media::MediaSourceOrigin::Mailbox(origin) => {
-                        let delivery = crate::mailbox::media_delivery(tx, origin)?;
-                        MediaReadGrant::authorize_child_mailbox(
-                            &lease, &reader, &stage, &delivery, &request,
-                        )?
-                    }
-                    crate::media::MediaSourceOrigin::Tool(_) => MediaReadGrant::authorize_tool(
-                        &lease, &reader, &reader, &stage, &request, false,
-                    )?,
-                    _ => return Err(db_error("attached recipient cannot read another producer")),
-                };
-                let admission = admit(tx, grant)?;
-                check_lease(tx, &lease, clock.now_ms())?;
-                return Ok(admission);
-            }
-            let stage = source_stage(tx, request.reference().id())?;
-            let source = source_job(tx, stage.ticket().origin().root_run_id())?;
-            let inherited = source.submission.thread_key() != reader.submission.thread_key();
-            if inherited {
-                crate::supervisor::jobs::verify_inherited_media(
-                    tx,
-                    &reader,
-                    &source,
-                    request.reference(),
-                )?;
-            }
-            let grant = match stage.ticket().origin() {
-                crate::media::MediaSourceOrigin::Job(_) if inherited => {
-                    MediaReadGrant::authorize_inherited(&lease, &reader, &source, &stage, &request)?
-                }
-                crate::media::MediaSourceOrigin::Job(_) => MediaReadGrant::authorize_historical(
-                    &lease, &reader, &source, &stage, &request,
-                )?,
-                crate::media::MediaSourceOrigin::Mailbox(origin) => {
-                    let delivery = crate::mailbox::media_delivery(tx, origin)?;
-                    MediaReadGrant::authorize_mailbox(
-                        &lease, &reader, &source, &stage, &delivery, &request, inherited,
-                    )?
-                }
-                crate::media::MediaSourceOrigin::Tool(_) => MediaReadGrant::authorize_tool(
-                    &lease, &reader, &source, &stage, &request, inherited,
-                )?,
-            };
+            let grant = verify_context_media_access(tx, &lease, &request)?;
             let admission = admit(tx, grant)?;
             check_lease(tx, &lease, clock.now_ms())?;
             Ok(admission)
