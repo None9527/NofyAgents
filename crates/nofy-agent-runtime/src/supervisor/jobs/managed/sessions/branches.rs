@@ -161,9 +161,10 @@ pub(crate) fn inherited_media_candidate(
             .as_ref()
             .and_then(|p| p.branch.as_ref())
             .ok_or_else(invalid)?;
-        if !crate::runtime_contract::branch_media_references(&prep.messages)?
-            .iter()
-            .any(|r| r == reference)
+        if required_view.is_some()
+            && !crate::runtime_contract::branch_media_references(&prep.messages)?
+                .iter()
+                .any(|r| r == reference)
         {
             return Ok(false);
         }

@@ -133,9 +133,10 @@ impl NetworkRuntimeCore {
                 .as_ref()
                 .and_then(|p| p.branch.as_ref())
                 .ok_or_else(outside)?;
-            if !branch_media_references(&prep.messages)?
-                .iter()
-                .any(|r| r == reference)
+            if required_view.is_some()
+                && !branch_media_references(&prep.messages)?
+                    .iter()
+                    .any(|r| r == reference)
             {
                 return Ok(false);
             }
