@@ -16,6 +16,8 @@ pub use model_input::{
     read_original_model_media, tool_model_blocks, tool_model_blocks_mut,
     validate_original_model_media,
 };
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use read::verify_published_job_source;
 pub use read::{
     HistoricalMediaReadRequest, JobMediaReadCatalog, MediaReadAdmission, MediaReadGrant,
     MediaReadRecord, MediaReadRequest, MediaStoreResolver, read_historical_job_bytes,

@@ -55,7 +55,7 @@ fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<MediaReadRecord>, Error
     })
     .transpose()
 }
-fn source_job(tx: &Transaction<'_>, run: &str) -> Result<ProgramJobRecord, Error> {
+pub(crate) fn source_job(tx: &Transaction<'_>, run: &str) -> Result<ProgramJobRecord, Error> {
     let (sequence,thread_key,digest,payload,status):(u64,String,String,String,String)=tx.query_row(
         "SELECT sequence,thread_key,digest,payload,status FROM agent_runtime_jobs WHERE run_id=?1",
         [run], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
@@ -76,7 +76,7 @@ fn source_job(tx: &Transaction<'_>, run: &str) -> Result<ProgramJobRecord, Error
         status: JobStatus::from_storage(&status)?,
     })
 }
-fn source_stage(tx: &Transaction<'_>, id: &str) -> Result<MediaStage, Error> {
+pub(crate) fn source_stage(tx: &Transaction<'_>, id: &str) -> Result<MediaStage, Error> {
     let (incarnation,digest,payload):(String,String,String)=tx.query_row(
         "SELECT incarnation,digest,payload FROM agent_runtime_media_objects WHERE reference_id=?1",
         [id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
@@ -164,8 +164,17 @@ impl JobMediaReadCatalog for SqliteStore {
             let reader = source_job(tx, request.reader_run_id())?;
             let stage = source_stage(tx, request.reference().id())?;
             let source = source_job(tx, &stage.ticket().origin().run_id)?;
-            let grant =
-                MediaReadGrant::authorize_historical(&lease, &reader, &source, &stage, &request)?;
+            let grant = if source.submission.thread_key() == reader.submission.thread_key() {
+                MediaReadGrant::authorize_historical(&lease, &reader, &source, &stage, &request)?
+            } else {
+                crate::supervisor::jobs::verify_inherited_media(
+                    tx,
+                    &reader,
+                    &source,
+                    request.reference(),
+                )?;
+                MediaReadGrant::authorize_inherited(&lease, &reader, &source, &stage, &request)?
+            };
             let admission = admit(tx, grant)?;
             check_lease(tx, &lease, clock.now_ms())?;
             Ok(admission)

@@ -257,6 +257,30 @@ impl MediaReadGrant {
         stage: &MediaStage,
         request: &HistoricalMediaReadRequest,
     ) -> Result<Self, Error> {
+        Self::authorize_historical_inner(lease, reader, source, stage, request, false)
+    }
+
+    /// The caller must first prove exact inheritance in the same native
+    /// session/lease transaction. The cross-thread path is not an SDK grant.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn authorize_inherited(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &HistoricalMediaReadRequest,
+    ) -> Result<Self, Error> {
+        Self::authorize_historical_inner(lease, reader, source, stage, request, true)
+    }
+
+    fn authorize_historical_inner(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &HistoricalMediaReadRequest,
+        inherited: bool,
+    ) -> Result<Self, Error> {
         request.validate()?;
         reader.submission.validate()?;
         if reader.status != JobStatus::Running
@@ -264,10 +288,14 @@ impl MediaReadGrant {
             || reader.submission.thread_id != request.thread_id
             || reader.submission.thread_key() != lease.key()
             || source.status != JobStatus::Closed
-            || source.sequence >= reader.sequence
             || source.submission.run_id == reader.submission.run_id
-            || source.submission.thread_id != reader.submission.thread_id
-            || source.submission.thread_key() != reader.submission.thread_key()
+            || if inherited {
+                source.submission.thread_key() == reader.submission.thread_key()
+            } else {
+                source.sequence >= reader.sequence
+                    || source.submission.thread_id != reader.submission.thread_id
+                    || source.submission.thread_key() != reader.submission.thread_key()
+            }
         {
             return Err(invalid(
                 "historical source is not an earlier closed job in this active thread",
@@ -300,30 +328,14 @@ impl MediaReadGrant {
         historical_reader: Option<HistoricalReader>,
     ) -> Result<Self, Error> {
         request.validate()?;
-        stage.validate_for(stage.ticket())?;
-        job.submission.validate()?;
-        let submission = &job.submission;
-        let origin = request.origin();
-        let actual = submission.input.as_ref().and_then(|input| {
-            usize::try_from(origin.attachment_index)
-                .ok()
-                .and_then(|i| input.attachments.get(i))
-        });
-        if submission.run_id != origin.run_id
-            || submission.thread_id != origin.thread_id
-            || submission.thread_key() != lease.key()
-            || stage.ticket().authority() != lease.authority()
-            || stage.ticket().origin() != origin
-            || &stage.reference()? != request.reference()
-            || !matches!(actual, Some(crate::InputPart::Media { reference }) if reference == request.reference())
+        let blob = verify_published_job_source(lease.authority(), job, stage, request.reference())?;
+        if stage.ticket().origin() != request.origin()
+            || (historical_reader.is_none() && job.submission.thread_key() != lease.key())
         {
             return Err(invalid(
                 "reader is not the active original admitted job/source",
             ));
         }
-        let MediaStageState::Reachable { blob } = stage.state() else {
-            return Err(invalid("original media has not been published"));
-        };
         let record = MediaReadRecord {
             request: request.clone(),
             job_digest: job.digest.clone(),
@@ -342,6 +354,7 @@ impl MediaReadGrant {
             blob: blob.clone(),
         })
     }
+
     pub fn verify_replay(&self, prior: &MediaReadRecord) -> Result<(), Error> {
         prior.validate()?;
         if prior != &self.record || prior.released {
@@ -349,6 +362,40 @@ impl MediaReadGrant {
         }
         Ok(())
     }
+}
+
+/// Validate the published source independently of the current reader. The
+/// branch admission transaction uses this same invariant without creating a
+/// physical read hold. An exact source is not a reader authorization.
+pub(crate) fn verify_published_job_source<'a>(
+    authority: &str,
+    job: &ProgramJobRecord,
+    stage: &'a MediaStage,
+    reference: &MediaReference,
+) -> Result<&'a MediaBlob, Error> {
+    stage.validate_for(stage.ticket())?;
+    job.submission.validate()?;
+    let submission = &job.submission;
+    let origin = stage.ticket().origin();
+    let actual = submission.input.as_ref().and_then(|input| {
+        usize::try_from(origin.attachment_index)
+            .ok()
+            .and_then(|i| input.attachments.get(i))
+    });
+    if submission.run_id != origin.run_id
+        || submission.thread_id != origin.thread_id
+        || stage.ticket().authority() != authority
+        || &stage.reference()? != reference
+        || !matches!(actual, Some(crate::InputPart::Media { reference: actual }) if actual == reference)
+    {
+        return Err(invalid(
+            "reader is not the active original admitted job/source",
+        ));
+    }
+    let MediaStageState::Reachable { blob } = stage.state() else {
+        return Err(invalid("original media has not been published"));
+    };
+    Ok(blob)
 }
 
 /// An exact acquisition replay observes the existing hold without minting a

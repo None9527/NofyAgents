@@ -364,12 +364,20 @@ impl SqliteStore {
             p.submission.require_unbound_resource_root()?;
             super::super::super::ensure_managed_run_capacity(tx, now, None)?;
             let branch_record = if let Some(branch) = &p.branch {
+                if serde_json::to_value(&p.policy).map_err(db_error)?
+                    != serde_json::to_value(&branch.policy).map_err(db_error)?
+                    || p.submission.composition_digest
+                        != crate::supervisor::jobs::digest(branch.composition.as_bytes())
+                {
+                    return Err(Error::Checkpoint("fork target preparation changed".into()));
+                }
                 Some(super::super::branches::install(
                     tx,
                     branch,
                     &op.receipt.session_id,
                     &id,
                     &p.request,
+                    check.authority(),
                     now,
                 )?)
             } else {

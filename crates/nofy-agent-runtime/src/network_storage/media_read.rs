@@ -42,7 +42,7 @@ impl NetworkRuntimeCore {
         .transpose()
     }
 
-    async fn read_media_source(
+    pub(super) async fn read_media_source(
         &self,
         tx: &mut NativeTransaction<'_>,
         id: &str,
@@ -157,15 +157,21 @@ impl JobMediaReadCatalog for NetworkRuntimeCore {
         let stage = self
             .read_media_source(&mut tx, request.reference().id())
             .await?;
-        // Reject other threads before locking a foreign source job.
-        if stage.ticket().origin().thread_id != reader.submission.thread_id {
-            return Err(invalid("historical source belongs to another thread"));
-        }
+        // A closed source is immutable. Read a foreign job without taking its
+        // thread writer lock and prove the exact branch lineage before issuing
+        // a hold; unrelated source IDs never become capabilities.
+        let same_thread = stage.ticket().origin().thread_id == reader.submission.thread_id;
         let source = self
-            .read_job(&mut tx, &stage.ticket().origin().run_id, true)
+            .read_job(&mut tx, &stage.ticket().origin().run_id, same_thread)
             .await?
             .ok_or_else(|| invalid("historical source job missing"))?;
-        let grant = MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?;
+        let grant = if source.submission.thread_key() == reader.submission.thread_key() {
+            MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
+        } else {
+            self.verify_inherited_media(&mut tx, &reader, &source, request.reference())
+                .await?;
+            MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
+        };
         let admission = self.admit_media_read(&mut tx, grant).await?;
         self.check_lease(&mut tx, lease).await?;
         tx.commit().await?;

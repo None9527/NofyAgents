@@ -25,7 +25,6 @@ use crate::mailbox::{
     InitialInputBinding, InitialInputProof, InitialInputReceipt, InputAddress, MailEnvelope,
 };
 pub(in crate::supervisor) use managed::ensure_thread_open;
-pub(crate) use managed::sessions::resource_root_for_run;
 pub use managed::sessions::{
     ForkSource, SessionBranch, SessionChange, SessionCommand, SessionCommandError, SessionFork,
     SessionPinMode, SessionPlan, SessionPlanView, SessionPolicyEpoch, SessionPolicySelection,
@@ -37,6 +36,7 @@ pub(in crate::supervisor) use managed::sessions::{
     bind_session, budget_root, can_adopt_turn_composition,
     profiles::admission::finish as session_finished,
 };
+pub(crate) use managed::sessions::{resource_root_for_run, verify_inherited_media};
 pub use managed::{
     Abandonment, ManagedAction, ManagedActionRecord, ManagedCommand, ManagedRun, ManagedRunRequest,
     RunCommand,

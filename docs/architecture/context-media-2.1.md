@@ -292,3 +292,78 @@ Captured wires each contain the exact original once; the checkpoint retains
 only the reference. The default-store identity, distinct directory identities,
 missing/corrupt marker refusal, custom-resolver refusal without polling the
 stream, and explicit ingest-cap failure are independently tested.
+
+### Session forks and rewinds (original job media)
+
+Media provenance follows the committed branch, not the descriptor's hash or
+its presence in arbitrary model context. At fork admission the native
+transaction checks the exact saved source turn, source prefix, policy and
+target composition. Each distinct typed media reference in that prefix must
+resolve to a published original job attachment, with the originating closed
+job and its exact session membership. If the parent itself inherited an
+original, the same ancestry proof applies before the branch is admitted.
+
+A later worker still has to own its active reader lease. Same-thread history
+keeps the existing fast path. Cross-thread original reads independently
+verify the existing immutable branch and command receipts, source execution
+digest, precise copied message prefix, seed checkpoint digest, target root
+identity, and the original source job's membership and order at each
+ancestor. An unrelated thread, a later original outside the rewind boundary,
+or a forged descriptor cannot grant access even when its bytes are identical.
+The resulting physical hold uses the existing reader and writer identity
+contract and no new database tables or model calls. Raw bytes stay in the
+original store, and neither branch message history nor checkpoint is a second
+blob copy. The read path does not acquire foreign session writer locks.
+This first branch path is proof-first: it checks committed lineage on demand;
+for very deep histories profile the incremental cost before introducing an
+indexed, authority-owned inheritance projection. The existing maximum session
+lineage depth is unchanged. No new context or media budget is added.
+
+Acceptance must cover real Host forks, nested rewinds, Host reopen, exact
+wire originals and a distinct ticket with identical bytes outside the
+selected prefix. The latter must be rejected by the active native catalog
+while the retained original is readable. SQLite, PostgreSQL and MySQL use
+the same proof invariants and existing versioned branch receipts.
+Mailbox and tool-result producers remain a separate source-admission
+boundary; support for them cannot be inferred from job-origin inheritance.
+
+### Next boundary: asynchronous and tool producers (design, not implemented)
+
+Do not make a mailbox upload or tool output pretend to be an initial job
+attachment. Introduce one source algebra at the existing catalog boundary:
+job (current serialized shape preserved), mailbox (exact InputAddress,
+input_id, kind, attachment index), and tool (exact runtime operation ID,
+owning run/thread/call, frozen dispatch identity and output location). The
+opaque reference and immutable byte store remain producer-independent.
+Tagged new source variants must not change the old job ticket/receipt digest.
+Only the Host/SDK trusted producer can reserve before reading bytes. Existing
+job convenience APIs should delegate to the same source machinery rather than
+maintain a parallel catalog or independent ownership scheme.
+
+- Mailbox: stage before enqueue, publish/refuse atomically with exact
+  MailEnvelope identity and sequence. Reachability for storage is distinct
+  from permission to read. The reader must prove native Delivered (not just
+  the checkpoint's delivered map, which also contains rejected IDs), exact
+  accepted sequence/digest/address and matching raw capture/message lineage.
+  Claim -> checkpointed raw input and transformed view -> acknowledge is
+  the existing commit sequence. A hook may select or omit exact authorized
+  descriptors but not introduce new references. A dropped stream, cancelled
+  input, denied hook or unacknowledged claim is not proof of consumption or
+  permission. Continue after restart with the same unacknowledged receipt.
+- Tool: a trusted execution adapter receives the existing operation identity,
+  not an arbitrary model-supplied ID. The terminal typed output owns exact
+  reference positions and publication; receipt replay must recover it
+  without writing bytes again. Uncertain operations remain unreconciled and
+  cannot publish false results. Ordinary inline text or business JSON must
+  not be scanned heuristically for base64 or media IDs. Model-facing selection
+  does not grant permission to read another tool's evidence.
+- Both: the live reader must gain newly committed sources without restarting
+  the worker or rebinding the model route. An original/source-specific native
+  receipt and active reader fence are required before materializing bytes.
+  Carry the same source proof through later turns and branch inheritance;
+  no new independent Host database or implicit privilege for Main Agent.
+  Do not treat the checkpoint cache or a model-generated descriptor as the
+  authority. Preserve the ordinary text path and prohibit extra LLM rounds
+  just to register or resolve evidence. Verify on the full actual lifecycle,
+  including failed enqueue/output, rejection, hook transformation, duplicate
+  receipt, kill/reopen, branch truncation and cancellation.

@@ -106,7 +106,8 @@ async fn contract(real: Option<Vec<u8>>, network: Option<&str>) {
                     return (status, [(axum::http::header::CONTENT_TYPE, content_type)], bytes)
                         .into_response();
                 }
-                let content = if body.to_string().contains("right half") { "Blue" } else { "Red" };
+                let latest_user = body["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap();
+                let content = if latest_user.to_string().contains("right half") { "Blue" } else { "Red" };
                 Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}})).into_response()
             }
         }),
@@ -252,8 +253,215 @@ async fn contract(real: Option<Vec<u8>>, network: Option<&str>) {
             assert_eq!(request.to_string().matches(&encoded).count(), 1);
         }
     }
+    let second_boundary = checkpoint.state.messages.len();
+    // The original image is inherited without re-upload or a new producer
+    // ticket. A nested branch rewinds through the exact committed prefix.
+    let fork = json!({"source_session_id":"media-session","source_run_id":"second","session_id":"media-fork-session","run_id":"media-fork","thread_id":"media-fork-thread","text":"Inspect the previous original again. What is the color of its left half? Reply only with the color.","idempotency_key":"media-fork"});
+    let fork_receipt = post(&server, "/api/v1/sessions/branch", fork).await;
+    assert_eq!(fork_receipt["phase"], "applied", "{fork_receipt}");
+    let fork_done = outcome(&server, "media-fork").await;
+    assert_eq!(fork_done["status"], "completed", "{fork_done}");
+    assert_eq!(
+        fork_done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "red"
+    );
+    let nested = json!({"source_session_id":"media-fork-session","source_run_id":"media-fork","through_message":second_boundary,"session_id":"media-nested-session","run_id":"media-nested","thread_id":"media-nested-thread","text":"Look at the right half of the original image, not the prior response. Reply only with the color.","idempotency_key":"media-nested"});
+    let nested_receipt = post(&server, "/api/v1/sessions/branch", nested).await;
+    assert_eq!(nested_receipt["phase"], "applied", "{nested_receipt}");
+    let nested_done = outcome(&server, "media-nested").await;
+    assert_eq!(nested_done["status"], "completed", "{nested_done}");
+    assert_eq!(
+        nested_done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    let record = reopened
+        .runtime_queries()
+        .execution_job("media-nested")
+        .await
+        .unwrap()
+        .unwrap();
+    let branch_checkpoint = reopened
+        .runtime()
+        .load(&record.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let serialized = serde_json::to_string(&branch_checkpoint).unwrap();
+    assert!(serialized.contains(reference.id()));
+    assert!(!serialized.contains(&encoded));
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in requests.iter() {
+            assert_eq!(request.to_string().matches(&encoded).count(), 1);
+        }
+    }
+
+    // Add an original of identical bytes under a different admitted ticket.
+    // The subsequent rewind must not inherit it; content equality is not
+    // source membership. Exercise the native catalog before model dispatch.
+    let late_reference = reopened
+        .stage_original_media(
+            origin("media-late", "media-thread", 0),
+            "image/png".into(),
+            stream(&image),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(reference.id(), late_reference.id());
+    assert_eq!(reference.sha256(), late_reference.sha256());
+    let late = json!({"session_id":"media-session","run_id":"media-late","thread_id":"media-thread","system":"portable-assistant","release":release,"program":"chat","text":"What is the color of the left half of the additional image? Reply only with the color.","attachments":[serde_json::to_value(InputPart::Media { reference: late_reference.clone() }).unwrap()],"idempotency_key":"media-late"});
+    post(&server, "/api/v1/sessions/send", late).await;
+    let late_done = outcome(&server, "media-late").await;
+    assert_eq!(late_done["status"], "completed", "{late_done}");
     stop.cancel();
     worker.await.unwrap();
+    stop_server(server).await;
+    drop(reopened);
+    let reopened = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), network).await;
+    let server = serve(reopened.router()).await;
+    let rewind = json!({"source_session_id":"media-session","source_run_id":"media-late","through_message":second_boundary,"session_id":"media-rewind-session","run_id":"media-rewind","thread_id":"media-rewind-thread","text":"Inspect the right half of the retained original. Reply only with the color.","idempotency_key":"media-rewind"});
+    let rewind_receipt = post(&server, "/api/v1/sessions/branch", rewind).await;
+    assert_eq!(rewind_receipt["phase"], "applied", "{rewind_receipt}");
+    stop_server(server).await;
+    drop(reopened);
+    let reopened = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), network).await;
+    let server = serve(reopened.router()).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = reopened.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    let rewind_done = outcome(&server, "media-rewind").await;
+    assert_eq!(rewind_done["status"], "completed", "{rewind_done}");
+    assert_eq!(
+        rewind_done["outcome"]["output"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_lowercase(),
+        "blue"
+    );
+    {
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[4].to_string().matches(&encoded).count(), 2);
+        assert_eq!(requests[5].to_string().matches(&encoded).count(), 1);
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    if live {
+        // The entire six-turn run above uses only actual Host execution and
+        // real requests. Keep the isolated native negative fixture separate.
+        return;
+    }
+    stop_server(server).await;
+    drop(reopened);
+    let reopened = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), network).await;
+    let server = serve(reopened.router()).await;
+    let probe = json!({"source_session_id":"media-session","source_run_id":"media-late","through_message":second_boundary,"session_id":"media-probe-session","run_id":"media-probe","thread_id":"media-probe-thread","text":"native catalog probe only","idempotency_key":"media-probe"});
+    let receipt = post(&server, "/api/v1/sessions/branch", probe).await;
+    assert_eq!(receipt["phase"], "applied", "{receipt}");
+    let record = reopened
+        .runtime_queries()
+        .execution_job("media-probe")
+        .await
+        .unwrap()
+        .unwrap();
+    use nofy_agent_runtime::{
+        lease::LeaseAuthority,
+        media::{HistoricalMediaReadRequest, MediaReadAdmission},
+        runtime_contract::{JobLifecycle, RunLifecycle, RuntimeAuthorityPort},
+    };
+    let runtime = reopened.runtime();
+    let lease = runtime
+        .acquire_lease(
+            record.submission.thread_key(),
+            "media-proof-test".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let claimed = runtime
+        .claim_queued_job(&lease, "media-probe", &record.digest, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = runtime.fenced_state(&lease).unwrap();
+    let mut seed = fenced.load(lease.key()).await.unwrap().unwrap();
+    let mut execution = nofy_agent_runtime::history::ExecutionRecord {
+        submission: Some(record.digest.clone()),
+        run_id: "media-probe".into(),
+        thread_id: "media-probe-thread".into(),
+        snapshot: record.submission.snapshot.clone(),
+        composition: seed.composition.clone(),
+        status: "running".into(),
+        outcome: None,
+        error: None,
+        model_failure: None,
+    };
+    runtime
+        .begin_execution(&lease, execution.clone(), false)
+        .await
+        .unwrap();
+    let previous_revision = seed.revision;
+    seed.revision += 1;
+    seed.state.execution_run_id = Some("media-probe".into());
+    seed.state.input_progress.initial = Some(claimed.saved.proof().unwrap());
+    seed.state.messages.push(nofy_agent_runtime::Message::User {
+        content: "native catalog probe only".into(),
+    });
+    fenced
+        .save(lease.key(), Some(previous_revision), seed.clone())
+        .await
+        .unwrap();
+    runtime
+        .acknowledge_initial_job_input(&lease, &claimed.saved)
+        .await
+        .unwrap();
+    let catalog = runtime.media_catalog().unwrap();
+    let retained = HistoricalMediaReadRequest::fresh(
+        "media-probe".into(),
+        "media-probe-thread".into(),
+        reference.clone(),
+        0..reference.byte_len(),
+    )
+    .unwrap();
+    let discarded = HistoricalMediaReadRequest::fresh(
+        "media-probe".into(),
+        "media-probe-thread".into(),
+        late_reference.clone(),
+        0..late_reference.byte_len(),
+    )
+    .unwrap();
+    let error = catalog
+        .hold_historical_job_media(&lease, &discarded)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("exact committed branch prefix"),
+        "{error}"
+    );
+    let MediaReadAdmission::Granted(grant) = catalog
+        .hold_historical_job_media(&lease, &retained)
+        .await
+        .unwrap()
+    else {
+        panic!("retained original must be readable");
+    };
+    catalog.finish_media_read(&grant).await.unwrap();
+    execution.status = "cancelled".into();
+    execution.outcome = Some(nofy_agent_runtime::RunOutcome::Cancelled { state: seed.state });
+    runtime.finish_execution(&lease, execution).await.unwrap();
+    runtime.release_lease(&lease).await.unwrap();
 }
 
 #[tokio::test]

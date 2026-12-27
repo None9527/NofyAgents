@@ -183,6 +183,97 @@ pub trait SessionLifecycle: LeaseAuthority {
     ) -> Result<SessionReceipt, Error>;
 }
 
+/// The same reference may occur repeatedly in an admitted history; validate
+/// each exact identity once at fork admission, without inspecting raw bytes.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn branch_media_references(
+    messages: &[Message],
+) -> Result<Vec<&crate::media::MediaReference>, Error> {
+    let mut references = std::collections::BTreeMap::new();
+    for message in messages {
+        if let Message::UserParts { content } = message {
+            for part in content {
+                if let crate::InputPart::Media { reference } = part
+                    && references
+                        .insert(reference.id(), reference)
+                        .is_some_and(|old| old != reference)
+                {
+                    return Err(Error::Checkpoint(
+                        "conflicting media references in fork history".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(references.into_values().collect())
+}
+
+/// Prove a reference was in the exact committed, copied prefix, not merely
+/// present somewhere in a parent session. Existing branch receipts are the
+/// authority; this does not create another durable schema or grant type.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn verify_branch_media_prefix(
+    target: &SessionBinding,
+    operation: &SessionOperation,
+    source: &crate::history::ExecutionRecord,
+    reference: &crate::media::MediaReference,
+) -> Result<(), Error> {
+    use crate::{Checkpoint, InputPart, RunState, system::content_digest};
+    let invalid = || Error::Checkpoint("media is not in the exact committed branch prefix".into());
+    let branch = target.branch.as_ref().ok_or_else(invalid)?;
+    let prep = operation.prepared.as_ref().ok_or_else(invalid)?;
+    let seed = prep.branch.as_ref().ok_or_else(invalid)?;
+    let requested_source: ForkSource = serde_json::from_value(
+        operation
+            .request
+            .get("source")
+            .cloned()
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
+    if branch.protocol != "nofy.session-branch/v1"
+        || branch.session_id != target.session.id
+        || branch.root_run_id != target.session.root_run_id
+        || branch.command_id != operation.receipt.command_id
+        || operation.receipt.session_id != target.session.id
+        || operation.receipt.run_id.as_deref() != Some(branch.root_run_id.as_str())
+        || operation.receipt.phase != "applied"
+        || !matches!(
+            operation.receipt.operation.as_str(),
+            "session.fork" | "session.rewind"
+        )
+        || prep.submission.run_id != branch.root_run_id
+        || prep.submission.thread_key() != target.thread_key
+        || (SavedJobSubmission {
+            submission: prep.submission.clone(),
+        })
+        .digest()?
+            != target.submission_digest
+        || branch.parent_session_id != seed.source.source_session_id
+        || branch.source_run_id != seed.source.source_run_id
+        || branch.source_revision != seed.source.expected_source_revision
+        || serde_json::to_value(&requested_source).map_err(|_| invalid())?
+            != serde_json::to_value(&seed.source).map_err(|_| invalid())?
+        || seed.execution_digest != branch.source_execution_digest
+        || content_digest(source)? != branch.source_execution_digest
+        || branch.through_message != seed.messages.len()
+    {
+        return Err(invalid());
+    }
+    let copied = branch_history(source, seed.source.through_message)?;
+    if copied != seed.messages
+        || !copied.iter().any(|message| matches!(message, Message::UserParts { content } if
+            content.iter().any(|part| matches!(part, InputPart::Media { reference: exact } if exact == reference))))
+        || content_digest(&Checkpoint {
+            version: 1, revision: 0, composition: seed.composition.clone(),
+            state: RunState { messages: copied, ..Default::default() },
+        })? != branch.seed_digest
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn branch_history(
     record: &crate::history::ExecutionRecord,

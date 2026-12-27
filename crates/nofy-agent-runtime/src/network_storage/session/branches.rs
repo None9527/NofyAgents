@@ -15,6 +15,15 @@ impl NetworkRuntimeCore {
         if b.profile.revision != exact_session_revision(&source.expected_source_session_revision)? {
             return Err(invalid("fork source session revision changed"));
         }
+        self.branch_source_for_binding(tx, source, b).await
+    }
+
+    async fn branch_source_for_binding(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        source: &ForkSource,
+        b: SessionBinding,
+    ) -> Result<(crate::history::ExecutionRecord, SessionBinding), Error> {
         let job = self
             .read_job(tx, &source.source_run_id, false)
             .await?
@@ -57,6 +66,61 @@ impl NetworkRuntimeCore {
         }
         Ok((record, b))
     }
+
+    pub(in crate::network_storage) async fn verify_inherited_media(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        reader: &ProgramJobRecord,
+        origin: &ProgramJobRecord,
+        reference: &crate::media::MediaReference,
+    ) -> Result<(), Error> {
+        let outside = || invalid("media source is outside the reader's branch lineage");
+        let mut target = self
+            .session_on_thread(tx, &reader.submission.thread_key())
+            .await?
+            .ok_or_else(outside)?;
+        self.verify_session_member(tx, &target, reader).await?;
+        let mut visited = BTreeSet::new();
+        for _ in 0..128 {
+            if !visited.insert(target.session.id.clone()) {
+                return Err(outside());
+            }
+            let branch = target.branch.as_ref().ok_or_else(outside)?;
+            // Ancestor execution and branch receipts are immutable. Do not
+            // accumulate foreign thread writer locks while holding reader lease.
+            let parent = self
+                .session_by_id(tx, &branch.parent_session_id)
+                .await?
+                .ok_or_else(outside)?;
+            let command = self
+                .read_session_operation(tx, &branch.command_id, false)
+                .await?
+                .ok_or_else(outside)?;
+            let fork = ForkSource {
+                source_session_id: parent.session.id.clone(),
+                source_run_id: branch.source_run_id.clone(),
+                expected_source_session_revision: parent.profile.revision.to_string(),
+                expected_source_revision: branch.source_revision,
+                through_message: Some(branch.through_message),
+            };
+            let (record, parent) = self.branch_source_for_binding(tx, &fork, parent).await?;
+            verify_branch_media_prefix(&target, &command, &record, reference)?;
+            if parent.thread_key == origin.submission.thread_key() {
+                let fork_job = self
+                    .read_job(tx, &branch.source_run_id, false)
+                    .await?
+                    .ok_or_else(outside)?;
+                self.verify_session_member(tx, &parent, origin).await?;
+                if origin.sequence > fork_job.sequence {
+                    return Err(outside());
+                }
+                return Ok(());
+            }
+            target = parent;
+        }
+        Err(outside())
+    }
+
     pub async fn prepare_session_branch(
         &self,
         source: ForkSource,
@@ -145,6 +209,38 @@ impl NetworkRuntimeCore {
             || prep.submission.composition_digest != digest_key(&seed.composition)
         {
             return Err(invalid("fork source or target changed during preparation"));
+        }
+        let refs = branch_media_references(&seed.messages)?;
+        if !refs.is_empty() {
+            let fork = self
+                .read_job(tx, &seed.source.source_run_id, false)
+                .await?
+                .ok_or_else(|| invalid("branch source job missing"))?;
+            for reference in refs {
+                let stage = self.read_media_source(tx, reference.id()).await?;
+                let original = self
+                    .read_job(tx, &stage.ticket().origin().run_id, false)
+                    .await?
+                    .ok_or_else(|| invalid("branch media source missing"))?;
+                if original.status != JobStatus::Closed {
+                    return Err(invalid("branch media source job is not closed"));
+                }
+                crate::media::verify_published_job_source(
+                    self.authority_identity(),
+                    &original,
+                    &stage,
+                    reference,
+                )?;
+                if original.submission.thread_key() == b.thread_key {
+                    self.verify_session_member(tx, &b, &original).await?;
+                    if original.sequence > fork.sequence {
+                        return Err(invalid("branch media source is newer than the fork"));
+                    }
+                } else {
+                    self.verify_inherited_media(tx, &fork, &original, reference)
+                        .await?;
+                }
+            }
         }
         let key = prep.submission.thread_key();
         if self.load_checkpoint(tx, &key, true).await?.is_some()

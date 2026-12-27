@@ -8,6 +8,7 @@ use crate::runtime_contract::{
 pub(super) mod branches;
 pub(in crate::supervisor) mod profiles;
 mod titles;
+pub(crate) use branches::verify_inherited_media;
 pub use branches::{ForkSource, SessionBranch, SessionFork};
 pub use profiles::admission::SessionPolicyEpoch;
 pub use profiles::{

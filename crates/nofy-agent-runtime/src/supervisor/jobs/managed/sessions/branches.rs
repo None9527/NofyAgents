@@ -19,17 +19,15 @@ fn source_record(
             "fork source session revision changed".into(),
         ));
     }
-    let belongs: bool = tx
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM agent_runtime_session_turns
-                WHERE run_id = ?1 AND session_id = ?2
-             )",
-            params![source.source_run_id, source.source_session_id],
-            |r| r.get(0),
-        )
-        .map_err(db_error)?;
-    let (_, hash, saved, status) = load(tx, &source.source_run_id)?
+    source_record_for_binding(tx, source, binding)
+}
+
+fn source_record_for_binding(
+    tx: &rusqlite::Transaction<'_>,
+    source: &ForkSource,
+    binding: Binding,
+) -> Result<(ExecutionRecord, Binding), Error> {
+    let (sequence, hash, saved, status) = load(tx, &source.source_run_id)?
         .ok_or_else(|| Error::Checkpoint("fork source turn missing".into()))?;
     let payload: String = tx
         .query_row(
@@ -54,8 +52,8 @@ fn source_record(
             "fork source initial input proof changed".into(),
         ));
     }
-    if !belongs
-        || status != "closed"
+    verify_media_session_member(tx, &binding, &source.source_run_id, sequence, &hash)?;
+    if status != "closed"
         || record.error.is_some()
         || !record.snapshot.is_agent()
         || record.run_id != source.source_run_id
@@ -73,6 +71,87 @@ fn source_record(
         ));
     }
     Ok((record, binding))
+}
+
+fn verify_media_session_member(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &Binding,
+    run_id: &str,
+    sequence: u64,
+    digest: &str,
+) -> Result<(), Error> {
+    let row: (String, u64, String) = tx.query_row(
+        "SELECT session_id, sequence, submission_digest FROM agent_runtime_session_turns WHERE run_id=?1",
+        [run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).map_err(db_error)?;
+    if row.0 != binding.session.id || row.1 != sequence || row.2 != digest {
+        return Err(Error::Checkpoint(
+            "media branch session membership changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Only the catalog's already-fenced native reader transaction may use this.
+/// Follow every immutable branch command to the exact original source, never
+/// treating an arbitrary identical reference or a descendant as a grant.
+pub(crate) fn verify_inherited_media(
+    tx: &rusqlite::Transaction<'_>,
+    reader: &ProgramJobRecord,
+    origin: &ProgramJobRecord,
+    reference: &crate::media::MediaReference,
+) -> Result<(), Error> {
+    let invalid =
+        || Error::Checkpoint("media source is outside the reader's branch lineage".into());
+    let id: String = tx
+        .query_row(
+            "SELECT id FROM agent_runtime_sessions WHERE thread_key=?1",
+            [reader.submission.thread_key()],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    let mut target = read(tx, &id)?.ok_or_else(invalid)?;
+    verify_media_session_member(
+        tx,
+        &target,
+        &reader.submission.run_id,
+        reader.sequence,
+        &reader.digest,
+    )?;
+    let mut visited = std::collections::BTreeSet::new();
+    for _ in 0..128 {
+        if !visited.insert(target.session.id.clone()) {
+            return Err(invalid());
+        }
+        let branch = target.branch.as_ref().ok_or_else(invalid)?;
+        let parent = read(tx, &branch.parent_session_id)?.ok_or_else(invalid)?;
+        let command = profiles::commands::operation(tx, &branch.command_id)?.ok_or_else(invalid)?;
+        let fork = ForkSource {
+            source_session_id: parent.session.id.clone(),
+            source_run_id: branch.source_run_id.clone(),
+            expected_source_session_revision: parent.profile.revision.to_string(),
+            expected_source_revision: branch.source_revision,
+            through_message: Some(branch.through_message),
+        };
+        let (record, parent) = source_record_for_binding(tx, &fork, parent)?;
+        crate::runtime_contract::verify_branch_media_prefix(&target, &command, &record, reference)?;
+        if parent.thread_key == origin.submission.thread_key() {
+            let (fork_sequence, _, _, _) = load(tx, &branch.source_run_id)?.ok_or_else(invalid)?;
+            verify_media_session_member(
+                tx,
+                &parent,
+                &origin.submission.run_id,
+                origin.sequence,
+                &origin.digest,
+            )?;
+            if origin.sequence > fork_sequence {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        target = parent;
+    }
+    Err(invalid())
 }
 
 pub(super) async fn prepare(
@@ -114,6 +193,7 @@ pub(super) fn install(
     session: &str,
     command: &str,
     target: &ManagedRunRequest,
+    authority: &str,
     now: u64,
 ) -> Result<SessionBranch, Error> {
     let (_, depth) = lineage_root(tx, &seed.source.source_session_id)?;
@@ -122,11 +202,49 @@ pub(super) fn install(
             "session branch depth limit (128) reached".into(),
         ));
     }
-    let (source, _) = source_record(tx, &seed.source)?;
-    if content_digest(&source)? != seed.execution_digest {
+    let (source, binding) = source_record(tx, &seed.source)?;
+    if content_digest(&source)? != seed.execution_digest
+        || crate::runtime_contract::branch_history(&source, seed.source.through_message)?
+            != seed.messages
+        || serde_json::to_value(&binding.profile.policy).map_err(db_error)?
+            != serde_json::to_value(&seed.policy).map_err(db_error)?
+    {
         return Err(Error::Checkpoint(
             "fork source execution changed during preparation".into(),
         ));
+    }
+    // Reject a corrupt or unsupported media source at fork admission, not
+    // after the new session is running. No bytes are read and no hold issued.
+    let refs = crate::runtime_contract::branch_media_references(&seed.messages)?;
+    if !refs.is_empty() {
+        use crate::durable::media_read::{source_job, source_stage};
+        let fork = source_job(tx, &seed.source.source_run_id)?;
+        for reference in refs {
+            let stage = source_stage(tx, reference.id())?;
+            let original = source_job(tx, &stage.ticket().origin().run_id)?;
+            if original.status != JobStatus::Closed {
+                return Err(Error::Checkpoint(
+                    "branch media source job is not closed".into(),
+                ));
+            }
+            crate::media::verify_published_job_source(authority, &original, &stage, reference)?;
+            if original.submission.thread_key() == binding.thread_key {
+                verify_media_session_member(
+                    tx,
+                    &binding,
+                    &original.submission.run_id,
+                    original.sequence,
+                    &original.digest,
+                )?;
+                if original.sequence > fork.sequence {
+                    return Err(Error::Checkpoint(
+                        "branch media source is newer than the fork".into(),
+                    ));
+                }
+            } else {
+                verify_inherited_media(tx, &fork, &original, reference)?;
+            }
+        }
     }
     let key = crate::state::checkpoint_key(source.snapshot.name(), &target.thread_id);
     let used: bool = tx
