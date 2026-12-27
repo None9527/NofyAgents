@@ -1825,3 +1825,42 @@ async fn real_qwen_media_navigation_text_only_route() {
 async fn media_navigation_mailbox_accepts_typed_refs_on_text_only_route() {
     navigation::mailbox_contract().await;
 }
+
+#[path = "media_ingress/peer.rs"]
+mod peer;
+
+#[tokio::test]
+async fn peer_media_child_original_survives_root_and_fork() {
+    peer::contract(false, None).await;
+}
+
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_peer_media_child_original_survives_root_and_fork() {
+    peer::contract(true, None).await;
+}
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint, all model calls real"]
+async fn real_qwen_peer_media_full_model_agent_loop() {
+    peer::contract_with_mode(true, true, None).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated native PostgreSQL peer media Host database"]
+async fn network_media_peer_postgres() {
+    peer::contract(
+        false,
+        Some(&std::env::var("NOFY_TEST_RUNTIME_MEDIA_PEER_POSTGRES_URL").unwrap()),
+    )
+    .await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated native MySQL peer media Host database"]
+async fn network_media_peer_mysql() {
+    peer::contract(
+        false,
+        Some(&std::env::var("NOFY_TEST_RUNTIME_MEDIA_PEER_MYSQL_URL").unwrap()),
+    )
+    .await;
+}
