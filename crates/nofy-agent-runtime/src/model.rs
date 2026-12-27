@@ -129,6 +129,15 @@ pub struct ModelResponse {
     pub info: CompletionInfo,
 }
 
+/// Pure route capability, not authorization or physical observation. A
+/// fatal source/contract problem is an Error rather than Unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaReadiness {
+    Full,
+    Navigable,
+    Unavailable,
+}
+
 /// An upper bound for a complete SDK invocation, including any internal repair
 /// attempts. Token bounds must be guaranteed by the installed model endpoint;
 /// a heuristic estimate is not a hard-budget admission proof.
@@ -616,6 +625,17 @@ pub trait Model: Send + Sync {
             ));
         }
         Ok(())
+    }
+    /// Opt-in readiness for declared media routes. Existing implementations
+    /// keep their strict validation behavior; no arbitrary error is treated as
+    /// a capability mismatch.
+    fn media_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        self.validate_media_input(request, context)?;
+        Ok(MediaReadiness::Full)
     }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.capabilities().validate_settings(settings)

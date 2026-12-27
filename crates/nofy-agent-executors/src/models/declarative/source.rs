@@ -34,6 +34,8 @@ pub(super) struct Declaration {
     #[serde(default)]
     request_message_projection: bool,
     #[serde(default)]
+    media_navigation: bool,
+    #[serde(default)]
     stream_retained_keys: Vec<String>,
     #[serde(default)]
     limits: Limits,
@@ -105,6 +107,7 @@ impl Declaration {
             capabilities: self.capabilities,
             native_epoch: self.native_epoch,
             request_message_projection: self.request_message_projection,
+            media_navigation: self.media_navigation,
             stream_retained_keys: self.stream_retained_keys,
             limits: self.limits,
         })

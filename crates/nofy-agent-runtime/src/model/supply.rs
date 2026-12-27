@@ -4,7 +4,7 @@
 //! Both factories are vendor-neutral mechanisms: they never embed endpoints,
 //! model names, or credentials, and preserve hard-budget upper-bound admission
 //! and fail-closed opaque history invariants.
-use super::{ModelRequestBound, has_hosted_tools, is_substantive_chunk};
+use super::{MediaReadiness, ModelRequestBound, has_hosted_tools, is_substantive_chunk};
 use crate::{
     Error, InputPart, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest,
     ModelResponse, ModelStream, RunContext, registry::*,
@@ -175,15 +175,81 @@ impl ModuleFactory for FallbackModelFactory {
     }
 }
 
+type ModelTargets = Vec<(String, Arc<dyn Model>)>;
+
 #[derive(Clone)]
 struct FallbackModel {
-    targets: Vec<(String, Arc<dyn Model>)>,
+    targets: ModelTargets,
     config: FallbackConfig,
 }
 
 impl FallbackModel {
     fn can_failover(&self, request: &ModelRequest) -> bool {
         self.config.allow_with_hosted_tools || !has_hosted_tools(request)
+    }
+
+    /// Reorder only when an opted-in primary explicitly cannot present the
+    /// complete media. The primary has already authenticated all references.
+    /// A backup's unknown/invalid validation error is never itself a reason
+    /// to retry or to weaken source admission.
+    async fn media_order(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<Option<ModelTargets>, Error> {
+        if !crate::media::has_media_references(request) {
+            return Ok(None);
+        }
+        let Some((_, primary)) = self.targets.first() else {
+            return Err(Error::Composition("model.fallback has no targets".into()));
+        };
+        let readiness = primary.media_readiness(request, context)?;
+        if readiness == MediaReadiness::Full {
+            return Ok(None);
+        }
+        let mut full = Vec::new();
+        let mut navigable = Vec::new();
+        for (index, (slot, target)) in self.targets.iter().enumerate() {
+            if index != 0 && !self.can_failover(request) {
+                break;
+            }
+            let r = if index == 0 {
+                readiness
+            } else {
+                match target.media_readiness(request, context) {
+                    Ok(r) => r,
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => continue,
+                }
+            };
+            if r == MediaReadiness::Unavailable {
+                continue;
+            }
+            if let Err(error) = target.validate_settings(&request.settings) {
+                if index == 0 {
+                    return Err(error);
+                }
+                continue;
+            }
+            if let Err(error) = target.validate_live_history(&request.messages).await {
+                if index == 0 || matches!(error, Error::Cancelled) {
+                    return Err(error);
+                }
+                continue;
+            }
+            match r {
+                MediaReadiness::Full => full.push((slot.clone(), target.clone())),
+                MediaReadiness::Navigable => navigable.push((slot.clone(), target.clone())),
+                MediaReadiness::Unavailable => unreachable!(),
+            }
+        }
+        full.extend(navigable);
+        if full.is_empty() {
+            return Err(Error::Composition(
+                "no eligible model route can present retained media".into(),
+            ));
+        }
+        Ok(Some(full))
     }
 
     fn accepts(&self, error: &Error) -> bool {
@@ -275,10 +341,42 @@ impl Model for FallbackModel {
         request: &ModelRequest,
         context: &RunContext,
     ) -> Result<(), Error> {
+        match self.media_readiness(request, context)? {
+            MediaReadiness::Full | MediaReadiness::Navigable => Ok(()),
+            MediaReadiness::Unavailable => Err(Error::Composition(
+                "no configured model route can present retained media".into(),
+            )),
+        }
+    }
+
+    fn media_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
         let Some((_, primary)) = self.targets.first() else {
             return Err(Error::Composition("model.fallback has no targets".into()));
         };
-        primary.validate_media_input(request, context)
+        let mut readiness = primary.media_readiness(request, context)?;
+        if readiness == MediaReadiness::Full || !self.can_failover(request) {
+            return Ok(readiness);
+        }
+        // Readiness here is conservative for a composed fallback. Actual
+        // history compatibility is checked in media_order before dispatch.
+        for (_, candidate) in self.targets.iter().skip(1) {
+            if candidate.validate_settings(&request.settings).is_err() {
+                continue;
+            }
+            match candidate.media_readiness(request, context) {
+                Ok(MediaReadiness::Full | MediaReadiness::Navigable) => {
+                    readiness = MediaReadiness::Navigable;
+                    break;
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                _ => {}
+            }
+        }
+        Ok(readiness)
     }
 
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
@@ -316,10 +414,12 @@ impl Model for FallbackModel {
         request: &ModelRequest,
         context: &RunContext,
     ) -> Result<ModelRequestBound, Error> {
-        let Some((_, primary)) = self.targets.first() else {
+        self.validate_media_input(request, context)?;
+        let planned = self.media_order(request, context).await?;
+        let targets = planned.as_ref().unwrap_or(&self.targets);
+        let Some((_, primary)) = targets.first() else {
             return Err(Error::Composition("model.fallback has no targets".into()));
         };
-        self.validate_media_input(request, context)?;
         let primary_bound = primary.request_bound(request, context).await?;
         if !self.can_failover(request) {
             return Ok(primary_bound);
@@ -327,8 +427,9 @@ impl Model for FallbackModel {
         let mut total_calls = primary_bound.max_calls;
         let mut total_input = primary_bound.max_input_tokens;
         let mut total_output = primary_bound.max_output_tokens;
-        for (_, backup) in self.targets.iter().skip(1) {
-            if crate::media::has_media_references(request)
+        for (_, backup) in targets.iter().skip(1) {
+            if planned.is_none()
+                && crate::media::has_media_references(request)
                 && backup.validate_media_input(request, context).is_err()
             {
                 continue;
@@ -379,11 +480,17 @@ impl Model for FallbackModel {
         context: &RunContext,
     ) -> Result<ModelStream, Error> {
         self.validate_media_input(&request, context)?;
-        let failover_allowed = self.can_failover(&request);
-        let mut bounds = Vec::with_capacity(self.targets.len());
-        for (idx, (_, model)) in self.targets.iter().enumerate() {
+        let planned = self.media_order(&request, context).await?;
+        let mut wrapper = self.clone();
+        if let Some(targets) = planned.as_ref() {
+            wrapper.targets = targets.clone();
+        }
+        let failover_allowed = wrapper.can_failover(&request);
+        let mut bounds = Vec::with_capacity(wrapper.targets.len());
+        for (idx, (_, model)) in wrapper.targets.iter().enumerate() {
             if idx == 0 || failover_allowed {
-                if idx != 0
+                if planned.is_none()
+                    && idx != 0
                     && crate::media::has_media_references(&request)
                     && model.validate_media_input(&request, context).is_err()
                 {
@@ -399,7 +506,7 @@ impl Model for FallbackModel {
             }
         }
         let state = FallbackStreamState {
-            wrapper: self.clone(),
+            wrapper,
             context: context.clone(),
             request,
             bounds,
@@ -988,6 +1095,16 @@ impl Model for RouterModel {
         selected.validate_media_input(&forwarded, context)
     }
 
+    fn media_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        let (_, _, selected) = self.select(request);
+        let (_, forwarded) = self.prepare_request(request.clone())?;
+        selected.media_readiness(&forwarded, context)
+    }
+
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         let (requested_route, forwarded) = self.prepare_settings(settings)?;
         if let Some(route_name) = requested_route.as_deref()
@@ -1236,6 +1353,210 @@ mod tests {
                 ]))),
             }
         }
+    }
+
+    struct MediaStub {
+        name: &'static str,
+        readiness: Option<MediaReadiness>,
+        calls: Arc<AtomicUsize>,
+        reject_opaque: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for MediaStub {
+        fn media_readiness(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<MediaReadiness, Error> {
+            self.readiness
+                .ok_or_else(|| Error::Checkpoint("foreign source".into()))
+        }
+        fn validate_media_input(
+            &self,
+            request: &ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<(), Error> {
+            match self.media_readiness(request, ctx)? {
+                MediaReadiness::Full | MediaReadiness::Navigable => Ok(()),
+                MediaReadiness::Unavailable => Err(Error::Composition("unavailable".into())),
+            }
+        }
+        async fn validate_live_history(&self, messages: &[Message]) -> Result<(), Error> {
+            if self.reject_opaque && messages.iter().any(|m| matches!(m, Message::Opaque { .. })) {
+                return Err(Error::Composition("foreign opaque history".into()));
+            }
+            Ok(())
+        }
+        async fn request_bound(
+            &self,
+            req: &ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            self.validate_media_input(req, ctx)?;
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(10),
+            })
+        }
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.validate_media_input(&request, ctx)?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelResponse {
+                output: self.name.into(),
+                ..Default::default()
+            })
+        }
+        fn calls_used(&self, _: &ModelResponse) -> Option<u64> {
+            Some(1)
+        }
+    }
+
+    fn media_case(
+        primary: Option<MediaReadiness>,
+        backup: MediaReadiness,
+        foreign_history: bool,
+    ) -> (
+        Arc<dyn Model>,
+        ModelRequest,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let p = Arc::new(AtomicUsize::new(0));
+        let b = Arc::new(AtomicUsize::new(0));
+        let model = FallbackModel {
+            targets: vec![
+                (
+                    "primary".into(),
+                    Arc::new(MediaStub {
+                        name: "primary",
+                        readiness: primary,
+                        calls: p.clone(),
+                        reject_opaque: false,
+                    }),
+                ),
+                (
+                    "backup".into(),
+                    Arc::new(MediaStub {
+                        name: "backup",
+                        readiness: Some(backup),
+                        calls: b.clone(),
+                        reject_opaque: foreign_history,
+                    }),
+                ),
+            ],
+            config: FallbackConfig {
+                backups: vec!["backup".into()],
+                statuses: default_failover_statuses(),
+                codes: default_failover_codes(),
+                categories: default_failover_categories(),
+                failover_on_retryable: true,
+                allow_with_hosted_tools: false,
+            },
+        };
+        let reference =
+            serde_json::from_value(json!({"id":crate::media::MediaIncarnation::new().as_str(),
+            "declared_mime":"image/png","byte_len":1,"sha256":"a".repeat(64)}))
+            .unwrap();
+        let mut messages = vec![Message::UserParts {
+            content: vec![InputPart::Media { reference }],
+        }];
+        if foreign_history {
+            messages.push(Message::Opaque {
+                provider: "fixture".into(),
+                value: json!({}),
+            });
+        }
+        (
+            Arc::new(model),
+            ModelRequest {
+                messages,
+                tools: vec![],
+                settings: json!({}),
+            },
+            p,
+            b,
+        )
+    }
+
+    #[tokio::test]
+    async fn declared_full_media_route_precedes_navigable_without_primary_dispatch() {
+        for readiness in [MediaReadiness::Navigable, MediaReadiness::Unavailable] {
+            let (model, req, p, b) = media_case(Some(readiness), MediaReadiness::Full, false);
+            let context = RunContext::default();
+            model.validate_media_input(&req, &context).unwrap();
+            let bound = model.request_bound(&req, &context).await.unwrap();
+            assert_eq!(
+                bound.max_calls,
+                if readiness == MediaReadiness::Unavailable {
+                    1
+                } else {
+                    2
+                }
+            );
+            let result = model.complete(req, &context).await.unwrap();
+            assert_eq!(result.output, "backup");
+            assert_eq!(
+                result.info.provider["_model_fallback"]["selected"],
+                "backup"
+            );
+            assert_eq!(model.calls_used(&result), Some(1));
+            assert_eq!((p.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (0, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn media_route_order_retains_primary_and_respects_history_and_hosted_effect() {
+        for (primary, backup, foreign, hosted) in [
+            (MediaReadiness::Full, MediaReadiness::Full, false, false),
+            (
+                MediaReadiness::Navigable,
+                MediaReadiness::Navigable,
+                false,
+                false,
+            ),
+            (MediaReadiness::Navigable, MediaReadiness::Full, true, false),
+            (MediaReadiness::Navigable, MediaReadiness::Full, false, true),
+        ] {
+            let (model, mut req, p, b) = media_case(Some(primary), backup, foreign);
+            if hosted {
+                req.settings = json!({"hosted_tools":[{"type":"fixture"}]});
+            }
+            let context = RunContext::default();
+            let bound = model.request_bound(&req, &context).await.unwrap();
+            if foreign || hosted {
+                assert_eq!(bound.max_calls, 1);
+            }
+            assert_eq!(
+                model.complete(req, &context).await.unwrap().output,
+                "primary"
+            );
+            assert_eq!((p.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn media_source_admission_failure_never_becomes_route_unavailability() {
+        let (model, req, p, b) = media_case(None, MediaReadiness::Full, false);
+        let ctx = RunContext::default();
+        assert!(matches!(
+            model.validate_media_input(&req, &ctx),
+            Err(Error::Checkpoint(_))
+        ));
+        assert!(matches!(
+            model.request_bound(&req, &ctx).await,
+            Err(Error::Checkpoint(_))
+        ));
+        assert!(matches!(
+            model.complete(req, &ctx).await,
+            Err(Error::Checkpoint(_))
+        ));
+        assert_eq!((p.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (0, 0));
     }
 
     #[tokio::test]

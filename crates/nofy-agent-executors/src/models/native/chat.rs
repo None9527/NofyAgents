@@ -244,6 +244,7 @@ mod tests {
             native_codec,
             native_epoch: true,
             request_message_projection: true,
+            media_navigation: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_requests: 8,

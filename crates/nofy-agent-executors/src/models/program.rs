@@ -124,6 +124,10 @@ pub struct Protocol {
     /// Opt-in lossless ordered, independent message projection. Admission and\n    /// exchange state receive only a settings/tools/append-only message shell;\n    /// the driver retains and renders the full immutable canonical prefix.\n    /// Opted-in history validation must be independently batch-validatable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub request_message_projection: bool,
+    /// Versioned opt-in: preserve the original logical input while the
+    /// native stateless route sends an explicitly marked mixed projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub media_navigation: bool,
     /// Explicit protocol-owned immutable fields, invisible during SSE event
     /// reduction and restored exactly once at finish. Empty preserves legacy
     /// semantics and source identity.
@@ -366,6 +370,13 @@ impl Protocol {
     }
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.limits.validate()?;
+        if self.media_navigation
+            && (self.native_codec.is_none() || !self.request_message_projection)
+        {
+            return Err(invalid(
+                "media navigation requires native ordered request projection",
+            ));
+        }
         if let Some(codec) = self.native_codec
             && !codec.validates_control(&self.source)
         {
@@ -945,6 +956,7 @@ mod tests {
             native_codec: None,
             native_epoch: true,
             request_message_projection: budget > MAX_EVAL_MEMORY_BYTES,
+            media_navigation: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_requests: 8,
@@ -1095,6 +1107,7 @@ mod tests {
                 native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
+                media_navigation: false,
                 stream_retained_keys: vec!["request".into()],
                 limits: Default::default(),
             }))
@@ -1144,6 +1157,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec!["request".into()],
             limits: Limits {
                 max_state_bytes: 1024,
@@ -1186,6 +1200,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1215,6 +1230,7 @@ mod tests {
                 native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
+                media_navigation: false,
                 stream_retained_keys: vec![],
                 limits: Default::default(),
             };
@@ -1229,6 +1245,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1245,6 +1262,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 200,
@@ -1283,6 +1301,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1317,6 +1336,7 @@ mod tests {
             native_codec: None,
             native_epoch: false,
             request_message_projection: false,
+            media_navigation: false,
             stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 100_000_000,
@@ -1370,6 +1390,7 @@ mod tests {
                 native_codec: None,
                 native_epoch: false,
                 request_message_projection: false,
+                media_navigation: false,
                 stream_retained_keys: vec![],
                 limits: Limits {
                     max_state_bytes: 16 * 1024 * 1024,

@@ -1,5 +1,5 @@
 //! Opt-in fallback after a provider explicitly rejects images or context size.
-use super::ModelRequestBound;
+use super::{MediaReadiness, ModelRequestBound};
 use crate::{
     Error, InputPart, Message, Model, ModelCapabilities, ModelChunk, ModelRequest, ModelResponse,
     ModelStream, RunContext, registry::*,
@@ -205,6 +205,13 @@ impl Model for ImageFallback {
         context: &RunContext,
     ) -> Result<(), Error> {
         self.model.validate_media_input(request, context)
+    }
+    fn media_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        self.model.media_readiness(request, context)
     }
     fn validate_settings(&self, settings: &Value) -> Result<(), Error> {
         self.model.validate_settings(settings)

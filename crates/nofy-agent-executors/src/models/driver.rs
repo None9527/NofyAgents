@@ -5,6 +5,7 @@ use crate::{
         count_encoded, encoded,
         execution::{Binding, Session},
         failure,
+        media_projection::MediaProjection,
         program::Protocol,
         timeout_failure, transport_failure,
     },
@@ -12,7 +13,7 @@ use crate::{
 };
 use futures::{Stream, StreamExt};
 use nofy_agent_runtime::model::timing::{AttemptTiming, Phase};
-use nofy_agent_runtime::model::{PhysicalDispatch, physical::PhysicalObservation};
+use nofy_agent_runtime::model::{MediaReadiness, PhysicalDispatch, physical::PhysicalObservation};
 use nofy_agent_runtime::{
     Error, InputPart, Message, Model, ModelCapabilities, ModelChunk, ModelDelta, ModelRequest,
     ModelResponse, ModelStream, RunContext, model::ModelRequestBound,
@@ -147,6 +148,49 @@ impl Drop for OutputStream {
 }
 
 impl ProgrammedModel {
+    fn navigates_media(&self, request: &ModelRequest) -> bool {
+        self.program.media_navigation
+            && nofy_agent_runtime::media::has_media_references(request)
+            && request
+                .settings
+                .get("store")
+                .is_none_or(|v| v.is_null() || *v == false)
+            && request
+                .settings
+                .get("previous_response_id")
+                .is_none_or(Value::is_null)
+            && request.settings.get("hosted_tools").is_none_or(|v| {
+                v.is_null() || *v == false || v.as_array().is_some_and(Vec::is_empty)
+            })
+    }
+
+    fn media_plan(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<Option<MediaProjection>, Error> {
+        if context.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        MediaProjection::plan(
+            request,
+            self.program.capabilities.image_input,
+            self.program.limits.max_input_bytes,
+            |reference| {
+                nofy_agent_runtime::media::validate_original_model_media(context, reference)
+            },
+        )
+    }
+
+    fn require_media_plan(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaProjection, Error> {
+        self.media_plan(request, context)?
+            .ok_or_else(|| failure("json_byte_limit"))
+    }
+
     // Original blobs are expanded only in this explicit wire data plane, not
     // in Runtime history, journal fingerprint, routing, admission or compact.
     async fn materialize_original_images(
@@ -258,6 +302,10 @@ impl Model for ProgrammedModel {
         if !nofy_agent_runtime::media::has_media_references(request) {
             return Ok(());
         }
+        if self.navigates_media(request) {
+            self.require_media_plan(request, context)?;
+            return Ok(());
+        }
         if self.program.native_codec.is_none()
             || !self.program.request_message_projection
             || !self.program.capabilities.image_input
@@ -290,6 +338,21 @@ impl Model for ProgrammedModel {
         }
         Ok(())
     }
+    fn media_readiness(
+        &self,
+        request: &ModelRequest,
+        context: &RunContext,
+    ) -> Result<MediaReadiness, Error> {
+        if self.navigates_media(request) {
+            return Ok(match self.media_plan(request, context)? {
+                Some(plan) if plan.full() => MediaReadiness::Full,
+                Some(_) => MediaReadiness::Navigable,
+                None => MediaReadiness::Unavailable,
+            });
+        }
+        self.validate_media_input(request, context)?;
+        Ok(MediaReadiness::Full)
+    }
     fn capabilities(&self) -> ModelCapabilities {
         self.program.capabilities.clone()
     }
@@ -306,11 +369,22 @@ impl Model for ProgrammedModel {
         request: &ModelRequest,
         context: &RunContext,
     ) -> Result<ModelRequestBound, Error> {
-        self.validate_media_input(request, context)?;
+        let projection = if self.navigates_media(request) {
+            Some(self.require_media_plan(request, context)?)
+        } else {
+            self.validate_media_input(request, context)?;
+            None
+        };
+        let admission_request = projection.as_ref().map_or(request, MediaProjection::shell);
         let limits = self.connection.config.endpoint_limits.get(&self.model);
         let admission = self
             .program
-            .admit(request, &self.model, limits, context.cancel.clone())
+            .admit(
+                admission_request,
+                &self.model,
+                limits,
+                context.cancel.clone(),
+            )
             .await?;
         let calls = admission.max_requests;
         Ok(ModelRequestBound {
@@ -344,26 +418,35 @@ impl Model for ProgrammedModel {
         if context.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.validate_media_input(&request, context)?;
         self.validate_settings(&request.settings)?;
-        encoded(&request, self.program.limits.max_input_bytes)?;
+        let projection = if self.navigates_media(&request) {
+            Some(self.require_media_plan(&request, context)?)
+        } else {
+            self.validate_media_input(&request, context)?;
+            None
+        };
+        let admission_request = projection.as_ref().map_or(&request, MediaProjection::shell);
         let admission = self
             .program
             .admit(
-                &request,
+                admission_request,
                 &self.model,
                 self.connection.config.endpoint_limits.get(&self.model),
                 context.cancel.clone(),
             )
             .await?;
-        let request = if nofy_agent_runtime::media::has_media_references(&request) {
+        let (request, media_delivery) = if let Some(plan) = projection {
+            let delivery = plan.delivery();
+            let materialized = plan
+                .materialize(context, self.program.limits.max_input_bytes)
+                .await?;
+            (materialized, Some(delivery))
+        } else if nofy_agent_runtime::media::has_media_references(&request) {
             let projected = self.materialize_original_images(request, context).await?;
-            // Admission used the logical request. The existing transport cap
-            // is checked against the actual native wire representation.
             encoded(&projected, self.program.limits.max_input_bytes)?;
-            projected
+            (projected, None)
         } else {
-            request
+            (request, None)
         };
         let program = self.program.clone();
         let connection = self.connection.clone();
@@ -417,6 +500,7 @@ impl Model for ProgrammedModel {
                 &model,
                 request,
                 admission,
+                media_delivery.as_ref(),
                 dispatch.as_deref(),
                 &tx,
                 &mut discarded,
@@ -546,6 +630,7 @@ async fn execute(
     model: &str,
     request: ModelRequest,
     admission: crate::models::program::Admission,
+    media_delivery: Option<&Value>,
     dispatch: Option<&nofy_agent_runtime::model::ModelDispatch>,
     tx: &mpsc::Sender<Result<ModelChunk, Error>>,
     discarded: &mut DiscardedUsage,
@@ -902,11 +987,14 @@ async fn execute(
                         map
                     }
                 };
-                let owned = if program.native_epoch {
+                let mut owned = if program.native_epoch {
                     json!({"calls":calls,"native_epoch_adapter":native_epoch_adapter_identity(program, connection, model)?})
                 } else {
                     json!({"calls":calls})
                 };
+                if let Some(delivery) = media_delivery {
+                    owned["media_delivery"] = delivery.clone();
+                }
                 provider.insert("_model_runtime".into(), owned);
                 response.info.provider = Value::Object(provider);
                 encoded(&response, program.limits.max_state_bytes)?;

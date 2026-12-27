@@ -13,6 +13,7 @@ pub(super) fn protocol() -> Value {
         "native_codec":{"enum":["chat_completions_v1","responses_v1","messages_v1","messages_v2"]},
         "native_epoch":{"type":"boolean"},
         "request_message_projection":{"type":"boolean"},
+        "media_navigation":{"type":"boolean"},
         "stream_retained_keys":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}},
         "capabilities":{"type":"object","additionalProperties":false,"properties":{
             "streaming":{"type":"boolean"},"image_input":{"type":"boolean"},"structured_output":{"type":"boolean"},

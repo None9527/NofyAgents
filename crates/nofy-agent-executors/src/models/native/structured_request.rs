@@ -317,6 +317,7 @@ mod tests {
             capabilities: Default::default(),
             native_epoch: false,
             request_message_projection: native,
+            media_navigation: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_eval_memory_bytes: 128 * 1024 * 1024,

@@ -9,6 +9,7 @@ pub mod execution;
 mod generation_effect;
 mod json;
 mod json_resilience;
+mod media_projection;
 mod native;
 mod program;
 use nofy_agent_runtime::{Error, model::ModelFailure};
