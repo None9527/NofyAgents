@@ -568,6 +568,11 @@ fn connection_schema() -> Value {
                 "maximum": 32,
                 "description": "Maximum concurrent requests on this connection."
             },
+            "endpoint_image_input": {
+                "type": "object", "maxProperties": 1024,
+                "additionalProperties": {"type": "boolean"},
+                "description": "Optional trusted per-model image support declaration. Omit if not known; never inferred from model name."
+            },
             "endpoint_limits": {
                 "type": "object",
                 "maxProperties": 1024,

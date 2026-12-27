@@ -1780,3 +1780,43 @@ async fn network_media_view_mysql() {
 async fn real_qwen_derived_image_view_and_original() {
     view::contract(true, None).await;
 }
+
+#[path = "media_ingress/navigation.rs"]
+mod navigation;
+#[tokio::test]
+async fn media_navigation_preserves_oversize_original_and_delivers_region() {
+    navigation::contract(false, None).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated native PostgreSQL media navigation Host database"]
+async fn network_media_navigation_postgres() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_NAV_POSTGRES_URL").unwrap();
+    navigation::contract(false, Some(&url)).await;
+}
+#[cfg(feature = "network-runtime-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated native MySQL media navigation Host database"]
+async fn network_media_navigation_mysql() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_NAV_MYSQL_URL").unwrap();
+    navigation::contract(false, Some(&url)).await;
+}
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local visual endpoint"]
+async fn real_qwen_media_navigation_oversize_original() {
+    navigation::contract(true, None).await;
+}
+
+#[tokio::test]
+async fn media_navigation_selects_declared_full_route_and_recalls_exact_reference() {
+    navigation::route_contract(true, false).await;
+}
+#[tokio::test]
+async fn media_navigation_text_only_route_marks_unobserved_without_read() {
+    navigation::route_contract(false, false).await;
+}
+#[tokio::test]
+#[ignore = "explicit WSL Qwen4 local endpoint with declared text-only route"]
+async fn real_qwen_media_navigation_text_only_route() {
+    navigation::route_contract(false, true).await;
+}

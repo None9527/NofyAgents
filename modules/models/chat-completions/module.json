@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-chat-completions",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Frozen Chat Completions protocol and model adapter; connection and secret references supplied explicitly.",
   "parameters_schema": {
     "type": "object",
@@ -189,6 +189,13 @@
                     }
                   }
                 }
+              },
+              "endpoint_image_input": {
+                "type": "object",
+                "maxProperties": 1024,
+                "additionalProperties": {
+                  "type": "boolean"
+                }
               }
             }
           },
@@ -314,7 +321,8 @@
               "trail"
             ],
             "request_message_projection": true,
-            "native_codec": "chat_completions_v1"
+            "native_codec": "chat_completions_v1",
+            "media_navigation": true
           },
           "dependencies": {
             "artifact": {

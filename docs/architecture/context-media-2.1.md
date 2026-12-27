@@ -779,3 +779,52 @@ still prevents the crop from being observed.
    route, checkpoint and source authority regression, no new package drift.
    Merge only the exact fully green candidate. V3 handoff/GC follows this
    closure, with no deletion of original user files.
+
+#### Media 2.3 local implementation and acceptance
+
+The opt-in native transport now performs two distinct checks: canonical
+request size using exact Base64 expansion and the actual provider envelope
+(using the pinned control program's initial exchange, same native codec and
+same Messages body assembly as dispatch). Four-character placeholder
+payloads allow exact wire measurements without reading original bytes. If
+the wire envelope tightens the limit, an earlier expensive part is marked
+unobserved before any read. The actual hard limit is still checked before
+every physical dispatch. The runtime has separate pure/async readiness
+observations; model supply prefers an eligible full-capability route without
+an unsuccessful physical primary attempt. Legacy frozen protocols omit the
+flag, retaining strict semantics. A trusted connection can optionally declare
+per-model image capability; a protocol's support alone is not proof the
+endpoint model accepts images. Unknown or ambiguous provider rejection is
+not automatically retried as metadata-only.
+
+Official single Main 0.3.16 enables the stateless native contract, retained
+reference recall and scoped image header geometry. Geometry reads only
+authorized native ranges and reports decoded encoded-pixel dimensions,
+not visual observations. The crop adapter produces immutable derived
+evidence; retained recall relays the exact reference without duplicate
+stage allocation. Metadata-only delivery never claims the original was
+observed.
+
+Local real Qwen4-35B-A3B on RTX5090 tested a 3,237,828-byte independently
+generated original against a declared 1 MiB fixture route: the first model
+request had explicit unobserved source metadata, zero native media read
+holds, and no image bytes. Qwen requested geometry and selected a small
+right-side crop, returning Blue in three real provider requests. An
+independent pixel comparison verified the actual view; the original
+remained typed in the checkpoint. Real reopen/fork preserved the exact
+view and original identity with one more provider request and no second
+transform. Repeated live root runs took 2.34s and 2.14s with different valid
+model-selected crops (378 and 1126 bytes respectively). A separate real
+Qwen route declared text-only returned Not observed with zero media reads.
+Scripted native two-route test selected only the full-capable backup,
+confirmed one physical model call, and recalled the same original via
+context_evidence without new media objects. All 13 active Host media
+regressions passed locally; cross-platform and database CI still pending.
+
+The real tests were subsequently rerun with the official resilient
+connection and durable native model journal. Each physical usage receipt
+was present, closed, and matched the logical checkpoint's input/output
+token totals (three original-navigation calls; one metadata-only call on
+the declared text route). The latter Qwen4 run did not receive pixels and
+returned Not observed. The repeated journal-bound root took 2.17s. The
+same-source no-read and reopen/fork assertions remained in force.

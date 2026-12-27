@@ -639,7 +639,7 @@ fn omni_source(
         (
             "compaction",
             "context-compaction",
-            "0.3.6",
+            "0.3.7",
             json!({"model":"model"}),
         ),
     ] {

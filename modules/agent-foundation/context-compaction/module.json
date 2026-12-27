@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "context-compaction",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Recoverable historical working scopes, native epochs, original-media recall and metadata-only compaction.",
   "parameters_schema": {
     "type": "object",
@@ -100,7 +100,8 @@
       "config": {
         "discover_scopes": true,
         "search_evidence": true,
-        "media_evidence": true
+        "media_evidence": true,
+        "retained_media_evidence": true
       }
     }
   ],

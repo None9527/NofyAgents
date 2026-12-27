@@ -17,7 +17,7 @@ fn two_color_image() -> Vec<u8> {
     png.into_inner()
 }
 
-fn wire_images(request: &Value) -> Vec<Vec<u8>> {
+pub(super) fn wire_images(request: &Value) -> Vec<Vec<u8>> {
     request["messages"]
         .as_array()
         .unwrap()
@@ -30,7 +30,7 @@ fn wire_images(request: &Value) -> Vec<Vec<u8>> {
         .collect()
 }
 
-async fn derived_reference(host: &KernelHost, run: &str) -> MediaReference {
+pub(super) async fn derived_reference(host: &KernelHost, run: &str) -> MediaReference {
     let record = host
         .runtime_queries()
         .execution_job(run)

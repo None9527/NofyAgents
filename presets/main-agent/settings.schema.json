@@ -346,6 +346,14 @@
           "minimum": 1,
           "type": "integer"
         },
+        "endpoint_image_input": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "Optional trusted per-model image support declaration. Omit if not known; never inferred from model name.",
+          "maxProperties": 1024,
+          "type": "object"
+        },
         "endpoint_limits": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -801,6 +809,14 @@
                   "maximum": 86400000,
                   "minimum": 1,
                   "type": "integer"
+                },
+                "endpoint_image_input": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "description": "Optional trusted per-model image support declaration. Omit if not known; never inferred from model name.",
+                  "maxProperties": 1024,
+                  "type": "object"
                 },
                 "endpoint_limits": {
                   "additionalProperties": {
