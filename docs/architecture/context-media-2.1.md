@@ -677,3 +677,105 @@ one database per deployment. This is not yet full platform/database CI for
 this candidate. Explicit capability degradation/metadata negotiation for
 sources too large or unsupported by a selected model route remains a separate
 boundary; no claim that V2 resolves arbitrary video/audio/document formats.
+
+### Media 2.3 — route capability negotiation before dispatch
+
+Media2.2 reached main at ced46a64 after all 17 CI jobs, real local Qwen4
+image/derived-view recovery, and the PG/MySQL stage + 12 Host media fixtures.
+The remaining failure is a **delivery capability boundary**, not an Agent
+intelligence or history-retirement policy. Currently validate_media_input
+rejects an entire logical request when any retained media exceeds the
+selected native protocol's materialization limit. This prevents the model
+from choosing a smaller view at all. A second trap: after a successful crop
+an oversized parent remains in history, so validating only the aggregate
+still prevents the crop from being observed.
+
+#### Contracts and placement
+
+- Preserve the exact typed logical request in PendingModel, original source
+  admission, history/Compact and the governance fingerprint. All references,
+  including ones whose bytes will not be sent, must pass existing recipient
+  and source validation. Unknown, corrupt, foreign, invalid and cancelled
+  sources are failures, never eligible for metadata-only fallback.
+- A trusted adapter can expose a pure, typed readiness observation (full,
+  navigable with withheld parts, unavailable); readiness describes the
+  selected route's actual capabilities, not a request to toggle model
+  intelligence. Opt in through a versioned declaration; old frozen routes
+  retain strict behavior. Native codec/wire support and declared endpoint
+  capabilities determine compatibility. No arbitrary token/byte threshold
+  below an actual contract. Do not infer image support from model names.
+- The ordered model-supply graph should choose a compatible full route before
+  a navigable route **within the explicitly configured eligible alternatives**.
+  Honor role/predicate routing and settings/history compatibility; never
+  route to an unrelated service just because its advertised capability is
+  higher. Pre-dispatch skips consume zero provider calls. request_bound
+  and stream must agree on the eligible sequence. After physical dispatch
+  continue to use the existing evidence-based fallback barrier: an ambiguous
+  acceptance, hosted effect, visible delta, or foreign opaque history may not
+  be silently replayed. Do not convert arbitrary provider errors into
+  capability errors; explicitly confirmed provider rejection is a distinct
+  later test case.
+- In the opt-in native transport, first try the whole message projection.
+  Determine the encoded canonical request size using counted text/JSON
+  envelopes and exact Base64 expansion, without fetching bytes. If the whole
+  request fits, preserve the byte-for-byte existing wire behavior. Otherwise
+  build a deterministic mixed projection from allowable references. Newest
+  visible explicit tool result or recall is considered first, then earlier
+  compatible parts; only an actual wire constraint justifies withholding.
+  This is delivery ordering, not a semantic relevance ranking. Use one
+  conservative, checkable budget for the existing adapter limit and preserve
+  the final actual wire check. If even metadata/text cannot fit, report the
+  original typed capacity failure; do not silently truncate text.
+- For each omitted native part emit an explicit unobserved marker in its
+  original position, with exact reference ID, MIME, byte length, hash,
+  original/derived provenance, and reason (unsupported modality or
+  capacity). No bytes, invented captions, or hidden business fields in the
+  marker. Preserve tool-call identity and response nesting. The current
+  response's metadata must expose which parts were/not delivered, not assert
+  that a model cognitively inspected a delivered image. The projection is
+  deterministic for the immutable request/route and must not overwrite the
+  native evidence or be recorded as a successful visual observation.
+  Existing opaque assistant messages are not edited. Verify native history
+  compatibility and exact pending/physical replay; do not opt in stateful or
+  effectful provider modes until their contract is proved.
+- Reuse context_evidence / existing exact retained selection for explicit
+  original recall; recall yields the same reference, not another staged
+  copy. If source geometry is unknown, a read-only image inspection adapter
+  can report independently decoded header dimensions from the same native
+  authorized reader (not guessed model perception); region generation
+  remains explicit, not automatic. Keep that module independent of route
+  selection and preserve the original; compact and fork still reference the
+  same evidence. A text-only route can navigate descriptors and report it
+  cannot see pixels; it cannot be credited with visual observation.
+- Preserve strict failure for legacy input URLs and arbitrary nested JSON;
+  only typed native references have this verified navigation contract.
+  Respect explicit source-sharing boundaries, credentials, cancellation,
+  exact accounting and durable physical I/O holds. No second media catalog,
+  new agent loop, or unconditional fallback/preview.
+
+#### Acceptance, in large-stage order
+
+1. Deterministic dual route: primary cannot materialize, configured backup
+   can; exact original on the backup only, zero physical primary request.
+   When both fit, preserve primary; when both cannot, choose explicit
+   navigable path, not an unbounded retry. No alternate dispatch on fatal
+   identity/permission errors. Settings/opaque/hosted-effect and verified
+   retry/cancellation remain fenced. Preserve old release behavior.
+2. Native mixed projection: oversized retained original plus small explicit
+   derived region must deliver the region and an unobserved original marker
+   in one successor request. Fit-all and unsupported-type cases, competing
+   multiple references, exact size boundary (including complete text/tool
+   envelope), forged source, and unsupported legacy data. Markers contain
+   identity only; no hidden data or Base64. No unnecessary I/O.
+3. Actual Qwen4/RTX5090: use an image exceeding declared adapter wire capacity
+   but accepted by original-job storage, independently confirm geometry,
+   let model choose a bounded useful region, and verify its answer against
+   independent pixel truth. The original stays intact through real Host
+   restart and branch; recover exact bytes through a capable route when
+   available. Check model calls, physically settled usage, exact wire
+   delivery metadata, wall time and raw bytes read. Separately verify a
+   true text-only route does not claim to see the omitted original.
+4. Common Linux/Windows/macOS and SQLite/PostgreSQL/MySQL acceptance, native
+   route, checkpoint and source authority regression, no new package drift.
+   Merge only the exact fully green candidate. V3 handoff/GC follows this
+   closure, with no deletion of original user files.
