@@ -182,6 +182,7 @@ pub struct SqliteStore {
     #[cfg(test)]
     committed_writes: Arc<std::sync::atomic::AtomicU64>,
 }
+pub(crate) mod media_handoff;
 pub(crate) mod media_read;
 pub(crate) mod media_stage;
 mod observe;
@@ -353,7 +354,7 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3])
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4])
                 || !matches!(placement::fence::state(&connection)?, Some((identity, true, None)) if identity == owner.authority())
             {
                 return Err(db_error(
@@ -361,11 +362,14 @@ impl SqliteStore {
                 ));
             }
             placement::fence::owned_objects(&connection)?;
-            if matches!(versions.as_slice(), [2] | [3]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4]) {
                 media_stage::probe(&connection)?;
             }
-            if versions == [3] {
+            if matches!(versions.as_slice(), [3] | [4]) {
                 media_read::probe(&connection)?;
+            }
+            if versions == [4] {
+                media_handoff::probe(&connection)?;
             }
             connection
                 .pragma_update(None, "synchronous", "FULL")
@@ -591,12 +595,13 @@ impl SqliteStore {
                     // make an empty replacement media catalog authoritative.
                     media_stage::install(&tx)?;
                     media_read::install(&tx)?;
+                    media_handoff::install(&tx)?;
                     if versions.is_empty() {
-                        tx.execute("INSERT INTO agent_runtime_schema(version) VALUES(3)", [])
+                        tx.execute("INSERT INTO agent_runtime_schema(version) VALUES(4)", [])
                             .map_err(db_error)?;
                     } else {
                         tx.execute(
-                            "UPDATE agent_runtime_schema SET version=3 WHERE version=1",
+                            "UPDATE agent_runtime_schema SET version=4 WHERE version=1",
                             [],
                         )
                         .map_err(db_error)?;
@@ -605,8 +610,9 @@ impl SqliteStore {
                 [2] => {
                     media_stage::probe(&tx)?;
                     media_read::install(&tx)?;
+                    media_handoff::install(&tx)?;
                     tx.execute(
-                        "UPDATE agent_runtime_schema SET version=3 WHERE version=2",
+                        "UPDATE agent_runtime_schema SET version=4 WHERE version=2",
                         [],
                     )
                     .map_err(db_error)?;
@@ -614,6 +620,17 @@ impl SqliteStore {
                 [3] => {
                     media_stage::probe(&tx)?;
                     media_read::probe(&tx)?;
+                    media_handoff::install(&tx)?;
+                    tx.execute(
+                        "UPDATE agent_runtime_schema SET version=4 WHERE version=3",
+                        [],
+                    )
+                    .map_err(db_error)?;
+                }
+                [4] => {
+                    media_stage::probe(&tx)?;
+                    media_read::probe(&tx)?;
+                    media_handoff::probe(&tx)?;
                 }
                 _ => {
                     return Err(Error::Checkpoint(
@@ -644,14 +661,17 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3]) {
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4]) {
                 return Err(db_error("unsupported placed runtime database schema"));
             }
-            if matches!(versions.as_slice(), [2] | [3]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4]) {
                 media_stage::probe(&connection)?;
             }
-            if versions == [3] {
+            if matches!(versions.as_slice(), [3] | [4]) {
                 media_read::probe(&connection)?;
+            }
+            if versions == [4] {
+                media_handoff::probe(&connection)?;
             }
             placement::fence::owned_objects(&connection)?;
             if admission.is_some() {

@@ -53,14 +53,17 @@ fn inventory(tx: &Connection) -> Result<RuntimeSnapshot, Error> {
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    if !matches!(versions.as_slice(), [1] | [2] | [3]) {
+    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4]) {
         return Err(failure("unsupported runtime snapshot schema"));
     }
-    if matches!(versions.as_slice(), [2] | [3]) {
+    if matches!(versions.as_slice(), [2] | [3] | [4]) {
         super::media_stage::probe(tx)?;
     }
-    if versions == [3] {
+    if matches!(versions.as_slice(), [3] | [4]) {
         super::media_read::probe(tx)?;
+    }
+    if versions == [4] {
+        super::media_handoff::probe(tx)?;
     }
     let integrity: String = tx
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))

@@ -97,6 +97,39 @@ impl NetworkRuntimeCore {
         }
         sqlx::query("SELECT hold_id,incarnation,released,digest,payload FROM nofy_runtime_media_reads_v1 LIMIT 0")
             .fetch_optional(&mut *tx).await.map_err(db_error)?;
+        if version <= 3 {
+            let ddl = self.query(
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_handoffs_v1 (offer_id VARCHAR(80) PRIMARY KEY, mail_seq BIGINT NOT NULL UNIQUE, recipient_hash VARCHAR(64) NOT NULL, reference_id VARCHAR(36) NOT NULL, digest VARCHAR(64) NOT NULL, payload TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS nofy_runtime_media_handoffs_v1 (offer_id VARCHAR(80) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, mail_seq BIGINT NOT NULL UNIQUE, recipient_hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, reference_id VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, digest VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, payload LONGTEXT CHARACTER SET utf8mb4 NOT NULL, INDEX nofy_media_handoff_recipient(recipient_hash,reference_id)) ENGINE=InnoDB",
+            );
+            sqlx::query(ddl)
+                .execute(&self.pool)
+                .await
+                .map_err(db_error)?;
+            if matches!(self.dialect, NetworkDialect::Postgres) {
+                sqlx::query("CREATE INDEX IF NOT EXISTS nofy_media_handoff_recipient ON nofy_runtime_media_handoffs_v1(recipient_hash,reference_id)").execute(&self.pool).await.map_err(db_error)?;
+            }
+            if sqlx::query("SELECT offer_id FROM nofy_runtime_media_handoffs_v1 LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .is_some()
+            {
+                return Err(invalid("unmarked media handoff catalog is populated"));
+            }
+            let changed = sqlx::query(
+                "UPDATE nofy_runtime_authority_v1 SET version=4 WHERE slot=1 AND version=3",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if changed != 1 {
+                return Err(invalid("media handoff schema version changed concurrently"));
+            }
+        }
+        sqlx::query("SELECT offer_id,mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 LIMIT 0")
+            .fetch_optional(&mut *tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)
     }
 

@@ -106,6 +106,17 @@ impl NetworkRuntimeCore {
                     "populated unbound media reader authority cannot become managed",
                 ));
             }
+            if row.try_get::<i64, _>("version").map_err(db_error)? >= 4
+                && sqlx::query("SELECT offer_id FROM nofy_runtime_media_handoffs_v1 LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?
+                    .is_some()
+            {
+                return Err(invalid(
+                    "populated unbound media handoff authority cannot become managed",
+                ));
+            }
             // A standalone authority that has accepted any domain state is
             // not silently upgraded into a managed Host deployment.
             for stmt in [

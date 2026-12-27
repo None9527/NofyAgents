@@ -368,7 +368,7 @@ mod tests {
         let path = dir.path().join("runtime.db");
         let store = SqliteStore::open(&path).unwrap();
         store.transaction(|tx| {
-            tx.execute_batch("DROP TABLE agent_runtime_media_reads; DROP TABLE agent_runtime_media_objects; UPDATE agent_runtime_schema SET version=1;").map_err(db_error)?;
+            tx.execute_batch("DROP TABLE agent_runtime_media_handoffs; DROP TABLE agent_runtime_media_reads; DROP TABLE agent_runtime_media_objects; UPDATE agent_runtime_schema SET version=1;").map_err(db_error)?;
             Ok(())
         }).await.unwrap();
         drop(store);
@@ -411,7 +411,7 @@ mod tests {
         let ticket = catalog_contract(&store, store.logical_identity()).await;
         let original = store.media_stage(&ticket).await.unwrap().unwrap();
         store.transaction(|tx| {
-            tx.execute_batch("DROP TABLE agent_runtime_media_reads; UPDATE agent_runtime_schema SET version=2;")
+            tx.execute_batch("DROP TABLE agent_runtime_media_handoffs; DROP TABLE agent_runtime_media_reads; UPDATE agent_runtime_schema SET version=2;")
                 .map_err(db_error)?;
             Ok(())
         }).await.unwrap();
@@ -426,7 +426,7 @@ mod tests {
                 let version: i64 = tx
                     .query_row("SELECT version FROM agent_runtime_schema", [], |r| r.get(0))
                     .map_err(db_error)?;
-                assert_eq!(version, 3);
+                assert_eq!(version, 4);
                 super::super::media_read::probe(tx)?;
                 Ok(())
             })
