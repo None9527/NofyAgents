@@ -584,7 +584,7 @@ fn omni_source(
     let kinds = kinds(registry);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (packages, revision) = load_repository_directory(&root.join("modules")).unwrap();
-    assert_eq!(packages.len(), 17);
+    assert_eq!(packages.len(), 18);
     let temporary = tempfile::tempdir().unwrap();
     let store = ModuleStore::open(temporary.path()).unwrap();
     let repo = store
@@ -600,7 +600,8 @@ fn omni_source(
         .synchronize("nofy", &repo.revision, packages, revision)
         .unwrap();
     let mut source = templates().get("main-agent", None, None).unwrap();
-    assert_eq!(imports(&source).unwrap().len(), 14);
+    assert_eq!(imports(&source).unwrap().len(), 15);
+    assert!(imports(&source).unwrap().contains_key("media-view"));
     verify_package_sources(&source).unwrap();
     assert!(
         build(&source, &kinds).is_err(),

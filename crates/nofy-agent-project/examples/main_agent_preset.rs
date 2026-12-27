@@ -943,6 +943,7 @@ fn main() -> Result<()> {
                             reference("main-tools"),
                             reference("kernel-sdk"),
                             reference("compaction.evidence"),
+                            reference("media-view.region"),
                             reference("experience.tools"),
                             conditional("/workspace_enabled", reference("files.file-read")),
                             conditional("/workspace_enabled", reference("files.file-write")),
@@ -1050,6 +1051,14 @@ fn main() -> Result<()> {
             "model_settings": {"$parameter": "/compaction_model_settings_resolved"}
         }),
         json!({"model": compaction_model_ref}),
+    )?;
+    import_package(
+        &mut system["module_imports"],
+        &modules_dir,
+        "agent-foundation/media-view",
+        "media-view",
+        json!({}),
+        json!({}),
     )?;
     import_package(
         &mut system["module_imports"],

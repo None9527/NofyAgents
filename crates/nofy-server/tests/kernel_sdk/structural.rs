@@ -259,7 +259,41 @@ impl Model for BuilderModel {
                 json!({"release":value("publish","release"),"view":"deployment"}),
             ),
         ] {
-            if tool_result(&request, id).is_none() {
+            if matches!(id, "inspect" | "gate_status") {
+                // wait_ms is a bounded observation, not a terminal-verdict contract.
+                // Only repeat the read-only status call; never replay eval or promotion.
+                let mut attempt = 0usize;
+                loop {
+                    let poll_id = if attempt == 0 {
+                        id.to_owned()
+                    } else {
+                        format!("{id}-poll-{attempt}")
+                    };
+                    let Some(response) = tool_result(&request, &poll_id) else {
+                        return Ok(tool_call(&poll_id, tool, args));
+                    };
+                    let body = unwrap_tool_ok(&response);
+                    let pending = if id == "gate_status" {
+                        matches!(
+                            body["state"].as_str(),
+                            Some(
+                                "candidate"
+                                    | "evaluating"
+                                    | "promoting"
+                                    | "guard_check"
+                                    | "rolling_back"
+                            )
+                        )
+                    } else {
+                        body["verdict"] == "running"
+                    };
+                    if !pending {
+                        self.0.lock().unwrap().insert(id.into(), response);
+                        break;
+                    }
+                    attempt += 1;
+                }
+            } else if tool_result(&request, id).is_none() {
                 return Ok(tool_call(id, tool, args));
             }
         }
@@ -455,7 +489,7 @@ async fn scoped_builder_publishes_two_agent_workflow_and_clean_host_reuses_relea
     });
     let (status,body)=req(&server,reqwest::Method::POST,"/api/v1/runs",json!({"run_id":"structure-builder","thread_id":"structure-builder-thread","system":"structure-builder","program":"main","text":"Create candidate"})).await;
     assert!(matches!(status, 200 | 202), "{body}");
-    let result = wait_run_result(&server, "structure-builder").await;
+    let result = wait_structural_campaign_result(&server, "structure-builder", &evidence).await;
     assert_eq!(result["status"], "completed", "{result}");
     let (release, eval_id, export) = {
         let e = evidence.lock().unwrap();
@@ -854,7 +888,7 @@ impl ModuleFactory for OptimizationFactory {
 // smoke-test polling deadline is not a product latency contract (Windows
 // CI exhausted it while the root was still Running). Keep individual case
 // budgets and assertions unchanged, report actual progress on a stuck run.
-async fn wait_optimization_result(
+async fn wait_structural_campaign_result(
     server: &Serving,
     run_id: &str,
     evidence: &Arc<Mutex<BTreeMap<String, Value>>>,
@@ -883,7 +917,7 @@ async fn wait_optimization_result(
     .await;
     completed.unwrap_or_else(|_| {
         panic!(
-            "optimization test deadline: {run_id}, last={last}; tool receipts={:?}",
+            "structural campaign test deadline: {run_id}, last={last}; tool receipts={:?}",
             evidence.lock().unwrap().keys().collect::<Vec<_>>()
         )
     })
@@ -1125,7 +1159,7 @@ async fn optimization_campaign(
         }
         probe.proceed.notify_one();
     }
-    let result = wait_optimization_result(&server, "optimization", &evidence).await;
+    let result = wait_structural_campaign_result(&server, "optimization", &evidence).await;
     if race != GuardRace::None {
         assert_eq!(result["status"], "completed", "{result}");
         let (_, done) = req(
@@ -1407,7 +1441,7 @@ async fn optimization_campaign(
     )
     .await;
     assert!(matches!(status, 200 | 202), "{body}");
-    let reopened = wait_optimization_result(&server, "optimization-reopen", &evidence).await;
+    let reopened = wait_structural_campaign_result(&server, "optimization-reopen", &evidence).await;
     let (status, reopened_baseline) = req(
         &server,
         reqwest::Method::GET,
