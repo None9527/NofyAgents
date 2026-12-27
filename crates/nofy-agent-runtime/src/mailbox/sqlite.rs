@@ -138,6 +138,87 @@ fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "refused" | "truncated")
 }
 
+/// Caller owns the native transaction. Peer media must independently prove
+/// its sender and write the matching handoff receipt in this same transaction.
+pub(crate) fn submit_in_transaction(
+    tx: &Transaction<'_>,
+    envelope: MailEnvelope,
+) -> Result<MailDelivery, Error> {
+    let digest = envelope.fingerprint()?;
+    let address = envelope.address.key()?;
+    let payload = serde_json::to_string(&envelope).map_err(db_error)?;
+    // Existing receipts remain inspectable/idempotent after a newer turn
+    // starts, but no new input may target the superseded run.
+    recipient(tx, &envelope.address, false, true)?;
+    let old = tx
+        .query_row(
+            "SELECT sequence, digest, payload, status, reason
+             FROM agent_runtime_mailbox
+             WHERE address = ?1 AND input_id = ?2",
+            params![address, envelope.input_id],
+            read_row,
+        )
+        .optional()
+        .map_err(db_error)?;
+    if let Some(old) = old {
+        let old = decode(old)?;
+        if old.digest != digest {
+            return Err(Error::Checkpoint(
+                "input ID reused with different payload".into(),
+            ));
+        }
+        crate::durable::media_stage::publish_media_sources(
+            tx,
+            crate::media::mailbox_media_references(&envelope)?,
+            false,
+        )?;
+        return Ok(old);
+    }
+    let (_, status) = recipient(tx, &envelope.address, true, true)?;
+    if terminal(&status) {
+        return Err(Error::Checkpoint(
+            "completed run does not accept in-turn mailbox inputs; submit a new turn".into(),
+        ));
+    }
+    let (total, pending, bytes): (u64, u64, u64) = tx
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(status IN ('pending', 'claimed')), 0),
+                    COALESCE(SUM(CASE WHEN status IN ('pending', 'claimed')
+                        THEN length(CAST(payload AS BLOB)) ELSE 0 END), 0)
+             FROM agent_runtime_mailbox
+             WHERE address = ?1",
+            [&address],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(db_error)?;
+    if total >= 8192
+        || pending >= 1024
+        || bytes.saturating_add(payload.len() as u64) > 8 * 1024 * 1024
+    {
+        return Err(Error::Checkpoint("mailbox capacity exceeded".into()));
+    }
+    crate::durable::media_stage::publish_media_sources(
+        tx,
+        crate::media::mailbox_media_references(&envelope)?,
+        true,
+    )?;
+    tx.execute(
+        "INSERT INTO agent_runtime_mailbox(address, input_id, digest, payload, status)
+         VALUES(?1, ?2, ?3, ?4, 'pending')",
+        params![address, envelope.input_id, digest, payload],
+    )
+    .map_err(db_error)?;
+    let sequence = u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
+    Ok(MailDelivery {
+        sequence,
+        digest,
+        envelope,
+        status: InputStatus::Pending,
+        reason: None,
+    })
+}
+
 #[async_trait::async_trait]
 impl MailboxSender for SqliteStore {
     async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {
@@ -146,83 +227,8 @@ impl MailboxSender for SqliteStore {
                 "peer media requires native handoff authority".into(),
             ));
         }
-        let digest = envelope.fingerprint()?;
-        let address = envelope.address.key()?;
-        let payload = serde_json::to_string(&envelope).map_err(db_error)?;
-        self.transaction(move |tx| {
-            // Existing receipts remain inspectable/idempotent after a newer turn
-            // starts, but no new input may target the superseded run.
-            recipient(tx, &envelope.address, false, true)?;
-            let old = tx
-                .query_row(
-                    "SELECT sequence, digest, payload, status, reason
-                     FROM agent_runtime_mailbox
-                     WHERE address = ?1 AND input_id = ?2",
-                    params![address, envelope.input_id],
-                    read_row,
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some(old) = old {
-                let old = decode(old)?;
-                if old.digest != digest {
-                    return Err(Error::Checkpoint(
-                        "input ID reused with different payload".into(),
-                    ));
-                }
-                crate::durable::media_stage::publish_media_sources(
-                    tx,
-                    crate::media::mailbox_media_references(&envelope)?,
-                    false,
-                )?;
-                return Ok(old);
-            }
-            let (_, status) = recipient(tx, &envelope.address, true, true)?;
-            if terminal(&status) {
-                return Err(Error::Checkpoint(
-                    "completed run does not accept in-turn mailbox inputs; submit a new turn"
-                        .into(),
-                ));
-            }
-            let (total, pending, bytes): (u64, u64, u64) = tx
-                .query_row(
-                    "SELECT COUNT(*),
-                            COALESCE(SUM(status IN ('pending', 'claimed')), 0),
-                            COALESCE(SUM(CASE WHEN status IN ('pending', 'claimed')
-                                THEN length(CAST(payload AS BLOB)) ELSE 0 END), 0)
-                     FROM agent_runtime_mailbox
-                     WHERE address = ?1",
-                    [&address],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(db_error)?;
-            if total >= 8192
-                || pending >= 1024
-                || bytes.saturating_add(payload.len() as u64) > 8 * 1024 * 1024
-            {
-                return Err(Error::Checkpoint("mailbox capacity exceeded".into()));
-            }
-            crate::durable::media_stage::publish_media_sources(
-                tx,
-                crate::media::mailbox_media_references(&envelope)?,
-                true,
-            )?;
-            tx.execute(
-                "INSERT INTO agent_runtime_mailbox(address, input_id, digest, payload, status)
-                 VALUES(?1, ?2, ?3, ?4, 'pending')",
-                params![address, envelope.input_id, digest, payload],
-            )
-            .map_err(db_error)?;
-            let sequence = u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
-            Ok(MailDelivery {
-                sequence,
-                digest,
-                envelope,
-                status: InputStatus::Pending,
-                reason: None,
-            })
-        })
-        .await
+        self.transaction(move |tx| submit_in_transaction(tx, envelope))
+            .await
     }
     async fn input_status(
         &self,

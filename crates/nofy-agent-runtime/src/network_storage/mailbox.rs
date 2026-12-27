@@ -226,39 +226,35 @@ async fn require_fenced_recipient(
     Ok(())
 }
 
-#[async_trait::async_trait]
-impl MailboxSender for NetworkRuntimeCore {
-    async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {
-        if matches!(&envelope.input, crate::mailbox::MailInput::PeerMedia { .. }) {
-            return Err(Error::Composition(
-                "peer media requires native handoff authority".into(),
-            ));
-        }
+impl NetworkRuntimeCore {
+    /// Same mailbox transaction and capacity/idempotence predicates as public
+    /// input. The peer issuer adds its native receipt atomically.
+    pub(super) async fn submit_mail_in_transaction(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        envelope: MailEnvelope,
+    ) -> Result<MailDelivery, Error> {
         let digest = envelope.fingerprint()?;
         let key = envelope.address.key()?;
         let payload = encode(&envelope)?;
         let hash = digest_key(&key);
-        let mut tx = self.begin().await?;
-        recipient(self, &mut tx, &envelope.address, false, true).await?;
-        if !verify_address(self, &mut tx, &envelope.address, true).await? {
+        recipient(self, tx, &envelope.address, false, true).await?;
+        if !verify_address(self, tx, &envelope.address, true).await? {
             return Err(invalid("mailbox address missing"));
         }
-        if let Some(old) =
-            read_delivery(self, &mut tx, &envelope.address, &envelope.input_id).await?
-        {
+        if let Some(old) = read_delivery(self, tx, &envelope.address, &envelope.input_id).await? {
             if old.digest != digest {
                 return Err(invalid("input ID reused with different payload"));
             }
             self.publish_media_sources(
-                &mut tx,
+                tx,
                 crate::media::mailbox_media_references(&envelope)?,
                 false,
             )
             .await?;
-            tx.commit().await?;
             return Ok(old);
         }
-        let (_, status) = recipient(self, &mut tx, &envelope.address, true, true).await?;
+        let (_, status) = recipient(self, tx, &envelope.address, true, true).await?;
         if terminal(&status) {
             return Err(invalid(
                 "completed run does not accept in-turn mailbox inputs; submit a new turn",
@@ -284,7 +280,7 @@ impl MailboxSender for NetworkRuntimeCore {
         );
         let counts = sqlx::query(stmt)
             .bind(&hash)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await
             .map_err(db_error)?;
         let total: i64 = counts.try_get("total").map_err(db_error)?;
@@ -299,13 +295,9 @@ impl MailboxSender for NetworkRuntimeCore {
         {
             return Err(invalid("mailbox capacity exceeded"));
         }
-        self.publish_media_sources(
-            &mut tx,
-            crate::media::mailbox_media_references(&envelope)?,
-            true,
-        )
-        .await?;
-        let sequence = self.checked_sequence(&mut tx, "mail").await?;
+        self.publish_media_sources(tx, crate::media::mailbox_media_references(&envelope)?, true)
+            .await?;
+        let sequence = self.checked_sequence(tx, "mail").await?;
         let stmt = self.query(
             concat!(
                 "INSERT INTO nofy_runtime_mailbox_v1(address_hash,address",
@@ -327,10 +319,9 @@ impl MailboxSender for NetworkRuntimeCore {
             .bind(sequence)
             .bind(&digest)
             .bind(payload)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_error)?;
-        tx.commit().await?;
         Ok(MailDelivery {
             sequence: sequence as u64,
             digest,
@@ -338,6 +329,21 @@ impl MailboxSender for NetworkRuntimeCore {
             status: InputStatus::Pending,
             reason: None,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl MailboxSender for NetworkRuntimeCore {
+    async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {
+        if matches!(&envelope.input, crate::mailbox::MailInput::PeerMedia { .. }) {
+            return Err(Error::Composition(
+                "peer media requires native handoff authority".into(),
+            ));
+        }
+        let mut tx = self.begin().await?;
+        let delivery = self.submit_mail_in_transaction(&mut tx, envelope).await?;
+        tx.commit().await?;
+        Ok(delivery)
     }
     async fn input_status(
         &self,
