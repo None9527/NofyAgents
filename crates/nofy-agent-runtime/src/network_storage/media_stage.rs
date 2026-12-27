@@ -414,6 +414,7 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         self.verify_media_ticket(ticket)?;
         let mut tx = self.begin().await?;
         let prior = self.media_stage_in_tx(&mut tx, ticket, true).await?;
+        let fresh = matches!(&command, MediaStageCommand::ReserveFresh);
         let stage = command.apply(ticket, prior.clone())?;
         let committed = if prior.as_ref() == Some(&stage) {
             stage
@@ -421,16 +422,26 @@ impl MediaStageCatalog for NetworkRuntimeCore {
             self.update_media_stage(&mut tx, &prior, &stage).await?;
             stage
         } else {
-            let stmt = self.query(
-                concat!(
-                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
-                    "VALUES($1,$2,$3,$4) ON CONFLICT(incarnation) DO NOTHING"
-                ),
-                concat!(
-                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
-                    "VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE incarnation=incarnation"
-                ),
-            );
+            // Fresh admission is a real unique insert, not the idempotent
+            // conflict path. A concurrent first insert must fail here rather
+            // than observing the winner and admitting a second byte stream.
+            let stmt = if fresh {
+                self.query(
+                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) VALUES($1,$2,$3,$4)",
+                    "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) VALUES(?,?,?,?)",
+                )
+            } else {
+                self.query(
+                    concat!(
+                        "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
+                        "VALUES($1,$2,$3,$4) ON CONFLICT(incarnation) DO NOTHING"
+                    ),
+                    concat!(
+                        "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
+                        "VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE incarnation=incarnation"
+                    ),
+                )
+            };
             sqlx::query(stmt)
                 .bind(ticket.incarnation().as_str())
                 .bind(ticket.reference_id())

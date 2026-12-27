@@ -738,7 +738,11 @@ pub(crate) fn mailbox_media_references(
 /// adapters. Adapters lock/CAS the exact original row in the parent transaction.
 #[derive(Clone, Debug)]
 pub enum MediaStageCommand {
+    /// Idempotent metadata reservation; does not grant physical writer admission.
     Reserve,
+    /// Single-use admission before physical ingest; an existing row, even an
+    /// exact Reserved replay after lost ACK, must never admit a second writer.
+    ReserveFresh,
     Verify(MediaBlob),
     Abandon,
 }
@@ -752,7 +756,7 @@ impl MediaStageCommand {
         ticket.validate()?;
         let Some(mut current) = previous else {
             return match self {
-                Self::Reserve => Ok(MediaStage {
+                Self::Reserve | Self::ReserveFresh => Ok(MediaStage {
                     ticket: ticket.clone(),
                     state: MediaStageState::Reserved,
                     mailbox_acceptance: None,
@@ -764,6 +768,9 @@ impl MediaStageCommand {
         current.validate_for(ticket)?;
         match (self, &current.state) {
             (Self::Reserve, _) => {}
+            (Self::ReserveFresh, _) => {
+                return Err(conflict("physical media writer was already admitted"));
+            }
             (Self::Verify(blob), MediaStageState::Reserved) => {
                 blob.validate()?;
                 if blob.incarnation() != ticket.incarnation() {
@@ -807,7 +814,7 @@ pub async fn stage_original_bytes(
     max_bytes: Option<u64>,
 ) -> Result<MediaReference, Error> {
     let reserved = catalog
-        .mutate_media_stage(ticket, MediaStageCommand::Reserve)
+        .mutate_media_stage(ticket, MediaStageCommand::ReserveFresh)
         .await?;
     reserved.validate_for(ticket)?;
     if reserved.state() != &MediaStageState::Reserved {
@@ -959,7 +966,109 @@ pub(crate) async fn catalog_contract(
             .unwrap(),
         retired
     );
+    physical_ingress_contract(catalog, authority).await;
     ticket
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+    let ticket = || {
+        MediaStageTicket::fresh(
+            authority.to_owned(),
+            "test-media-store".into(),
+            JobMediaOrigin {
+                run_id: "test-ingress".into(),
+                thread_id: "test-thread".into(),
+                attachment_index: 0,
+            },
+            "image/png".into(),
+        )
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = super::LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+    let race = ticket();
+    let (entered, wait_enter) = oneshot::channel();
+    let (resume, wait_resume) = oneshot::channel();
+    let duplicate_polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let polls = duplicate_polls.clone();
+    let first = Box::pin(futures::stream::once(async move {
+        entered.send(()).unwrap();
+        wait_resume.await.unwrap();
+        Ok(b"first physical stream".to_vec())
+    }));
+    let duplicate = Box::pin(futures::stream::once(async move {
+        polls.fetch_add(1, Ordering::SeqCst);
+        Ok(b"duplicate physical stream".to_vec())
+    }));
+    let (first, duplicate) = tokio::join!(
+        stage_original_bytes(catalog, &backend, &race, first, None),
+        async {
+            wait_enter.await.unwrap();
+            let result = stage_original_bytes(catalog, &backend, &race, duplicate, None).await;
+            resume.send(()).unwrap();
+            result
+        }
+    );
+    assert_eq!(
+        duplicate_polls.load(Ordering::SeqCst),
+        0,
+        "duplicate must not poll input"
+    );
+    assert!(duplicate.is_err());
+    let verified = first.unwrap();
+    assert_eq!(verified.byte_len(), 21);
+    assert_eq!(
+        catalog
+            .media_stage(&race)
+            .await
+            .unwrap()
+            .unwrap()
+            .reference()
+            .unwrap(),
+        verified
+    );
+
+    let concurrent = ticket();
+    let (a, b) = tokio::join!(
+        catalog.mutate_media_stage(&concurrent, MediaStageCommand::ReserveFresh),
+        catalog.mutate_media_stage(&concurrent, MediaStageCommand::ReserveFresh)
+    );
+    assert_ne!(
+        a.is_ok(),
+        b.is_ok(),
+        "exactly one fresh native writer admission"
+    );
+    let winning = a.or(b).unwrap();
+    assert_eq!(winning.state(), &MediaStageState::Reserved);
+    assert_eq!(
+        catalog.media_stage(&concurrent).await.unwrap(),
+        Some(winning)
+    );
+
+    let lost = ticket();
+    catalog
+        .mutate_media_stage(&lost, MediaStageCommand::ReserveFresh)
+        .await
+        .unwrap();
+    let retry_polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let polls = retry_polls.clone();
+    let retry = Box::pin(futures::stream::once(async move {
+        polls.fetch_add(1, Ordering::SeqCst);
+        Ok(b"uncertain retry".to_vec())
+    }));
+    assert!(
+        stage_original_bytes(catalog, &backend, &lost, retry, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(retry_polls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        catalog.media_stage(&lost).await.unwrap().unwrap().state(),
+        &MediaStageState::Reserved
+    );
 }
 
 /// Exercise the real queue admission rather than a stand-alone state mock.
