@@ -391,6 +391,9 @@ impl Model for ProgrammedModel {
         }
         Ok(())
     }
+    fn supports_media_navigation(&self) -> bool {
+        self.program.media_navigation
+    }
     fn media_readiness(
         &self,
         request: &ModelRequest,

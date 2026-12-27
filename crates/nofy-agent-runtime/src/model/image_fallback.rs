@@ -199,6 +199,9 @@ impl Model for ImageFallback {
     fn capabilities(&self) -> ModelCapabilities {
         self.model.capabilities()
     }
+    fn supports_media_navigation(&self) -> bool {
+        self.model.supports_media_navigation()
+    }
     fn validate_media_input(
         &self,
         request: &ModelRequest,

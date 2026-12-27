@@ -828,3 +828,15 @@ token totals (three original-navigation calls; one metadata-only call on
 the declared text route). The latter Qwen4 run did not receive pixels and
 returned Not observed. The repeated journal-bound root took 2.17s. The
 same-source no-read and reopen/fork assertions remained in force.
+
+An in-turn delivery regression was also tested: the old mailbox validator
+gated even authenticated media references on image capability, before the
+model route could negotiate them. The opt-in route now accepts the typed
+logical references at the mailbox boundary; physical source access remains
+native, and the route chooses full or metadata-only later. The ordinary old
+strict mailbox contract still rejects unsupported media. A live Host fixture
+queued an image and a PDF during the first text-only model request, then
+delivered both originals once, with two explicit unobserved wire markers,
+zero physical media reads and closed model-usage receipts. No attachment
+bytes entered the successor request; the exact two references remained
+committed.

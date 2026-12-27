@@ -335,6 +335,11 @@ impl Model for FallbackModel {
         }
     }
 
+    fn supports_media_navigation(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(_, model)| model.supports_media_navigation())
+    }
     fn validate_media_input(
         &self,
         request: &ModelRequest,
@@ -1104,6 +1109,11 @@ impl Model for RouterModel {
         }
     }
 
+    fn supports_media_navigation(&self) -> bool {
+        self.targets
+            .values()
+            .any(|model| model.supports_media_navigation())
+    }
     fn validate_media_input(
         &self,
         request: &ModelRequest,

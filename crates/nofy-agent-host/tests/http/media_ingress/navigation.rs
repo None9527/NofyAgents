@@ -582,3 +582,146 @@ pub(super) async fn route_contract(fallback: bool, live: bool) {
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+/// In-turn mailbox admission must preserve the same authenticated typed
+/// references as initial submission, even when the route only presents
+/// metadata. Old strictly image-only routes retain their previous behavior.
+pub(super) async fn mailbox_contract() {
+    use nofy_agent_runtime::{
+        mailbox::{InputAddress, InputKind},
+        media::MailboxMediaOrigin,
+    };
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let relay = serve(Router::new().route(
+        "/v1/chat/completions",
+        route_post({
+            let captured = captured.clone();
+            let entered = entered.clone();
+            let gate = gate.clone();
+            move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                let entered = entered.clone();
+                let gate = gate.clone();
+                async move {
+                    let index = {
+                        let mut calls = captured.lock().unwrap();
+                        let i = calls.len();
+                        calls.push(body);
+                        i
+                    };
+                    if index == 0 {
+                        entered.notify_one();
+                        gate.notified().await;
+                    }
+                    Json(answer(if index == 0 { "Ready" } else { "Not observed" })).into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), None).await;
+    let server = serve(host.router()).await;
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][0]["config"]["endpoint_image_input"] = json!({"test-model":false});
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["modules"][3]["config"]["media_navigation"] = json!(true);
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    bind_journal(&mut doc);
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/sessions/send",json!({"session_id":"mail-nav-session","run_id":"mail-nav-root","thread_id":"mail-nav-thread",
+        "system":"portable-assistant","release":release,"program":"chat","text":"Wait for attached evidence.",
+        "attachments":[],"idempotency_key":"mail-nav-first"})).await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    let address = InputAddress {
+        root_run_id: "mail-nav-root".into(),
+        run_id: "mail-nav-root".into(),
+        thread_id: "mail-nav-thread".into(),
+        agent: "assistant".into(),
+    };
+    let mut attachments = Vec::new();
+    for (i, mime) in ["image/png", "application/pdf"].into_iter().enumerate() {
+        // Deliberate synthetic opaque byte sources: not decoded on a text-only route.
+        let reference = host
+            .stage_mailbox_media(
+                MailboxMediaOrigin {
+                    address: address.clone(),
+                    input_id: "nav-steer".into(),
+                    kind: InputKind::Interject,
+                    attachment_index: i as u64,
+                },
+                mime.into(),
+                stream(&[1, 2, 3, 4 + i as u8]),
+                None,
+            )
+            .await
+            .unwrap();
+        attachments.push(reference);
+    }
+    let input = json!({"kind":"steer","text":"New evidence is attached; if not observed say so.",
+        "attachments":attachments.iter().map(|r|InputPart::Media{reference:r.clone()}).collect::<Vec<_>>(),
+        "idempotency_key":"nav-steer"});
+    let path = "/api/v1/runs/mail-nav-root/inputs";
+    let queued = post(&server, path, input.clone()).await;
+    assert_eq!(queued["status"], "pending");
+    gate.notify_one();
+    let result = navigation_outcome(&server, "mail-nav-root").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["outcome"]["output"], "Not observed");
+    let delivered = post(&server, path, input).await;
+    assert_eq!(delivered["status"], "delivered");
+    assert_eq!(delivered["sequence"], queued["sequence"]);
+    {
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(view::wire_images(&requests[1]).is_empty());
+        for r in &attachments {
+            assert!(!requests[0].to_string().contains(r.id()));
+            assert!(requests[1].to_string().contains(r.id()));
+        }
+        assert_eq!(requests[1].to_string().matches("NOT observed").count(), 2);
+    }
+    let record = host
+        .runtime_queries()
+        .execution_job("mail-nav-root")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = host
+        .runtime()
+        .load(&record.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_journal(
+        &host,
+        "mail-nav-root",
+        2,
+        cp.state.input_tokens,
+        cp.state.output_tokens,
+    );
+    let db = rusqlite::Connection::open(host.store().unwrap().path().unwrap()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM agent_runtime_media_reads", [], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    for r in &attachments {
+        assert!(cp.state.messages.iter().any(|m|matches!(m,Message::UserParts{content} if content.iter().any(|p|matches!(p,InputPart::Media{reference} if reference==r)))));
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}

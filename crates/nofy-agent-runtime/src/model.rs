@@ -612,6 +612,12 @@ pub trait Model: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities::default()
     }
+    /// Whether this installed route can preserve authenticated typed media
+    /// as navigable metadata even when it cannot present the bytes. This
+    /// permits logical input admission, not source or physical dispatch.
+    fn supports_media_navigation(&self) -> bool {
+        false
+    }
     /// Pure route/source validation before any provider reservation. Models
     /// must opt in explicitly; ordinary legacy image URLs are unaffected.
     fn validate_media_input(

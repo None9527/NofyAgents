@@ -1820,3 +1820,8 @@ async fn media_navigation_text_only_route_marks_unobserved_without_read() {
 async fn real_qwen_media_navigation_text_only_route() {
     navigation::route_contract(false, true).await;
 }
+
+#[tokio::test]
+async fn media_navigation_mailbox_accepts_typed_refs_on_text_only_route() {
+    navigation::mailbox_contract().await;
+}

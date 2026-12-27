@@ -24,6 +24,7 @@ fn message(input: &PendingInterjection<crate::InputPart>, framed: bool) -> Messa
 fn validate_view(
     message: &Message,
     images: bool,
+    navigable_media: bool,
     attachments: &[crate::InputPart],
 ) -> Result<(), Error> {
     crate::media::verify_mailbox_media_view(message, attachments)?;
@@ -39,7 +40,8 @@ fn validate_view(
                                 || url.starts_with("https://")
                                 || url.starts_with("data:image/")) => {}
                     crate::InputPart::Media { reference }
-                        if images && reference.declared_mime().starts_with("image/") =>
+                        if navigable_media
+                            || (images && reference.declared_mime().starts_with("image/")) =>
                     {
                         reference.validate()?
                     }
@@ -273,6 +275,10 @@ impl AgentHost<'_> {
         if let Err(error) = validate_view(
             &framed,
             self.agent.model_capabilities().image_input,
+            self.agent
+                .model
+                .as_ref()
+                .is_some_and(|model| model.supports_media_navigation()),
             &input.attachments,
         ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
@@ -304,6 +310,10 @@ impl AgentHost<'_> {
         if let Err(error) = validate_view(
             &view,
             self.agent.model_capabilities().image_input,
+            self.agent
+                .model
+                .as_ref()
+                .is_some_and(|model| model.supports_media_navigation()),
             &input.attachments,
         ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
