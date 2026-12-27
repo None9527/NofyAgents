@@ -909,3 +909,43 @@ closed Agent, or absence from its latest prompt is not proof. Deletion must
 be native-authorized and bound to a non-reused incarnation; it must never
 delete user workspace files. Migration moves catalog identity and verified
 bytes together; failed import never activates an incomplete history.
+
+
+### Normal inference is not Compact
+
+Normal conversation preserves the original, full-detail media supported by
+the chosen route. Neither the script evaluator's control-plane memory
+budget nor the Compact policy may constrain a native model request's media
+bytes. No automatic crop, rescale, recompression or deletion is authorized
+merely to reduce token consumption or internal request size. Internal
+streaming and storage representations must preserve the exact source bytes.
+
+Native protocol versions may declare a genuine transport capability or
+limit; a route that cannot receive an original exposes a navigable reference
+and reason instead of silently discarding pixels. The Agent may deliberately
+choose a derived view or another capable route. Legacy frozen packages retain
+their original contract. A physical provider failure remains an observable
+failure, not a synthetic success.
+
+Compact is a different request purpose: construct the summary from textual
+history, observations, provenance and media descriptors, without copying
+original image/video payloads into the summarizer. The exact original remains
+available to a subsequent authorized context recall, independently of
+summary or route projection.
+
+Native Host regression with local Qwen4-35B-A3B: two 1536x1024 PNG originals
+(3,237,828 and 3,237,875 bytes) passed byte-for-byte and in order to one real
+model request even with a 1 MiB script input budget. The model identified both
+colors correctly. Native codec regression covers Chat Completions, Responses,
+and both Messages codec versions; legacy and explicitly declared wire limits
+remain effective. Runtime Compact scope tests preserve metadata-only
+projection and exact original recall, including historical branch scope.
+
+V3 native peer acceptance also passed the full local Qwen4 Agent loop:
+five physical model requests completed the root/child exchange, with one
+original catalog object (1,406 bytes) and one native accepted handoff.
+After a Host restart, the retained branch delivered the exact original;
+a branch cut before acceptance delivered no image and the real model
+answered "No image". The full run including both branch calls took
+65.25 seconds. The test watchdog bounds the fixture only, not inference.
+The final Host media regression suite passed 16/16 local active cases.

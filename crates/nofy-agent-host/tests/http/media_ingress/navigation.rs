@@ -29,7 +29,7 @@ fn large_image() -> (RgbImage, Vec<u8>) {
     (pixel, out.into_inner())
 }
 
-async fn navigation_outcome(server: &Serving, id: &str) -> Value {
+pub(super) async fn navigation_outcome(server: &Serving, id: &str) -> Value {
     let mut last = Value::Null;
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {

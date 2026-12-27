@@ -100,9 +100,12 @@ pub(super) async fn contract_with_mode(live: bool, full_live: bool, network: Opt
         "session_id":"peer-session","run_id":"peer-root","thread_id":"peer-thread","system":"portable-assistant",
         "release":release,"program":"chat","text":"Delegate image receipt to the child. Then identify the actual received image's solid color, reply only the color.","idempotency_key":"peer-start"
     })).await;
-    tokio::time::timeout(Duration::from_secs(20), entered.notified())
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(if full_live { 90 } else { 20 }),
+        entered.notified(),
+    )
+    .await
+    .unwrap();
     let children = host.runtime_queries().children("peer-root").await.unwrap();
     let child = children
         .iter()
@@ -132,7 +135,7 @@ pub(super) async fn contract_with_mode(live: bool, full_live: bool, network: Opt
         "attachments":[InputPart::Media{reference:reference.clone()}],"target_run_id":address.run_id,"idempotency_key":"peer-child-image"})).await;
     assert_eq!(input["status"], "pending");
     gate.notify_one();
-    let done = outcome(&server, "peer-root").await;
+    let done = super::navigation::navigation_outcome(&server, "peer-root").await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(
         done["outcome"]["output"]
@@ -220,7 +223,7 @@ pub(super) async fn contract_with_mode(live: bool, full_live: bool, network: Opt
     let fork=post(&server,"/api/v1/sessions/branch",json!({"source_session_id":"peer-session","source_run_id":"peer-root","session_id":"peer-fork-session","run_id":"peer-fork","thread_id":"peer-fork-thread",
         "text":"Use the retained peer image, with no new tool calls. Answer its solid color only.","idempotency_key":"peer-fork"})).await;
     assert_eq!(fork["phase"], "applied");
-    let fork_done = outcome(&server, "peer-fork").await;
+    let fork_done = super::navigation::navigation_outcome(&server, "peer-fork").await;
     assert_eq!(fork_done["status"], "completed", "{fork_done}");
     assert_eq!(
         fork_done["outcome"]["output"]
@@ -241,7 +244,7 @@ pub(super) async fn contract_with_mode(live: bool, full_live: bool, network: Opt
     let cut=post(&server,"/api/v1/sessions/branch",json!({"source_session_id":"peer-session","source_run_id":"peer-root","session_id":"peer-cut-session","run_id":"peer-cut","thread_id":"peer-cut-thread",
         "through_message":peer_index,"text":"If no actual image in retained context, reply only No image. Do not call any tools.","idempotency_key":"peer-cut"})).await;
     assert_eq!(cut["phase"], "applied", "{cut}");
-    let cut_done = outcome(&server, "peer-cut").await;
+    let cut_done = super::navigation::navigation_outcome(&server, "peer-cut").await;
     assert_eq!(cut_done["status"], "completed", "{cut_done}");
     assert_eq!(
         cut_done["outcome"]["output"]
