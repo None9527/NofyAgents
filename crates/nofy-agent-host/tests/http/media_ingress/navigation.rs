@@ -725,3 +725,146 @@ pub(super) async fn mailbox_contract() {
     worker.await.unwrap();
     stop_server(server).await;
 }
+
+/// Normal conversation must carry the full original image bytes irrespective
+/// of the pure control evaluator's much smaller JSON resource guard.
+pub(super) async fn lossless_normal_wire(live: bool) {
+    let (mut pixels, first) = large_image();
+    for y in 0..HEIGHT {
+        for x in WIDTH / 2..WIDTH {
+            pixels.put_pixel(x, y, Rgb([255, 0, 0]));
+        }
+    }
+    let mut second = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut second, ImageFormat::Png)
+        .unwrap();
+    let second = second.into_inner();
+    assert!((first.len() + second.len()).div_ceil(3) * 4 > 4 * 1024 * 1024);
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let calls = captured.clone();
+    let relay = serve(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                route_post(move |Json(body): Json<Value>| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.lock().unwrap().push(body.clone());
+                        if live {
+                            let response = reqwest::Client::new()
+                                .post("http://127.0.0.1:30000/v1/chat/completions")
+                                .json(&body)
+                                .send()
+                                .await
+                                .unwrap();
+                            let status = response.status();
+                            let ty = response.headers()["content-type"].clone();
+                            let bytes = response.bytes().await.unwrap();
+                            return (status, [(axum::http::header::CONTENT_TYPE, ty)], bytes)
+                                .into_response();
+                        }
+                        Json(answer("Blue, Red")).into_response()
+                    }
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable()),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = selected_host(dir.path(), Arc::new(AtomicUsize::new(0)), None).await;
+    let server = serve(host.router()).await;
+    let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
+    let model = if live { "qwen4-35b-a3b" } else { "test-model" };
+    doc["modules"][0]["config"]["models"] = json!([model]);
+    doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
+    doc["modules"][1]["config"]["model"] = json!(model);
+    doc["modules"][2]["config"]["text"] = json!(
+        "Observe both supplied original images. Report the solid color on the right half of the FIRST image, then that of the SECOND image, in order. Reply only two color words separated by a comma."
+    );
+    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
+    doc["modules"][3]["config"]["media_navigation"] = json!(true);
+    doc["modules"][3]["config"]["native_wire_input"] = json!(true);
+    doc["modules"][3]["config"]["limits"]["max_input_bytes"] = json!(1024 * 1024);
+    doc["programs"]["chat"]["definition"]["settings"]["model"] =
+        json!({"stream":false,"temperature":0,"max_output_tokens":256});
+    bind_journal(&mut doc);
+    let release = import_value(&server, doc).await;
+    let mut parts = Vec::new();
+    for (index, bytes) in [&first, &second].into_iter().enumerate() {
+        let source = host
+            .stage_original_media(
+                origin("lossless-wire-root", "lossless-wire-thread", index as u64),
+                "image/png".into(),
+                Box::pin(futures::stream::iter(
+                    bytes
+                        .chunks(64 * 1024)
+                        .map(|part| Ok(part.to_vec()))
+                        .collect::<Vec<_>>(),
+                )),
+                None,
+            )
+            .await
+            .unwrap();
+        parts.push(InputPart::Media { reference: source });
+    }
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    let worker_host = host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(token, 2).await.unwrap() });
+    post(&server,"/api/v1/sessions/send",json!({
+        "session_id":"lossless-wire-session","run_id":"lossless-wire-root","thread_id":"lossless-wire-thread",
+        "system":"portable-assistant","release":release,"program":"chat",
+        "text":"Right half colors of the two attached images, in order, comma separated.","attachments":parts,
+        "idempotency_key":"lossless-wire-start"
+    })).await;
+    let done = navigation_outcome(&server, "lossless-wire-root").await;
+    assert_eq!(done["status"], "completed", "{done}");
+    let output = done["outcome"]["output"]
+        .as_str()
+        .unwrap()
+        .trim()
+        .to_lowercase();
+    assert_eq!(output.replace(' ', ""), "blue,red", "{done}");
+    {
+        let rows = captured.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            view::wire_images(rows.first().unwrap()),
+            vec![first.clone(), second.clone()]
+        );
+        assert!(!rows.first().unwrap().to_string().contains("NOT observed"));
+    }
+    let record = host
+        .runtime_queries()
+        .execution_job("lossless-wire-root")
+        .await
+        .unwrap()
+        .unwrap();
+    let cp = host
+        .runtime()
+        .load(&record.submission.thread_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let deliver = cp.state.completion_info.provider["_model_runtime"]["media_delivery"]
+        .as_array()
+        .unwrap();
+    assert_eq!(deliver.len(), 2);
+    assert!(deliver.iter().all(|v| v["status"] == "delivered"));
+    assert_journal(
+        &host,
+        "lossless-wire-root",
+        1,
+        cp.state.input_tokens,
+        cp.state.output_tokens,
+    );
+    eprintln!(
+        "normal original wire: two originals {} + {} bytes, 1 MiB control guard, exact provider input, colors={output}, real={live}",
+        first.len(),
+        second.len()
+    );
+    stop.cancel();
+    worker.await.unwrap();
+    stop_server(server).await;
+}

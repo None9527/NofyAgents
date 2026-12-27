@@ -64,13 +64,23 @@ impl Size {
     }
 }
 pub(super) fn measure(value: &Value, cap: usize) -> Result<Size> {
-    fn nodes(value: &Value, depth: usize) -> Result<usize> {
+    measure_with_string_cap(value, cap, MAX_SINGLE_STRING_BYTES)
+}
+
+/// Trusted provider request data is not a Rhai scalar. A Base64 original
+/// may legitimately be larger than any script string; retain shape bounds
+/// and the explicitly declared transport cap, not a synthetic image cap.
+pub(super) fn measure_wire(value: &Value, cap: usize) -> Result<Size> {
+    measure_with_string_cap(value, cap, cap)
+}
+fn measure_with_string_cap(value: &Value, cap: usize, string_cap: usize) -> Result<Size> {
+    fn nodes(value: &Value, depth: usize, string_cap: usize) -> Result<usize> {
         if depth > 128 {
             return Err(failure("json_depth_limit"));
         }
         let mut n = 1usize;
         match value {
-            Value::String(s) if s.len() > MAX_SINGLE_STRING_BYTES => {
+            Value::String(s) if s.len() > string_cap => {
                 return Err(failure("json_string_limit"));
             }
             Value::Array(a) => {
@@ -78,7 +88,7 @@ pub(super) fn measure(value: &Value, cap: usize) -> Result<Size> {
                     return Err(failure("json_array_limit"));
                 }
                 for item in a {
-                    n = n.saturating_add(nodes(item, depth + 1)?);
+                    n = n.saturating_add(nodes(item, depth + 1, string_cap)?);
                     if n > MAX_JSON_NODES {
                         return Err(failure("json_node_limit"));
                     }
@@ -92,7 +102,7 @@ pub(super) fn measure(value: &Value, cap: usize) -> Result<Size> {
                     if key.len() > MAX_SINGLE_STRING_BYTES {
                         return Err(failure("json_string_limit"));
                     }
-                    n = n.saturating_add(nodes(item, depth + 1)?);
+                    n = n.saturating_add(nodes(item, depth + 1, string_cap)?);
                     if n > MAX_JSON_NODES {
                         return Err(failure("json_node_limit"));
                     }
@@ -104,7 +114,7 @@ pub(super) fn measure(value: &Value, cap: usize) -> Result<Size> {
     }
     Ok(Size {
         bytes: count_encoded_size(value, cap)?,
-        nodes: nodes(value, 0)?,
+        nodes: nodes(value, 0, string_cap)?,
     })
 }
 

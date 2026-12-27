@@ -1864,3 +1864,13 @@ async fn network_media_peer_mysql() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn normal_dialog_media_not_limited_by_compact_or_control_budget() {
+    navigation::lossless_normal_wire(false).await;
+}
+#[tokio::test]
+#[ignore = "explicit local Qwen4 visual endpoint"]
+async fn real_qwen_normal_dialog_media_not_limited_by_compact_or_control_budget() {
+    navigation::lossless_normal_wire(true).await;
+}

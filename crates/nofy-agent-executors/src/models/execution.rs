@@ -556,6 +556,14 @@ impl Session {
         }
     }
 
+    pub(crate) fn ensure_active(&self) -> Result<(), Error> {
+        if self.cancel.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) async fn step(&self, input: Value) -> Result<Value, Error> {
         let (tx, rx) = oneshot::channel();
         self.tx

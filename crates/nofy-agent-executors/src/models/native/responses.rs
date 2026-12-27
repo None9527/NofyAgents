@@ -198,6 +198,7 @@ mod tests {
             native_epoch: true,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_eval_memory_bytes: 128 * 1024 * 1024,

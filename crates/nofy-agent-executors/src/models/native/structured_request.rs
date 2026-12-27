@@ -1,7 +1,7 @@
 //! Native request-message data plane for the Responses and Messages adapters.
 use super::{
     chat_request::{image_url, list, string, tool_parts},
-    value::{canonical_json_string, field, measure, reject},
+    value::{canonical_json_string, field, measure, measure_wire, reject},
 };
 use crate::models::failure;
 use nofy_agent_runtime::Error;
@@ -70,7 +70,13 @@ fn user_parts(
         })
         .collect()
 }
-pub(super) fn render(input: &Value, cap: usize, codec: super::NativeCodec) -> Result<Value> {
+pub(super) fn render(
+    input: &Value,
+    cap: usize,
+    codec: super::NativeCodec,
+    native_wire: bool,
+) -> Result<Value> {
+    let measure = if native_wire { measure_wire } else { measure };
     measure(input, cap)?;
     let mut result = Vec::new();
     let mut remaining = cap.saturating_sub(2);
@@ -195,6 +201,7 @@ pub(crate) fn apply_messages(
     projected: Vec<Value>,
     settings: &Value,
     cap: usize,
+    native_wire: bool,
 ) -> Result<()> {
     let body_map = body
         .as_object_mut()
@@ -286,7 +293,11 @@ pub(crate) fn apply_messages(
         body_map.insert("system".into(), Value::Array(system));
     }
     body_map.insert("messages".into(), Value::Array(messages));
-    measure(body, cap)?;
+    if native_wire {
+        measure_wire(body, cap)?;
+    } else {
+        measure(body, cap)?;
+    }
     Ok(())
 }
 
@@ -318,6 +329,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: native,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_eval_memory_bytes: 128 * 1024 * 1024,
@@ -384,7 +396,7 @@ mod tests {
                 projected.extend(suffix.as_array().unwrap().iter().cloned());
                 let mut body = field(&initial, "body").clone();
                 if codec == NativeCodec::MessagesV2 {
-                    apply_messages(&mut body, projected, &settings, cap).unwrap();
+                    apply_messages(&mut body, projected, &settings, cap, false).unwrap();
                 } else {
                     body.as_object_mut()
                         .unwrap()

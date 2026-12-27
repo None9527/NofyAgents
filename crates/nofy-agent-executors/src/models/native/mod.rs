@@ -30,8 +30,18 @@ impl NativeCodec {
         cap: usize,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
-            Self::ChatCompletionsV1 => chat_request::render(input, cap),
-            other => structured_request::render(input, cap, other),
+            Self::ChatCompletionsV1 => chat_request::render(input, cap, false),
+            other => structured_request::render(input, cap, other, false),
+        }
+    }
+    pub(crate) fn render_wire(
+        self,
+        input: &serde_json::Value,
+        cap: usize,
+    ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
+        match self {
+            Self::ChatCompletionsV1 => chat_request::render(input, cap, true),
+            other => structured_request::render(input, cap, other, true),
         }
     }
     pub(crate) fn validates_control(self, source: &str) -> bool {
@@ -94,6 +104,38 @@ impl NativeStream {
             Self::Chat(s) => s.into_state(),
             Self::Responses(s) => s.into_state(),
             Self::Messages(s) => s.into_state(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire_input_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_request_media_strings_are_not_script_scalars() {
+        let base64 = "A".repeat(5 * 1024 * 1024);
+        let image = format!("data:image/png;base64,{base64}");
+        let input = json!({"phase":"request_messages","messages":[
+            {"role":"user_parts","content":[{"type":"image","url":image}]}
+        ]});
+        for codec in [
+            NativeCodec::ChatCompletionsV1,
+            NativeCodec::ResponsesV1,
+            NativeCodec::MessagesV1,
+            NativeCodec::MessagesV2,
+        ] {
+            assert!(
+                codec.render(&input, usize::MAX).is_err(),
+                "legacy control scalar remains bounded: {codec:?}"
+            );
+            let result = codec.render_wire(&input, usize::MAX).unwrap();
+            assert!(serde_json::to_string(&result).unwrap().contains(&base64));
+            assert!(
+                codec.render_wire(&input, 4 * 1024 * 1024).is_err(),
+                "explicit real transport ceiling is retained"
+            );
         }
     }
 }

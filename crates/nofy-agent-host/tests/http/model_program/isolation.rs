@@ -17,6 +17,7 @@ fn program(source: impl Into<String>) -> Arc<Protocol> {
         native_epoch: false,
         request_message_projection: false,
         media_navigation: false,
+        native_wire_input: false,
         stream_retained_keys: vec![],
         limits: ProtocolLimits {
             max_operations: 100_000_000,

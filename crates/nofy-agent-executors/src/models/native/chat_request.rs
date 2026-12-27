@@ -1,4 +1,4 @@
-use super::value::{canonical_json_string, field, measure, reject};
+use super::value::{canonical_json_string, field, measure, measure_wire, reject};
 use crate::models::failure;
 use nofy_agent_runtime::Error;
 use serde_json::{Value, json};
@@ -111,7 +111,8 @@ pub(crate) fn history(input: &Value) -> Result<Value> {
         |message| field(message, "role").as_str() != Some("opaque") || opaque_valid(message),
     )))
 }
-pub(crate) fn render(input: &Value, cap: usize) -> Result<Value> {
+pub(crate) fn render(input: &Value, cap: usize, native_wire: bool) -> Result<Value> {
+    let measure = if native_wire { measure_wire } else { measure };
     measure(input, cap)?;
     let mut result = Vec::new();
     let mut remaining = cap.saturating_sub(2);

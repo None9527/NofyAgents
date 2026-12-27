@@ -52,6 +52,9 @@ pub struct Limits {
     pub max_requests: u64,
     pub max_frames: u64,
     pub max_input_bytes: usize,
+    /// Optional real transport capacity, independent of the script control input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wire_input_bytes: Option<usize>,
     pub max_state_bytes: usize,
     pub max_frame_bytes: usize,
     pub max_response_bytes: usize,
@@ -71,6 +74,7 @@ impl Default for Limits {
             max_requests: 1,
             max_frames: 65536,
             max_input_bytes: 4 * 1024 * 1024,
+            max_wire_input_bytes: None,
             max_state_bytes: 4 * 1024 * 1024,
             max_frame_bytes: 1024 * 1024,
             max_response_bytes: 64 * 1024 * 1024,
@@ -100,6 +104,7 @@ impl Limits {
             ]
             .iter()
             .any(|v| !(256..=16 * 1024 * 1024).contains(v))
+            || self.max_wire_input_bytes.is_some_and(|v| v < 256)
             || !(256..=256 * 1024 * 1024).contains(&self.max_response_bytes)
             || !(1..=100000000).contains(&self.max_operations)
             || !(1..=10000000).contains(&self.max_step_operations)
@@ -128,6 +133,10 @@ pub struct Protocol {
     /// native stateless route sends an explicitly marked mixed projection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub media_navigation: bool,
+    /// Opt-in native request data plane. No implicit script-byte ceiling is
+    /// applied to normal model media; only explicitly declared transport limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_wire_input: bool,
     /// Explicit protocol-owned immutable fields, invisible during SSE event
     /// reduction and restored exactly once at finish. Empty preserves legacy
     /// semantics and source identity.
@@ -351,6 +360,13 @@ fn engine_with_resident(
 }
 
 impl Protocol {
+    pub(crate) fn wire_input_cap(&self) -> usize {
+        if self.native_wire_input {
+            self.limits.max_wire_input_bytes.unwrap_or(usize::MAX)
+        } else {
+            self.limits.max_input_bytes
+        }
+    }
     #[cfg(test)]
     fn pure(&self, input: Value) -> Result<Value, Error> {
         let ast = self.compile()?;
@@ -370,6 +386,14 @@ impl Protocol {
     }
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.limits.validate()?;
+        if (self.native_wire_input
+            && (self.native_codec.is_none() || !self.request_message_projection))
+            || (!self.native_wire_input && self.limits.max_wire_input_bytes.is_some())
+        {
+            return Err(invalid(
+                "explicit native wire limits require ordered native request input",
+            ));
+        }
         if self.media_navigation
             && (self.native_codec.is_none() || !self.request_message_projection)
         {
@@ -957,6 +981,7 @@ mod tests {
             native_epoch: true,
             request_message_projection: budget > MAX_EVAL_MEMORY_BYTES,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_requests: 8,
@@ -1108,6 +1133,7 @@ mod tests {
                 native_epoch: false,
                 request_message_projection: false,
                 media_navigation: false,
+                native_wire_input: false,
                 stream_retained_keys: vec!["request".into()],
                 limits: Default::default(),
             }))
@@ -1158,6 +1184,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec!["request".into()],
             limits: Limits {
                 max_state_bytes: 1024,
@@ -1201,6 +1228,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1231,6 +1259,7 @@ mod tests {
                 native_epoch: false,
                 request_message_projection: false,
                 media_navigation: false,
+                native_wire_input: false,
                 stream_retained_keys: vec![],
                 limits: Default::default(),
             };
@@ -1246,6 +1275,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1263,6 +1293,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 200,
@@ -1302,6 +1333,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec![],
             limits: Default::default(),
         };
@@ -1337,6 +1369,7 @@ mod tests {
             native_epoch: false,
             request_message_projection: false,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec![],
             limits: Limits {
                 max_operations: 100_000_000,
@@ -1391,6 +1424,7 @@ mod tests {
                 native_epoch: false,
                 request_message_projection: false,
                 media_navigation: false,
+                native_wire_input: false,
                 stream_retained_keys: vec![],
                 limits: Limits {
                     max_state_bytes: 16 * 1024 * 1024,

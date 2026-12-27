@@ -186,7 +186,7 @@ impl ProgrammedModel {
         MediaProjection::plan(
             request,
             self.image_input(),
-            self.program.limits.max_input_bytes,
+            self.program.wire_input_cap(),
             |reference| {
                 nofy_agent_runtime::media::validate_original_model_media(context, reference)
             },
@@ -234,7 +234,7 @@ impl ProgrammedModel {
                 .await?,
         )
         .map_err(|_| failure("request_contract"))?;
-        let cap = self.program.limits.max_input_bytes;
+        let cap = self.program.wire_input_cap();
         let plan = plan.fit_wire(cap, |shell| {
             if context.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -263,7 +263,7 @@ impl ProgrammedModel {
                         let bytes = nofy_agent_runtime::media::read_original_model_media(
                             context,
                             reference,
-                            Some(self.program.limits.max_input_bytes as u64),
+                            Some(self.program.wire_input_cap() as u64),
                         )
                         .await?;
                         let mime = reference.declared_mime().to_ascii_lowercase();
@@ -282,7 +282,7 @@ impl ProgrammedModel {
                         let bytes = nofy_agent_runtime::media::read_original_model_media(
                             context,
                             &reference,
-                            Some(self.program.limits.max_input_bytes as u64),
+                            Some(self.program.wire_input_cap() as u64),
                         )
                         .await?;
                         *block = serde_json::json!({"type":"image","mime_type":reference.declared_mime().to_ascii_lowercase(),"data":STANDARD.encode(bytes)});
@@ -384,7 +384,7 @@ impl Model for ProgrammedModel {
                 .saturating_add(reference.declared_mime().len() as u64)
                 .saturating_add(13);
         }
-        if encoded > self.program.limits.max_input_bytes as u64 {
+        if encoded > self.program.wire_input_cap() as u64 {
             return Err(Error::Composition(
                 "original images exceed selected route wire capacity".into(),
             ));
@@ -493,7 +493,7 @@ impl Model for ProgrammedModel {
                 .ok_or_else(|| failure("json_byte_limit"))?;
             let delivery = plan.delivery();
             let materialized = plan
-                .materialize(context, self.program.limits.max_input_bytes)
+                .materialize(context, self.program.wire_input_cap())
                 .await?;
             (materialized, Some(delivery), admission)
         } else {
@@ -509,7 +509,7 @@ impl Model for ProgrammedModel {
                 .await?;
             if nofy_agent_runtime::media::has_media_references(&request) {
                 let projected = self.materialize_original_images(request, context).await?;
-                encoded(&projected, self.program.limits.max_input_bytes)?;
+                encoded(&projected, self.program.wire_input_cap())?;
                 (projected, None, admission)
             } else {
                 (request, None, admission)
@@ -671,19 +671,29 @@ async fn project_message_batches<T: serde::Serialize>(
     let mut projected = Vec::new();
     let mut bytes = 2usize;
     for chunk in messages.chunks(32) {
-        let output = session
-            .step(json!({"phase":"request_messages","messages":chunk}))
-            .await?;
+        let input = json!({"phase":"request_messages","messages":chunk});
+        let output = if program.native_wire_input {
+            session.ensure_active()?;
+            let codec = program
+                .native_codec
+                .ok_or_else(|| failure("request_message_projection_contract"))?;
+            let cap = program.wire_input_cap();
+            let result = tokio::task::spawn_blocking(move || codec.render_wire(&input, cap))
+                .await
+                .map_err(|_| failure("native_request_render_failed"))??;
+            session.ensure_active()?;
+            result
+        } else {
+            session.step(input).await?
+        };
         let Value::Array(mut batch) = output else {
             return Err(failure("request_message_projection_contract"));
         };
-        let size = crate::models::count_encoded_size(&batch, program.limits.max_input_bytes)?;
+        let size = crate::models::count_encoded_size(&batch, program.wire_input_cap())?;
         bytes = bytes
             .saturating_add(size.saturating_sub(2))
             .saturating_add(usize::from(!projected.is_empty() && !batch.is_empty()));
-        if bytes > program.limits.max_input_bytes
-            || projected.len().saturating_add(batch.len()) > 16384
-        {
+        if bytes > program.wire_input_cap() || projected.len().saturating_add(batch.len()) > 16384 {
             return Err(failure("request_message_projection_limit"));
         }
         projected.append(&mut batch);
@@ -714,7 +724,13 @@ fn apply_projected_messages(
         program.native_codec,
         Some(NativeCodec::MessagesV1 | NativeCodec::MessagesV2)
     ) {
-        crate::models::native::structured_request::apply_messages(body, projected, settings, cap)?;
+        crate::models::native::structured_request::apply_messages(
+            body,
+            projected,
+            settings,
+            cap,
+            program.native_wire_input,
+        )?;
     } else {
         body.as_object_mut()
             .ok_or_else(|| failure("request_message_projection_contract"))?
@@ -740,7 +756,12 @@ fn preview_wire_size(
         .ok_or_else(|| failure("request_message_projection_contract"))?;
     let mut projected = Vec::new();
     let mut push = |input| -> Result<(), Error> {
-        let Value::Array(mut rendered) = codec.render(&input, usize::MAX)? else {
+        let rendered = if program.native_wire_input {
+            codec.render_wire(&input, usize::MAX)?
+        } else {
+            codec.render(&input, usize::MAX)?
+        };
+        let Value::Array(mut rendered) = rendered else {
             return Err(failure("request_message_projection_contract"));
         };
         projected.append(&mut rendered);
@@ -819,14 +840,14 @@ async fn execute(
                     .get("request")
                     .and_then(|r| r.get("settings"))
                     .unwrap_or(&Value::Null),
-                program.limits.max_input_bytes,
+                program.wire_input_cap(),
             )?;
         } else if program.request_message_projection {
             return Err(failure("request_message_projection_contract"));
         }
         count_encoded(&exchange.state, program.limits.max_state_bytes)?;
         let endpoint = connection.endpoint(&exchange.path)?;
-        let body = encoded(&exchange.body, program.limits.max_input_bytes)?;
+        let body = encoded(&exchange.body, program.wire_input_cap())?;
         // Scope is the original logical credential authority and exact route,
         // not the API key itself. Do not infer provider account equivalence
         // from a credential reference when credentials have been rotated.
@@ -1226,6 +1247,7 @@ mod media_wire_tests {
                 native_epoch: false,
                 request_message_projection: true,
                 media_navigation: true,
+                native_wire_input: false,
                 stream_retained_keys: vec![],
                 limits: Default::default(),
             };

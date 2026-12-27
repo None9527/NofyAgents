@@ -245,6 +245,7 @@ mod tests {
             native_epoch: true,
             request_message_projection: true,
             media_navigation: false,
+            native_wire_input: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
             limits: Limits {
                 max_requests: 8,
