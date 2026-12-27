@@ -133,8 +133,9 @@ pub struct Protocol {
     /// native stateless route sends an explicitly marked mixed projection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub media_navigation: bool,
-    /// Opt-in native request data plane. No implicit script-byte ceiling is
-    /// applied to normal model media; only explicitly declared transport limits.
+    /// Compatibility marker retained for frozen protocol identity. Ordered
+    /// native request input is always a separate data plane, even when an
+    /// older declaration omits this marker or sets it to false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_wire_input: bool,
     /// Explicit protocol-owned immutable fields, invisible during SSE event
@@ -360,8 +361,14 @@ fn engine_with_resident(
 }
 
 impl Protocol {
+    /// Native ordered codecs are lossless data-plane renderers by contract.
+    /// A control evaluator limit cannot become their implicit wire size.
+    pub(crate) fn uses_native_wire_input(&self) -> bool {
+        self.native_codec.is_some() && self.request_message_projection
+    }
+
     pub(crate) fn wire_input_cap(&self) -> usize {
-        if self.native_wire_input {
+        if self.uses_native_wire_input() {
             self.limits.max_wire_input_bytes.unwrap_or(usize::MAX)
         } else {
             self.limits.max_input_bytes
@@ -386,9 +393,8 @@ impl Protocol {
     }
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.limits.validate()?;
-        if (self.native_wire_input
-            && (self.native_codec.is_none() || !self.request_message_projection))
-            || (!self.native_wire_input && self.limits.max_wire_input_bytes.is_some())
+        if (self.native_wire_input || self.limits.max_wire_input_bytes.is_some())
+            && !self.uses_native_wire_input()
         {
             return Err(invalid(
                 "explicit native wire limits require ordered native request input",
@@ -968,6 +974,43 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};
+
+    #[test]
+    fn native_ordered_wire_capacity_is_not_a_script_or_opt_in_setting() {
+        use crate::models::native::NativeCodec;
+        let mut protocol = Protocol {
+            source: String::new(),
+            native_codec: None,
+            capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: true,
+            media_navigation: true,
+            native_wire_input: false,
+            stream_retained_keys: Vec::new(),
+            limits: Limits {
+                max_input_bytes: 1024 * 1024,
+                ..Default::default()
+            },
+        };
+        assert_eq!(protocol.wire_input_cap(), 1024 * 1024);
+        for codec in [
+            NativeCodec::ChatCompletionsV1,
+            NativeCodec::ResponsesV1,
+            NativeCodec::MessagesV1,
+            NativeCodec::MessagesV2,
+        ] {
+            protocol.native_codec = Some(codec);
+            protocol.native_wire_input = false;
+            protocol.limits.max_wire_input_bytes = None;
+            assert!(protocol.uses_native_wire_input());
+            assert_eq!(protocol.wire_input_cap(), usize::MAX);
+            protocol.native_wire_input = true;
+            assert_eq!(protocol.wire_input_cap(), usize::MAX);
+            protocol.native_wire_input = false;
+            protocol.limits.max_wire_input_bytes = Some(2 * 1024 * 1024);
+            assert_eq!(protocol.wire_input_cap(), 2 * 1024 * 1024);
+        }
+    }
 
     #[test]
     fn chat_request_uses_bounded_input_scaled_protocol_memory_and_preserves_wire() {

@@ -923,9 +923,11 @@ streaming and storage representations must preserve the exact source bytes.
 Native protocol versions may declare a genuine transport capability or
 limit; a route that cannot receive an original exposes a navigable reference
 and reason instead of silently discarding pixels. The Agent may deliberately
-choose a derived view or another capable route. Legacy frozen packages retain
-their original contract. A physical provider failure remains an observable
-failure, not a synthetic success.
+choose a derived view or another capable route. Frozen declarations retain
+their source/config identity; the native request renderer must never
+reintroduce a control-plane byte ceiling (see the mandatory boundary
+below). A physical provider failure remains an observable failure,
+not a synthetic success.
 
 Compact is a different request purpose: construct the summary from textual
 history, observations, provenance and media descriptors, without copying
@@ -937,8 +939,8 @@ Native Host regression with local Qwen4-35B-A3B: two 1536x1024 PNG originals
 (3,237,828 and 3,237,875 bytes) passed byte-for-byte and in order to one real
 model request even with a 1 MiB script input budget. The model identified both
 colors correctly. Native codec regression covers Chat Completions, Responses,
-and both Messages codec versions; legacy and explicitly declared wire limits
-remain effective. Runtime Compact scope tests preserve metadata-only
+and both Messages codec versions; custom evaluator constraints and explicitly
+declared transport limits remain effective in their own domains. Runtime Compact scope tests preserve metadata-only
 projection and exact original recall, including historical branch scope.
 
 V3 native peer acceptance also passed the full local Qwen4 Agent loop:
@@ -949,3 +951,27 @@ a branch cut before acceptance delivered no image and the real model
 answered "No image". The full run including both branch calls took
 65.25 seconds. The test watchdog bounds the fixture only, not inference.
 The final Host media regression suite passed 16/16 local active cases.
+
+### Normal native input cannot opt back into script limits
+
+The versioned compatibility marker native_wire_input is retained only
+so already-published declarations continue to deserialize and retain
+their original identities. It is not a runtime switch: every exact
+native codec with ordered request projection now necessarily renders
+on the native data plane. An older declaration that omits the marker
+or sets it false cannot silently revive the control-plane byte cap.
+Only max_wire_input_bytes, when explicitly declared as actual transport
+capacity, can limit that native wire. Custom non-native evaluators keep
+their own execution constraints; they are not native media adapters.
+
+The missing-marker regression reproduced a real failure: the mocked
+upstream received zero original images for the same two 1536x1024
+originals despite a capable route. After making the native boundary
+mandatory, both navigation-enabled and strict ordinary-dialogue
+routes delivered the two exact images (6,475,703 raw bytes in order)
+and correctly identified both colors with the local real Qwen4 model,
+one physical request per case. The 1 MiB control guard here is
+deliberately a test fixture to prove independence, not a media limit.
+The separate incompatible-route fixture declares a genuine simulated
+provider cap explicitly; the 1 MiB integrity chunk is merely the unit
+of streaming verification, never a maximum original size.

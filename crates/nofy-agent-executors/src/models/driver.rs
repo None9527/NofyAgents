@@ -672,7 +672,7 @@ async fn project_message_batches<T: serde::Serialize>(
     let mut bytes = 2usize;
     for chunk in messages.chunks(32) {
         let input = json!({"phase":"request_messages","messages":chunk});
-        let output = if program.native_wire_input {
+        let output = if program.uses_native_wire_input() {
             session.ensure_active()?;
             let codec = program
                 .native_codec
@@ -729,7 +729,7 @@ fn apply_projected_messages(
             projected,
             settings,
             cap,
-            program.native_wire_input,
+            program.uses_native_wire_input(),
         )?;
     } else {
         body.as_object_mut()
@@ -756,7 +756,7 @@ fn preview_wire_size(
         .ok_or_else(|| failure("request_message_projection_contract"))?;
     let mut projected = Vec::new();
     let mut push = |input| -> Result<(), Error> {
-        let rendered = if program.native_wire_input {
+        let rendered = if program.uses_native_wire_input() {
             codec.render_wire(&input, usize::MAX)?
         } else {
             codec.render(&input, usize::MAX)?

@@ -7,7 +7,7 @@ use nofy_agent_runtime::Message;
 
 const WIDTH: u32 = 1536;
 const HEIGHT: u32 = 1024;
-const WIRE_LIMIT: usize = 1024 * 1024;
+const DECLARED_PROVIDER_TEST_CAP: usize = 2 * 1024 * 1024;
 
 fn large_image() -> (RgbImage, Vec<u8>) {
     let mut noise = 0x7f4a7c15u32;
@@ -106,7 +106,7 @@ fn answer(text: &str) -> Value {
 
 pub(super) async fn contract(live: bool, network: Option<&str>) {
     let (pixels, image) = large_image();
-    assert!(image.len().div_ceil(3) * 4 > WIRE_LIMIT);
+    assert!(image.len().div_ceil(3) * 4 > DECLARED_PROVIDER_TEST_CAP);
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let db_path = Arc::new(Mutex::new(None::<std::path::PathBuf>));
     let read_counts = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -184,7 +184,8 @@ pub(super) async fn contract(live: bool, network: Option<&str>) {
     );
     doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(true);
-    doc["modules"][3]["config"]["limits"]["max_input_bytes"] = json!(WIRE_LIMIT);
+    doc["modules"][3]["config"]["limits"]["max_wire_input_bytes"] =
+        json!(DECLARED_PROVIDER_TEST_CAP);
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":512});
     doc["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"view","version":"1"},"factory":"tool.media_image_region","config":{"geometry":true}}));
@@ -728,7 +729,7 @@ pub(super) async fn mailbox_contract() {
 
 /// Normal conversation must carry the full original image bytes irrespective
 /// of the pure control evaluator's much smaller JSON resource guard.
-pub(super) async fn lossless_normal_wire(live: bool) {
+pub(super) async fn lossless_normal_wire(live: bool, navigation: bool) {
     let (mut pixels, first) = large_image();
     for y in 0..HEIGHT {
         for x in WIDTH / 2..WIDTH {
@@ -783,8 +784,14 @@ pub(super) async fn lossless_normal_wire(live: bool) {
         "Observe both supplied original images. Report the solid color on the right half of the FIRST image, then that of the SECOND image, in order. Reply only two color words separated by a comma."
     );
     doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
-    doc["modules"][3]["config"]["media_navigation"] = json!(true);
-    doc["modules"][3]["config"]["native_wire_input"] = json!(true);
+    doc["modules"][3]["config"]["media_navigation"] = json!(navigation);
+    // Deliberately exercise a small script limit without the legacy opt-in.
+    // No transport capacity is declared for this ordinary conversation.
+    assert!(
+        doc["modules"][3]["config"]
+            .get("native_wire_input")
+            .is_none()
+    );
     doc["modules"][3]["config"]["limits"]["max_input_bytes"] = json!(1024 * 1024);
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
@@ -829,9 +836,15 @@ pub(super) async fn lossless_normal_wire(live: bool) {
     {
         let rows = captured.lock().unwrap();
         assert_eq!(rows.len(), 1);
+        let actual = view::wire_images(rows.first().unwrap());
         assert_eq!(
-            view::wire_images(rows.first().unwrap()),
-            vec![first.clone(), second.clone()]
+            actual.len(),
+            2,
+            "normal provider must receive both originals"
+        );
+        assert!(
+            actual.first() == Some(&first) && actual.get(1) == Some(&second),
+            "normal provider images must be byte-exact and ordered"
         );
         assert!(!rows.first().unwrap().to_string().contains("NOT observed"));
     }
@@ -847,11 +860,13 @@ pub(super) async fn lossless_normal_wire(live: bool) {
         .await
         .unwrap()
         .unwrap();
-    let deliver = cp.state.completion_info.provider["_model_runtime"]["media_delivery"]
-        .as_array()
-        .unwrap();
-    assert_eq!(deliver.len(), 2);
-    assert!(deliver.iter().all(|v| v["status"] == "delivered"));
+    if navigation {
+        let deliver = cp.state.completion_info.provider["_model_runtime"]["media_delivery"]
+            .as_array()
+            .unwrap();
+        assert_eq!(deliver.len(), 2);
+        assert!(deliver.iter().all(|v| v["status"] == "delivered"));
+    }
     assert_journal(
         &host,
         "lossless-wire-root",
@@ -860,7 +875,7 @@ pub(super) async fn lossless_normal_wire(live: bool) {
         cp.state.output_tokens,
     );
     eprintln!(
-        "normal original wire: two originals {} + {} bytes, 1 MiB control guard, exact provider input, colors={output}, real={live}",
+        "normal original wire: two originals {} + {} bytes, 1 MiB control guard, exact provider input, colors={output}, real={live}, navigation={navigation}",
         first.len(),
         second.len()
     );
