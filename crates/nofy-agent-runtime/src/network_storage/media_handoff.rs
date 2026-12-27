@@ -183,4 +183,41 @@ impl NetworkRuntimeCore {
         }
         Ok(())
     }
+    pub(super) async fn accepted_peer_media_for(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        address: &crate::mailbox::InputAddress,
+        reference_id: &str,
+    ) -> Result<Option<(PeerMediaRecord, MailDelivery)>, Error> {
+        let hash = crate::system::content_digest(address)?;
+        let stmt = self.query(
+            "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 WHERE recipient_hash=$1 AND reference_id=$2 ORDER BY mail_seq",
+            "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 WHERE recipient_hash=? AND reference_id=? ORDER BY mail_seq",
+        );
+        let ids = sqlx::query(stmt)
+            .bind(hash)
+            .bind(reference_id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        for row in ids {
+            let id: String = row.try_get("offer_id").map_err(db_error)?;
+            let record = self
+                .load_media_handoff(tx, &id)
+                .await?
+                .ok_or_else(|| invalid("peer media receipt missing"))?;
+            if record.recipient != *address || record.reference_id != reference_id {
+                return Err(invalid("peer media recipient index differs"));
+            }
+            if record.acceptance.is_none() {
+                continue;
+            }
+            let delivery = super::mailbox::read_delivery(self, tx, address, &id)
+                .await?
+                .ok_or_else(|| invalid("accepted peer delivery missing"))?;
+            record.verify_delivery(&delivery)?;
+            return Ok(Some((record, delivery)));
+        }
+        Ok(None)
+    }
 }

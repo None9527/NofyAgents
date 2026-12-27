@@ -1415,6 +1415,39 @@ pub(crate) async fn publication_contract<
             .unwrap()
             .is_none()
     );
+    let received_read = super::HistoricalMediaReadRequest::fresh_child(
+        child_address.clone(),
+        reference.clone(),
+        0..1,
+    )
+    .unwrap();
+    let super::MediaReadAdmission::Granted(received_grant) = catalog
+        .hold_context_media(&lease, &received_read)
+        .await
+        .unwrap()
+    else {
+        panic!("accepted peer media must grant an exact read hold");
+    };
+    assert_eq!(received_grant.blob().incarnation(), ticket.incarnation());
+    assert_eq!(received_grant.reference(), &reference);
+    assert!(matches!(
+        catalog
+            .hold_context_media(&lease, &received_read)
+            .await
+            .unwrap(),
+        super::MediaReadAdmission::AlreadyHeld
+    ));
+    catalog.finish_media_read(&received_grant).await.unwrap();
+    let sibling_read =
+        super::HistoricalMediaReadRequest::fresh_child(sibling_address, reference.clone(), 0..1)
+            .unwrap();
+    assert!(
+        catalog
+            .hold_context_media(&lease, &sibling_read)
+            .await
+            .is_err(),
+        "accepted grant cannot leak to sibling"
+    );
     assert_eq!(
         catalog.media_stage(&ticket).await.unwrap().unwrap(),
         reachable

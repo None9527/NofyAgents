@@ -123,6 +123,46 @@ impl NetworkRuntimeCore {
             .read_job(tx, request.reader_run_id(), true)
             .await?
             .ok_or_else(|| invalid("historical reader job missing"))?;
+        let current =
+            request
+                .child_address()
+                .cloned()
+                .unwrap_or_else(|| crate::mailbox::InputAddress {
+                    root_run_id: reader.submission.run_id.clone(),
+                    run_id: reader.submission.run_id.clone(),
+                    thread_id: reader.submission.thread_id.clone(),
+                    agent: reader.submission.snapshot.name().to_string(),
+                });
+        if let Some((record, delivery)) = self
+            .accepted_peer_media_for(tx, &current, request.reference().id())
+            .await?
+        {
+            super::mailbox::verify_active_media_recipient(self, tx, lease, &current).await?;
+            let stage = self.read_media_source(tx, request.reference().id()).await?;
+            let same_root = stage.ticket().origin().root_run_id() == reader.submission.run_id;
+            let source = self
+                .read_job(tx, stage.ticket().origin().root_run_id(), same_root)
+                .await?
+                .ok_or_else(|| invalid("peer media original source job missing"))?;
+            let original = match stage.ticket().origin() {
+                crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                    Some(super::mailbox::media_delivery(self, tx, origin).await?)
+                }
+                _ => None,
+            };
+            return MediaReadGrant::authorize_peer(
+                lease,
+                &reader,
+                &source,
+                &stage,
+                request,
+                crate::media::PeerReadProof {
+                    record: &record,
+                    delivery: &delivery,
+                    original_delivery: original.as_ref(),
+                },
+            );
+        }
         if let Some(address) = request.child_address() {
             super::mailbox::verify_active_media_recipient(self, tx, lease, address).await?;
             let stage = self.read_media_source(tx, request.reference().id()).await?;

@@ -138,6 +138,41 @@ pub(crate) fn verify_context_media_access(
     request.validate()?;
     active_reader(tx, lease, request.reader_run_id())?;
     let reader = source_job(tx, request.reader_run_id())?;
+    let current =
+        request
+            .child_address()
+            .cloned()
+            .unwrap_or_else(|| crate::mailbox::InputAddress {
+                root_run_id: reader.submission.run_id.clone(),
+                run_id: reader.submission.run_id.clone(),
+                thread_id: reader.submission.thread_id.clone(),
+                agent: reader.submission.snapshot.name().to_string(),
+            });
+    if let Some((record, delivery)) =
+        super::media_handoff::accepted_for(tx, &current, request.reference().id())?
+    {
+        crate::mailbox::verify_active_media_recipient(tx, lease, &current)?;
+        let stage = source_stage(tx, request.reference().id())?;
+        let source = source_job(tx, stage.ticket().origin().root_run_id())?;
+        let original = match stage.ticket().origin() {
+            crate::media::MediaSourceOrigin::Mailbox(origin) => {
+                Some(crate::mailbox::media_delivery(tx, origin)?)
+            }
+            _ => None,
+        };
+        return MediaReadGrant::authorize_peer(
+            lease,
+            &reader,
+            &source,
+            &stage,
+            request,
+            crate::media::PeerReadProof {
+                record: &record,
+                delivery: &delivery,
+                original_delivery: original.as_ref(),
+            },
+        );
+    }
     if let Some(address) = request.child_address() {
         crate::mailbox::verify_active_media_recipient(tx, lease, address)?;
         let stage = source_stage(tx, request.reference().id())?;

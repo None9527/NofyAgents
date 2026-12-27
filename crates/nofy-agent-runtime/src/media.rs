@@ -28,6 +28,8 @@ pub use model_input::{
     validate_original_model_media,
 };
 pub use nofy_tool::runtime::{MediaViewProvenance, MediaViewTransform};
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use read::PeerReadProof;
 pub use read::{
     HistoricalMediaReadRequest, JobMediaReadCatalog, MediaRangeObservation, MediaRangeSink,
     MediaReadAdmission, MediaReadGrant, MediaReadRecord, MediaReadRequest, MediaStoreResolver,

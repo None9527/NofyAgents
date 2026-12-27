@@ -169,6 +169,16 @@ struct HistoricalReader {
     job_digest: String,
 }
 
+/// Pin the exact accepted peer relation and the live reader identity. An
+/// acquisition replay cannot transfer a hold to another child or a later run.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerReader {
+    address: crate::mailbox::InputAddress,
+    acceptance_digest: String,
+    job_digest: String,
+}
+
 /// Small immutable durable binding; no chunk manifest or raw content is
 /// duplicated into the hold table. Released identities are tombstones,
 /// preventing a lost release ACK from reviving a read.
@@ -181,6 +191,8 @@ pub struct MediaReadRecord {
     historical_reader: Option<HistoricalReader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_reader: Option<PeerReader>,
     authority: String,
     lease_key: String,
     lease_owner: String,
@@ -217,6 +229,14 @@ impl MediaReadRecord {
                 .is_err())
         {
             return Err(invalid("invalid historical reader identity"));
+        }
+        if let Some(peer) = &self.peer_reader {
+            peer.address.key()?;
+            if !super::canonical_digest(&peer.acceptance_digest)
+                || !super::canonical_digest(&peer.job_digest)
+            {
+                return Err(invalid("invalid peer reader proof"));
+            }
         }
         if !super::canonical_digest(&self.job_digest)
             || match &self.request.origin {
@@ -411,6 +431,7 @@ impl MediaReadGrant {
             job_digest: source.digest.clone(),
             historical_reader,
             source_receipt_digest,
+            peer_reader: None,
             authority: lease.authority().into(),
             lease_key: lease.key().into(),
             lease_owner: lease.owner().into(),
@@ -595,6 +616,104 @@ impl MediaReadGrant {
         )
     }
 
+    /// The native transaction has independently checked the active reader
+    /// address and fetched the immutable accepted peer delivery. The original
+    /// source is still independently verified, even when produced by a child.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn authorize_peer(
+        lease: &Lease,
+        reader: &ProgramJobRecord,
+        source: &ProgramJobRecord,
+        stage: &MediaStage,
+        request: &HistoricalMediaReadRequest,
+        proof: PeerReadProof<'_>,
+    ) -> Result<Self, Error> {
+        use crate::mailbox::{InputAddress, InputStatus};
+        request.validate()?;
+        reader.submission.validate()?;
+        let current = request
+            .child_address()
+            .cloned()
+            .unwrap_or_else(|| InputAddress {
+                root_run_id: reader.submission.run_id.clone(),
+                run_id: reader.submission.run_id.clone(),
+                thread_id: reader.submission.thread_id.clone(),
+                agent: reader.submission.snapshot.name().to_string(),
+            });
+        proof.record.verify_source(stage, proof.delivery)?;
+        if reader.status != JobStatus::Running
+            || reader.submission.run_id != request.reader_run_id
+            || reader.submission.thread_key() != lease.key()
+            || current.thread_id != request.thread_id
+            || proof.record.recipient != current
+            || proof.record.acceptance.is_none()
+            || proof.delivery.status != InputStatus::Delivered
+            || proof.delivery.reason.is_some()
+            || stage.reference()? != *request.reference()
+        {
+            return Err(invalid("peer media has no exact accepted recipient grant"));
+        }
+        let (blob, source_digest) = match stage.ticket().origin() {
+            MediaSourceOrigin::Job(_) => (
+                verify_published_job_source(lease.authority(), source, stage, request.reference())?,
+                None,
+            ),
+            MediaSourceOrigin::Mailbox(origin) => {
+                let delivery = proof
+                    .original_delivery
+                    .ok_or_else(|| invalid("peer original mailbox receipt missing"))?;
+                let child = (origin.address.run_id != origin.address.root_run_id)
+                    .then_some(&origin.address);
+                let (blob, digest) = verify_published_mailbox_source_inner(
+                    lease.authority(),
+                    source,
+                    stage,
+                    delivery,
+                    request.reference(),
+                    child,
+                )?;
+                (blob, Some(digest))
+            }
+            MediaSourceOrigin::Tool(origin) => {
+                let child = (origin.address.run_id != origin.address.root_run_id)
+                    .then_some(&origin.address);
+                let (blob, digest) = verify_published_tool_source_inner(
+                    lease.authority(),
+                    source,
+                    stage,
+                    request.reference(),
+                    child,
+                )?;
+                (blob, Some(digest))
+            }
+        };
+        let mut grant = Self::from_verified_source(
+            lease,
+            source,
+            stage,
+            MediaReadRequest {
+                id: request.id.clone(),
+                origin: stage.ticket().origin().clone(),
+                reference: request.reference.clone(),
+                start: request.start,
+                end: request.end,
+            },
+            (source.submission.run_id != reader.submission.run_id).then(|| HistoricalReader {
+                run_id: reader.submission.run_id.clone(),
+                job_digest: reader.digest.clone(),
+            }),
+            source_digest,
+            blob,
+        )?;
+        grant.record.peer_reader = Some(PeerReader {
+            address: current,
+            acceptance_digest: crate::system::content_digest(proof.record)?,
+            job_digest: reader.digest.clone(),
+        });
+        grant.record.validate()?;
+        Ok(grant)
+    }
+
     pub fn verify_replay(&self, prior: &MediaReadRecord) -> Result<(), Error> {
         prior.validate()?;
         if prior != &self.record || prior.released {
@@ -602,6 +721,13 @@ impl MediaReadGrant {
         }
         Ok(())
     }
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct PeerReadProof<'a> {
+    pub record: &'a super::PeerMediaRecord,
+    pub delivery: &'a crate::mailbox::MailDelivery,
+    pub original_delivery: Option<&'a crate::mailbox::MailDelivery>,
 }
 
 /// Validate the published source independently of the current reader. The

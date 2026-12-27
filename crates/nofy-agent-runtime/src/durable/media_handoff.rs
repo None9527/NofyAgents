@@ -169,6 +169,38 @@ pub(crate) fn confirm(
     Ok(())
 }
 
+/// Find an accepted relation for exactly this active reader. A pending
+/// offer is not a grant and no error from any retrieved receipt is ignored.
+pub(crate) fn accepted_for(
+    tx: &Transaction<'_>,
+    address: &InputAddress,
+    reference_id: &str,
+) -> Result<Option<(PeerMediaRecord, MailDelivery)>, Error> {
+    let hash = crate::system::content_digest(address)?;
+    let mut statement = tx.prepare(
+        "SELECT offer_id FROM agent_runtime_media_handoffs WHERE recipient_hash=?1 AND reference_id=?2 ORDER BY mail_seq"
+    ).map_err(db_error)?;
+    let ids = statement
+        .query_map(params![hash, reference_id], |r| r.get::<_, String>(0))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    for id in ids {
+        let record = load(tx, &id)?.ok_or_else(|| db_error("peer media receipt missing"))?;
+        if record.recipient != *address || record.reference_id != reference_id {
+            return Err(db_error("peer media recipient index differs"));
+        }
+        if record.acceptance.is_none() {
+            continue;
+        }
+        let delivery = crate::mailbox::lookup_delivery(tx, address, &id)?
+            .ok_or_else(|| db_error("accepted peer delivery missing"))?;
+        record.verify_delivery(&delivery)?;
+        return Ok(Some((record, delivery)));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
