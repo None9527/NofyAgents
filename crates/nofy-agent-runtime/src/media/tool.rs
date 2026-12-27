@@ -1,11 +1,14 @@
 //! Original-byte production is a capability of one trusted admitted tool
 //! invocation. Its native checkpoint commit is the publication boundary.
-use super::{
-    MediaByteStream, MediaReference, MediaSourceOrigin, OriginalMediaReader, ToolMediaAcceptance,
-    ToolMediaOrigin,
-};
-use crate::{Checkpoint, Error, Message, RunContext, ToolCall, mailbox::InputAddress};
-use nofy_tool::runtime::{ContentBlock, ToolCallContext, TypedToolOutput};
+use super::{MediaByteStream, MediaReference, OriginalMediaReader, ToolMediaOrigin};
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+use super::{MediaSourceOrigin, ToolMediaAcceptance};
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+use crate::Checkpoint;
+use crate::{Error, Message, RunContext, ToolCall, mailbox::InputAddress};
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+use nofy_tool::runtime::ContentBlock;
+use nofy_tool::runtime::{ToolCallContext, TypedToolOutput};
 use std::sync::Arc;
 
 fn invalid(reason: &str) -> Error {
@@ -70,6 +73,13 @@ pub async fn stage_tool_media(
         .await
 }
 
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct ToolMediaAdmission {
+    pub origin: MediaSourceOrigin,
+    pub reference: MediaReference,
+    pub previously_retained: bool,
+}
+
 /// Only the trusted AgentHost creates this intent. The native Checkpointer
 /// validates the exact previous in-flight checkpoint and paired terminal
 /// result, then publishes the references in the same CAS transaction.
@@ -130,13 +140,7 @@ impl ToolMediaCommit {
         key: &str,
         previous: &Checkpoint,
         next: &Checkpoint,
-    ) -> Result<
-        (
-            Vec<(MediaSourceOrigin, MediaReference)>,
-            ToolMediaAcceptance,
-        ),
-        Error,
-    > {
+    ) -> Result<(Vec<ToolMediaAdmission>, ToolMediaAcceptance), Error> {
         let scope = &self.address;
         let mut context = RunContext::new(scope.thread_id.clone(), scope.run_id.clone());
         context.capabilities.insert(crate::events::RunLineage {
@@ -190,6 +194,24 @@ impl ToolMediaCommit {
         if output.tool_id.as_str() != self.call.name {
             return Err(invalid("terminal tool identity differs"));
         }
+        // A recall tool can legitimately return an already admitted original.
+        // Prove exact prior visibility once; this is not a new publication.
+        let mut retained = std::collections::BTreeMap::new();
+        for message in previous
+            .state
+            .messages
+            .iter()
+            .chain(previous.state.input_progress.capture.values())
+        {
+            for reference in super::message_media_references(message)? {
+                if retained
+                    .insert(reference.id().to_owned(), reference.clone())
+                    .is_some_and(|old| old != reference)
+                {
+                    return Err(invalid("conflicting retained original identities"));
+                }
+            }
+        }
         let mut references = Vec::new();
         for (index, block) in output.model_output.iter().enumerate() {
             if let ContentBlock::Media { reference } = block {
@@ -208,11 +230,20 @@ impl ToolMediaCommit {
                     dispatch_fingerprint: self.fingerprint.clone(),
                     block_index: index as u64,
                 };
-                references.push((MediaSourceOrigin::Tool(origin), reference));
+                let previously_retained = retained.get(reference.id()) == Some(&reference);
+                references.push(ToolMediaAdmission {
+                    origin: MediaSourceOrigin::Tool(origin),
+                    reference,
+                    previously_retained,
+                });
             }
         }
-        references.sort_by(|a, b| a.1.id().cmp(b.1.id()));
-        if references.is_empty() || references.windows(2).any(|p| p[0].1.id() == p[1].1.id()) {
+        references.sort_by(|a, b| a.reference.id().cmp(b.reference.id()));
+        if references.is_empty()
+            || references
+                .windows(2)
+                .any(|p| matches!(p, [a,b] if a.reference.id()==b.reference.id()))
+        {
             return Err(invalid("empty or duplicate terminal original media"));
         }
         Ok((

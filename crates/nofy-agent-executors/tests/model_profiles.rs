@@ -26,6 +26,8 @@ use std::{
 
 enum Wire {
     Json(Value),
+    #[cfg(feature = "rhai")]
+    RecallMedia,
     Sse(Vec<(String, String)>),
     Error(u16, Value),
     Wait(Arc<tokio::sync::Notify>),
@@ -59,6 +61,27 @@ async fn provider(
         .expect("unexpected extra physical model request");
     match wire {
         Wire::Json(value) => Json(value).into_response(),
+        #[cfg(feature = "rhai")]
+        Wire::RecallMedia => {
+            let requests = capture.requests.lock().unwrap();
+            let body = requests.last().unwrap().1.to_string();
+            let digest = body
+                .split("original source ")
+                .skip(1)
+                .find_map(|rest| {
+                    let candidate = rest.get(..64)?;
+                    candidate
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                        .then_some(candidate)
+                })
+                .expect("certified source in working note");
+            let args = json!({"operation":"media","source_digest":digest,"message_offset":0});
+            let mut response = chat("");
+            response["choices"][0]["message"]["tool_calls"] = json!([{"id":"recall-original","type":"function","function":{"name":"context_evidence","arguments":args.to_string()}}]);
+            response["choices"][0]["finish_reason"] = json!("tool_calls");
+            Json(response).into_response()
+        }
         Wire::Error(status, value) => (
             axum::http::StatusCode::from_u16(status).unwrap(),
             Json(value),
@@ -3782,6 +3805,12 @@ async fn real_qwen_compact_original_media_recall() {
 
 #[cfg(feature = "rhai")]
 #[tokio::test]
+async fn deterministic_compaction_recall_reuses_existing_media_source() {
+    media_job_fixture(None, true, false).await;
+}
+
+#[cfg(feature = "rhai")]
+#[tokio::test]
 async fn confirmed_optional_compaction_length_retains_original_without_extra_dispatch() {
     media_job_fixture(None, true, true).await;
 }
@@ -3868,7 +3897,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
         let gate = Arc::new(tokio::sync::Notify::new());
         let server = if compact && live {
             Some(local_vision_proxy().await)
-        } else if compact {
+        } else if compact && expect_discard {
             let mut failed = chat("incomplete synopsis");
             failed["choices"][0]["finish_reason"] = json!("length");
             Some(
@@ -3879,6 +3908,23 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
                 ])
                 .await,
             )
+        } else if compact {
+            #[cfg(feature = "rhai")]
+            {
+                Some(
+                    server(vec![
+                        Wire::Json(chat("red")),
+                        Wire::Json(chat("Image provided; inspect original if needed.")),
+                        Wire::RecallMedia,
+                        Wire::Json(chat("blue")),
+                    ])
+                    .await,
+                )
+            }
+            #[cfg(not(feature = "rhai"))]
+            {
+                unreachable!("compaction fixture requires rhai")
+            }
         } else if live {
             None
         } else {
@@ -4170,6 +4216,13 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
                 contains_image, 1,
                 "one exact original-image after compact decision"
             );
+            if !live && !expect_discard {
+                assert_eq!(
+                    requests.len(),
+                    4,
+                    "one original answer, compact note, recall selection and visual successor"
+                );
+            }
             if expect_discard {
                 assert_eq!(
                     requests.len(),

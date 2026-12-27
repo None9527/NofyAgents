@@ -473,3 +473,22 @@ gate keeps the effect count at one; successor and fork each receive the
 original exactly once; no base64 in durable checkpoint. Separate MCP end-to-end
 fixture verifies native remote image output and retained structuredContent
 without inline base64. Both are independent of the image-input/branch tests.
+
+#### Existing originals returned by a tool
+
+A tool may also relay an existing authorized original, most notably
+`context_evidence(operation=media)`. It does not become a tool-created
+source. The native terminal CAS checks the same prior in-flight identity
+and requires that each relayed reference already occur verbatim in the
+prior committed transcript or accepted raw input capture. Its catalog stage
+must be reachable and already accepted by its original producer. The CAS
+does not mutate the source or mint another publication/receipt for a relay;
+the next native materializer independently checks the original producer and
+active reader lineage. A tool cannot introduce an unrelated reference
+merely by returning a model-facing block. Newly produced references still
+require exact tool operation and output position.
+
+The deterministic compact/retrieve test runs four physical fixture calls
+and exactly one original-image retrieval after the metadata-only summary.
+The same actual local Qwen4 workflow also succeeds, with the original
+attachment still retained in the checkpoint and no inline base64.

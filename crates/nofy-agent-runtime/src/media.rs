@@ -9,12 +9,14 @@ mod read;
 mod stage;
 mod tool;
 pub use local::LocalMediaBlobStore;
+pub(crate) use model_input::OriginalMediaReader;
+#[cfg(feature = "sqlite")]
+pub(crate) use model_input::ResolverHandle;
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use model_input::message_media_references;
 pub(crate) use model_input::{
     OriginalMediaBinding, admit_committed_model_media, bind_child_media, bind_tool_media,
-    message_media_references,
 };
-#[cfg(feature = "sqlite")]
-pub(crate) use model_input::{OriginalMediaReader, ResolverHandle};
 pub use model_input::{
     has_media_references, is_media_block, media_block_reference, model_media_references,
     read_original_model_media, tool_model_blocks, tool_model_blocks_mut,

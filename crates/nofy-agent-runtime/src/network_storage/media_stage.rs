@@ -235,12 +235,18 @@ impl NetworkRuntimeCore {
             return Err(invalid("tool media previous checkpoint identity changed"));
         }
         let (references, proof) = commit.verify(key, &previous, checkpoint)?;
-        for (origin, reference) in references {
+        for admission in references {
+            let origin = admission.origin;
+            let reference = admission.reference;
+            let previously_retained = admission.previously_retained;
             let stage = self.read_media_source(tx, reference.id()).await?;
-            let confirmed =
-                stage
-                    .clone()
-                    .confirm_tool(lease.authority(), &origin, &reference, &proof)?;
+            let confirmed = stage.clone().confirm_tool(
+                lease.authority(),
+                &origin,
+                &reference,
+                &proof,
+                previously_retained,
+            )?;
             if confirmed != stage {
                 self.update_media_stage(tx, &stage, &confirmed).await?;
             }

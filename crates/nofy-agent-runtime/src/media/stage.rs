@@ -541,8 +541,28 @@ impl MediaStage {
         origin: &MediaSourceOrigin,
         reference: &MediaReference,
         proof: &ToolMediaAcceptance,
+        previously_retained: bool,
     ) -> Result<Self, Error> {
         proof.validate()?;
+        if self.ticket.origin() != origin && previously_retained {
+            self.validate_for(&self.ticket)?;
+            if self.ticket.authority() != authority
+                || &self.reference()? != reference
+                || !matches!(self.state, MediaStageState::Reachable { .. })
+                || match self.ticket.origin() {
+                    MediaSourceOrigin::Job(_) => false,
+                    MediaSourceOrigin::Mailbox(_) => self.mailbox_acceptance.is_none(),
+                    MediaSourceOrigin::Tool(_) => self.tool_acceptance.is_none(),
+                }
+            {
+                return Err(conflict(
+                    "retained tool media source is not an accepted original",
+                ));
+            }
+            // No mutation or additional source privilege: the next materializer
+            // independently verifies the original native recipient and lineage.
+            return Ok(self);
+        }
         self = self.publish_source(authority, origin, reference, true)?;
         if self
             .tool_acceptance
@@ -653,7 +673,10 @@ pub(crate) fn mailbox_media_references(
     }
     // Deterministic catalog lock order across concurrent network transactions.
     references.sort_by(|a, b| a.1.id().cmp(b.1.id()));
-    if references.windows(2).any(|p| p[0].1.id() == p[1].1.id()) {
+    if references
+        .windows(2)
+        .any(|p| matches!(p, [a,b] if a.1.id()==b.1.id()))
+    {
         return Err(conflict("duplicate mailbox media reference"));
     }
     Ok(references)

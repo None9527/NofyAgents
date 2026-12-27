@@ -348,7 +348,11 @@ async fn materialize_mcp_originals(
             serde_json::to_value(&descriptor)
                 .map_err(|_| protocol("media descriptor encoding failed"))?,
         );
-        output.model_output[output_index] = ContentBlock::Media {
+        let block = output
+            .model_output
+            .get_mut(output_index)
+            .ok_or_else(|| protocol("MCP image model block missing"))?;
+        *block = ContentBlock::Media {
             reference: descriptor,
         };
     }

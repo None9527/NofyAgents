@@ -78,31 +78,31 @@ pub(crate) fn publish_media_sources(
         .query_row("SELECT nofy_lease_authority()", [], |row| row.get(0))
         .map_err(db_error)?;
     for (origin, reference) in references {
-        let row: Option<(String, String, String)> = tx.query_row(
-            "SELECT incarnation,digest,payload FROM agent_runtime_media_objects WHERE reference_id=?1",
-            [reference.id()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ).optional().map_err(db_error)?;
-        let (incarnation, digest, payload) =
-            row.ok_or_else(|| db_error("media source reservation missing"))?;
-        let original: MediaStage = serde_json::from_str(&payload).map_err(db_error)?;
-        if original.ticket().incarnation().as_str() != incarnation
-            || crate::system::content_digest(&original)? != digest
-        {
-            return Err(db_error("media stage record identity changed"));
-        }
+        let original = crate::durable::media_read::source_stage(tx, reference.id())?;
         let published =
             original
                 .clone()
                 .publish_source(&authority, &origin, reference, allow_publish)?;
-        if published != original {
-            let changed = tx.execute(
-                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
-                params![incarnation, crate::system::content_digest(&published)?, serde_json::to_string(&published).map_err(db_error)?, digest],
-            ).map_err(db_error)?;
-            if changed != 1 {
-                return Err(db_error("media reference publication changed concurrently"));
-            }
-        }
+        update_stage(tx, &original, &published)?;
+    }
+    Ok(())
+}
+
+fn update_stage(tx: &Transaction<'_>, prior: &MediaStage, next: &MediaStage) -> Result<(), Error> {
+    if prior == next {
+        return Ok(());
+    }
+    const UPDATE: &str = "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 \
+        WHERE incarnation=?1 AND digest=?4";
+    let incarnation = prior.ticket().incarnation().as_str();
+    let digest = crate::system::content_digest(next)?;
+    let payload = serde_json::to_string(next).map_err(db_error)?;
+    let previous = crate::system::content_digest(prior)?;
+    let changed = tx
+        .execute(UPDATE, params![incarnation, digest, payload, previous])
+        .map_err(db_error)?;
+    if changed != 1 {
+        return Err(db_error("media stage changed concurrently"));
     }
     Ok(())
 }
@@ -182,22 +182,19 @@ pub(crate) fn publish_tool_media(
         return Err(db_error("tool media previous checkpoint identity changed"));
     }
     let (references, proof) = commit.verify(key, &previous, checkpoint)?;
-    for (origin, reference) in references {
+    for admission in references {
+        let origin = admission.origin;
+        let reference = admission.reference;
+        let previously_retained = admission.previously_retained;
         let stage = crate::durable::media_read::source_stage(tx, reference.id())?;
-        let confirmed =
-            stage
-                .clone()
-                .confirm_tool(lease.authority(), &origin, &reference, &proof)?;
-        if confirmed != stage {
-            let changed=tx.execute(
-                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
-                params![stage.ticket().incarnation().as_str(),crate::system::content_digest(&confirmed)?,
-                    serde_json::to_string(&confirmed).map_err(db_error)?,crate::system::content_digest(&stage)?],
-            ).map_err(db_error)?;
-            if changed != 1 {
-                return Err(db_error("tool media publication changed concurrently"));
-            }
-        }
+        let confirmed = stage.clone().confirm_tool(
+            lease.authority(),
+            &origin,
+            &reference,
+            &proof,
+            previously_retained,
+        )?;
+        update_stage(tx, &stage, &confirmed)?;
     }
     Ok(())
 }
@@ -242,16 +239,7 @@ pub(crate) fn confirm_mailbox_media(
             stage
                 .clone()
                 .confirm_mailbox(&origin, reference, delivery, proof.as_ref())?;
-        if confirmed != stage {
-            let changed = tx.execute(
-                "UPDATE agent_runtime_media_objects SET digest=?2,payload=?3 WHERE incarnation=?1 AND digest=?4",
-                params![stage.ticket().incarnation().as_str(), crate::system::content_digest(&confirmed)?,
-                    serde_json::to_string(&confirmed).map_err(db_error)?, crate::system::content_digest(&stage)?],
-            ).map_err(db_error)?;
-            if changed != 1 {
-                return Err(db_error("mailbox media acceptance changed concurrently"));
-            }
-        }
+        update_stage(tx, &stage, &confirmed)?;
     }
     Ok(())
 }
