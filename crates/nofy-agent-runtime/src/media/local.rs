@@ -30,6 +30,69 @@ impl LocalMediaBlobStore {
             _guard: Arc::new(guard),
         })
     }
+    /// Open a Host-managed store with an independent, durable physical identity.
+    /// The identity travels with the directory during an intentional media
+    /// migration. Neither the Runtime database identity nor its path names it.
+    pub fn open_managed(directory: &Path) -> Result<(Self, String), Error> {
+        let store = Self::open(directory)?;
+        let identity = store.load_or_create_identity()?;
+        Ok((store, identity))
+    }
+
+    fn load_or_create_identity(&self) -> Result<String, Error> {
+        use std::io::{Read, Write};
+
+        let path = self.directory.join("store.identity");
+        let read = || -> io::Result<String> {
+            let mut file =
+                nofy_fs::open_no_follow_nonblocking(std::fs::OpenOptions::new().read(true), &path)?;
+            nofy_fs::private::verify_private_open_file(&file, &path)?;
+            let mut text = String::new();
+            (&mut file).take(37).read_to_string(&mut text)?;
+            Ok(text)
+        };
+        let value = match read() {
+            Ok(value) => value,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A lost marker must not quietly relabel a directory of
+                // existing originals. Another opener may be creating the
+                // marker concurrently, so retry read before refusing it.
+                let mut has_blobs = false;
+                for entry in std::fs::read_dir(&self.directory).map_err(storage)? {
+                    let entry = entry.map_err(storage)?;
+                    if entry.path().extension().is_some_and(|ext| ext == "blob") {
+                        has_blobs = true;
+                        break;
+                    }
+                }
+                if has_blobs {
+                    read().map_err(storage)?
+                } else {
+                    let id = MediaIncarnation::new();
+                    let mut temp =
+                        tempfile::NamedTempFile::new_in(&self.directory).map_err(storage)?;
+                    nofy_fs::private::verify_private_open_file(temp.as_file(), temp.path())
+                        .map_err(storage)?;
+                    temp.write_all(id.as_str().as_bytes()).map_err(storage)?;
+                    temp.as_file().sync_all().map_err(storage)?;
+                    match nofy_fs::durable::persist_new_file(temp, &path) {
+                        Ok(()) => id.as_str().to_owned(),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            read().map_err(storage)?
+                        }
+                        Err(error) => return Err(storage(error)),
+                    }
+                }
+            }
+            Err(error) => return Err(storage(error)),
+        };
+        let identity = MediaIncarnation::parse(value)?;
+        // Also flush a concurrent winner's directory entry if it has not
+        // yet acknowledged its own sync.
+        nofy_fs::durable::sync_directory(&self.directory).map_err(storage)?;
+        Ok(format!("local-media/v1:{}", identity.as_str()))
+    }
+
     fn path(&self, blob: &MediaBlob) -> Result<PathBuf, Error> {
         blob.validate()?;
         self.incarnation_path(blob.incarnation())
@@ -214,6 +277,44 @@ mod tests {
         let chunks: Vec<Vec<u8>> = store.read_range(blob, range).await?.try_collect().await?;
         Ok(chunks.into_iter().flatten().collect())
     }
+    #[tokio::test]
+    async fn managed_identity_is_durable_distinct_and_never_relabels_existing_blobs() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("media");
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| LocalMediaBlobStore::open_managed(&path).unwrap());
+            let b = scope.spawn(|| LocalMediaBlobStore::open_managed(&path).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(a.1, b.1);
+        let other = LocalMediaBlobStore::open_managed(&root.path().join("other")).unwrap();
+        assert_ne!(a.1, other.1);
+        let blob =
+            a.0.ingest(
+                &MediaIncarnation::new(),
+                source(vec![b"original".to_vec()]),
+                None,
+            )
+            .await
+            .unwrap();
+        let identity = a.1;
+        drop(a.0);
+        drop(b);
+        let (reopened, observed) = LocalMediaBlobStore::open_managed(&path).unwrap();
+        assert_eq!(observed, identity);
+        assert_eq!(
+            collect(&reopened, &blob, 0..blob.byte_len()).await.unwrap(),
+            b"original"
+        );
+        drop(reopened);
+        let marker = path.join("store.identity");
+        std::fs::write(&marker, b"incorrect").unwrap();
+        assert!(LocalMediaBlobStore::open_managed(&path).is_err());
+        std::fs::remove_file(&marker).unwrap();
+        assert!(LocalMediaBlobStore::open_managed(&path).is_err());
+        assert!(!marker.exists());
+    }
+
     #[tokio::test]
     async fn streaming_ranges_reopen_and_corruption_detection() {
         let temp = tempfile::tempdir().unwrap();

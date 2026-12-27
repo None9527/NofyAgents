@@ -249,3 +249,46 @@ implicit second main agent. This is a positive real-model smoke test, not
 a broad visual intelligence benchmark. Further work includes mixed media
 and long-running tasks, exact selected views/ranges and explicit branch
 lineage, provider-compatible caching, and fully proven reachability/GC.
+
+### Managed Host ingress (initial job-owned originals)
+
+The ordinary Host now provides a native streaming producer without a custom
+test resolver. Trusted in-process SDK callers choose the prospective run and
+thread identities and original attachment index, then stage the byte stream.
+The Host reserves a fresh writer/incarnation in the same Runtime authority
+before reading any input, writes and verifies the original through the local
+blob store, and returns the typed descriptor. The descriptor becomes reachable
+only when the matching job submission is accepted in its existing atomic
+transaction. The producer does not receive the write ticket or physical path.
+The caller may supply a deployment-specific byte cap; the default does not
+tie physical evidence size to model-window or compact limits.
+
+The managed local directory has a private, bounded, atomic identity marker
+independent of the database name, placement or network authority. Reopening
+reuses its identity; unrelated directories receive distinct identities. An
+invalid marker or a missing marker beside existing originals fails closed.
+The default resolver can resolve only that identity. A custom resolver overrides
+the default and intentionally disables this producer, so no bytes are staged
+into an inaccessible local store.
+
+The execution/history guard covers staging and the canonical Runtime owns the
+reservation and verification. A dropped future or uncertain I/O/verification
+result is not proof that a writer is gone: the reserved object stays pinned,
+with no elapsed-time deletion or automatic publish. Failed or lost stage calls
+may leave unreachable reservations. This is deliberately not an idempotent
+remote upload API; future transport retries need an exact operation identity
+and reconciliation contract. Physical GC, cross-Host transfer of referenced
+bytes and branch lineage remain separate work. A database snapshot alone is
+not a self-contained copy of the media store.
+
+The managed Host contract has been exercised with both an exact-wire local
+HTTP fixture and the real WSL RTX 5090 Qwen4-35B-A3B visual endpoint. It stages
+the image in chunks, rejects a different run/thread and a different attachment
+position without creating a job, admits the correct session, reopens the
+ordinary Host before the first turn, then reopens again for a text-only second
+turn. The model correctly identifies Red and Blue from the two sides of one
+original in two physical requests (2.68 seconds in the live smoke test).
+Captured wires each contain the exact original once; the checkpoint retains
+only the reference. The default-store identity, distinct directory identities,
+missing/corrupt marker refusal, custom-resolver refusal without polling the
+stream, and explicit ingest-cap failure are independently tested.

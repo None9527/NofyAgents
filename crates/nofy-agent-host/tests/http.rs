@@ -56,6 +56,8 @@ mod input_receipts;
 mod lifecycle;
 #[path = "http/mcp.rs"]
 mod mcp;
+#[path = "http/media_ingress.rs"]
+mod media_ingress;
 #[path = "http/model_program.rs"]
 mod model_program;
 #[path = "http/model_reconciliation.rs"]

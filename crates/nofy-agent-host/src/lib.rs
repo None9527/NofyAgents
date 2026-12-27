@@ -7,6 +7,7 @@ pub mod auth;
 pub mod credentials;
 pub mod extension;
 pub mod loader;
+mod media_ingress;
 pub mod native;
 pub mod retained_admin;
 mod runtime_backend;
@@ -319,9 +320,23 @@ impl KernelHostBuilder {
         let control = ControlPlane::new(Arc::new(catalog), registry.clone());
         let mut supervisor =
             RunSupervisor::new(runtime.clone()).with_session_registry(registry.clone());
-        if let Some(resolver) = self.media_resolver {
-            supervisor = supervisor.with_media_store_resolver(resolver);
-        }
+        let media_ingress = match self.media_resolver {
+            Some(resolver) => {
+                supervisor = supervisor.with_media_store_resolver(resolver);
+                None
+            }
+            None => {
+                let directory = loader.private_root.join("media");
+                let managed = tokio::task::spawn_blocking(move || {
+                    media_ingress::ManagedMediaIngress::open(&directory)
+                })
+                .await
+                .map_err(|e| HostError::Unavailable(e.to_string()))??;
+                let managed = Arc::new(managed);
+                supervisor = supervisor.with_media_store_resolver(managed.clone());
+                Some(managed)
+            }
+        };
         let supervisor = Arc::new(supervisor);
         let registry = Arc::new(registry);
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -332,6 +347,7 @@ impl KernelHostBuilder {
             _state_guard: Arc::new(state_guard),
             control,
             supervisor,
+            media_ingress,
             runtime,
             backend,
             registry,
@@ -379,6 +395,7 @@ pub struct KernelHost {
     pub(crate) control: ControlPlane,
     pub(crate) backend: RuntimeBackend,
     pub(crate) supervisor: Arc<RunSupervisor<RuntimeHandle>>,
+    media_ingress: Option<Arc<media_ingress::ManagedMediaIngress>>,
     pub(crate) runtime: RuntimeHandle,
     // Bootstrap metadata is immutable; request/worker clones share its schemas.
     pub(crate) registry: Arc<ModuleRegistry>,
