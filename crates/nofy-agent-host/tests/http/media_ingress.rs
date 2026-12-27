@@ -532,7 +532,7 @@ async fn mailbox_media_steer_live_native_request() {
 #[tokio::test]
 #[ignore = "requires a dedicated native PostgreSQL media Host database"]
 async fn network_media_mailbox_postgres() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MAILBOX_POSTGRES_URL").unwrap();
     mailbox_media_contract(vec![1, 2, 3], vec![4, 5, 6], false, Some(&url)).await;
 }
 
@@ -540,7 +540,7 @@ async fn network_media_mailbox_postgres() {
 #[tokio::test]
 #[ignore = "requires a dedicated native MySQL media Host database"]
 async fn network_media_mailbox_mysql() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MAILBOX_MYSQL_URL").unwrap();
     mailbox_media_contract(vec![1, 2, 3], vec![4, 5, 6], false, Some(&url)).await;
 }
 
@@ -827,7 +827,7 @@ async fn real_qwen_mailbox_media_after_tool_and_before_successor() {
 #[tokio::test]
 #[ignore = "requires a dedicated native PostgreSQL media Host database"]
 async fn network_media_barrier_postgres() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_BARRIER_POSTGRES_URL").unwrap();
     mailbox_media_barrier_contract(
         vec![31, 32, 33, 34],
         vec![41, 42, 43, 44],
@@ -841,7 +841,7 @@ async fn network_media_barrier_postgres() {
 #[tokio::test]
 #[ignore = "requires a dedicated native MySQL media Host database"]
 async fn network_media_barrier_mysql() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_BARRIER_MYSQL_URL").unwrap();
     mailbox_media_barrier_contract(
         vec![31, 32, 33, 34],
         vec![41, 42, 43, 44],
@@ -1089,7 +1089,7 @@ async fn real_qwen_attached_child_mailbox_media() {
 #[tokio::test]
 #[ignore = "requires a dedicated native PostgreSQL media Host database"]
 async fn network_media_child_postgres() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_CHILD_POSTGRES_URL").unwrap();
     child_media_contract(vec![51, 52, 53, 54], false, Some(&url)).await;
 }
 
@@ -1097,7 +1097,7 @@ async fn network_media_child_postgres() {
 #[tokio::test]
 #[ignore = "requires a dedicated native MySQL media Host database"]
 async fn network_media_child_mysql() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_CHILD_MYSQL_URL").unwrap();
     child_media_contract(vec![51, 52, 53, 54], false, Some(&url)).await;
 }
 
@@ -1338,14 +1338,14 @@ async fn real_qwen_tool_original_media() {
 #[tokio::test]
 #[ignore = "requires a dedicated native PostgreSQL media Host database"]
 async fn network_media_tool_postgres() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_POSTGRES_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_TOOL_POSTGRES_URL").unwrap();
     tool_original_media_contract(vec![61, 62, 63, 64], false, Some(&url)).await;
 }
 #[cfg(feature = "network-runtime-storage")]
 #[tokio::test]
 #[ignore = "requires a dedicated native MySQL media Host database"]
 async fn network_media_tool_mysql() {
-    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_MYSQL_URL").unwrap();
+    let url = std::env::var("NOFY_TEST_RUNTIME_MEDIA_TOOL_MYSQL_URL").unwrap();
     tool_original_media_contract(vec![61, 62, 63, 64], false, Some(&url)).await;
 }
 
