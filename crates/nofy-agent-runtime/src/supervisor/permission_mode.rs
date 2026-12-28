@@ -3,7 +3,15 @@ use crate::{Error, ToolCall};
 /// Guarded mode's single-use command and git risk rules.
 /// Execution authority is checked separately.
 pub(super) fn guarded_command(call: &ToolCall) -> Result<bool, Error> {
-    let Some(command) = call.arguments.get("command") else {
+    // Native workspace execution exposes explicit argv, while custom shell
+    // tools may expose command. Do not let the wire spelling bypass the
+    // same guarded approval classification.
+    let command = call.arguments.get("command");
+    let argv = call.arguments.get("argv");
+    if command.is_some() && argv.is_some() {
+        return Ok(true);
+    }
+    let Some(command) = command.or(argv) else {
         return Ok(false);
     };
     if !command.is_string() && !command.is_array() {
@@ -155,6 +163,34 @@ fn short_flag(argument: &str, flag: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guarded_accepts_explicit_argv_without_losing_risk_checks() {
+        for (argv, expected) in [
+            (serde_json::json!(["git", "status"]), false),
+            (serde_json::json!(["git", "reset", "--hard", "HEAD"]), true),
+            (serde_json::json!(["rm", "-rf", "build"]), true),
+            (serde_json::json!(["rm", "one.txt"]), false),
+            (serde_json::json!(["bash", "-c", "rm -rf build"]), true),
+            (
+                serde_json::json!(["python3", "reportkit.py", "version"]),
+                false,
+            ),
+        ] {
+            let call = ToolCall {
+                id: "argv".into(),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"argv":argv}),
+            };
+            assert_eq!(guarded_command(&call).unwrap(), expected);
+        }
+        let ambiguous = ToolCall {
+            id: "ambiguous".into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({"command":"git status","argv":["git","reset","--hard","HEAD"]}),
+        };
+        assert!(guarded_command(&ambiguous).unwrap());
+    }
+
     #[test]
     fn guarded_matches_reference_command_cases() {
         for (command, expected) in [
