@@ -244,6 +244,17 @@ class Scoring(unittest.TestCase):
         self.assertEqual(trace["final_status"],"completed")
         self.assertIsNone(trace["error_message"])
 
+    def test_typed_pause_reason_does_not_count_humaneval_path_as_human_gate(self):
+        def paused(reason):
+            return {"scope":{"root_run_id":"root","run_id":"root"},
+                    "event":{"type":"terminated","status":"paused","reason":reason}}
+        events=[paused({"kind":"approval","request":{"call":{"arguments":{"path":"workspace/HumanEval/workflows/template/operator.py"}}}}),
+                paused({"kind":"human","request":{"question":"review approval policy"}}),
+                paused({"kind":"budget_uncertain","message":"human approval not established"})]
+        stats=analyze_event_trace(events)
+        self.assertEqual(stats["approval_events"],1)
+        self.assertEqual(stats["human_gate_events"],1)
+
     def test_success_requires_a_matching_terminal_receipt_in_the_requested_scope(self):
         def envelope(run, event):
             return {"scope":{"root_run_id":"root","run_id":run}, "event":event}

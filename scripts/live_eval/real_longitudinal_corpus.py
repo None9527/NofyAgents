@@ -277,10 +277,14 @@ def candidates(ref):
     return cases
 
 def control_manifest(ref):
+    return control_manifest_from_cases(candidates(ref))
+
+
+def control_manifest_from_cases(cases):
     return [{"case":c["id"],"repo":c["repo"],"before":c["before"],"after_reference":c["after"],
         "parent":{p:digest(s) for p,s in c["parent"].items()},
         "fixed":{p:digest(s) for p,s in c["fixed"].items()},
-        "oracle":digest(c["oracle"]),"mutable":c["mutable"]} for c in candidates(ref)]
+        "oracle":digest(c["oracle"]),"mutable":c["mutable"]} for c in cases]
 
 
 def ops_control_manifest(logs):
@@ -289,8 +293,9 @@ def ops_control_manifest(logs):
              "expected":c["expected"]} for c in assemble_ops(logs)]
 
 
-def preflight(args):
-    root=Path(args.root);cases=candidates(Path(args.ref));counts={'loopback':0}
+def preflight(args, *, control_cases=None):
+    root=Path(args.root);cases=candidates(Path(args.ref)) if control_cases is None else control_cases;counts={'loopback':0}
+    ops_cases=assemble_ops(Path(args.ci_logs)) if control_cases is None else []
     response_text={"value":"VERIFIED"}
     ops_controls=[]
     class Handler(BaseHTTPRequestHandler):
@@ -322,7 +327,7 @@ def preflight(args):
                 print(json.dumps({k:row[k] for k in ('case','control','passed','expected','verifier','timeout')},ensure_ascii=False),flush=True)
                 if row['passed']!=row['expected']:
                     print(json.dumps(row['diagnostic'],ensure_ascii=False)[:4000],flush=True)
-        for c in assemble_ops(Path(args.ci_logs)):
+        for c in ops_cases:
             for kind in ("wrong","correct"):
                 eid=c["id"]+"-"+kind
                 value=dict(c["expected"])
@@ -342,7 +347,7 @@ def preflight(args):
                 print(json.dumps({k:row[k] for k in ("case","control","passed","expected","timeout")}),flush=True)
     finally:
         cleanup=manager.cleanup();provider.shutdown();provider.server_close()
-    result={'manifest':control_manifest(Path(args.ref)),'ops_manifest':ops_control_manifest(Path(args.ci_logs)), 'ops_controls':ops_controls,'protocol':'nofy.c5.preflight/v1','paid_requests':0,'loopback_requests':counts['loopback'],'rows':rows,'cleanup':cleanup,'valid':all(r['passed']==r['expected'] and not r['timeout'] and r['verifier'] is not None for r in rows) and len(rows)==len(cases)*2 and len(ops_controls)==6 and all(r['passed']==r['expected'] and not r['timeout'] for r in ops_controls)}
+    result={'manifest':control_manifest_from_cases(cases),'ops_manifest':ops_control_manifest(Path(args.ci_logs)) if control_cases is None else [], 'ops_controls':ops_controls,'protocol':'nofy.c5.preflight/v1','paid_requests':0,'loopback_requests':counts['loopback'],'rows':rows,'cleanup':cleanup,'valid':all(r['passed']==r['expected'] and not r['timeout'] and r['verifier'] is not None for r in rows) and len(rows)==len(cases)*2 and len(ops_controls)==len(ops_cases)*2 and all(r['passed']==r['expected'] and not r['timeout'] for r in ops_controls)}
     Path(args.output).write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n')
     return 0 if result['valid'] else 1
 if __name__=='__main__':

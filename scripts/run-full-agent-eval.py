@@ -54,11 +54,12 @@ def write_once(path, value):
 
 
 class GatewaySession:
-    def __init__(self, state: Path, *, request_limit=REQUEST_LIMIT, observe_context=False, port=0):
+    def __init__(self, state: Path, *, request_limit=REQUEST_LIMIT, observe_context=False, port=0, allow_loopback_http=False):
         self.state = state
         self.request_limit=request_limit
         self.port=port
         self.observe_context=observe_context
+        self.allow_loopback_http=allow_loopback_http
         self.model = os.environ["NOFY_RSI_LIVE_MODEL"]
         self.token = secrets.token_hex(32)
         self.base_url = None
@@ -79,7 +80,8 @@ class GatewaySession:
                 [sys.executable, "-B", "-m", "live_eval.campaign_gateway",
                  "--state-dir", str(self.state / "authority"),
                  "--request-limit", str(self.request_limit), "--window-seconds", str(WINDOW_SECONDS), "--port", str(self.port)]
-                + (["--observe-context"] if self.observe_context else []),
+                + (["--observe-context"] if self.observe_context else [])
+                 + (["--allow-loopback-http"] if self.allow_loopback_http else []),
                 cwd=ROOT / "scripts", env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True,
             )
@@ -388,7 +390,7 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--nofyd-bin", required=True, type=Path)
     parser.add_argument("--nofy-bin", required=True, type=Path)
-    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus", "real-longitudinal"], required=True)
+    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus", "real-longitudinal", "real-long-horizon", "real-continuity", "real-steer"], required=True)
     parser.add_argument("--request-limit",type=int,default=REQUEST_LIMIT,help="Explicit operator campaign ceiling")
     parser.add_argument("--recovery-author-state",type=Path,help="Private prior author Host state for the exact v3 continuation")
     parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
@@ -400,6 +402,15 @@ def main(argv=None):
     parser.add_argument("--memory-preflight",type=Path)
     parser.add_argument("--codec-profile",type=Path)
     parser.add_argument("--segmented-profile",type=Path)
+    parser.add_argument("--c6-cohort", choices=["data","software","operations"], default="data")
+    parser.add_argument("--c6-steer-variant", choices=["flight","vehicle"], default="flight")
+    parser.add_argument("--allow-loopback-http",action="store_true", help="Use a local literal loopback HTTP inference route")
+    parser.add_argument("--public-dir", type=Path)
+    parser.add_argument("--prior-c6-state",type=Path,action="append",default=[])
+    parser.add_argument("--case-timeout-ms", type=int, default=1800000)
+    parser.add_argument("--observer-seconds", type=int, default=2100)
+    parser.add_argument("--eval-max-output-tokens", type=int, default=32768)
+    parser.add_argument("--eval-reasoning-effort", default=None)
     args = parser.parse_args(argv)
     if args.phase=="l11-capability-evolution-v3" and args.recovery_author_state is None:
         parser.error("L11 v3 requires exact retained author state")
@@ -407,18 +418,34 @@ def main(argv=None):
         parser.error("L10 requires per-admission actual provider context receipts")
     if args.phase=="real-longitudinal" and not all((args.reference_root,args.ci_logs,args.native_preflight,args.memory_preflight)):
         parser.error("real-longitudinal requires explicit frozen references, CI evidence and both preflight reports")
+    if args.phase=="real-long-horizon" and (not all((args.reference_root if args.c6_cohort=="software" else args.public_dir,args.native_preflight,args.memory_preflight))
+            or args.eval_max_output_tokens <= 0 or args.case_timeout_ms <= 0 or args.observer_seconds*1000 <= args.case_timeout_ms):
+        parser.error("real-long-horizon requires frozen public sources and native controls; observer must outlast case deadline")
     os.umask(0o077)
     args.state_dir = args.state_dir.resolve()
     args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args.state_dir.stat().st_mode & 0o077:
         raise RuntimeError("campaign state directory is not private")
-    with GatewaySession(args.state_dir,request_limit=args.request_limit,observe_context=args.observe_context) as gateway:
+    with GatewaySession(args.state_dir,request_limit=args.request_limit,observe_context=args.observe_context,allow_loopback_http=args.allow_loopback_http) as gateway:
         gateway.assert_open()
         if args.phase == "pilot":
             return run_pilot(args, gateway)
         if args.phase == "real-longitudinal":
             from live_eval.real_longitudinal_runner import run_real_longitudinal
             return run_real_longitudinal(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,task_result=task_result)
+        if args.phase == "real-long-horizon":
+            from live_eval.real_long_horizon_runner import run_real_long_horizon
+            return run_real_long_horizon(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,task_result=task_result)
+        if args.phase == "real-continuity":
+            from live_eval.real_long_horizon_continuity import run_real_continuity
+            if not args.public_dir or args.observer_seconds<=0 or args.eval_max_output_tokens<=0:
+                raise ValueError("real-continuity requires frozen public sources and explicit positive observation policy")
+            return run_real_continuity(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,task_result=task_result)
+        if args.phase == "real-steer":
+            from live_eval.real_long_horizon_continuity import run_real_steer
+            if not args.public_dir or args.observer_seconds<=0 or args.eval_max_output_tokens<=0:
+                raise ValueError("real-steer requires frozen public sources and positive observation policy")
+            return run_real_steer(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,finish_task_result=finish_task_result)
         if args.phase == "real-corpus":
             if not all((args.reference_root,args.codec_profile,args.segmented_profile)):
                 raise ValueError("real-corpus requires explicit frozen source and measurement paths")

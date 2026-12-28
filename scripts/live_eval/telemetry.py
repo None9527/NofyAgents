@@ -524,11 +524,16 @@ def analyze_event_trace(events: list[dict[str, Any]]) -> dict[str, Any]:
             elif reason is not None:
                 reason_str = str(reason)
                 error_message = reason_str[:256]
-                low_r = reason_str.lower()
-                if "approval" in low_r:
-                    approval_events += 1
-                if "human" in low_r:
-                    human_gate_events += 1
+                # Classify the typed terminal reason, not its prose or
+                # arbitrary tool arguments (e.g. paths containing HumanEval
+                # are not human input requests). Count pause events separately
+                # from actual operator interventions.
+                kind = reason.get("kind") if isinstance(reason, dict) else reason
+                if final_status == "paused":
+                    if kind == "approval":
+                        approval_events += 1
+                    elif kind in ("human", "human_input"):
+                        human_gate_events += 1
 
     total_tokens = confirmed_in + confirmed_out
     event_wall_ms = (

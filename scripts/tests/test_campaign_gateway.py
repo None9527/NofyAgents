@@ -14,6 +14,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from live_eval.campaign_gateway import AdmissionDenied, CampaignLedger, Gateway, GatewayHandler, parse_usage
 
 
+class EndpointPolicyTest(unittest.TestCase):
+    def test_explicit_loopback_http_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger=CampaignLedger(Path(d),"endpoint-test",2,3600)
+            try:
+                for url,allowed in (("http://127.0.0.1:30000/v1",False),
+                    ("http://192.168.31.55:30000/v1",True),
+                    ("http://localhost:30000/v1",True),
+                    ("http://127.0.0.1:30000/v1?x=y",True)):
+                    with self.assertRaisesRegex(ValueError,"loopback"):
+                        Gateway(("127.0.0.1",0),ledger,url,"m","provider","local",allow_loopback_http=allowed)
+                gateway=Gateway(("127.0.0.1",0),ledger,"http://127.0.0.1:30000/v1","m","provider","local",
+                                allow_loopback_http=True)
+                self.assertEqual(gateway.upstream,"http://127.0.0.1:30000/v1/chat/completions")
+                gateway.server_close()
+            finally:
+                ledger.close()
+
+
 class LedgerTest(unittest.TestCase):
     def test_concurrent_shared_limit_and_restart(self):
         with tempfile.TemporaryDirectory() as d:

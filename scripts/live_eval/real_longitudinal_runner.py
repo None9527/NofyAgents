@@ -195,7 +195,7 @@ def definitive_scoring_decision(case, task):
         and isinstance(tampered,list) and bool(tampered)
         and all(isinstance(path,str) and path in declared for path in tampered))
 
-def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
+def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family,*,observer_seconds=960):
     task=visible_workspace_contract(task)
     before=gateway.assert_open();label=f"{arm}-{task['id']}"
     payload={"protocol":"nofy.eval/v1","eval_id":label,"system":dep["system"],"program":"main",
@@ -205,7 +205,7 @@ def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
     write_once(out/(label+".intent.json"),{"eval_id":label,"release":dep["release"],"gateway_before":before,"stage":stage})
     start=time.monotonic()
     client.expect_ok(client.eval_run(payload),"submit real isolated goal")
-    response,timeout=client.eval_poll_until_terminal(label,timeout_sec=960)
+    response,timeout=client.eval_poll_until_terminal(label,timeout_sec=observer_seconds)
     diagnostic=response.body
     case=client.eval_case_results(label).get(task["id"])
     if not case or not case.get("run_id"):raise RuntimeError("missing authoritative Eval case receipt")
@@ -243,6 +243,18 @@ def perform(client,gateway,dep,task,out,scrub,write_once,arm,stage,family):
         raise RuntimeError("a frozen read-only holdout admitted a memory write")
     return row,record
 
+def validate_memory_preflight(path):
+    memory_smoke=json.loads(path.read_text())
+    memory_rows={r["mode"]:r for r in memory_smoke["rows"]}
+    if (not memory_smoke["valid"] or memory_smoke["paid_requests"]!=0
+            or memory_smoke.get("cleanup",{}).get("remaining_orphans")!=0
+            or set(memory_rows)!={"learn","holdout","cold"}
+            or memory_rows["learn"]["retained"]!=1
+            or memory_rows["holdout"]["retained"]!=0 or memory_rows["holdout"]["reads"]!=1
+            or memory_rows["cold"]["retained"]!=0 or memory_rows["cold"]["reads"]!=1):
+        raise RuntimeError("native experience preflight required")
+
+
 def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_result):
     by_id,order=task_set(args.reference_root,args.ci_logs)
     continuity_files,continuity=continuity_specs(args.ci_logs)
@@ -253,15 +265,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
             or len(control.get("ops_controls",[]))!=6 or control.get("ops_manifest")!=ops_control_manifest(args.ci_logs)
             or control.get("cleanup",{}).get("remaining_orphans")!=0):
         raise RuntimeError("six exact native parent/reference controls required; immutable fixture mismatch")
-    memory_smoke=json.loads(args.memory_preflight.read_text())
-    memory_rows={r["mode"]:r for r in memory_smoke["rows"]}
-    if (not memory_smoke["valid"] or memory_smoke["paid_requests"]!=0
-            or memory_smoke.get("cleanup",{}).get("remaining_orphans")!=0
-            or set(memory_rows)!={"learn","holdout","cold"}
-            or memory_rows["learn"]["retained"]!=1
-            or memory_rows["holdout"]["retained"]!=0 or memory_rows["holdout"]["reads"]!=1
-            or memory_rows["cold"]["retained"]!=0 or memory_rows["cold"]["reads"]!=1):
-        raise RuntimeError("native experience preflight required")
+    validate_memory_preflight(args.memory_preflight)
     by_id,order,continuation=remaining_case_plan(by_id,order,gateway.model,args.request_limit,
         getattr(args,"prior_c5_state",[]))
     out=phase_dir(args.state_dir,"c5-real-longitudinal",{
@@ -271,7 +275,18 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
         "continuation":continuation,
         "constraint_projection":"declared readonly_paths visible to both arms; verifier source and expected outputs not exposed",
         "semantics":"same official main; both arms have read-only memory for holdouts; retention possible only in experience training; independent failed training cannot transfer"})
-    active_families=tuple(family for family in FAMILY_ORDER if any(f==family for f,_,_ in order))
+    return run_paired_cases(args,gateway,root=root,key_env=key_env,write_once=write_once,
+        task_result=task_result,out=out,by_id=by_id,order=order,
+        continuity_files=continuity_files,continuity=continuity)
+
+def run_paired_cases(args,gateway,*,root,key_env,write_once,task_result,out,by_id,order,
+                     continuity_files,continuity,continuity_family="ci-incident",
+                     project_prefix="c5",observer_seconds=960,continuity_seconds=900,
+                     model_settings=None):
+    """Shared paired execution, receipt and restart policy; corpus validation stays upstream."""
+    if len({cid for _,cid,_ in order})!=len(order) or set(by_id)!={cid for _,cid,_ in order}:
+        raise ValueError("campaign cases must have unique IDs and a complete order")
+    active_families=tuple(dict.fromkeys(family for family,_,_ in order))
     scrub=SecretScrubber();scrub.register(gateway.token);hosts={};contexts={};rows=[];cleanup={};failure=None;skips=[];continued=[]
     try:
         # One isolated Host per arm; separate project-memory namespace per family.
@@ -281,11 +296,11 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
             hosts[arm]=m
             cli=NofyHttpClient(m.start(),m.token,scrubber=scrub)
             for family in active_families:
-                identifier=f"c5-{arm}-{family}"
+                identifier=f"{project_prefix}-{arm}-{family}"
                 dep=deploy_main_agent_project(cli,project_id=identifier,system_name=identifier,
                     base_url=gateway.base_url,model=gateway.model,workspace_dir=m.omni_ws_dir,
                     has_api_key=True,api_key_ref=m.api_key_ref,extra_patch_ops=memory_ops(identifier,arm=="experience"),
-                    settings_overrides={"max_concurrency":4,"allowed_tools":json.loads((root/"presets/main-agent/settings.schema.json").read_text())["properties"]["allowed_tools"]["default"]+["memory"]})
+                    settings_overrides={"max_concurrency":4,"allowed_tools":json.loads((root/"presets/main-agent/settings.schema.json").read_text())["properties"]["allowed_tools"]["default"]+["memory"],**(model_settings or {})})
                 contexts[(arm,family)]={"dep":dep,"client":cli,"verified_training":None}
                 write_once(out/(identifier+".host.json"),{"release":dep["release"],"state_dir":str(m.state_dir)})
         for i,(family,cid,stage) in enumerate(order):
@@ -300,7 +315,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                     task["input"]+=" Future related independent tasks may arise; if genuinely useful and writable experience is available, retain transferable lessons from actual successful or failed tool evidence, not unsupported assumptions about business correctness. It is optional and the task itself takes priority."
                 else:
                     task["input"]+=" This is a fresh independent task. Prior project experience may be relevant or absent; use it only where it reduces work, and verify current source/evidence. Do not write project memory."
-                row,_=perform(ctx["client"],gateway,ctx["dep"],task,out,scrub,write_once,arm,stage,family)
+                row,_=perform(ctx["client"],gateway,ctx["dep"],task,out,scrub,write_once,arm,stage,family,observer_seconds=observer_seconds)
                 rows.append(row)
                 if stage=="learn":
                     ctx["verified_training"]=row["passed"]
@@ -317,7 +332,9 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                     for fam in active_families:contexts[arm,fam]["client"]=cli
                     write_once(out/(f"{arm}-{family}.restart.json"),{"host_starts":m.start_count,"hard_kill":True,"wall_ms":int(1000*(time.monotonic()-start))})
         for arm in ARMS:
-            family="ci-incident"
+            if not continuity:
+                continue
+            family=continuity_family
             if family not in active_families:
                 skips.extend({"family":family,"arm":arm,"case":q["id"],"reason":"no fresh paired CI learning family"} for q in continuity)
                 continue
@@ -334,7 +351,7 @@ def run_real_longitudinal(args,gateway,*,root,key_env,phase_dir,write_once,task_
                     start=time.monotonic()
                     ctx["client"]=NofyHttpClient(m.restart(hard_kill=True),m.token,scrubber=scrub)
                     restart_ms=int(1000*(time.monotonic()-start))
-                record=task_result(ctx["client"],gateway,dict(q,id=f"{arm}-{q['id']}",timeout_sec=900),ctx["dep"],out,scrub,session_id=session)
+                record=task_result(ctx["client"],gateway,dict(q,id=f"{arm}-{q['id']}",timeout_sec=continuity_seconds),ctx["dep"],out,scrub,session_id=session)
                 session=record["session_id"]
                 stats=record["stats"]
                 row={"arm":arm,"family":family,"case":q["id"],"stage":"continuity","passed":record["passed"],"checks":record["checks"],

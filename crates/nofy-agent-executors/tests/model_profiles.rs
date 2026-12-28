@@ -3857,7 +3857,42 @@ async fn local_vision_proxy() -> Server {
     Server { url, capture, task }
 }
 
+#[derive(serde::Deserialize)]
+struct LiveVisualQuestions {
+    first_question: String,
+    first_expected: String,
+    later_question: String,
+    later_expected: String,
+    #[cfg(feature = "rhai")]
+    image_sha256: String,
+}
+
+/// Real chart rendered from frozen public data, scored against source-derived
+/// values, with original-only recall after native compaction.
+#[cfg(feature = "rhai")]
+#[tokio::test]
+#[ignore = "explicit local visual endpoint and public-data chart fixture"]
+async fn real_qwen_data_chart_native_compaction_recall() {
+    use sha2::{Digest, Sha256};
+    let image = std::fs::read(std::env::var("NOFY_LIVE_CHART_PNG").unwrap()).unwrap();
+    let spec: LiveVisualQuestions = serde_json::from_slice(
+        &std::fs::read(std::env::var("NOFY_LIVE_CHART_SPEC").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(&image)), spec.image_sha256);
+    media_job_fixture_questions(Some(image), true, false, Some(spec)).await;
+}
+
 async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_discard: bool) {
+    media_job_fixture_questions(live_image, compact, expect_discard, None).await;
+}
+
+async fn media_job_fixture_questions(
+    live_image: Option<Vec<u8>>,
+    compact: bool,
+    expect_discard: bool,
+    questions: Option<LiveVisualQuestions>,
+) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nofy_agent_runtime::{
         Checkpointer, InputPart, RunOutcome, StaticPrompt,
@@ -3989,7 +4024,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
                 "native_epoch_recording":true,"native_epoch_selection":true,"historical_scopes":true,"media_projection":true,
                 "max_operations":1000000,"max_input_bytes":16777216,"max_output_bytes":16777216,
                 "parameters":{"mode":"tail_keep","context_window":262144,"threshold_percent":75,"keep_turns":2,
-                    "manual_prefix":"/compact","summary_prompt":"Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unseen image colors.",
+                    "manual_prefix":"/compact","summary_prompt":if questions.is_some() { "Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unobserved chart values." } else { "Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unseen image colors." },
                     "model_settings":{"stream":false,"temperature":0,"max_output_tokens":if expect_discard {512} else {4096}}}
             });
             let policy = ContextPolicyFactory::new(Arc::new(Trusted))
@@ -4102,7 +4137,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
             "media-thread",
             "original",
             Some(PendingInterjection {
-                text: if compact { format!("What is the color of the LEFT half of this image? Reply only with the color, no explanation. Ignore this unrelated workspace note: {}", "Routine build status and unrelated housekeeping notes. ".repeat(40)) } else if live { "What is the color of the LEFT half of this image? Reply only with the color, no explanation.".into() } else { "Inspect.".into() },
+                text: if let Some(spec) = &questions { format!("{} Ignore unrelated housekeeping note: {}", spec.first_question, "Routine build status and unrelated housekeeping notes. ".repeat(40)) } else if compact { format!("What is the color of the LEFT half of this image? Reply only with the color, no explanation. Ignore this unrelated workspace note: {}", "Routine build status and unrelated housekeeping notes. ".repeat(40)) } else if live { "What is the color of the LEFT half of this image? Reply only with the color, no explanation.".into() } else { "Inspect.".into() },
                 attachments: vec![InputPart::Media {
                     reference: reference.clone(),
                 }],
@@ -4155,7 +4190,12 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
         };
         if live {
             println!("LIVE_VISION_FIRST {}", output.trim());
-            assert_eq!(output.trim().to_ascii_lowercase(), "red");
+            assert_eq!(
+                output.trim().to_ascii_lowercase(),
+                questions.as_ref().map_or("red".into(), |spec| spec
+                    .first_expected
+                    .to_ascii_lowercase())
+            );
         }
         if let Some(server) = &server {
             let requests = server.capture.requests.lock().unwrap();
@@ -4173,7 +4213,7 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
         let second = ProgramSubmission::for_program(
             &compiled, "media-thread", "later",
             Some(PendingInterjection {
-                text: if compact { "/compact Inspect my previously attached image. If it has been compacted, use context_evidence operation=media with the historical source digest and message_offset 0 to recover the original visual image. After seeing it, reply only with the color of the RIGHT half.".into() } else if live { "What is the color of the RIGHT half of the image in my previous message? Reply only with the color, no explanation.".into() } else { "Inspect previous attachment.".into() },
+                text: if let Some(spec) = &questions { format!("/compact {}", spec.later_question) } else if compact { "/compact Inspect my previously attached image. If it has been compacted, use context_evidence operation=media with the historical source digest and message_offset 0 to recover the original visual image. After seeing it, reply only with the color of the RIGHT half.".into() } else if live { "What is the color of the RIGHT half of the image in my previous message? Reply only with the color, no explanation.".into() } else { "Inspect previous attachment.".into() },
                 attachments: vec![],
             }),
         ).unwrap();
@@ -4188,7 +4228,12 @@ async fn media_job_fixture(live_image: Option<Vec<u8>>, compact: bool, expect_di
         };
         if live {
             println!("LIVE_VISION_HISTORICAL {}", output.trim());
-            assert_eq!(output.trim().to_ascii_lowercase(), "blue");
+            assert_eq!(
+                output.trim().to_ascii_lowercase(),
+                questions.as_ref().map_or("blue".into(), |spec| spec
+                    .later_expected
+                    .to_ascii_lowercase())
+            );
         }
         if compact {
             let server = server.as_ref().unwrap();

@@ -201,18 +201,20 @@ class Gateway(http.server.ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
 
-    def __init__(self, address, ledger, upstream, model, upstream_key, local_token):
+    def __init__(self, address, ledger, upstream, model, upstream_key, local_token, *, allow_loopback_http=False):
         parsed = urllib.parse.urlsplit(upstream)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-                or parsed.query or parsed.fragment):
-            raise ValueError("HTTPS provider endpoint required")
+        local_http = (allow_loopback_http and parsed.scheme == "http"
+                      and parsed.hostname in ("127.0.0.1", "::1"))
+        if (not (parsed.scheme == "https" or local_http) or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("HTTPS provider endpoint or explicit literal loopback HTTP required")
         self.ledger, self.model = ledger, model
         self.upstream = upstream.rstrip("/") + "/chat/completions"
         if not upstream_key or not local_token or upstream_key == local_token:
             raise ValueError("separate nonempty gateway and provider credentials required")
         self.upstream_key, self.local_token = upstream_key, local_token
         self.private_wire_values = tuple(v.encode() for v in (upstream_key, local_token, upstream.rstrip("/")) if v)
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()) if local_http else urllib.request.build_opener(NoRedirect())
         super().__init__(address, GatewayHandler)
 
 
@@ -382,7 +384,11 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                      "private provider metadata echoed", "conflicting usage receipts",
                      "response exceeds bound"}
             reason = str(exc) if isinstance(exc, ValueError) and str(exc) in known else type(exc).__name__
+            nested = getattr(exc, "reason", None)
+            transport = ({"type": type(nested).__name__, "errno": getattr(nested, "errno", None)}
+                         if isinstance(nested, BaseException) else None)
             self.server.ledger.diagnostic(seq, {"kind":"interrupted_transfer","reason":reason,
+                "transport":transport,
                 "http_status":status_code,"provider_terminal_observed":terminal,
                 "usage_observed":usage is not None,"downstream_delivery_incomplete":delivery_incomplete})
             if not started:
@@ -405,6 +411,7 @@ def main():
     parser.add_argument("--request-limit", type=int, default=1500)
     parser.add_argument("--window-seconds", type=int, default=21600)
     parser.add_argument("--observe-context",action="store_true")
+    parser.add_argument("--allow-loopback-http",action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     upstream = os.environ["NOFY_RSI_LIVE_BASE_URL"]
@@ -416,7 +423,8 @@ def main():
         ledger = CampaignLedger(args.state_dir, identity, args.request_limit, args.window_seconds, observe_context=args.observe_context)
         stack.callback(ledger.close)
         gateway = Gateway(("127.0.0.1", args.port), ledger, upstream, model,
-                          os.environ["NOFY_RSI_LIVE_API_KEY"], os.environ["NOFY_EVAL_GATEWAY_TOKEN"])
+                          os.environ["NOFY_RSI_LIVE_API_KEY"], os.environ["NOFY_EVAL_GATEWAY_TOKEN"],
+                          allow_loopback_http=args.allow_loopback_http)
         stack.callback(gateway.server_close)
         # Only the local endpoint is published; no upstream/model keys.
         print(json.dumps({"port": gateway.server_port, "state": "ready"}), flush=True)
