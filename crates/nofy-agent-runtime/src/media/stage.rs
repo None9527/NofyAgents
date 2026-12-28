@@ -953,6 +953,14 @@ pub trait MediaStageCatalog: Send + Sync {
         command: MediaStageCommand,
     ) -> Result<MediaStage, Error>;
     async fn media_stage(&self, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error>;
+    /// One read-only native logical-root inspection. Absence from this
+    /// diagnostic is never a reclamation permit.
+    async fn checkpoint_media_evidence(
+        &self,
+        _key: &str,
+    ) -> Result<Option<super::CheckpointMediaEvidence>, Error> {
+        Err(conflict("native checkpoint media evidence is unavailable"))
+    }
     /// Native operator/SDK diagnostics only; never exposed as a model tool.
     async fn media_inventory(
         &self,
@@ -966,4 +974,4 @@ pub trait MediaStageCatalog: Send + Sync {
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
-pub(crate) use tests::{catalog_contract, publication_contract};
+pub(crate) use tests::{catalog_contract, checkpoint_evidence_contract, publication_contract};

@@ -137,3 +137,152 @@ impl MediaInventoryPage {
         }
     }
 }
+
+/// Location of a positive typed media reference in a logical checkpoint.
+/// These observations neither authorize an original read nor prove that
+/// other checkpoints, operations, or storage placements contain no roots.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMediaPosition {
+    History,
+    CapturedInput,
+    PendingModel,
+    PreparedModel,
+    PreparedSource,
+    HookInput,
+    ContextProjection,
+    PendingMailbox,
+    UnacknowledgedMailbox,
+    UserToolDelivery,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CheckpointMediaObservation {
+    pub reference: super::MediaReference,
+    pub positions: std::collections::BTreeSet<CheckpointMediaPosition>,
+}
+
+/// One verified logical checkpoint, including materialized archived history.
+/// Deliberately no "eligible for deletion", global completeness, or access bit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CheckpointMediaEvidence {
+    pub revision: u64,
+    pub references: Vec<CheckpointMediaObservation>,
+    /// Parent IDs are conservative retain hints, never read grants.
+    pub derived_parent_ids: std::collections::BTreeSet<String>,
+    /// There are opaque/provider/application values not interpreted as typed
+    /// media positions. An absence inference is not valid.
+    pub opaque_positions: bool,
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+impl CheckpointMediaEvidence {
+    pub(crate) fn observe(cp: &crate::Checkpoint) -> Result<Self, Error> {
+        use crate::{
+            Message, ModelRequest,
+            mailbox::{MailDelivery, MailInput},
+        };
+        use CheckpointMediaPosition as Position;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let state = &cp.state;
+        if cp.version != 1 || !state.context_progress.stored_context_sources.is_empty() {
+            return Err(conflict(
+                "checkpoint evidence requires restored logical history",
+            ));
+        }
+        let mut refs: BTreeMap<String, CheckpointMediaObservation> = BTreeMap::new();
+        let mut parents = BTreeSet::new();
+        let mut opaque = !state.data.is_null()
+            || state.in_flight.is_some()
+            || !state.pending_tools.is_empty()
+            || state.context_progress.pending.is_some()
+            || state.recipe_progress.pending.is_some()
+            || state.hook_progress.prepared_tool.is_some()
+            || !state.hook_progress.facts.is_empty();
+
+        let mut add = |reference: super::MediaReference, position| -> Result<(), Error> {
+            reference.validate()?;
+            if let Some(view) = reference.view() {
+                parents.insert(view.parent_id.clone());
+            }
+            let entry = refs.entry(reference.id().to_owned()).or_insert_with(|| {
+                CheckpointMediaObservation {
+                    reference: reference.clone(),
+                    positions: BTreeSet::new(),
+                }
+            });
+            if entry.reference != reference {
+                return Err(conflict("conflicting checkpoint media descriptors"));
+            }
+            entry.positions.insert(position);
+            Ok(())
+        };
+        {
+            let mut messages = |messages: &[Message], position| -> Result<(), Error> {
+                for message in messages {
+                    // Opaque provider values, tool payloads and assistant call
+                    // arguments are not a general schema for native roots.
+                    opaque |= matches!(message, Message::Opaque { .. } | Message::Tool { .. })
+                        || matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty());
+                    for reference in super::message_media_references(message)? {
+                        add(reference, position)?;
+                    }
+                }
+                Ok(())
+            };
+            messages(&state.messages, Position::History)?;
+            for captured in state.input_progress.capture.values() {
+                messages(std::slice::from_ref(captured), Position::CapturedInput)?;
+            }
+            if let Some(pending) = &state.pending_model {
+                messages(&pending.request.messages, Position::PendingModel)?;
+            }
+            if let Some(prepared) = &state.hook_progress.prepared_model {
+                let request: ModelRequest = serde_json::from_value(prepared.request.clone())
+                    .map_err(|_| conflict("invalid prepared model request in checkpoint"))?;
+                messages(&request.messages, Position::PreparedModel)?;
+            }
+            if let Some(prepared) = &state.hook_progress.prepared_sources {
+                messages(&prepared.messages, Position::PreparedSource)?;
+            }
+            if let Some(input) = &state.hook_progress.pending_input {
+                messages(std::slice::from_ref(input), Position::HookInput)?;
+            }
+            for projection in &state.context_progress.active_projections {
+                messages(
+                    std::slice::from_ref(&projection.summary),
+                    Position::ContextProjection,
+                )?;
+            }
+        }
+        let mut delivery = |delivery: &MailDelivery, position| -> Result<(), Error> {
+            delivery.validate()?;
+            match &delivery.envelope.input {
+                MailInput::PeerMedia { offer } => add(offer.reference().clone(), position)?,
+                MailInput::Tool { .. } => opaque = true,
+                _ => {
+                    for (_, reference) in super::mailbox_media_references(&delivery.envelope)? {
+                        add(reference.clone(), position)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(pending) = &state.input_progress.pending {
+            delivery(pending, Position::PendingMailbox)?;
+        }
+        if let Some(ack) = &state.input_progress.unacknowledged {
+            delivery(&ack.delivery, Position::UnacknowledgedMailbox)?;
+        }
+        if let Some(command) = &state.input_progress.command {
+            delivery(&command.delivery, Position::UserToolDelivery)?;
+        }
+        Ok(Self {
+            revision: cp.revision,
+            references: refs.into_values().collect(),
+            derived_parent_ids: parents,
+            opaque_positions: opaque,
+        })
+    }
+}

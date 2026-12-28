@@ -465,6 +465,22 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         Ok(committed)
     }
 
+    async fn checkpoint_media_evidence(
+        &self,
+        key: &str,
+    ) -> Result<Option<crate::media::CheckpointMediaEvidence>, Error> {
+        let mut tx = self.begin().await?;
+        // Cold diagnostic: lock the particular logical root on this native
+        // transaction; no claim about unrelated roots or global snapshots.
+        let cp = self.load_checkpoint(&mut tx, key, true).await?;
+        let result = cp
+            .as_ref()
+            .map(crate::media::CheckpointMediaEvidence::observe)
+            .transpose()?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
     async fn media_inventory(
         &self,
         request: MediaInventoryRequest,
@@ -519,6 +535,20 @@ mod tests {
     async fn contract(url: &str) {
         let store = NetworkRuntimeCore::connect(url).await.unwrap();
         let ticket = catalog_contract(&store, store.authority_identity()).await;
+        let cold_key =
+            crate::media::checkpoint_evidence_contract(&store, store.authority_identity()).await;
+        let mut tx = store.begin().await.unwrap();
+        let (_, payload) = store
+            .load_checkpoint_payload(&mut tx, &cold_key, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap()["version"],
+            3
+        );
+        tx.commit().await.unwrap();
+
         let published =
             crate::media::publication_contract(&store, store.authority_identity()).await;
         drop(store);

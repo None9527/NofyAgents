@@ -14,6 +14,7 @@ mod tool;
 pub(crate) use handoff::{HistoricalPeerMedia, PeerMediaRecord};
 pub use handoff::{PeerMediaIntent, PeerMediaOffer};
 pub use inventory::{
+    CheckpointMediaEvidence, CheckpointMediaObservation, CheckpointMediaPosition,
     MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest, MediaInventorySourceState,
     MediaInventoryWriterState,
 };

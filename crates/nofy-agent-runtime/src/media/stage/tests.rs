@@ -163,6 +163,162 @@ pub(crate) async fn catalog_contract(
     ticket
 }
 
+/// An independent cold-root fixture: a persisted typed reference is a
+/// conservative pin even for a stage that cannot publish, and an archived
+/// prefix must not disappear from diagnostics when a hot tail changes.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) async fn checkpoint_evidence_contract(
+    catalog: &(impl MediaStageCatalog + crate::Checkpointer),
+    authority: &str,
+) -> String {
+    use crate::media::{CheckpointMediaPosition as Position, LocalMediaBlobStore};
+    use crate::{Checkpoint, InputPart, Message, ModelRequest, RunState};
+    let dir = tempfile::tempdir().unwrap();
+    let backend = LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+    let ticket = MediaStageTicket::fresh(
+        authority.to_owned(),
+        "checkpoint-evidence-fixture".into(),
+        JobMediaOrigin {
+            run_id: "cold-pin-fixture".into(),
+            thread_id: "cold-pin-fixture".into(),
+            attachment_index: 0,
+        },
+        "image/png".into(),
+    )
+    .unwrap();
+    let reference = stage_original_bytes(
+        catalog,
+        &backend,
+        &ticket,
+        Box::pin(futures::stream::iter([Ok(vec![1, 2, 3])])),
+        None,
+    )
+    .await
+    .unwrap();
+    let retired = catalog
+        .mutate_media_stage(&ticket, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(retired.writer_closed());
+    assert!(matches!(
+        retired.state(),
+        MediaStageState::Abandoned { verified: Some(_) }
+    ));
+    let key = format!("media-cold-pin-{}", ticket.incarnation().as_str());
+    assert!(
+        catalog
+            .checkpoint_media_evidence(&key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let message = Message::UserParts {
+        content: vec![InputPart::Media {
+            reference: reference.clone(),
+        }],
+    };
+    let mut cp = Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: "fixture-history".into(),
+        state: RunState {
+            complete: true,
+            messages: vec![
+                message.clone(),
+                Message::Assistant {
+                    content: "x".repeat(100_000),
+                    tool_calls: vec![],
+                },
+            ],
+            ..Default::default()
+        },
+    };
+    catalog.save(&key, None, cp.clone()).await.unwrap();
+    let evidence = catalog
+        .checkpoint_media_evidence(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.revision, 1);
+    assert_eq!(evidence.references.len(), 1);
+    assert_eq!(evidence.references[0].reference, reference);
+    assert_eq!(evidence.references[0].positions, [Position::History].into());
+    assert!(!evidence.opaque_positions);
+
+    cp.revision = 2;
+    cp.state.complete = false;
+    cp.state.messages.push(Message::User {
+        content: "new tail without media".into(),
+    });
+    cp.state.input_progress.capture.insert(0, message.clone());
+    cp.state.pending_model = Some(crate::model::PendingModel {
+        operation_id: "pending-model-fixture".into(),
+        request: ModelRequest {
+            messages: vec![message.clone()],
+            tools: vec![],
+            settings: serde_json::Value::Null,
+        },
+        context_revisions: vec![],
+    });
+    catalog.save(&key, Some(1), cp.clone()).await.unwrap();
+    let evidence = catalog
+        .checkpoint_media_evidence(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.revision, 2);
+    assert_eq!(
+        evidence.references[0].positions,
+        [
+            Position::History,
+            Position::CapturedInput,
+            Position::PendingModel
+        ]
+        .into()
+    );
+    // A diagnostic can observe a retained descriptor without reviving an
+    // abandoned source or granting access to its physical bytes.
+    assert_eq!(
+        catalog.media_stage(&ticket).await.unwrap().unwrap(),
+        retired
+    );
+    let mut changed = serde_json::to_value(&reference).unwrap();
+    changed["sha256"] = serde_json::json!("a".repeat(64));
+    let inconsistent: MediaReference = serde_json::from_value(changed).unwrap();
+    cp.revision = 3;
+    cp.state
+        .pending_model
+        .as_mut()
+        .unwrap()
+        .request
+        .messages
+        .push(Message::UserParts {
+            content: vec![InputPart::Media {
+                reference: inconsistent,
+            }],
+        });
+    catalog.save(&key, Some(2), cp.clone()).await.unwrap();
+    assert!(catalog.checkpoint_media_evidence(&key).await.is_err());
+    cp.revision = 4;
+    cp.state
+        .pending_model
+        .as_mut()
+        .unwrap()
+        .request
+        .messages
+        .pop()
+        .unwrap();
+    catalog.save(&key, Some(3), cp).await.unwrap();
+    let recovered = catalog
+        .checkpoint_media_evidence(&key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.revision, 4);
+    assert_eq!(recovered.references[0].reference, reference);
+    key
+}
+
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
 async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};

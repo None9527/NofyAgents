@@ -314,6 +314,32 @@ impl MediaStageCatalog for SqliteStore {
         }).await
     }
 
+    async fn checkpoint_media_evidence(
+        &self,
+        key: &str,
+    ) -> Result<Option<crate::media::CheckpointMediaEvidence>, Error> {
+        let key = key.to_owned();
+        self.read_transaction(move |tx| {
+            let row: Option<(u64, String)> = tx
+                .query_row(
+                    "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                    [&key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            row.map(|(revision, payload)| {
+                let cp = crate::durable::decode_checkpoint_payload(tx, &key, &payload)?;
+                if cp.revision != revision {
+                    return Err(db_error("checkpoint media evidence revision changed"));
+                }
+                crate::media::CheckpointMediaEvidence::observe(&cp)
+            })
+            .transpose()
+        })
+        .await
+    }
+
     async fn media_inventory(
         &self,
         request: MediaInventoryRequest,
@@ -353,6 +379,31 @@ impl MediaStageCatalog for SqliteStore {
 mod tests {
     use super::*;
     use crate::media::{MediaStageState, MediaStageTicket, catalog_contract};
+
+    #[tokio::test]
+    async fn checkpoint_media_evidence_reads_native_cold_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let key =
+            crate::media::checkpoint_evidence_contract(&store, store.logical_identity()).await;
+        // Physical v3 root, rather than a v1 full-vector stand-in.
+        let db = Connection::open(&path).unwrap();
+        let version: u64 = db.query_row(
+            "SELECT json_extract(payload,'$.version') FROM agent_runtime_checkpoints WHERE key=?1",
+            [&key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(version, 3);
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        let recovered = reopened
+            .checkpoint_media_evidence(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.revision, 4);
+        assert_eq!(recovered.references.len(), 1);
+    }
 
     #[tokio::test]
     async fn durable_media_staging_reopens_and_fails_closed() {
