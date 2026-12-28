@@ -649,8 +649,7 @@ impl NetworkRuntimeCore {
             .collect())
     }
     pub async fn pending_approval_options(&self, run: &str) -> Result<Vec<PendingApproval>, Error> {
-        Ok(self
-            .approval_rows(run, true)
+        self.approval_rows(run, true)
             .await?
             .into_iter()
             .map(|r| {
@@ -668,7 +667,7 @@ impl NetworkRuntimeCore {
                     scope_offer,
                 })
             })
-            .collect::<Result<Vec<_>, Error>>()?)
+            .collect::<Result<Vec<_>, Error>>()
     }
     pub async fn recorded_approvals(
         &self,
