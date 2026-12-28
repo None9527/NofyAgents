@@ -961,6 +961,14 @@ pub trait MediaStageCatalog: Send + Sync {
     ) -> Result<Option<super::CheckpointMediaEvidence>, Error> {
         Err(conflict("native checkpoint media evidence is unavailable"))
     }
+    /// Positive observations across logical history and retained physical
+    /// chunks for one native reference. Not a reclaimability certificate.
+    async fn audit_media_history(
+        &self,
+        _reference_id: &str,
+    ) -> Result<super::MediaHistoryAudit, Error> {
+        Err(conflict("native media history audit is unavailable"))
+    }
     /// Native operator/SDK diagnostics only; never exposed as a model tool.
     async fn media_inventory(
         &self,

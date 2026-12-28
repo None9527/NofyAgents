@@ -15,8 +15,8 @@ pub(crate) use handoff::{HistoricalPeerMedia, PeerMediaRecord};
 pub use handoff::{PeerMediaIntent, PeerMediaOffer};
 pub use inventory::{
     CheckpointMediaEvidence, CheckpointMediaObservation, CheckpointMediaPosition,
-    MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest, MediaInventorySourceState,
-    MediaInventoryWriterState,
+    MediaHistoryAudit, MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest,
+    MediaInventorySourceState, MediaInventoryWriterState, MediaRetentionObservation,
 };
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;

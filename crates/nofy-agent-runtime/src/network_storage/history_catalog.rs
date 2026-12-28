@@ -395,7 +395,11 @@ impl NetworkRuntimeCore {
         plan.verify_nodes(&nodes)?;
         Ok(nodes)
     }
-    async fn history_blob(&self, tx: &mut NativeTransaction<'_>, id: &str) -> Result<Blob, Error> {
+    pub(super) async fn history_blob(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        id: &str,
+    ) -> Result<Blob, Error> {
         self.history_blob_at(tx, id, false).await
     }
     async fn history_blob_at(

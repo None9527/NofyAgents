@@ -61,7 +61,39 @@ pub struct MediaInventoryEntry {
     pub indexed_peer_offer: bool,
 }
 
+/// The inventory alone can retain or nominate a closed abandoned object
+/// for further proof. Even NeedsRootAudit cannot authorize reclamation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaRetentionObservation {
+    RetainPublished,
+    RetainPublishable,
+    RetainUnknownWriter,
+    RetainReadOrPeer,
+    RetainUnverifiedBytes,
+    NeedsRootAudit,
+}
+
 impl MediaInventoryEntry {
+    pub fn retention_observation(&self) -> MediaRetentionObservation {
+        use MediaRetentionObservation as Observation;
+        match self.source_state {
+            MediaInventorySourceState::Reachable => return Observation::RetainPublished,
+            MediaInventorySourceState::Verified => return Observation::RetainPublishable,
+            MediaInventorySourceState::Reserved => return Observation::RetainUnknownWriter,
+            MediaInventorySourceState::Abandoned => {}
+        }
+        if self.writer_state != MediaInventoryWriterState::Closed {
+            Observation::RetainUnknownWriter
+        } else if self.indexed_unreleased_read || self.indexed_peer_offer {
+            Observation::RetainReadOrPeer
+        } else if !self.verified_bytes.is_some_and(|n| n > 0) {
+            Observation::RetainUnverifiedBytes
+        } else {
+            Observation::NeedsRootAudit
+        }
+    }
+
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn from_catalog_row(
         authority: &str,
@@ -284,5 +316,98 @@ impl CheckpointMediaEvidence {
             derived_parent_ids: parents,
             opaque_positions: opaque,
         })
+    }
+}
+
+/// Conservative media history audit, not a deletion decision. Positive
+/// observations include old retained chunks even when they no longer have
+/// a current logical head. Other Runtime sources and backend liveness are
+/// separate obligations. Network diagnostics may race writers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MediaHistoryAudit {
+    pub reference_id: String,
+    pub logical_checkpoints: u64,
+    pub legacy_companions: u64,
+    pub retained_chunks: u64,
+    pub matching_checkpoints: Vec<String>,
+    pub matching_legacy_companions: Vec<String>,
+    pub matching_chunks: Vec<String>,
+    pub opaque_checkpoints: u64,
+    pub opaque_chunks: u64,
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+impl MediaHistoryAudit {
+    pub(crate) fn new(reference_id: &str) -> Result<Self, Error> {
+        MediaIncarnation::parse(reference_id.to_owned())?;
+        Ok(Self {
+            reference_id: reference_id.to_owned(),
+            logical_checkpoints: 0,
+            legacy_companions: 0,
+            retained_chunks: 0,
+            matching_checkpoints: Vec::new(),
+            matching_legacy_companions: Vec::new(),
+            matching_chunks: Vec::new(),
+            opaque_checkpoints: 0,
+            opaque_chunks: 0,
+        })
+    }
+
+    fn increment(n: &mut u64) -> Result<(), Error> {
+        *n = n
+            .checked_add(1)
+            .ok_or_else(|| conflict("history audit count overflow"))?;
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint(&mut self, key: &str, cp: &crate::Checkpoint) -> Result<(), Error> {
+        let evidence = CheckpointMediaEvidence::observe(cp)?;
+        let pinned = evidence
+            .references
+            .iter()
+            .any(|r| r.reference.id() == self.reference_id)
+            || evidence.derived_parent_ids.contains(&self.reference_id);
+        if key.starts_with("context-source-v1:") || key.starts_with("history-segment-v1:") {
+            // These rows are retained even when detached from their old
+            // root. Their typed references are observations, not proof
+            // of authority or of a currently attached lineage.
+            Self::increment(&mut self.legacy_companions)?;
+            if pinned {
+                self.matching_legacy_companions.push(key.to_owned());
+            }
+        } else {
+            Self::increment(&mut self.logical_checkpoints)?;
+            if pinned {
+                self.matching_checkpoints.push(key.to_owned());
+            }
+        }
+        if evidence.opaque_positions {
+            Self::increment(&mut self.opaque_checkpoints)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn chunk(&mut self, id: &str, messages: &[crate::Message]) -> Result<(), Error> {
+        use crate::Message;
+        let mut pinned = false;
+        let mut opaque = false;
+        for message in messages {
+            opaque |= matches!(message, Message::Opaque { .. } | Message::Tool { .. })
+                || matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty());
+            for reference in super::message_media_references(message)? {
+                pinned |= reference.id() == self.reference_id
+                    || reference
+                        .view()
+                        .is_some_and(|view| view.parent_id == self.reference_id);
+            }
+        }
+        Self::increment(&mut self.retained_chunks)?;
+        if opaque {
+            Self::increment(&mut self.opaque_chunks)?;
+        }
+        if pinned {
+            self.matching_chunks.push(id.to_owned());
+        }
+        Ok(())
     }
 }

@@ -334,7 +334,7 @@ fn range_nodes(tx: &Transaction<'_>, plan: &SlicePlan) -> Result<Vec<Node>, Erro
     plan.verify_nodes(&nodes)?;
     Ok(nodes)
 }
-fn blob(tx: &Transaction<'_>, id: &str) -> Result<Blob, Error> {
+pub(super) fn blob(tx: &Transaction<'_>, id: &str) -> Result<Blob, Error> {
     let (bytes,len,count):(String,u64,u64)=tx.query_row("SELECT payload,byte_len,message_count FROM agent_runtime_history_blobs_v1 WHERE digest=?1",
         [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?
         .ok_or_else(||invalid("referenced chunk missing"))?;

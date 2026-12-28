@@ -233,6 +233,9 @@ pub(crate) async fn checkpoint_evidence_contract(
             ..Default::default()
         },
     };
+    // No earlier diagnostic may override a subsequently committed cold pin.
+    let no_pin = catalog.audit_media_history(reference.id()).await.unwrap();
+    assert!(!no_pin.matching_checkpoints.contains(&key));
     catalog.save(&key, None, cp.clone()).await.unwrap();
     let evidence = catalog
         .checkpoint_media_evidence(&key)
@@ -244,6 +247,9 @@ pub(crate) async fn checkpoint_evidence_contract(
     assert_eq!(evidence.references[0].reference, reference);
     assert_eq!(evidence.references[0].positions, [Position::History].into());
     assert!(!evidence.opaque_positions);
+    let pins = catalog.audit_media_history(reference.id()).await.unwrap();
+    assert!(pins.matching_checkpoints.contains(&key));
+    assert!(!pins.matching_chunks.is_empty());
 
     cp.revision = 2;
     cp.state.complete = false;
@@ -744,9 +750,15 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
     assert_eq!(completed.source_state, MediaInventorySourceState::Verified);
     assert_eq!(completed.writer_state, MediaInventoryWriterState::Closed);
     assert_eq!(completed.verified_bytes, Some(21));
+    use crate::media::MediaRetentionObservation as Observation;
+    assert_eq!(
+        completed.retention_observation(),
+        Observation::RetainPublishable
+    );
     let retired = &observed[abandoned.incarnation().as_str()];
     assert_eq!(retired.source_state, MediaInventorySourceState::Abandoned);
     assert_eq!(retired.writer_state, MediaInventoryWriterState::Closed);
+    assert_eq!(retired.retention_observation(), Observation::NeedsRootAudit);
     let unknown = &observed[cancelled.incarnation().as_str()];
     assert_eq!(unknown.source_state, MediaInventorySourceState::Abandoned);
     assert_eq!(
@@ -754,6 +766,10 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
         MediaInventoryWriterState::AdmittedUnclosed
     );
     assert_eq!(unknown.verified_bytes, None);
+    assert_eq!(
+        unknown.retention_observation(),
+        Observation::RetainUnknownWriter
+    );
     assert_eq!(
         observed[legacy.ticket().incarnation().as_str()].writer_state,
         MediaInventoryWriterState::AdmittedUnclosed

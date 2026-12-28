@@ -81,3 +81,17 @@ paths, digest equality, age, or an inventory scan are never deletion
 authority. Production collection remains disabled until coverage is
 positive, operator retention policy explicit, and all backend/platform
 and fault-injection gates pass.
+
+
+### M1 implementation checkpoint
+
+The diagnostic history sweep examines native logical roots and retained
+physical v3 chunks (verified digest/size/count), including detached
+legacy companions conservatively. It reports matching checkpoint and
+chunk identities for one reference, including derived-parent hints.
+Network diagnostics are not an absence proof; no row is mutated. The
+closed abandoned candidate is only nominated for further root audit;
+published, publishable, unknown writers, and read/peer observations keep
+their retain disposition. Dedicated PostgreSQL/MySQL databases isolate
+the cold-history fixture from unrelated network contract state. This
+matches the SQLite fixture and explicitly tests a physical v3 root.

@@ -340,6 +340,41 @@ impl MediaStageCatalog for SqliteStore {
         .await
     }
 
+    async fn audit_media_history(
+        &self,
+        reference_id: &str,
+    ) -> Result<crate::media::MediaHistoryAudit, Error> {
+        let mut audit = crate::media::MediaHistoryAudit::new(reference_id)?;
+        self.read_transaction(move |tx| {
+            let mut stmt = tx
+                .prepare("SELECT key,revision,payload FROM agent_runtime_checkpoints ORDER BY key")
+                .map_err(db_error)?;
+            let mut rows = stmt.query([]).map_err(db_error)?;
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let key: String = row.get(0).map_err(db_error)?;
+                let revision: u64 = row.get(1).map_err(db_error)?;
+                let payload: String = row.get(2).map_err(db_error)?;
+                let cp = crate::durable::decode_checkpoint_payload(tx, &key, &payload)?;
+                if cp.revision != revision {
+                    return Err(db_error("history audit checkpoint revision changed"));
+                }
+                audit.checkpoint(&key, &cp)?;
+            }
+            // One chunk at a time; even detached retained bytes are evidence.
+            let mut stmt = tx
+                .prepare("SELECT digest FROM agent_runtime_history_blobs_v1 ORDER BY digest")
+                .map_err(db_error)?;
+            let mut rows = stmt.query([]).map_err(db_error)?;
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let digest: String = row.get(0).map_err(db_error)?;
+                let blob = super::history_catalog::blob(tx, &digest)?;
+                audit.chunk(&digest, &blob.decode()?)?;
+            }
+            Ok(audit)
+        })
+        .await
+    }
+
     async fn media_inventory(
         &self,
         request: MediaInventoryRequest,

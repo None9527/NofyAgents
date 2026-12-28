@@ -481,6 +481,40 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         Ok(result)
     }
 
+    async fn audit_media_history(
+        &self,
+        reference_id: &str,
+    ) -> Result<crate::media::MediaHistoryAudit, Error> {
+        let mut audit = crate::media::MediaHistoryAudit::new(reference_id)?;
+        let mut tx = self.begin().await?;
+        // Only identity columns are collected. Payloads are materialized
+        // one at a time, and a concurrent disappearance is an error.
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT original_key FROM nofy_runtime_checkpoints_v1 ORDER BY key_hash",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        for key in keys {
+            let cp = self
+                .load_checkpoint(&mut tx, &key, false)
+                .await?
+                .ok_or_else(|| invalid("history audit checkpoint disappeared"))?;
+            audit.checkpoint(&key, &cp)?;
+        }
+        let digests: Vec<String> =
+            sqlx::query_scalar("SELECT digest FROM nofy_runtime_history_blobs_v1 ORDER BY digest")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        for digest in digests {
+            let blob = self.history_blob(&mut tx, &digest).await?;
+            audit.chunk(&digest, &blob.decode()?)?;
+        }
+        tx.commit().await?;
+        Ok(audit)
+    }
+
     async fn media_inventory(
         &self,
         request: MediaInventoryRequest,
@@ -535,20 +569,6 @@ mod tests {
     async fn contract(url: &str) {
         let store = NetworkRuntimeCore::connect(url).await.unwrap();
         let ticket = catalog_contract(&store, store.authority_identity()).await;
-        let cold_key =
-            crate::media::checkpoint_evidence_contract(&store, store.authority_identity()).await;
-        let mut tx = store.begin().await.unwrap();
-        let (_, payload) = store
-            .load_checkpoint_payload(&mut tx, &cold_key, false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&payload).unwrap()["version"],
-            3
-        );
-        tx.commit().await.unwrap();
-
         let published =
             crate::media::publication_contract(&store, store.authority_identity()).await;
         drop(store);
@@ -571,6 +591,57 @@ mod tests {
                 .state(),
             MediaStageState::Abandoned { verified: Some(_) }
         ));
+    }
+
+    async fn cold_history_contract(url: &str) {
+        let store = NetworkRuntimeCore::connect(url).await.unwrap();
+        let cold_key =
+            crate::media::checkpoint_evidence_contract(&store, store.authority_identity()).await;
+        let mut tx = store.begin().await.unwrap();
+        let (_, payload) = store
+            .load_checkpoint_payload(&mut tx, &cold_key, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap()["version"],
+            3
+        );
+        tx.commit().await.unwrap();
+
+        drop(store);
+        let reopened = NetworkRuntimeCore::connect(url).await.unwrap();
+        let observed = reopened
+            .checkpoint_media_evidence(&cold_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.revision, 4);
+        assert_eq!(observed.references.len(), 1);
+        let audit = reopened
+            .audit_media_history(observed.references[0].reference.id())
+            .await
+            .unwrap();
+        assert!(audit.matching_checkpoints.contains(&cold_key));
+        assert!(!audit.matching_chunks.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated disposable PostgreSQL reclamation database"]
+    async fn postgres_media_retention_cold_history_contract() {
+        cold_history_contract(
+            &std::env::var("NOFY_TEST_RUNTIME_MEDIA_RECLAMATION_POSTGRES_URL").unwrap(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated disposable MySQL reclamation database"]
+    async fn mysql_media_retention_cold_history_contract() {
+        cold_history_contract(
+            &std::env::var("NOFY_TEST_RUNTIME_MEDIA_RECLAMATION_MYSQL_URL").unwrap(),
+        )
+        .await;
     }
 
     #[tokio::test]
